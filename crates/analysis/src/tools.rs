@@ -1314,7 +1314,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Bool,
                 required: false,
                 default: "false",
-                help: "Predict each point from the others with the same model and neighbours (leave-one-out): adds the table <output>_cv and says the mean error, RMS, mean and RMS standardized error and average standard error.",
+                help: "Predict each point from the others with the same model and neighbours (leave-one-out): adds the table <output>_cv, a row for each point as kriging takes it (points at one place as one) with its x and y in the raster's system, and says the mean error, RMS, mean and RMS standardized error and average standard error.",
             },
             P {
                 name: "extent",
@@ -7251,6 +7251,13 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         None if given("range") => return Err(rustgis_data::error::ErrorCode::InvalidParameter.message("range must be a number")),
         None => {}
     }
+    // A sill below the nugget would leave no spatial part at all: each cell the mean of its points.
+    if let (Some(nugget), Some(sill)) = (held.nugget, held.sill)
+        && sill < nugget
+    {
+        return Err(rustgis_data::error::ErrorCode::InvalidParameter
+            .message(format!("the sill ({sill}) is the total variance, so it must be at least the nugget ({nugget})")));
+    }
     let max_lags = crate::kriging::MAX_LAGS;
     let lags = if given("lags") {
         let asked = p.get("lags").and_then(whole_u64).filter(|n| (3..=max_lags as u64).contains(n)).ok_or_else(|| {
@@ -7293,9 +7300,10 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         (by_rule, "by the fixed rules: fit is off".to_string())
     } else {
         let kx = if geographic { extent.center().y.to_radians().cos().abs().max(1e-6) } else { 1.0 };
-        let lag = lag_size.unwrap_or_else(|| crate::kriging::default_lag_size(&extent, pts.len(), kx));
+        let lag = lag_size.unwrap_or_else(|| crate::kriging::default_lag_size(&extent, pts.len(), kx, lags));
         let found = crate::kriging::empirical_semivariogram(&pts, lag, lags, geographic)?;
-        match crate::kriging::fit_variogram(&found.lags, model, held, 3.0 * lag * lags as f64) {
+        let most = 3.0 * lag * lags as f64;
+        match crate::kriging::fit_variogram(&found.lags, model, held, most) {
             Some(fitted) => {
                 let sample = if found.every > 1 {
                     format!(
@@ -7307,7 +7315,13 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                 } else {
                     String::new()
                 };
-                (fitted, format!("fitted to {} lags of {}{unit}{sample}", found.lags.len(), figure(lag)))
+                // A range at the longest searched is no sill reached: the values keep growing apart.
+                let limit = if fitted.range >= 0.999 * most {
+                    "; the range is the longest searched, three times the lags' reach: the values may hold a trend kriging doesn't model"
+                } else {
+                    ""
+                };
+                (fitted, format!("fitted to {} lags of {}{unit}{sample}{limit}", found.lags.len(), figure(lag)))
             }
             None => (by_rule, "by the fixed rules: too few lags hold point pairs to fit, or the values don't vary".to_string()),
         }
@@ -7321,6 +7335,11 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         figure(params.range)
     );
 
+    // A cross-validation too large is refused before the rasters are made.
+    let validate = p.get("crossValidation").and_then(Json::as_bool).unwrap_or(false);
+    if validate {
+        crate::kriging::cross_validation_fits(pts.len(), neighbours)?;
+    }
     let name = out_name(p, format!("{}_{field}_kriging", ds.name));
     let r = crate::kriging::kriging(&pts, &extent, cell, &params, neighbours, &name, crs)
         .map_err(|e| with_note(with_note(e, beyond_note.as_deref()), crs_note.as_ref().map(Note::as_str)))?;
@@ -7333,9 +7352,11 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         OutputLayer::Raster { file_name: format!("{var_name}.tif"), name: var_name, bytes: var_bytes },
     ];
     // Each point predicted from the others (#4523): a row each, and ArcGIS's summary.
-    let cross = if p.get("crossValidation").and_then(Json::as_bool).unwrap_or(false) {
+    let cross = if validate {
         let rows = crate::kriging::cross_validate(&pts, &params, neighbours, geographic)?;
         let summary = crate::kriging::summarize(&rows);
+        // With no point predicted with a variance, there is no standardized error to give.
+        let standardized = |v: f64| if summary.standardized == 0 { "n/a".to_string() } else { figure(v) };
         let fields = ["point", "x", "y", "measured", "predicted", "error", "standard_error", "standardized_error"]
             .map(|f| Field::new(f, if f == "point" { FieldType::Integer } else { FieldType::Double }))
             .to_vec();
@@ -7367,8 +7388,8 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             rows.len(),
             figure(summary.mean),
             figure(summary.rms),
-            figure(summary.mean_standardized),
-            figure(summary.rms_standardized),
+            standardized(summary.mean_standardized),
+            standardized(summary.rms_standardized),
             figure(summary.average_standard_error)
         ))
     } else {
@@ -17291,6 +17312,25 @@ mod tests {
             let e = crate::run("kriging", &inputs(), &params).map(|_| ()).unwrap_err();
             assert!(e.contains(error), "{key}: {e}");
         }
+        let e = crate::run("kriging", &inputs(), &serde_json::json!({"input": "pts", "field": "v", "nugget": 3, "sill": 2}))
+            .map(|_| ())
+            .unwrap_err();
+        assert!(e.contains("the sill (2) is the total variance, so it must be at least the nugget (3)"), "{e}");
+        // Points enough for the lags: the variogram is fitted, and the run says to how many.
+        let mut grid = Dataset::new("grid", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
+        for i in 0..100 {
+            let (x, y) = (f64::from(i % 10) * 0.1, f64::from(i / 10) * 0.1);
+            grid.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Float((x * 4.0).sin() + (y * 3.0).cos())]);
+        }
+        let m = Map(HashMap::from([("grid".to_string(), grid)]));
+        let fitted = crate::run("kriging", &m, &serde_json::json!({"input": "grid", "field": "v", "pixelSize": 0.1})).unwrap();
+        assert!(
+            fitted.messages[1].starts_with("Ordinary Kriging: Spherical, nugget ")
+                && fitted.messages[1].contains("° (fitted to ")
+                && fitted.messages[1].contains(" lags of 0.045°"),
+            "{:?}",
+            fitted.messages
+        );
     }
 
     #[test]
