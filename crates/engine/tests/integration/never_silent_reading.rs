@@ -1135,6 +1135,17 @@ pub(super) type Reading = Result<(SaidNotices, bool), String>;
 /// A `.gdb` fixture is stored as a ZIP of its table files, extracted and checked with the native
 /// reader before the command opens it, so an optional GDAL fallback cannot mask a regression.
 pub(super) fn read(dir: &std::path::Path, file: &str, content: &[u8], beside: &[(&str, Vec<u8>)]) -> std::io::Result<Reading> {
+    read_keeping(dir, file, content, beside, &mut None)
+}
+
+/// [`read`], putting in `kept` the layer it added when it added exactly one.
+pub(super) fn read_keeping(
+    dir: &std::path::Path,
+    file: &str,
+    content: &[u8],
+    beside: &[(&str, Vec<u8>)],
+    kept: &mut Option<rustgis_engine::data::Dataset>,
+) -> std::io::Result<Reading> {
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir)?;
     for (name, bytes) in beside {
@@ -1397,6 +1408,9 @@ pub(super) fn read(dir: &std::path::Path, file: &str, content: &[u8], beside: &[
         if said != dxf_messages || codes != expected {
             return Err(std::io::Error::other(format!("DXF height command notices: {said:?}")));
         }
+    }
+    if let [layer] = s.map().layers.as_slice() {
+        *kept = Some(layer.dataset.clone());
     }
     let said = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
     Ok(Ok((said, held(&s) > before)))

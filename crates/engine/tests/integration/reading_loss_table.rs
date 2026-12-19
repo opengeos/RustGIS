@@ -13,10 +13,10 @@
 //! The codes a reader can report are the `LossCode::` names in its code ([`SOURCES`]): the files
 //! only its read path uses, whole, and the functions of shared files it calls. A new loss said in
 //! those needs a row; one said in a shared function not listed here goes unseen until it is.
-use super::never_silent_reading::{Case, Expect, cases, check, read, rows};
+use super::never_silent_reading::{Case, Expect, cases, check, read, read_keeping, rows};
+use super::read_routes::crash_text;
 use super::reading_loss_gdal;
 use rustgis_engine::data::loss::LossCode::{self, *};
-use rustgis_engine::{Project, Session};
 use std::collections::BTreeSet;
 
 /// What reading does with something a format holds.
@@ -223,26 +223,10 @@ fn codes_in(text: &str) -> BTreeSet<String> {
         .filter_map(|(i, m)| {
             let rest = &text[i + m.len()..];
             let name = &rest[..rest.find(|c: char| !c.is_ascii_alphanumeric()).unwrap_or(rest.len())];
-            name.starts_with(|c: char| c.is_ascii_uppercase()).then(|| name.to_string())
+            // `LossCode::ALL` lists the codes; it isn't one.
+            (name.starts_with(|c: char| c.is_ascii_uppercase()) && name != "ALL").then(|| name.to_string())
         })
         .collect()
-}
-
-/// The layer `layer.addData` adds from a case's second file.
-fn read_second(dir: &std::path::Path, c: &Case) -> Result<rustgis_engine::data::Dataset, String> {
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    for (name, bytes) in &c.beside[1] {
-        std::fs::write(dir.join(name), bytes).map_err(|e| e.to_string())?;
-    }
-    let path = dir.join(c.file);
-    std::fs::write(&path, &c.lossy).map_err(|e| e.to_string())?;
-    let mut s = Session::new(Project::default());
-    s.run("layer.addData", &serde_json::json!({"path": path}))?;
-    match s.map().layers.as_slice() {
-        [layer] => Ok(layer.dataset.clone()),
-        layers => Err(format!("{} layers added", layers.len())),
-    }
 }
 
 /// How the case `c` fails its row, which says reading `does` this.
@@ -252,7 +236,8 @@ fn check_row(dir: &std::path::Path, row: &str, does: Does, c: &Case) -> Vec<Stri
         Ok(Ok((said, true))) => said,
         other => return vec![format!("{row}: the clean file didn't read: {other:?}")],
     };
-    let second = read(dir, c.file, &c.lossy, &c.beside[1]);
+    let mut kept = None;
+    let second = read_keeping(dir, c.file, &c.lossy, &c.beside[1], &mut kept);
     match (does, second) {
         (Loses(code), Ok(Ok((said, true)))) => {
             if !said.iter().any(|(text, loss)| *loss == Some(code) && !clean.iter().any(|(t, _)| t == text)) {
@@ -261,25 +246,25 @@ fn check_row(dir: &std::path::Path, row: &str, does: Does, c: &Case) -> Vec<Stri
         }
         // A refusal says why; a reader that failed or stopped unexpectedly is a bug, as in
         // `never_silent_reading.rs`.
-        (Refuses, Ok(Err(e))) if !e.contains("failed unexpectedly") && !e.contains("stopped unexpectedly") => {}
+        (Refuses, Ok(Err(e))) if !e.trim().is_empty() && !crash_text(&e) => {}
         (Keeps, Ok(Ok((said, true)))) => {
             let new: Vec<_> = said.iter().filter(|n| !clean.contains(n)).collect();
             if c.expect != Expect::Kept || !new.is_empty() {
                 failures.push(format!("{row}: a value kept is said as a loss, or the case isn't Kept; new: {new:?}"));
             }
-            match (KEPT.iter().find(|(n, _)| *n == c.name), read_second(dir, c)) {
-                (Some((_, value)), Ok(ds)) => {
+            match (KEPT.iter().find(|(n, _)| *n == c.name), kept) {
+                (Some((_, value)), Some(ds)) => {
                     let want = value();
                     let fields = |ds: &rustgis_engine::data::Dataset| ds.fields.iter().map(|f| f.name.clone()).collect::<Vec<_>>();
                     let held = |ds: &rustgis_engine::data::Dataset| {
-                        (0..ds.features.len()).map(|i| (ds.features[i].geometry.clone(), ds.features[i].attrs.clone())).collect::<Vec<_>>()
+                        ds.features.rows().map(|r| r.to_feature().into_parts()).map(|(_, g, a)| (g, a)).collect::<Vec<_>>()
                     };
                     if fields(&ds) != fields(&want) || held(&ds) != held(&want) {
                         failures.push(format!("{row}: said kept, but read back changed: {:?}", held(&ds)));
                     }
                 }
                 (None, _) => failures.push(format!("{row}: the value kept isn't in KEPT")),
-                (_, Err(e)) => failures.push(format!("{row}: {e}")),
+                (_, None) => failures.push(format!("{row}: reading didn't add exactly one layer")),
             }
         }
         (_, other) => failures.push(format!("{row}: reading didn't do what the row says: {other:?}")),
@@ -295,17 +280,20 @@ fn the_reading_loss_table_is_checked() {
     let readers: BTreeSet<&str> = TABLE.iter().map(|row| row.0).collect();
     let mut failures = Vec::new();
 
-    // A row without a case says why, and the count of them is kept.
-    let unchecked = TABLE.iter().filter(|row| matches!(row.3, Unchecked(_))).count();
-    for (reader, holds, _, check) in TABLE {
-        if let Unchecked(why) = check
-            && why.is_empty()
-        {
-            failures.push(format!("{reader}, {holds}: say why it has no case"));
-        }
-    }
-    if unchecked != UNCHECKED {
-        failures.push(format!("{unchecked} rows have no case, but UNCHECKED says {UNCHECKED}: set it to the count"));
+    // The count of rows without a case is kept.
+    let unchecked: Vec<String> = TABLE
+        .iter()
+        .filter_map(|(reader, holds, _, check)| match check {
+            Unchecked(why) => Some(format!("{reader}, {holds}: {why}")),
+            _ => None,
+        })
+        .collect();
+    if unchecked.len() != UNCHECKED {
+        failures.push(format!(
+            "{} rows have no case, but UNCHECKED says {UNCHECKED}: set it to the count. They are:\n{}",
+            unchecked.len(),
+            unchecked.join("\n")
+        ));
     }
 
     // Every case of these readers is a row's, and every row's case is there and does what the row says.
