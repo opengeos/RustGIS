@@ -47,7 +47,7 @@ pub(super) fn bound(node: &Node) -> Vec<PathBuf> {
     node.file_given.iter().chain(node.file_places.iter().flatten()).chain(style).cloned().collect()
 }
 
-fn protected_roots() -> Option<Vec<PathBuf>> {
+pub(crate) fn protected_roots() -> Option<Vec<PathBuf>> {
     let startup_paths = rustgis_plugins::store::startup_paths()?;
     [rustgis_data::dirs::config_dir(), rustgis_data::dirs::app_data_dir(), rustgis_plugins::store::dir()]
         .into_iter()

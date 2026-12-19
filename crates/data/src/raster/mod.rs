@@ -2478,8 +2478,17 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
         return Err(DataError::Format(format!("{} is not a regular file", path.display())));
     }
     // A world file is compared with the file's whole grid as it is read: read whole.
-    if world::beside(path).is_some() {
+    // A world file the run's guard refuses stops the read rather than falling back (#4795).
+    if let Some((found, read)) = world::beside(path) {
+        if read.is_err() {
+            crate::open_guard::check(&found)?;
+        }
         return Ok(None);
+    }
+    for sidecar in pam::sidecar_paths(path) {
+        if std::fs::symlink_metadata(&sidecar).is_ok() {
+            crate::open_guard::check(&sidecar)?;
+        }
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
     let snapshot = if let Some(original) = same_as {

@@ -1942,6 +1942,33 @@ pub fn write_atomic_private_with<T, E: From<std::io::Error>>(
     atomic_write_at_with(path, StagePrivacy::Always, write)
 }
 
+/// [`write_atomic_private_with`], staging the file without installing it yet and without following
+/// a symbolic link at `path`. Dropping the returned [`StagedWrite`] removes the temporary file.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stage_private_with<T, E: From<std::io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
+) -> std::result::Result<(StagedWrite, T), E> {
+    crate::open_guard::check(path)?;
+    let (staged, mut out) = open_staged_mode(path.to_path_buf(), 8 << 10, StagePrivacy::Always)?;
+    let value = write(&mut out)?;
+    sync_staged(out)?;
+    Ok((staged, value))
+}
+
+/// Stages `bytes` beside `path` without following a symbolic link at `path`, preserving any
+/// existing regular file until [`StagedWrite::commit_new_unchecked`] or [`StagedWrite::commit_if`]
+/// installs it.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn stage_no_follow(path: &Path, bytes: &[u8]) -> std::io::Result<StagedWrite> {
+    use std::io::Write;
+    crate::open_guard::check(path)?;
+    let (staged, mut out) = open_staged_mode(path.to_path_buf(), 8 << 10, StagePrivacy::ReplaceOnly)?;
+    out.write_all(bytes)?;
+    sync_staged(out)?;
+    Ok(staged)
+}
+
 /// Opens an app-managed file used only to lock on, read and write, creating it empty when
 /// `create` is set: never through a symbolic link (on Unix the open itself refuses one, so none
 /// can be swapped in between a check and the open) and only a regular file; elsewhere a link or
@@ -2007,6 +2034,40 @@ fn open_lock_file_with(path: &Path, create: bool, mode: u32, between: &mut dyn F
     #[cfg(not(all(unix, not(target_arch = "wasm32"))))]
     let _ = created;
     Ok(file)
+}
+
+/// Opens an existing regular file for reading without following a symbolic link (on Unix, using
+/// `O_NOFOLLOW | O_NONBLOCK` so neither a swapped link nor a named pipe can bypass the check or
+/// block the open). Returns `Ok(None)` when nothing exists at `path`, and an
+/// [`std::io::ErrorKind::InvalidInput`] error when `path` is a symbolic link, directory, or other
+/// non-regular entry.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_regular_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
+    let not_regular =
+        || std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} already exists and isn't a regular file", path.display()));
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.file_type().is_file() => {}
+        Ok(_) => return Err(not_regular()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.raw_os_error() == Some(rustix_eloop()) => return Err(not_regular()),
+        Err(error) => return Err(error),
+    };
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(Some(file))
 }
 
 /// The error a no-follow open gives for a symbolic link.
@@ -2194,6 +2255,8 @@ fn open_staged_mode(
         folder: None,
         #[cfg(unix)]
         destination_permissions,
+        #[cfg(not(target_arch = "wasm32"))]
+        private: matches!(privacy, StagePrivacy::Always),
     };
     // The new file takes the old one's mode before any content is written, so a private file
     // (0600) never becomes readable by others. On Windows a new file inherits its folder's access
@@ -2238,6 +2301,9 @@ pub struct StagedWrite {
     /// The destination reserved, and the folder made for it ([`stage_streamed_new`]).
     reserved: Option<std::path::PathBuf>,
     folder: Option<std::path::PathBuf>,
+    /// Whether this staged write was opened owner-only for a new file (`StagePrivacy::Always`).
+    #[cfg(not(target_arch = "wasm32"))]
+    private: bool,
 }
 
 impl StagedWrite {
@@ -2308,6 +2374,103 @@ impl StagedWrite {
         }
         Ok(())
     }
+
+    /// Installs the staged file only when nothing exists at its destination (no clobber), without
+    /// checking Cancel mid-batch. Returns [`std::io::ErrorKind::AlreadyExists`] if another file,
+    /// link or directory appeared at the destination first, leaving that destination untouched.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn commit_new_unchecked(mut self) -> std::io::Result<()> {
+        crate::open_guard::check(&self.path)?;
+        if let Some(tmp) = &self.tmp {
+            install_new_file(tmp, &self.path, self.private)?;
+            self.tmp = None;
+            (self.reserved, self.folder) = (None, None);
+            sync_folder(&self.path);
+        }
+        Ok(())
+    }
+
+    /// Installs the staged file after `before_replace` confirms the destination is still what the
+    /// caller validated. Does not follow a final symbolic link and preserves an existing regular
+    /// file's permissions on Unix.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn commit_if<E: From<std::io::Error>>(
+        mut self,
+        before_replace: impl FnOnce(&Path) -> std::result::Result<(), E>,
+    ) -> std::result::Result<(), E> {
+        crate::open_guard::check(&self.path)?;
+        before_replace(&self.path)?;
+        if let Some(tmp) = &self.tmp {
+            #[cfg(unix)]
+            if let Some(mode) = destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone())
+                && std::fs::metadata(tmp)?.permissions() != mode
+            {
+                std::fs::set_permissions(tmp, mode)?;
+            }
+            std::fs::rename(tmp, &self.path)?;
+            self.tmp = None;
+            (self.reserved, self.folder) = (None, None);
+            sync_folder(&self.path);
+        }
+        Ok(())
+    }
+}
+
+/// Atomically installs `tmp` at `dest` without clobbering an existing entry, using a hard link
+/// when the filesystem supports it and falling back to an exclusive `create_new` copy otherwise.
+#[cfg(not(target_arch = "wasm32"))]
+fn install_new_file(tmp: &Path, dest: &Path, private: bool) -> std::io::Result<()> {
+    match std::fs::hard_link(tmp, dest) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(error) if hard_link_fallback_needed(&error, dest) => {
+            copy_new_file(tmp, dest, private)?;
+            let _ = std::fs::remove_file(tmp);
+            Ok(())
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether `hard_link` failed because the filesystem does not support links rather than because
+/// `dest` already exists.
+#[cfg(not(target_arch = "wasm32"))]
+fn hard_link_fallback_needed(error: &std::io::Error, dest: &Path) -> bool {
+    #[cfg(windows)]
+    let os_unsupported = matches!(error.raw_os_error(), Some(1 | 50));
+    #[cfg(not(windows))]
+    let os_unsupported = false;
+    let unsupported = matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) || os_unsupported;
+    unsupported && std::fs::symlink_metadata(dest).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+/// Copies `tmp` into a brand-new `dest` opened exclusively (`create_new`), removing `dest` if the
+/// copy or sync fails so no partial file is left behind.
+#[cfg(not(target_arch = "wasm32"))]
+fn copy_new_file(tmp: &Path, dest: &Path, private: bool) -> std::io::Result<()> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    let mut dst = options.open(dest)?;
+    let copied = (|| -> std::io::Result<()> {
+        let mut src = std::fs::File::open(tmp)?;
+        std::io::copy(&mut src, &mut dst)?;
+        dst.sync_all()
+    })();
+    drop(dst);
+    if copied.is_err() {
+        let _ = std::fs::remove_file(dest);
+    }
+    copied
 }
 
 impl Drop for StagedWrite {
@@ -12479,6 +12642,76 @@ mod tests {
         write_atomic_with(&p, |w| w.write_all(b"th").and_then(|()| w.write_all(b"ree"))).unwrap();
         assert_eq!(std::fs::read(&p).unwrap(), b"three");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `stage_no_follow` + `commit_new_unchecked` installs a new file atomically without
+    /// clobbering one created concurrently, and `commit_if` aborts cleanly when its pre-replace
+    /// check refuses.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn staged_no_clobber_and_checked_replace_preserve_raced_destinations() {
+        let dir = tempfile::Builder::new().prefix("rustgis-stage-noclobber-").tempdir().unwrap();
+        let new_path = dir.path().join("fresh.json");
+        // New destination created concurrently before commit: commit fails with AlreadyExists,
+        // leaves the raced file intact, and removes the temporary staging file.
+        let staged = stage_no_follow(&new_path, b"from-staged").unwrap();
+        std::fs::write(&new_path, b"raced-user-file").unwrap();
+        let err = staged.commit_new_unchecked().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists, "{err}");
+        assert_eq!(std::fs::read(&new_path).unwrap(), b"raced-user-file");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "staging temp file removed");
+
+        // Uncontested new destination installs cleanly and leaves no temp file.
+        let clean = dir.path().join("clean.json");
+        stage_no_follow(&clean, b"installed").unwrap().commit_new_unchecked().unwrap();
+        assert_eq!(std::fs::read(&clean).unwrap(), b"installed");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // `commit_if` refusing before replace leaves the existing file untouched and drops temp.
+        let staged = stage_no_follow(&clean, b"replacement").unwrap();
+        let refused: std::result::Result<(), std::io::Error> = staged.commit_if(|_| Err(std::io::Error::other("destination changed")));
+        assert!(refused.is_err());
+        assert_eq!(std::fs::read(&clean).unwrap(), b"installed");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+
+        // `commit_if` accepting replaces atomically and leaves no temp file.
+        stage_no_follow(&clean, b"replacement").unwrap().commit_if(|_| Ok::<(), std::io::Error>(())).unwrap();
+        assert_eq!(std::fs::read(&clean).unwrap(), b"replacement");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+    }
+
+    /// `open_regular_no_follow` distinguishes absent, regular, directory and linked entries
+    /// without following symbolic links.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn open_regular_no_follow_rejects_directories_and_links() {
+        let dir = tempfile::Builder::new().prefix("rustgis-open-nofollow-").tempdir().unwrap();
+        let absent = dir.path().join("missing.json");
+        assert!(open_regular_no_follow(&absent).unwrap().is_none());
+
+        let regular = dir.path().join("list.json");
+        std::fs::write(&regular, b"{}").unwrap();
+        assert!(open_regular_no_follow(&regular).unwrap().is_some());
+
+        let folder = dir.path().join("sub");
+        std::fs::create_dir(&folder).unwrap();
+        assert_eq!(open_regular_no_follow(&folder).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("link.json");
+            std::os::unix::fs::symlink(&regular, &link).unwrap();
+            assert_eq!(open_regular_no_follow(&link).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+        }
+        #[cfg(windows)]
+        {
+            let link = dir.path().join("link.json");
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&link).arg(&folder).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+            let err = open_regular_no_follow(&link).unwrap_err();
+            let _ = std::fs::remove_dir(&link);
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        }
     }
 
     #[test]

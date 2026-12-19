@@ -13,6 +13,8 @@ pub mod handler;
 mod plan;
 #[cfg(not(target_arch = "wasm32"))]
 mod protected_files;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) use protected_files::protected_roots;
 mod provenance;
 mod scope;
 

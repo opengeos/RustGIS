@@ -126,6 +126,34 @@ fn tiles(text: &[u8], name: &str, folder: &Path, asset: Option<&str>) -> Result<
     Ok((found, left))
 }
 
+/// The local tile paths a STAC ItemCollection at `path` would open for `asset`, using the same
+/// selection rules as [`read`]. Returns `None` when the file is not a regular file, cannot be
+/// read or parsed within [`MAX_LIST_BYTES`], or lists more than [`MAX_TILES`] items.
+pub fn tile_places(path: &Path, asset: Option<&str>) -> Option<Vec<PathBuf>> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut text = Vec::new();
+    file.take(MAX_LIST_BYTES + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > MAX_LIST_BYTES {
+        return None;
+    }
+    let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("mosaic");
+    let (found, _) = tiles(&text, name, path.parent().unwrap_or(Path::new(".")), asset).ok()?;
+    Some(found.into_iter().map(|t| t.path).collect())
+}
+
 /// What one tile gave: its raster, read at the shared detail, and the size of its whole image.
 struct TileRead {
     name: String,
@@ -166,14 +194,14 @@ pub(crate) fn read_within(path: &Path, asset: Option<&str>, budget: usize) -> Re
     for tile in found {
         crate::progress::check()?;
         let read = crate::progress::without_counting(|| -> Result<Option<super::PartRead>> {
-            crate::open_guard::check(&tile.path)?;
-            super::read_path_part(&tile.path, whole, each, None)
+            crate::open_guard::with_bound_for(path, &tile.path, || super::read_path_part(&tile.path, whole, each, None))
         });
         crate::progress::step(1)?;
         match read {
             Ok(Some(part)) => reads.push(TileRead { name: tile.name, full: part.full, raster: part.raster }),
             Ok(None) => left.push(LeftOut { name: tile.name, why: "it is not a GeoTIFF this can read in parts".into() }),
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
+            Err(DataError::Io(e)) if crate::open_guard::refusal(&e) => return Err(DataError::Io(e)),
             Err(e) => left.push(LeftOut { name: tile.name, why: e.to_string() }),
         }
     }
@@ -655,5 +683,81 @@ mod tests {
             assert!(read(&path, None).is_err(), "{name}");
         }
         assert!(read(&dir.0.join("absent.json"), None).is_err());
+    }
+
+    #[test]
+    fn tile_places_matches_asset_selection_and_rejects_invalid_lists() {
+        let dir = Dir::new("tile-places");
+        dir.tile("a.tif", (0.0, 4.0), 4, 1.0, Crs::LonLat);
+        dir.tile("nir.tif", (4.0, 4.0), 4, 2.0, Crs::LonLat);
+        let list = dir.list(&[
+            ("a", json!({"data": {"href": "tiles/a.tif"}, "nir": {"href": "tiles/nir.tif"}})),
+            ("web", data("https://example.org/w.tif")),
+            ("net", data("\\\\server\\share\\n.tif")),
+            ("png", data("tiles/p.png")),
+        ]);
+        assert_eq!(tile_places(&list, None), Some(vec![dir.0.join("tiles/a.tif")]));
+        assert_eq!(tile_places(&list, Some("nir")), Some(vec![dir.0.join("tiles/nir.tif")]));
+        assert_eq!(tile_places(&list, Some("missing")), Some(Vec::new()));
+        assert_eq!(tile_places(&dir.0.join("tiles"), None), None, "a directory is not a list");
+        assert_eq!(tile_places(&dir.0.join("absent.json"), None), None);
+        let junk = dir.0.join("junk.json");
+        std::fs::write(&junk, "not json").unwrap();
+        assert_eq!(tile_places(&junk, None), None);
+    }
+
+    /// Even when a guard binds only the list path (e.g. a list edited after admission), reading
+    /// the mosaic stops immediately with an open-guard refusal when any tile or tile sidecar is
+    /// inside a protected folder rather than silently leaving that tile out (#4795).
+    #[test]
+    fn open_guard_stops_mosaic_when_a_tile_or_sidecar_is_in_a_protected_folder() {
+        let dir = Dir::new("guarded-tiles");
+        let protected = dir.0.join("protected");
+        std::fs::create_dir_all(&protected).unwrap();
+        dir.tile("good.tif", (0.0, 4.0), 4, 1.0, Crs::LonLat);
+        let gt = GeoTransform { origin_x: 4.0, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let secret = Raster::new("secret", 4, 4, vec![vec![9.0; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        std::fs::write(protected.join("secret.tif"), geotiff::write(&secret, 0).unwrap()).unwrap();
+
+        let clean_list = dir.list(&[("good", data("tiles/good.tif"))]);
+        let roots = vec![protected.clone(), std::fs::canonicalize(&protected).unwrap()];
+        // Guard binds ONLY the list file, simulating a post-admission list edit to an unbound tile.
+        let guard = crate::open_guard::Guard::new(roots.clone(), std::slice::from_ref(&clean_list), "run it yourself");
+        crate::open_guard::with_guard(Some(guard.clone()), || {
+            let r = read(&clean_list, None).unwrap();
+            assert_eq!((r.width, r.height), (4, 4));
+        });
+
+        // List names both a clean tile and a tile inside the protected folder: the entire read
+        // must fail with an open-guard refusal rather than dropping the protected tile as a note.
+        let mixed_list = dir.list(&[("good", data("tiles/good.tif")), ("secret", data("protected/secret.tif"))]);
+        let mixed_guard = crate::open_guard::Guard::new(roots.clone(), std::slice::from_ref(&mixed_list), "run it yourself");
+        let err = crate::open_guard::with_guard(Some(mixed_guard), || read(&mixed_list, None)).unwrap_err();
+        match err {
+            DataError::Io(io_err) => assert!(crate::open_guard::refusal(&io_err), "expected open_guard refusal, got: {io_err}"),
+            other => panic!("expected open_guard Io refusal, got: {other}"),
+        }
+
+        // A tile outside the protected folder whose .tif.aux.xml sidecar links into the protected
+        // folder is also stopped with an open-guard refusal.
+        let sidecar = dir.0.join("tiles").join("good.tif.aux.xml");
+        let sidecar_target = protected.join("secret.aux.xml");
+        std::fs::write(&sidecar_target, "<PAMDataset/>").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sidecar_target, &sidecar).unwrap();
+        #[cfg(windows)]
+        {
+            let made = std::process::Command::new("cmd").args(["/C", "mklink", "/J"]).arg(&sidecar).arg(&protected).output().unwrap();
+            assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
+        }
+        let sidecar_err = crate::open_guard::with_guard(Some(guard), || read(&clean_list, None)).unwrap_err();
+        #[cfg(unix)]
+        let _ = std::fs::remove_file(&sidecar);
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&sidecar);
+        match sidecar_err {
+            DataError::Io(io_err) => assert!(crate::open_guard::refusal(&io_err), "expected sidecar open_guard refusal, got: {io_err}"),
+            other => panic!("expected sidecar open_guard Io refusal, got: {other}"),
+        }
     }
 }

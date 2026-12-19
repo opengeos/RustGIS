@@ -2280,3 +2280,130 @@ fn open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_
     s.run("map.repairTiles", &json!({"index": 0, "path": mine})).unwrap();
     assert_eq!(s.map().tiles[0].open_guard, Kept::default(), "repaired by the user to another archive");
 }
+
+/// Minimal 4×4 GeoTIFF bytes for `stac.addMosaic` open-guard tests.
+fn mosaic_tile_tiff(origin_x: f64, value: f32) -> Vec<u8> {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x, origin_y: 4.0, pixel_width: 1.0, pixel_height: -1.0 };
+    let r = Raster::new("tile", 4, 4, vec![vec![value; 16]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    geotiff::write(&r, 0).unwrap()
+}
+
+/// `stac.addMosaic` carries each local tile (and its sidecars) named by the list into the file
+/// decision: at Full access, a list naming a tile inside a protected folder is refused, while a
+/// list naming only clean tiles runs (#4795).
+#[test]
+fn open_guard_refuses_stac_mosaic_naming_a_tile_in_protected_folder() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_stac_mosaic_naming_a_tile_in_protected_folder") {
+        return;
+    }
+    let mut s = world();
+    let tiff = mosaic_tile_tiff(0.0, 1.0);
+    let swap = Swap::fresh("stac-mosaic-tile-policy", "tile.tif", &tiff);
+    let lists = swap.root.join("lists");
+    std::fs::create_dir_all(&lists).unwrap();
+
+    // List outside protected folders, naming a tile inside the plugin folder.
+    let bad_list = lists.join("protected_tile.json");
+    let bad_doc = json!({
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "id": "secret", "assets": {"data": {"href": "../plugins/tile.tif"}}}]
+    });
+    std::fs::write(&bad_list, bad_doc.to_string()).unwrap();
+
+    let call = Call::command("stac.addMosaic", json!({"path": bad_list, "name": "Protected"}));
+    let expected_assistant = rustgis_data::open_guard::protected(&bad_list, true, YOURSELF);
+    let err = s.run_scoped(assistant(AssistantAccess::Full), &call).unwrap_err();
+    assert!(err.contains(&expected_assistant), "{err}");
+    let expected_mcp = rustgis_data::open_guard::protected(&bad_list, true, STANDALONE);
+    let err = s.run_scoped(standalone(AgentAccess::Level(AssistantAccess::Full)), &call).unwrap_err();
+    assert!(err.contains(&expected_mcp), "{err}");
+    assert!(s.map().layer_by_name("Protected").is_none());
+
+    // List outside protected folders, naming only a clean tile outside protected folders: allowed.
+    let clean_list = lists.join("clean.json");
+    let clean_doc = json!({
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "id": "clean", "assets": {"data": {"href": "../data/tile.tif"}}}]
+    });
+    std::fs::write(&clean_list, clean_doc.to_string()).unwrap();
+    let clean_call = Call::command("stac.addMosaic", json!({"path": clean_list, "name": "CleanMosaic"}));
+    s.run_scoped(assistant(AssistantAccess::Full), &clean_call).unwrap();
+    assert!(s.map().layer_by_name("CleanMosaic").is_some());
+}
+
+/// An approved `stac.addMosaic` run opens both its list and every tile under its open guard:
+/// swapping the tiles' folder into a protected root OR editing the list after approval to name a
+/// protected tile stops the read with an open-guard refusal and adds nothing (#4795).
+#[test]
+fn open_guard_refuses_stac_mosaic_when_tiles_or_list_change_after_approval() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_stac_mosaic_when_tiles_or_list_change_after_approval") {
+        return;
+    }
+    let mut s = world();
+    let tiff = mosaic_tile_tiff(0.0, 1.0);
+    let swap = Swap::fresh("stac-mosaic-post-approval", "tile.tif", &tiff);
+    let lists = swap.root.join("lists");
+    let clean_dir = swap.root.join("clean");
+    std::fs::create_dir_all(&lists).unwrap();
+    std::fs::create_dir_all(&clean_dir).unwrap();
+    std::fs::write(clean_dir.join("good.tif"), mosaic_tile_tiff(4.0, 2.0)).unwrap();
+
+    // Case 1: tile folder swapped into the plugin folder after Ask approval.
+    let list_swapped = lists.join("swapped.json");
+    std::fs::write(
+        &list_swapped,
+        json!({
+            "type": "FeatureCollection",
+            "features": [{"type": "Feature", "id": "a", "assets": {"data": {"href": "../data/tile.tif"}}}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let call_swapped = Call::command("stac.addMosaic", json!({"path": list_swapped, "name": "Swapped"}));
+    let scope = assistant(AssistantAccess::Ask);
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call_swapped) else {
+        panic!("stac.addMosaic must ask at Ask access");
+    };
+    swap.swap();
+    let err = s.run_permitted(scope.clone(), approved.allow(), &call_swapped).unwrap_err().to_string();
+    assert!(err.contains("RustGIS's own settings, data or plugin folders"), "{err}");
+    assert!(s.map().layer_by_name("Swapped").is_none());
+
+    // Case 2: list edited between Ask review and run_permitted invalidates the permit immediately
+    // because the tile paths are carried into the bound file decision.
+    let list_edited = lists.join("edited.json");
+    let clean_doc = json!({
+        "type": "FeatureCollection",
+        "features": [{"type": "Feature", "id": "good", "assets": {"data": {"href": "../clean/good.tif"}}}]
+    })
+    .to_string();
+    let tampered_doc = json!({
+        "type": "FeatureCollection",
+        "features": [
+            {"type": "Feature", "id": "good", "assets": {"data": {"href": "../clean/good.tif"}}},
+            {"type": "Feature", "id": "secret", "assets": {"data": {"href": "../plugins/tile.tif"}}}
+        ]
+    })
+    .to_string();
+    std::fs::write(&list_edited, &clean_doc).unwrap();
+    let call_edited = Call::command("stac.addMosaic", json!({"path": list_edited, "name": "Edited"}));
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call_edited) else {
+        panic!("stac.addMosaic must ask at Ask access");
+    };
+    std::fs::write(&list_edited, &tampered_doc).unwrap();
+    let err = s.run_permitted(scope, approved.allow(), &call_edited).unwrap_err().to_string();
+    assert!(err.contains("changed since you approved it"), "{err}");
+    assert!(s.map().layer_by_name("Edited").is_none());
+
+    // Case 3: list edited after background admission (between raster_start and worker execution)
+    // is still blocked at open time by the guard bound to the list path.
+    std::fs::write(&list_edited, &clean_doc).unwrap();
+    let p = json!({"path": list_edited, "name": "AfterStart"});
+    let run =
+        s.with_scope(assistant(AssistantAccess::Full), |s| crate::cmd::workflows::raster_start(s, "stac.addMosaic", &p)).unwrap().unwrap();
+    std::fs::write(&list_edited, &tampered_doc).unwrap();
+    let Err(err) = run.run(&Control::new()) else { panic!("tampered list ran after start") };
+    assert!(err.contains("RustGIS's own settings, data or plugin folders"), "{err}");
+    assert!(s.map().layer_by_name("AfterStart").is_none());
+}
