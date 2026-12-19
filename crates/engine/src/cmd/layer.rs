@@ -28,7 +28,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .read_ahead("Add Data", false, add_data_prepare)
-            .params(r#"{"path": "string; an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; not in the browser) is unpacked to the packages folder (RustGIS/Packages among the documents, or RUSTGIS_PACKAGES_DIR), or the folder an earlier open unpacked it to is reused, and the data in its commondata/ and its newest version folder (p30, v107) is added, what isn't data said; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for an ArcGIS package, a dataset by its path inside it (p30/chile.gdb) or one of its layers (p30/chile.gdb/roads), as info.fileLayers lists them (every dataset when left out); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "layers"?: "[strings]: for an ArcGIS package, several of its datasets or layers by those names (as \"layer\" takes them), added in one request, so one Undo step takes them all away: the package is looked through once and the datasets named are sized together (each file once, as every dataset of a package is; one dataset named by itself isn't); one that isn't found or fails is said and the others are added; not together with \"layer\", and for no other file", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF (whatever its GeoTIFF tags say, one whose system can't be placed too) or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT, or ENGINEERING for a local engineering drawing in metres, which goes in a map of its own) for Shapefile coordinates (overrides .prj), an ESRI ASCII grid (.asc: overrides its .prj, said when that names another system; kept when the project reopens), LAS or LAZ coordinates (overrides the file's CRS), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), a GeoTIFF (.tif, also uploaded) that names no coordinate system or only a local one (LOCAL_CS) that can't be placed (read in it, said; a file naming its own usable system keeps it, and the one given is said set aside; kept when the project reopens; not with \"as\": \"scan\"), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "columns"?: "[paths]: of a GeoParquet, nested columns read as fields too, kept with the layer: a struct's field by its dotted path (names.primary), and a list, map or struct by its path (address_levels) as one Text field holding the value's JSON text; a path the file hasn't, or a column that can't be read, is said", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs"}"#),
+            .params(r#"{"path": "string; an Arc/Info binary grid (a folder holding hdr.adf, or that hdr.adf; integer cells, no CCITT blocks, read as WGS 84 longitude/latitude) is a raster layer; an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; not in the browser) is unpacked to the packages folder (RustGIS/Packages among the documents, or RUSTGIS_PACKAGES_DIR), or the folder an earlier open unpacked it to is reused, and the data in its commondata/ and its newest version folder (p30, v107) is added, what isn't data said; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for an ArcGIS package, a dataset by its path inside it (p30/chile.gdb) or one of its layers (p30/chile.gdb/roads), as info.fileLayers lists them (every dataset when left out); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "layers"?: "[strings]: for an ArcGIS package, several of its datasets or layers by those names (as \"layer\" takes them), added in one request, so one Undo step takes them all away: the package is looked through once and the datasets named are sized together (each file once, as every dataset of a package is; one dataset named by itself isn't); one that isn't found or fails is said and the others are added; not together with \"layer\", and for no other file", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF (whatever its GeoTIFF tags say, one whose system can't be placed too) or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT, or ENGINEERING for a local engineering drawing in metres, which goes in a map of its own) for Shapefile coordinates (overrides .prj), an ESRI ASCII grid (.asc: overrides its .prj, said when that names another system; kept when the project reopens), LAS or LAZ coordinates (overrides the file's CRS), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), a GeoTIFF (.tif, also uploaded) that names no coordinate system or only a local one (LOCAL_CS) that can't be placed (read in it, said; a file naming its own usable system keeps it, and the one given is said set aside; kept when the project reopens; not with \"as\": \"scan\"), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "columns"?: "[paths]: of a GeoParquet, nested columns read as fields too, kept with the layer: a struct's field by its dotted path (names.primary), and a list, map or struct by its path (address_levels) as one Text field holding the value's JSON text; a path the file hasn't, or a column that can't be read, is said", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs"}"#),
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
@@ -2874,7 +2874,13 @@ fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, 
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") {
         inputs.file_given = Some(path.to_path_buf());
-        if path.is_file() {
+        // An Arc/Info grid, named by its folder or its `hdr.adf`: the `.adf` files of its folder, whichever is given.
+        if let Some(dir) = rustgis_data::raster::aig::grid_dir(path) {
+            match grid_file_places(&dir, RASTER_FOLDER_LISTED) {
+                Ok(places) => inputs.file_places = Some(places),
+                Err(unlisted) => inputs.unlisted = unlisted,
+            }
+        } else if path.is_file() {
             match read_file_places(path) {
                 Ok(places) => inputs.file_places = Some(places),
                 Err(unlisted) => inputs.unlisted = unlisted,
@@ -2899,6 +2905,29 @@ fn read_file_places(path: &Path) -> Result<Vec<std::path::PathBuf>, super::Unlis
     } else {
         super::whole::direct_file_places(path).ok_or(super::Unlisted::Unknown)
     }
+}
+
+/// The files an Arc/Info grid's read opens: the `.adf` files of its folder (`hdr.adf`, `dblbnd.adf`, the tiles and their
+/// indexes, in whichever case the folder spells them), which the policy checks like a raster's sidecars, and the folder
+/// itself, listed as well so that it is bound whichever spelling of the grid was given (`hdr.adf` binds only the files
+/// named after it): the run then checks any other file in it, one made after this listing, as it opens it. It reads at most
+/// `max` names of the folder, never a file's contents, and asks (as [`raster_file_places`] does) for a folder of more
+/// entries.
+fn grid_file_places(dir: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
+    use super::Unlisted::{LargeFolder, Unknown};
+    let mut places = Vec::new();
+    for (listed, entry) in std::fs::read_dir(dir).map_err(|_| Unknown)?.enumerate() {
+        if listed >= max {
+            return Err(LargeFolder(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())));
+        }
+        let name = entry.map_err(|_| Unknown)?.file_name();
+        if Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("adf")) {
+            places.push(dir.join(name));
+        }
+    }
+    places.push(dir.to_path_buf());
+    places.sort();
+    Ok(places)
 }
 
 /// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,
@@ -3155,6 +3184,12 @@ fn file_io_error(path: &str, error: std::io::Error) -> String {
     rustgis_data::DataError::from(error).with_context(path)
 }
 
+/// Whether Add Data reads `path` as a raster RustGIS reads itself: by its name, or an Arc/Info binary grid's
+/// folder or `hdr.adf` (#4633).
+fn is_raster_path(path: &str) -> bool {
+    rustgis_data::raster::is_raster_name(path) || rustgis_data::raster::aig::is_grid_path(path)
+}
+
 /// What Add Data checks of `p` for the file at `path` before reading it: its `encoding`, which
 /// only a dBASE table takes (said when it is ignored), its `fields`, which only a Parquet file
 /// takes, and its `columns`; gives the encoding. A package's dataset read ahead is checked by it too.
@@ -3214,7 +3249,9 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     // A photo: a point in the photo layer (one without a GPS position is named and left out). In the
     // browser `add_photos` asks for an upload, so a JPEG isn't taken for a scan there either. A
     // JPEG with a world file beside it (`.jgw`) is a picture placed by it, a raster (#2075).
-    let photo = !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
+    // An Arc/Info grid's folder is a raster whatever its name ends in (`x.jpg`, `x.pdf`): not a photo or a PDF.
+    let grid = rustgis_data::raster::aig::is_grid_path(path);
+    let photo = !grid && !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
     // `"scaled"` is for a raster's bands; a Zarr store's are scaled as its attributes say, always.
     // A GeoPackage's feature and raster tables aren't known by name, so `add_source_read` decides
     // after the read.
@@ -3229,26 +3266,28 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let gpkg = rustgis_data::raster::is_gpkg_name(path);
     if zarr {
         scaled_ignored(s, p, "scaled was ignored because a Zarr store's scale and offset are always applied");
-    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal || gdb || gpkg || zip_member_layer(p, path).is_some()) {
+    } else if photo || !(is_raster_path(path) || gdal || gdb || gpkg || zip_member_layer(p, path).is_some()) {
         scaled_ignored(s, p, scaled_ignored_because(path));
     }
     if photo {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(PHOTOS).to_string();
         return add_photos(s, &json!({"paths": [path], "name": name}));
     }
-    if rustgis_data::raster::is_raster_name(path) {
+    if is_raster_path(path) {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
-        let page = super::raster::pdf_page(path, p)?;
+        let page = if grid { None } else { super::raster::pdf_page(path, p)? };
         // An SRTM tile or DTED file has no subdataset or coordinate system to choose: said. Nor
         // has a scan, which has no coordinates.
         let ignored = rustgis_data::raster::elevation_ignores(path, ps(p, "layer"), ps(p, "crs"))
             .or_else(|| super::raster::scan_ignores_crs(p, path, scan));
         // A PDF with layers: a group of them (#3442).
-        if super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
+        if !grid && super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
             return super::raster::add_pdf(s, path, name, page.as_deref(), ignored);
         }
         let crs = super::raster::given_crs(p, path, scan)?;
-        return super::raster::add_path(s, path, name, page.as_deref(), scan, ignored, scaled(p), crs);
+        // An Arc/Info grid is saved with, and read from, its folder, whether its folder or its `hdr.adf` was given.
+        let folder = rustgis_data::raster::aig::grid_dir(Path::new(path)).map(|dir| dir.display().to_string());
+        return super::raster::add_path(s, folder.as_deref().unwrap_or(path), name, page.as_deref(), scan, ignored, scaled(p), crs);
     }
     // A Zarr store's folder: its first variable, or the one "layer" names.
     #[cfg(not(target_arch = "wasm32"))]
@@ -4209,17 +4248,28 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
         }
         return add_data_ahead(&q, preview).map(|work| work.with_key(dbf_shapefile_key(&path)));
     }
-    if let Some(work) = in_place_ahead(p, &path) {
+    // A grid's folder is read as a raster whatever its name ends in, as `add_data` reads it: not as the Parquet file, or
+    // the other file read in place, that its name says.
+    if !rustgis_data::raster::aig::is_grid_path(&path)
+        && let Some(work) = in_place_ahead(p, &path)
+    {
         return Some(work);
     }
     let scan = super::raster::wants_scan(p, &path).ok()?;
-    if !scan && rustgis_data::photo::is_photo_name(&path) && !rustgis_data::raster::world::places(Path::new(&path)) {
+    if !rustgis_data::raster::aig::is_grid_path(&path)
+        && !scan
+        && rustgis_data::photo::is_photo_name(&path)
+        && !rustgis_data::raster::world::places(Path::new(&path))
+    {
         return None;
     }
-    if rustgis_data::raster::is_raster_name(&path) {
-        // A page that isn't one is refused when the command runs.
-        let page = super::raster::pdf_page(&path, p).ok()?;
-        if super::raster::wants_pdf_layers(&path, p, page.as_deref(), scan).ok()? {
+    if is_raster_path(&path) {
+        // An Arc/Info grid is read, and its layer reopened, by its folder whichever of its names was given.
+        let path = rustgis_data::raster::aig::grid_dir(Path::new(&path)).map_or(path, |dir| dir.display().to_string());
+        // A page that isn't one is refused when the command runs; a grid's folder has none, whatever it is called.
+        let grid = rustgis_data::raster::aig::is_grid_path(&path);
+        let page = if grid { None } else { super::raster::pdf_page(&path, p).ok()? };
+        if !grid && super::raster::wants_pdf_layers(&path, p, page.as_deref(), scan).ok()? {
             let key = super::raster::pdf_key(&path, page.as_deref());
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
@@ -12721,6 +12771,63 @@ mod tests {
         assert!(one.contains("db.example"), "{one}");
         assert_eq!(one, key("postgresql://user:hunter2secret@db.example/gis"));
         assert_ne!(one, key("postgresql://user:another@db.example/gis"));
+    }
+
+    /// An Arc/Info grid's files, listed for the policy by its folder or its `hdr.adf`: the grid's own `.adf` files in
+    /// its folder, so a guarded caller that can't be asked still adds it, and a folder too large to list is asked about.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_arc_info_grids_files_are_its_adf_files_by_either_spelling() {
+        use crate::cmd::InputSource;
+        let dir = std::env::temp_dir().join(format!("rustgis-grid-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let grid = dir.join("koppen");
+        std::fs::create_dir_all(&grid).unwrap();
+        for name in ["hdr.adf", "dblbnd.adf", "w001001.adf", "w001001x.adf", "prj.adf", "notes.txt"] {
+            std::fs::write(grid.join(name), "x").unwrap();
+        }
+        let s = Session::new(crate::Project::default());
+        let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap();
+        // The folder itself, bound with them, then its `.adf` files: by either spelling.
+        let all = [
+            grid.clone(),
+            grid.join("dblbnd.adf"),
+            grid.join("hdr.adf"),
+            grid.join("prj.adf"),
+            grid.join("w001001.adf"),
+            grid.join("w001001x.adf"),
+        ];
+        assert_eq!(places(json!({"path": grid})).file_places, Some(all.to_vec()));
+        assert_eq!(places(json!({"path": grid, "qgisStyle": false})).file_places, Some(all.to_vec()));
+        let header = grid.join("hdr.adf");
+        assert_eq!(places(json!({"path": header, "qgisStyle": false})).file_places, Some(all.to_vec()));
+        // The header, as any raster file, may have a style beside it: not listed unless that is turned off.
+        assert!(matches!(places(json!({"path": header})).unlisted, crate::cmd::Unlisted::Style { .. }));
+        // Folders of more than the limit are not looked through.
+        for i in 0..super::RASTER_FOLDER_LISTED {
+            std::fs::create_dir(grid.join(format!("d{i}"))).unwrap();
+        }
+        assert_eq!(places(json!({"path": grid})).unlisted, crate::cmd::Unlisted::LargeFolder(grid.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder holding an Arc/Info grid is read as one whatever its name ends in: Add Data prepares the raster's read,
+    /// not the Parquet file its name suggests.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grid_folder_named_like_parquet_is_prepared_as_a_raster() {
+        let root = std::env::temp_dir().join(format!("rustgis-grid-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Names that send a file to the Parquet, photo or PDF reading.
+        for name in ["elevation.parquet", "x.jpg", "x.png", "x.pdf"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+            let path = dir.display().to_string();
+            let work = super::add_data_ahead(&json!({"path": path, "layer": "1"}), false).expect("a read is prepared");
+            assert_eq!(work.key(), super::super::raster::read_key(&path, None, false, true, false, None), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// A native raster's files are it and the files of its base name beside it, each once, in any

@@ -44,7 +44,12 @@ pub(super) fn bound(node: &Node) -> Vec<PathBuf> {
         Unlisted::Style { files: Some(files), .. } => files.as_slice(),
         _ => &[],
     };
-    node.file_given.iter().chain(node.file_places.iter().flatten()).chain(style).cloned().collect()
+    // A raster's folder too large to list is bound itself: the files read there are checked as they are opened.
+    let folder = match &node.unlisted {
+        Unlisted::LargeFolder(dir) => Some(dir),
+        _ => None,
+    };
+    node.file_given.iter().chain(node.file_places.iter().flatten()).chain(style).chain(folder).cloned().collect()
 }
 
 fn protected_roots() -> Option<Vec<PathBuf>> {
