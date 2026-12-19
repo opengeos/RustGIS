@@ -108,6 +108,9 @@ clients that browse the registry can install it without `rustgis-cli` on your ma
   the internet (on Linux, the container runs as user ID 1000, which needs permission on the
   folder); `ask` refuses those calls (see [What the agent may do](#what-the-agent-may-do)).
 
+The listing also names the release's [MCP bundles](#adding-it-to-an-agent), one per platform,
+for clients that install those instead of running Docker.
+
 The agent can still load the World Atlas sample on request. Set up by hand, the same server is:
 
 ```json
