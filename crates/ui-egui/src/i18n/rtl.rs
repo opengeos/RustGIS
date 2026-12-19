@@ -112,6 +112,24 @@ mod tests {
     }
 
     #[test]
+    fn a_toast_line_broken_to_its_width_starts_with_its_first_words() {
+        // A notice is kept in display form; a label's own wrapping would fill the rows from the
+        // end of the sentence, so the first row would hold the last words.
+        let logical = "لایه انتخاب شده هیچ ویژگی ندارد و خروجی خالی است";
+        let shown = crate::i18n::display(logical);
+        let width = |row: &str| painted(row).chars().count() as f32;
+        let rows = painted(&crate::i18n::fit_display(&shown, 20.0, &width));
+        let rows: Vec<&str> = rows.split('\n').collect();
+        assert!(rows.len() >= 2, "{rows:?}");
+        assert!(rows.iter().all(|row| width(row) <= 20.0), "{rows:?}");
+        // Row 1 holds the first words, and the rows together are the whole sentence in order.
+        assert!(rows[0].starts_with("لایه انتخاب"), "{rows:?}");
+        assert_eq!(rows.join(" "), logical);
+        // Left-to-right text is left to the label.
+        assert_eq!(crate::i18n::fit_display("A long English notice", 5.0, &width), "A long English notice");
+    }
+
+    #[test]
     fn text_without_latin_runs_is_untouched() {
         assert_eq!(visual("سلام دوست من"), "سلام دوست من");
         assert_eq!(visual("Symbology"), "Symbology");

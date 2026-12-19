@@ -2658,6 +2658,19 @@ struct ToastClicks {
     fix: bool,
 }
 
+/// A toast's line for `ui`'s width. The toolkit's own wrapping fills a back-to-front line's rows
+/// from the end of the sentence, so a right-to-left notice that wraps would show its last words
+/// first: it is broken in logical order ahead of time ([`crate::i18n::rtl::fit`]). Left-to-right
+/// text comes back as it was.
+fn toast_rows(ui: &Ui, text: &str, size: f32) -> String {
+    let font = egui::FontId::proportional(size);
+    let width = |row: &str| -> f32 {
+        let job = egui::text::LayoutJob::simple(row.to_owned(), font.clone(), egui::Color32::WHITE, f32::INFINITY);
+        ui.painter().layout_job(job).rect.width()
+    };
+    crate::i18n::fit_display(text, (ui.available_width() - 2.0).max(50.0), &width)
+}
+
 /// The desktop's and browser's toast: what failed (the command that said it), the cause in plain
 /// words, at most two lines, with the whole notice on hover, then what a failed command left when
 /// that is known, and its fix, when it has one, beside **Show in Messages**.
@@ -2670,17 +2683,18 @@ fn toast_brief(ui: &mut Ui, toast: &Toast, fix: Option<&crate::diagnosticlog::Fi
                 // A sentence that names the command and its layer: on two lines in a narrow window
                 // rather than cut before the layer.
                 let format = egui::TextFormat::simple(egui::FontId::proportional(12.5), t.text);
-                let mut job = egui::text::LayoutJob::single_section(title.clone(), format);
+                let mut job = egui::text::LayoutJob::single_section(toast_rows(ui, title, 12.5), format);
                 job.wrap.max_rows = 2;
                 job.wrap.overflow_character = Some('…');
                 ui.add(egui::Label::new(job).wrap());
             }
             let Some(details) = &toast.details else {
-                ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
+                let text = toast_rows(ui, &toast.text, 12.0);
+                ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
                 return ToastClicks { show: toast.error && show_in_messages(ui, toast), fix: false };
             };
             let format = egui::TextFormat::simple(egui::FontId::proportional(12.0), t.text);
-            let mut job = egui::text::LayoutJob::single_section(toast.text.clone(), format);
+            let mut job = egui::text::LayoutJob::single_section(toast_rows(ui, &toast.text, 12.0), format);
             job.wrap.max_rows = 2;
             job.wrap.overflow_character = Some('…');
             ui.add(egui::Label::new(job).wrap()).on_hover_text(crate::i18n::shaped(details));
@@ -2736,7 +2750,8 @@ fn toast_with_details(ui: &mut Ui, toast: &Toast, t: &Tokens) -> bool {
     }
     ui.horizontal(|ui| {
         toast_mark(ui, toast, t);
-        ui.add(egui::Label::new(egui::RichText::new(toast.text.as_str()).size(12.0)).wrap().selectable(true));
+        let text = toast_rows(ui, &toast.text, 12.0);
+        ui.add(egui::Label::new(egui::RichText::new(text).size(12.0)).wrap().selectable(true));
     });
     let Some(details) = &toast.details else { return false };
     ui.scope(|ui| {

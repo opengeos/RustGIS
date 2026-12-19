@@ -724,6 +724,17 @@ fn font_key(font_id: &egui::FontId) -> u32 {
     font_id.size.to_bits() ^ family
 }
 
+/// `text`, a line already in display form, broken in logical order into rows no wider than
+/// `max_width` ([`rtl::fit`]) and given back in display form, for a label whose own wrapping
+/// would fill the rows from the end of the sentence. `width` measures a row. Text with no
+/// right-to-left letters comes back unchanged.
+pub(crate) fn fit_display(text: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
+    if !rtl::has_rtl(text) {
+        return text.to_owned();
+    }
+    rtl::fit(&outgoing(text), max_width, width)
+}
+
 /// Shows `s` in the current language as a wrapped paragraph. For a language laid
 /// out back to front, the rows are broken to the width ahead of time ([`rtl::fit`]:
 /// the toolkit's own wrapping fills rows from the end of such a line), given in
