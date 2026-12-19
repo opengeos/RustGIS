@@ -49,9 +49,8 @@ pub fn keys(c: &CommandSpec) -> String {
 /// A command's parameter keys in brief, `{layer? frame?}`, for the "did you mean" of an unknown
 /// command; empty for a command that takes none.
 fn brief_keys(c: &CommandSpec) -> String {
-    let mut keys = Vec::new();
-    param_entries(inputs(c.params), |key, optional| keys.push(if optional { format!("{key}?") } else { key.to_string() }));
-    if keys.is_empty() { String::new() } else { format!("{{{}}}", keys.join(" ")) }
+    let keys = keys(c);
+    if keys.is_empty() { keys } else { format!("{{{keys}}}") }
 }
 
 impl crate::Session {
