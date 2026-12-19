@@ -364,11 +364,14 @@ impl ArchiveEpochs {
         None
     }
 
-    /// Bounds epoch memory to `MAX_ARCHIVE_EPOCHS` entries by raising `floor` to the median
-    /// revision and retaining only newer entries. Untracked archives and evicted entries then
-    /// observe the higher `floor`, so in-flight or cached reads from before the floor advance are
-    /// discarded and re-read on next use; this only occurs after more than `MAX_ARCHIVE_EPOCHS`
-    /// distinct reloaded resources in one session, trading rare re-reads for bounded memory.
+    /// Bounds epoch memory to `MAX_ARCHIVE_EPOCHS` entries by raising `floor` past the median
+    /// revision (`cutoff + 1`) and retaining only entries strictly newer than `cutoff`. Every
+    /// evicted entry and untracked archive therefore observes a strictly higher effective epoch,
+    /// so abandoned loads at `cutoff` can never publish over fresh reads; `Entry::Pending` cache
+    /// slots and untracked PMTiles archive/leaf entries are discarded on floor advance (Ready
+    /// cache slots and MBTiles infos survive). This only occurs after more than
+    /// `MAX_ARCHIVE_EPOCHS` distinct reloaded resources in one session, trading rare re-reads for
+    /// bounded memory.
     fn reclaim(&mut self) {
         let keep = MAX_ARCHIVE_EPOCHS / 2;
         if self.entries.len() <= keep {
@@ -378,7 +381,7 @@ impl ArchiveEpochs {
         let drop_count = revs.len() - keep;
         let (_, nth, _) = revs.select_nth_unstable(drop_count - 1);
         let cutoff = *nth;
-        self.floor = self.floor.max(cutoff);
+        self.floor = self.floor.max(cutoff.saturating_add(1));
         self.entries.retain(|_, rev| *rev > cutoff);
     }
 }
@@ -680,9 +683,17 @@ struct PublicOnly {
     overflow_origins: Option<Box<Bloom<4096>>>,
     /// Overflow Bloom filter for wildcard-authority template domain suffixes (`scheme\0.suffix`).
     overflow_suffixes: Option<Box<Bloom<2048>>>,
+    /// Whether exact or template restrictions have spilled into an approximate overflow Bloom
+    /// filter (reported once via [`take_public_only_spilled`]).
+    spilled: bool,
+    /// Whether [`take_public_only_spilled`] has reported the overflow spill.
+    said_spilled: bool,
+    /// Number of oldest user-named templates evicted when `named_templates` reached
+    /// [`MAX_NAMED_LOCAL`] (reported via [`take_named_templates_dropped`]).
+    named_templates_dropped: u32,
     /// Ultimate fail-closed backstop: only engaged if an overflow filter itself exceeds 50% bit
-    /// density or more than [`MAX_PUBLIC_ONLY`] / [`MAX_PUBLIC_TEMPLATES`] entries that cannot
-    /// safely spill into the overflow filters accumulate. Reported via [`take_public_only_full`].
+    /// density or more than [`MAX_PUBLIC_TEMPLATES`] entries that cannot safely spill into the
+    /// overflow filters accumulate. Reported via [`take_public_only_full`].
     saturated: bool,
     /// Whether [`take_public_only_full`] has said that capacity was reached.
     said_full: bool,
@@ -695,24 +706,18 @@ impl PublicOnly {
     }
 
     fn flush_exact_to_overflow(&mut self) -> bool {
+        if self.saturated || self.exact.is_empty() {
+            return false;
+        }
         let bloom = self.overflow_exact.get_or_insert_with(|| Box::new(Bloom::new()));
-        let named_templates = &self.named_templates;
-        let mut shed = false;
-        self.exact.retain(|url| {
-            // Entries that override a user-named template stay in `exact` (checked before
-            // `named_templates`); every other entry moves into the overflow Bloom filter.
-            if named_templates.iter().any(|(tpl, _)| tpl.matches(url)) {
-                true
-            } else {
-                bloom.insert(url.as_bytes());
-                shed = true;
-                false
-            }
-        });
+        for url in self.exact.drain() {
+            bloom.insert(url.as_bytes());
+        }
+        self.spilled = true;
         if bloom.is_dense() {
             self.saturated = true;
         }
-        shed
+        true
     }
 
     fn template_in_overflow(&self, tpl: &PublicTemplate) -> bool {
@@ -731,6 +736,9 @@ impl PublicOnly {
     }
 
     fn flush_templates_to_overflow(&mut self) -> bool {
+        if self.saturated {
+            return false;
+        }
         let origins = &mut self.overflow_origins;
         let suffixes = &mut self.overflow_suffixes;
         let named_templates = &self.named_templates;
@@ -760,16 +768,16 @@ impl PublicOnly {
                 true
             }
         });
+        if shed {
+            self.spilled = true;
+        }
         if origins.as_deref().is_some_and(Bloom::is_dense) || suffixes.as_deref().is_some_and(Bloom::is_dense) {
             self.saturated = true;
         }
         shed
     }
 
-    fn overflow_matches(&self, base: &str) -> bool {
-        if self.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes())) {
-            return true;
-        }
+    fn overflow_templates_match(&self, base: &str) -> bool {
         if self.overflow_origins.is_none() && self.overflow_suffixes.is_none() {
             return false;
         }
@@ -886,8 +894,7 @@ fn record_public(base: &str) -> bool {
             }
         }
     }
-    let overrides_named = p.named_templates.iter().any(|(tpl, _)| tpl.matches(base));
-    let already_overflow = !overrides_named && p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes()));
+    let already_overflow = p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes()));
     if !p.exact.contains(base) && !already_overflow {
         if p.exact.len() >= MAX_PUBLIC_ONLY {
             let _ = p.flush_exact_to_overflow();
@@ -895,22 +902,9 @@ fn record_public(base: &str) -> bool {
         if p.exact.len() < MAX_PUBLIC_ONLY {
             p.exact.insert(base.to_string());
             changed = true;
-        } else if overrides_named {
-            // `exact` is full of entries overriding named templates; engage the reported fail-closed
-            // backstop (`take_public_only_full`) instead of silently dropping user-named templates.
-            if !p.saturated {
-                p.saturated = true;
-                changed = true;
-            }
-        } else {
-            let bloom = p.overflow_exact.get_or_insert_with(|| Box::new(Bloom::new()));
-            if !bloom.contains(base.as_bytes()) {
-                bloom.insert(base.as_bytes());
-                changed = true;
-                if bloom.is_dense() && !p.saturated {
-                    p.saturated = true;
-                }
-            }
+        } else if !p.saturated {
+            p.saturated = true;
+            changed = true;
         }
     }
     changed
@@ -940,6 +934,7 @@ pub fn allow_named(url: &str) {
         p.named_templates.retain(|(existing, _)| existing != &tpl);
         if p.named_templates.len() >= MAX_NAMED_LOCAL {
             p.named_templates.pop_front();
+            p.named_templates_dropped = p.named_templates_dropped.saturating_add(1);
         }
         let seq = p.next_seq();
         p.named_templates.push_back((tpl, seq));
@@ -1032,7 +1027,7 @@ pub fn ceiling_for(url: &str) -> crate::address::Reach {
         crate::address::Reach::Public
     } else if p.named_local.contains(base) {
         crate::address::Reach::Local
-    } else if p.saturated {
+    } else if p.saturated || p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes())) {
         crate::address::Reach::Public
     } else {
         let pub_seq = p.templates.iter().filter(|(tpl, _)| tpl.matches(base)).map(|(_, s)| *s).max();
@@ -1048,7 +1043,7 @@ pub fn ceiling_for(url: &str) -> crate::address::Reach {
             (Some(_), None) => crate::address::Reach::Public,
             (None, Some(_)) => crate::address::Reach::Local,
             (None, None) => {
-                if p.overflow_matches(base) {
+                if p.overflow_templates_match(base) {
                     crate::address::Reach::Public
                 } else {
                     crate::address::Reach::Local
@@ -1056,6 +1051,23 @@ pub fn ceiling_for(url: &str) -> crate::address::Reach {
             }
         }
     }
+}
+
+/// Whether exact or template public-only restrictions have spilled into an approximate overflow
+/// Bloom filter and this hasn't been reported yet. True once, for the session to warn that an
+/// unrelated local address could rarely match a false positive until restart.
+pub fn take_public_only_spilled() -> bool {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    let new = p.spilled && !p.said_spilled;
+    p.said_spilled |= p.spilled;
+    new
+}
+
+/// Number of oldest user-named local tile templates evicted after [`MAX_NAMED_LOCAL`] was reached,
+/// resetting the pending count for the session to report.
+pub fn take_named_templates_dropped() -> u32 {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut p.named_templates_dropped)
 }
 
 /// Whether the addresses recorded as reaching only the internet ([`restrict_to_public`]) have
@@ -10727,20 +10739,27 @@ Connection: close
     fn overflow_exact_preserves_precedence_over_named_template_and_is_idempotent() {
         let _turn = turn();
         *public_only().lock().unwrap() = PublicOnly::default();
-        let named_tpl = "http://127.0.0.1/{z}/{x}/{y}.png";
-        allow_named(named_tpl);
-        // Fill exact with entries matching the named template so flush_exact_to_overflow keeps all.
-        for i in 0..MAX_PUBLIC_ONLY {
+        assert!(!take_public_only_spilled(), "clean run reports no spill");
+        assert_eq!(take_named_templates_dropped(), 0, "clean run reports no dropped named templates");
+        // Restrict a concrete URL, spill exact into overflow_exact, then allow_named a broader template.
+        let concrete = "http://127.0.0.1/0/0/0.png";
+        assert!(record_public(concrete));
+        for i in 1..=MAX_PUBLIC_ONLY {
             let _ = record_public(&format!("http://127.0.0.1/0/0/{i}.png"));
         }
-        // One more concrete URL matching the named template engages the reported fail-closed
-        // backstop (`take_public_only_full`) rather than silently removing the named template.
-        let extra = format!("http://127.0.0.1/0/0/{MAX_PUBLIC_ONLY}.png");
-        assert!(record_public(&extra));
-        assert!(take_public_only_full());
-        assert_eq!(ceiling_for(&extra), crate::address::Reach::Public);
-        // Re-recording the same URL must not claim a change again.
-        assert!(!record_public(&extra));
+        assert!(take_public_only_spilled(), "spilling exact into Bloom must report once");
+        assert!(!take_public_only_spilled(), "spill notice fires only once");
+        allow_named("http://127.0.0.1/{z}/{x}/{y}.png");
+        // Overflowed concrete restriction must remain Public even after broader named template allowance.
+        assert_eq!(ceiling_for(concrete), crate::address::Reach::Public);
+        // Re-recording the overflowed concrete URL must be idempotent.
+        assert!(!record_public(concrete));
+        // Exceeding MAX_NAMED_LOCAL must report dropped named templates (1 prior + MAX_NAMED_LOCAL + 1 = 2 dropped).
+        for i in 0..=MAX_NAMED_LOCAL {
+            allow_named(&format!("http://127.0.0.1/t{i}/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert_eq!(take_named_templates_dropped(), 2);
+        assert_eq!(take_named_templates_dropped(), 0);
         *public_only().lock().unwrap() = PublicOnly::default();
     }
 
