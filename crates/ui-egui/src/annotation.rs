@@ -207,10 +207,11 @@ enum LayerFrameSource {
 
 /// The grid new shapes use without an image: the target layer's own when it is held in a
 /// projected system (#2032 C2f-6); the map's projected system when the layer is geographic; on a
-/// map in Web Mercator or longitude/latitude whose view spans at most 18° of longitude, the WGS 84
-/// UTM zone around the view's centre, so a typed width is ground metres, within about 0.1% inside
-/// the zone (#4906, #5048); else (no view, a wide view spanning more than 18° of longitude, or a
-/// view past UTM's 84° N and 80° S) Web Mercator grid metres.
+/// map in Web Mercator or longitude/latitude whose view spans at most
+/// [`MAX_UTM_VIEW_GROUND_SPAN_DEG`] east-west (`lon_span * cos(lat)`, about 2,000 km) and at most
+/// [`MAX_UTM_VIEW_LON_SPAN_DEG`] of longitude, the WGS 84 UTM zone around the view's centre, so a
+/// typed width is ground metres, within about 0.1% inside the zone (#4906, #5048); else (no view,
+/// a wider continental view, or a view past UTM's 84° N and 80° S) Web Mercator grid metres.
 fn layer_frame_source(app: &RustGisApp) -> (Frame, LayerFrameSource) {
     let Some(crs) = app.session.active_layer.and_then(|id| app.session.map().layer(id)).map(|l| l.dataset.coord_crs()) else {
         return (Frame::default(), LayerFrameSource::WebMercator);
@@ -238,17 +239,22 @@ fn layer_frame_source(app: &RustGisApp) -> (Frame, LayerFrameSource) {
     (Frame::default(), LayerFrameSource::WebMercator)
 }
 
-/// Maximum horizontal longitude span (degrees) for which the view's central WGS 84 UTM zone is
-/// chosen automatically on Web Mercator and geographic maps (#5048). Past 18° across, shapes near
-/// the view edge reach far enough from the central meridian that UTM scale distortion overtakes
-/// Web Mercator's at low latitudes.
-const MAX_UTM_VIEW_LON_SPAN_DEG: f64 = 18.0;
+/// Maximum east-west ground-equivalent angular span (degrees of longitude scaled by
+/// `cos(latitude)`, about 2,000 km across) for which the view's central WGS 84 UTM zone is chosen
+/// automatically on Web Mercator and geographic maps (#5048). UTM scale distortion grows as
+/// `(Δλ · cos φ)² / 2`, so scaling by `cos(latitude)` keeps edge distortion below about 2% at
+/// every latitude instead of pushing mid- and high-latitude regional views back to Web Mercator.
+const MAX_UTM_VIEW_GROUND_SPAN_DEG: f64 = 18.0;
+
+/// Maximum raw longitude span (degrees) for automatic view UTM selection (#5048), keeping view
+/// edges within ~33° of the central meridian even near UTM's 80° S / 84° N latitude limits.
+const MAX_UTM_VIEW_LON_SPAN_DEG: f64 = 60.0;
 
 /// The WGS 84 UTM zone around the centre of the view of a map in Web Mercator or
 /// longitude/latitude (the camera's centre, not the middle of the places the view shows, which
 /// spans every longitude once the view holds a pole); `None` on another map, with no view yet, on
-/// a view wider than [`MAX_UTM_VIEW_LON_SPAN_DEG`] of longitude, or with a centre past the
-/// latitudes UTM covers.
+/// a view wider than [`MAX_UTM_VIEW_GROUND_SPAN_DEG`] east-west (`lon_span * cos(lat)`) or
+/// [`MAX_UTM_VIEW_LON_SPAN_DEG`] of longitude, or with a centre past the latitudes UTM covers.
 fn view_utm_zone(app: &RustGisApp) -> Option<Crs> {
     let (w, h) = app.session.view_size;
     let map = app.session.map();
@@ -275,7 +281,12 @@ fn view_utm_zone(app: &RustGisApp) -> Option<Crs> {
     } else {
         f64::INFINITY
     };
-    if !lon_span.is_finite() || lon_span > MAX_UTM_VIEW_LON_SPAN_DEG {
+    let ground_span = lon_span * c.y.to_radians().cos();
+    if !lon_span.is_finite()
+        || !ground_span.is_finite()
+        || lon_span > MAX_UTM_VIEW_LON_SPAN_DEG
+        || ground_span > MAX_UTM_VIEW_GROUND_SPAN_DEG
+    {
         return None;
     }
     let zone = ((c.x + 180.0) / 6.0).floor().rem_euclid(60.0) as u32 + 1;
@@ -332,7 +343,7 @@ pub(crate) fn labeled_combo_box(ui: &mut egui::Ui, id: &str, label_text: &str, s
         let label = ui.label(label_text);
         egui::ComboBox::from_id_salt(id)
             .selected_text(selected)
-            .width(avail.max(MIN_COMBO_WIDTH))
+            .width(avail.max(0.0))
             .truncate()
             .show_ui(ui, add_contents)
             .response
@@ -341,7 +352,7 @@ pub(crate) fn labeled_combo_box(ui: &mut egui::Ui, id: &str, label_text: &str, s
     } else {
         ui.horizontal(|ui| {
             let label = ui.label(label_text);
-            let combo_w = ui.available_width().max(MIN_COMBO_WIDTH);
+            let combo_w = ui.available_width().max(0.0);
             egui::ComboBox::from_id_salt(id)
                 .selected_text(selected)
                 .width(combo_w)
@@ -838,11 +849,32 @@ mod tests {
             assert_eq!(layer_frame(&app), Frame::default());
             assert_eq!(layer_grid_name(&app), "Web Mercator grid metres");
         }
-        // Wide country/continental view (> 18° longitude span) falls back to Web Mercator so
-        // shapes far from the central meridian avoid excessive UTM scale distortion (#5048).
+        // Wide low-latitude continental view (> 18° ground-equivalent span) falls back to Web
+        // Mercator so shapes far from the central meridian avoid excessive UTM scale distortion (#5048).
         assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-65.0, -20.0, -35.0, 0.0)));
         assert_eq!(layer_frame(&app), Frame::default());
         assert_eq!(layer_grid_name(&app), "Web Mercator grid metres");
+
+        // Mid-latitude regional view (~18° extent, ~19.8° padded view at 30° N: > 18° raw
+        // longitude, but ground span ~17° <= 18°) keeps its central UTM zone rather than falling
+        // back to Web Mercator's ~15% distortion (#5048).
+        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-107.0, 27.0, -89.0, 33.0)));
+        assert_eq!(layer_frame(&app), Frame { epsg: 32614, ..Frame::default() });
+        assert_eq!(layer_grid_name(&app), "Ground metres (EPSG:32614, the UTM zone around the view)");
+
+        // High-latitude regional view (~24° wide at 60° N, ground span ~13° <= 18°) keeps UTM
+        // rather than falling back to Web Mercator's ~100% distortion.
+        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-9.0, 58.5, 15.0, 61.5)));
+        assert_eq!(layer_frame(&app), Frame { epsg: 32631, ..Frame::default() });
+
+        // High-latitude continental view (~45° wide at 60° N, ground span > 18°) falls back.
+        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-20.0, 58.0, 25.0, 62.0)));
+        assert_eq!(layer_frame(&app), Frame::default());
+
+        // Near-polar view exceeding the 60° raw longitude cap falls back even when ground span
+        // (lon_span * cos(80°)) is below 18°.
+        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-40.0, 79.5, 40.0, 80.5)));
+        assert_eq!(layer_frame(&app), Frame::default());
     }
 
     #[test]

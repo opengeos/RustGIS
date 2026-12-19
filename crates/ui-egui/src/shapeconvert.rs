@@ -977,7 +977,7 @@ mod overlap_tests {
         assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_some());
         assert!(h.state().conversion.form.as_ref().unwrap().error.is_none());
 
-        // Pan into another UTM zone while reviewing the completed preview.
+        // Move the view into another UTM zone while reviewing the completed preview.
         assert!(h.state_mut().session.zoom_to(&rustgis_engine::geom::Extent::new(-49.0, -20.80, -48.8, -20.70)));
         h.run();
         let form = h.state().conversion.form.as_ref().unwrap();
@@ -987,5 +987,57 @@ mod overlap_tests {
             Some("The construction grid changed. Preview the conversion again."),
             "clearing a completed preview on grid change must show a notice"
         );
+    }
+
+    #[test]
+    fn shape_conversion_grid_picker_notifies_on_proposal_and_clears_prior_error_without_one() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        let mut app = super::tests::app();
+        let raster = Raster::new(
+            "image",
+            16,
+            16,
+            vec![vec![1.; 256]],
+            GeoTransform { origin_x: 840., origin_y: -840., pixel_width: 20., pixel_height: -20. },
+            Crs::from_epsg(3857).unwrap(),
+            None,
+            ColorHint::Gray,
+            "UInt8",
+        )
+        .unwrap();
+        let bytes = geotiff::write(&raster, 0).unwrap();
+        let image =
+            app.session.map_mut().add_raster("Image pixels", rustgis_engine::map::RasterLayer::from_bytes(raster, "image.tif", bytes));
+        let mut h = super::tests::harness(app);
+
+        // Switching grids after a completed preview must clear the preview and show the notice.
+        h.get_by_label("Preview Conversion").click();
+        h.run();
+        assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_some());
+        h.get_by_label("Construction Grid").click();
+        h.run();
+        h.get_by_label("Image pixels").click();
+        h.run();
+        let form = h.state().conversion.form.as_ref().unwrap();
+        assert_eq!(form.image, Some(image));
+        assert!(form.proposal.is_none(), "switching grid must clear completed preview");
+        assert_eq!(
+            form.error.as_deref(),
+            Some("The construction grid changed. Preview the conversion again."),
+            "switching grid after a preview must show the stale-preview notice"
+        );
+
+        // Switching grids with no active proposal must clear any prior error message.
+        h.state_mut().conversion.form.as_mut().unwrap().error = Some("Earlier preview failed.".into());
+        h.run();
+        h.get_by_label("Construction Grid").click();
+        h.run();
+        h.get_by_label("Web Mercator grid metres").click();
+        h.run();
+        let form = h.state().conversion.form.as_ref().unwrap();
+        assert_eq!(form.image, None);
+        assert!(form.proposal.is_none());
+        assert_eq!(form.error, None, "switching grid with no proposal must clear prior errors");
     }
 }
