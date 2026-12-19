@@ -2429,6 +2429,13 @@ fn blend_over(dst: &mut tiny_skia::PixmapMut, src: &Pixmap, x: i64, y: i64) {
     }
 }
 
+/// How much of a view's size (its shorter side) one point is: what a streamed layer's drop shadow
+/// or glow reaching past the view is grown by ([`Map::sync_sources_reaching`]).
+fn reach_per_point(view: &View) -> f64 {
+    let side = view.width.min(view.height);
+    if side.is_finite() && side > 0.0 { 1.0 / side } else { 0.0 }
+}
+
 /// What a view shows in map units, for streamed layers in the map's own system to read by
 /// ([`Map::sync_sources_in`]); `None` on the globe.
 pub fn view_own(map: &Map, view: &View) -> Option<Extent> {
@@ -5503,7 +5510,14 @@ pub fn sync_view(map: &mut Map, view: &View) -> bool {
         }
     }
     let scale = map.ground_res_at(&view.camera) / rustgis_geom::PIXEL_M;
-    map.sync_sources_in(&view_lonlat(map, &view), view_own(map, &view).as_ref(), scale, false, &Env::default())
+    map.sync_sources_reaching(
+        &view_lonlat(map, &view),
+        view_own(map, &view).as_ref(),
+        scale,
+        reach_per_point(&view),
+        false,
+        &Env::default(),
+    )
 }
 
 /// The north-up view a turned flat `view` is drawn from: large enough to hold it.
@@ -5522,7 +5536,7 @@ fn sync_tilted(map: &mut Map, view: &View, bands: &[rustgis_map::camera::Band], 
     let mut pending = false;
     for b in bands {
         let scale = map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M;
-        pending |= map.sync_sources_in(&lonlat, own.as_ref(), scale, block, env);
+        pending |= map.sync_sources_reaching(&lonlat, own.as_ref(), scale, reach_per_point(view), block, env);
     }
     pending
 }
@@ -6045,7 +6059,14 @@ fn render_frame_attempt(
     let label_env = env.at_scale(Some(label_scale));
     let data_pending = match labels_to {
         Labels::Tilted(..) | Labels::Shared => false,
-        _ => map.sync_sources_in(&view_lonlat(map, view), view_own(map, view).as_ref(), scale, full_res_rasters, env),
+        _ => map.sync_sources_reaching(
+            &view_lonlat(map, view),
+            view_own(map, view).as_ref(),
+            scale,
+            reach_per_point(view),
+            full_res_rasters,
+            env,
+        ),
     };
     let globe = map.projection.is_globe().then(|| Globe::new(&view.camera, view.width, view.height));
     let (flat, key) = (map.flat(), map.projection.code());

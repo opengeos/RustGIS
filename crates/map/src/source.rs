@@ -3204,13 +3204,19 @@ impl SourceLayer {
     /// The extent to read for a view, or `None` when the window serves it. `own` is the view in
     /// map units with the map's projection, given when the map is in the source's own system: the
     /// window is then read and kept in map units too, its longitude/latitude extent the place of
-    /// that box there.
-    pub fn wanted_in(&self, view: &Extent, own: Option<(&Flat, Extent)>) -> Option<Wanted> {
-        let v = clamp_world(view);
+    /// that box there. `reach` is how far past the view the layer draws, as a fraction of the
+    /// view's size (0 for a layer drawing nothing past it): a drop shadow or glow casts onto the
+    /// view from features just past its edge (#4613), so the window is reused only while it
+    /// holds the view grown by it, and a new read is made for that grown view.
+    pub fn wanted_in(&self, view: &Extent, own: Option<(&Flat, Extent)>, reach: f64) -> Option<Wanted> {
+        let reach = if reach.is_finite() { reach.max(0.0) } else { 0.0 };
+        let v = clamp_world(&view.padded(reach, 0.0));
         if v.is_empty() {
             return None;
         }
-        let own = own.filter(|(_, o)| !o.is_empty() && [o.min_x, o.min_y, o.max_x, o.max_y].iter().all(|n| n.is_finite()));
+        let own = own
+            .map(|(flat, o)| (flat, o.padded(reach, 0.0)))
+            .filter(|(_, o)| !o.is_empty() && [o.min_x, o.min_y, o.max_x, o.max_y].iter().all(|n| n.is_finite()));
         // A view past the world (zoomed out) reads the world, as in longitude/latitude: clamped to
         // the world's box in map units, or read in longitude/latitude where the map can't place
         // the world (a system for an area).
@@ -3987,6 +3993,40 @@ mod tests {
     /// What a read that found a ring whose area is ambiguous counted.
     fn ambiguous() -> super::AmbiguousAreas {
         super::AmbiguousAreas { rings: 1, features: 1 }
+    }
+
+    /// A window read for a view is not reused by one panned so that what a shadow casts onto it
+    /// comes from past the window (#4613): the issue's table at a quarter of its size.
+    #[test]
+    fn a_window_is_not_reused_where_shadows_reach_past_it() {
+        use rustgis_geom::Extent;
+        let rows = |min_x: f64, max_x: f64| Extent::new(min_x, -5.0, max_x, 5.0);
+        let mut layer = super::SourceLayer::default();
+        // The first read for the view 0 to 30: the view padded by half its size either way.
+        let first = layer.wanted_in(&rows(0.0, 30.0), None, 0.0).expect("a first read");
+        assert_eq!(first.extent.min_x, -15.0);
+        assert_eq!(first.extent.max_x, 45.0);
+        layer.window = Some(super::Window {
+            extent: first.extent,
+            complete: true,
+            whole: false,
+            matched: 0,
+            kept: 0,
+            filtered: false,
+            narrowed: None,
+            own: None,
+        });
+        // Panned to 14.75 to 44.75: a shadow reaching 10 (a third of the view) comes from as far
+        // as 54.75, past the window's 45.
+        let panned = rows(14.75, 44.75);
+        assert!(layer.wanted_in(&panned, None, 0.0).is_none(), "without a shadow the window still serves it");
+        let again = layer.wanted_in(&panned, None, 10.0 / 30.0).expect("a shadow reads again");
+        assert!(again.extent.max_x >= 54.75, "the new read holds the features casting onto the view: {:?}", again.extent);
+        // A shadow that stays within the window keeps it.
+        assert!(layer.wanted_in(&panned, None, 0.005).is_none());
+        // A non-finite or negative reach is none.
+        assert!(layer.wanted_in(&panned, None, f64::NAN).is_none());
+        assert!(layer.wanted_in(&panned, None, -1.0).is_none());
     }
 
     fn a_window(west: f64) -> super::Window {
