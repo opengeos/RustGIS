@@ -584,7 +584,8 @@ fn simple_line(st: &LineStroke, s: &Symbol) -> Vec<(&'static str, String)> {
 /// A polygon's fills, bottom first, and its outline over them.
 fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) -> Vec<SymbolLayer> {
     let levels = layer.stroke_levels;
-    let hidden = layer.no_fill.is_some();
+    // (No Fill is in the fills themselves: the symbols' made transparent, or one transparent fill
+    // over them; a class given fills of its own since draws them. Written as they are.)
     let outlined = s.stroke.a() > 0 && s.stroke_width > 0.0;
     let outline = |props: &mut Vec<(&'static str, String)>| {
         props.push(("outline_color", color(s.stroke)));
@@ -594,8 +595,8 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
         props.push(("joinstyle", "bevel".into()));
     };
     // One colour: the symbol's fill and outline in one layer.
-    if fills.is_empty() || hidden {
-        let mut props = vec![("color", color(s.fill)), ("style", if hidden { "no" } else { "solid" }.into())];
+    if fills.is_empty() {
+        let mut props = vec![("color", color(s.fill)), ("style", if s.fill.a() == 0 { "no" } else { "solid" }.into())];
         outline(&mut props);
         let pass = if levels { layer.fill_outline_level.unwrap_or(0) } else { 0 };
         return vec![SymbolLayer { class: "SimpleFill", pass, props, inner: None }];
@@ -627,6 +628,11 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
                 ("LinePatternFill", props, Some(symbol_xml("line", &[line], 8)))
             }
             FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
+                // RustGIS draws a dot no smaller than a point (one of no size not at all).
+                if size > 0.0 && size < MIN_MARKER_SIZE {
+                    said.approximated(SMALLEST);
+                }
+                let size = if size > 0.0 { size.max(MIN_MARKER_SIZE) } else { size };
                 let dot = Symbol { fill: c, stroke: outline.unwrap_or(Rgba::TRANSPARENT), stroke_width: outline_width, size, marker };
                 let props = vec![
                     ("distance_x", mm(spacing[0])),

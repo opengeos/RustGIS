@@ -610,6 +610,60 @@ fn a_marks_offset_is_anchored_before_it_is_held() {
     assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
+/// Under No Fill (one transparent fill over every symbol), a class given its own fills since
+/// draws them: written so; a class without draws no fill. A dot smaller than a point is written
+/// at a point, as RustGIS draws it, and said.
+#[test]
+fn fills_under_no_fill_and_small_dots_are_written_as_drawn() {
+    let dots = |size: f32| FillLayer {
+        color: Some(Rgba::rgb(0, 0, 200)),
+        pattern: FillPattern::Dots {
+            marker: Marker::Circle,
+            size,
+            outline: None,
+            outline_width: 0.0,
+            spacing: [20.0, 20.0],
+            displacement: [0.0, 0.0],
+            offset: [0.0, 0.0],
+        },
+        ..FillLayer::default()
+    };
+    let a = Symbol::default_for(GeometryType::Polygon, 0);
+    let mut l = layer(GeometryType::Polygon);
+    l.no_fill = Some(crate::NoFill::Override);
+    l.fill_layers = vec![FillLayer { color: Some(Rgba::rgb(0, 0, 0).with_alpha(0)), ..FillLayer::default() }];
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), a), ("b".into(), a)],
+        other: a,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: [("b".to_string(), vec![dots(4.0)])].into(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: true,
+    };
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("PointPatternFill"), "class b's own dots: {}", written.text);
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+
+    let mut d = layer(GeometryType::Polygon);
+    d.fill_layers = vec![dots(0.5)];
+    let written = write_style(&d).unwrap();
+    assert!(codes(&written).iter().any(|(_, t)| t.starts_with("markers smaller than a point")), "{:?}", codes(&written));
+    let (back, _) = round_trip(&d);
+    let got: Vec<f32> =
+        back.fill_layers.iter().filter_map(|f| if let FillPattern::Dots { size, .. } = f.pattern { Some(size) } else { None }).collect();
+    assert!(got.len() == 1 && close(got[0], MIN_MARKER_SIZE), "{:?}", back.fill_layers);
+    d.fill_layers = vec![dots(2.0)];
+    assert!(write_style(&d).unwrap().notes.is_empty());
+}
+
 /// A size by field is kept, unused, on a point layer of a single symbol: nothing is lost, nothing
 /// said. On a line of a single symbol it sets the widths, which the style doesn't hold: said.
 #[test]
