@@ -166,3 +166,25 @@ fn a_jpeg_with_an_out_of_range_position_opens_as_a_scan_and_says_so() {
     assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
     assert!(s.map().layer_by_name("bad").is_some_and(|l| l.raster.is_some()) && s.map().layer_by_name("Photos").is_none());
 }
+
+/// #4857: a JPEG with no GPS position and a world file beside it keeps the route it had: a world file that can't place it
+/// (no `.prj`) leaves the photo out, named, rather than opening a scan that drops it unread; with a `.prj` it is placed.
+#[test]
+fn a_jpeg_without_a_position_and_with_a_world_file_keeps_its_route() {
+    let dir = Dir::new("jpeg-world-file");
+    let path = dir.0.join("map.jpg");
+    std::fs::write(&path, rustgis_data::photo::example(true, (0.0, "N"), (0.0, "E"))).unwrap();
+    std::fs::write(dir.0.join("map.jgw"), "0.001\n0\n0\n-0.001\n11.8\n43.5\n").unwrap();
+    let file = path.display().to_string();
+
+    let mut s = Session::new(Project::default());
+    let error = s.run("layer.addData", &json!({"path": file})).unwrap_err();
+    assert!(error.contains("1 photo left out") && error.contains("no GPS position"), "{error}");
+    assert!(s.map().layers.is_empty(), "not a scan that drops the world file");
+
+    std::fs::write(dir.0.join("map.prj"), rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::LonLat).unwrap()).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": file})).unwrap();
+    let raster = s.map().layers.last().and_then(|l| l.raster.as_ref()).expect("a raster");
+    assert!(raster.data.as_ref().is_some_and(|d| d.georeferenced), "placed by its world file");
+}

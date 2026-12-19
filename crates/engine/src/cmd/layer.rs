@@ -2396,11 +2396,12 @@ pub fn add_dataset(s: &mut Session, mut ds: rustgis_data::Dataset) -> u32 {
 /// The photo layer single photos join (added by Add Data, dropped or uploaded one at a time).
 pub(crate) const PHOTOS: &str = "Photos";
 
-/// A JPEG with no GPS position and no world file that places it: a picture to place, not a photo to map.
+/// A JPEG with no GPS position and no world file beside it: a picture to place, not a photo to map. One with a world
+/// file keeps the route it had, which reads the world file or names the photo left out.
 /// The decision for a path: a photo name, no world file, and [`rustgis_data::photo::file_lacks_position`].
 fn jpeg_without_position(path: &str) -> bool {
     rustgis_data::photo::is_photo_name(path)
-        && !rustgis_data::raster::world::places(Path::new(path))
+        && rustgis_data::raster::world::beside(Path::new(path)).is_none()
         && rustgis_data::photo::file_lacks_position(path)
 }
 
