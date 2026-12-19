@@ -221,8 +221,12 @@ pub fn search_with(query: &str, limit: usize, skills: &[Skill]) -> Result<Value,
     if words.is_empty() {
         return Err("query needs at least one word of two or more letters, e.g. \"label field\"".into());
     }
+    // A skill is searched with its name and description before its body, as a model that hasn't
+    // read it knows it by what it is for.
+    let skill_texts: Vec<String> = skills.iter().map(|sk| format!("{}: {}\n\n{}", sk.name, sk.description, sk.body)).collect();
     let pages = PAGES.iter().map(|pg| (pg.path.to_string(), pg.title(), pg.url(), pg.text));
-    let skills = skills.iter().map(|sk| (format!("{SKILLS}{}", sk.name), sk.name.as_str(), skill_url(sk), sk.body.as_str()));
+    let skills =
+        skills.iter().zip(&skill_texts).map(|(sk, text)| (format!("{SKILLS}{}", sk.name), sk.name.as_str(), skill_url(sk), text.as_str()));
     let mut hits: Vec<(usize, Value)> = Vec::new();
     for (path, title, page_url, text) in pages.chain(skills) {
         for (heading, body) in sections(text) {

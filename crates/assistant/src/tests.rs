@@ -1928,6 +1928,8 @@ fn search_commands_gives_full_help_for_ids() {
     twice.push(many[5]);
     let r = read(&mut s, json!({"ids": twice}));
     assert!(r["note"].as_str().is_some_and(|n| n.contains("other 1")), "{r}");
+    // A query of no usable word doesn't keep ids from being answered.
+    assert_eq!(read(&mut s, json!({"ids": ["layer.zoomTo"], "query": "a"}))["help"][0]["id"], "layer.zoomTo");
     // Internal plumbing isn't offered by id either.
     assert_eq!(read(&mut s, json!({"ids": ["gp.finish"]}))["unknown"], json!(["gp.finish"]));
     for bad in [json!({"ids": [1]}), json!({"ids": {"a": 1}}), json!({"ids": []}), json!({})] {
@@ -1978,6 +1980,9 @@ fn mcp_docs_tools_reach_the_enabled_skills() {
         let read: Value = serde_json::from_str(&text).unwrap();
         assert_eq!(read["markdown"].as_str(), Some(skill.body.trim()), "{}", skill.name);
     }
+    // A skill is found by its description too.
+    let (_, text) = call_tool(&server, &mut s, "search_docs", json!({"query": "spectral indices"}));
+    assert!(text.contains("skills/raster-analysis"), "{text}");
     // Off: not readable, not found.
     let off = mcp::Server { skills: crate::skills::built_in(), ..mcp::Server::default() };
     let (err, text) = call_tool(&off, &mut s, "read_doc", json!({"page": "skills/mine"}));

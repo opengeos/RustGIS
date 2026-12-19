@@ -1334,7 +1334,12 @@ fn search_commands(s: &Session, a: &Value) -> Result<Value, String> {
     let (ids, more) = help_ids(a)?;
     let mut out = serde_json::Map::new();
     if str_arg(a, "query").is_some_and(|q| !q.is_empty()) || ids.is_empty() {
-        let words = words(a).map_err(|e| format!("{e}, or ids to read commands' full help"))?;
+        let words = match words(a) {
+            Ok(words) => words,
+            // With ids to answer, a query of no usable word finds nothing rather than failing.
+            Err(_) if !ids.is_empty() => Vec::new(),
+            Err(e) => return Err(format!("{e}, or ids to read commands' full help")),
+        };
         let limit = limit_arg(a, 8, 40);
         let mut hits: Vec<(usize, &rustgis_engine::CommandSpec)> = s
             .registry
