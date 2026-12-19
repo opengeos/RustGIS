@@ -7884,21 +7884,14 @@ fn charge_retained_with<'a>(layers: impl IntoIterator<Item = &'a Dataset>, extra
     Ok(())
 }
 
-/// What a layer read whole keeps, for [`charge_retained`].
+/// What a layer read whole keeps, for [`charge_retained`]: each value as it is kept, so a number
+/// kept typed counts its 8 bytes.
 fn retained_cost(ds: &Dataset) -> usize {
     let fields = ds.fields.iter().fold(0usize, |sum, f| sum.saturating_add(std::mem::size_of::<Field>()).saturating_add(f.name.capacity()));
     ds.features.rows().fold(fields.saturating_mul(2), |sum, f| {
         let coords = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(std::mem::size_of::<crate::Coord>()));
-        let width = f.values().len();
-        let row = (0..width).filter_map(|i| f.stored_value(i)).fold(
-            std::mem::size_of::<crate::Feature>().saturating_add(coords).saturating_add(width.saturating_mul(std::mem::size_of::<Value>())),
-            |row, value| {
-                row.saturating_add(match value {
-                    Value::Text(s) => s.capacity(),
-                    _ => 0,
-                })
-            },
-        );
+        let row = (0..f.values().len())
+            .fold(std::mem::size_of::<crate::Feature>().saturating_add(coords), |row, i| row.saturating_add(f.kept_bytes(i)));
         sum.saturating_add(row.saturating_mul(2))
     })
 }
@@ -15094,6 +15087,19 @@ mod tests {
         let allowance = retained_cost(&rows_only) + 1024;
         let e = read_zip_budget("books.zip", &zip, None, &mut { allowance }).unwrap_err().to_string();
         assert!(e.contains("a.xlsx") && e.contains("memory budget"), "{e}");
+    }
+
+    /// A layer's numbers kept typed count 8 bytes each against a zip's allowance, not a value's 24.
+    #[test]
+    fn retained_cost_counts_numbers_as_they_are_kept() {
+        let n = crate::columns::PART;
+        let fields = vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Double)];
+        let mut ds = Dataset::new("n", GeometryType::None, fields.clone());
+        ds.features = crate::Features::from(
+            (0..n).map(|i| crate::Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64), Value::Float(i as f64)])).collect::<Vec<_>>(),
+        );
+        let schema = fields.iter().map(|f| size_of::<Field>() + f.name.capacity()).sum::<usize>() * 2;
+        assert_eq!(retained_cost(&ds), schema + n * (size_of::<crate::Feature>() + 2 * size_of::<i64>()) * 2);
     }
 
     /// A zipped workbook of several sheets names the member and says how to pick another sheet
