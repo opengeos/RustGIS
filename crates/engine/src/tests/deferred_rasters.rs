@@ -1402,3 +1402,27 @@ fn reloading_a_pending_raster_via_relinked_records_reason_in_open_log() {
     release.send(()).unwrap();
     frames_until_landed(&mut s);
 }
+
+/// A synchronous command (e.g. `layer.addData`) reading the same file while a project open's
+/// deferred read is still pending must not suppress the open's own landed fingerprint (#4872).
+#[test]
+fn sync_command_on_same_file_during_pending_open_keeps_open_input() {
+    let dir = dir("log-sync-same-file-during-pending-open");
+    let (path, tif) = saved_project(&dir);
+    let mut s = window();
+    let release = open_held(&mut s, &path);
+    assert!(s.open_read_seen.is_empty(), "an open within the 100-item limit holds no evicted-input set");
+    s.run("layer.addData", &json!({"path": tif})).unwrap();
+    assert!(s.open_read_seen.is_empty(), "a later command during a pending open must not seed open_read_seen");
+    release.send(()).unwrap();
+    frames_until_all_landed(&mut s);
+    let open = s.log.entries().filter(|e| e.command == "project.open").last().unwrap();
+    let named = logged_dem(&s);
+    assert_eq!(open.inputs_omitted, 0);
+    assert!(
+        named.iter().any(|i| i.incomplete.is_none() && i.size.is_some()),
+        "open entry must still record the landed raster's fingerprint: {named:?}"
+    );
+    assert!(named.iter().all(|i| i.incomplete.is_none()), "open mark must clear once landed: {named:?}");
+    assert!(s.open_read_seen.is_empty());
+}
