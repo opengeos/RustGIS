@@ -9629,6 +9629,8 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     if tint {
                         p["ramp"] = json!("Terrain");
                         p["grey"] = json!(false);
+                        // A ramp colors the relief as tones do: it takes over.
+                        p["tones"] = Value::Null;
                     } else {
                         p["grey"] = json!(true);
                     }
@@ -10102,7 +10104,13 @@ fn coloured_light(
         .changed()
     {
         let (sun, shadow) = if on { (json!("#FFFBF3"), json!("#95A7BB")) } else { (Value::Null, Value::Null) };
-        send(app, &[("sunColor", sun), ("shadowColor", shadow)]);
+        // A light color colors the relief as tones do: turned on, it takes over.
+        let tones = Value::Null;
+        if on {
+            send(app, &[("sunColor", sun), ("shadowColor", shadow), ("tones", tones)]);
+        } else {
+            send(app, &[("sunColor", sun), ("shadowColor", shadow)]);
+        }
     }
     if !on {
         return;

@@ -4341,8 +4341,10 @@ fn shaded_relief_keeps_its_tones() {
     relief(&mut s, json!({})).unwrap();
     assert_eq!(state(&s), (None, true), "no tones, the Terrain ramp");
     assert_eq!(saved_tones(&mut s), Some(false), "none saves nothing new");
-    // Tones make the relief grey without asking for it, and take the colours as given.
+    // Tones make the relief grey without asking for it, replacing the layer's ramp, which is said.
+    let mark = s.notices.len();
     relief(&mut s, json!({"tones": {"shadow": "#2B2B6B", "flat": "#E8E0D0"}})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("color ramp was replaced by tones")), "{:?}", &s.notices[mark..]);
     let (tones, ramp) = state(&s);
     let tones = tones.unwrap();
     assert!(!ramp, "a relief with tones has no ramp");
@@ -4672,6 +4674,11 @@ fn a_relief_preset_keeps_the_tones() {
     // A built-in preset says nothing of them: the layer's go back to none.
     s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
     assert_eq!(tones(&s).0, None);
+    // A saved preset with tones colors is saved over again, and removed, without a newer-version error.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#E8E0D0"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"remove": "Dusk"})).unwrap();
     // A recorded preset step's settings give them the same way.
     s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
     s.run("raster.reliefPreset", &json!({"preset": "Mine", "settings": {"tones": {"highlight": "#FFF2CC"}}})).unwrap();

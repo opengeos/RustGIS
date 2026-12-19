@@ -142,7 +142,12 @@ fn foreign_keys(settings: Option<&Value>) -> Vec<String> {
                 .filter(|(ik, iv)| match d.iter().find(|(dk, _)| dk == ik) {
                     // A known key holding a value of another kind than its default's (a number,
                     // or a colour's text) is one this version can't read either.
-                    Some((_, dv)) => !iv.is_null() && (dv.is_number() != iv.is_number() || dv.is_string() != iv.is_string()),
+                    // The tones' defaults are null, and a tone's colour is text.
+                    Some((_, dv)) => {
+                        !iv.is_null()
+                            && !(k == "tones" && iv.is_string())
+                            && (dv.is_number() != iv.is_number() || dv.is_string() != iv.is_string())
+                    }
                     None => true,
                 })
                 .map(|(ik, _)| format!("{k}.{ik}"))

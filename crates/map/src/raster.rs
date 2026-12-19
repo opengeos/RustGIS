@@ -4583,7 +4583,7 @@ impl<'a> Colorizer<'a> {
                 let base = *self.palette.get(idx)?;
                 if class_colors.is_empty() { base } else { self.style.renderer.colormap_color(idx, Rgba(base)).0 }
             }
-            RasterRenderer::ShadedRelief { ramp, rock: steep, altitude, ambient: setting, balanced, aerial, tones, .. } => {
+            RasterRenderer::ShadedRelief { ramp, rock: steep, azimuth, altitude, ambient: setting, balanced, aerial, tones, .. } => {
                 let h = hillshade.unwrap_or(180) as f64 / 255.0;
                 let base = if let Some(ramp) = ramp { self.ramp_color(ramp, v0)? } else { [255, 255, 255, 255] };
                 // Steep ground first takes on the rock colour; the light then shades either.
@@ -4617,13 +4617,20 @@ impl<'a> Colorizer<'a> {
                 // white by it. Flat ground's light is that of an open sky (no cell's own sky, no
                 // fill light), so flat ground in the open is exactly the flat tone.
                 if let (Some(tones), None) = (tones, ramp) {
+                    // Flat ground's shade is the hillshade's own (cos of the zenith), which can
+                    // round a step from `flat` (sin of the altitude) at 30°: that shade is lit as
+                    // `flat` is, so flat ground is exactly the flat tone at any altitude.
+                    let flat_shade = hillshade_of_flat_ground(*azimuth, *altitude);
+                    let lit = if hillshade == Some(flat_shade) { light(flat / 255.0) } else { lit };
                     let lit = if k > 0.0 && pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
                     let flat_light = if *balanced && flat > 0.0 {
                         (share + (1.0 - share) * 1.0).min(BALANCED_MAX)
                     } else {
                         share + (1.0 - share) * (flat / 255.0)
                     };
-                    let max_light = if *balanced && flat > 0.0 { BALANCED_MAX } else { 1.0 };
+                    // The brightest light an open sky and a full hillshade give, which is less
+                    // than the balanced light's cap when the sun is high.
+                    let max_light = if *balanced && flat > 0.0 { (share + (1.0 - share) * 255.0 / flat).min(BALANCED_MAX) } else { 1.0 };
                     let c = tones.colour(lit + f, flat_light, max_light);
                     // Steep ground takes on the rock colour by its share, as it does the ramp's.
                     let c = match (steep, rock) {
@@ -4796,6 +4803,11 @@ fn horn(z: &[f64; 9], cell_x: f64, cell_y: f64) -> (f64, f64) {
     let dzdx = ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / (8.0 * cell_x.max(1e-9));
     let dzdy = ((g + 2.0 * h + i) - (a + 2.0 * b + c)) / (8.0 * cell_y.max(1e-9));
     (dzdx, dzdy)
+}
+
+/// The hillshade of flat ground for a sun at `azimuth` and `altitude`, as `hillshade` rounds it.
+fn hillshade_of_flat_ground(azimuth: f64, altitude: f64) -> u8 {
+    hillshade(&[0.0; 9], 1.0, 1.0, azimuth, altitude, 1.0)
 }
 
 /// Hillshade (0–255) from a 3×3 window of elevations (row by row), Horn's method.
@@ -7485,6 +7497,42 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Flat ground is the flat tone at every whole altitude, as the hillshade itself rounds its
+    /// shade: at 30° that is a step from the sine's, which once drew it toward the highlight.
+    #[test]
+    fn flat_ground_is_the_flat_tone_at_every_whole_altitude() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x10, 0x10, 0x40)),
+            flat: Some(Rgba::rgb(0x20, 0x20, 0x20)),
+            highlight: Some(Rgba::rgb(0xFF, 0xFF, 0xFF)),
+        };
+        for altitude in 0..=90 {
+            for balanced in [false, true] {
+                let altitude = f64::from(altitude);
+                let (r, style) = toned_relief(altitude, None, balanced, tones);
+                let colorizer = Colorizer::new(&style, &r, None);
+                let shade = hillshade_of_flat_ground(315.0, altitude);
+                let c = colorizer.color_lit(&[50.0], Some(shade), Some(255), None, None).unwrap();
+                assert_eq!(c, [0x20, 0x20, 0x20, 255], "altitude {altitude}, balanced {balanced}");
+            }
+        }
+    }
+
+    /// The brightest slope draws the highlight tone in full, also when a high sun and Balanced
+    /// light give less than the balanced light's cap.
+    #[test]
+    fn the_brightest_slope_draws_the_whole_highlight_under_a_high_balanced_sun() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x10, 0x10, 0x40)),
+            flat: Some(Rgba::rgb(0x80, 0x80, 0x80)),
+            highlight: Some(Rgba::rgb(0xFF, 0xF0, 0xC0)),
+        };
+        let (r, style) = toned_relief(70.0, None, true, tones);
+        let colorizer = Colorizer::new(&style, &r, None);
+        let c = colorizer.color_lit(&[50.0], Some(255), Some(255), None, None).unwrap();
+        assert_eq!(c, [0xFF, 0xF0, 0xC0, 255]);
     }
 
     /// With no ambient light, a slope turned from the sun draws the shadow and the brightest slope

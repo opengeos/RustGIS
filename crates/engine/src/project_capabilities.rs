@@ -795,7 +795,9 @@ fn command_sets_tones(id: &str, params: &Value) -> bool {
     let tones = |p: &Value| crate::cmd::raster::relief_tones(p, None).is_ok_and(|t| t.is_some());
     match id {
         "raster.symbology" => crate::cmd::raster::symbology_is_relief(params) && tones(params),
-        "raster.reliefPreset" => params.get("settings").is_some_and(tones),
+        // A preset passes over a tone's key this version doesn't know and applies the rest, so
+        // any object of tones asks for them, as the preset reads it.
+        "raster.reliefPreset" => params.get("settings").and_then(|s| s.get("tones")).is_some_and(Value::is_object),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_tones)),
         _ => false,
     }
@@ -5626,6 +5628,12 @@ mod tests {
             (&[], "raster.symbology", json!({"type": "shadedRelief", "tones": false})),
             (&[], "raster.symbology", json!({"type": "shadedRelief", "tones": {"flat": "blue"}})),
             (&[], "raster.symbology", json!({"type": "stretch", "tones": {"flat": "#E8E0D0"}})),
+            // A preset passes over a tone's key it doesn't know and applies the rest: it asks for tones.
+            (
+                &["shaded-relief-tones", "raster-relief-preset"],
+                "raster.reliefPreset",
+                json!({"preset": "Mine", "settings": {"tones": {"flat": "#E8E0D0", "future": true}}}),
+            ),
             (
                 &["shaded-relief-tones", "raster-relief-preset"],
                 "raster.reliefPreset",

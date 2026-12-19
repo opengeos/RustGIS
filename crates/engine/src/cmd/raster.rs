@@ -2524,6 +2524,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     let was_texture = relief_texture(s, id);
     // Hand-set class labels and colours dropped as the classes, the ramp or the renderer change.
     let mut dropped = 0usize;
+    let mut ramp_replaced = false;
     with(s, p, |rl, r| {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
         let bi = bnd.unwrap_or(cur_band).min(r.band_count().saturating_sub(1));
@@ -2692,6 +2693,12 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                     Some(_) => relief_light_color(p, "shadowColor")?,
                 };
                 let tones = relief_tones(p, cur_tones)?;
+                // Tones replace the layer's own ramp, which `"tones": null` doesn't bring back:
+                // said, as `layer.ramp` says its tones are removed.
+                if tones.is_some() && cur_tones.is_none() && matches!(rl.style.renderer, RasterRenderer::ShadedRelief { ramp: Some(_), .. })
+                {
+                    ramp_replaced = true;
+                }
                 if tones.is_some() {
                     if p.get("ramp").is_some_and(|v| !v.is_null()) {
                         return Err(
@@ -2781,6 +2788,9 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     })?;
     let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
     say_dropped_class_style(s, &layer, dropped);
+    if ramp_replaced {
+        s.notify(format!("{layer}: its Shaded Relief's color ramp was replaced by tones"), false);
+    }
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.
     if method == ClassMethod::Manual
         && kind == "classify"
