@@ -1328,6 +1328,8 @@ struct PreparedFeatureDownload {
     url: String,
     downloaded: Downloaded,
     drawing: Drawing,
+    /// The area captured when the download was prepared (`bbox: "view"` is read then).
+    area: Option<[f64; 4]>,
 }
 
 /// Prepared `service.add` work: discovery plus any pre-fetched feature layer payload, with its
@@ -1373,6 +1375,7 @@ pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::r
     url_of(&p)?;
     let want = ps(&p, "layer").map(str::trim).filter(|l| !l.is_empty()).ok_or("layer is required")?.to_string();
     let area = features_area(s, &p)?;
+    let leaving = leaves_waits(s);
     let session_anonymous = s.web_logins.is_anonymous();
     Ok(Some(super::reads::ahead("Add Service Layer", "service.add".into(), move || {
         let mut copy = Session::new(crate::Project::default());
@@ -1382,7 +1385,8 @@ pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::r
         let guard = copy.guarded("Add Service Layer", false, |tmp| {
             let explicit_map = ps(&p, "tiles").filter(|_| want == "map").map(|t| (t, ps(&p, "source_url")));
             discovery = discover(tmp, &p, false, explicit_map);
-            if let Ok(found) = &discovery
+            if !leaving
+                && let Ok(found) = &discovery
                 && let Some((layer, source)) = find_discovered_layer(found, &p, &want)
                 && let Offer::Features { url: items } = &layer.offer
             {
@@ -1410,7 +1414,7 @@ pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::r
                         let name = ps(&p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(&layer.title).to_string();
                         features = Some(
                             fetch_service_layer(tmp, &name, from, source.public, anonymous)
-                                .map(|(url, downloaded, drawing)| PreparedFeatureDownload { url, downloaded, drawing })
+                                .map(|(url, downloaded, drawing)| PreparedFeatureDownload { url, downloaded, drawing, area })
                                 .map_err(|e| slow_whole_layer(e, given, where_hint)),
                         );
                     }
@@ -1954,6 +1958,14 @@ fn add_discovered(
             // An ArcGIS layer read whole and too slow is pointed to `"where"` too.
             let where_hint = where_clause.is_none() && rustgis_data::ogc::features_where(items.as_str(), "1=1").is_some();
             let items = filtered.as_deref().unwrap_or(items.as_str());
+            #[cfg(not(target_arch = "wasm32"))]
+            let prefetched = (!leaving).then_some(prefetched_features).flatten().transpose()?;
+            #[cfg(not(target_arch = "wasm32"))]
+            let area = match &prefetched {
+                Some(done) => done.area,
+                None => features_area(s, p)?,
+            };
+            #[cfg(target_arch = "wasm32")]
             let area = features_area(s, p)?;
             let asked = area.and_then(|a| rustgis_data::ogc::features_in_area(items, a));
             #[cfg(target_arch = "wasm32")]
@@ -1999,8 +2011,7 @@ fn add_discovered(
                             return Ok(r);
                         }
                         r
-                    } else if let Some(prefetched) = prefetched_features {
-                        let PreparedFeatureDownload { url: resolved_url, downloaded, drawing } = prefetched?;
+                    } else if let Some(PreparedFeatureDownload { url: resolved_url, downloaded, drawing, .. }) = prefetched {
                         let file = |_: &[u8]| Ok(format!("{name}.geojson"));
                         install_service_layer(
                             s,

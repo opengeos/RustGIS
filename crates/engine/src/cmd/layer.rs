@@ -2429,8 +2429,20 @@ fn install_photos(
     if ds.features.is_empty() {
         return Err(report.messages.first().map(|m| m.text.clone()).unwrap_or_else(|| "no photo with a GPS position".into()));
     }
-    // The reader took no more than there is room for; `take` keeps that so if it ever changes.
+    // The reader took no more than there was room for at prepare time; if another landing filled
+    // the layer in the meantime, report every dropped photo with a counted loss notice.
     let added = ds.features.len().min(room);
+    let dropped_over = ds.features.len().saturating_sub(added);
+    if dropped_over > 0 {
+        s.notify_counted(
+            Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+            "photo layer is full; {n} photo(s) were left out",
+            u32::try_from(dropped_over).unwrap_or(u32::MAX),
+        );
+        if added == 0 {
+            return Err(format!("a photo layer holds up to {} photos; none could be added", photo::MAX_PHOTOS));
+        }
+    }
     let own = ds.features.rows().take(added).filter_map(|f| f.geometry()).fold(rustgis_geom::Extent::EMPTY, |e, g| e.union(&g.extent()));
     let extent = ds.extent_to_lonlat(&own);
     let id = match existing {
@@ -2462,7 +2474,7 @@ fn install_photos(
         }
         None => add_dataset(s, ds),
     };
-    let mut out = json!({"layer": id, "photos": added, "skipped": report.skipped});
+    let mut out = json!({"layer": id, "photos": added, "skipped": report.skipped + dropped_over});
     // Framed on the photos this added, `zoomed` says whether the view moved to them.
     if zoom.unwrap_or(empty_before) {
         out["zoomed"] = json!(s.zoom_to(&extent));
@@ -2576,9 +2588,9 @@ fn add_photos(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let prepared = super::reads::take::<PhotosAhead>(s, PHOTOS_KEY);
+        let prepared = super::reads::take::<Result<PhotosAhead, String>>(s, PHOTOS_KEY);
         let ahead = match prepared {
-            Some(ahead) => ahead,
+            Some(res) => res?,
             None => {
                 let (name, paths, folder) = photo_inputs(p);
                 let existing = s.map().layers.iter().find(|l| l.name == name && photo::is_photo_layer(&l.dataset)).map(|l| l.id);
@@ -14431,5 +14443,61 @@ mod geodatabase_tests {
         let after_dirty =
             vec![(std::ffi::OsString::from("wal_sites.gpkg"), 4096, None), (std::ffi::OsString::from("wal_sites.gpkg-wal"), 4152, None)];
         assert!(super::gpkg_read_stamp(Some(before), Some(after_dirty)).is_none());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn add_photos_uses_prepared_result_and_reports_landing_cap_loss() {
+        use rustgis_analysis::control::Control;
+        use rustgis_data::{loss::LossCode, photo};
+
+        let dir = std::env::temp_dir().join(format!("rustgis-add-photos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("a.jpg");
+        let p2 = dir.join("b.jpg");
+        std::fs::write(&p1, photo::example(true, (35.96, "N"), (83.92, "W"))).unwrap();
+        std::fs::write(&p2, photo::example(true, (35.97, "N"), (83.93, "W"))).unwrap();
+
+        let mut s = crate::Session::new(crate::Project::default());
+        let params = serde_json::json!({"paths": [p1.display().to_string()], "name": "Trip"});
+        let ahead = super::super::reads::read_ahead(&mut s, "layer.addPhotos", &params).unwrap();
+        let done = ahead.run(&Control::new()).unwrap();
+        // Removing the file before landing proves landing consumes the prepared result rather than
+        // re-reading from disk on the UI thread.
+        std::fs::remove_file(&p1).unwrap();
+        let mark = s.notice_mark();
+        let out = super::super::reads::read_land(&mut s, done).unwrap();
+        assert_eq!(out["photos"], 1);
+        assert!(
+            s.notices_since(mark).iter().all(|n| n.loss.is_none()),
+            "clean add must not emit a loss notice: {:?}",
+            s.notices_since(mark)
+        );
+
+        // Two prepared reads against the same layer whose combined total exceeds MAX_PHOTOS must
+        // report the landing-time drop with DroppedOverLimit.
+        std::fs::write(&p1, photo::example(true, (35.96, "N"), (83.92, "W"))).unwrap();
+        let both = serde_json::json!({"paths": [p1.display().to_string(), p2.display().to_string()], "name": "Trip"});
+        let ahead2 = super::super::reads::read_ahead(&mut s, "layer.addPhotos", &both).unwrap();
+        let done2 = ahead2.run(&Control::new()).unwrap();
+        // Fill the layer to MAX_PHOTOS - 1 before landing the second prepared read.
+        let id = s.map().layers[0].id;
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let template = l.dataset.features.row(0).unwrap().to_feature();
+        while l.dataset.features.len() < photo::MAX_PHOTOS - 1 {
+            let (_, geom, attrs) = template.clone().into_parts();
+            l.dataset.push(geom, attrs);
+        }
+        let mark2 = s.notice_mark();
+        let out2 = super::super::reads::read_land(&mut s, done2).unwrap();
+        assert_eq!(out2["photos"], 1);
+        assert_eq!(out2["skipped"], 1);
+        assert!(
+            s.notices_since(mark2).iter().any(|n| n.loss == Some(LossCode::DroppedOverLimit) && n.text.contains("1 photo")),
+            "expected DroppedOverLimit(1), got {:?}",
+            s.notices_since(mark2)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
