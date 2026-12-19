@@ -329,10 +329,17 @@ fn draws(g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer
     match g {
         // A point's marks are drawn in place of its marker.
         GeometryType::Point if !strokes.is_empty() => strokes.iter().any(|st| mark_draws(s, st)),
+        GeometryType::Point => point_draws(s),
         GeometryType::Polyline => s.draws(g) || !strokes.is_empty(),
         GeometryType::Polygon => s.draws(g) || !fills.is_empty(),
         _ => s.draws(g),
     }
+}
+
+/// Whether a point's own marker puts ink down: as [`Symbol::draws`], at the point RustGIS draws a
+/// marker of no size at.
+fn point_draws(s: &Symbol) -> bool {
+    Symbol { size: s.size.max(MIN_MARKER_SIZE), ..*s }.draws(GeometryType::Point)
 }
 
 /// Whether a point's mark `st` (of symbol `s`) puts ink down, as `point_marks` draws it: its
@@ -344,6 +351,8 @@ fn mark_draws(s: &Symbol, st: &LineStroke) -> bool {
     match m.mark {
         // (A hash mark's line is drawn at least half a pixel wide.)
         LineMark::Hash => fill.a() > 0,
+        // An image shows whatever its colours (one that didn't decode is a circle of them).
+        LineMark::Marker(Marker::Picture(p)) if !p.is_default() => true,
         LineMark::Marker(_) => fill.a() > 0 || m.outline.is_some_and(|c| c.a() > 0 && width > 0.0),
     }
 }
@@ -417,12 +426,9 @@ const SMALLEST: &str = "markers smaller than a point, written at a point, as Rus
 /// the marker, as RustGIS draws them. Marks with no marker draw nothing (written as a marker of no
 /// ink, as RustGIS draws such a point); hash marks are said.
 fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said) -> Vec<SymbolLayer> {
-    // RustGIS draws a marker no smaller than a point (and a point of no size not at all).
+    // RustGIS draws a marker no smaller than a point (one of no size too).
     if marks.is_empty() {
-        if s.size <= 0.0 {
-            return vec![marker_layer(&Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..*s }, said)];
-        }
-        if s.size < MIN_MARKER_SIZE && s.draws(GeometryType::Point) {
+        if s.size < MIN_MARKER_SIZE && point_draws(s) {
             said.approximated(SMALLEST);
         }
         return vec![marker_layer(&Symbol { size: s.size.max(MIN_MARKER_SIZE), ..*s }, said)];
@@ -499,8 +505,12 @@ fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
                 Marker::Triangle => "triangle",
                 Marker::Diamond => "diamond",
                 Marker::Star => "star",
-                Marker::Picture(_) => {
+                Marker::Picture(p) => {
                     said.approximated("its image markers, written as circles (a QGIS style written by RustGIS doesn't hold images yet)");
+                    let ink = s.fill.a() > 0 || (s.stroke.a() > 0 && s.stroke_width > 0.0);
+                    if !p.is_default() && !ink {
+                        said.approximated("image markers of no colour of their own, written as circles that draw nothing");
+                    }
                     "circle"
                 }
                 _ => "circle",

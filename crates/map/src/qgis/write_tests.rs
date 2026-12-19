@@ -573,6 +573,43 @@ fn marks_are_written_as_drawn() {
     assert!(close(along[0], 2000.0) && close(sizes[1], MIN_MARKER_SIZE), "{along:?} {sizes:?}");
 }
 
+/// A point of no size in a colour is drawn at a point by RustGIS: written so, and said.
+#[test]
+fn a_point_of_no_size_is_written_as_drawn() {
+    let mut p = layer(GeometryType::Point);
+    p.renderer = Renderer::Single(Symbol { size: 0.0, ..Symbol::default_for(GeometryType::Point, 0) });
+    let written = write_style(&p).unwrap();
+    assert!(codes(&written).iter().any(|(_, t)| t.starts_with("markers smaller than a point")), "{:?}", codes(&written));
+    let (back, _) = round_trip(&p);
+    let Renderer::Single(s) = &back.renderer else { panic!("{:?}", back.renderer) };
+    assert!(close(s.size, MIN_MARKER_SIZE) && s.draws(GeometryType::Point), "{s:?}");
+}
+
+/// A mark's offset is anchored before it is held to the farthest a mark goes: 110 px down, of a
+/// 40 px mark anchored at its bottom, is 90 px from the point.
+#[test]
+fn a_marks_offset_is_anchored_before_it_is_held() {
+    let layer_xml = |extra: &str| {
+        format!(
+            r#"<layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" type="QString" value="circle"/><Option name="color" type="QString" value="200,0,0,255"/><Option name="size" type="QString" value="40"/><Option name="size_unit" type="QString" value="Pixel"/>{extra}</Option></layer>"#
+        )
+    };
+    let qml = format!(
+        r#"<qgis version="3.40.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        layer_xml(""),
+        layer_xml(
+            r#"<Option name="offset" type="QString" value="0,110"/><Option name="offset_unit" type="QString" value="Pixel"/><Option name="vertical_anchor_point" type="QString" value="2"/>"#
+        )
+    );
+    let mut report = Report::default();
+    let style = super::read_style(&qml, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+    let mut back = layer(GeometryType::Point);
+    style.apply(&mut back);
+    let across: Vec<f32> = back.line_strokes.iter().map(|st| st.offset).collect();
+    assert!(across.iter().any(|y| close(*y, 90.0)), "{across:?} {:?}", report.notes);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+}
+
 /// A size by field is kept, unused, on a point layer of a single symbol: nothing is lost, nothing
 /// said. On a line of a single symbol it sets the widths, which the style doesn't hold: said.
 #[test]

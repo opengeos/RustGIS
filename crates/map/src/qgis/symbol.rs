@@ -1726,32 +1726,32 @@ fn point_offset(
     let parse = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
     let (x, y) = prop(p, "offset").and_then(|o| o.split_once(',')).map_or((0.0, 0.0), |(x, y)| (parse(x), parse(y)));
     let unit = prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT));
-    // As far as a mark may be put: along (x) as a marker line's offset, across (y) as a stroke's.
+    let (mut x, mut y) = if x == 0.0 && y == 0.0 {
+        (0.0, 0.0)
+    } else {
+        (super::in_points(x, unit, reference, layer, report), super::in_points(y, unit, reference, layer, report))
+    };
+    match prop(p, "horizontal_anchor_point").map(str::trim) {
+        Some("0") => x += f64::from(width) / 2.0,
+        Some("2") => x -= f64::from(width) / 2.0,
+        _ => {}
+    }
+    match prop(p, "vertical_anchor_point").map(str::trim) {
+        Some("0") => y += f64::from(height) / 2.0,
+        Some("2") => y -= f64::from(height) / 2.0,
+        Some("3") => report.approximated(layer, "markers anchored at their baseline, drawn centred"),
+        _ => {}
+    }
+    // As far as a mark may be put, once anchored: along (x) as a marker line's offset, across (y)
+    // as a stroke's.
     let mut within = |v: f64, most: f32| {
-        let pt = super::in_points(v, unit, reference, layer, report);
-        let kept = if pt.is_finite() { (pt as f32).clamp(-most, most) } else { 0.0 };
-        if !pt.is_finite() || (f64::from(kept) - pt).abs() > 1e-3 {
+        let kept = if v.is_finite() { (v as f32).clamp(-most, most) } else { 0.0 };
+        if !v.is_finite() || (f64::from(kept) - v).abs() > 1e-3 {
             report.approximated(layer, "markers' offsets past the farthest RustGIS puts a mark, drawn at it");
         }
         kept
     };
-    let (mut x, mut y) = if x == 0.0 && y == 0.0 {
-        (0.0, 0.0)
-    } else {
-        (within(x, crate::symbology::MAX_MARKER_INTERVAL), within(y, crate::symbology::MAX_STROKE_OFFSET))
-    };
-    match prop(p, "horizontal_anchor_point").map(str::trim) {
-        Some("0") => x += width / 2.0,
-        Some("2") => x -= width / 2.0,
-        _ => {}
-    }
-    match prop(p, "vertical_anchor_point").map(str::trim) {
-        Some("0") => y += height / 2.0,
-        Some("2") => y -= height / 2.0,
-        Some("3") => report.approximated(layer, "markers anchored at their baseline, drawn centred"),
-        _ => {}
-    }
-    (x, y)
+    (within(x, crate::symbology::MAX_MARKER_INTERVAL), within(y, crate::symbology::MAX_STROKE_OFFSET))
 }
 
 /// Whether `node`'s image path (`name`) is set by a field or an expression.
