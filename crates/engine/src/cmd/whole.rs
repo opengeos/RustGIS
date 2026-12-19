@@ -215,6 +215,7 @@ pub(super) fn direct_file_places(path: &std::path::Path) -> Option<Vec<std::path
     match by_extension(&ext)?.linked_files {
         LinkedFiles::Single => Some(vec![path.to_path_buf()]),
         LinkedFiles::GeoPackage => Some(super::gpkg::file_places(path)),
+        LinkedFiles::Shapefile => Some(rustgis_data::formats::shapefile_files(path)),
         LinkedFiles::Unbound => None,
     }
 }

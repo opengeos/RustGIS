@@ -780,8 +780,6 @@ pub enum Unlisted {
     /// Nothing more is known.
     #[default]
     Unknown,
-    /// Add Data may read a QGIS style beside `path`; with `"qgisStyle": false` it reads `files`.
-    Style { path: std::path::PathBuf, files: Option<Vec<std::path::PathBuf>> },
     /// A save would replace this existing file, which isn't the open project's.
     Replaces(std::path::PathBuf),
     /// This file couldn't be checked against the open project's (an error other than not found).

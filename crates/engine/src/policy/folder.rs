@@ -30,7 +30,7 @@ enum Use {
 
 /// Native readers whose files can all be bound. Readers with unresolved companion files or
 /// external references (including KML ground overlays) still ask.
-const READ: &[&str] = &["csv", "dat", "fgb", "geojson", "geoparquet", "gpkg", "gpx", "json", "parquet", "tsv", "txt", "xlsx"];
+const READ: &[&str] = &["csv", "dat", "fgb", "geojson", "geoparquet", "gpkg", "gpx", "json", "parquet", "shp", "tsv", "txt", "xlsx"];
 /// What Export Map writes.
 const PICTURES: &[&str] = &["png", "tif", "tiff"];
 /// What Export Features and Export Table write.

@@ -245,10 +245,9 @@ fn open_guard_refuses_a_file_swapped_after_the_users_approval() {
     refused(&swap, approve_then_swap(&mut s, assistant(AssistantAccess::ProjectFolder), &swap, &swap.add()), YOURSELF);
 }
 
-/// The assistant at Full access, for Add Data with its QGIS style left on, which asks (a style's
-/// pictures can't all be listed): approved, then the data file's folder swapped. The guard binds
-/// the files it reads without the style; a GeoJSON file's style isn't one of them, and a native
-/// raster's is ([`crate::cmd::reads`]'s `a_read_beside_runs_under_the_open_guard_of_its_run`).
+/// The assistant at Ask, for Add Data with its QGIS style left on: approved, then the data file's
+/// folder swapped. The guard binds the files it lists, the `.qml` beside the file among them
+/// ([`crate::cmd::reads`]'s `a_read_beside_runs_under_the_open_guard_of_its_run`).
 #[test]
 fn open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_left_on() {
     if isolate_process_test("tests::open_guard::open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_left_on") {
@@ -257,7 +256,7 @@ fn open_guard_refuses_a_file_swapped_after_the_users_approval_with_its_style_lef
     let mut s = world();
     let swap = Swap::fresh("approved-style", "roads.geojson", GEOJSON.as_bytes());
     let call = Call::command("layer.addData", json!({"path": swap.file}));
-    refused(&swap, approve_then_swap(&mut s, assistant(AssistantAccess::Full), &swap, &call), YOURSELF);
+    refused(&swap, approve_then_swap(&mut s, assistant(AssistantAccess::Ask), &swap, &call), YOURSELF);
 }
 
 /// Each format Add Data reads by path the same way: delimited text, GeoParquet and FlatGeobuf.
@@ -1862,10 +1861,10 @@ fn open_guard_refuses_a_style_linked_after_the_users_approval_and_adds_nothing()
     let swap = Swap::fresh("style-linked", "roads.geojson", GEOJSON.as_bytes());
     let style = swap.protected.join("roads.qml");
     std::fs::write(&style, "<qgis/>").unwrap();
-    let scope = assistant(AssistantAccess::Full);
+    let scope = assistant(AssistantAccess::Ask);
     let call = Call::command("layer.addData", json!({"path": swap.file}));
     let before = s.map().layers.len();
-    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("adding a file with its style doesn't ask") };
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &call) else { panic!("adding a file at Ask doesn't ask") };
     let linked = swap.folder.join("roads.qml");
     std::os::unix::fs::symlink(&style, &linked).unwrap();
     let error = s.run_permitted(scope, approved.allow(), &call).unwrap_err();

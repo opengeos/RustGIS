@@ -3113,10 +3113,20 @@ type StyleRead = Result<(qgis::Style, Report), String>;
 /// Reads and parses the style file `p` names (or gives) for the layer called `layer`: its raster
 /// and SVG image markers' relative files start from the style file's folder.
 fn read_style_file(p: &Value, layer: &str) -> StyleRead {
+    read_style_file_with(p, layer, false)
+}
+
+/// [`read_style_file`], reading only the images embedded in the style when `embedded_only`; one it
+/// names by its file is noted, not read ([`NOT_LISTED`]).
+fn read_style_file_with(p: &Value, layer: &str, embedded_only: bool) -> StyleRead {
     let text = qgis_text(p)?;
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let mut report = Report::default();
-    let style = qgis::read_style(&text, layer, &file_dir(p).unwrap_or_default(), &mut marker_images(), &mut report)?;
+    let mut images = marker_images();
+    let mut read = |source: &str, colours: Option<&qgis::SvgColours>| {
+        if embedded_only && !source.starts_with("base64:") { Err((NOT_LISTED, false)) } else { images(source, colours) }
+    };
+    let style = qgis::read_style(&text, layer, &file_dir(p).unwrap_or_default(), &mut read, &mut report)?;
     // A Cancel that came during the images was noted as a skipped image: the read is cancelled.
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     Ok((style, report))
@@ -3152,8 +3162,13 @@ pub(crate) fn style_beside(path: &str) -> Option<std::path::PathBuf> {
     if !takes_style_beside(path) {
         return None;
     }
-    let qml = path.with_extension("qml");
+    let qml = style_path(path);
     (std::fs::metadata(path).is_ok_and(|m| m.is_file()) && std::fs::metadata(&qml).is_ok_and(|m| m.is_file())).then_some(qml)
+}
+
+/// Where [`style_beside`] looks for the style of the file at `path`: its base name with `.qml`.
+pub(crate) fn style_path(path: &std::path::Path) -> std::path::PathBuf {
+    path.with_extension("qml")
 }
 
 /// Whether a file of `path`'s kind takes a style beside it ([`style_beside`]): not an archive, a
@@ -3167,6 +3182,11 @@ pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
 /// Why a picture a style given with a file's contents names by its file isn't read: that style
 /// has no folder, and Add Data from contents reads no files.
 const NOT_EMBEDDED: &str = "whose image is a file (a style given with a file's contents reads only images embedded in it)";
+
+/// Why a picture a style beside a file names by its file isn't read in a run whose files were
+/// listed before it ran (`read_style_beside`): it isn't one of them.
+const NOT_LISTED: &str =
+    "whose image is a file, which isn't read for a call whose files were listed before it ran (only images embedded in the style are)";
 
 /// Reads a style given as text with a file's contents (`"qgisStyleText"`, [`with_style_text`]) for
 /// the layer called `layer`: only images embedded in it (`base64:`) are read, within
@@ -3222,13 +3242,16 @@ pub(crate) fn with_style_text(s: &mut Session, p: &Value, add: impl FnOnce(&mut 
     Ok(result)
 }
 
-/// Reads the style beside `path` ([`style_beside`]), when there is one.
+/// Reads the style beside `path` ([`style_beside`]), when there is one. In a run under an open
+/// guard (a call whose files were listed and checked before it ran: an Assistant's, an agent's or
+/// a plugin's) only the images embedded in the style are read: the files it names may be anywhere,
+/// and aren't among those listed (`layer.addData`'s inputs list the style itself).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
     let qml = style_beside(path)?;
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file = qml.display().to_string();
-    let read = read_style_file(&json!({"path": &file}), &stem);
+    let read = read_style_file_with(&json!({"path": &file}), &stem, rustgis_data::open_guard::current().is_some());
     Some(StyleBeside { file, stem, read })
 }
 

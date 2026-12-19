@@ -375,10 +375,6 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
         Why::LogOrSql => {
             format!("it writes the command log or saved sources, or runs SQL whose files can't be listed before it runs; {yourself}")
         }
-        Why::Files(Held::Unlisted(Unlisted::Style { path, files: Some(_) })) => format!(
-            "a QGIS style (.qml) beside {} would be read too, and the pictures a style names may be anywhere on this computer; add it with \"qgisStyle\": false to leave the style unread",
-            path.display()
-        ),
         Why::Files(Held::Unlisted(Unlisted::Replaces(path))) => {
             format!("{} already exists and isn't the open project's file; save to a new file, or {yourself}", path.display())
         }
@@ -390,7 +386,7 @@ fn why_text(why: Why<'_>, (yourself, full_level): (&str, &str)) -> String {
             "{} has too many entries for RustGIS to list a raster's companion files (world file, .aux.xml, .prj) before it runs; move the raster and its companion files to a smaller folder, or {yourself}",
             dir.display()
         ),
-        Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown | Unlisted::Style { .. })) => {
+        Why::Files(Held::No | Held::Unlisted(Unlisted::Unknown)) => {
             format!("RustGIS can't list every file it would read or write before it runs; {yourself}")
         }
         Why::Files(Held::UnknownRoots) => {
@@ -511,8 +507,6 @@ mod tests {
     #[test]
     fn decide_refusal_text_names_each_reason() {
         let path = std::path::Path::new("C:/data/dem.tif");
-        let style = Unlisted::Style { path: path.into(), files: Some(vec![path.into()]) };
-        let unlistable_style = Unlisted::Style { path: path.into(), files: None };
         let replaces = Unlisted::Replaces(path.into());
         let unchecked = Unlisted::Unchecked(path.into());
         let large = Unlisted::LargeFolder("C:/data".into());
@@ -530,8 +524,6 @@ mod tests {
             (Why::Connection, "saved connections, sign-ins or keys"),
             (Why::LogOrSql, "the command log or saved sources, or runs SQL"),
             (Why::Files(Held::Unlisted(&Unlisted::Unknown)), "can't list every file it would read or write"),
-            (Why::Files(Held::Unlisted(&style)), "add it with \"qgisStyle\": false"),
-            (Why::Files(Held::Unlisted(&unlistable_style)), "can't list every file it would read or write"),
             (Why::Files(Held::Unlisted(&replaces)), "dem.tif already exists and isn't the open project's file"),
             (Why::Files(Held::Unlisted(&unchecked)), "couldn't check C:/data/dem.tif against the open project's file"),
             (Why::Files(Held::Unlisted(&refused)), "this project hasn't been saved yet; use Save As (project.saveAs with a path)"),
@@ -546,7 +538,6 @@ mod tests {
             "asks you first",
             "reserved to you",
             "already exists",
-            "qgisStyle",
             "is in, or links into",
             "couldn't resolve",
             "can't list every file",

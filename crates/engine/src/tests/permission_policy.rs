@@ -3070,23 +3070,26 @@ fn permission_policy_full_access_reviews_and_runs_local_rasters_and_saves_alike(
             assert!(matches!(s.review(&scope, &call), Outcome::Allowed), "{id}");
             s.run_scoped(scope.clone(), &call).unwrap();
         }
-        let style = Call::command("layer.addData", json!({"path": gpkg}));
-        let error = s.run_scoped(scope.clone(), &style).unwrap_err();
-        assert!(
-            error.starts_with("[error.approval-required] 'layer.addData' was not run: a QGIS style (.qml) beside ")
-                && error.contains("sample.gpkg")
-                && error.contains("add it with \"qgisStyle\": false"),
-            "{error}"
-        );
+        // The QGIS style beside a file is one of the files listed, so an add that may read one
+        // runs too, as does a Shapefile with its parts.
+        let shp = dir.join("cities.shp");
+        if !shp.exists() {
+            s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
+        }
+        for path in [&gpkg, &shp] {
+            let call = Call::command("layer.addData", json!({"path": path}));
+            assert!(matches!(s.review(&scope, &call), Outcome::Allowed), "{}", path.display());
+            s.run_scoped(scope.clone(), &call).unwrap();
+        }
         // A script's line that asks is named, with its reason.
-        let script = Call::script(&format!("layer.addData {}", json!({"path": gpkg})));
+        let tab = dir.join("roads.tab");
+        std::fs::write(&tab, b"").unwrap();
+        let script = Call::script(&format!("layer.addData {}", json!({"path": tab})));
         let error = s.run_scoped(scope.clone(), &script).unwrap_err();
-        assert!(error.starts_with("[error.approval-required] line 1: 'layer.addData' was not run: a QGIS style"), "{error}");
+        assert!(error.starts_with("[error.approval-required] line 1: 'layer.addData' was not run: RustGIS can't list"), "{error}");
         // A format whose files RustGIS can't list asks with or without a style: the refusal
         // doesn't suggest "qgisStyle": false, which wouldn't let it run.
-        let shp = dir.join("roads.shp");
-        std::fs::write(&shp, b"").unwrap();
-        for params in [json!({"path": shp}), json!({"path": shp, "qgisStyle": false})] {
+        for params in [json!({"path": tab}), json!({"path": tab, "qgisStyle": false})] {
             let error = s.run_scoped(scope.clone(), &Call::command("layer.addData", params)).unwrap_err();
             assert!(
                 error.contains("RustGIS can't list every file it would read or write before it runs") && !error.contains("qgisStyle"),
@@ -3319,6 +3322,34 @@ fn permission_policy_full_access_refusal_names_a_protected_file() {
     assert_eq!(found.replace("there", "absent"), missing.message());
     assert!(found.contains("there.geojson is in, or links into, RustGIS's own settings"), "{found}");
     assert_eq!(std::fs::read_to_string(&there).unwrap(), "{}");
+    // A Shapefile's part, or the QGIS style beside a file, that links into one of them is refused
+    // as the file would be, each checked by itself.
+    #[cfg(unix)]
+    {
+        let dir = std::env::temp_dir().join(format!("rustgis-policy-protected-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shp = dir.join("cities.shp");
+        s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
+        let dbf = protected.join("cities.dbf");
+        std::fs::copy(dir.join("cities.dbf"), &dbf).unwrap();
+        std::fs::remove_file(dir.join("cities.dbf")).unwrap();
+        std::os::unix::fs::symlink(&dbf, dir.join("cities.dbf")).unwrap();
+        let geojson = dir.join("sites.geojson");
+        std::fs::write(&geojson, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
+        let qml = protected.join("sites.qml");
+        std::fs::write(&qml, "<qgis/>").unwrap();
+        std::os::unix::fs::symlink(&qml, dir.join("sites.qml")).unwrap();
+        for (path, name) in [(&shp, "cities.shp"), (&geojson, "sites.geojson")] {
+            let error =
+                s.run_scoped(outside_agent(AssistantAccess::Full), &Call::command("layer.addData", json!({"path": path}))).unwrap_err();
+            assert!(error.contains(&format!("a file it reads or writes with {}", dir.join(name).display())), "{error}");
+        }
+        // Without the style, the file beside it runs.
+        let call = Call::command("layer.addData", json!({"path": geojson, "qgisStyle": false}));
+        s.run_scoped(outside_agent(AssistantAccess::Full), &call).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 #[cfg(unix)]
@@ -3431,13 +3462,12 @@ fn permission_policy_assistant_full_access_protects_plugin_files() {
 }
 
 /// A QGIS style that appears beside a file after the assistant's add is reviewed (#882 piece
-/// 15): at Full access and Project folder access an add that may read a style asks whether or
-/// not one is there yet, so no add is ever let through on a list of the data file's own files and
-/// then reads a style; the user's approval covers a style written after it. An add with
-/// `"qgisStyle": false` keeps its list, runs unasked, and leaves a style written later unread.
+/// 15): Add Data lists the `.qml` beside the file whether or not one is there, so at Full access
+/// and Project folder access the add runs unasked and reads a style written after its review, as
+/// one of the files it listed. An add with `"qgisStyle": false` leaves a style written later unread.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn permission_policy_assistant_add_data_asks_before_a_style_can_appear() {
+fn permission_policy_assistant_add_data_lists_a_style_before_it_appears() {
     let (mut s, root) = saved_in_a_folder("style-later");
     let data = root.join("project/data.csv");
     let (ask, _) = assistant(35691);
@@ -3446,27 +3476,21 @@ fn permission_policy_assistant_add_data_asks_before_a_style_can_appear() {
     let styled = Call::command("layer.addData", json!({"path": data}));
     let unstyled = Call::command("layer.addData", json!({"path": data, "qgisStyle": false}));
     let transparency = |s: &Session, r: &Value| s.map().layer(r["layer"].as_u64().unwrap() as u32).map(|l| l.transparency);
-    // No style yet: the add that may read one asks at both levels, and doesn't run unasked.
+    // No style yet: the add that may read one runs unasked at both levels.
     for level in [&full, &project] {
-        pending(&s, level, &styled);
-        assert!(s.run_scoped(level.clone(), &styled).is_err());
+        assert!(matches!(s.review(level, &styled), Outcome::Allowed));
     }
-    // Approved while no style was there, then run after one was written: the approval, given for
-    // an add whose files can't be listed, covers the style it reads.
-    let permit = pending(&s, &full, &styled).allow();
-    assert!(matches!(s.review(&full, &unstyled), Outcome::Allowed));
+    // Reviewed while no style was there, then run after one was written: it reads the style.
     std::fs::write(root.join("project/data.qml"), r#"<qgis version="3.40.0"><layerOpacity>0.4</layerOpacity></qgis>"#).unwrap();
-    let r = s.run_permitted(full.clone(), permit, &styled).unwrap();
+    let r = s.run_scoped(full.clone(), &styled).unwrap();
     assert!(r["qgisStyle"]["file"].as_str().is_some_and(|f| f.ends_with("data.qml")), "{r}");
     assert_eq!(transparency(&s, &r), Some(60.0));
-    // Reviewed with no style read before the style was written: it runs unasked and doesn't read it.
+    let r = s.run_scoped(project.clone(), &styled).unwrap();
+    assert_eq!(transparency(&s, &r), Some(60.0));
+    // With the style turned off it runs unasked and doesn't read it.
     let r = s.run_scoped(full.clone(), &unstyled).unwrap();
     assert!(r.get("qgisStyle").is_none(), "{r}");
     assert_eq!(transparency(&s, &r), Some(0.0), "an add with no style read leaves the style unread");
-    // With the style there, the add that would read it still asks at both levels.
-    for level in [&full, &project] {
-        pending(&s, level, &styled);
-    }
     // The assistant's commands run in the command, never through Add Data's read ahead (where the
     // style read is placed beside the file's): a scoped read refuses it.
     let refused = s.start_scoped_archive_read(full.clone(), &styled, None).err().unwrap();
@@ -3507,8 +3531,8 @@ fn saved_in_a_folder(name: &str) -> (Session, std::path::PathBuf) {
     (s, root)
 }
 
-/// Project folder access adds data from the saved project's folder (with no QGIS style beside it
-/// read, whose pictures may be anywhere) and exports to new files there without asking; the
+/// Project folder access adds data from the saved project's folder (a Shapefile with its parts,
+/// and a file with the QGIS style beside it) and exports to new files there without asking; the
 /// default still asks for each, and so does an unsaved project.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -3521,6 +3545,7 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     let at = |name: &str| project.join(name);
     let rows = s.map().layer_by_name("Cities").unwrap().dataset.clone();
     let table = s.project.add_table(rows);
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": at("cities.shp")})).unwrap();
     let calls = [
         Call::command("layer.addData", json!({"path": at("data.csv"), "qgisStyle": false})),
         Call::command("info.fileLayers", json!({"path": at("data.csv")})),
@@ -3532,6 +3557,10 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
         // A relative path is read from the project's folder, and checked there (#3390).
         Call::command("layer.addData", json!({"path": "sub/inner.csv", "qgisStyle": false})),
         Call::command("share.exportLayer", json!({"layer": "Cities", "path": "relative.geojson"})),
+        Call::command("layer.addData", json!({"path": at("cities.shp")})),
+        Call::command("info.fileLayers", json!({"path": at("cities.shp")})),
+        // The style beside it is one of the files listed, whether or not one is there.
+        Call::command("layer.addData", json!({"path": at("data.csv")})),
     ];
     let agent = outside_agent(AssistantAccess::ProjectFolder);
     for call in &calls {
@@ -3545,8 +3574,6 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     }
     // What was just made is there now: writing it again is overwriting.
     pending(&s, &folder, &calls[3]);
-    // A style beside the file would be read too, so an add that may read one asks, style or not.
-    pending(&s, &folder, &Call::command("layer.addData", json!({"path": at("data.csv")})));
     // The same session with no file of its own has no folder.
     let mut unsaved = world();
     assert_eq!(unsaved.assistant_project_folder(), Err(crate::policy::NoProjectFolder::Unsaved));
@@ -3566,6 +3593,7 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
     let at = |name: &str| project.join(name).display().to_string();
     let read = |path: String| Call::command("layer.addData", json!({ "path": path }));
     let write = |path: String| Call::command("share.exportLayer", json!({"layer": "Cities", "path": path}));
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": root.join("outside/cities.shp")})).unwrap();
     #[cfg_attr(not(any(unix, windows)), expect(unused_mut, reason = "platform-specific hidden files and links"))]
     let mut calls = vec![
         // Relative paths are read from the project's folder (#3390): one leading out of it asks.
@@ -3574,6 +3602,9 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
         read(at("sub/../data.csv")),
         read(at("../outside/out.csv")),
         read(root.join("outside/out.csv").display().to_string()),
+        // A Shapefile outside the folder asks as any file there does.
+        read(root.join("outside/cities.shp").display().to_string()),
+        read(at("../outside/cities.shp")),
         read(at(".secret.csv")),
         read(at(".git/x.csv")),
         read(format!("{} ", at("data.csv"))),
@@ -3986,4 +4017,35 @@ fn permission_policy_line_layer_binds_existing_layer_and_model_wires() {
     );
     s.run_permitted(scope, approval.allow(), &run_model).unwrap();
     assert!(s.map().layer_by_name("Step2").is_some());
+}
+
+/// The QGIS style beside a file, read for an agent's call whose files were listed, reads only the
+/// pictures embedded in it: one it names by its file is noted as not read. The user's own add
+/// reads it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_full_access_reads_no_picture_file_a_style_beside_the_file_names() {
+    let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
+    let dir = std::env::temp_dir().join(format!("rustgis-policy-style-pictures-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for sub in ["qml", "data"] {
+        std::fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    // The style names its picture as ../data/icon.svg.
+    std::fs::copy(generated.join("data/icon.svg"), dir.join("data/icon.svg")).unwrap();
+    std::fs::copy(generated.join("qml/symbol-svg-marker-no-params.qml"), dir.join("qml/sites.qml")).unwrap();
+    let sites = dir.join("qml/sites.geojson");
+    let point =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+    std::fs::write(&sites, point).unwrap();
+    let unread = "isn't read for a call whose files were listed";
+    let mut s = world();
+    let call = Call::command("layer.addData", json!({"path": sites}));
+    let scope = outside_agent(AssistantAccess::Full);
+    assert!(matches!(s.review(&scope, &call), Outcome::Allowed));
+    let agents = s.run_scoped(scope, &call).unwrap().to_string();
+    assert!(agents.contains("sites.qml") && agents.contains(unread), "{agents}");
+    let users = s.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
+    assert!(users.contains("sites.qml") && !users.contains(unread), "{users}");
+    let _ = std::fs::remove_dir_all(&dir);
 }
