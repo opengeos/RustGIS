@@ -458,7 +458,7 @@ fn dash(p: &[(String, String)], width: f32, reference: Option<f64>, layer: &str,
         // An odd pattern written twice over (as RustGIS writes one, and draws it): drawn the
         // same as the pattern once, which RustGIS doubles itself.
         let half = v.len() / 2;
-        if v.len().is_multiple_of(2) && !half.is_multiple_of(2) && v[..half] == v[half..] {
+        if v.len().is_multiple_of(2) && !half.is_multiple_of(2) && v.get(..half) == v.get(half..) {
             v.truncate(half);
         }
         v.into_iter().map(|s| points(s, unit, reference, layer, report)).collect()

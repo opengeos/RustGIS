@@ -52,7 +52,8 @@ impl Said {
     }
 }
 
-/// `layer`'s style as a QGIS layer style: refused for a raster, whose colouring isn't written yet.
+/// `layer`'s style as a QGIS layer style: refused for a raster (whose colouring isn't written
+/// yet), a graphics layer (each graphic has its own look) and a table (no style).
 pub fn write_style(layer: &Layer) -> Result<Written, String> {
     write_style_within(layer, usize::MAX)?.ok_or_else(|| "the style would be too large".into())
 }
