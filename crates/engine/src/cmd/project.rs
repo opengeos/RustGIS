@@ -467,7 +467,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                 // before #4605; a failure stays with the layer, which the session says.
                 if reconversion_needs_open(layer) {
                     converted = true;
-                    if let Err(e) = layer.open_saved_source() {
+                    // Inside the read's password scope, as when `repair` converted it: the
+                    // outgoing project's saved logins aren't seen.
+                    if let Err(e) = rustgis_data::source::duckdb::with_isolated_passwords(|| layer.open_saved_source()) {
                         log::warn!("{}: {e}", layer.name);
                     }
                 }
