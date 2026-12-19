@@ -5440,29 +5440,20 @@ fn extrusions_tilted(
         let layer: &rustgis_map::Layer = layer;
         let styler = layer.styler_with(env.at_scale(Some(scale)));
         let geoms: Vec<Option<&Geometry>> = layer.projected_cache().iter().collect();
-        let draw = |target: &mut Pixmap| {
-            effects::extrude_tilted(
-                target,
-                view,
-                &layer.dataset,
-                &geoms,
-                &rows,
-                &x,
-                |c| if engineering { 1.0 } else { flat.ground_per_unit(c) } * body,
-                fog,
-                |r| styler.symbol(r),
-            )
-        };
-        // Below 1, on a pixmap of its own laid over the map once, so the layer's back walls don't
-        // show through its roofs.
-        if opacity < 1.0 {
-            let mut own = Pixmap::new(pm.width(), pm.height())?;
-            draw(&mut own);
-            let over = PixmapPaint { opacity, ..PixmapPaint::default() };
-            pm.draw_pixmap(0, 0, own.as_ref(), &over, Transform::identity(), None);
-        } else {
-            draw(pm);
-        }
+        // Below 1, `extrude_tilted_with_opacity` renders onto a pixmap sized to the layer's
+        // clamped screen box and composites it once so back walls don't show through roofs.
+        effects::extrude_tilted_with_opacity(
+            pm,
+            view,
+            &layer.dataset,
+            &geoms,
+            &rows,
+            &x,
+            |c| if engineering { 1.0 } else { flat.ground_per_unit(c) } * body,
+            fog,
+            opacity,
+            |r| styler.symbol(r),
+        );
     }
     Some(())
 }
@@ -7857,7 +7848,9 @@ fn render_frame_attempt(
                 if !visible(&Extent::new(e.min_x - r, e.min_y - r, e.max_x + r, e.max_y + r)) {
                     return None;
                 }
-                let (x, y) = ctx.px(diagrams::anchor(g)?);
+                let anchor =
+                    if display_only { diagrams::anchor(g)? } else { diagrams::anchor_cached(ds_ptr, globe.is_some(), &key, row, g)? };
+                let (x, y) = ctx.px(anchor);
                 let (values, total) = d.values_at(ds_ptr, row, fields)?;
                 Some((x, y, values, total))
             };

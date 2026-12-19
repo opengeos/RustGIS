@@ -3,6 +3,8 @@
 //! symbology and QGIS's Diagrams draw them. Sizes are in points, scaled by `Ctx::ppp` as a
 //! marker's are; arcs are cubic Béziers, at most a quarter turn each, as tiny-skia has no arc.
 
+use std::sync::{Mutex, Weak};
+
 use rustgis_data::Geometry;
 use rustgis_geom::Coord;
 #[cfg(doc)]
@@ -13,6 +15,71 @@ use tiny_skia::{FillRule, LineJoin, PathBuilder, Stroke, Transform};
 use crate::Canvas;
 
 use crate::paint;
+
+/// Cached per-feature diagram anchors for a layer in one map projection, invalidated automatically
+/// when the layer's table, projection key, CRS or datum grids change (#2640).
+struct AnchorEntry {
+    table: Weak<rustgis_data::Table>,
+    globe: bool,
+    proj_key: String,
+    crs: rustgis_data::raster::Crs,
+    grid_gen: u64,
+    anchors: Vec<Option<Option<Coord>>>,
+}
+
+static ANCHOR_CACHE: Mutex<Vec<AnchorEntry>> = Mutex::new(Vec::new());
+const MAX_ANCHOR_CACHES: usize = 8;
+
+/// Returns the cached diagram anchor for `row` of `ds` in the current projection, computing and
+/// storing [`anchor`] on first draw so subsequent frames do not re-run polygon interior scans.
+pub(crate) fn anchor_cached(ds: &rustgis_data::Dataset, globe: bool, proj_key: &str, row: usize, g: &Geometry) -> Option<Coord> {
+    let table = ds.features.allocation_key();
+    let crs = ds.coord_crs();
+    let grid_gen = rustgis_data::raster::crs::grid_generation();
+    let len = ds.features.len();
+    if row >= len {
+        return anchor(g);
+    }
+    if let Ok(cache) = ANCHOR_CACHE.lock()
+        && let Some(entry) = cache.iter().find(|e| {
+            e.table.ptr_eq(&table)
+                && e.globe == globe
+                && e.crs == crs
+                && e.grid_gen == grid_gen
+                && e.anchors.len() == len
+                && e.proj_key == proj_key
+        })
+        && let Some(Some(cached)) = entry.anchors.get(row)
+    {
+        return *cached;
+    }
+    let computed = anchor(g);
+    if let Ok(mut cache) = ANCHOR_CACHE.lock() {
+        cache.retain(|e| e.table.strong_count() > 0);
+        if let Some(entry) = cache.iter_mut().find(|e| {
+            e.table.ptr_eq(&table)
+                && e.globe == globe
+                && e.crs == crs
+                && e.grid_gen == grid_gen
+                && e.anchors.len() == len
+                && e.proj_key == proj_key
+        }) {
+            if let Some(slot) = entry.anchors.get_mut(row) {
+                *slot = Some(computed);
+            }
+        } else {
+            if cache.len() >= MAX_ANCHOR_CACHES {
+                cache.remove(0);
+            }
+            let mut anchors = vec![None; len];
+            if let Some(slot) = anchors.get_mut(row) {
+                *slot = Some(computed);
+            }
+            cache.push(AnchorEntry { table, globe, proj_key: proj_key.to_string(), crs, grid_gen, anchors });
+        }
+    }
+    computed
+}
 
 /// Draws the diagram `d` for one feature at device pixel (`x`, `y`), whose category values
 /// `values` sum to `total` ([`DiagramSettings::values`]): a pie's slices clockwise from its
@@ -495,5 +562,30 @@ mod tests {
             Coord::new(0.0, 0.0),
         ]]]);
         assert!(anchor(&u).is_some_and(|c| c.y > 1.0 && (c.x < 1.0 || c.x > 2.0)), "the point sits in one of the arms, not the gap");
+    }
+
+    #[test]
+    fn cached_diagram_anchor_matches_and_invalidates_on_edit() {
+        let mut ds = rustgis_data::Dataset::new("polys", rustgis_data::GeometryType::Polygon, vec![]);
+        let sq = |x0: f64| {
+            Geometry::Polygon(vec![vec![vec![
+                Coord::new(x0, 0.0),
+                Coord::new(x0 + 2.0, 0.0),
+                Coord::new(x0 + 2.0, 2.0),
+                Coord::new(x0, 2.0),
+                Coord::new(x0, 0.0),
+            ]]])
+        };
+        ds.push(Some(sq(0.0)), vec![]);
+        let g0 = ds.features.geometry(0).unwrap().clone();
+        let a1 = anchor_cached(&ds, false, "merc", 0, &g0).unwrap();
+        let a2 = anchor_cached(&ds, false, "merc", 0, &g0).unwrap();
+        assert_eq!(a1, a2);
+        assert!((a1.x - 1.0).abs() < 1e-9 && (a1.y - 1.0).abs() < 1e-9);
+        // Editing the table replaces its allocation key, so the next lookup computes the new anchor.
+        ds.features.edit_rows(|rows| rows[0].geometry = Some(sq(10.0)));
+        let g1 = ds.features.geometry(0).unwrap().clone();
+        let a3 = anchor_cached(&ds, false, "merc", 0, &g1).unwrap();
+        assert!((a3.x - 11.0).abs() < 1e-9 && (a3.y - 1.0).abs() < 1e-9);
     }
 }

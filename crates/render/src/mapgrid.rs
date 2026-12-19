@@ -253,6 +253,22 @@ fn zones(center: Coord, shown: &[Coord], around: &[Coord], mgrs: bool) -> GridLi
     out
 }
 
+#[derive(Clone, PartialEq, Eq)]
+struct MgrsLabelsKey {
+    projection: String,
+    center: [u64; 2],
+    res: u64,
+    bearing: u64,
+    pitch: u64,
+    width: u64,
+    height: u64,
+    ppp: u64,
+    probe: [u32; 2],
+}
+
+static MGRS_LABELS_CACHE: std::sync::Mutex<Vec<(MgrsLabelsKey, Vec<(String, f32, f32)>)>> = std::sync::Mutex::new(Vec::new());
+const MAX_MGRS_LABEL_CACHES: usize = 8;
+
 /// The MGRS graticule's labels on `view` (text, and its center in the view's points), none for
 /// another type. Zoomed out, or while the 100 km squares are too small on the screen to name, each
 /// grid zone designation in view is named (`33U`) at the middle of what shows of it; zoomed in,
@@ -265,6 +281,34 @@ pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec
     if map.graticule_type != GraticuleType::Mgrs {
         return Vec::new();
     }
+    let cache_key = MgrsLabelsKey {
+        projection: format!("{:?}", map.projection),
+        center: [view.camera.center.x.to_bits(), view.camera.center.y.to_bits()],
+        res: view.camera.res.to_bits(),
+        bearing: view.camera.bearing.to_bits(),
+        pitch: view.camera.pitch.to_bits(),
+        width: view.width.to_bits(),
+        height: view.height.to_bits(),
+        ppp: view.pixels_per_point.to_bits(),
+        probe: [width("33U").to_bits(), width("33U VP").to_bits()],
+    };
+    if let Ok(cache) = MGRS_LABELS_CACHE.lock()
+        && let Some((_, cached)) = cache.iter().rev().find(|(k, _)| *k == cache_key)
+    {
+        return cached.clone();
+    }
+    let out = compute_labels(map, view, width);
+    if let Ok(mut cache) = MGRS_LABELS_CACHE.lock() {
+        cache.retain(|(k, _)| *k != cache_key);
+        if cache.len() >= MAX_MGRS_LABEL_CACHES {
+            cache.remove(0);
+        }
+        cache.push((cache_key, out.clone()));
+    }
+    out
+}
+
+fn compute_labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec<(String, f32, f32)> {
     let globe = map.projection.is_globe().then(|| Globe::new(&view.camera, view.width, view.height));
     let globe = globe.as_ref();
     let (w, h) = (view.width, view.height);
@@ -917,5 +961,17 @@ mod tests {
         let got = labels_on(&m, &view);
         assert!(!got.is_empty() && got.iter().all(|(t, _, _)| t.len() == 2), "{got:?}");
         name_their_places(&m, &view, &got, |r| format!("{}{}", r.column, r.row));
+    }
+
+    #[test]
+    fn mgrs_labels_cache_reuses_identical_views_and_updates_when_camera_moves() {
+        let (m, mut view) = mgrs_view(14.5, 48.2, 500.0);
+        let first = labels_on(&m, &view);
+        let second = labels_on(&m, &view);
+        assert!(!first.is_empty());
+        assert_eq!(first, second);
+        view.camera.center.x += 500_000.0;
+        let moved = labels_on(&m, &view);
+        assert_ne!(first, moved);
     }
 }

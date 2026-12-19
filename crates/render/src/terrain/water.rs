@@ -66,6 +66,9 @@ pub(crate) struct Water {
     /// When to read it again: over elevation tiles, soon while a tile along the shores is on its
     /// way, after the tile cache's wait when one failed; never otherwise.
     retry: Option<web_time::Duration>,
+    /// Whether any polygon in this water layer actually sampled ground shores (false when every
+    /// polygon carried an explicit level field value).
+    sampled_shores: bool,
 }
 
 /// One polygon of the water layer (a part of a multipolygon is a lake of its own).
@@ -269,6 +272,7 @@ impl Water {
         // Half the ground's cell, or the shortest step that keeps every shore within the budget.
         let (step, wider) = shore_step(cell_size(ground).map(|c| c / 2.0), perimeter / budget.max(1) as f64);
         let coarse = if wider { unread } else { 0 };
+        let mut sampled_shores = false;
         for (rings, given) in polygons {
             let mut e = Extent::EMPTY;
             rings.iter().flatten().for_each(|c| e.expand(*c));
@@ -278,6 +282,7 @@ impl Water {
             let level = match given {
                 Some(level) => Some(level),
                 None => {
+                    sampled_shores = true;
                     let shore = shore_level(&rings, ground, step);
                     missing |= shore.missing;
                     shore.low
@@ -344,7 +349,7 @@ impl Water {
         } else {
             None
         };
-        Water { lakes, extent, cols, rows, cells, broad, unlevelled, coarse, retry }
+        Water { lakes, extent, cols, rows, cells, broad, unlevelled, coarse, retry, sampled_shores }
     }
 }
 
@@ -453,10 +458,7 @@ enum HeightsKey {
 
 impl Key {
     fn same(&self, o: &Key) -> bool {
-        self.rows.ptr_eq(&o.rows)
-            && self.drawn == o.drawn
-            && self.layer == o.layer
-            && self.level == o.level
+        self.same_source(o)
             && match (&self.heights, &o.heights) {
                 (HeightsKey::Raster(a), HeightsKey::Raster(b)) => a.ptr_eq(b),
                 (HeightsKey::Tiles { url: a, encoding: e, zoom: x }, HeightsKey::Tiles { url: b, encoding: f, zoom: y }) => {
@@ -464,6 +466,36 @@ impl Key {
                 }
                 _ => false,
             }
+    }
+
+    fn same_source(&self, o: &Key) -> bool {
+        self.rows.ptr_eq(&o.rows) && self.drawn == o.drawn && self.layer == o.layer && self.level == o.level
+    }
+
+    /// Whether a cached `Water` built for `self` can serve `requested` without re-reading every
+    /// shore on the UI thread across zoom steps (#2640): exact matches always reuse, level-field-
+    /// only layers never depend on tile zoom, and a complete elevation-tile read at equal, finer,
+    /// or one zoom step coarser resolution is reused rather than re-sampled on every zoom tick.
+    fn reusable_for(&self, requested: &Key, water: &Water) -> bool {
+        if !self.same_source(requested) {
+            return false;
+        }
+        match (&self.heights, &requested.heights) {
+            (HeightsKey::Raster(a), HeightsKey::Raster(b)) => a.ptr_eq(b),
+            (HeightsKey::Tiles { url: a, encoding: e, zoom: cached_z }, HeightsKey::Tiles { url: b, encoding: f, zoom: req_z }) => {
+                if a != b || e != f {
+                    return false;
+                }
+                if cached_z == req_z {
+                    return true;
+                }
+                if !water.sampled_shores {
+                    return true;
+                }
+                water.retry.is_none() && (*cached_z >= *req_z || req_z.saturating_sub(*cached_z) < 2)
+            }
+            _ => false,
+        }
     }
 }
 
@@ -623,7 +655,7 @@ pub(super) fn of(map: &Map, camera: &Camera, ground: &Ground) -> Option<Arc<Wate
         },
     };
     if let Ok(last) = LAST.lock()
-        && let Some((_, water, _)) = last.iter().find(|(k, w, at)| k.same(&key) && still_good(w, *at))
+        && let Some((_, water, _)) = last.iter().rev().find(|(k, w, at)| k.reusable_for(&key, w) && still_good(w, *at))
     {
         return Some(water.clone());
     }
@@ -1898,5 +1930,38 @@ mod tests {
         };
         assert!(pending(0.35), "the band's shore tiles are waited for");
         assert!(!pending(0.0), "nothing read without the band");
+    }
+
+    #[test]
+    fn water_cache_reuses_across_zoom_out_and_level_field_without_rereading_shores() {
+        let mut ds = rustgis_data::Dataset::new("lakes", rustgis_data::GeometryType::Polygon, vec![]);
+        ds.push(None, vec![]);
+        let key_at = |zoom, encoding| Key {
+            rows: ds.features.allocation_key(),
+            drawn: None,
+            layer: "lakes".into(),
+            level: None,
+            heights: HeightsKey::Tiles { url: "https://e.com/{z}/{x}/{y}.png".into(), encoding, zoom },
+        };
+        let empty = |sampled_shores, retry| Water {
+            lakes: Vec::new(),
+            extent: Extent::EMPTY,
+            cols: 1,
+            rows: 1,
+            cells: vec![Vec::new()],
+            broad: BroadGrid { extent: Extent::EMPTY, side: 1, cells: vec![Vec::new()] },
+            unlevelled: 0,
+            coarse: 0,
+            retry,
+            sampled_shores,
+        };
+        let k10 = key_at(10, TerrainEncoding::Terrarium);
+        let complete = empty(true, None);
+        assert!(k10.reusable_for(&key_at(8, TerrainEncoding::Terrarium), &complete), "zooming out reuses finer read");
+        assert!(k10.reusable_for(&key_at(11, TerrainEncoding::Terrarium), &complete), "single zoom-in step reuses");
+        assert!(!k10.reusable_for(&key_at(12, TerrainEncoding::Terrarium), &complete), "2+ zoom-in steps re-read");
+        assert!(!k10.reusable_for(&key_at(10, TerrainEncoding::Mapbox), &complete), "different encoding never reuses");
+        let level_only = empty(false, None);
+        assert!(k10.reusable_for(&key_at(15, TerrainEncoding::Terrarium), &level_only), "level-field water ignores tile zoom");
     }
 }
