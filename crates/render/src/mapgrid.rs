@@ -280,10 +280,10 @@ const MAX_MGRS_LABEL_CACHES: usize = 8;
 /// too small isn't named. Nothing is named in the polar
 /// areas (UPS). `width` measures a text across in points at [`LABEL_PT`].
 pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec<(String, f32, f32)> {
-    labels_in(&MGRS_LABELS_CACHE, map, view, width)
+    labels_in(&MGRS_LABELS_CACHE, map, view, crate::fonts::font_generation(), width)
 }
 
-fn labels_in(cache_slot: &MgrsLabelsCache, map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec<(String, f32, f32)> {
+fn labels_in(cache_slot: &MgrsLabelsCache, map: &Map, view: &View, fonts: u32, width: impl Fn(&str) -> f32) -> Vec<(String, f32, f32)> {
     if map.graticule_type != GraticuleType::Mgrs {
         return Vec::new();
     }
@@ -295,7 +295,6 @@ fn labels_in(cache_slot: &MgrsLabelsCache, map: &Map, view: &View, width: impl F
     let h_bits = view.height.to_bits();
     let ppp = view.pixels_per_point.to_bits();
     let grids = rustgis_data::raster::crs::grid_generation();
-    let fonts = crate::fonts::font_generation();
     if let Ok(cache) = cache_slot.lock()
         && let Some((_, cached)) = cache.iter().rev().find(|(k, _)| {
             k.projection == map.projection
@@ -984,17 +983,23 @@ mod tests {
     fn mgrs_labels_cache_reuses_identical_views_and_updates_when_camera_moves() {
         let local_cache: MgrsLabelsCache = std::sync::Mutex::new(Vec::new());
         let (m, mut view) = mgrs_view(14.5, 48.2, 500.0);
-        let first = labels_in(&local_cache, &m, &view, |s| s.len() as f32 * LABEL_PT * 0.62);
+        let first = labels_in(&local_cache, &m, &view, 0, |s| s.len() as f32 * LABEL_PT * 0.62);
         let calls = std::cell::Cell::new(0usize);
-        let second = labels_in(&local_cache, &m, &view, |s| {
+        let second = labels_in(&local_cache, &m, &view, 0, |s| {
             calls.set(calls.get() + 1);
             s.len() as f32 * LABEL_PT * 0.62
         });
         assert!(!first.is_empty());
         assert_eq!(first, second);
         assert_eq!(calls.get(), 0, "cache hit must not measure label text");
+        let after_font_change = labels_in(&local_cache, &m, &view, 1, |s| {
+            calls.set(calls.get() + 1);
+            s.len() as f32 * LABEL_PT * 0.62
+        });
+        assert_eq!(first, after_font_change);
+        assert!(calls.get() > 0, "font generation change must invalidate cached labels");
         view.camera.center.x += 500_000.0;
-        let moved = labels_in(&local_cache, &m, &view, |s| s.len() as f32 * LABEL_PT * 0.62);
+        let moved = labels_in(&local_cache, &m, &view, 1, |s| s.len() as f32 * LABEL_PT * 0.62);
         assert_ne!(first, moved);
     }
 }

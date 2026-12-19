@@ -478,6 +478,10 @@ pub struct Layer {
     /// Bumped whenever geometry changes so caches rebuild.
     #[serde(default)]
     pub geometry_rev: u64,
+    /// Per-layer counter bumped by [`Layer::clear_cache`] so downstream render caches invalidate
+    /// entries for this layer without affecting other layers or temporary copies.
+    #[serde(skip)]
+    cache_gen: u64,
     /// Its fill and outline levels read with other than saved, to be said where it was read
     /// ([`fills::de_level`]); none for a layer not read from a file.
     #[serde(skip)]
@@ -546,15 +550,6 @@ fn next_layer_instance() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Monotonic counter bumped whenever any layer drops its projected/thinned geometry cache,
-/// letting downstream render caches invalidate entries built from pre-clear geometry.
-static CACHE_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// Returns the current layer geometry-cache invalidation generation.
-pub fn cache_generation() -> u64 {
-    CACHE_CLEARS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Layer {
@@ -653,6 +648,7 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
         } = self;
@@ -956,6 +952,7 @@ impl Layer {
             row_boxes: Default::default(),
             drawn: DrawnBy::default(),
             geometry_rev: 0,
+            cache_gen: 0,
             levels_unread: LevelsUnread::default(),
             stroke_reads: StrokeReads::default(),
             view_memory: Default::default(),
@@ -2467,7 +2464,7 @@ impl Layer {
 
     /// Drops the projected geometry cache (the feature cache).
     pub fn clear_cache(&mut self) {
-        CACHE_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.cache_gen = self.cache_gen.wrapping_add(1);
         self.display = None;
         self.display_levels.clear();
         self.display_rejected.clear();
@@ -2604,6 +2601,13 @@ impl Layer {
     /// version of the geometry is keyed by.
     pub fn geometry_rev(&self) -> u64 {
         self.geometry_rev
+    }
+
+    /// Per-layer generation bumped by [`Layer::clear_cache`] so downstream render caches
+    /// invalidate pre-clear entries for this layer without disturbing other layers or temporary
+    /// copies.
+    pub fn cache_gen(&self) -> u64 {
+        self.cache_gen
     }
 
     /// Whether features are selected that no row read holds, parked by their ids for the next read
@@ -6307,6 +6311,7 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
             replacement_rev: _,

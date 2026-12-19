@@ -1800,4 +1800,64 @@ mod spool_tests {
         extrude_tilted(&mut pm_dirty, &view, &ds, &[Some(&dirty)], &[true], &x, |_| 1.0, Rgba::rgb(255, 255, 255), |_| symbol);
         assert!(pm_dirty.data() == pm_clean.data(), "skipping NaN vertex matches clean polygon");
     }
+
+    #[test]
+    fn extrude_tilted_with_opacity_matches_full_viewport_composite_and_skips_offscreen() {
+        let symbol = Symbol::default_for(rustgis_data::GeometryType::Polygon, 1);
+        let mut camera = rustgis_map::Camera::new(rustgis_geom::Coord::new(0.0, 0.0), 1.0);
+        camera.pitch = 45.0;
+        let view = View { width: 120.0, height: 120.0, pixels_per_point: 1.0, camera, sky: false };
+        let c = rustgis_geom::Coord::new;
+        let poly = Geometry::Polygon(vec![vec![vec![c(-15.0, -10.0), c(15.0, -10.0), c(10.0, 12.0), c(-12.0, 12.0), c(-15.0, -10.0)]]]);
+        let ds = Dataset::new("tilt", rustgis_data::GeometryType::Polygon, vec![]);
+        let x = Extrusion { height: 14.0, shadows: true, ..Extrusion::default() };
+
+        // Tight translucent buffer path under test.
+        let mut tight = Pixmap::new(120, 120).unwrap();
+        extrude_tilted_with_opacity(
+            &mut tight,
+            &view,
+            &ds,
+            &[Some(&poly)],
+            &[true],
+            &x,
+            |_| 1.0,
+            Rgba::rgb(255, 255, 255),
+            0.5,
+            |_| symbol,
+        );
+
+        // Reference: render opaque onto a full-viewport pixmap, then composite at opacity 0.5.
+        let mut full_opaque = Pixmap::new(120, 120).unwrap();
+        extrude_tilted(&mut full_opaque, &view, &ds, &[Some(&poly)], &[true], &x, |_| 1.0, Rgba::rgb(255, 255, 255), |_| symbol);
+        let mut expected = Pixmap::new(120, 120).unwrap();
+        expected.draw_pixmap(
+            0,
+            0,
+            full_opaque.as_ref(),
+            &PixmapPaint { opacity: 0.5, ..PixmapPaint::default() },
+            Transform::identity(),
+            None,
+        );
+        assert!(tight.pixels().iter().any(|px| px.alpha() > 0));
+        assert_eq!(tight.data(), expected.data(), "tight translucent buffer must match full-viewport composite");
+
+        // Offscreen polygon hits the early-return path cleanly and draws nothing.
+        let offscreen =
+            Geometry::Polygon(vec![vec![vec![c(500.0, 500.0), c(520.0, 500.0), c(520.0, 520.0), c(500.0, 520.0), c(500.0, 500.0)]]]);
+        let mut off_pm = Pixmap::new(120, 120).unwrap();
+        extrude_tilted_with_opacity(
+            &mut off_pm,
+            &view,
+            &ds,
+            &[Some(&offscreen)],
+            &[true],
+            &x,
+            |_| 1.0,
+            Rgba::rgb(255, 255, 255),
+            0.5,
+            |_| symbol,
+        );
+        assert!(off_pm.pixels().iter().all(|px| px.alpha() == 0), "offscreen polygon must not paint pixels");
+    }
 }

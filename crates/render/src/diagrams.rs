@@ -39,8 +39,13 @@ const MAX_ANCHORS_PER_LAYER: usize = 16_384;
 
 /// Per-layer handle that checks out a layer's cached anchor map once per frame (avoiding per-row
 /// `Mutex` locks, `allocation_key`, and `coord_crs` work) and returns it to [`ANCHOR_CACHE`] on drop.
+/// Uses bounded two-generation admission (`fresh` capped at [`MAX_ANCHORS_PER_LAYER`], topped up
+/// from the previous frame's anchors on drop when room remains) so scans with more than
+/// `MAX_ANCHORS_PER_LAYER` visible rows keep reusing the first `MAX_ANCHORS_PER_LAYER` anchors
+/// instead of thrashing, while panning still replaces stale anchors with the newly visible rows.
 pub(crate) struct LayerAnchors {
     entry: std::cell::RefCell<Option<AnchorEntry>>,
+    fresh: std::cell::RefCell<std::collections::HashMap<usize, Option<Coord>>>,
     len: usize,
 }
 
@@ -84,32 +89,44 @@ impl LayerAnchors {
             lod_bits,
             anchors: std::collections::HashMap::new(),
         });
-        Self { entry: std::cell::RefCell::new(Some(entry)), len }
+        Self { entry: std::cell::RefCell::new(Some(entry)), fresh: std::cell::RefCell::new(std::collections::HashMap::new()), len }
     }
 
     pub(crate) fn get_or_compute(&self, row: usize, g: &Geometry) -> Option<Coord> {
         if row >= self.len {
             return anchor(g);
         }
-        let mut slot = self.entry.borrow_mut();
-        let Some(entry) = slot.as_mut() else {
-            return anchor(g);
-        };
-        if let Some(&cached) = entry.anchors.get(&row) {
+        let mut fresh = self.fresh.borrow_mut();
+        if let Some(&cached) = fresh.get(&row) {
             return cached;
         }
-        let computed = anchor(g);
-        if entry.anchors.len() >= MAX_ANCHORS_PER_LAYER {
-            entry.anchors.clear();
+        let slot = self.entry.borrow();
+        let value = match slot.as_ref().and_then(|entry| entry.anchors.get(&row).copied()) {
+            Some(cached) => cached,
+            None => anchor(g),
+        };
+        if fresh.len() < MAX_ANCHORS_PER_LAYER {
+            fresh.insert(row, value);
         }
-        entry.anchors.insert(row, computed);
-        computed
+        value
     }
 }
 
 impl Drop for LayerAnchors {
     fn drop(&mut self) {
-        let Some(entry) = self.entry.get_mut().take() else { return };
+        let Some(mut entry) = self.entry.get_mut().take() else { return };
+        let mut fresh = std::mem::take(self.fresh.get_mut());
+        if !fresh.is_empty() {
+            if fresh.len() < MAX_ANCHORS_PER_LAYER {
+                for (row, coord) in entry.anchors {
+                    if fresh.len() >= MAX_ANCHORS_PER_LAYER {
+                        break;
+                    }
+                    fresh.entry(row).or_insert(coord);
+                }
+            }
+            entry.anchors = fresh;
+        }
         if entry.anchors.is_empty() {
             return;
         }

@@ -7845,7 +7845,7 @@ fn render_frame_attempt(
             } else {
                 0
             };
-            let anchor_cache_gen = rustgis_map::cache_generation();
+            let anchor_cache_gen = layer.cache_gen();
             let layer_anchors = (diagram.is_some() && !display_only).then(|| {
                 diagrams::LayerAnchors::open(ds_ptr, layer.geometry_rev, anchor_grids, anchor_cache_gen, globe.is_some(), &key, anchor_lod)
             });

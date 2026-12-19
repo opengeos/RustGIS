@@ -473,9 +473,9 @@ impl Key {
     }
 
     /// Whether a cached `Water` built for `self` can serve `requested` without re-reading every
-    /// shore on the UI thread across zoom steps (#2640): exact matches always reuse, level-field-
-    /// only layers never depend on tile zoom, and a complete elevation-tile read at equal or finer
-    /// resolution (`cached_z >= req_z`) is reused when zooming out.
+    /// shore on the UI thread (#2640): exact matches always reuse, and level-field-only layers
+    /// never depend on tile zoom. Shores read from elevation tiles are reused only at the same
+    /// zoom, so a view's levels never depend on the zooms visited before it.
     fn reusable_for(&self, requested: &Key, water: &Water) -> bool {
         if !self.same_source(requested) {
             return false;
@@ -1933,7 +1933,7 @@ mod tests {
     }
 
     #[test]
-    fn water_cache_reuses_across_zoom_out_and_level_field_without_rereading_shores() {
+    fn water_cache_reuses_level_field_water_across_zooms_only() {
         let mut ds = rustgis_data::Dataset::new("lakes", rustgis_data::GeometryType::Polygon, vec![]);
         ds.push(None, vec![]);
         let key_at = |zoom, encoding| Key {
