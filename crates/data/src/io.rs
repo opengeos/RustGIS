@@ -2076,36 +2076,6 @@ pub fn stage_streamed_new<T, E: From<std::io::Error>>(
     Ok((staged, value))
 }
 
-/// [`stage_streamed`] for a brand-new destination that must never overwrite an existing file or
-/// symbolic link, even if another writer installs one before commit: refuses an existing
-/// destination up front before streaming (without creating a placeholder there), verifies on the
-/// caller's thread that the destination folder supports hard links, and pairs with
-/// [`StagedWrite::commit_new`], which links the staged file into place in O(1) without replacing
-/// anything already there.
-#[cfg(not(target_arch = "wasm32"))]
-pub fn stage_streamed_exclusive<T, E: From<std::io::Error>>(
-    path: &Path,
-    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
-) -> std::result::Result<(StagedWrite, T), E> {
-    crate::open_guard::check(path)?;
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e.into()),
-    }
-    let (staged, mut out) = open_staged(path.to_path_buf(), 1 << 20)?;
-    // Probe hard-link support on the worker thread before streaming so `commit_new` never has to
-    // fall back to copying file contents on the desktop UI thread.
-    if let Some(tmp) = staged.tmp.as_deref() {
-        let probe = temp_beside(path)?;
-        std::fs::hard_link(tmp, &probe)?;
-        std::fs::remove_file(&probe)?;
-    }
-    let value = write(&mut out)?;
-    sync_staged(out)?;
-    Ok((staged, value))
-}
-
 /// A destination reserved for a write ([`stage_streamed_new`]), and a folder made for it, removed
 /// while the write isn't installed: the reservation while it is still empty, the folder while
 /// nothing else is in it.
@@ -2339,32 +2309,6 @@ impl StagedWrite {
             sync_folder(&self.path);
         }
         Ok(())
-    }
-
-    /// Installs the staged file only when nothing exists at its destination (atomically refusing
-    /// to overwrite a file or symbolic link installed meanwhile), checking Cancel before
-    /// installation. Always runs in O(1) via `hard_link` with no fallback file copy. Dropping the
-    /// write or an error discards the temporary file without touching the destination. Returns the
-    /// temporary file's path if installation succeeded but removing the temporary link failed, so
-    /// the caller can notify the user.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn commit_new(mut self) -> std::io::Result<Option<std::path::PathBuf>> {
-        if crate::progress::check().is_err() {
-            return Err(std::io::Error::other(DataError::Cancelled));
-        }
-        let mut leftover = None;
-        if let Some(tmp) = self.tmp.take() {
-            if let Err(e) = std::fs::hard_link(&tmp, &self.path) {
-                self.tmp = Some(tmp);
-                return Err(e);
-            }
-            if std::fs::remove_file(&tmp).is_err() {
-                leftover = Some(tmp);
-            }
-            (self.reserved, self.folder) = (None, None);
-            sync_folder(&self.path);
-        }
-        Ok(leftover)
     }
 }
 
@@ -11070,41 +11014,6 @@ mod tests {
         let (staged, ()) = stage_streamed_new::<_, std::io::Error>(&dest, Some(&folder), |w| w.write_all(b"pixels")).unwrap();
         staged.commit().unwrap();
         assert_eq!(std::fs::read(&dest).unwrap(), b"pixels");
-    }
-
-    /// `stage_streamed_exclusive` + `commit_new` refuses to overwrite a destination created
-    /// before staging or installed concurrently before commit, and cleans up its staged temp file.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn exclusive_staged_write_never_overwrites_concurrent_destination() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("upload.json");
-
-        // Staging succeeds without leaving a placeholder at `dest`.
-        let (staged, ()) = stage_streamed_exclusive::<_, std::io::Error>(&dest, |w| w.write_all(b"uploaded")).unwrap();
-        assert!(!dest.exists(), "exclusive staging must not leave a placeholder at dest");
-
-        // Another writer creates `dest` before commit: commit_new must refuse and preserve it.
-        std::fs::write(&dest, b"concurrent").unwrap();
-        let err = staged.commit_new().unwrap_err();
-        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
-        assert_eq!(std::fs::read(&dest).unwrap(), b"concurrent");
-        // No temp files left behind.
-        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(entries, vec![std::ffi::OsString::from("upload.json")]);
-
-        // Staging against an existing destination fails up front without calling the closure.
-        let taken = stage_streamed_exclusive::<(), std::io::Error>(&dest, |_| panic!("must not write over existing file"));
-        assert_eq!(taken.err().map(|e| e.kind()), Some(std::io::ErrorKind::AlreadyExists));
-
-        // Removing the destination lets a fresh exclusive stage + commit_new succeed cleanly.
-        std::fs::remove_file(&dest).unwrap();
-        let (staged, ()) = stage_streamed_exclusive::<_, std::io::Error>(&dest, |w| w.write_all(b"uploaded")).unwrap();
-        assert!(staged.commit_new().unwrap().is_none());
-        assert_eq!(std::fs::read(&dest).unwrap(), b"uploaded");
-        let entries: Vec<_> = std::fs::read_dir(dir.path()).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(entries, vec![std::ffi::OsString::from("upload.json")]);
     }
 
     /// Each extra cell is counted, including empty ones, and each affected row once, preserving named data.

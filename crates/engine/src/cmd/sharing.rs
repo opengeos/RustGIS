@@ -1101,6 +1101,68 @@ fn save_web_link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Wo
     share_work(s, &q, "linkChart", "Save Web Link Chart", Some(item_id))
 }
 
+/// File created atomically with `create_new(true)` on the worker thread for `share.upload`:
+/// works on every filesystem (including FAT/exFAT/SMB/FUSE mounts without hard-link support),
+/// never overwrites an existing file or symbolic link, removes itself on drop if the worker fails,
+/// is cancelled, or landing fails/refuses (checking file identity on Unix so a replacement written
+/// by another process is never deleted), and disarms with zero I/O on the window thread once the
+/// `SharedItem` is recorded.
+#[cfg(not(target_arch = "wasm32"))]
+struct StagedUpload {
+    path: Option<PathBuf>,
+    #[cfg(unix)]
+    id: Option<(u64, u64)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl StagedUpload {
+    fn create(dest: &Path, store: &str, file: &str) -> Result<(Self, std::fs::File), String> {
+        rustgis_data::open_guard::check(dest).map_err(|e| super::exports::io_error(&e, dest.display()))?;
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(dest) {
+            Ok(f) => {
+                #[cfg(unix)]
+                let id = {
+                    use std::os::unix::fs::MetadataExt;
+                    f.metadata().ok().map(|m| (m.dev(), m.ino()))
+                };
+                Ok((
+                    Self {
+                        path: Some(dest.to_path_buf()),
+                        #[cfg(unix)]
+                        id,
+                    },
+                    f,
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!("{store} already has a file named {file}")),
+            Err(e) => Err(super::exports::io_error(&e, dest.display())),
+        }
+    }
+
+    /// Keeps the uploaded file once delivery succeeds, with zero filesystem I/O on the UI thread.
+    fn disarm(mut self) {
+        self.path = None;
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for StagedUpload {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if let Some(expected) = self.id
+                    && !std::fs::symlink_metadata(&path).is_ok_and(|m| (m.dev(), m.ino()) == expected)
+                {
+                    return;
+                }
+            }
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
     let UploadTarget { dest, store, store_path } = upload_target(&s.input_context(), p)?;
@@ -1123,59 +1185,40 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
         }
         rustgis_data::progress::begin(usize::try_from(len).unwrap_or(usize::MAX));
         let mut from = Read::take(from, MAX_UPLOAD + 1);
-        enum UploadErr {
-            Io(std::io::Error),
-            Msg(String),
-        }
-        impl From<std::io::Error> for UploadErr {
-            fn from(e: std::io::Error) -> Self {
-                Self::Io(e)
-            }
-        }
-        let (staged, bytes) = rustgis_data::io::stage_streamed_exclusive(&dest, |to| -> Result<u64, UploadErr> {
-            let mut buf = [0u8; 64 * 1024];
-            let mut bytes = 0u64;
-            loop {
-                rustgis_data::progress::check().map_err(|e| UploadErr::Msg(e.to_string()))?;
-                match from.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        bytes = bytes.saturating_add(n as u64);
-                        if bytes > MAX_UPLOAD {
-                            return Err(UploadErr::Msg(format!("{src}: uploads are at most {} MB", MAX_UPLOAD >> 20)));
-                        }
-                        to.write_all(&buf[..n]).map_err(|e| {
-                            UploadErr::Msg(super::exports::data_error(
-                                &rustgis_data::DataError::Io(e),
-                                format!("copying {src} to {}", dest.display()),
-                            ))
-                        })?;
-                        rustgis_data::progress::step(n).map_err(|e| UploadErr::Msg(e.to_string()))?;
+        let (staged, mut to) = StagedUpload::create(&dest, &store, &file)?;
+        let mut buf = [0u8; 64 * 1024];
+        let mut bytes = 0u64;
+        loop {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            match from.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes = bytes.saturating_add(n as u64);
+                    if bytes > MAX_UPLOAD {
+                        return Err(format!("{src}: uploads are at most {} MB", MAX_UPLOAD >> 20));
                     }
-                    Err(e) => {
-                        return Err(UploadErr::Msg(super::exports::data_error(
-                            &rustgis_data::DataError::Io(e),
-                            format!("copying {src} to {}", dest.display()),
-                        )));
-                    }
+                    to.write_all(&buf[..n]).map_err(|e| {
+                        super::exports::data_error(&rustgis_data::DataError::Io(e), format!("copying {src} to {}", dest.display()))
+                    })?;
+                    rustgis_data::progress::step(n).map_err(|e| e.to_string())?;
+                }
+                Err(e) => {
+                    return Err(super::exports::data_error(
+                        &rustgis_data::DataError::Io(e),
+                        format!("copying {src} to {}", dest.display()),
+                    ));
                 }
             }
-            Ok(bytes)
-        })
-        .map_err(|e| match e {
-            UploadErr::Msg(m) => m,
-            UploadErr::Io(io) if io.kind() == std::io::ErrorKind::AlreadyExists => {
-                format!("{store} already has a file named {file}")
-            }
-            UploadErr::Io(io) => super::exports::io_error(&io, dest.display()),
-        })?;
+        }
+        to.sync_all().map_err(|e| super::exports::io_error(&e, dest.display()))?;
+        drop(to);
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let path = dest.display().to_string();
         let control = rustgis_analysis::control::current();
         let then: super::exports::Then = Box::new(move |s, answer| {
             let _reservation = reservation;
             {
-                let _probe = rustgis_analysis::control::install_progress(control.clone());
+                let _probe = rustgis_analysis::control::install_progress(control);
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
             }
             revalidate_store(s, Some(&store_snapshot))?;
@@ -1183,17 +1226,7 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
             let mut recorded_id = 0u32;
             let path_for_edit = path.clone();
             check_shared_room(s)?;
-            let leftover_tmp = {
-                let _probe = rustgis_analysis::control::install_progress(control);
-                staged.commit_new().map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::AlreadyExists {
-                        format!("{store} already has a file named {file}")
-                    } else {
-                        super::exports::io_error(&e, dest.display())
-                    }
-                })?
-            };
-            if let Err(e) = share_edit(s, "Upload File", |s| {
+            share_edit(s, "Upload File", |s| {
                 make_room(s)?;
                 recorded_id = s.project.shared.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
                 s.project.shared.push(SharedItem {
@@ -1209,16 +1242,8 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
                     remote: None,
                 });
                 Ok(Value::Null)
-            }) {
-                let _ = std::fs::remove_file(&dest);
-                return Err(e);
-            }
-            if let Some(leftover) = leftover_tmp {
-                s.notify(
-                    format!("Uploaded to {path}, but temporary file {} could not be removed; remove it by hand", leftover.display()),
-                    false,
-                );
-            }
+            })?;
+            staged.disarm();
             *answer = json!({"item": recorded_id, "path": path, "bytes": bytes});
             Ok(())
         });
@@ -3158,18 +3183,41 @@ mod tests {
         assert!(!dest.exists(), "unconfirmed-store upload must not leave file behind");
         s.project.data_stores[0].this_session = true;
 
-        // If another writer installs `dest` after the worker stages, landing must refuse without
+        // If another writer creates `dest` before the worker runs, the worker refuses without
         // overwriting that file.
         let race_run =
             crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
                 .unwrap();
         let race_started = race_run.started();
-        let race_wrote = race_run.run(&rustgis_analysis::control::Control::stoppable());
         std::fs::write(&dest, b"external-owner").unwrap();
+        let race_wrote = race_run.run(&rustgis_analysis::control::Control::stoppable());
         let race_err = crate::cmd::exports::export_land(&mut s, race_started, race_wrote).unwrap_err();
         assert!(race_err.contains("already has a file named"), "{race_err}");
         assert_eq!(std::fs::read(&dest).unwrap(), b"external-owner");
         std::fs::remove_file(&dest).unwrap();
+
+        // On Unix, if another process replaces `dest` with a different inode before a refused
+        // landing drops `StagedUpload`, cleanup must leave the replacement file intact.
+        #[cfg(unix)]
+        {
+            let replace_run = crate::cmd::exports::export_start(
+                &mut s,
+                "share.upload",
+                &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}),
+            )
+            .unwrap();
+            let replace_started = replace_run.started();
+            let replace_wrote = replace_run.run(&rustgis_analysis::control::Control::stoppable());
+            let replacement = store_dir.join("replacement.tmp");
+            std::fs::write(&replacement, b"external-replacement").unwrap();
+            std::fs::rename(&replacement, &dest).unwrap();
+            s.project.data_stores[0].this_session = false;
+            let replace_err = crate::cmd::exports::export_land(&mut s, replace_started, replace_wrote).unwrap_err();
+            assert!(replace_err.contains("was removed or changed"), "{replace_err}");
+            assert_eq!(std::fs::read(&dest).unwrap(), b"external-replacement");
+            std::fs::remove_file(&dest).unwrap();
+            s.project.data_stores[0].this_session = true;
+        }
 
         // If recording is refused at landing (all MAX_ITEMS slots held by remote items), the
         // store directory stays empty.
