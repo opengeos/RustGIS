@@ -68,8 +68,8 @@ struct Drape {
 struct Extruded {
     of: MeshOf,
     mesh: Arc<Mesh>,
-    /// Each vertex's ground point (ground px at `of.cam`) and height above it (logical px), to
-    /// place it again.
+    /// Each vertex's ground point (ground px at `of.cam`) and height above it (logical px at
+    /// `of.cam`'s resolution), to place it again.
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop places a kept mesh for another camera"))]
     ground: Vec<[f32; 2]>,
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop places a kept mesh for another camera"))]
@@ -562,6 +562,14 @@ impl TiltDrape {
         let shapes = Arc::clone(&d.shapes);
         #[cfg(not(target_arch = "wasm32"))]
         self.take_mesh(&of);
+        // The same view at another place on the screen (a drape's own mesh is built at the
+        // origin): its vertices moved there once.
+        if let Some(e) =
+            self.extruded.as_mut().filter(|e| e.of.rect.min != rect.min && e.of.rect.size() == rect.size() && MeshOf { rect, ..e.of } == of)
+        {
+            Arc::make_mut(&mut e.mesh).translate(rect.min - e.of.rect.min);
+            e.of.rect = rect;
+        }
         if let Some(e) = self.extruded.as_ref().filter(|e| e.of == of) {
             return (!e.mesh.indices.is_empty()).then(|| Arc::clone(&e.mesh));
         }
@@ -756,8 +764,8 @@ impl TiltDrape {
 /// How many features an extrusion mesh is built for between looks at its stop flag.
 const STOP_EVERY: usize = 512;
 
-/// A mesh with each vertex's ground point (ground px) and height above it (logical px), as
-/// [`Extruded`] keeps it.
+/// A mesh with each vertex's ground point (ground px) and height above it (logical px at the
+/// camera's resolution), as [`Extruded`] keeps it.
 #[derive(Default)]
 struct Raised {
     mesh: Mesh,
@@ -1846,9 +1854,12 @@ mod tests {
         wait(&mut d, &ctx, &mut m, key, 1.0);
         let serial = d.drape.as_ref().map(|d| d.serial);
         assert!(serial != first && d.extruded.as_ref().is_some_and(|e| Some(e.of.serial) == serial), "its own mesh");
-        let kept = d.extrusions(&ctx, rect, &m.camera, fog).expect("the blocks stand up");
+        // The map view's place on the screen isn't the origin it was built at: moved there, not
+        // built again.
+        let there = rect.translate(egui::vec2(10.0, 20.0));
+        let kept = d.extrusions(&ctx, there, &m.camera, fog).expect("the blocks stand up");
         assert!(d.mesh_job.is_none(), "nothing more to build for the view it was drawn for");
-        assert_eq!(*kept, at_once(&d, rect, &m.camera, fog));
+        assert_eq!(*kept, at_once(&d, there, &m.camera, fog));
         for l in &mut m.layers {
             l.min_scale = Some(1.0);
         }
