@@ -329,6 +329,7 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         }
         return;
     }
+    let mut grid_changed = false;
     ui.add_enabled_ui(!f.pending, |ui| {
         let title = f
             .image
@@ -336,17 +337,18 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
             .map(|l| crate::i18n::shaped(&l.name))
             .unwrap_or_else(|| crate::annotation::layer_grid_name(app));
         crate::annotation::labeled_combo_box(ui, "shape-convert-construction-grid", tl!("Construction Grid"), &title, |ui| {
-            changed |= ui.selectable_value(&mut f.image, None, crate::annotation::layer_grid_name(app)).changed();
+            grid_changed |= ui.selectable_value(&mut f.image, None, crate::annotation::layer_grid_name(app)).changed();
             for l in app.session.map().layers.iter().filter(|l| l.raster.is_some()) {
-                changed |= ui.selectable_value(&mut f.image, Some(l.id), crate::i18n::shaped(&l.name)).changed();
+                grid_changed |= ui.selectable_value(&mut f.image, Some(l.id), crate::i18n::shaped(&l.name)).changed();
             }
         });
     });
-    if changed {
+    if grid_changed {
+        let had_proposal = f.proposal.is_some();
         f.proposal = None;
         f.image_stamp = None;
         f.frame = None;
-        f.error = None;
+        f.error = had_proposal.then(|| tl!("The construction grid changed. Preview the conversion again.").into());
     }
     let shape_layer_units = crate::annotation::grid_units(&crate::annotation::layer_frame(app)).unwrap_or_default();
     ui.small(if f.image.is_some() {
