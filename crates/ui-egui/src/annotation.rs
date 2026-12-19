@@ -207,8 +207,9 @@ enum LayerFrameSource {
 
 /// The grid new shapes use without an image: the target layer's own when it is held in a
 /// projected system (#2032 C2f-6); the map's projected system when the layer is geographic; on a
-/// map in Web Mercator or longitude/latitude, the WGS 84 UTM zone around the view's centre, so a
-/// typed width is ground metres, within about 0.1% inside the zone (#4906); else (no view, or a
+/// map in Web Mercator or longitude/latitude whose view spans at most 18° of longitude, the WGS 84
+/// UTM zone around the view's centre, so a typed width is ground metres, within about 0.1% inside
+/// the zone (#4906, #5048); else (no view, a wide view spanning more than 18° of longitude, or a
 /// view past UTM's 84° N and 80° S) Web Mercator grid metres.
 fn layer_frame_source(app: &RustGisApp) -> (Frame, LayerFrameSource) {
     let Some(crs) = app.session.active_layer.and_then(|id| app.session.map().layer(id)).map(|l| l.dataset.coord_crs()) else {
@@ -237,10 +238,17 @@ fn layer_frame_source(app: &RustGisApp) -> (Frame, LayerFrameSource) {
     (Frame::default(), LayerFrameSource::WebMercator)
 }
 
+/// Maximum horizontal longitude span (degrees) for which the view's central WGS 84 UTM zone is
+/// chosen automatically on Web Mercator and geographic maps (#5048). Past 18° across, shapes near
+/// the view edge reach far enough from the central meridian that UTM scale distortion overtakes
+/// Web Mercator's at low latitudes.
+const MAX_UTM_VIEW_LON_SPAN_DEG: f64 = 18.0;
+
 /// The WGS 84 UTM zone around the centre of the view of a map in Web Mercator or
 /// longitude/latitude (the camera's centre, not the middle of the places the view shows, which
-/// spans every longitude once the view holds a pole); `None` on another map, with no view yet, or
-/// with a centre past the latitudes UTM covers.
+/// spans every longitude once the view holds a pole); `None` on another map, with no view yet, on
+/// a view wider than [`MAX_UTM_VIEW_LON_SPAN_DEG`] of longitude, or with a centre past the
+/// latitudes UTM covers.
 fn view_utm_zone(app: &RustGisApp) -> Option<Crs> {
     let (w, h) = app.session.view_size;
     let map = app.session.map();
@@ -248,8 +256,26 @@ fn view_utm_zone(app: &RustGisApp) -> Option<Crs> {
     if !(flat && w > 0.0 && h > 0.0) {
         return None;
     }
-    let c = map.flat().inverse_unnoted(map.camera.center)?;
+    let proj = map.flat();
+    let c = proj.inverse_unnoted(map.camera.center)?;
     if !c.x.is_finite() || !(-80.0..=84.0).contains(&c.y) {
+        return None;
+    }
+    let ext = map.camera.extent(w, h);
+    let step_x = (ext.width() * 0.01).min(1000.0);
+    let lon_span = if step_x > 0.0
+        && let Some(p_plus) = proj.inverse_unnoted(rustgis_engine::geom::Coord::new(map.camera.center.x + step_x, map.camera.center.y))
+        && let Some(p_minus) = proj.inverse_unnoted(rustgis_engine::geom::Coord::new(map.camera.center.x - step_x, map.camera.center.y))
+    {
+        let mut dlon = (p_plus.x - p_minus.x).abs();
+        if dlon > 180.0 {
+            dlon = (360.0 - dlon).abs();
+        }
+        (dlon / (2.0 * step_x)) * ext.width()
+    } else {
+        f64::INFINITY
+    };
+    if !lon_span.is_finite() || lon_span > MAX_UTM_VIEW_LON_SPAN_DEG {
         return None;
     }
     let zone = ((c.x + 180.0) / 6.0).floor().rem_euclid(60.0) as u32 + 1;
@@ -290,6 +316,42 @@ pub(crate) fn grid_units(frame: &Frame) -> Option<String> {
         "Grid units of {system}: grid x is its x, grid y minus its y; angle clockwise from grid x.",
         &[("system", &crs.label())],
     ))
+}
+
+/// Draws a labelled combo box whose selected text can be long without squeezing its label into
+/// single-letter vertical lines (#5048). Places the label beside the combo when at least 120 pt
+/// remains for the combo, otherwise stacks the label above it, keeping `labelled_by` and full-text
+/// hover in both layouts.
+pub(crate) fn labeled_combo_box(ui: &mut egui::Ui, id: &str, label_text: &str, selected: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    const MIN_COMBO_WIDTH: f32 = 120.0;
+    let label_width =
+        ui.painter().layout_no_wrap(label_text.to_owned(), egui::TextStyle::Body.resolve(ui.style()), ui.visuals().text_color()).size().x;
+    let avail = ui.available_width();
+    let spacing = ui.spacing().item_spacing.x;
+    if avail < label_width + spacing + MIN_COMBO_WIDTH {
+        let label = ui.label(label_text);
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(selected)
+            .width(avail.max(MIN_COMBO_WIDTH))
+            .truncate()
+            .show_ui(ui, add_contents)
+            .response
+            .labelled_by(label.id)
+            .on_hover_text(selected);
+    } else {
+        ui.horizontal(|ui| {
+            let label = ui.label(label_text);
+            let combo_w = ui.available_width().max(MIN_COMBO_WIDTH);
+            egui::ComboBox::from_id_salt(id)
+                .selected_text(selected)
+                .width(combo_w)
+                .truncate()
+                .show_ui(ui, add_contents)
+                .response
+                .labelled_by(label.id)
+                .on_hover_text(selected);
+        });
+    }
 }
 
 /// Only new objects use this choice. Existing objects keep their own frozen frame.
@@ -459,12 +521,11 @@ pub(crate) fn grid_controls(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let _ = app.run("ui.annotationImage", json!({"image":image}));
     }
     let mut pixels = app.annotation.pixels;
-    egui::ComboBox::new("annotation-construction-grid", tl!("Grid"))
-        .selected_text(if pixels { tl!("Original image pixels").to_string() } else { layer_grid_name(app) })
-        .show_ui(ui, |ui| {
-            ui.add_enabled_ui(available, |ui| ui.selectable_value(&mut pixels, true, tl!("Original image pixels")));
-            ui.selectable_value(&mut pixels, false, layer_grid_name(app));
-        });
+    let grid_selected = if pixels { tl!("Original image pixels").to_string() } else { layer_grid_name(app) };
+    labeled_combo_box(ui, "annotation-construction-grid", tl!("Grid"), &grid_selected, |ui| {
+        ui.add_enabled_ui(available, |ui| ui.selectable_value(&mut pixels, true, tl!("Original image pixels")));
+        ui.selectable_value(&mut pixels, false, layer_grid_name(app));
+    });
     if pixels != app.annotation.pixels {
         let _ = app.run("ui.annotationGrid", json!({"pixels":pixels}));
     }
@@ -777,6 +838,11 @@ mod tests {
             assert_eq!(layer_frame(&app), Frame::default());
             assert_eq!(layer_grid_name(&app), "Web Mercator grid metres");
         }
+        // Wide country/continental view (> 18° longitude span) falls back to Web Mercator so
+        // shapes far from the central meridian avoid excessive UTM scale distortion (#5048).
+        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-65.0, -20.0, -35.0, 0.0)));
+        assert_eq!(layer_frame(&app), Frame::default());
+        assert_eq!(layer_grid_name(&app), "Web Mercator grid metres");
     }
 
     #[test]

@@ -260,6 +260,7 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
     }
     if !grid_current(app, &f) {
         let was_pending = f.pending;
+        let had_proposal = f.proposal.is_some();
         #[cfg(not(target_arch = "wasm32"))]
         if was_pending {
             app.reads.cancel_shape_conversion(f.request);
@@ -268,7 +269,7 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         f.apply_after_fit = false;
         f.proposal = None;
         f.frame = None;
-        f.error = was_pending.then(|| tl!("The construction grid changed. Preview the conversion again.").into());
+        f.error = (was_pending || had_proposal).then(|| tl!("The construction grid changed. Preview the conversion again.").into());
     }
     ui.heading(tl!("Convert to Shape"));
     ui.small(tl!("Replaces only this polygon. Its ID and attributes are preserved. Apply is undoable."));
@@ -332,9 +333,9 @@ pub(crate) fn panel(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let title = f
             .image
             .and_then(|id| app.session.map().layer(id))
-            .map(|l| l.name.clone())
+            .map(|l| crate::i18n::shaped(&l.name))
             .unwrap_or_else(|| crate::annotation::layer_grid_name(app));
-        egui::ComboBox::from_label(tl!("Construction Grid")).selected_text(crate::i18n::shaped(&title)).show_ui(ui, |ui| {
+        crate::annotation::labeled_combo_box(ui, "shape-convert-construction-grid", tl!("Construction Grid"), &title, |ui| {
             changed |= ui.selectable_value(&mut f.image, None, crate::annotation::layer_grid_name(app)).changed();
             for l in app.session.map().layers.iter().filter(|l| l.raster.is_some()) {
                 changed |= ui.selectable_value(&mut f.image, Some(l.id), crate::i18n::shaped(&l.name)).changed();
@@ -460,7 +461,7 @@ mod tests {
         open(&mut app, &json!({"kind":"rotatedBox"})).unwrap();
         app
     }
-    fn harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+    pub(super) fn harness(app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
         egui_kittest::Harness::builder()
             .with_size(egui::vec2(500., 1100.))
             .with_max_steps(1000)
@@ -960,5 +961,29 @@ mod overlap_tests {
         assert_eq!(app.conversion.menu.map(|t| (t.layer, t.row)), Some((id, 0)));
         pick(&mut app, c, true);
         assert_eq!(app.conversion.menu.map(|t| (t.layer, t.row)), Some((id, 1)));
+    }
+
+    #[test]
+    fn shape_conversion_notifies_when_grid_changes_after_preview() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = super::tests::app();
+        app.session.view_size = (800.0, 600.0);
+        assert!(app.session.zoom_to(&rustgis_engine::geom::Extent::new(-42.95, -20.80, -42.82, -20.70)));
+        let mut h = super::tests::harness(app);
+        h.get_by_label("Preview Conversion").click();
+        h.run();
+        assert!(h.state().conversion.form.as_ref().unwrap().proposal.is_some());
+        assert!(h.state().conversion.form.as_ref().unwrap().error.is_none());
+
+        // Pan into another UTM zone while reviewing the completed preview.
+        assert!(h.state_mut().session.zoom_to(&rustgis_engine::geom::Extent::new(-49.0, -20.80, -48.8, -20.70)));
+        h.run();
+        let form = h.state().conversion.form.as_ref().unwrap();
+        assert!(form.proposal.is_none(), "stale preview must be cleared");
+        assert_eq!(
+            form.error.as_deref(),
+            Some("The construction grid changed. Preview the conversion again."),
+            "clearing a completed preview on grid change must show a notice"
+        );
     }
 }
