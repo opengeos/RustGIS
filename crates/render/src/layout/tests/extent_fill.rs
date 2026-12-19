@@ -417,4 +417,22 @@ fn globe_outline_bisects_horizon_crossings_and_flat_chords() {
         .filter(|&(x, y)| pm.pixel(x, y).is_some_and(|p| p.red() > 0))
         .fold((u32::MAX, 0u32), |(lo, hi), (_, y)| (lo.min(y), hi.max(y)));
     assert!(max_y.saturating_sub(min_y) >= 15, "grazing limb arc should span ~19 px, got {}..={}", min_y, max_y);
+
+    // 4. Ultra-thin grazing chord along lon = 80.4058 deg (visible only for |lat| < 0.3 deg, less
+    //    than 0.03 of the 22.1 deg span): the C^2 bound must still locate it well inside budget.
+    let thin_grazing = [Some(Coord::new(80.4058, 19.605)), Some(Coord::new(80.4058, -2.5))];
+    assert!(overview_g.forward(Coord::new(80.4058, 19.605)).is_none());
+    assert!(overview_g.forward(Coord::new(80.4058, -2.5)).is_none());
+    let (tx, ty) = overview_g.forward(Coord::new(80.4058, 0.0)).expect("(80.4058, 0.0) barely clears the horizon");
+    let mut canvas = Canvas::new(600, 600).unwrap();
+    super::super::frame::outline_lonlat(&mut canvas, &map, &overview_view, &thin_grazing, false, Rgba::rgb(255, 0, 0), 2.0);
+    let pm = canvas.into_pixmap();
+    let hit_thin = (-2..=2).any(|dy| {
+        (-2..=2).any(|dx| {
+            let Some(x) = u32::try_from(tx.round() as i32 + dx).ok() else { return false };
+            let Some(y) = u32::try_from(ty.round() as i32 + dy).ok() else { return false };
+            pm.pixel(x, y).is_some_and(|p| p.red() > 0)
+        })
+    });
+    assert!(hit_thin, "thin grazing chord near ({tx}, {ty}) must be found and drawn");
 }

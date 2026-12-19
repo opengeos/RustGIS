@@ -1410,27 +1410,53 @@ fn extent_ring_contains_centre(ring: &[Coord], centre: Coord) -> bool {
     })
 }
 
+/// Upper bound on `|cos(lat)|` over the linear latitude interval between `a_lat` and `b_lat`
+/// (in degrees); returns `1.0` when the interval crosses the equator or leaves `[-90, 90]`.
+fn chord_cos_max(a_lat: f64, b_lat: f64) -> f64 {
+    if (-90.0..=90.0).contains(&a_lat) && (-90.0..=90.0).contains(&b_lat) {
+        if a_lat * b_lat <= 0.0 { 1.0 } else { a_lat.abs().min(b_lat.abs()).to_radians().cos() }
+    } else {
+        1.0
+    }
+}
+
+/// Sub-interval of `[0, 1]` queued by [`find_visible_chord_t`] with its view-frame `z` values and
+/// upper bound.
+struct ChordInterval {
+    lo: f64,
+    z_lo: f64,
+    hi: f64,
+    z_hi: f64,
+    bound: f64,
+}
+
 /// Searches `t` in `(0, 1)` for a point on `(a.x + d_lon * t, a.y + d_lat * t)` visible on `g`,
-/// using best-first Lipschitz branch-and-bound on the view-frame `z` component.
+/// using best-first branch-and-bound on the view-frame `z` component.
 ///
-/// Along a linear longitude/latitude path, the unit-sphere speed is bounded above by
-/// `L = hypot(d_lon_rad * cos_max, d_lat_rad)`, so on `[lo, hi]` the maximum `z` cannot exceed
-/// `0.5 * (z_lo + z_hi + L * (hi - lo))`. Any sub-interval whose bound stays at or below
-/// `g.horizon()` cannot cross the visible disc and is pruned immediately.
+/// Along a linear longitude/latitude path `p(t)`, both the first derivative (`|z'| <= L`) and
+/// second derivative (`|z''| <= M2`) are bounded analytically on the unit sphere, so on `[lo, hi]`
+/// of width `w = hi - lo`, `max z(t)` cannot exceed either `0.5 * (z_lo + z_hi + L * w)` or the
+/// quadratic interpolation bound `max(z_lo, z_hi) + 0.125 * M2 * w^2`. Sub-intervals whose tighter
+/// bound stays at or below `g.horizon()` cannot cross the visible disc and are pruned immediately.
 fn find_visible_chord_t(g: &rustgis_map::globe::Globe, a: Coord, d_lon: f64, d_lat: f64) -> Option<f64> {
     if !a.is_finite() || !d_lon.is_finite() || !d_lat.is_finite() {
         return None;
     }
-    let b_y = a.y + d_lat;
-    let cos_max = if (-90.0..=90.0).contains(&a.y) && (-90.0..=90.0).contains(&b_y) {
-        if a.y * b_y <= 0.0 { 1.0 } else { a.y.abs().min(b_y.abs()).to_radians().cos() }
-    } else {
-        1.0
-    };
-    let lip = (d_lon.to_radians() * cos_max).hypot(d_lat.to_radians());
+    let lon_rad = d_lon.to_radians();
+    let lat_rad = d_lat.to_radians();
+    let cos_max = chord_cos_max(a.y, a.y + d_lat);
+    let lip = (lon_rad * cos_max).hypot(lat_rad);
     if lip <= 0.0 || !lip.is_finite() {
         return None;
     }
+    // Exact bound on ||e''(t)||^2 = (a^2 + b^2)^2 cos^2(lat) + (4 a^2 b^2 + b^4) sin^2(lat).
+    let (a2, b2) = (lon_rad * lon_rad, lat_rad * lat_rad);
+    let m2 = (a2 + b2).max(lat_rad.abs() * (4.0 * a2 + b2).sqrt());
+    let upper_bound = |z_lo: f64, z_hi: f64, w: f64| {
+        let c1 = 0.5 * (z_lo + z_hi + lip * w);
+        let c2 = z_lo.max(z_hi) + 0.125 * m2 * w * w;
+        c1.min(c2)
+    };
     let h = g.horizon();
     let sample_z = |t: f64| {
         let p = Coord::new(a.x + d_lon * t, a.y + d_lat * t);
@@ -1441,35 +1467,36 @@ fn find_visible_chord_t(g: &rustgis_map::globe::Globe, a: Coord, d_lon: f64, d_l
         z.is_finite().then_some(z)
     };
     let (z0, z1) = (sample_z(0.0)?, sample_z(1.0)?);
-    let ub0 = 0.5 * (z0 + z1 + lip);
+    let ub0 = upper_bound(z0, z1, 1.0);
     if !ub0.is_finite() || ub0 <= h {
         return None;
     }
-    // Bound total work for hostile or grazing inputs; normal off-probe chords converge in a few steps.
-    const MAX_STEPS: usize = 64;
-    let mut stack: Vec<(f64, f64, f64, f64, f64)> = Vec::with_capacity(MAX_STEPS + 1);
-    stack.push((0.0, z0, 1.0, z1, ub0));
+    // The quadratic bound prunes non-peak sub-intervals in O(log(1/eps)) splits even for
+    // sub-pixel grazing arcs; cap total expansions to guard hostile inputs.
+    const MAX_STEPS: usize = 256;
+    let mut stack = Vec::with_capacity(32);
+    stack.push(ChordInterval { lo: 0.0, z_lo: z0, hi: 1.0, z_hi: z1, bound: ub0 });
     for _ in 0..MAX_STEPS {
-        let Some((best_idx, _)) = stack.iter().enumerate().max_by(|(_, p), (_, q)| p.4.total_cmp(&q.4)) else {
+        let Some((best_idx, _)) = stack.iter().enumerate().max_by(|(_, p), (_, q)| p.bound.total_cmp(&q.bound)) else {
             break;
         };
-        let (lo, z_lo, hi, z_hi, ub) = stack.swap_remove(best_idx);
-        if ub <= h {
+        let cur = stack.swap_remove(best_idx);
+        if cur.bound <= h {
             break;
         }
-        let mid = 0.5 * (lo + hi);
+        let mid = 0.5 * (cur.lo + cur.hi);
         let Some(z_mid) = sample_z(mid) else { continue };
         if z_mid > h {
             return Some(mid);
         }
-        let half_lip = lip * (mid - lo);
-        let left_ub = 0.5 * (z_lo + z_mid + half_lip);
+        let half = mid - cur.lo;
+        let left_ub = upper_bound(cur.z_lo, z_mid, half);
         if left_ub > h {
-            stack.push((lo, z_lo, mid, z_mid, left_ub));
+            stack.push(ChordInterval { lo: cur.lo, z_lo: cur.z_lo, hi: mid, z_hi: z_mid, bound: left_ub });
         }
-        let right_ub = 0.5 * (z_mid + z_hi + half_lip);
+        let right_ub = upper_bound(z_mid, cur.z_hi, half);
         if right_ub > h {
-            stack.push((mid, z_mid, hi, z_hi, right_ub));
+            stack.push(ChordInterval { lo: mid, z_lo: z_mid, hi: cur.hi, z_hi: cur.z_hi, bound: right_ub });
         }
     }
     None
@@ -1512,29 +1539,30 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
             pb.line_to(x, y);
         }
     };
-    let short_lerp = |a: Coord, b: Coord, t: f64| {
-        let d = (b.x - a.x + 540.0).rem_euclid(360.0) - 180.0;
-        Coord::new(a.x + d * t, a.y + (b.y - a.y) * t)
-    };
-    let bisect = |mut inside: Coord, mut outside: Coord, mut found: Option<(f64, f64)>| {
-        for _ in 0..24 {
-            let mid = short_lerp(inside, outside, 0.5);
-            match project(mid) {
-                Some(point) => (inside, found) = (mid, Some(point)),
-                None => outside = mid,
-            }
-        }
-        found
-    };
     let mut previous: Option<(Coord, Option<(f64, f64)>)> = None;
     for &c in ring {
         let at = c.and_then(project);
         if let (Some((last, last_at)), Some(c)) = (previous, c) {
+            // Samples can straddle ±180° on a regional projection without a wrapping edge:
+            // follow their short arc rather than bisect across the other side of the map.
+            let d_lon = (c.x - last.x + 540.0).rem_euclid(360.0) - 180.0;
+            let d_lat = c.y - last.y;
+            let at_t = |t: f64| Coord::new(last.x + d_lon * t, last.y + d_lat * t);
+            let bisect_t = |mut inside: f64, mut outside: f64, mut found: Option<(f64, f64)>| {
+                for _ in 0..24 {
+                    let mid = 0.5 * (inside + outside);
+                    match project(at_t(mid)) {
+                        Some(point) => (inside, found) = (mid, Some(point)),
+                        None => outside = mid,
+                    }
+                }
+                (inside, found)
+            };
             if last_at.is_some() != at.is_some() {
                 // Reach the overview's projection boundary or globe rim, rather than stop at the
                 // last sample inside it (#2433, #2643). Keep the valid side of 24 halvings.
-                let (inside, outside, found) = if last_at.is_some() { (last, c, last_at) } else { (c, last, at) };
-                push(bisect(inside, outside, found));
+                let (inside, outside, found) = if last_at.is_some() { (0.0, 1.0, last_at) } else { (1.0, 0.0, at) };
+                push(bisect_t(inside, outside, found).1);
             } else if let Some(g) = &globe
                 && last_at.is_none()
                 && at.is_none()
@@ -1542,29 +1570,18 @@ pub(super) fn outline_lonlat(pm: &mut Canvas, map: &Map, view: &View, ring: &[Op
                 // Chord case (#2643): two consecutive samples behind a globe's horizon can still
                 // span a visible arc across the disc; search adaptively for a visible interior
                 // point, bisect both rim crossings, and step along the visible arc.
-                let d_lon = (c.x - last.x + 540.0).rem_euclid(360.0) - 180.0;
-                let d_lat = c.y - last.y;
                 if let Some(t_mid) = find_visible_chord_t(g, last, d_lon, d_lat) {
-                    let at_t = |t: f64| Coord::new(last.x + d_lon * t, last.y + d_lat * t);
-                    let mid_pt = g.forward(at_t(t_mid));
-                    let bisect_t = |mut inside: f64, mut outside: f64, mut found: Option<(f64, f64)>| {
-                        for _ in 0..24 {
-                            let mid = 0.5 * (inside + outside);
-                            match g.forward(at_t(mid)) {
-                                Some(point) => (inside, found) = (mid, Some(point)),
-                                None => outside = mid,
-                            }
-                        }
-                        (inside, found)
-                    };
+                    let mid_pt = project(at_t(t_mid));
                     let (t_enter, enter_pt) = bisect_t(t_mid, 0.0, mid_pt);
                     let (t_exit, exit_pt) = bisect_t(t_mid, 1.0, mid_pt);
-                    let span_rad = d_lon.to_radians().hypot(d_lat.to_radians()) * (t_exit - t_enter);
+                    // Approximate visible arc length in radians for step sizing.
+                    let cos_max = chord_cos_max(last.y, last.y + d_lat);
+                    let span_rad = (d_lon.to_radians() * cos_max).hypot(d_lat.to_radians()) * (t_exit - t_enter);
                     let steps = ((span_rad / 0.035).ceil() as usize).clamp(1, 64);
                     push(enter_pt);
                     for k in 1..steps {
                         let t = t_enter + (t_exit - t_enter) * (k as f64 / steps as f64);
-                        push(g.forward(at_t(t)));
+                        push(project(at_t(t)));
                     }
                     push(exit_pt);
                     push(None);
