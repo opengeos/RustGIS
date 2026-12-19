@@ -761,6 +761,7 @@ impl Network {
         let mut adj_edges = vec![AdjEdge { to: 0, seg: 0, cost: 0.0 }; total_edges as usize];
         let seg_total = segs.len().max(1);
         let mut total_edge_cost = 0.0f64;
+        let mut max_edge_cost = 0.0f64;
         for (si, seg) in segs.iter().enumerate() {
             if pace.stop(4096) {
                 return Err(crate::control::Cancelled.into());
@@ -773,6 +774,7 @@ impl Network {
             let weight = lines.get(seg.line as usize).map_or(1.0, |&(_, w)| w);
             let cost = seg.len * weight;
             total_edge_cost += cost;
+            max_edge_cost = max_edge_cost.max(cost);
             if let Some(pos) = cursor.get_mut(seg.a as usize) {
                 let idx = *pos as usize;
                 *pos = pos.saturating_add(1);
@@ -829,7 +831,12 @@ impl Network {
             lines,
             components,
             seg_index,
-            finite_total_cost: total_edge_cost.is_finite(),
+            // Require headroom well below `f64::MAX` after accounting for both placed-end pieces
+            // so neither off-geodesic placement pieces nor path-order floating-point rounding can
+            // overflow `f64::MAX` while OD early-stop assumes every same-component path is finite.
+            finite_total_cost: total_edge_cost.is_finite()
+                && max_edge_cost.is_finite()
+                && (total_edge_cost + 2.0 * max_edge_cost) < f64::MAX / 2.0,
             skipped_segments,
             overflowing,
         })

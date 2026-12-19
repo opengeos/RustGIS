@@ -12,8 +12,13 @@ const MAX_BREAKS: usize = 32;
 /// The most rows a cost matrix may hold.
 const MAX_PAIRS: usize = 10_000_000;
 /// Estimated retained bytes per OD Cost Matrix output row across the intermediate `(usize, f64, f64)`
-/// vector and final five-column table.
-const OD_PAIR_BYTES: usize = 128;
+/// vector, final five-column table, and `Vec` growth margin.
+const OD_PAIR_BYTES: usize = (std::mem::size_of::<(usize, f64, f64)>()
+    + std::mem::size_of::<u64>()
+    + std::mem::size_of::<Option<rustgis_data::Geometry>>()
+    + 5 * std::mem::size_of::<rustgis_data::Value>())
+    * 5
+    / 4;
 /// Fewest network segments before Service Area splits its segment pass across worker threads.
 const SERVICE_AREA_PARALLEL_MIN_SEGMENTS: usize = 4096;
 /// How far a point may be moved onto the network when no snap distance is given, in metres.
@@ -380,7 +385,11 @@ pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>
     }
     // Each line's parts in each band, from each facility, joined where they meet.
     let seg_count = graph.segments();
-    let per_thread_scratch = 256 << 10;
+    // Each worker may hold one segment's stop list (its facilities plus both segment ends) with
+    // `Vec` growth headroom alongside per-chunk output scratch.
+    let largest_stops = on.values().map(|v| v.len()).max().unwrap_or(0).saturating_add(2);
+    let per_thread_scratch =
+        (256usize << 10).saturating_add(largest_stops.saturating_mul(std::mem::size_of::<(Coord, f64, Option<usize>)>()).saturating_mul(2));
     let threads = threads
         .unwrap_or_else(|| crate::parallel::threads_for_scratch(seg_count, SERVICE_AREA_PARALLEL_MIN_SEGMENTS, per_thread_scratch))
         .max(1);
@@ -660,10 +669,10 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                     self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
                 }
             }
-            // Early-stop by destination count only when no cutoff is set and every simple path in
-            // the graph is finite (`paths_always_finite()`): with a cutoff, the cutoff already
-            // bounds Dijkstra, and if extreme segment weights can sum to infinity, running to
-            // completion ensures overflowed same-component destinations are counted in `unreached`.
+            // Early-stop by destination count only when no cutoff is set and `paths_always_finite()`
+            // guarantees every path plus placed-end pieces stays well below `f64::MAX` in any
+            // summation order; otherwise run to completion so overflowed same-component
+            // destinations are counted in `unreached`.
             let want_early_count = cutoff.is_none() && count.is_some() && per_origin > 0 && graph.paths_always_finite();
             let mut best_known: HashMap<usize, f64> = HashMap::new();
             // Maintains the `per_origin` smallest destination cost bounds in O(log k) with zero
@@ -1912,5 +1921,26 @@ mod tests {
             heavy_res.messages
         );
         assert_eq!(heavy_unreached(&heavy_res), heavy_unreached(&heavy_full));
+
+        // Even when the sum of full segment costs stays finite (~1.67e308 < f64::MAX), a route
+        // near the overflow boundary disables early-stop (`paths_always_finite() == false`) so
+        // placed-end pieces or path-order rounding can never drop an unreached count.
+        let mut boundary = Dataset::new("boundary", GeometryType::Polyline, vec![Field::new("w", FieldType::Double)]);
+        for (x0, x1) in [(0.0, 0.01), (0.01, 0.02), (0.02, 0.03)] {
+            boundary.push(Some(Geometry::Line(vec![vec![c(x0, 0.0), c(x1, 0.0)]])), vec![Value::Float(5e304)]);
+        }
+        let boundary_graph = Graph::of(&boundary, &[0, 1, 2], Some(0)).unwrap();
+        assert!(!boundary_graph.paths_always_finite());
+        let boundary_inputs =
+            map(vec![boundary, points("orig", &[Some(c(0.0, 0.0))]), points("dest", &[Some(c(0.005, 0.0)), Some(c(0.03, 0.0))])]);
+        let b_count = od_cost_matrix(
+            &boundary_inputs,
+            &json!({"network": "boundary", "origins": "orig", "destinations": "dest", "costField": "w", "count": 1}),
+        )
+        .unwrap();
+        let b_full =
+            od_cost_matrix(&boundary_inputs, &json!({"network": "boundary", "origins": "orig", "destinations": "dest", "costField": "w"}))
+                .unwrap();
+        assert_eq!(heavy_unreached(&b_count), heavy_unreached(&b_full));
     }
 }
