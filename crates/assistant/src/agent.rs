@@ -1259,8 +1259,25 @@ impl Agent {
         let spectral = command == Some("raster.spectral") && rustgis_engine::cmd::imagery::spectral_reads_in_place(s, params);
         let raster_read = (identify || spectral || command.is_some_and(|c| rustgis_engine::cmd::surface::reads_in_place(s, c, params)))
             && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()));
-        let background_read =
-            cfg!(not(target_arch = "wasm32")) && matches!(command, Some("analysis.route" | "labels.convert" | "labels.report"));
+        let background_read = cfg!(not(target_arch = "wasm32"))
+            && matches!(
+                command,
+                Some(
+                    "analysis.route"
+                        | "labels.convert"
+                        | "labels.report"
+                        | "edit.calculateGeometry"
+                        | "table.statistics"
+                        | "info.chart"
+                        | "data.similar"
+                        | "topology.validate"
+                        | "edit.previewShapeConversion"
+                        | "raster.imageGrid"
+                        | "layer.sizeBy"
+                        | "map.reloadTiles"
+                        | "map.repairTiles"
+                )
+            );
         let area_read = cfg!(not(target_arch = "wasm32"))
             && command.is_some_and(|c| rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, params));
         if allow && call.name == "run_command" && (raster_read || background_read || area_read) {
@@ -2425,5 +2442,65 @@ mod tests {
         let step = a.finish_read(a.generation(), done, &mut s);
         assert!(matches!(step, Step::Send(_)), "{step:?}");
         assert_eq!(s.map().layer(id).unwrap().labels.default.by.text.as_deref(), Some("$area"));
+    }
+
+    /// On the desktop, Assistant `edit.calculateGeometry` pauses for the scoped background worker
+    /// via `Step::Read`, lands the calculated field on completion, and delivers the terminal JSON
+    /// payload back to the model (#5058).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_calculate_geometry_pauses_for_background_read_and_lands() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        use rustgis_engine::geom::Coord;
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(10.0, 20.0))), vec![Cell::Text("Alpha".into())]);
+        let id = s.map_mut().add_dataset(ds);
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("calculate x for Cities", &s), Step::Send(_)));
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "cg1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({
+                                "command": "edit.calculateGeometry",
+                                "params": {
+                                    "layer": "Cities",
+                                    "field": "lon_x",
+                                    "create": true,
+                                    "property": "x",
+                                    "unit": "deg",
+                                    "scope": "all"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let reply = Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] });
+        assert_eq!(a.receive(a.generation(), reply, &mut s), Step::Read, "must pause for background read worker");
+        assert!(s.map().layer(id).unwrap().dataset.field_index("lon_x").is_none(), "must not land before worker finishes");
+        let ahead = a.take_read().expect("pending read prepared");
+        let done = ahead.run(&rustgis_engine::analysis::control::Control::stoppable());
+        let step = a.finish_read(a.generation(), done, &mut s);
+        assert!(matches!(step, Step::Send(_)), "{step:?}");
+        let ds = &s.map().layer(id).unwrap().dataset;
+        let fi = ds.field_index("lon_x").expect("calculated field landed");
+        assert_eq!(ds.value(0, fi).to_string().parse::<f64>().unwrap(), 10.0);
+        assert!(
+            a.transcript.iter().any(|entry| matches!(
+                entry,
+                Entry::Tool { name, result, error: false, .. } if name == "run_command" && result.contains("\"lon_x\"")
+            )),
+            "terminal result delivered to transcript: {:?}",
+            a.transcript
+        );
     }
 }
