@@ -7316,14 +7316,17 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
                     String::new()
                 };
                 // A range at the longest searched is no sill reached: the values keep growing apart.
-                let limit = if fitted.range >= 0.999 * most {
+                let limit = if held.range.is_none() && fitted.range >= 0.999 * most {
                     "; the range is the longest searched, three times the lags' reach: the values may hold a trend kriging doesn't model"
                 } else {
                     ""
                 };
                 (fitted, format!("fitted to {} lags of {}{unit}{sample}{limit}", found.lags.len(), figure(lag)))
             }
-            None => (by_rule, "by the fixed rules: too few lags hold point pairs to fit, or the values don't vary".to_string()),
+            None => (
+                by_rule,
+                "by the fixed rules: too few lags hold point pairs, the values don't vary, or no model fits the values given".to_string(),
+            ),
         }
     };
     let how = if as_given.is_empty() || as_given.len() == 3 { how } else { format!("{how}; {} as given", as_given.join(" and ")) };
@@ -16875,6 +16878,8 @@ mod tests {
             let p = serde_json::json!({"input": "pts", "field": "v", "extent": "-180,-80,180,80", "pixelSize": 10, "crs": "EPSG:4326"});
             let (g, said, cut) = run(&m, tool, &p);
             assert_eq!((g.width, g.height), (36, 16), "{tool}");
+            // Kriging says its variogram too (#4523).
+            let said: Vec<_> = said.iter().filter(|m| !m.starts_with("Ordinary Kriging:")).collect();
             assert_eq!((said.len(), cut.len()), (1, 0), "{tool}: {said:?} {cut:?}");
             // A cell far too small for its count to fit is refused, not a panic (the row count
             // overflowed past what `usize` holds).
@@ -17293,7 +17298,9 @@ mod tests {
         assert_eq!(run(serde_json::json!({"fit": false})).messages[1], format!("{rules} (by the fixed rules: fit is off)"));
         assert_eq!(
             run(serde_json::json!({})).messages[1],
-            format!("{rules} (by the fixed rules: too few lags hold point pairs to fit, or the values don't vary)")
+            format!(
+                "{rules} (by the fixed rules: too few lags hold point pairs, the values don't vary, or no model fits the values given)"
+            )
         );
         assert_eq!(
             run(serde_json::json!({"fit": false, "nugget": 0.5})).messages[1],

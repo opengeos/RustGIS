@@ -876,10 +876,10 @@ evenly over the extent, at most what has the lags reach half its diagonal), and 
 `model` to it by weighted least squares with Cressie's weights, holding any value given (a sill
 given below the nugget given is refused). When finding the pairs would take more than 50 million
 look-ups, it takes 1 point in n, and says so; it also says when the range fitted is the longest it
-searches, which values with a trend give. With `fit: false`,
-or when too few lags hold pairs (or the values don't vary), a value left empty takes the fixed
-rule it always had: nugget 0, the sample variance for the sill, a third of the extent's diagonal
-for the range. Every run says the model and its numbers, and how they were found.
+searches, which values with a trend give (not for a range given). With `fit: false`, or when too
+few lags hold pairs, the values don't vary, or no model fits the values given, a value left empty
+takes the fixed rule it always had: nugget 0, the sample variance for the sill (1 when the values
+don't vary), a third of the extent's diagonal for the range. Every run says the model and its numbers, and how they were found.
 `crossValidation: true` predicts each point from the others with the same model and neighbours,
 adds the table `<output>_cv` (the point's number, its x and y in the raster's system, the measured
 and predicted values, the error, the standard error and the standardized error), and says the

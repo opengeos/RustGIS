@@ -195,10 +195,12 @@ pub fn empirical_semivariogram(points: &[(Coord, f64)], lag_size: f64, lags: usi
     // East-west degrees shrink with latitude: the cells are as wide as the reach where they shrink
     // the most.
     let kx_min =
-        if geographic { points.iter().map(|(c, _)| c.y.abs().min(90.0).to_radians().cos()).fold(1.0_f64, f64::min).max(1e-3) } else { 1.0 };
+        if geographic { points.iter().map(|(c, _)| c.y.abs().min(90.0).to_radians().cos()).fold(1.0_f64, f64::min).max(1e-6) } else { 1.0 };
     let (cell_x, cell_y) = (reach / kx_min, reach);
     let cell = |c: Coord| ((c.x / cell_x).floor() as i64, (c.y / cell_y).floor() as i64);
-    let mut every = 1_usize;
+    // The cells filed hold one record a point taken: as many points as the scratch allowed holds.
+    let per_point = std::mem::size_of::<((i64, i64), usize)>();
+    let mut every = points.len().saturating_mul(per_point).div_ceil(crate::parallel::scratch_budget().max(1)).max(1);
     loop {
         let mut cells: Vec<((i64, i64), usize)> = Vec::new();
         cells
@@ -281,7 +283,10 @@ fn cressie(lags: &[Lag], params: &VariogramParams) -> f64 {
 fn fit_at_range(lags: &[Lag], model: VariogramModel, held: Held, range: f64) -> Option<VariogramParams> {
     let unit = VariogramParams { model, nugget: 0.0, sill: 1.0, range };
     let f: Vec<f64> = lags.iter().map(|l| unit.semivariance(l.distance)).collect();
-    let tiny = lags.iter().map(|l| l.semivariance).fold(0.0_f64, f64::max) * 1e-9 + f64::MIN_POSITIVE;
+    // A lag whose pairs all hold equal values (quantised values, a short lag of a pair or two) has a
+    // semivariance of 0: its first weight is taken as a tenth of the largest lag's, so it doesn't
+    // outweigh the others and pin the fit there.
+    let tiny = lags.iter().map(|l| l.semivariance).fold(0.0_f64, f64::max) * 0.1 + f64::MIN_POSITIVE;
     let mut w: Vec<f64> = lags.iter().map(|l| l.pairs as f64 / l.semivariance.max(tiny).powi(2)).collect();
     let mut best = None;
     for _ in 0..6 {
@@ -404,31 +409,43 @@ pub fn cross_validate(
         return Err("cross-validation needs at least two points with values".into());
     }
     let k = cross_validation_fits(points.len(), neighbours)?;
-    let index = crate::knn::KnnIndex::build_with_budget(points, crate::parallel::scratch_budget())?;
-    let (mut candidates, mut near, mut buffers) = (Vec::with_capacity(k + 1), Vec::with_capacity(k + 1), KrigingBuffers::new());
-    let mut out = Vec::new();
-    out.try_reserve_exact(points.len()).map_err(|_| "not enough memory for the cross-validation".to_string())?;
-    for (i, &(at, measured)) in points.iter().enumerate() {
-        if i % 256 == 0 {
-            crate::control::check()?;
-        }
-        let kx = if geographic { at.y.to_radians().cos().abs().max(1e-6) } else { 1.0 };
-        index.nearest(at, kx, k + 1, &mut candidates);
-        near.clear();
-        near.extend(
-            candidates.iter().filter(|c| c.index != i).take(k).filter_map(|c| points.get(c.index).map(|(p, v)| (c.d2.sqrt(), *v, *p))),
-        );
-        let (predicted, variance) = ordinary_kriging_point(at, &near, params, kx, &mut buffers);
-        out.push(Validated { at, measured, predicted, variance });
+    // The rows made are held with the index, in the scratch allowed.
+    let budget = crate::parallel::scratch_budget();
+    let rows = points.len().saturating_mul(std::mem::size_of::<Validated>());
+    if rows >= budget {
+        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
+            "cross-validating {} points needs more than the {budget} bytes of memory this computer allows; run it without crossValidation",
+            points.len()
+        )));
     }
-    Ok(out)
+    let index = crate::knn::KnnIndex::build_with_budget(points, budget - rows)?;
+    crate::parallel::try_map_indices(
+        points.len(),
+        256,
+        || (Vec::with_capacity(k + 1), Vec::with_capacity(k + 1), KrigingBuffers::new()),
+        |(candidates, near, buffers), i| {
+            if i % 256 == 0 {
+                crate::control::check()?;
+            }
+            let (at, measured) = points[i];
+            let kx = if geographic { at.y.to_radians().cos().abs().max(1e-6) } else { 1.0 };
+            index.nearest(at, kx, k + 1, candidates);
+            near.clear();
+            near.extend(
+                candidates.iter().filter(|c| c.index != i).take(k).filter_map(|c| points.get(c.index).map(|(p, v)| (c.d2.sqrt(), *v, *p))),
+            );
+            let (predicted, variance) = ordinary_kriging_point(at, near, params, kx, buffers);
+            Ok::<_, String>(Validated { at, measured, predicted, variance })
+        },
+    )
 }
 
 /// The neighbours [`cross_validate`] takes for `n` points; refused when predicting each of them is
 /// more work than kriging takes on one thread (none for a run that can be cancelled), so a run can
 /// say so before it makes its rasters.
 pub fn cross_validation_fits(n: usize, neighbours: usize) -> Result<usize, String> {
-    let k = neighbours.clamp(2, MAX_NEIGHBOURS).min(n.saturating_sub(1)).max(1);
+    // None given takes kriging's 12.
+    let k = if neighbours == 0 { 12 } else { neighbours }.clamp(2, MAX_NEIGHBOURS).min(n.saturating_sub(1)).max(1);
     let work = n.saturating_mul(crate::knn::query_work(n, k + 1).saturating_add(k * k * k / 3));
     let cap = crate::parallel::work_cap(MAX_KRIGING_WORK, 1);
     if work > cap {
@@ -446,15 +463,19 @@ pub fn cross_validation_fits(n: usize, neighbours: usize) -> Result<usize, Strin
 pub fn summarize(rows: &[Validated]) -> CrossValidation {
     let n = rows.len().max(1) as f64;
     let errors = || rows.iter().map(|r| r.predicted - r.measured);
-    let standardized: Vec<f64> = rows.iter().filter(|r| r.variance > 0.0).map(|r| (r.predicted - r.measured) / r.variance.sqrt()).collect();
-    let m = standardized.len().max(1) as f64;
+    let (mut standardized, mut sum, mut squares) = (0_usize, 0.0, 0.0);
+    for r in rows.iter().filter(|r| r.variance > 0.0) {
+        let e = (r.predicted - r.measured) / r.variance.sqrt();
+        (standardized, sum, squares) = (standardized + 1, sum + e, squares + e * e);
+    }
+    let m = standardized.max(1) as f64;
     CrossValidation {
         mean: errors().sum::<f64>() / n,
         rms: (errors().map(|e| e * e).sum::<f64>() / n).sqrt(),
-        mean_standardized: standardized.iter().sum::<f64>() / m,
-        rms_standardized: (standardized.iter().map(|e| e * e).sum::<f64>() / m).sqrt(),
+        mean_standardized: sum / m,
+        rms_standardized: (squares / m).sqrt(),
         average_standard_error: (rows.iter().map(|r| r.variance.max(0.0)).sum::<f64>() / n).sqrt(),
-        standardized: standardized.len(),
+        standardized,
     }
 }
 
@@ -871,6 +892,27 @@ mod tests {
 
     /// #4523: nothing to fit, so `None`: fewer than three lags holding pairs, or values that don't
     /// vary.
+    /// A short lag whose pairs all hold equal values has a semivariance of 0: its first weight doesn't
+    /// pin the fit there (claude-review on #4977). With it at 250 m, of 200 pairs, under a Gaussian
+    /// model of nugget 1, sill 5 and range 15 km, the fit had nugget 0 and range 3.6 km.
+    #[test]
+    fn a_lag_of_equal_values_does_not_pin_the_nugget() {
+        let truth = VariogramParams { model: VariogramModel::Gaussian, nugget: 1.0, sill: 5.0, range: 15_000.0 };
+        let mut lags: Vec<Lag> = (1..=12)
+            .map(|k| {
+                let distance = 2_000.0 * k as f64 - 1_000.0;
+                let noise = 1.0 + 0.05 * ((k * 7 % 5) as f64 - 2.0);
+                Lag { distance, semivariance: truth.semivariance(distance) * noise, pairs: 100 + 30 * k }
+            })
+            .collect();
+        lags.insert(0, Lag { distance: 250.0, semivariance: 0.0, pairs: 200 });
+        let fitted = fit_variogram(&lags, VariogramModel::Gaussian, Held::default(), 72_000.0);
+        assert!(fitted.is_some_and(|f| f.nugget > 0.2 && (f.range / 15_000.0 - 1.0).abs() < 0.1), "{fitted:?}");
+        // No neighbours given takes kriging's 12.
+        assert_eq!(cross_validation_fits(100, 0), Ok(12));
+        assert_eq!(cross_validation_fits(5, 0), Ok(4));
+    }
+
     #[test]
     fn nothing_to_fit_gives_none() {
         let lag = |distance: f64, semivariance: f64| Lag { distance, semivariance, pairs: 4 };
