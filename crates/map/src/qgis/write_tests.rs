@@ -286,7 +286,7 @@ fn every_setting_left_out_or_approximated_is_said() {
     ] {
         assert!(has(LossCode::DroppedQgisExport, start), "{start}: {said:?}");
     }
-    assert!(has(LossCode::ApproximatedQgisExport, "class values, labels, expressions or font characters"), "{said:?}");
+    assert!(has(LossCode::ApproximatedQgisExport, "class values, labels, expressions or font names"), "{said:?}");
     assert!(!written.text.contains('\u{1}') && !written.text.contains('\u{FFFF}'), "XML 1.0 can't hold them");
     // A class of the empty value would be QGIS's rest: left out, said.
     assert!(has(LossCode::DroppedQgisExport, "its class of the value \"\""), "{said:?}");
@@ -467,7 +467,7 @@ fn points_stacked_marks_read_back_as_written() {
 }
 
 /// The classes are written in the legend's order: sorted as RustGIS sorts them, or as set by
-/// hand, which Import QGIS Style keeps (as QGIS lists its categories as written).
+/// hand, which QGIS lists as written and Import QGIS Style sorts again (said).
 #[test]
 fn the_class_order_reads_back_as_written() {
     let a = Symbol::default_for(GeometryType::Point, 0);
@@ -492,11 +492,23 @@ fn the_class_order_reads_back_as_written() {
         r.class_order().into_iter().map(|i| classes[i].0.clone()).collect()
     };
     let mut l = layer(GeometryType::Point);
-    for keep in [true, false] {
-        l.renderer = unique(&["High", "Medium", "Low"], keep);
-        let (back, _) = round_trip(&l);
-        assert_eq!(listed(&back.renderer), listed(&l.renderer), "keep_order {keep}");
-    }
+    l.renderer = unique(&["High", "Medium", "Low"], false);
+    let (back, _) = round_trip(&l);
+    assert_eq!(listed(&back.renderer), listed(&l.renderer));
+    assert!(write_style(&l).unwrap().notes.is_empty());
+    // Set by hand: written so (QGIS lists it), said, as RustGIS's import sorts it again.
+    l.renderer = unique(&["High", "Medium", "Low"], true);
+    let written = write_style(&l).unwrap();
+    let at = |v: &str| written.text.find(&format!("<category value=\"{v}\"")).unwrap();
+    assert!(at("High") < at("Medium") && at("Medium") < at("Low"), "{}", written.text);
+    assert!(
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("its classes' order")),
+        "{:?}",
+        codes(&written)
+    );
+    // Set by hand but already sorted: nothing lost.
+    l.renderer = unique(&["a", "b"], true);
+    assert!(write_style(&l).unwrap().notes.is_empty());
 }
 
 /// Marks of no ink draw nothing, so a class switched off of such marks is written switched off;
@@ -537,9 +549,19 @@ fn marks_are_written_as_drawn() {
     };
     let written = write_style(&l).unwrap();
     assert!(written.text.contains("render=\"false\""), "{}", written.text);
+    // A hash mark of no width in a colour still draws its line.
+    l.line_strokes = vec![LineStroke {
+        color: Some(Rgba::rgb(200, 0, 0)),
+        width: Some(0.0),
+        markers: Some(LineMarkers { mark: LineMark::Hash, ..LineMarkers::default() }),
+        ..LineStroke::default()
+    }];
+    assert!(write_style(&l).unwrap().text.contains("render=\"true\""));
 
     let mut p = layer(GeometryType::Point);
     p.renderer = Renderer::Single(Symbol { size: 0.25, ..Symbol::default_for(GeometryType::Point, 0) });
+    let written = write_style(&p).unwrap();
+    assert!(codes(&written).iter().any(|(_, t)| t.starts_with("markers smaller than a point")), "{:?}", codes(&written));
     let (back, _) = round_trip(&p);
     let Renderer::Single(s) = &back.renderer else { panic!("{:?}", back.renderer) };
     assert!(close(s.size, MIN_MARKER_SIZE), "{s:?}");

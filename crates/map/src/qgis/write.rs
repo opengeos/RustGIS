@@ -164,7 +164,7 @@ fn xml_char(c: char) -> bool {
 /// XML can't hold.
 fn say_control(text: &str, said: &mut Said) {
     if text.chars().any(|c| !xml_char(c)) {
-        said.approximated("class values, labels, expressions or font characters with characters XML can't hold, written without them");
+        said.approximated("class values, labels, expressions or font names with characters XML can't hold, written without them");
     }
 }
 
@@ -208,6 +208,7 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
             expression,
             off,
             other_off,
+            keep_order,
             ..
         } => {
             let attr = match expression {
@@ -224,6 +225,10 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
                 None => quoted_field(field, said),
             };
             open(out, "categorizedSymbol", Some(&attr));
+            // An order set by hand that isn't RustGIS's own sort: QGIS lists it, RustGIS's import sorts.
+            if *keep_order && sorted_differently(&layer.renderer) {
+                said.approximated("its classes' order set by hand, written in that order, which Import QGIS Style sorts again");
+            }
             out.push_str("    <categories>\n");
             // A value listed twice draws with its first class, as QGIS's first category of it does.
             // In the legend's order (QGIS lists the categories as written): sorted, or as set by
@@ -337,7 +342,8 @@ fn mark_draws(s: &Symbol, st: &LineStroke) -> bool {
     let fill = st.color.unwrap_or(s.fill);
     let width = st.width.unwrap_or(s.stroke_width);
     match m.mark {
-        LineMark::Hash => fill.a() > 0 && width > 0.0,
+        // (A hash mark's line is drawn at least half a pixel wide.)
+        LineMark::Hash => fill.a() > 0,
         LineMark::Marker(_) => fill.a() > 0 || m.outline.is_some_and(|c| c.a() > 0 && width > 0.0),
     }
 }
@@ -394,13 +400,31 @@ fn symbol_xml(kind: &str, layers: &[SymbolLayer], indent: usize) -> String {
     out
 }
 
+/// Whether Unique Values' classes, sorted as RustGIS sorts them, are in another order than listed.
+fn sorted_differently(r: &Renderer) -> bool {
+    let mut sorted = r.clone();
+    if let Renderer::Unique { keep_order, .. } = &mut sorted {
+        *keep_order = false;
+    }
+    sorted.class_order().iter().enumerate().any(|(i, k)| i != *k)
+}
+
+/// Said of a marker smaller than RustGIS draws one.
+const SMALLEST: &str = "markers smaller than a point, written at a point, as RustGIS draws them";
+
 /// A point's marker, or its stacked marks (`marks`, a point layer's strokes of markers), bottom
 /// first, each a marker layer of its own as Import QGIS Style reads them back: drawn in place of
 /// the marker, as RustGIS draws them. Marks with no marker draw nothing (written as a marker of no
 /// ink, as RustGIS draws such a point); hash marks are said.
 fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said) -> Vec<SymbolLayer> {
-    // RustGIS draws a marker no smaller than a point.
+    // RustGIS draws a marker no smaller than a point (and a point of no size not at all).
     if marks.is_empty() {
+        if s.size <= 0.0 {
+            return vec![marker_layer(&Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..*s }, said)];
+        }
+        if s.size < MIN_MARKER_SIZE && s.draws(GeometryType::Point) {
+            said.approximated(SMALLEST);
+        }
         return vec![marker_layer(&Symbol { size: s.size.max(MIN_MARKER_SIZE), ..*s }, said)];
     }
     let mut out = Vec::new();
@@ -419,6 +443,9 @@ fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said
             size: m.size.max(MIN_MARKER_SIZE),
             marker: shape,
         };
+        if m.size < MIN_MARKER_SIZE && mark_draws(s, st) {
+            said.approximated(SMALLEST);
+        }
         let mut l = marker_layer(&mark, said);
         for (name, value) in &mut l.props {
             match *name {

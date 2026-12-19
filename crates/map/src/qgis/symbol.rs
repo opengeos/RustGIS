@@ -1729,7 +1729,11 @@ fn point_offset(
     // As far as a mark may be put: along (x) as a marker line's offset, across (y) as a stroke's.
     let mut within = |v: f64, most: f32| {
         let pt = super::in_points(v, unit, reference, layer, report);
-        if pt.is_finite() { (pt as f32).clamp(-most, most) } else { 0.0 }
+        let kept = if pt.is_finite() { (pt as f32).clamp(-most, most) } else { 0.0 };
+        if !pt.is_finite() || (f64::from(kept) - pt).abs() > 1e-3 {
+            report.approximated(layer, "markers' offsets past the farthest RustGIS puts a mark, drawn at it");
+        }
+        kept
     };
     let (mut x, mut y) = if x == 0.0 && y == 0.0 {
         (0.0, 0.0)
