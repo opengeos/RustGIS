@@ -3177,11 +3177,15 @@ mod tests {
             let y = -10.0 + (i as f64) * 0.2;
             ds.push(Some(Geometry::Line(vec![vec![Coord::new(-5.0, y), Coord::new(5.0, y)]])), vec![]);
         }
-        // Symmetric tie around (0.0, 0.1) plus an antimeridian-crossing segment.
+        // Symmetric tie around (0.0, 0.1), a near-edge non-wrapping segment (hits SegIndex::query),
+        // and an antimeridian-crossing segment (hits wrapped fallback).
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(179.0, 1.0), Coord::new(179.5, 1.0)]])), vec![]);
         ds.push(Some(Geometry::Line(vec![vec![Coord::new(179.9, 1.0), Coord::new(-179.9, 1.0)]])), vec![]);
         let rows: Vec<usize> = (0..ds.features.len()).collect();
         let net = Network::build(&ds, &rows, None).unwrap();
-        for probe in [Coord::new(0.0, 0.1), Coord::new(2.5, -4.3), Coord::new(179.95, 1.001), Coord::new(-179.95, 1.001)] {
+        for probe in
+            [Coord::new(0.0, 0.1), Coord::new(2.5, -4.3), Coord::new(178.9, 1.001), Coord::new(179.95, 1.001), Coord::new(-179.95, 1.001)]
+        {
             let indexed = nearest_segment(&net, probe, Some(50_000.0), false).unwrap();
             let full = nearest_segment(&net, probe, None, false).unwrap();
             assert_eq!(indexed.map(|r| r.0), full.map(|r| r.0), "probe {probe:?}");

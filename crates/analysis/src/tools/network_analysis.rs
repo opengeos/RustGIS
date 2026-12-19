@@ -545,6 +545,7 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
     let mut comp_dest_count: HashMap<u32, usize> = HashMap::new();
     let mut comp_target_nodes: HashMap<u32, usize> = HashMap::new();
     for (j, (_, d)) in destinations.iter().enumerate() {
+        crate::control::check()?;
         let Some(sg) = graph.segment(d.seg) else { continue };
         let comp = graph.component(sg.a);
         *comp_dest_count.entry(comp).or_insert(0) += 1;
@@ -1794,9 +1795,11 @@ mod tests {
     #[test]
     fn service_area_is_the_same_on_any_thread_count() {
         let mut net = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        // Varying segment counts (17 per feature -> 680 segments total) ensure 4-thread chunk
+        // boundaries (170 segments) split features mid-row so boundary extension runs.
         for i in 0..40usize {
             let y = (i as f64) * 0.002;
-            let pts: Vec<Coord> = (0..=20).map(|k| c((k as f64) * 0.002, y)).collect();
+            let pts: Vec<Coord> = (0..=17).map(|k| c((k as f64) * 0.002, y)).collect();
             net.push(Some(Geometry::Line(vec![pts])), vec![]);
         }
         let shops = points("shops", &[Some(c(0.0, 0.0)), Some(c(0.02, 0.04))]);
@@ -1812,6 +1815,7 @@ mod tests {
         };
         let one = run(1);
         assert!(!one.is_empty());
+        assert_eq!(one, run(3));
         assert_eq!(one, run(4));
     }
 
