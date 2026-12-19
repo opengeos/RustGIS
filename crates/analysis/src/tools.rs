@@ -7341,6 +7341,15 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
             ),
         }
     };
+    // The fixed rules' sill (the values' variance) under a nugget given above it: every lag would
+    // be the nugget, a flat surface. Refused, as a sill given below the nugget given is.
+    if params.sill < params.nugget {
+        return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!(
+            "the nugget given ({}) is above the sill the fixed rules take, the values' variance ({}): every lag would be the nugget, a flat surface; give a sill at least the nugget, or a smaller nugget",
+            figure(params.nugget),
+            figure(params.sill)
+        )));
+    }
     let how = if as_given.is_empty() || as_given.len() == 3 { how } else { format!("{how}; {} as given", as_given.join(" and ")) };
     let model_message = format!(
         "Ordinary Kriging: {}, nugget {}, sill {}, range {}{unit} ({how})",
@@ -7350,7 +7359,8 @@ fn kriging_interpolation(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Strin
         figure(params.range)
     );
 
-    // A cross-validation too large is refused before the rasters are made.
+    // A cross-validation with too much work is refused before the rasters are made; one whose rows
+    // don't fit the scratch allowed, when it starts (`kriging::cross_validate`).
     let validate = p.get("crossValidation").and_then(Json::as_bool).unwrap_or(false);
     if validate {
         crate::kriging::cross_validation_fits(pts.len(), neighbours)?;
@@ -17353,6 +17363,13 @@ mod tests {
             .map(|_| ())
             .unwrap_err();
         assert!(e.contains("the sill (2) is the total variance, so it must be at least the nugget (3)"), "{e}");
+        // A nugget given above the fixed rules' sill (the values' variance, 1 here), with fit off or
+        // nothing to fit, would make a flat surface: refused (claude-review on #4977).
+        for fit in [false, true] {
+            let p = serde_json::json!({"input": "pts", "field": "v", "nugget": 3, "fit": fit});
+            let e = crate::run("kriging", &inputs(), &p).map(|_| ()).unwrap_err();
+            assert!(e.contains("the nugget given (3) is above the sill the fixed rules take, the values' variance (1): every lag would be the nugget, a flat surface"), "{fit}: {e}");
+        }
         // Points enough for the lags: the variogram is fitted, and the run says to how many.
         let mut grid = Dataset::new("grid", GeometryType::Point, vec![Field::new("v", FieldType::Double)]);
         for i in 0..100 {

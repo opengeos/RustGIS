@@ -409,10 +409,11 @@ pub fn cross_validate(
         return Err("cross-validation needs at least two points with values".into());
     }
     let k = cross_validation_fits(points.len(), neighbours)?;
-    // The rows made are held with the index, in the scratch allowed: each with its position twice
-    // while the threads' rows are put in order (`parallel::try_map_by`).
+    // The rows made are held with the index, in the scratch allowed: each with its position up to
+    // three times while the threads' rows are put in order (`parallel::try_map_by`): a thread's
+    // rows grown by push (up to twice their count), and the rows in order beside them.
     let budget = crate::parallel::scratch_budget();
-    let rows = points.len().saturating_mul(2 * std::mem::size_of::<(usize, Validated)>());
+    let rows = points.len().saturating_mul(3 * std::mem::size_of::<(usize, Validated)>());
     if rows >= budget {
         return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(format!(
             "cross-validating {} points needs more than the {budget} bytes of memory this computer allows; run it without crossValidation",
