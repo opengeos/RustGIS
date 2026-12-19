@@ -236,6 +236,23 @@ fn area_read_ahead_freezes_selectors_clipboard_and_rejects_stale_geometry() {
         "pending paste must apply the ask-time clipboard to the ask-time selection"
     );
     assert_eq!(s.map().layer(polar_other).unwrap().labels.default.by.text.as_deref(), None);
+
+    // 4. Multi-target paste landing guard checks the copied `look.symbol_by`, not the target's old `symbol_by`.
+    let polar_src = s.map_mut().add_dataset(polar());
+    s.map_mut().layer_mut(polar_src).unwrap().symbol_by.fill = Some("if($area > 0, '#ff0000', '#00ff00')".into());
+    s.run("layer.copySymbology", &json!({"layer": polar_src})).unwrap();
+    let polar_cold = s.map_mut().add_dataset(polar());
+    let polar_warm = s.map_mut().add_dataset(polar());
+    let _ = s.map().layer(polar_warm).unwrap().ambiguous_areas();
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.pasteSymbology", &json!({"layer": [polar_cold, polar_warm]})).unwrap();
+    assert!(ahead.reads());
+    let done = ahead.run(&rustgis_analysis::control::Control::stoppable()).unwrap();
+    // Invalidate `polar_warm`'s area cache mid-scan: landing must reject instead of scanning on the UI thread.
+    s.map_mut().layer_mut(polar_warm).unwrap().geometry_rev += 1;
+    let err = crate::cmd::reads::read_land(&mut s, done).unwrap_err();
+    assert!(err.contains("changed while checking polygon areas"), "{err}");
+    assert_eq!(s.map().layer(polar_cold).unwrap().symbol_by.fill, None);
+    assert_eq!(s.map().layer(polar_warm).unwrap().symbol_by.fill, None);
 }
 
 /// A service refresh moving a label class off a field the service no longer gives says so, with

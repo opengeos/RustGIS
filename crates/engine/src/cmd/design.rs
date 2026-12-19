@@ -195,8 +195,8 @@ pub(crate) fn areas_ahead(s: &Session, command: &str, p: &Json) -> Option<super:
 /// Installs ambiguous-area counts measured off the window thread before `style.apply` or
 /// `layer.pasteSymbology` mutates the map. Returns `Ok(None)` when the command ran synchronously
 /// without a background scan, `Ok(Some(_))` when every measured layer installed cleanly, or `Err`
-/// without mutating any layer if the scan was cancelled, failed, or a layer's geometry changed
-/// while the scan was running (#4381).
+/// without mutating layer symbology if the scan was cancelled, failed, or a layer's geometry
+/// changed while the scan was running (#4381).
 pub(crate) fn install_measured_areas(s: &mut Session) -> Result<Option<MeasuredAreas>, String> {
     let Some(AreaPrepared { done, clipboard }) = super::reads::take::<AreaPrepared>(s, AREA_KEY) else { return Ok(None) };
     for d in &done {

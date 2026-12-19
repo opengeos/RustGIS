@@ -317,7 +317,7 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     if measured.is_some()
         && let Look::Features(look) = &clip.look
         && let Some(l) = pasting.iter().filter_map(|id| s.map().layer(*id)).find(|l| {
-            super::design::has_area_display_with(l, &look.renderer, &look.labels, &l.symbol_by) && l.ambiguous_areas_measure().is_some()
+            super::design::has_area_display_with(l, &look.renderer, &look.labels, &look.symbol_by) && l.ambiguous_areas_measure().is_some()
         })
     {
         return Err(format!("{} changed while checking polygon areas; retry", l.name));
