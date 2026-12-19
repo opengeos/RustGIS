@@ -11,8 +11,18 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const MAX_BREAKS: usize = 32;
 /// The most rows a cost matrix may hold.
 const MAX_PAIRS: usize = 10_000_000;
+/// Estimated retained bytes per OD Cost Matrix output row across the intermediate `(usize, f64, f64)`
+/// vector and final five-column table.
+const OD_PAIR_BYTES: usize = 128;
+/// Fewest network segments before Service Area splits its segment pass across worker threads.
+const SERVICE_AREA_PARALLEL_MIN_SEGMENTS: usize = 4096;
 /// How far a point may be moved onto the network when no snap distance is given, in metres.
 const SNAP_M: f64 = 1000.0;
+
+/// Maximum OD Cost Matrix rows allowed within `budget` after `fixed` graph and search scratch.
+fn od_max_pairs(budget: usize, fixed: usize) -> usize {
+    (budget.saturating_sub(fixed) / OD_PAIR_BYTES).min(MAX_PAIRS)
+}
 
 /// What both tools read first: the network's layer and graph, the unit costs are given and
 /// written in, how far points may be moved onto the network, and the notices about the network.
@@ -341,8 +351,14 @@ fn along(a: Coord, b: Coord, t: f64) -> Coord {
 
 /// Service Area: the lines reached within each break from the nearest facility, each line cut
 /// where a break or the facility it is nearest changes. One search from every facility at once,
-/// then one pass over the network's segments.
+/// then a parallel pass over the network's segments whose chunks merge in source order.
 pub(super) fn service_area(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
+    service_area_on(inp, p, None)
+}
+
+/// [`service_area`] with the segment pass run on `threads` threads (none: sized from
+/// `rustgis_data::threads` above [`SERVICE_AREA_PARALLEL_MIN_SEGMENTS`]).
+pub(super) fn service_area_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolResult, String> {
     const TOOL: &str = "Service Area";
     let mut net = network(inp, p, TOOL)?;
     let breaks = breaks(p)?;
@@ -351,7 +367,7 @@ pub(super) fn service_area(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Str
     let graph = &net.graph;
     let starts: Vec<Start> = facilities.iter().enumerate().flat_map(|(i, (_, at))| graph.starts(at, i)).collect();
     let mut search = Search::new(graph);
-    search.run(graph, &starts, limits.last().copied().unwrap_or(0.0), true, |_| false)?;
+    search.run(graph, &starts, limits.last().copied().unwrap_or(0.0), true, |_, _| false)?;
 
     // A facility's own segment is reached from the facility itself, at no cost, as well as from
     // its ends: the segment is cut there.
@@ -363,29 +379,60 @@ pub(super) fn service_area(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, Str
         v.sort_by(|a, b| a.0.total_cmp(&b.0));
     }
     // Each line's parts in each band, from each facility, joined where they meet.
-    let mut parts: BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>> = BTreeMap::new();
-    crate::control::begin(graph.segments());
-    for i in 0..graph.segments() {
-        crate::control::check()?;
-        crate::control::reached(i);
-        let Some(sg) = graph.segment(i) else { continue };
-        let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
-        stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
-        // Facilities at one place: the first of them (in layer order, which the sort keeps) has it.
-        stops.dedup_by(|later, kept| later.0 == kept.0 && later.2.is_some() && kept.2.is_some() && later.1 == 0.0 && kept.1 == 0.0);
-        stops.push((sg.to, search.cost(sg.b), search.source(sg.b)));
-        for w in stops.windows(2) {
-            let &[(a, ca, la), (b, cb, lb)] = w else { continue };
-            let c = rustgis_geom::wgs84_distance_m(a, b) * sg.weight;
-            if c.is_nan() || c <= 0.0 {
-                continue;
+    let seg_count = graph.segments();
+    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for(seg_count, SERVICE_AREA_PARALLEL_MIN_SEGMENTS)).max(1);
+    let chunk_size = seg_count.div_ceil(threads).max(1);
+    let ranges: Vec<std::ops::Range<usize>> = (0..seg_count).step_by(chunk_size).map(|s| s..(s + chunk_size).min(seg_count)).collect();
+    let done = AtomicUsize::new(0);
+    crate::control::begin(seg_count);
+    let chunk_maps = crate::parallel::try_map_each_on(
+        &ranges,
+        threads,
+        || (),
+        |_, _, range| -> Result<BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>>, String> {
+            let mut local: BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>> = BTreeMap::new();
+            for i in range.clone() {
+                crate::control::check()?;
+                let completed = done.fetch_add(1, Ordering::Relaxed) + 1;
+                if completed.is_multiple_of(256) {
+                    crate::control::reached(completed);
+                }
+                let Some(sg) = graph.segment(i) else { continue };
+                let mut stops = vec![(sg.from, search.cost(sg.a), search.source(sg.a))];
+                stops.extend(on.get(&i).into_iter().flatten().map(|&(_, at, f)| (at, 0.0, Some(f))));
+                // Facilities at one place: the first of them (in layer order, which the sort keeps) has it.
+                stops.dedup_by(|later, kept| later.0 == kept.0 && later.2.is_some() && kept.2.is_some() && later.1 == 0.0 && kept.1 == 0.0);
+                stops.push((sg.to, search.cost(sg.b), search.source(sg.b)));
+                for w in stops.windows(2) {
+                    let &[(a, ca, la), (b, cb, lb)] = w else { continue };
+                    let c = rustgis_geom::wgs84_distance_m(a, b) * sg.weight;
+                    if c.is_nan() || c <= 0.0 {
+                        continue;
+                    }
+                    for (band, facility, from, to) in bands(ca, cb, c, la, lb, &limits) {
+                        let (start, end) = (along(a, b, from), along(a, b, to));
+                        let lines = local.entry((sg.row, band, facility)).or_default();
+                        match lines.last_mut() {
+                            Some(line) if line.last() == Some(&start) => line.push(end),
+                            _ => lines.push(vec![start, end]),
+                        }
+                    }
+                }
             }
-            for (band, facility, from, to) in bands(ca, cb, c, la, lb, &limits) {
-                let (start, end) = (along(a, b, from), along(a, b, to));
-                let lines = parts.entry((sg.row, band, facility)).or_default();
-                match lines.last_mut() {
-                    Some(line) if line.last() == Some(&start) => line.push(end),
-                    _ => lines.push(vec![start, end]),
+            Ok(local)
+        },
+    )?;
+    let mut parts: BTreeMap<(usize, usize, usize), Vec<Vec<Coord>>> = BTreeMap::new();
+    for local in chunk_maps {
+        for (key, chunk_lines) in local {
+            let entry = parts.entry(key).or_default();
+            for line in chunk_lines {
+                if let (Some(prev), Some(&first)) = (entry.last_mut(), line.first())
+                    && prev.last() == Some(&first)
+                {
+                    prev.extend(line.into_iter().skip(1));
+                } else {
+                    entry.push(line);
                 }
             }
         }
@@ -472,20 +519,34 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
     let per_origin = count.map_or(destinations.len(), |n| n.min(destinations.len()));
     let (graph, unit_m) = (&net.graph, net.unit_m);
     let limit = cutoff.map_or(f64::INFINITY, |c| c * unit_m);
-    // The destinations at each end of their segments, and on each segment: a search visits only
-    // those it reached, whatever the number of destinations. Once both ends of every destination's
-    // segment are settled, nothing nearer is left.
-    let mut at_node: HashMap<usize, Vec<usize>> = HashMap::new();
+    // The destinations at each end of their segments, on each segment, and grouped by connected
+    // component: a search skips disconnected components outright, stops as soon as every target
+    // node in the origin's component is settled, and stops early for `count` once `per_origin`
+    // destinations are provably cheaper than the current search frontier.
+    let mut at_node: HashMap<usize, Vec<(usize, f64)>> = HashMap::new();
     let mut on_segment: HashMap<usize, Vec<usize>> = HashMap::new();
+    let mut comp_dest_count: HashMap<u32, usize> = HashMap::new();
+    let mut comp_target_nodes: HashMap<u32, usize> = HashMap::new();
     for (j, (_, d)) in destinations.iter().enumerate() {
         let Some(sg) = graph.segment(d.seg) else { continue };
-        at_node.entry(sg.a).or_default().push(j);
+        let comp = graph.component(sg.a);
+        *comp_dest_count.entry(comp).or_insert(0) += 1;
+        let to_a_cost = d.to_a * sg.weight;
+        let to_b_cost = rustgis_geom::wgs84_distance_m(d.at, sg.to) * sg.weight;
+        let first_a = !at_node.contains_key(&sg.a);
+        at_node.entry(sg.a).or_default().push((j, to_a_cost));
+        if first_a {
+            *comp_target_nodes.entry(comp).or_insert(0) += 1;
+        }
         if sg.b != sg.a {
-            at_node.entry(sg.b).or_default().push(j);
+            let first_b = !at_node.contains_key(&sg.b);
+            at_node.entry(sg.b).or_default().push((j, to_b_cost));
+            if first_b {
+                *comp_target_nodes.entry(comp).or_insert(0) += 1;
+            }
         }
         on_segment.entry(d.seg).or_default().push(j);
     }
-    let targets = at_node.len();
     let rows = AtomicUsize::new(0);
     // Each thread's search, and at most its rows, candidates and marks over every destination:
     // twice the rows and candidates for the room a growing vector takes, and half the rows again
@@ -493,16 +554,132 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
     let per_destination = 5 * size_of::<(usize, f64, f64)>() / 2 + 2 * size_of::<usize>() + 1;
     let scratch = Search::bytes(graph).saturating_add(destinations.len().saturating_mul(per_destination));
     let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_each(origins.len(), 2, scratch));
+    let max_pairs = od_max_pairs(
+        rustgis_data::memory::planned(256 << 20, usize::MAX, 1),
+        graph.bytes().saturating_add(scratch.saturating_mul(threads.max(1))),
+    );
     crate::control::begin(origins.len());
     let found = crate::parallel::try_map_each_on(
         &origins,
         threads,
         || (Search::new(graph), vec![false; destinations.len()]),
         |(search, seen), _, (_, o)| {
+            let orig_comp = graph.segment(o.seg).map_or(u32::MAX, |sg| graph.component(sg.a));
+            let comp_dests = comp_dest_count.get(&orig_comp).copied().unwrap_or(0);
+            if comp_dests == 0 {
+                return Ok((Vec::new(), destinations.len()));
+            }
+            let targets = comp_target_nodes.get(&orig_comp).copied().unwrap_or(0);
             let mut settled = 0usize;
-            search.run(graph, &graph.starts(o, 0), limit, false, |u| {
-                if at_node.contains_key(&u) {
+            let mut stopped_for_count = false;
+            // Track best known upper bounds for destinations when `count` can stop Dijkstra early.
+            #[derive(Clone, Copy)]
+            struct MaxCost(f64, usize);
+            impl PartialEq for MaxCost {
+                fn eq(&self, other: &Self) -> bool {
+                    self.0.to_bits() == other.0.to_bits() && self.1 == other.1
+                }
+            }
+            impl Eq for MaxCost {}
+            impl PartialOrd for MaxCost {
+                fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                    Some(self.cmp(other))
+                }
+            }
+            impl Ord for MaxCost {
+                fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                    self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
+                }
+            }
+            let want_early_count = count.is_some() && per_origin > 0;
+            let mut best_known: HashMap<usize, f64> = HashMap::new();
+            let mut top_heap: std::collections::BinaryHeap<MaxCost> = std::collections::BinaryHeap::new();
+            let record_bound =
+                |best_known: &mut HashMap<usize, f64>, top_heap: &mut std::collections::BinaryHeap<MaxCost>, j: usize, c: f64| {
+                    if !c.is_finite() || c > limit {
+                        return;
+                    }
+                    let improved = match best_known.get_mut(&j) {
+                        Some(prev) if c < *prev => {
+                            *prev = c;
+                            true
+                        }
+                        Some(_) => false,
+                        None => {
+                            best_known.insert(j, c);
+                            true
+                        }
+                    };
+                    if improved {
+                        top_heap.push(MaxCost(c, j));
+                        // Compact heap when stale entries accumulate so peak stays bounded.
+                        if top_heap.len() > per_origin.saturating_mul(4).max(64) {
+                            let mut fresh: Vec<(f64, usize)> = best_known.iter().map(|(&idx, &val)| (val, idx)).collect();
+                            fresh.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+                            fresh.truncate(per_origin);
+                            top_heap.clear();
+                            for (val, idx) in fresh {
+                                top_heap.push(MaxCost(val, idx));
+                            }
+                        }
+                    }
+                };
+            if want_early_count
+                && let Some(same_seg) = on_segment.get(&o.seg)
+                && let Some(sg) = graph.segment(o.seg)
+            {
+                for &j in same_seg {
+                    if let Some((_, d)) = destinations.get(j) {
+                        let c = rustgis_geom::wgs84_distance_m(o.at, d.at) * sg.weight;
+                        record_bound(&mut best_known, &mut top_heap, j, c);
+                    }
+                }
+            }
+            let kth_bound = |best_known: &HashMap<usize, f64>, top_heap: &mut std::collections::BinaryHeap<MaxCost>| -> Option<f64> {
+                if best_known.len() < per_origin {
+                    return None;
+                }
+                // Evict stale entries and anything strictly above the `per_origin`-th smallest.
+                while top_heap.len() > per_origin {
+                    top_heap.pop();
+                }
+                // Recompute exact k-th best from `best_known` when stale entries may sit in top_heap.
+                let mut vals: Vec<f64> = best_known.values().copied().collect();
+                let idx = per_origin - 1;
+                let (_, nth, _) = vals.select_nth_unstable_by(idx, f64::total_cmp);
+                Some(*nth)
+            };
+            let mut kth_cached: Option<f64> = if want_early_count { kth_bound(&best_known, &mut top_heap) } else { None };
+            let starts = graph.starts(o, 0);
+            search.run(graph, &starts, limit, false, |u, d_u| {
+                if let Some(kth) = kth_cached
+                    && d_u > kth
+                {
+                    stopped_for_count = true;
+                    return true;
+                }
+                if let Some(dests) = at_node.get(&u) {
                     settled += 1;
+                    if want_early_count {
+                        let prev_len = best_known.len();
+                        let mut changed = false;
+                        for &(j, along_cost) in dests {
+                            let c = d_u + along_cost;
+                            if c <= limit && best_known.get(&j).is_none_or(|&prev| c < prev) {
+                                record_bound(&mut best_known, &mut top_heap, j, c);
+                                changed = true;
+                            }
+                        }
+                        if changed && (best_known.len() >= per_origin || prev_len >= per_origin) {
+                            kth_cached = kth_bound(&best_known, &mut top_heap);
+                            if let Some(kth) = kth_cached
+                                && d_u > kth
+                            {
+                                stopped_for_count = true;
+                                return true;
+                            }
+                        }
+                    }
                 }
                 settled == targets
             })?;
@@ -510,7 +687,7 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
             // no more, or lies on the origin's own segment.
             let near = search.reached().filter(|&n| search.cost(n) <= limit).filter_map(|n| at_node.get(&n));
             let mut candidates = Vec::new();
-            for &j in near.chain(on_segment.get(&o.seg)).flatten() {
+            for j in near.flat_map(|list| list.iter().map(|&(j, _)| j)).chain(on_segment.get(&o.seg).into_iter().flatten().copied()) {
                 if let Some(s) = seen.get_mut(j).filter(|s| !**s) {
                     *s = true;
                     candidates.push(j);
@@ -531,16 +708,26 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                     row.push((j, cost, length));
                 }
             }
-            // Counted before the cheapest few are kept: those beyond them are reached.
-            let unreached = destinations.len() - row.len();
+            // Counted before the cheapest few are kept: those beyond them are reached. When `cutoff`
+            // is absent or early-stop halted before `limit`, connected component counts give the
+            // exact unreachable pair count without needing to settle every reachable destination.
+            let unreached = if cutoff.is_none() || stopped_for_count {
+                destinations.len().saturating_sub(comp_dests)
+            } else {
+                destinations.len().saturating_sub(row.len())
+            };
             row.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
             row.truncate(per_origin);
             // Kept until the table is made: only the rows, not the room every destination took.
             row.shrink_to_fit();
-            if rows.fetch_add(row.len(), Ordering::Relaxed).saturating_add(row.len()) > MAX_PAIRS {
-                return Err(format!(
-                    "{TOOL}: the matrix would hold more than {MAX_PAIRS} rows; set a lower Cutoff or Destinations to Find"
-                ));
+            if rows.fetch_add(row.len(), Ordering::Relaxed).saturating_add(row.len()) > max_pairs {
+                return Err(if max_pairs < MAX_PAIRS {
+                    format!(
+                        "{TOOL}: the matrix would exceed the memory budget (at most {max_pairs} rows); set a lower Cutoff or Destinations to Find"
+                    )
+                } else {
+                    format!("{TOOL}: the matrix would hold more than {MAX_PAIRS} rows; set a lower Cutoff or Destinations to Find")
+                });
             }
             Ok((row, unreached))
         },
@@ -1573,5 +1760,47 @@ mod tests {
         let one = rows(1);
         assert!(one.len() > 100);
         assert_eq!(one, rows(4));
+    }
+
+    #[test]
+    fn service_area_is_the_same_on_any_thread_count() {
+        let mut net = Dataset::new("roads", GeometryType::Polyline, vec![]);
+        for i in 0..40usize {
+            let y = (i as f64) * 0.002;
+            let pts: Vec<Coord> = (0..=20).map(|k| c((k as f64) * 0.002, y)).collect();
+            net.push(Some(Geometry::Line(vec![pts])), vec![]);
+        }
+        let shops = points("shops", &[Some(c(0.0, 0.0)), Some(c(0.02, 0.04))]);
+        let inputs = map(vec![net, shops]);
+        let p = json!({"network": "roads", "facilities": "shops", "breaks": "0.5, 1.5, 3.0"});
+        let run = |threads| {
+            let r = service_area_on(&inputs, &p, Some(threads)).unwrap();
+            dataset(&r)
+                .features
+                .iter()
+                .map(|f| (format!("{:?}", f.geometry), f.attrs.iter().map(|v| format!("{v:?}")).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+        };
+        let one = run(1);
+        assert!(!one.is_empty());
+        assert_eq!(one, run(4));
+    }
+
+    #[test]
+    fn od_early_stop_with_count_and_memory_cap_matches_full_search() {
+        let at: Vec<Option<Coord>> =
+            vec![Some(c(0.0, 0.0)), Some(c(0.004, 0.0)), Some(c(0.01, 0.0)), Some(c(0.02, 0.0)), Some(c(1.005, 1.0))];
+        let inputs = map(vec![roads(), points("pts", &at)]);
+        let limited = od_cost_matrix(&inputs, &json!({"network": "roads", "origins": "pts", "destinations": "pts", "count": 2})).unwrap();
+        let full = od_cost_matrix(&inputs, &json!({"network": "roads", "origins": "pts", "destinations": "pts"})).unwrap();
+        // Top 2 per origin must match full search truncated to rank <= 2.
+        let kept: Vec<_> =
+            dataset(&full).features.iter().filter(|f| field(dataset(&full), f, "rank") <= 2.0).map(|f| f.attrs.clone()).collect();
+        let got: Vec<_> = dataset(&limited).features.iter().map(|f| f.attrs.clone()).collect();
+        assert_eq!(got, kept);
+        // Memory-based cap scales down below MAX_PAIRS on constrained memory budgets.
+        assert_eq!(od_max_pairs(1024 * OD_PAIR_BYTES, 0), 1024);
+        assert_eq!(od_max_pairs(512, 1024), 0);
+        assert_eq!(od_max_pairs(usize::MAX, 0), MAX_PAIRS);
     }
 }

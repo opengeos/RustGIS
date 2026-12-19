@@ -496,6 +496,8 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.put_aside();
     s.defer_abandoned_open_reads(outgoing_opened, outgoing_open_reads);
     s.project = p;
+    // Drop any cached network graph whose owning layer left with the replaced project.
+    rustgis_analysis::network::purge_dead_cache();
     // Its database layers open once its saved logins are in (`connections::resolve_project`).
     #[cfg(not(target_arch = "wasm32"))]
     {
