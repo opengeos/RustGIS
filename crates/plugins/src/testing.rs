@@ -209,8 +209,11 @@ pub fn wasm_calling_then_answering(request: &serde_json::Value, answer: &serde_j
     let answer = serde_json::json!({ "ok": answer }).to_string();
     let encode = |text: &str| -> String { text.bytes().map(|byte| format!("\\{byte:02x}")).collect() };
     let at = request.len().div_ceil(16) * 16;
-    // The request and the answer lie below the heap (32 KiB), the host's reply above 128 KiB.
-    assert!(at + answer.len() <= 32768, "request and answer over 32 KiB");
+    // The request and the answer lie below the heap (32 KiB), the host's reply above 128 KiB. Larger
+    // ones give no module, which fails the test at load, as the other helpers' bad input does.
+    if at + answer.len() > 32768 {
+        return Vec::new();
+    }
     wat::parse_str(format!(
         r#"
         (module
