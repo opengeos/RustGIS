@@ -23,19 +23,30 @@ struct AnchorEntry {
     globe: bool,
     proj_key: String,
     crs: rustgis_data::raster::Crs,
+    geometry_rev: u64,
     grid_gen: u64,
-    anchors: Vec<Option<Option<Coord>>>,
+    /// Sparse map of cached row anchors, bounded to `MAX_ANCHORS_PER_LAYER` so large layers never
+    /// allocate a slot per feature.
+    anchors: std::collections::HashMap<usize, Option<Coord>>,
 }
 
 static ANCHOR_CACHE: Mutex<Vec<AnchorEntry>> = Mutex::new(Vec::new());
 const MAX_ANCHOR_CACHES: usize = 8;
+const MAX_ANCHORS_PER_LAYER: usize = 16_384;
 
 /// Returns the cached diagram anchor for `row` of `ds` in the current projection, computing and
 /// storing [`anchor`] on first draw so subsequent frames do not re-run polygon interior scans.
-pub(crate) fn anchor_cached(ds: &rustgis_data::Dataset, globe: bool, proj_key: &str, row: usize, g: &Geometry) -> Option<Coord> {
+pub(crate) fn anchor_cached(
+    ds: &rustgis_data::Dataset,
+    geometry_rev: u64,
+    grid_gen: u64,
+    globe: bool,
+    proj_key: &str,
+    row: usize,
+    g: &Geometry,
+) -> Option<Coord> {
     let table = ds.features.allocation_key();
     let crs = ds.coord_crs();
-    let grid_gen = rustgis_data::raster::crs::grid_generation();
     let len = ds.features.len();
     if row >= len {
         return anchor(g);
@@ -45,11 +56,11 @@ pub(crate) fn anchor_cached(ds: &rustgis_data::Dataset, globe: bool, proj_key: &
             e.table.ptr_eq(&table)
                 && e.globe == globe
                 && e.crs == crs
+                && e.geometry_rev == geometry_rev
                 && e.grid_gen == grid_gen
-                && e.anchors.len() == len
                 && e.proj_key == proj_key
         })
-        && let Some(Some(cached)) = entry.anchors.get(row)
+        && let Some(cached) = entry.anchors.get(&row)
     {
         return *cached;
     }
@@ -60,22 +71,20 @@ pub(crate) fn anchor_cached(ds: &rustgis_data::Dataset, globe: bool, proj_key: &
             e.table.ptr_eq(&table)
                 && e.globe == globe
                 && e.crs == crs
+                && e.geometry_rev == geometry_rev
                 && e.grid_gen == grid_gen
-                && e.anchors.len() == len
                 && e.proj_key == proj_key
         }) {
-            if let Some(slot) = entry.anchors.get_mut(row) {
-                *slot = Some(computed);
+            if entry.anchors.len() < MAX_ANCHORS_PER_LAYER {
+                entry.anchors.insert(row, computed);
             }
         } else {
             if cache.len() >= MAX_ANCHOR_CACHES {
                 cache.remove(0);
             }
-            let mut anchors = vec![None; len];
-            if let Some(slot) = anchors.get_mut(row) {
-                *slot = Some(computed);
-            }
-            cache.push(AnchorEntry { table, globe, proj_key: proj_key.to_string(), crs, grid_gen, anchors });
+            let mut anchors = std::collections::HashMap::new();
+            anchors.insert(row, computed);
+            cache.push(AnchorEntry { table, globe, proj_key: proj_key.to_string(), crs, geometry_rev, grid_gen, anchors });
         }
     }
     computed
@@ -578,14 +587,17 @@ mod tests {
         };
         ds.push(Some(sq(0.0)), vec![]);
         let g0 = ds.features.geometry(0).unwrap().clone();
-        let a1 = anchor_cached(&ds, false, "merc", 0, &g0).unwrap();
-        let a2 = anchor_cached(&ds, false, "merc", 0, &g0).unwrap();
+        let a1 = anchor_cached(&ds, 1, 0, false, "merc", 0, &g0).unwrap();
+        let a2 = anchor_cached(&ds, 1, 0, false, "merc", 0, &g0).unwrap();
         assert_eq!(a1, a2);
         assert!((a1.x - 1.0).abs() < 1e-9 && (a1.y - 1.0).abs() < 1e-9);
+        // Bumping geometry_rev invalidates even before table allocation changes.
+        let a_rev = anchor_cached(&ds, 2, 0, false, "merc", 0, &sq(4.0)).unwrap();
+        assert!((a_rev.x - 5.0).abs() < 1e-9 && (a_rev.y - 1.0).abs() < 1e-9);
         // Editing the table replaces its allocation key, so the next lookup computes the new anchor.
         ds.features.edit_rows(|rows| rows[0].geometry = Some(sq(10.0)));
         let g1 = ds.features.geometry(0).unwrap().clone();
-        let a3 = anchor_cached(&ds, false, "merc", 0, &g1).unwrap();
+        let a3 = anchor_cached(&ds, 2, 0, false, "merc", 0, &g1).unwrap();
         assert!((a3.x - 11.0).abs() < 1e-9 && (a3.y - 1.0).abs() < 1e-9);
     }
 }

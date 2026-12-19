@@ -264,6 +264,7 @@ struct MgrsLabelsKey {
     height: u64,
     ppp: u64,
     probe: [u32; 2],
+    grids: u64,
 }
 
 static MGRS_LABELS_CACHE: std::sync::Mutex<Vec<(MgrsLabelsKey, Vec<(String, f32, f32)>)>> = std::sync::Mutex::new(Vec::new());
@@ -281,22 +282,34 @@ pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec
     if map.graticule_type != GraticuleType::Mgrs {
         return Vec::new();
     }
-    let cache_key = MgrsLabelsKey {
-        projection: format!("{:?}", map.projection),
-        center: [view.camera.center.x.to_bits(), view.camera.center.y.to_bits()],
-        res: view.camera.res.to_bits(),
-        bearing: view.camera.bearing.to_bits(),
-        pitch: view.camera.pitch.to_bits(),
-        width: view.width.to_bits(),
-        height: view.height.to_bits(),
-        ppp: view.pixels_per_point.to_bits(),
-        probe: [width("33U").to_bits(), width("33U VP").to_bits()],
-    };
+    let proj_code = map.projection.code();
+    let center = [view.camera.center.x.to_bits(), view.camera.center.y.to_bits()];
+    let res = view.camera.res.to_bits();
+    let bearing = view.camera.bearing.to_bits();
+    let pitch = view.camera.pitch.to_bits();
+    let w_bits = view.width.to_bits();
+    let h_bits = view.height.to_bits();
+    let ppp = view.pixels_per_point.to_bits();
+    let probe = [width("33U").to_bits(), width("33U VP").to_bits()];
+    let grids = rustgis_data::raster::crs::grid_generation();
     if let Ok(cache) = MGRS_LABELS_CACHE.lock()
-        && let Some((_, cached)) = cache.iter().rev().find(|(k, _)| *k == cache_key)
+        && let Some((_, cached)) = cache.iter().rev().find(|(k, _)| {
+            k.projection == proj_code
+                && k.center == center
+                && k.res == res
+                && k.bearing == bearing
+                && k.pitch == pitch
+                && k.width == w_bits
+                && k.height == h_bits
+                && k.ppp == ppp
+                && k.probe == probe
+                && k.grids == grids
+        })
     {
         return cached.clone();
     }
+    let cache_key =
+        MgrsLabelsKey { projection: proj_code.to_string(), center, res, bearing, pitch, width: w_bits, height: h_bits, ppp, probe, grids };
     let out = compute_labels(map, view, width);
     if let Ok(mut cache) = MGRS_LABELS_CACHE.lock() {
         cache.retain(|(k, _)| *k != cache_key);

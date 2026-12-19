@@ -950,8 +950,11 @@ struct PartGrid {
 
 impl PartGrid {
     const MAX_SIDE: usize = 64;
+    /// Cap total indexed part references (~2 MiB on 64-bit) so overlapping whole-block polygons
+    /// fall back to direct scan instead of allocating unbounded grid entries (#2640).
+    const MAX_ENTRIES: usize = 262_144;
 
-    fn build(parts: &[Part], b: &Block) -> Self {
+    fn build(parts: &[Part], b: &Block) -> Option<Self> {
         let side = ((parts.len() as f64).sqrt().ceil() as usize).clamp(1, Self::MAX_SIDE);
         let x0 = b.x0;
         let y0 = b.y0;
@@ -959,11 +962,17 @@ impl PartGrid {
         let h = (b.y1 - b.y0).max(f64::MIN_POSITIVE);
         let mut cells = vec![Vec::new(); side * side];
         let to_cell = |v: f64, lo: f64, span: f64| -> usize { (((v - lo) / span * side as f64).floor().max(0.0) as usize).min(side - 1) };
+        let mut total = 0usize;
         for (idx, (_, _, e)) in parts.iter().enumerate() {
             let cx0 = to_cell(e.min_x, x0, w);
             let cx1 = to_cell(e.max_x, x0, w);
             let cy0 = to_cell(e.min_y, y0, h);
             let cy1 = to_cell(e.max_y, y0, h);
+            let span = (cx1 - cx0 + 1).saturating_mul(cy1 - cy0 + 1);
+            total = total.saturating_add(span);
+            if total > Self::MAX_ENTRIES {
+                return None;
+            }
             for cy in cy0..=cy1 {
                 for cx in cx0..=cx1 {
                     if let Some(cell) = cells.get_mut(cy * side + cx) {
@@ -972,7 +981,7 @@ impl PartGrid {
                 }
             }
         }
-        Self { x0, y0, w, h, side, cells }
+        Some(Self { x0, y0, w, h, side, cells })
     }
 
     fn cell_index(&self, c: Coord) -> usize {
@@ -1010,7 +1019,7 @@ impl PartGrid {
 /// water (`water`), the first polygon in row order instead, as the ground's level takes it, given
 /// as its place in the polygons reaching the box (each part of a multipolygon on its own), which
 /// are kept by row and part.
-#[cfg_attr(not(test), expect(dead_code, reason = "tests call units directly without cancellation"))]
+#[cfg(test)]
 fn units(layer: &rustgis_map::Layer, b: &Block, water: bool, env: &rustgis_data::query::Env) -> Cut {
     units_checked(layer, b, water, env).unwrap_or_else(|| Cut { units: vec![Vec::new(); b.sides()], parts: Vec::new(), beds: Vec::new() })
 }
@@ -1029,7 +1038,7 @@ fn units_checked(layer: &rustgis_map::Layer, b: &Block, water: bool, env: &rustg
     // be converted, of which the map draws nothing either).
     let to = layer.dataset.shown_conversion().ok();
     for (row, ft) in layer.dataset.features.rows().enumerate() {
-        if row.is_multiple_of(64) && rustgis_data::progress::check().is_err() {
+        if row.is_multiple_of(64) && (rustgis_data::progress::check().is_err() || crate::cancel::requested()) {
             return None;
         }
         if keep.as_ref().is_some_and(|k| !k.get(row).copied().unwrap_or(false)) {
@@ -1055,10 +1064,11 @@ fn units_checked(layer: &rustgis_map::Layer, b: &Block, water: bool, env: &rustg
         }
     }
     let grid = PartGrid::build(&parts, b);
+    let all_ids: Vec<usize> = if grid.is_none() { (0..parts.len()).collect() } else { Vec::new() };
     let mut near_ids = Vec::new();
     let mut units = Vec::with_capacity(b.sides());
     for i in 0..b.sides() {
-        if i.is_multiple_of(16) && rustgis_data::progress::check().is_err() {
+        if i.is_multiple_of(16) && (rustgis_data::progress::check().is_err() || crate::cancel::requested()) {
             return None;
         }
         // The side as a line: across it as `beyond` tells, along it from `lo` to `hi`.
@@ -1069,10 +1079,16 @@ fn units_checked(layer: &rustgis_map::Layer, b: &Block, water: bool, env: &rustg
         reach.expand(p);
         reach.expand(z);
         let near = |e: &Extent| e.max_x >= reach.min_x && e.min_x <= reach.max_x && e.max_y >= reach.min_y && e.min_y <= reach.max_y;
-        grid.in_extent(&reach, &mut near_ids);
+        let side_candidates: &[usize] = match &grid {
+            Some(g) => {
+                g.in_extent(&reach, &mut near_ids);
+                &near_ids
+            }
+            None => &all_ids,
+        };
         // Where the polygons cross the side, away from its ends.
         let mut cuts = Vec::new();
-        for &part_idx in &near_ids {
+        for &part_idx in side_candidates {
             let Some((_, rings, e)) = parts.get(part_idx) else { continue };
             if !near(e) {
                 continue;
@@ -1099,11 +1115,14 @@ fn units_checked(layer: &rustgis_map::Layer, b: &Block, water: bool, env: &rustg
         cuts.push(hi);
         let mut out: Vec<(f64, f64, Option<usize>)> = Vec::new();
         for (ci, w) in cuts.windows(2).enumerate() {
-            if ci.is_multiple_of(64) && rustgis_data::progress::check().is_err() {
+            if ci.is_multiple_of(64) && (rustgis_data::progress::check().is_err() || crate::cancel::requested()) {
                 return None;
             }
             let mid = b.point(side, (w[0] + w[1]) / 2.0);
-            let cell = grid.at(mid);
+            let cell: &[usize] = match &grid {
+                Some(g) => g.at(mid),
+                None => &all_ids,
+            };
             let over = |idx: usize| parts.get(idx).is_some_and(|p| p.2.contains(mid) && inside(&p.1, mid));
             // The water's pieces keep their part, so each part's shore shapes its own floor.
             let row = if water {
@@ -4501,12 +4520,13 @@ mod tests {
         let (m, b) = walls_by_units();
         let layer = m.layer_by_name("geo").unwrap();
         let probe: Arc<dyn rustgis_data::progress::Probe> = Arc::new(AlwaysCancel);
-        let cancelled = {
+        let (cancelled, cancelled_cut) = {
             let _guard = rustgis_data::progress::install(Some(probe));
-            units_checked(layer, &b, false, &Default::default())
+            (units_checked(layer, &b, false, &Default::default()), layer_cut(layer, &b, false, None, &Default::default()))
         };
         assert!(cancelled.is_none(), "cancelled unit search must abort early");
-        let full = units_checked(layer, &b, false, &Default::default()).unwrap();
-        assert!(full.units.iter().any(|side| side.iter().any(|u| u.2.is_some())));
+        assert!(cancelled_cut.units.iter().all(Vec::is_empty), "cancelled layer_cut must return an empty cut");
+        let full = layer_cut(layer, &b, false, None, &Default::default());
+        assert!(full.units.iter().any(|side| side.iter().any(|u| u.2.is_some())), "cancelled cut must not be cached");
     }
 }

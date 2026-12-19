@@ -1445,10 +1445,10 @@ pub(crate) fn extrude_tilted_with_opacity(
         let y0 = (min_y - pad).floor().max(0.0) as i32;
         let x1 = (max_x + pad).ceil().min(pm.width() as f32) as i32;
         let y1 = (max_y + pad).ceil().min(pm.height() as f32) as i32;
-        let (bw, bh) = (x1.saturating_sub(x0) as u32, y1.saturating_sub(y0) as u32);
-        if bw == 0 || bh == 0 {
+        if x1 <= x0 || y1 <= y0 {
             return;
         }
+        let (bw, bh) = ((x1 - x0) as u32, (y1 - y0) as u32);
         let Some(buf) = Pixmap::new(bw, bh) else { return };
         (Some(buf), x0, y0)
     } else {

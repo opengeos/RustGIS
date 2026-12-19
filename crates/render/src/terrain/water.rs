@@ -474,8 +474,8 @@ impl Key {
 
     /// Whether a cached `Water` built for `self` can serve `requested` without re-reading every
     /// shore on the UI thread across zoom steps (#2640): exact matches always reuse, level-field-
-    /// only layers never depend on tile zoom, and a complete elevation-tile read at equal, finer,
-    /// or one zoom step coarser resolution is reused rather than re-sampled on every zoom tick.
+    /// only layers never depend on tile zoom, and a complete elevation-tile read at equal or finer
+    /// resolution (`cached_z >= req_z`) is reused when zooming out.
     fn reusable_for(&self, requested: &Key, water: &Water) -> bool {
         if !self.same_source(requested) {
             return false;
@@ -492,7 +492,7 @@ impl Key {
                 if !water.sampled_shores {
                     return true;
                 }
-                water.retry.is_none() && (*cached_z >= *req_z || req_z.saturating_sub(*cached_z) < 2)
+                water.retry.is_none() && *cached_z >= *req_z
             }
             _ => false,
         }
@@ -1958,8 +1958,8 @@ mod tests {
         let k10 = key_at(10, TerrainEncoding::Terrarium);
         let complete = empty(true, None);
         assert!(k10.reusable_for(&key_at(8, TerrainEncoding::Terrarium), &complete), "zooming out reuses finer read");
-        assert!(k10.reusable_for(&key_at(11, TerrainEncoding::Terrarium), &complete), "single zoom-in step reuses");
-        assert!(!k10.reusable_for(&key_at(12, TerrainEncoding::Terrarium), &complete), "2+ zoom-in steps re-read");
+        assert!(!k10.reusable_for(&key_at(11, TerrainEncoding::Terrarium), &complete), "zooming in re-reads finer shores");
+        assert!(!k10.reusable_for(&key_at(12, TerrainEncoding::Terrarium), &complete), "zooming in re-reads finer shores");
         assert!(!k10.reusable_for(&key_at(10, TerrainEncoding::Mapbox), &complete), "different encoding never reuses");
         let level_only = empty(false, None);
         assert!(k10.reusable_for(&key_at(15, TerrainEncoding::Terrarium), &level_only), "level-field water ignores tile zoom");

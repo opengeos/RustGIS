@@ -7437,6 +7437,7 @@ fn render_frame_attempt(
                 // A copy for the map it was drawn on before is of no use here.
                 layer.release_projected_other_than(&key);
             }
+            let anchor_grids = rustgis_data::raster::crs::grid_generation();
             if globe.is_none() && !display_only {
                 if complete_source {
                     layer.projected_in(&flat, &key);
@@ -7848,8 +7849,11 @@ fn render_frame_attempt(
                 if !visible(&Extent::new(e.min_x - r, e.min_y - r, e.max_x + r, e.max_y + r)) {
                     return None;
                 }
-                let anchor =
-                    if display_only { diagrams::anchor(g)? } else { diagrams::anchor_cached(ds_ptr, globe.is_some(), &key, row, g)? };
+                let anchor = if display_only {
+                    diagrams::anchor(g)?
+                } else {
+                    diagrams::anchor_cached(ds_ptr, layer.geometry_rev, anchor_grids, globe.is_some(), &key, row, g)?
+                };
                 let (x, y) = ctx.px(anchor);
                 let (values, total) = d.values_at(ds_ptr, row, fields)?;
                 Some((x, y, values, total))
