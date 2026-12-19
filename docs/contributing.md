@@ -424,7 +424,8 @@ macOS DMGs, the Linux tarballs, `.deb` and `.rpm` packages and AppImages, the MC
 (`.mcpb`) and `SHA256SUMS`.
 The **Docker images** workflow publishes the web app and command line images for the release, then
 lists its version in the MCP Registry (**MCP Registry** workflow, from `server.json` plus the
-release's MCP bundles, which it waits for; not for pre-releases). Nothing needs doing for that; if the listing fails, rerun the failed job, or run
+release's MCP bundles, which it waits for; not for pre-releases). Nothing needs doing for that; if
+the listing fails, rerun the failed job, or run
 `gh workflow run mcp-registry.yml -R opengeos/RustGIS --ref main -f version=<version>`, which
 publishes the `server.json` of that release's tag. To try the
 packaging locally:
