@@ -660,9 +660,11 @@ pub(super) fn od_cost_matrix_on(inp: &dyn Inputs, p: &Json, threads: Option<usiz
                     self.0.total_cmp(&other.0).then(self.1.cmp(&other.1))
                 }
             }
-            // Early-stop by destination count only when no cutoff is set: with a cutoff, the
-            // cutoff already bounds Dijkstra and `unreached` must reflect destinations beyond it.
-            let want_early_count = cutoff.is_none() && count.is_some() && per_origin > 0;
+            // Early-stop by destination count only when no cutoff is set and every simple path in
+            // the graph is finite (`paths_always_finite()`): with a cutoff, the cutoff already
+            // bounds Dijkstra, and if extreme segment weights can sum to infinity, running to
+            // completion ensures overflowed same-component destinations are counted in `unreached`.
+            let want_early_count = cutoff.is_none() && count.is_some() && per_origin > 0 && graph.paths_always_finite();
             let mut best_known: HashMap<usize, f64> = HashMap::new();
             // Maintains the `per_origin` smallest destination cost bounds in O(log k) with zero
             // stale entries, so `top_k.last()` gives the exact k-th bound in O(1).
@@ -1884,5 +1886,31 @@ mod tests {
         assert_eq!(od_max_pairs(1024 * OD_PAIR_BYTES, 0), 1024);
         assert_eq!(od_max_pairs(512, 1024), 0);
         assert_eq!(od_max_pairs(usize::MAX, 0), MAX_PAIRS);
+
+        // Extreme weights whose cumulative path cost overflows f64::MAX must still report
+        // unreached same-component destinations when `count` is set.
+        let mut heavy = Dataset::new("heavy", GeometryType::Polyline, vec![Field::new("w", FieldType::Double)]);
+        for (x0, x1) in [(0.0, 0.01), (0.01, 0.02), (0.02, 0.03)] {
+            heavy.push(Some(Geometry::Line(vec![vec![c(x0, 0.0), c(x1, 0.0)]])), vec![Value::Float(1e305)]);
+        }
+        let orig = points("orig", &[Some(c(0.0, 0.0))]);
+        let dest = points("dest", &[Some(c(0.005, 0.0)), Some(c(0.03, 0.0))]);
+        let heavy_inputs = map(vec![heavy, orig, dest]);
+        let heavy_res = od_cost_matrix(
+            &heavy_inputs,
+            &json!({"network": "heavy", "origins": "orig", "destinations": "dest", "costField": "w", "count": 1}),
+        )
+        .unwrap();
+        let heavy_full =
+            od_cost_matrix(&heavy_inputs, &json!({"network": "heavy", "origins": "orig", "destinations": "dest", "costField": "w"}))
+                .unwrap();
+        assert_eq!(dataset(&heavy_res).features.len(), 1);
+        let heavy_unreached = |r: &ToolResult| r.messages.iter().find(|m| m.contains("aren't connected")).cloned();
+        assert!(
+            heavy_unreached(&heavy_res).is_some(),
+            "overflowed same-component destination must be reported as unreached: {:?}",
+            heavy_res.messages
+        );
+        assert_eq!(heavy_unreached(&heavy_res), heavy_unreached(&heavy_full));
     }
 }

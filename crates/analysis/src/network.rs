@@ -292,6 +292,9 @@ struct Network {
     components: Vec<u32>,
     /// Cached spatial index of segments for bounded point snapping (#2640).
     seg_index: SegIndex,
+    /// True when the sum of every segment's cost is finite, which guarantees every simple path
+    /// within a connected component has finite cost (used by OD Cost Matrix count early-stop).
+    finite_total_cost: bool,
     skipped_segments: usize,
     /// Lines whose cost times a segment's length is past the largest number: closed, as a
     /// search would never take an edge of infinite cost.
@@ -757,6 +760,7 @@ impl Network {
 
         let mut adj_edges = vec![AdjEdge { to: 0, seg: 0, cost: 0.0 }; total_edges as usize];
         let seg_total = segs.len().max(1);
+        let mut total_edge_cost = 0.0f64;
         for (si, seg) in segs.iter().enumerate() {
             if pace.stop(4096) {
                 return Err(crate::control::Cancelled.into());
@@ -768,6 +772,7 @@ impl Network {
             let si_u32 = si as u32;
             let weight = lines.get(seg.line as usize).map_or(1.0, |&(_, w)| w);
             let cost = seg.len * weight;
+            total_edge_cost += cost;
             if let Some(pos) = cursor.get_mut(seg.a as usize) {
                 let idx = *pos as usize;
                 *pos = pos.saturating_add(1);
@@ -816,7 +821,18 @@ impl Network {
         let components = compute_components(nodes.len(), &adj_offsets, &adj_edges)?;
         let seg_index = SegIndex::build(&segs, &nodes)?;
         crate::control::finish();
-        Ok(Self { nodes, adj_offsets, adj_edges, segs, lines, components, seg_index, skipped_segments, overflowing })
+        Ok(Self {
+            nodes,
+            adj_offsets,
+            adj_edges,
+            segs,
+            lines,
+            components,
+            seg_index,
+            finite_total_cost: total_edge_cost.is_finite(),
+            skipped_segments,
+            overflowing,
+        })
     }
 
     /// Heap storage retained by the cache.
@@ -1432,6 +1448,12 @@ impl Graph {
     /// number.
     pub(crate) fn overflowing(&self) -> usize {
         self.0.overflowing
+    }
+
+    /// True when the sum of every segment's cost is finite, so every simple path within a
+    /// connected component is guaranteed to have finite cost.
+    pub(crate) fn paths_always_finite(&self) -> bool {
+        self.0.finite_total_cost
     }
 
     /// Segment `i`, in the order the lines and their vertices were read; None past the last.
