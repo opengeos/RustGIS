@@ -4,9 +4,10 @@
 use rustgis_map::{Layer, Map, raster::RasterRenderer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::borrow::Cow;
+use std::borrow::{Borrow, Cow};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use super::{FORMAT, ModelGraph, ModelNodeKind, ModelStep, Project};
 use crate::cmd::exports::Output;
@@ -91,21 +92,28 @@ impl Project {
         // One walk over the saved commands for every check: a notebook's lines are parsed on each
         // walk, and a walk for each check made saving a 10,000-line notebook take 0.7 s. The walk
         // doesn't depend on the check, so this finds what a walk for each would.
+        let inline = InlineWalkGuard::enter(reads);
         let found = RefCell::new(vec![false; COMMAND_CAPABILITIES.len()]);
         // And what a project, model, task or notebook that a saved step opens from its text requires
         // (#3462, #3476).
         let opened = RefCell::new(Vec::new());
         self.uses_commands(&|id: &str, params: &Value| {
-            for (hit, &(_, uses)) in found.borrow_mut().iter_mut().zip(COMMAND_CAPABILITIES) {
-                *hit = *hit || uses(id, params);
+            {
+                let mut hits = found.borrow_mut();
+                for (hit, &(_, uses)) in hits.iter_mut().zip(COMMAND_CAPABILITIES) {
+                    *hit = *hit || uses(id, params);
+                }
             }
+            inline.sync_and_clear(reads);
             collect_opened_project(&opened, reads, depth, id, params);
+            inline.sync_remaining_from(reads);
             false
         });
         let commands: Vec<&'static str> =
             COMMAND_CAPABILITIES.iter().zip(found.into_inner()).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
         required.extend(commands.into_iter().filter(|name| !required.contains(name)).collect::<Vec<_>>());
         merge_opened(&mut required, opened);
+        inline.finish(reads, &mut required);
         let export_order = &command_uses_table_export_order;
         if self
             .tasks
@@ -172,27 +180,7 @@ impl Project {
 /// Capabilities required to run `steps` (command + params pairs), such as keyboard shortcut
 /// bindings saved to a shortcut file or preferences (#2642).
 pub fn commands_capabilities<'a>(steps: impl IntoIterator<Item = (&'a str, &'a Value)>) -> Vec<&'static str> {
-    let steps: Vec<(&str, &Value)> = steps.into_iter().collect();
-    let mut required: Vec<&'static str> = COMMAND_CAPABILITIES
-        .iter()
-        .filter_map(|&(name, uses)| steps.iter().any(|&(cmd, params)| command_uses(&uses, cmd, params)).then_some(name))
-        .collect();
-    if steps.iter().any(|&(cmd, params)| command_uses(&command_uses_table_export_order, cmd, params)) {
-        required.push("table-export-order");
-    }
-    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
-    for &(cmd, params) in &steps {
-        command_uses(
-            &|id: &str, params: &Value| {
-                collect_opened_project(&opened, &reads, 0, id, params);
-                false
-            },
-            cmd,
-            params,
-        );
-    }
-    merge_opened(&mut required, opened);
-    required
+    commands_capabilities_at(steps, 0, &OpenedReads::default())
 }
 
 /// Capabilities in `requires` that this build of RustGIS does not know (#2642).
@@ -203,27 +191,11 @@ pub fn unknown_capabilities<'a>(requires: impl IntoIterator<Item = &'a str>) -> 
 /// What a task saved on its own needs: what a project saves for its tasks' steps (a `model.run`
 /// given its graph inline, and a script line, included), in the order its list has them.
 pub(crate) fn task_capabilities(steps: &[super::TaskStep]) -> Vec<&'static str> {
-    let steps: Vec<&super::TaskStep> = steps.iter().filter(|s| read_as_task_step(&s.command)).collect();
-    let mut required: Vec<&'static str> = COMMAND_CAPABILITIES
-        .iter()
-        .filter_map(|&(name, uses)| steps.iter().any(|s| command_uses(&uses, &s.command, &s.params)).then_some(name))
-        .collect();
-    if steps.iter().any(|s| command_uses(&command_uses_table_export_order, &s.command, &s.params)) {
-        required.push("table-export-order");
-    }
-    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
-    for step in steps {
-        command_uses(
-            &|id: &str, params: &Value| {
-                collect_opened_project(&opened, &reads, 0, id, params);
-                false
-            },
-            &step.command,
-            &step.params,
-        );
-    }
-    merge_opened(&mut required, opened);
-    required
+    commands_capabilities_at(
+        steps.iter().filter(|s| read_as_task_step(&s.command)).map(|s| (s.command.as_str(), &s.params)),
+        0,
+        &OpenedReads::default(),
+    )
 }
 
 /// What saved styles use that an older reader would apply without: what a project requires for
@@ -404,28 +376,353 @@ fn map_text_requires(text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'sta
 /// command is held at a time and parsed once, not once for each check, and a capability already
 /// found isn't asked for again.
 fn owned_commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
-    let mut required: Vec<&'static str> = Vec::new();
+    commands_capabilities_at(commands, depth, reads)
+}
+
+/// Shared capability walk for command sequences (shortcuts, tasks, opened models/tasks/notebooks).
+/// Evaluates one step at a time across predicates so inline documents are decoded at most once
+/// within `reads`'s byte budget, and returns capabilities in canonical order without duplicates.
+fn commands_capabilities_at<S: AsRef<str>, V: Borrow<Value>>(
+    commands: impl IntoIterator<Item = (S, V)>,
+    depth: usize,
+    reads: &OpenedReads,
+) -> Vec<&'static str> {
+    let inline = InlineWalkGuard::enter(reads);
+    let mut found = vec![false; COMMAND_CAPABILITIES.len()];
+    let mut export_order = false;
     let opened = RefCell::new(Vec::new());
     for (id, params) in commands {
-        for &(name, uses) in COMMAND_CAPABILITIES {
-            if !required.contains(&name) && command_uses(&uses, &id, &params) {
-                required.push(name);
-            }
-        }
-        if !required.contains(&"table-export-order") && command_uses(&command_uses_table_export_order, &id, &params) {
-            required.push("table-export-order");
-        }
-        command_uses(
-            &|id: &str, params: &Value| {
-                collect_opened_project(&opened, reads, depth, id, params);
-                false
-            },
-            &id,
-            &params,
-        );
+        eval_command_step(&mut found, &mut export_order, &opened, reads, &inline, depth, 0, id.as_ref(), params.borrow());
+    }
+    let mut required: Vec<&'static str> =
+        COMMAND_CAPABILITIES.iter().zip(found).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
+    if export_order && !required.contains(&"table-export-order") {
+        required.push("table-export-order");
     }
     merge_opened(&mut required, opened);
+    inline.finish(reads, &mut required);
     required
+}
+
+/// Cache key in [`OpenedReads`] for a command whose only capability predicates inspect inline `data`.
+fn inline_data_cache_key(id: &str, params: &Value) -> Option<String> {
+    let data = match id {
+        "report.existingTemplate" if crate::cmd::ps(params, "layout").is_none() => crate::cmd::ps(params, "data")?,
+        "presentation.import" => crate::cmd::ps(params, "data")?,
+        _ => return None,
+    };
+    Some(format!("InlineData:{id}:{}", rustgis_plugins::package::sha256_hex(data.as_bytes())))
+}
+
+/// Evaluates one command step, unwrapping `script.run` lines so each step's inline documents stay
+/// decoded across all predicates and are dropped immediately once the step finishes.
+#[expect(clippy::too_many_arguments, reason = "internal recursive walker sharing walk state")]
+fn eval_command_step(
+    found: &mut [bool],
+    export_order: &mut bool,
+    opened: &RefCell<Vec<&'static str>>,
+    reads: &OpenedReads,
+    inline: &InlineWalkGuard,
+    depth: usize,
+    script_depth: usize,
+    id: &str,
+    params: &Value,
+) {
+    if id == "script.run" {
+        if let Some(script) = params.get("script").and_then(Value::as_str) {
+            if script_depth >= MAX_OPENED_DEPTH {
+                inline.mark_exhausted();
+            } else {
+                for line in script.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES) {
+                    if let Some(Ok((line_id, line_params))) = crate::script_line(line) {
+                        eval_command_step(found, export_order, opened, reads, inline, depth, script_depth + 1, &line_id, &line_params);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    if let Some(cache_key) = inline_data_cache_key(id, params) {
+        let cached = reads.read.borrow().get(&depth).and_then(|digests| digests.get(&cache_key)).cloned();
+        if let Some(names) = cached {
+            let mut opened = opened.borrow_mut();
+            for name in names {
+                if let Some(idx) = COMMAND_CAPABILITIES.iter().position(|&(cap, _)| cap == name) {
+                    if let Some(slot) = found.get_mut(idx) {
+                        *slot = true;
+                    }
+                } else if !opened.contains(&name) {
+                    opened.push(name);
+                }
+            }
+            return;
+        }
+        let mut step_names = Vec::new();
+        for (hit, &(name, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
+            if uses(id, params) {
+                *hit = true;
+                step_names.push(name);
+            }
+        }
+        let exhausted = inline.exhausted();
+        inline.sync_and_clear(reads);
+        if !exhausted {
+            reads.read.borrow_mut().entry(depth).or_default().insert(cache_key, step_names);
+        }
+        return;
+    }
+    for (hit, &(_, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
+        if !*hit && command_uses(&uses, id, params) {
+            *hit = true;
+        }
+    }
+    if !*export_order && command_uses(&command_uses_table_export_order, id, params) {
+        *export_order = true;
+    }
+    inline.sync_and_clear(reads);
+    command_uses(
+        &|id: &str, params: &Value| {
+            collect_opened_project(opened, reads, depth, id, params);
+            false
+        },
+        id,
+        params,
+    );
+    inline.sync_remaining_from(reads);
+}
+
+/// Decoded inline document cached for the current step inside a capability walk.
+struct CachedInline {
+    text: Option<Rc<str>>,
+    layout: Option<Option<Rc<rustgis_map::layout::Layout>>>,
+}
+
+/// Scoped per-walk budget and per-step decode cache for inline `data` documents inspected by
+/// capability predicates (`report.existingTemplate`, `layout.import`, `presentation.import`).
+struct InlineWalkState {
+    budget: u64,
+    bytes_spent: u64,
+    exhausted: bool,
+    step_cache: HashMap<String, CachedInline>,
+}
+
+impl InlineWalkState {
+    fn new(budget: u64) -> Self {
+        Self { budget, bytes_spent: 0, exhausted: false, step_cache: HashMap::new() }
+    }
+}
+
+thread_local! {
+    static INLINE_WALK: RefCell<Option<InlineWalkState>> = const { RefCell::new(None) };
+    #[cfg(test)]
+    static INLINE_DECODE_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Installs an [`InlineWalkState`] for the lifetime of a capability walk and restores any enclosing
+/// walk state on drop.
+struct InlineWalkGuard {
+    prev: Option<InlineWalkState>,
+    finished: bool,
+}
+
+impl InlineWalkGuard {
+    fn enter(reads: &OpenedReads) -> Self {
+        let remaining = reads.budget.saturating_sub(reads.bytes.get());
+        let prev = INLINE_WALK.with(|cell| cell.borrow_mut().replace(InlineWalkState::new(remaining)));
+        Self { prev, finished: false }
+    }
+
+    fn sync_and_clear(&self, reads: &OpenedReads) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                reads.bytes.set(reads.bytes.get().saturating_add(state.bytes_spent));
+                state.bytes_spent = 0;
+                state.step_cache.clear();
+                state.budget = reads.budget.saturating_sub(reads.bytes.get());
+            }
+        });
+    }
+
+    fn sync_remaining_from(&self, reads: &OpenedReads) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.budget = reads.budget.saturating_sub(reads.bytes.get());
+            }
+        });
+    }
+
+    fn mark_exhausted(&self) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.exhausted = true;
+            }
+        });
+    }
+
+    fn exhausted(&self) -> bool {
+        INLINE_WALK.with(|cell| cell.borrow().as_ref().is_some_and(|state| state.exhausted))
+    }
+
+    fn finish(mut self, reads: &OpenedReads, required: &mut Vec<&'static str>) {
+        self.finished = true;
+        let current = INLINE_WALK.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let current = slot.take();
+            *slot = self.prev.take();
+            current
+        });
+        if let Some(state) = current {
+            reads.bytes.set(reads.bytes.get().saturating_add(state.bytes_spent));
+            if state.exhausted {
+                for &name in super::CAPABILITIES {
+                    if !required.contains(&name) {
+                        required.push(name);
+                    }
+                }
+            }
+            INLINE_WALK.with(|cell| {
+                if let Some(parent) = cell.borrow_mut().as_mut() {
+                    parent.budget = reads.budget.saturating_sub(reads.bytes.get());
+                    parent.exhausted |= state.exhausted;
+                }
+            });
+        }
+    }
+}
+
+impl Drop for InlineWalkGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            INLINE_WALK.with(|cell| {
+                *cell.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+}
+
+/// Borrowed, owned, or walk-cached inline document text.
+enum InlineText<'a> {
+    Borrowed(&'a str),
+    Owned(String),
+    Shared(Rc<str>),
+}
+
+impl<'a> InlineText<'a> {
+    fn from_cow(cow: Cow<'a, str>) -> Self {
+        match cow {
+            Cow::Borrowed(s) => Self::Borrowed(s),
+            Cow::Owned(s) => Self::Owned(s),
+        }
+    }
+}
+
+impl std::ops::Deref for InlineText<'_> {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Owned(s) => s,
+            Self::Shared(s) => s,
+        }
+    }
+}
+
+/// Decodes inline `data` at most once per step within the active walk budget, or borrows `text`.
+fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> {
+    if let Some(data) = crate::cmd::ps(params, "data") {
+        let active = INLINE_WALK.with(|cell| cell.borrow().is_some());
+        if !active {
+            return crate::cmd::items::inline_text(params).ok().flatten().map(|t| (None, InlineText::from_cow(t)));
+        }
+        let digest = rustgis_plugins::package::sha256_hex(data.as_bytes());
+        enum Lookup {
+            Hit(Option<Rc<str>>),
+            Decode { exhausted: bool, remaining: u64 },
+        }
+        let lookup = INLINE_WALK.with(|cell| {
+            let borrow = cell.borrow();
+            let Some(state) = borrow.as_ref() else {
+                return Lookup::Decode { exhausted: false, remaining: 0 };
+            };
+            if let Some(entry) = state.step_cache.get(&digest) {
+                return Lookup::Hit(entry.text.clone());
+            }
+            Lookup::Decode { exhausted: state.exhausted, remaining: state.budget.saturating_sub(state.bytes_spent) }
+        });
+        let (exhausted, remaining) = match lookup {
+            Lookup::Hit(text) => return text.map(|rc| (Some(digest), InlineText::Shared(rc))),
+            Lookup::Decode { exhausted, remaining } => (exhausted, remaining),
+        };
+        let data_limit = crate::cmd::layout::MAX_LAYOUT;
+        let zip_limit = rustgis_data::zip::MAX_TOTAL as u64;
+        if exhausted || remaining == 0 {
+            INLINE_WALK.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    state.exhausted = true;
+                    state.step_cache.insert(digest, CachedInline { text: None, layout: None });
+                }
+            });
+            return None;
+        }
+        if data.len() as u64 > (remaining / 3).saturating_mul(4) {
+            INLINE_WALK.with(|cell| {
+                if let Some(state) = cell.borrow_mut().as_mut() {
+                    if remaining < data_limit {
+                        state.exhausted = true;
+                    }
+                    state.step_cache.insert(digest, CachedInline { text: None, layout: None });
+                }
+            });
+            return None;
+        }
+        #[cfg(test)]
+        INLINE_DECODE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
+        match crate::cmd::items::inline_text_within(params, remaining, usize::try_from(remaining).unwrap_or(usize::MAX)) {
+            Ok(Some(text)) => {
+                let len = text.len() as u64;
+                let rc: Rc<str> = Rc::from(text.as_ref());
+                let accepted = INLINE_WALK.with(|cell| {
+                    let mut borrow = cell.borrow_mut();
+                    let Some(state) = borrow.as_mut() else {
+                        return true;
+                    };
+                    state.bytes_spent = state.bytes_spent.saturating_add(len);
+                    if state.bytes_spent > state.budget {
+                        state.exhausted = true;
+                        state.step_cache.insert(digest.clone(), CachedInline { text: None, layout: None });
+                        false
+                    } else {
+                        state.step_cache.insert(digest.clone(), CachedInline { text: Some(Rc::clone(&rc)), layout: None });
+                        true
+                    }
+                });
+                accepted.then_some((Some(digest), InlineText::Shared(rc)))
+            }
+            Ok(None) => {
+                INLINE_WALK.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        state.step_cache.insert(digest, CachedInline { text: None, layout: None });
+                    }
+                });
+                None
+            }
+            Err(err) => {
+                INLINE_WALK.with(|cell| {
+                    if let Some(state) = cell.borrow_mut().as_mut() {
+                        if err != "data must be base64" && err != "not a RustGIS file" && (remaining < data_limit || remaining < zip_limit)
+                        {
+                            state.exhausted = true;
+                        }
+                        state.step_cache.insert(digest, CachedInline { text: None, layout: None });
+                    }
+                });
+                None
+            }
+        }
+    } else {
+        crate::cmd::items::inline_text(params).ok().flatten().map(|t| (None, InlineText::from_cow(t)))
+    }
 }
 
 /// Adds to `found` what the document that a step opens from its text requires (#3462, #3476,
@@ -1227,9 +1524,8 @@ fn command_uses_text_statistics(id: &str, params: &Value) -> bool {
         "presentation.mapPage" | "presentation.updatePage" => params.get("title").is_some_and(holds_statistic),
         // A layout file, read as each of these commands reads its own (`imported_layout_text`).
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &STATISTIC_KEYS, text_statistics),
-        "presentation.import" => crate::cmd::items::inline_text(params)
-            .ok()
-            .flatten()
+        "presentation.import" => walk_inline_text(params)
+            .map(|(_, t)| t)
             .filter(|t| STATISTIC_KEYS.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
             .and_then(|t| serde_json::from_str::<rustgis_map::presentation::Presentation>(&t).ok())
             .is_some_and(|p| presentation_uses_text_statistics(&p)),
@@ -1800,9 +2096,9 @@ fn command_colours_the_page(id: &str, params: &Value) -> bool {
     match id {
         "layout.page" => crate::cmd::opaque_color(params, "color")
             .is_ok_and(|c| c.flatten().is_some_and(|c| c != rustgis_map::Rgba::rgb(0xFF, 0xFF, 0xFF))),
-        "layout.import" | "report.existingTemplate" => imported_layout(id, params, &["\"paper\""]).is_some_and(|mut l| {
-            l.clamp();
-            l.paper.is_some()
+        "layout.import" | "report.existingTemplate" => imported_layout(id, params, &["\"paper\""]).is_some_and(|l| {
+            let white = rustgis_map::Rgba::rgb(255, 255, 255);
+            l.paper.map(|c| white.lerp(c.with_alpha(255), f64::from(c.a()) / 255.0)).is_some_and(|c| c != white)
         }),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_the_page)),
         _ => false,
@@ -2736,38 +3032,78 @@ fn imported_layout_uses(id: &str, params: &Value, keys: &[&str], uses: fn(&rustg
 }
 
 /// The layout the command `id` carries inline, read only when its text names one of `keys` (or
-/// escapes, which could hide one). One the command refuses is no layout.
-fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<rustgis_map::layout::Layout> {
-    imported_layout_text(id, params)
-        // Both commands refuse a larger layout file, so it needs nothing.
-        .filter(|t| t.len() as u64 <= crate::cmd::layout::MAX_LAYOUT)
-        .filter(|t| keys.iter().any(|key| t.contains(key)) || may_hide_a_key(t))
-        .and_then(|t| serde_json::from_str::<rustgis_map::layout::Layout>(&t).ok())
+/// escapes, which could hide one). One the command refuses is no layout. During a capability walk,
+/// both decoded inline `data` and the parsed layout are shared across predicates and bounded by
+/// `OpenedReads`.
+fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<Rc<rustgis_map::layout::Layout>> {
+    let (cache_key, text) = imported_layout_text(id, params)?;
+    if text.len() as u64 > crate::cmd::layout::MAX_LAYOUT {
+        return None;
+    }
+    if !(keys.iter().any(|key| text.contains(key)) || may_hide_a_key(&text)) {
+        return None;
+    }
+    if let Some(ref digest) = cache_key
+        && let Some(cached) = INLINE_WALK
+            .with(|cell| cell.borrow().as_ref().and_then(|state| state.step_cache.get(digest)).and_then(|entry| entry.layout.clone()))
+    {
+        return cached;
+    }
+    let parsed = serde_json::from_str::<rustgis_map::layout::Layout>(&text).ok().map(Rc::new);
+    if let Some(digest) = cache_key {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut()
+                && let Some(entry) = state.step_cache.get_mut(&digest)
+            {
+                entry.layout = Some(parsed.clone());
+            }
+        });
+    }
+    parsed
 }
 
-/// The layout text the command `id` imports, read as that command reads it (#3496). `data` is
-/// decoded for each check, rather than keeping it: only a step that carries it pays, and only on
-/// a save.
-fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<Cow<'a, str>> {
+/// The layout text the command `id` imports, read as that command reads it (#3496). Inside a
+/// capability walk, inline `data` is decoded once per step and charged against `OpenedReads`.
+fn imported_layout_text<'a>(id: &str, params: &'a Value) -> Option<(Option<String>, InlineText<'a>)> {
     match id {
         // Import Layout reads `text` only, never `data`; a `path` names a file this doesn't open.
-        "layout.import" => crate::cmd::ps(params, "text").map(Cow::Borrowed),
+        "layout.import" => crate::cmd::ps(params, "text").map(|t| (None, InlineText::Borrowed(t))),
         // Existing Template adds a layout it is given by name, reading no file.
         "report.existingTemplate" if crate::cmd::ps(params, "layout").is_some() => None,
-        _ => crate::cmd::items::inline_text(params).ok().flatten(),
+        _ => walk_inline_text(params),
     }
 }
 
 /// Require only executable payloads being saved: graph files omit steps, web tools omit graphs.
 pub(crate) fn model_capabilities(steps: &[ModelStep], graph: Option<&ModelGraph>) -> Vec<&'static str> {
-    let mut required: Vec<&'static str> =
-        COMMAND_CAPABILITIES.iter().filter_map(|&(name, uses)| model_uses(steps, graph, &uses).then_some(name)).collect();
-    let (opened, reads) = (RefCell::new(Vec::new()), OpenedReads::default());
-    model_uses(steps, graph, &|id: &str, params: &Value| {
+    let reads = OpenedReads::default();
+    let inline = InlineWalkGuard::enter(&reads);
+    let mut found = vec![false; COMMAND_CAPABILITIES.len()];
+    let opened = RefCell::new(Vec::new());
+    let mut check = |id: &str, params: &Value| {
+        for (hit, &(_, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
+            if !*hit && uses(id, params) {
+                *hit = true;
+            }
+        }
+        inline.sync_and_clear(&reads);
         collect_opened_project(&opened, &reads, 0, id, params);
-        false
-    });
+        inline.sync_remaining_from(&reads);
+    };
+    for step in steps {
+        check(&step.tool, &step.params);
+    }
+    if let Some(graph) = graph {
+        for node in &graph.nodes {
+            if node.kind == ModelNodeKind::Tool {
+                check(node.tool.as_deref().unwrap_or(""), &node.params);
+            }
+        }
+    }
+    let mut required: Vec<&'static str> =
+        COMMAND_CAPABILITIES.iter().zip(found).filter_map(|(&(name, _), hit)| hit.then_some(name)).collect();
     merge_opened(&mut required, opened);
+    inline.finish(&reads, &mut required);
     required
 }
 
@@ -8754,5 +9090,57 @@ mod north_svg_kind_tests {
         assert!(!adds_with_svg(&json!({"kind": "NorthArrow", "svg": "<svg/>"})));
         assert!(!adds_with_svg(&json!({"kind": " northArrow", "svg": "<svg/>"})));
         assert!(!adds_with_svg(&json!({"kind": "northArrow"})));
+    }
+
+    /// `commands_capabilities` decodes an inline zipped layout once across all capability
+    /// predicates, preserves detection for valid inline documents, deduplicates output, and bounds
+    /// total inflated bytes with `OpenedReads`.
+    #[test]
+    fn commands_capabilities_decodes_inline_zip_once_and_bounds_budget() {
+        use base64::Engine;
+
+        let mut layout =
+            Project::from_json(include_str!("../../../schema/fixtures/layout_extent_indicators.rgis")).unwrap().layouts.remove(0);
+        layout.day_first_date = true;
+        let layout_text = serde_json::to_string(&layout).unwrap();
+        let zip = rustgis_data::zip::write(&[("template.rgis".to_string(), layout_text.into_bytes())]).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(zip);
+        let params = json!({"data": data});
+
+        INLINE_DECODE_COUNT.with(|c| c.set(0));
+        let caps = commands_capabilities([("report.existingTemplate", &params), ("report.existingTemplate", &params)]);
+        assert_eq!(
+            INLINE_DECODE_COUNT.with(Cell::get),
+            1,
+            "identical inline ZIP must decode once across all predicates and repeated steps"
+        );
+        assert!(caps.contains(&"layout-day-first-date"), "{caps:?}");
+        assert!(caps.contains(&"layout-extent-indicators"), "{caps:?}");
+
+        // Duplicate table-export-order inputs stay deduplicated.
+        let export_params = json!({"layer": "Cities", "sort": "name", "limit": 5});
+        let export_caps = commands_capabilities([("share.exportTable", &export_params), ("share.exportTable", &export_params)]);
+        assert_eq!(export_caps.iter().filter(|&&c| c == "table-export-order").count(), 1, "{export_caps:?}");
+
+        // Multiple distinct inline ZIPs exceeding the walk budget stop decoding and fall back to all capabilities.
+        let padded = |tag: &str| {
+            let mut copy = layout.clone();
+            copy.name = format!("{tag}-{}", "x".repeat(4000));
+            let text = serde_json::to_string(&copy).unwrap();
+            let zip = rustgis_data::zip::write(&[("template.rgis".to_string(), text.into_bytes())]).unwrap();
+            json!({"data": base64::engine::general_purpose::STANDARD.encode(zip)})
+        };
+        let p1 = padded("first");
+        let p2 = padded("second");
+        let p3 = padded("third");
+        let reads = OpenedReads::with_budget(5000);
+        INLINE_DECODE_COUNT.with(|c| c.set(0));
+        let capped = commands_capabilities_at(
+            [("report.existingTemplate", &p1), ("report.existingTemplate", &p2), ("report.existingTemplate", &p3)],
+            0,
+            &reads,
+        );
+        assert!(INLINE_DECODE_COUNT.with(Cell::get) <= 2, "budget must stop decoding once exhausted");
+        assert_eq!(capped.len(), super::super::CAPABILITIES.len(), "exhausted budget requires all capabilities conservatively");
     }
 }

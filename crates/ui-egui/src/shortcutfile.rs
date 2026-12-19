@@ -175,12 +175,8 @@ fn known(app: &RustGisApp, id: &str) -> bool {
 
 /// Export just the overrides, leaving future defaults free to arrive on another device.
 fn document(app: &RustGisApp) -> Result<String, String> {
-    let bindings = app.ui.keymap.changes_against(&Keymap::new(&app.session.registry)).ok_or(tl!("Too many shortcut changes to save."))?;
-    let requires: Vec<String> =
-        rustgis_engine::commands_capabilities(bindings.iter().filter(|c| !c.remove).map(|c| (c.command.as_str(), &c.params)))
-            .into_iter()
-            .map(str::to_string)
-            .collect();
+    let (requires, bindings) =
+        app.ui.keymap.preference_parts(&Keymap::new(&app.session.registry)).ok_or(tl!("Too many shortcut changes to save."))?;
     let text = serde_json::to_string(&Document { rustgis_shortcuts: 1, requires, bindings }).map_err(|e| e.to_string())?;
     // Compact output and the metadata allowance let every valid saved configuration export.
     if text.len() > MAX_FILE_BYTES {
@@ -221,7 +217,7 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
             let text = input(p)?;
             let (merged, summary, skipped) = merge(app, &text)?;
             if p.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
-                if app.ui.shortcut_preferences_blocked {
+                if shortcutui::stored_preferences_blocked(app) {
                     return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
                 }
                 app.ui.keymap = merged;
@@ -257,7 +253,8 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
         "ui.shortcuts.set" | "ui.shortcuts.reset" => {
             let defaults = Keymap::new(&app.session.registry);
             let mut next = app.ui.keymap.clone();
-            if id == "ui.shortcuts.reset" && p.get("keys").is_none() {
+            let reset_all = id == "ui.shortcuts.reset" && p.get("keys").is_none();
+            if reset_all {
                 if !p.is_null() && !p.as_object().is_some_and(|o| o.is_empty()) {
                     return Err(tl!("Provide keys to reset, or no parameters to reset all.").into());
                 }
@@ -291,7 +288,11 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 return Err(tl!("Too many shortcut changes to save.").into());
             }
             app.ui.keymap = next;
-            shortcutui::save(app);
+            if reset_all {
+                shortcutui::save_replacing(app);
+            } else {
+                shortcutui::save(app);
+            }
             app.ui.shortcut_editor.import = None;
             Ok(Value::Null)
         }

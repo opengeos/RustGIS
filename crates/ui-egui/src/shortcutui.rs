@@ -34,11 +34,31 @@ impl Editor {
     }
 }
 
+/// Whether saved shortcut preferences are unreadable by this build (at startup or written since
+/// then by a newer build) and must be preserved until an explicit Reset All.
+pub(crate) fn stored_preferences_blocked(app: &mut RustGisApp) -> bool {
+    if app.ui.shortcut_preferences_blocked {
+        return true;
+    }
+    if let Some(existing) = app.services.load_pref.as_ref().and_then(|load| load(PREF))
+        && !Keymap::preferences_readable(&existing)
+    {
+        app.ui.shortcut_preferences_blocked = true;
+        return true;
+    }
+    false
+}
+
 /// Persist only valid differences, preserving unreadable preferences until an explicit reset.
 pub(crate) fn save(app: &mut RustGisApp) {
-    if app.ui.shortcut_preferences_blocked {
+    if stored_preferences_blocked(app) {
         return;
     }
+    save_replacing(app);
+}
+
+/// Persist differences unconditionally after an explicit Reset All.
+pub(crate) fn save_replacing(app: &mut RustGisApp) {
     let defaults = Keymap::new(&app.session.registry);
     if let Some(changes) = app.ui.keymap.preferences(&defaults) {
         app.ui.shortcut_preferences_full = false;
@@ -293,7 +313,7 @@ pub fn show(app: &mut RustGisApp, ctx: &Context) {
         editor.pending = None;
         editor.notice_clipboard = false;
         editor.notice_reserved = false;
-        save(app);
+        save_replacing(app);
     }
     if let Some(chord) = remove {
         app.ui.keymap.remove(chord);

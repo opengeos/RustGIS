@@ -167,7 +167,7 @@ pub struct CommandSpec {
     pub(crate) null_path_in_memory: bool,
     /// Optional predicate declaring when a `Files`-marked command stays inside the in-memory
     /// project (e.g. `raster.mosaic` over in-memory layers with no output `path`) (#1316, #2642).
-    pub(crate) plugin_stays_in_project: Option<fn(&Session, &Value) -> bool>,
+    pub(crate) stays_in_project: Option<fn(&Session, &Value) -> bool>,
     /// Reviewed builtin durable-output roles. Extension parameters remain opaque.
     pub(crate) roles: Option<&'static [ParamRole]>,
     /// Pure executor-owned resolution for commands whose inputs exceed the common layer selector.
@@ -216,7 +216,7 @@ impl CommandSpec {
             effects: policy::Effects::UNREVIEWED,
             param_effects: None,
             null_path_in_memory: false,
-            plugin_stays_in_project: None,
+            stays_in_project: None,
             roles: None,
             inputs: None,
             transition: None,
@@ -303,7 +303,7 @@ impl CommandSpec {
     }
     /// Declares when a command that may reach files stays inside the in-memory project (#1316, #2642).
     pub(crate) const fn stays_in_project(mut self, f: fn(&Session, &Value) -> bool) -> Self {
-        self.plugin_stays_in_project = Some(f);
+        self.stays_in_project = Some(f);
         self
     }
     /// Declares builtin durable-output roles; an empty list uses reviewed common parameter rules.

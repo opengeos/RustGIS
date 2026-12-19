@@ -200,10 +200,7 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                 Edits => m.has(Permission::Edit),
                 Files => {
                     m.has(Permission::Files)
-                        || s.registry
-                            .get(node.id())
-                            .and_then(|spec| spec.plugin_stays_in_project)
-                            .is_some_and(|stays| stays(s, &node.params))
+                        || s.registry.get(node.id()).and_then(|spec| spec.stays_in_project).is_some_and(|stays| stays(s, &node.params))
                 }
                 Network => m.has(Permission::Network),
                 Plugin => matches!(&node.op, Op::Tool(t) if t.plugin().is_some_and(|p| p.0.manifest.id == m.id)) && m.has(Permission::Edit),
