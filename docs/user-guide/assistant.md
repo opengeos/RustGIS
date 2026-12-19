@@ -83,6 +83,7 @@ inside the tree. Protected app files and paths that cannot be identified need fr
 Add Data runs without approval for CSV, TSV, TXT, DAT, XLSX, GeoJSON, JSON, GPX, GeoPackage,
 FlatGeobuf, Parquet and Shapefile files within the folder; a Shapefile's `.shx`, `.dbf`, `.prj`
 and `.cpg` and the QGIS style beside the file must be inside it too, as plain files, not links.
+The Assistant's add reads only the pictures embedded in that style, never one it names by file.
 Formats with unresolved companion files or external references, such as GeoTIFF and KML, still
 ask. Saving a project directly in
 Documents makes the whole Documents tree available for these operations. Checks are made just

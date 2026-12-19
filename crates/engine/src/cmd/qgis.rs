@@ -3183,10 +3183,19 @@ pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
 /// has no folder, and Add Data from contents reads no files.
 const NOT_EMBEDDED: &str = "whose image is a file (a style given with a file's contents reads only images embedded in it)";
 
-/// Why a picture a style beside a file names by its file isn't read in a run whose files were
-/// listed before it ran (`read_style_beside`): it isn't one of them.
+/// Whether the style beside a file Add Data reads for the call running in `s` reads only the
+/// images embedded in it: for every caller but the user's own (an Assistant, an agent, a plugin),
+/// whatever it was allowed or approved, since a picture the style names by file may be anywhere
+/// and isn't among the files its call lists. Also in a run under an open guard, which only such
+/// callers get, so a read on a thread of its own keeps the rule.
+pub(crate) fn style_pictures_embedded_only(s: &Session) -> bool {
+    !s.policy_caller_is_user() || rustgis_data::open_guard::current().is_some()
+}
+
+/// Why a picture a style beside a file names by its file isn't read for a caller other than the
+/// user ([`style_pictures_embedded_only`]): it isn't one of the files its call lists.
 const NOT_LISTED: &str =
-    "whose image is a file, which isn't read for a call whose files were listed before it ran (only images embedded in the style are)";
+    "whose image is a file, which isn't read for a call by the Assistant, an agent or a plugin (only images embedded in the style are)";
 
 /// Reads a style given as text with a file's contents (`"qgisStyleText"`, [`with_style_text`]) for
 /// the layer called `layer`: only images embedded in it (`base64:`) are read, within
@@ -3242,20 +3251,15 @@ pub(crate) fn with_style_text(s: &mut Session, p: &Value, add: impl FnOnce(&mut 
     Ok(result)
 }
 
-/// Reads the style beside `path` ([`style_beside`]), when there is one. In a run under an open
-/// guard (a call whose files were listed and checked before it ran: an Assistant's, an agent's or
-/// a plugin's, at any access level) only the images embedded in the style are read: the files it
-/// names may be anywhere, and aren't among those listed (`layer.addData`'s inputs list the style
-/// itself). That holds for a call the user approved at Ask too: what they approved is the files
-/// listed, so a run reads no other, and each picture left unread is noted. A call the user
-/// approved for a file in RustGIS's own folders, or whose folders couldn't be listed, runs with no
-/// guard (`policy::decide::open_guard`), and reads them as the user's own add does.
+/// Reads the style beside `path` ([`style_beside`]), when there is one: with only the images
+/// embedded in it when `embedded_only` ([`style_pictures_embedded_only`]), each one it names by
+/// file then noted as not read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn read_style_beside(path: &str) -> Option<StyleBeside> {
+pub(crate) fn read_style_beside(path: &str, embedded_only: bool) -> Option<StyleBeside> {
     let qml = style_beside(path)?;
     let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let file = qml.display().to_string();
-    let read = read_style_file_with(&json!({"path": &file}), &stem, rustgis_data::open_guard::current().is_some());
+    let read = read_style_file_with(&json!({"path": &file}), &stem, embedded_only);
     Some(StyleBeside { file, stem, read })
 }
 

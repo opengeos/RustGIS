@@ -4052,7 +4052,7 @@ fn permission_policy_full_access_reads_no_picture_file_a_style_beside_the_file_n
     let point =
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
     std::fs::write(&sites, point).unwrap();
-    let unread = "isn't read for a call whose files were listed";
+    let unread = "isn't read for a call by the Assistant, an agent or a plugin";
     let mut s = world();
     let call = Call::command("layer.addData", json!({"path": sites}));
     let scope = outside_agent(AssistantAccess::Full);
@@ -4066,4 +4066,37 @@ fn permission_policy_full_access_reads_no_picture_file_a_style_beside_the_file_n
     let permit = pending(&s, &ask, &call).allow();
     let approved = s.run_permitted(ask, permit, &call).unwrap().to_string();
     assert!(approved.contains("sites.qml") && approved.contains(unread), "{approved}");
+}
+
+/// An add the user approved that runs with no open guard (its file is in RustGIS's own plugin
+/// folder, which only an approval runs) still reads only the pictures embedded in the style
+/// beside it: the rule follows the caller, not the guard.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_names() {
+    if isolate_process_test("tests::permission_policy::permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_names") {
+        return;
+    }
+    let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
+    let pictures = TempFolder::new("unguarded-pictures");
+    let icon = pictures.0.join("icon.svg");
+    std::fs::copy(generated.join("data/icon.svg"), &icon).unwrap();
+    let protected = rustgis_plugins::store::dir().unwrap();
+    std::fs::create_dir_all(&protected).unwrap();
+    // The style names its picture by its full path, outside the plugin folder.
+    let qml = std::fs::read_to_string(generated.join("qml/symbol-svg-marker-no-params.qml")).unwrap();
+    std::fs::write(protected.join("sites.qml"), qml.replace("../data/icon.svg", &icon.display().to_string())).unwrap();
+    let sites = protected.join("sites.geojson");
+    let point =
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+    std::fs::write(&sites, point).unwrap();
+    let mut s = world();
+    let scope = assistant(35694).0.with_access(AssistantAccess::Full);
+    let call = Call::command("layer.addData", json!({"path": sites}));
+    let permit = pending(&s, &scope, &call).allow();
+    let approved = s.run_permitted(scope, permit, &call).unwrap().to_string();
+    assert!(approved.contains("sites.qml") && approved.contains("isn't read for a call by the Assistant"), "{approved}");
+    // The user's own add of the same file reads it.
+    let users = s.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
+    assert!(users.contains("sites.qml") && !users.contains("isn't read for a call"), "{users}");
 }

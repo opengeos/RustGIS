@@ -1838,7 +1838,7 @@ fn open_guard_refuses_a_style_beside_a_file_swapped_after_admission() {
     let roots = vec![swap.protected.canonicalize().unwrap()];
     let guard = rustgis_data::open_guard::Guard::new(roots, std::slice::from_ref(&swap.file), YOURSELF);
     let path = swap.file.display().to_string();
-    let read = || crate::cmd::qgis::read_style_beside(&path).map(|beside| crate::cmd::qgis::style_refused(&beside));
+    let read = || crate::cmd::qgis::read_style_beside(&path, true).map(|beside| crate::cmd::qgis::style_refused(&beside));
     assert_eq!(rustgis_data::open_guard::with_guard(Some(guard.clone()), read), Some(Ok(())));
     swap.swap();
     let style = swap.folder.join("roads.qml");

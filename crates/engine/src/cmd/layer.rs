@@ -3261,7 +3261,8 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
             .filter(|(read_for, _)| ps(p, "path") == Some(read_for.as_str()))
             .map(|(_, beside)| beside);
         // Read before the file is added: a style the run's guard refuses stops the add, saying why.
-        let beside = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside));
+        let embedded_only = super::qgis::style_pictures_embedded_only(s);
+        let beside = ahead.unwrap_or_else(|| ps(p, "path").and_then(|path| super::qgis::read_style_beside(path, embedded_only)));
         if let Some(beside) = &beside {
             super::qgis::style_refused(beside)?;
         }
@@ -3287,12 +3288,14 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
 fn add_data_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if ps(p, "path").is_some_and(super::packages::is_package) {
-        return Ok(with_style_beside_ahead(p, super::packages::ahead(s, p, !s.in_place_wait)).into());
+        let embedded_only = super::qgis::style_pictures_embedded_only(s);
+        return Ok(with_style_beside_ahead(p, super::packages::ahead(s, p, !s.in_place_wait), embedded_only).into());
     }
     if p.get("layers").is_some_and(|layers| !layers.is_null()) {
         return Ok(None.into());
     }
-    Ok(with_style_beside_ahead(p, add_data_ahead(p, !s.in_place_wait)).into())
+    let embedded_only = super::qgis::style_pictures_embedded_only(s);
+    Ok(with_style_beside_ahead(p, add_data_ahead(p, !s.in_place_wait), embedded_only).into())
 }
 
 /// Add Data's read ahead (`work`, [`add_data_ahead`]) with the QGIS style beside the file looked
@@ -3303,7 +3306,11 @@ fn add_data_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) ->
 /// its own only when a style is beside it now: one written between this and the command is read
 /// in the command, beside the file's own opening there, rather than making every such add a read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+pub(crate) fn with_style_beside_ahead(
+    p: &Value,
+    work: Option<super::reads::ReadWork>,
+    embedded_only: bool,
+) -> Option<super::reads::ReadWork> {
     let path = ps(p, "path").filter(|_| b(p, "qgisStyle") != Some(false)).map(str::to_string);
     let Some(path) = path.filter(|path| super::qgis::takes_style_beside(Path::new(path)) && Path::new(path).is_file()) else { return work };
     let work = match work {
@@ -3312,13 +3319,13 @@ pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::Read
         None => return None,
     };
     Some(work.with_beside(move || {
-        let beside = super::qgis::read_style_beside(&path);
+        let beside = super::qgis::read_style_beside(&path, embedded_only);
         (path, beside)
     }))
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::ReadWork>, _: bool) -> Option<super::reads::ReadWork> {
     work
 }
 
