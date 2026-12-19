@@ -31,6 +31,9 @@ pub struct Exif {
     pub model: Option<String>,
     /// How the picture is turned (EXIF orientation 1–8).
     pub orientation: u16,
+    /// Its EXIF holds a GPS position that can't be read: coordinates that give none (out of range, or malformed), or a GPS
+    /// pointer that can't be followed. A 0, 0 fix (a camera with no fix) is not one.
+    pub gps_unreadable: bool,
 }
 
 /// Whether a file name is a photo RustGIS reads (a JPEG).
@@ -39,42 +42,118 @@ pub fn is_photo_name(name: &str) -> bool {
     lower.ends_with(".jpg") || lower.ends_with(".jpeg")
 }
 
-/// The EXIF block (a TIFF header and its IFDs) of a JPEG, if it has one.
-fn exif_block(bytes: &[u8]) -> Option<&[u8]> {
-    if bytes.get(..2)? != [0xFF, 0xD8] {
-        return None;
+/// Whether a JPEG's EXIF holds a GPS position: a photo to map, not a picture to place.
+pub fn has_position(bytes: &[u8]) -> bool {
+    read_exif(bytes).is_some_and(|x| x.position.is_some())
+}
+
+/// Whether `bytes` are a JPEG (by its start, not its name; a world file is not one's to see) that holds no GPS position: a
+/// picture to place. Anything else, a GeoTIFF under a `.jpg` name for one, is not said to lack one, so it keeps the route it
+/// had, where it is refused by name.
+pub fn jpeg_lacks_position(bytes: &[u8]) -> bool {
+    bytes.starts_with(&[0xFF, 0xD8]) && !has_position(bytes)
+}
+
+/// [`jpeg_lacks_position`] for the file at `path`; the name and a world file beside it are the caller's to check. A file
+/// that can't be read, isn't a regular file (a FIFO would block the open) or is one the run isn't admitted to
+/// ([`crate::open_guard::check`]) is not said to lack one either, so it fails as it always has, where the guarded read
+/// refuses it. It walks the segments as [`read_exif`] does and stops at the EXIF, so it reads a few KB wherever the EXIF
+/// lies, plus any fill bytes before the markers (up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
+/// open are two steps, as in `world::places`.
+pub fn file_lacks_position(path: &str) -> bool {
+    let path = std::path::Path::new(path);
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) || crate::open_guard::check(path).is_err() {
+        return false;
     }
-    let mut at = 2usize;
+    let Ok(file) = std::fs::File::open(path) else { return false };
+    match exif_block_of(std::io::BufReader::with_capacity(8 << 10, file)) {
+        Ok(Walk::Exif(b)) => !read_exif_block(&b).is_some_and(|x| x.position.is_some()),
+        Ok(_) => true,
+        // A JPEG cut short has no EXIF to find; not a JPEG, or any other failure, isn't an answer.
+        Err(e) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+    }
+}
+
+/// Whether the GPS position of the JPEG read from `source` can't be read, which a picture opened
+/// without coordinates says: its GPS block holds coordinates that give no position, or the walk to
+/// the EXIF gave up (too many segments, a run of fill bytes past [`MAX_BYTES`], a malformed
+/// segment, a file cut short). A source that isn't a JPEG, or can't be read, is not said to be.
+pub(crate) fn position_unreadable<R: std::io::BufRead + std::io::Seek>(source: R) -> bool {
+    match exif_block_of(source) {
+        // An EXIF block that doesn't parse may hold a position as well as not.
+        Ok(Walk::Exif(b)) => read_exif_block(&b).is_none_or(|x| x.gps_unreadable),
+        Ok(Walk::NoExif) => false,
+        Ok(Walk::GaveUp) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::UnexpectedEof,
+    }
+}
+
+/// How the walk over a JPEG's segments ended.
+enum Walk {
+    /// The EXIF block (a TIFF header and its IFDs).
+    Exif(Vec<u8>),
+    /// The picture starts with no EXIF before it.
+    NoExif,
+    /// The walk stopped before either: past a limit, or at a malformed segment.
+    GaveUp,
+}
+
+/// Walks a JPEG's segments as they are read, to its EXIF. A file that doesn't start as a JPEG is
+/// `InvalidData`; one cut short is `UnexpectedEof`.
+fn exif_block_of<R: std::io::BufRead + std::io::Seek>(mut r: R) -> std::io::Result<Walk> {
+    let mut one = [0u8; 1];
+    let mut two = [0u8; 2];
+    if r.read_exact(&mut two).is_err() || two != [0xFF, 0xD8] {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    // Fill bytes before the markers, in all: at most as many as a photo's bytes ([`MAX_BYTES`]), skipped a buffer at a time.
+    let mut fills = 0usize;
     for _ in 0..MAX_SEGMENTS {
-        // Fill bytes before a marker.
-        while bytes.get(at) == Some(&0xFF) && bytes.get(at.checked_add(1)?) == Some(&0xFF) {
-            at = at.checked_add(1)?;
+        r.read_exact(&mut one)?;
+        if one[0] != 0xFF {
+            return Ok(Walk::GaveUp);
         }
-        if bytes.get(at)? != &0xFF {
-            return None;
-        }
-        let marker = *bytes.get(at.checked_add(1)?)?;
+        let marker = loop {
+            let buffered = r.fill_buf()?;
+            if buffered.is_empty() {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            let run = buffered.iter().take_while(|b| **b == 0xFF).count();
+            let more = run == buffered.len();
+            r.consume(run);
+            fills = fills.saturating_add(run);
+            if fills > MAX_BYTES {
+                return Ok(Walk::GaveUp);
+            }
+            if !more {
+                r.read_exact(&mut one)?;
+                break one[0];
+            }
+        };
         // Start of scan, or end of image: no EXIF before the picture.
         if marker == 0xDA || marker == 0xD9 {
-            return None;
+            return Ok(Walk::NoExif);
         }
         // Markers without a length.
         if (0xD0..=0xD7).contains(&marker) || marker == 0x01 {
-            at = at.checked_add(2)?;
             continue;
         }
-        let len = usize::from(u16::from_be_bytes([*bytes.get(at.checked_add(2)?)?, *bytes.get(at.checked_add(3)?)?]));
+        r.read_exact(&mut two)?;
+        let len = u16::from_be_bytes(two);
         if len < 2 {
-            return None;
+            return Ok(Walk::GaveUp);
         }
-        let end = at.checked_add(2)?.checked_add(len)?;
-        let body = bytes.get(at.checked_add(4)?..end)?;
-        if marker == 0xE1 && body.starts_with(b"Exif\0\0") {
-            return body.get(6..);
+        if marker == 0xE1 {
+            let mut body = vec![0u8; usize::from(len) - 2];
+            r.read_exact(&mut body)?;
+            if body.starts_with(b"Exif\0\0") {
+                return Ok(Walk::Exif(body.split_off(6)));
+            }
+        } else {
+            r.seek(std::io::SeekFrom::Current(i64::from(len) - 2))?;
         }
-        at = end;
     }
-    None
+    Ok(Walk::GaveUp)
 }
 
 /// A TIFF block's byte order and bytes.
@@ -101,6 +180,24 @@ impl<'a> Tiff<'a> {
     fn u32(&self, at: usize) -> Option<u32> {
         let s: [u8; 4] = self.b.get(at..at.checked_add(4)?)?.try_into().ok()?;
         Some(if self.le { u32::from_le_bytes(s) } else { u32::from_be_bytes(s) })
+    }
+
+    /// Whether the IFD at `offset` can be read in full: its count and the entries it counts (up to [`MAX_ENTRIES`])
+    /// lie in the block, and so do the values of those with a tag in `tags`, which [`Tiff::entries`] would drop unsaid.
+    fn complete(&self, offset: usize, tags: &[u16]) -> bool {
+        let Some(n) = self.u16(offset) else { return false };
+        let n = usize::from(n).min(MAX_ENTRIES);
+        let fits = offset.checked_add(2).and_then(|e| e.checked_add(n * 12)).is_some_and(|end| end <= self.b.len());
+        fits && (0..n).all(|i| {
+            let e = offset + 2 + i * 12;
+            let value = || {
+                let (ty, count) = (self.u16(e + 2)?, usize::try_from(self.u32(e + 4)?).ok()?);
+                let size = type_size(ty)?.checked_mul(count)?;
+                let at = if size <= 4 { e + 8 } else { usize::try_from(self.u32(e + 8)?).ok()? };
+                self.b.get(at..at.checked_add(size)?).map(|_| ())
+            };
+            !self.u16(e).is_some_and(|tag| tags.contains(&tag)) || value().is_some()
+        })
     }
 
     /// An IFD's entries at `offset`: (tag, type, count, where the value is).
@@ -179,13 +276,17 @@ fn type_size(ty: u16) -> Option<usize> {
 
 /// What a JPEG's EXIF says; `None` when it has no EXIF.
 pub fn read_exif(bytes: &[u8]) -> Option<Exif> {
-    read_exif_block(exif_block(bytes)?)
+    match exif_block_of(std::io::Cursor::new(bytes)) {
+        Ok(Walk::Exif(b)) => read_exif_block(&b),
+        _ => None,
+    }
 }
 
 /// What an EXIF block (a TIFF structure, after its `Exif` mark) says.
 pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
     let t = Tiff::new(block)?;
-    let ifd0 = t.entries(usize::try_from(t.u32(4)?).ok()?);
+    let ifd0_at = usize::try_from(t.u32(4)?).ok()?;
+    let ifd0 = t.entries(ifd0_at);
     let mut x = Exif { orientation: 1, ..Exif::default() };
     x.make = find(&ifd0, 0x010F).and_then(|e| t.ascii(e));
     x.model = find(&ifd0, 0x0110).and_then(|e| t.ascii(e));
@@ -199,22 +300,29 @@ pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
     if x.time.is_none() {
         x.time = find(&ifd0, 0x0132).and_then(|e| t.ascii(e)).and_then(tidy);
     }
+    // An IFD0 that can't be read in full, or a pointer to the GPS block that can't be followed, leaves a position that may be there unread.
+    x.gps_unreadable = !t.complete(ifd0_at, &[0x8825]) || (find(&ifd0, 0x8825).is_some() && t.pointer(&ifd0, 0x8825).is_none());
     if let Some(gps) = t.pointer(&ifd0, 0x8825) {
         let es = t.entries(gps);
+        x.gps_unreadable |= !t.complete(gps, &[0x0001, 0x0002, 0x0003, 0x0004]);
         let dms = |tag: u16| {
             let e = find(&es, tag)?;
             let (d, m, s) = (t.rational(e, 0)?, t.rational(e, 1).unwrap_or(0.0), t.rational(e, 2).unwrap_or(0.0));
             Some(d + m / 60.0 + s / 3600.0)
         };
         let reference = |tag: u16| find(&es, tag).and_then(|e| t.ascii(e)).unwrap_or_default().to_ascii_uppercase();
+        let mut no_fix = false;
         if let (Some(lat), Some(lon)) = (dms(0x0002), dms(0x0004)) {
             let lat = if reference(0x0001).starts_with('S') { -lat } else { lat };
             let lon = if reference(0x0003).starts_with('W') { -lon } else { lon };
             // 0, 0 is what some cameras write before they have a fix.
-            if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && (lat, lon) != (0.0, 0.0) {
+            no_fix = (lat, lon) == (0.0, 0.0);
+            if (-90.0..=90.0).contains(&lat) && (-180.0..=180.0).contains(&lon) && !no_fix {
                 x.position = Some((lon, lat));
             }
         }
+        // Coordinates written that give no position, a 0, 0 no-fix aside: a GPS block with only its version has none to read.
+        x.gps_unreadable |= (find(&es, 0x0002).is_some() || find(&es, 0x0004).is_some()) && x.position.is_none() && !no_fix;
         x.altitude = find(&es, 0x0006).and_then(|e| t.rational(e, 0)).map(|a| {
             let below = find(&es, 0x0005).and_then(|e| t.short(e)) == Some(1);
             if below { -a } else { a }
@@ -506,6 +614,102 @@ mod tests {
         let x = read_exif(&example(true, (33.9, "S"), (151.2, "W"))).unwrap();
         let (lon, lat) = x.position.unwrap();
         assert!(lat < 0.0 && lon < 0.0);
+    }
+
+    /// #4857: the budget of fill bytes is the walk's, not each marker's: three runs of 22 MiB before the picture add up
+    /// past [`MAX_BYTES`], so the walk gives up where each run alone would have passed.
+    #[test]
+    fn the_fill_budget_is_the_walks_in_all() {
+        let walk = |runs: usize| {
+            let mut jpeg = vec![0xFF, 0xD8];
+            for _ in 0..runs {
+                jpeg.extend(std::iter::repeat_n(0xFF, 22 << 20));
+                jpeg.extend([0xE2, 0x00, 0x02]);
+            }
+            jpeg.extend([0xFF, 0xDA]);
+            exif_block_of(std::io::Cursor::new(jpeg))
+        };
+        assert!(matches!(walk(2), Ok(Walk::NoExif)), "two runs fit the budget");
+        assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
+    }
+
+    /// #4857: cut an EXIF block anywhere and its GPS position is either still read or said unreadable, never dropped unsaid
+    /// (a value past the block's end, an IFD past it, a count that doesn't fit).
+    #[test]
+    fn a_cut_exif_block_never_loses_its_position_unsaid() {
+        let jpeg = example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let at = jpeg.windows(6).position(|w| w == b"Exif\0\0").unwrap();
+        let end = at - 2 + usize::from(u16::from_be_bytes([jpeg[at - 2], jpeg[at - 1]]));
+        let block = &jpeg[at + 6..end];
+        assert!(read_exif_block(block).is_some_and(|x| x.position.is_some() && !x.gps_unreadable));
+        let mut said = 0;
+        for cut in 8..block.len() {
+            // Under 8 bytes there is no TIFF header: the whole block fails to parse, which the walk says too.
+            let x = read_exif_block(&block[..cut]).unwrap_or_else(|| panic!("a header and an offset parse at {cut}"));
+            assert!(x.position.is_some() || x.gps_unreadable, "dropped unsaid at {cut} of {}", block.len());
+            said += usize::from(x.gps_unreadable);
+        }
+        assert!(said > 0, "some cut leaves a value past the end");
+    }
+
+    /// #4857: a GPS position that can't be read is told from one that isn't there.
+    #[test]
+    fn an_unreadable_position_is_told_from_an_absent_one() {
+        let tagged = example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let after = |lead: Vec<u8>| [&tagged[..2], &lead, &tagged[2..]].concat();
+        let unreadable = |bytes: &[u8]| position_unreadable(std::io::Cursor::new(bytes));
+        // Said: coordinates out of range, and a walk that gave up before the EXIF (too many segments, fill past the photo limit, a segment with no length).
+        assert!(unreadable(&example(true, (95.0, "N"), (11.885_126, "E"))));
+        assert!(unreadable(&example(false, (43.467_157, "N"), (200.0, "W"))));
+        assert!(unreadable(&after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(300))));
+        assert!(unreadable(&after(vec![0xFF; MAX_BYTES + 16])));
+        assert!(unreadable(&after(vec![0xFF, 0xE2, 0x00, 0x00])));
+        // Not said: a position, a camera's 0, 0 with no fix, a JPEG with no EXIF, and what isn't a JPEG.
+        for (name, bytes) in [
+            ("tagged", tagged.clone()),
+            ("nofix", example(true, (0.0, "N"), (0.0, "E"))),
+            ("no-exif", b"\xFF\xD8\xFF\xD9".to_vec()),
+            ("few-segments", after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(20))),
+            ("not-a-jpeg", b"hello".to_vec()),
+            ("empty", Vec::new()),
+        ] {
+            assert!(!unreadable(&bytes), "{name}");
+        }
+    }
+
+    /// #4857: the check by path, which reads only up to the EXIF, answers as `has_position` does on the whole file.
+    #[test]
+    fn the_check_by_path_agrees_with_the_whole_file() {
+        let dir = std::env::temp_dir().join(format!("rustgis-photo-check-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tagged = example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let nofix = example(true, (0.0, "N"), (0.0, "E"));
+        let after = |lead: Vec<u8>| [&tagged[..2], &lead, &tagged[2..]].concat();
+        let cases: Vec<(&str, Vec<u8>)> = vec![
+            ("tagged", tagged.clone()),
+            ("nofix", nofix),
+            ("far", after(vec![0xFF; (1 << 20) + 16])),
+            ("segments", after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(300))),
+            ("few-segments", after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(20))),
+            ("cut", tagged[..20].to_vec()),
+            ("empty", Vec::new()),
+            ("no-exif", b"\xFF\xD8\xFF\xD9".to_vec()),
+            ("not-a-jpeg", b"hello".to_vec()),
+        ];
+        for (name, bytes) in &cases {
+            let path = dir.join(format!("{name}.jpg"));
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(file_lacks_position(&path.display().to_string()), jpeg_lacks_position(bytes), "{name}");
+        }
+        // A position far into the file or behind a few segments is found; 300 segments is more than the walk looks at.
+        let has = |name: &str| has_position(&cases.iter().find(|(n, _)| *n == name).unwrap().1);
+        assert!(has("tagged") && has("far") && has("few-segments"));
+        assert!(!has("nofix") && !has("segments") && !has("cut") && !has("empty"));
+        // Only a JPEG can lack a position: a file that isn't one keeps its old route.
+        let lacks = |name: &str| jpeg_lacks_position(&cases.iter().find(|(n, _)| *n == name).unwrap().1);
+        assert!(lacks("nofix") && lacks("segments") && lacks("cut") && lacks("no-exif"));
+        assert!(!lacks("tagged") && !lacks("far") && !lacks("empty") && !lacks("not-a-jpeg"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
