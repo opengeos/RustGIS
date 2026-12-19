@@ -6988,9 +6988,9 @@ Zoom To World	بزرگ‌نمایی به جهان
 Zoom To {n} Rows	بزرگ‌نمایی به {n} ردیف
 Zoom {z} · Bearing {b}° · Pitch {p}°	زوم {z} · جهت {b}° · شیب {p}°
 Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top of the map faces, clockwise from north. Pitch: the tilt from looking straight down. Click to reset bearing and pitch.	زوم: سطح بزرگ‌نمایی نقشه، به شیوه شمارش نقشه‌های وب. جهت: سمتی که بالای نقشه رو به آن است، در جهت عقربه‌های ساعت از شمال. شیب: میزان کج‌شدن نسبت به نگاه مستقیم به پایین. برای بازنشانی جهت و شیب کلیک کنید.
-{actions} · 1 project edit	{actions} · 1 ویرایش پروژه
-{actions} · {count} project edits	{actions} · {count} ویرایش پروژه
-{action} {done} of {total}	{action} {done} از {total}
+{actions} · 1 project edit	ویرایش پروژه: 1 · {actions}
+{actions} · {count} project edits	ویرایش‌های پروژه: {count} · {actions}
+{action} {done} of {total}	گام {done} از {total}: {action}
 {added} Its {n} photo(s) are named in its {field} field.	{added} نام {n} عکس آن در فیلد {field} نوشته شده است.
 {agent} did not finish starting. Check that it can run in a terminal, then try again.	راه‌اندازی {agent} کامل نشد. بررسی کنید که در ترمینال اجرا شود، سپس دوباره امتحان کنید.
 {agent} was stopped by you.	عامل {agent} توسط شما متوقف شد.
@@ -6999,8 +6999,8 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {area} acres	{area} ایکر
 {area} ft²	{area} ft²
 {area} mi²	{area} mi²
-{box}: '{text}' is too large	{box}: «{text}» خیلی بزرگ است
-{box}: '{text}' isn't a number	{box}: «{text}» عدد نیست
+{box}: '{text}' is too large	مقدار «{text}» برای {box} خیلی بزرگ است
+{box}: '{text}' isn't a number	مقدار «{text}» برای {box} عدد نیست
 {command} failed: {error}	فرمان {command} ناموفق بود: {error}
 {command} isn't recorded: its parameters are over 4 MB, too much for a task to keep. Add that data to the project before recording.	فرمان {command} ضبط نشد: پارامترهایش بیش از 4 MB است و یک تسک نمی‌تواند آن را نگه دارد. پیش از ضبط، آن داده را به پروژه بیفزایید.
 {command} isn't recorded: its parameters may hold a password, key or token (one is named like it, an address carries one, or they nest too deep to check), and a task would keep it.	فرمان {command} ضبط نشد: ممکن است پارامترهایش رمز، کلید یا توکن داشته باشند (نام یکی شبیه آن است، یک نشانی آن را در خود دارد، یا برای بررسی بیش از حد تودرتو هستند) و تسک آن را نگه می‌داشت.
@@ -7051,9 +7051,9 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {id}: RMSE {rmse}	{id}: RMSE {rmse}
 {key} is used by {command}.	میان‌بر {key} برای {command} به کار رفته است.
 {key}: {takes} — {label}, default {default}	پارامتر {key}: {takes} — {label}، پیش‌فرض {default}
-{kind} {title}: {count} layers	{kind} {title}: {count} لایه
-{kind} · {res} · {dims} values · {years}	{kind} · {res} · {dims} مقدار · {years}
-{label} (label without a value isn't used)	{label} (برچسب بدون مقدار استفاده نمی‌شود)
+{kind} {title}: {count} layers	نوع {kind} {title}: {count} لایه
+{kind} · {res} · {dims} values · {years}	نوع {kind} · {res} · {dims} مقدار · {years}
+{label} (label without a value isn't used)	برچسب بدون مقدار استفاده نمی‌شود: {label}
 {language} cells don't run here: open this notebook in Jupyter to run them.	سلول‌های {language} اینجا اجرا نمی‌شوند: برای اجرایشان این نوت‌بوک را در Jupyter باز کنید.
 {layers} tiles, {dates} dates from {start} to {end}: the time slider steps through them	{layers} کاشی، {dates} تاریخ از {start} تا {end}: لغزنده زمان گام‌به‌گام از آن‌ها می‌گذرد
 {layers} tiles, {dates} dates: the time slider steps through them	{layers} کاشی، {dates} تاریخ: لغزنده زمان گام‌به‌گام از آن‌ها می‌گذرد
@@ -7069,27 +7069,27 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {layer}: {added} added, {modified} changed, {deleted} deleted	لایه {layer}: {added} افزوده، {modified} تغییریافته، {deleted} حذف‌شده
 {layer}: {statistic} of {field} by {group}	لایه {layer}: {statistic} {field} بر اساس {group}
 {layer}: {y} vs {x}	لایه {layer}: {y} در برابر {x}
-{map} in map units	{map} به واحد نقشه
-{map} time.gif	{map} زمان.gif
+{map} in map units	به واحد نقشه: {map}
+{map} time.gif	زمان {map}.gif
 {ms} ms	{ms} ms
 {names} weren't attached: a message takes at most {n} pictures	تصویرهای {names} پیوست نشد: هر پیام حداکثر {n} تصویر می‌گیرد
-{names}, and {n} more	{names} و {n} مورد دیگر
+{names}, and {n} more	شامل {names} و {n} مورد دیگر
 {names}: needs Node.js (npx) for its ACP adapter.	افزونهٔ {names} برای آداپتور ACP خود به Node.js (npx) نیاز دارد.
-{name} (built-in fallback)	{name} (جایگزین داخلی)
-{name} (dated tiles)	{name} (کاشی‌های تاریخ‌دار)
-{name} (download)	{name} (دانلود)
-{name} (downloading…)	{name} (در حال دانلود…)
-{name} (not in the layer)	{name} (در لایه نیست)
-{name} (not installed)	{name} (نصب نشده)
-{name} (numbered: a layout has that name)	{name} (شماره‌گذاری‌شده: یک صفحه‌آرایی همین نام را دارد)
-{name} (panel)	{name} (پنل)
-{name} (recovered)	{name} (بازیابی‌شده)
-{name} (tool)	{name} (ابزار)
-{name} ({acc}% accurate)	{name} (دقت {acc}%)
-{name} ({k} of {n})	{name} ({k} از {n})
-{name} ({n} images)	{name} ({n} تصویر)
-{name} ({n} nodes)	{name} ({n} گره)
-{name} ({n} steps)	{name} ({n} گام)
+{name} (built-in fallback)	جایگزین داخلی: {name}
+{name} (dated tiles)	کاشی‌های تاریخ‌دار: {name}
+{name} (download)	دانلود {name}
+{name} (downloading…)	در حال دانلود {name}…
+{name} (not in the layer)	در لایه نیست: {name}
+{name} (not installed)	نصب نشده: {name}
+{name} (numbered: a layout has that name)	نام {name} (شماره‌گذاری‌شده: یک صفحه‌آرایی همین نام را دارد)
+{name} (panel)	پنل {name}
+{name} (recovered)	بازیابی‌شده: {name}
+{name} (tool)	ابزار {name}
+{name} ({acc}% accurate)	مدل {name} (دقت {acc}%)
+{name} ({k} of {n})	مورد {k} از {n}: {name}
+{name} ({n} images)	مجموعه {name} ({n} تصویر)
+{name} ({n} nodes)	مدل {name} ({n} گره)
+{name} ({n} steps)	وظیفه {name} ({n} گام)
 {name} changed after it was checked: download it again.	فایل {name} پس از بررسی تغییر کرد: دوباره آن را دانلود کنید.
 {name} doesn't match the release's checksum: the download is damaged.	فایل {name} با چک‌سام نسخه انتشار مطابقت ندارد: دانلود آسیب دیده است.
 {name} has changes that weren't saved.	پروژه {name} تغییراتی دارد که ذخیره نشده‌اند.
@@ -7207,46 +7207,46 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {n} theme files were refused. Open Settings > Theme for the reason.	{n} فایل پوسته رد شد. برای دیدن دلیل، تنظیمات > پوسته را باز کنید.
 {n} waiting	{n} در انتظار
 {path} is no longer there, so it was taken off Recent Projects.	مسیر {path} دیگر آنجا نیست، پس از «پروژه‌های اخیر» برداشته شد.
-{pick}: click the map · Esc cancels	{pick}: روی نقشه کلیک کنید · Esc برای لغو
-{pick}: drag a box on the map · Esc cancels	{pick}: کادری روی نقشه بکشید · Esc برای لغو
-{place} {count} commands.	{place} {count} فرمان.
+{pick}: click the map · Esc cancels	انتخاب {pick}: روی نقشه کلیک کنید · Esc برای لغو
+{pick}: drag a box on the map · Esc cancels	انتخاب {pick}: کادری روی نقشه بکشید · Esc برای لغو
+{place} {count} commands.	{count} فرمان. {place}
 {px} px	{px} px
 {px} px / {map}	{px} px / {map}
 {raster} values	مقادیر {raster}
-{read} is queued or running: wait for it, or cancel it, then export.	{read} در صف یا در حال اجراست: منتظر بمانید یا آن را لغو کنید، سپس خروجی بگیرید.
+{read} is queued or running: wait for it, or cancel it, then export.	عملیات {read} در صف یا در حال اجراست: منتظر بمانید یا آن را لغو کنید، سپس خروجی بگیرید.
 {section} is part of the {name} extension, which is off; turn it on in Plugins › Extensions	بخش {section} جزو افزودنی {name} است که خاموش است؛ آن را در افزونه‌ها › افزودنی‌ها روشن کنید
 {shown} of {matched} records	{shown} از {matched} رکورد
 {shown} of {total} plugins	{shown} از {total} افزونه
-{southwest} to {northeast}	{southwest} تا {northeast}
-{start} – to date	{start} – تاکنون
-{step} · thinking…	{step} · در حال فکر کردن…
-{style}: outline	{style}: طرح کلی
-{text} (not used: no reference)	{text} (استفاده نمی‌شود: بدون مرجع)
-{text} (not used: no sources)	{text} (استفاده نمی‌شود: بدون منبع)
-{text} (not used: not an edge or panel sheet)	{text} (استفاده نمی‌شود: برگه «یال» یا «پنل» نیست)
-{text} (not used: not an edge sheet)	{text} (استفاده نمی‌شود: برگه «یال» نیست)
-{text} (not used: not an editorial sheet)	{text} (استفاده نمی‌شود: برگه «مجله‌ای» نیست)
+{southwest} to {northeast}	از {southwest} تا {northeast}
+{start} – to date	از {start} تاکنون
+{step} · thinking…	در حال فکر کردن… · {step}
+{style}: outline	طرح کلی {style}
+{text} (not used: no reference)	متن: {text} (استفاده نمی‌شود: بدون مرجع)
+{text} (not used: no sources)	متن: {text} (استفاده نمی‌شود: بدون منبع)
+{text} (not used: not an edge or panel sheet)	متن: {text} (استفاده نمی‌شود: برگه «یال» یا «پنل» نیست)
+{text} (not used: not an edge sheet)	متن: {text} (استفاده نمی‌شود: برگه «یال» نیست)
+{text} (not used: not an editorial sheet)	متن: {text} (استفاده نمی‌شود: برگه «مجله‌ای» نیست)
 {time} UTC	{time} UTC
 {time} UTC · {project}	{time} UTC · {project}
 {time} · {distance} to go	{time} · {distance} مانده
-{tool} didn't start	{tool} آغاز نشد
-{tool} is still running: wait for it, or cancel it, before stopping recording.	{tool} هنوز در حال اجراست: پیش از توقف ضبط، منتظر بمانید یا آن را لغو کنید.
-{tool} is still running: wait for it, or cancel it, then save.	{tool} هنوز در حال اجراست: منتظر بمانید یا آن را لغو کنید، سپس ذخیره کنید.
-{tool} is still running: wait for it, or cancel it.	{tool} هنوز در حال اجراست: منتظر بمانید یا آن را لغو کنید.
-{tool} made {layer}	{tool} لایه {layer} را ساخت
-{tool} of {what} was cancelled	{tool} لغو شد: {what}
-{tool} ran	{tool} اجرا شد
+{tool} didn't start	ابزار {tool} آغاز نشد
+{tool} is still running: wait for it, or cancel it, before stopping recording.	ابزار {tool} هنوز در حال اجراست: پیش از توقف ضبط، منتظر بمانید یا آن را لغو کنید.
+{tool} is still running: wait for it, or cancel it, then save.	ابزار {tool} هنوز در حال اجراست: منتظر بمانید یا آن را لغو کنید، سپس ذخیره کنید.
+{tool} is still running: wait for it, or cancel it.	ابزار {tool} هنوز در حال اجراست: منتظر بمانید یا آن را لغو کنید.
+{tool} made {layer}	لایه {layer} با {tool} ساخته شد
+{tool} of {what} was cancelled	لغو شد: {tool}، {what}
+{tool} ran	اجرا شد: {tool}
 {tool} tool active · Esc to stop	ابزار {tool} فعال است · Esc برای توقف
-{tool} was cancelled	{tool} لغو شد
-{tool} was stopped: its project was closed while it ran.	{tool} متوقف شد: هنگام اجرا پروژه‌اش بسته شد.
+{tool} was cancelled	ابزار {tool} لغو شد
+{tool} was stopped: its project was closed while it ran.	ابزار {tool} متوقف شد: هنگام اجرا پروژه‌اش بسته شد.
 {total} plugins	{total} افزونه
 {type} · {format}, read in place · a sample of {n} of the {matched} features in view (zoom in to see them all) · {renderer}	نوع {type} · قالب {format}، خوانده‌شده در جا · نمونه‌ای {n}تایی از {matched} عنصر داخل نما (برای دیدن همه بزرگ‌نمایی کنید) · {renderer}
 {type} · {format}, read in place · a sample of {n} of the {matched} features in view matching part of the definition query (zoom in to see them all) · {renderer}	نوع {type} · قالب {format}، خوانده‌شده در جا · نمونه‌ای {n}تایی از {matched} عنصر داخل نما که با بخشی از پرسش تعریف مطابقت دارند (برای دیدن همه بزرگ‌نمایی کنید) · {renderer}
 {type} · {format}, read in place · a sample of {n} of the {matched} features in view matching the definition query (zoom in to see them all) · {renderer}	نوع {type} · قالب {format}، خوانده‌شده در جا · نمونه‌ای {n}تایی از {matched} عنصر داخل نما که با پرسش تعریف مطابقت دارند (برای دیدن همه بزرگ‌نمایی کنید) · {renderer}
 {type} · {format}, read in place · a sample of {n} of the {matched} features in view that the database matched against the definition query, each checked again here (zoom in to see them all) · {renderer}	نوع {type} · قالب {format}، خوانده‌شده در جا · نمونه‌ای {n}تایی از {matched} عنصر داخل نما که پایگاه داده با پرسش تعریف مطابق دانسته و هر کدام اینجا دوباره بررسی شده است (برای دیدن همه بزرگ‌نمایی کنید) · {renderer}
 {type} · {format}, read in place · {n} of {total} features in view · {renderer}	نوع {type} · قالب {format}، خوانده‌شده در جا · {n} از {total} عنصر داخل نما · {renderer}
-{type} · {n} features · {fields} fields	{type} · {n} عنصر · {fields} فیلد
-{type} · {n} features · {renderer}	{type} · {n} عنصر · {renderer}
+{type} · {n} features · {fields} fields	نوع {type} · {n} عنصر · {fields} فیلد
+{type} · {n} features · {renderer}	نوع {type} · {n} عنصر · {renderer}
 {url} was not read: {e}. This is what RustGIS read of the item instead: the first 100 plain properties, long text cut.	نشانی {url} خوانده نشد: {e}. آنچه RustGIS به‌جای آن از آیتم خواند این است: 100 ویژگی ساده نخست، با متن‌های بلند کوتاه‌شده.
 {url}: access denied (HTTP 403)	نشانی {url}: دسترسی رد شد (HTTP 403)
 {url}: access denied (HTTP 403) to {count} of the slice’s chunks	نشانی {url}: دسترسی به {count} تکه از برش رد شد (HTTP 403)
@@ -7258,15 +7258,15 @@ Zoom: the map's zoom level, as web maps count it. Bearing: the direction the top
 {url}: only HTTPS addresses are allowed	نشانی {url}: فقط نشانی‌های HTTPS مجازند
 {url}: only HTTPS addresses, or plain HTTP on this computer or network, are allowed	نشانی {url}: فقط نشانی‌های HTTPS، یا HTTP ساده روی همین رایانه یا شبکه، مجازند
 {url}: {count} windows are being read already: ask again once one has been added	نشانی {url}: از قبل {count} پنجره در حال خواندن است: پس از افزوده شدن یکی، دوباره درخواست کنید
-{value} (refused: {why})	{value} (رد شد: {why})
+{value} (refused: {why})	مقدار {value} (رد شد: {why})
 {value} has a % or _, which matches more than itself after LIKE: use = for it	مقدار {value} نویسه % یا _ دارد که پس از LIKE با چیزی بیش از خودش مطابقت می‌کند: برای آن از = استفاده کنید
 {value}% cloud	{value}% ابر
-{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report	{what} به‌طور غیرمنتظره ناموفق بود؛ این یک اشکال در RustGIS است (رویداد {id}). جزئیات در «پیام‌ها» است؛ لطفاً آن‌ها را در گزارش اشکال بیاورید
-{what} is a whole number from 0 to {max}	{what} یک عدد صحیح از 0 تا {max} است
-{what} must be a number	{what} باید عدد باشد
-{what} was cancelled before starting	{what} پیش از آغاز لغو شد
-{what} was cancelled before starting ({n} requests)	{what} پیش از آغاز لغو شد ({n} درخواست)
-{what} was left: {why}	{what} انجام نشد: {why}
+{what} failed unexpectedly, a bug in RustGIS (incident {id}). The details are in Messages; please include them in a bug report	عملیات {what} به‌طور غیرمنتظره ناموفق بود؛ این یک اشکال در RustGIS است (رویداد {id}). جزئیات در «پیام‌ها» است؛ لطفاً آن‌ها را در گزارش اشکال بیاورید
+{what} is a whole number from 0 to {max}	مقدار {what} یک عدد صحیح از 0 تا {max} است
+{what} must be a number	مقدار {what} باید عدد باشد
+{what} was cancelled before starting	عملیات {what} پیش از آغاز لغو شد
+{what} was cancelled before starting ({n} requests)	عملیات {what} پیش از آغاز لغو شد ({n} درخواست)
+{what} was left: {why}	عملیات {what} انجام نشد: {why}
 {width} × {height} mm	{width} × {height} mm
 {width} × {height} pixels · EPSG:{epsg}	{width} × {height} پیکسل · EPSG:{epsg}
 {w} × {h} mm · {zoom}% · drag to move (Alt: no snapping), Shift-drag a map frame to pan it, wheel to zoom	{w} × {h} mm · {zoom}% · برای جابه‌جایی بکشید (Alt: بدون گیرش)، برای جابه‌جا کردن نمای قاب نقشه با Shift بکشید، برای بزرگ‌نمایی از چرخ استفاده کنید
