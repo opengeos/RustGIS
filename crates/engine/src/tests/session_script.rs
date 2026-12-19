@@ -1,0 +1,199 @@
+//! `project.sessionScript`: the session's work as a script that does it again.
+use super::*;
+use rustgis_data::loss::LossCode;
+
+/// A folder of its own for one test.
+fn folder(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("rustgis-session-script-{}-{name}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+const POINTS: &str = r#"{"type":"FeatureCollection","features":[
+{"type":"Feature","properties":{"name":"a"},"geometry":{"type":"Point","coordinates":[10,10]}},
+{"type":"Feature","properties":{"name":"b"},"geometry":{"type":"Point","coordinates":[20,15]}},
+{"type":"Feature","properties":{"name":"c"},"geometry":{"type":"Point","coordinates":[30,-5]}}]}"#;
+
+/// The layers of the active map, with their feature counts.
+fn layers(s: &Session) -> Vec<(String, usize)> {
+    s.map().layers.iter().map(|l| (l.name.clone(), l.dataset.features.len())).collect()
+}
+
+/// A session that adds data, runs a tool, changes a style and exports, written as a script of
+/// `run` lines, run in a new session: the same layers with the same features, and the same file.
+/// A command that failed is there as a comment, and so is its password, emptied.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_session_script_does_the_session_again_in_a_new_session() {
+    let dir = folder("replay");
+    let data = dir.join("points.geojson");
+    std::fs::write(&data, POINTS).unwrap();
+    let out = dir.join("buffers.geojson");
+    let mut s = Session::new(Project::default());
+    s.run("project.new", &json!({})).unwrap();
+    s.run("layer.addData", &json!({"path": data, "name": "Points"})).unwrap();
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Points", "distance": 100}})).unwrap();
+    s.run("layer.color", &json!({"layer": "Points", "color": "#ff0000"})).unwrap();
+    let gone = dir.join("gone.geojson");
+    assert!(s.run("layer.addData", &json!({"path": gone, "password": "hunter2"})).is_err());
+    let buffers = s.map().layers.last().map(|l| l.name.clone()).unwrap();
+    s.run("share.exportLayer", &json!({"layer": buffers, "path": out})).unwrap();
+    let written = std::fs::read(&out).unwrap();
+    let before = layers(&s);
+    let color = s.map().layer_by_name("Points").map(|l| format!("{:?}", l.renderer));
+
+    let script = s.run("project.sessionScript", &json!({"format": "command"})).unwrap();
+    let text = script["text"].as_str().unwrap().to_string();
+    assert_eq!(script["fileName"], "Untitled_session.txt", "{script}");
+    assert_eq!(script["commands"], 5, "{text}");
+    assert_eq!(script["comments"], 1, "{text}");
+    // The failed add is a comment saying so, its password emptied.
+    assert!(text.contains("# 5. layer.addData (") && text.contains("failed when it ran"), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("# layer.addData") && l.contains("gone.geojson")), "{text}");
+    assert!(!text.contains("hunter2"), "{text}");
+    // Every line that isn't a comment runs.
+    assert!(text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).all(|l| !l.contains("gone.geojson")), "{text}");
+    assert!(!text.contains("It drew the map"), "a layer export draws no map: {text}");
+
+    std::fs::remove_file(&out).unwrap();
+    // Each line as the `run` tool takes it: a command id, then its parameters as JSON.
+    let mut again = Session::new(Project::default());
+    for l in text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')) {
+        let (id, params) = l.split_once(' ').map_or((l, Value::Null), |(id, p)| (id, serde_json::from_str(p).unwrap()));
+        again.run(id, &params).unwrap_or_else(|e| panic!("{l}: {e}"));
+    }
+    assert_eq!(layers(&again), before);
+    assert_eq!(again.map().layer_by_name("Points").map(|l| format!("{:?}", l.renderer)), color);
+    assert_eq!(std::fs::read(&out).unwrap(), written);
+
+    // As Python: the same commands, each a call of the package's Session.run.
+    let python = s.run("project.sessionScript", &json!({})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(python.contains("import rustgis\n\ns = rustgis.Session()\n"), "{python}");
+    assert_eq!(python.lines().filter(|l| l.starts_with("s.run(")).count(), 5, "{python}");
+    assert!(!python.contains("hunter2"), "{python}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A log that starts in a project already open starts the script by opening its file; what the
+/// log dropped past its limit is said at the top and as a loss, and a command whose parameters
+/// were cut or had a secret taken out is a comment, counted.
+#[test]
+fn a_session_script_says_what_it_leaves_out() {
+    use crate::project_log::{LOG_LIMIT, LogEntry};
+    let mut s = Session::new(Project::default());
+    let entry = |n: usize| LogEntry {
+        command: "layer.transparency".into(),
+        params: json!({"layer": "Cities", "value": n % 100}),
+        ok: true,
+        project: "Survey".into(),
+        ..Default::default()
+    };
+    for n in 0..=LOG_LIMIT {
+        s.log.push(entry(n));
+    }
+    s.log.push(LogEntry { partial: true, ..entry(1) });
+    let mark = s.notice_mark();
+    let script = s.run("project.sessionScript", &json!({"format": "command"})).unwrap();
+    let text = script["text"].as_str().unwrap();
+    let head: String = text.lines().take(12).collect::<Vec<_>>().join("\n");
+    assert!(head.contains("# Not here: 2 oldest entries were dropped past the log's limit of 10000."), "{head}");
+    assert!(head.contains("It starts in the project \"Survey\""), "{head}");
+    assert!(head.lines().any(|l| l == "project.open {\"path\":\"Survey.rgis\"}"), "{head}");
+    assert_eq!(script["comments"], 1);
+    assert_eq!(script["commands"], LOG_LIMIT);
+    let losses: Vec<String> =
+        s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedSessionCommands)).map(|n| n.text.clone()).collect();
+    assert_eq!(losses.len(), 2, "{losses:?}");
+    assert!(losses.iter().any(|l| l.contains("leaves out the 2 oldest commands")), "{losses:?}");
+    assert!(losses.iter().any(|l| l.contains("has 1 commands as comments")), "{losses:?}");
+    // A clean log says nothing of the kind.
+    let mut clean = Session::new(Project::default());
+    clean.run("project.new", &json!({})).unwrap();
+    clean.run("map.new", &json!({"name": "Second"})).unwrap();
+    let mark = clean.notice_mark();
+    let text = clean.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(clean.notices_since(mark).iter().all(|n| n.loss().is_none()), "{text}");
+    assert!(!text.contains("Not here") && !text.contains("project.open"), "{text}");
+    // Turned off, the log says so, and the script.
+    clean.run("project.logCommands", &json!({"on": false})).unwrap();
+    clean.run("map.new", &json!({"name": "Unseen"})).unwrap();
+    clean.run("project.logCommands", &json!({"on": true})).unwrap();
+    let mark = clean.notice_mark();
+    let text = clean.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(text.contains("turned off here") && !text.contains("Unseen"), "{text}");
+    assert!(clean.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedSessionCommands)), "{text}");
+    // Bad parameters are refused before anything is made.
+    for p in [json!({"format": "yaml"}), json!({"format": 7}), json!({"path": "/tmp/x.rgis"}), json!({"path": 3})] {
+        assert!(clean.run("project.sessionScript", &p).is_err(), "{p}");
+    }
+    assert!(Session::new(Project::default()).run("project.sessionScript", &json!({})).is_err(), "an empty log has no script");
+}
+
+/// An undo or redo after a step the script leaves out, or makes differently, would take back
+/// another one: a comment. A `script.run`'s lines are written one by one in the command format (a
+/// script can't run a script), and as the call it was in Python.
+#[test]
+fn a_session_script_keeps_undo_to_the_steps_it_makes() {
+    use crate::project_log::LogEntry;
+    let mut s = Session::new(Project::default());
+    let e =
+        |command: &str, params: Value| LogEntry { command: command.into(), params, ok: true, project: "U".into(), ..Default::default() };
+    s.log.push(e("project.new", json!({})));
+    s.log.push(e("map.new", json!({"name": "First"})));
+    s.log.push(e("edit.undo", json!({"step": "New Map"})));
+    s.log.push(LogEntry { partial: true, ..e("map.new", json!({"name": "S…"})) });
+    s.log.push(e("edit.undo", json!({"step": "New Map"})));
+    s.log.push(e("script.run", json!({"script": "map.new {\"name\":\"A\"}\nmap.new {\"name\":\"B\"}"})));
+    let text = s.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
+    let runs: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty() && !l.starts_with('#')).collect();
+    assert_eq!(
+        runs,
+        ["project.new", "map.new {\"name\":\"First\"}", "edit.undo", "map.new {\"name\":\"A\"}", "map.new {\"name\":\"B\"}"],
+        "{text}"
+    );
+    assert!(text.contains("# 5. edit.undo (") && text.contains("would take back or bring back a different one"), "{text}");
+    let python = s.run("project.sessionScript", &json!({})).unwrap()["text"].as_str().unwrap().to_string();
+    assert!(python.contains("s.run(\n    \"script.run\",\n    script="), "{python}");
+}
+
+/// The script reads the session log, which holds the user's own commands: in the user's session
+/// an assistant or agent asks for it at every level, as for the log. In an agent's own session (a
+/// standalone server's) it is an ordinary file command: Full access runs it, and Project folder
+/// writes a new file in the project's folder.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_session_script_asks_in_the_users_session_and_runs_in_an_agents_own() {
+    use crate::policy::{AgentAccess, AssistantAccess, Call, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: crate::policy::Effects) -> bool {
+            true
+        }
+    }
+    let dir = folder("policy");
+    let mut s = world();
+    s.run("project.saveAs", &json!({"path": dir.join("atlas.rgis")})).unwrap();
+    s.run("layer.transparency", &json!({"layer": "Cities", "value": 20})).unwrap();
+    let agent = |level, users| Scope::agent(AgentAccess::Level(level), users, "a", None, std::sync::Arc::new(Live));
+    let read = Call::command("project.sessionScript", json!({}));
+    let write = Call::command("project.sessionScript", json!({"path": dir.join("session.py")}));
+    for scope in [
+        agent(AssistantAccess::Full, true),
+        agent(AssistantAccess::ProjectFolder, true),
+        Scope::assistant(1, std::sync::Arc::new(Live)).with_access(AssistantAccess::Full),
+    ] {
+        for call in [&read, &write] {
+            assert!(matches!(s.review(&scope, call), Outcome::NeedsApproval(_)));
+        }
+    }
+    let own = agent(AssistantAccess::Full, false);
+    assert!(matches!(s.review(&own, &read), Outcome::Allowed));
+    let folder_level = agent(AssistantAccess::ProjectFolder, false);
+    assert!(matches!(s.review(&folder_level, &write), Outcome::Allowed));
+    s.run_scoped(folder_level, &write).unwrap();
+    assert!(std::fs::read_to_string(dir.join("session.py")).unwrap().contains("s.run(\n    \"layer.transparency\""));
+    // At Ask, asked; a standalone server, which can't ask, refuses.
+    assert!(s.run_scoped(agent(AssistantAccess::Ask, false), &write).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

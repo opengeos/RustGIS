@@ -1,0 +1,378 @@
+//! The whole session as a script that does it again (`project.sessionScript`): every command the
+//! session log kept, in order, as Python for the `rustgis` package or as `command-id {json}` lines
+//! for the `run` tool, the Script pane and `script.run`.
+//!
+//! The source is the session log ([`crate::project_log`]): it holds each top-level command that
+//! changed the project or named a file, from every front end and caller (the app, the command
+//! line, Python, the Assistant and agents), with its parameters redacted as Copy as Code redacts
+//! them. Reading and moving the view are not in it. What the log can't give back as it ran is a
+//! comment saying why, never left out: a command that failed, one whose parameters were cut or had
+//! secrets taken out, one a plugin asked for while it ran, one that read a file that is gone. What
+//! the log no longer holds (past its limit, cleared, or run while it was off) is said at the top of
+//! the script and as a `dropped.session-commands` loss.
+//!
+//! It runs on the thread that calls it: the log holds at most [`LOG_LIMIT`] entries of at most
+//! [`LOG_PARAMS_BYTES`] of parameters each, and the only I/O is a look at the files they read and
+//! the one file it writes.
+//!
+//! [`LOG_LIMIT`]: crate::project_log::LOG_LIMIT
+//! [`LOG_PARAMS_BYTES`]: crate::project_log::LOG_PARAMS_BYTES
+
+use std::collections::HashMap;
+
+use serde_json::{Value, json};
+
+use super::history::{file_stem, line, python, quoted};
+use crate::project_log::LogEntry;
+use crate::{CmdResult, CommandSpec as C, Session};
+use rustgis_data::error::ErrorCode;
+use rustgis_data::loss::LossCode;
+
+pub fn commands() -> Vec<C> {
+    // It reads the session log, which holds the user's own commands, so it takes the file effect
+    // as the log's own commands do, and asks wherever reading the log asks
+    // (`policy::decide::full_access_asks`); a `path` writes it to a file too.
+    vec![
+        C::new("project.sessionScript", "Save Session As Script", "Project", script)
+            .inputs(super::history::written_file)
+            .roles(&[])
+            .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .view()
+            .params(
+                r#"{"format"?: "python" (default; for the rustgis package)|"command" (a line each: a command id, then its parameters as JSON, as the run tool and the Script pane take them), "path"?: ".py, .sh or .txt file to write it to as well (replaced when it is there)"} → {fileName, text, commands: lines that run, comments: commands written as comments, path?: the file written}"#,
+            ),
+    ]
+}
+
+/// Commands that make a new project or open one: a log that starts with one starts from nothing.
+const STARTS: &[&str] = &["project.new", "project.open", "project.sample", "project.openText"];
+
+/// Commands that don't do the session's work again: they read or write its log and its code.
+const NOT_WORK: &[&str] = &["project.sessionScript", "project.exportLog", "project.log", "gp.historyScript", "gp.historyCode"];
+
+/// Commands whose picture is drawn at the map's view, which the log doesn't keep.
+const DRAWN_AT_THE_VIEW: &[&str] = &["share.exportMap", "map.exportOrbit", "map.exportBlock", "animation.export"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Format {
+    Python,
+    Command,
+}
+
+/// One entry of the log as the script writes it.
+enum Step {
+    /// A command to run, with its parameters, and notes to put above it.
+    Run { notes: Vec<String>, cmd: String, params: Value },
+    /// A comment saying why the command isn't run, with the command commented out when it can be
+    /// written.
+    Comment { why: String, cmd: Option<(String, Value)> },
+    /// A note with no command: the log was cleared or turned off or on here.
+    Note(String),
+    /// A `script.run`'s own lines, written as they are (the command format: a script can't run
+    /// a script).
+    Lines(String),
+}
+
+/// What the script knows while it goes through the log.
+struct Walk {
+    format: Format,
+    gone: Files,
+    /// The script no longer makes the same undo steps the session did (a step it leaves out, or
+    /// makes in parts): an undo or redo from here on would take back a different one.
+    diverged: bool,
+}
+
+/// `project.sessionScript`.
+fn script(s: &mut Session, p: &Value) -> CmdResult {
+    super::history::code_path(p)?;
+    let format = match p.get("format").filter(|v| !v.is_null()) {
+        None => Format::Python,
+        Some(Value::String(f)) if f.eq_ignore_ascii_case("python") => Format::Python,
+        Some(Value::String(f)) if f.eq_ignore_ascii_case("command") => Format::Command,
+        Some(other) => {
+            let other = other.as_str().map_or_else(|| other.to_string(), line);
+            return Err(ErrorCode::InvalidParameter.message(format!("unknown format '{other}': python or command")));
+        }
+    };
+    if s.log.is_empty() {
+        return Err("the session log is empty: nothing has changed the project yet".into());
+    }
+    let mut walk = Walk { format, gone: Files::default(), diverged: s.log.dropped() > 0 };
+    let mut off = 0u32;
+    let mut cleared = false;
+    let mut on = true;
+    let mut steps = Vec::with_capacity(s.log.len());
+    for e in s.log.entries() {
+        let step = match e.command.as_str() {
+            "project.logCommands" => {
+                let was = on;
+                on = e.params.get("on").and_then(Value::as_bool).unwrap_or(!on);
+                if was && !on {
+                    off = off.saturating_add(1);
+                    walk.diverged = true;
+                    Step::Note("The session log was turned off here: what ran until it was turned on again isn't in it.".into())
+                } else {
+                    Step::Note("The session log was turned on here.".into())
+                }
+            }
+            "project.clearLog" => {
+                cleared = true;
+                walk.diverged = true;
+                Step::Note("The session log was cleared here: what ran before isn't in it.".into())
+            }
+            _ => walk.step(e),
+        };
+        steps.push(step);
+    }
+    let first = s.log.entries().find(|e| !matches!(e.command.as_str(), "project.logCommands" | "project.clearLog"));
+    let starts_new = first.is_none_or(|e| STARTS.contains(&e.command.as_str()));
+    // The project the log starts in, when it isn't made or opened by its first command: the open
+    // one's file when no command since has replaced it, else one named after it.
+    let opening = (!starts_new).then(|| {
+        let mut first = first.map(|e| (e.project.clone(), e.opened)).unwrap_or_default();
+        if first.0.is_empty() {
+            first.0 = s.project.name.clone();
+        }
+        let same = s.log.entries().all(|e| e.opened == first.1) && first.1 == s.opened;
+        match (&s.path, same) {
+            (Some(path), true) => (path.display().to_string(), first.0, true),
+            _ => (format!("{}.rgis", file_stem(&first.0)), first.0, false),
+        }
+    });
+
+    let mut body = String::new();
+    let (mut commands, mut comments) = (0usize, 0usize);
+    if let Some((path, _, _)) = &opening {
+        body.push('\n');
+        body.push_str(&written(format, "project.open", &json!({"path": path})));
+        body.push('\n');
+        commands += 1;
+    }
+    for (n, (e, step)) in s.log.entries().zip(steps).enumerate() {
+        let title = format!("# {}. {} ({} UTC)", n + 1, line(&e.command), e.time_utc());
+        body.push('\n');
+        match step {
+            Step::Run { notes, cmd, params } => {
+                body.push_str(&title);
+                body.push('\n');
+                for note in notes {
+                    body.push_str(&format!("# {note}\n"));
+                }
+                body.push_str(&written(format, &cmd, &params));
+                body.push('\n');
+                commands += 1;
+            }
+            Step::Comment { why, cmd } => {
+                body.push_str(&format!("{title}: {why}\n"));
+                if let Some((cmd, params)) = cmd {
+                    for l in written(format, &cmd, &params).lines() {
+                        body.push_str(&format!("# {l}\n"));
+                    }
+                }
+                comments += 1;
+            }
+            Step::Note(note) => body.push_str(&format!("{title}: {note}\n")),
+            Step::Lines(script) => {
+                body.push_str(&format!("{title}: its lines, one by one (an undo after them takes back only the last)\n"));
+                for l in script.lines() {
+                    body.push_str(l);
+                    body.push('\n');
+                }
+                commands += 1;
+            }
+        }
+    }
+
+    let mut text = String::new();
+    let mut header = vec![
+        "The commands this RustGIS session ran that changed a project or wrote a file, in order, as its log kept them.".to_string(),
+        "Run in a new session, they make the same changes and write the same files.".into(),
+        "Reading and moving the view aren't in the log, nor which map and layer were active: a command that leaves out its layer acts on the one active when it runs.".into(),
+        "A command that can't be run as it ran is a comment saying why.".into(),
+    ];
+    if let Some(dropped) = s.log.dropped_said() {
+        header.push(format!("Not here: {dropped}."));
+    }
+    if cleared {
+        header.push("The log was cleared during the session: what ran before that isn't here.".into());
+    }
+    if off > 0 {
+        header.push("The log was turned off during the session: what ran while it was off isn't here.".into());
+    }
+    if let Some((_, name, saved)) = &opening {
+        header.push(format!("It starts in the project {}, open before the log's first command:", quoted(&line(name))));
+        header.push(if *saved {
+            "this opens its file, which must be as it was then (not saved since with these changes).".into()
+        } else {
+            "open it as it was then, saved as this file.".into()
+        });
+    }
+    // `script.run` and the `run` tool take so many lines at once (the header's own are counted).
+    let lines = body.lines().count() + header.len() + 1;
+    if format == Format::Command && lines > super::workflows::MAX_SCRIPT_LINES {
+        header.push(format!(
+            "It has {lines} lines, more than the {} a script runs at once: run it in parts, each starting after a numbered comment.",
+            super::workflows::MAX_SCRIPT_LINES
+        ));
+    }
+    for h in &header {
+        text.push_str(&format!("# {h}\n"));
+    }
+    if format == Format::Python {
+        text.push_str("import rustgis\n\ns = rustgis.Session()\n");
+    }
+    text.push_str(&body);
+
+    // What the script can't do again, said once a kind with its count.
+    let dropped = s.log.dropped();
+    if dropped > 0 {
+        let text = crate::notice_text::NoticeText::format(
+            "The session script leaves out the {n} oldest commands, which the session log no longer holds.",
+            [("n", dropped.to_string().into())],
+        );
+        s.notify_loss(LossCode::DroppedSessionCommands, text);
+    }
+    if cleared || off > 0 {
+        s.notify_loss(
+            LossCode::DroppedSessionCommands,
+            crate::notice_text::NoticeText::format(
+                "The session script leaves out commands run before the session log was cleared or while it was off.",
+                [],
+            ),
+        );
+    }
+    s.notify_counted(
+        Some(LossCode::DroppedSessionCommands),
+        "The session script has {n} commands as comments, which can't be run as they ran: see the comment above each.",
+        u32::try_from(comments).unwrap_or(u32::MAX),
+    );
+    let ext = if format == Format::Python { "py" } else { "txt" };
+    let name = format!("{}_session.{ext}", file_stem(&s.project.name));
+    let answer = json!({"fileName": name, "text": text, "commands": commands, "comments": comments});
+    super::history::written(s, "project.sessionScript", p, &text, answer)
+}
+
+impl Walk {
+    /// What the script does with log entry `e`.
+    fn step(&mut self, e: &LogEntry) -> Step {
+        let step = self.step_of(e);
+        // A step the session made and the script doesn't, as it made it.
+        let made_differently = match &step {
+            Step::Comment { .. } => e.ok && !NOT_WORK.contains(&e.command.as_str()),
+            Step::Lines(_) => true,
+            Step::Run { .. } | Step::Note(_) => false,
+        };
+        self.diverged |= made_differently;
+        step
+    }
+
+    fn step_of(&mut self, e: &LogEntry) -> Step {
+        let cmd = e.command.clone();
+        // Undo and redo take no parameter: the log keeps the step's label.
+        let undo = matches!(cmd.as_str(), "edit.undo" | "edit.redo");
+        let params = if undo { json!({}) } else { e.params.clone() };
+        if !writable_id(&cmd) {
+            return Step::Comment { why: "its id can't be written as a command".into(), cmd: None };
+        }
+        let with = |why: String| Step::Comment { why, cmd: Some((cmd.clone(), params.clone())) };
+        if !e.ok {
+            let error = e.error.as_deref().map(line).unwrap_or_default();
+            return with(format!("failed when it ran ({error})"));
+        }
+        if NOT_WORK.contains(&cmd.as_str()) {
+            return with("it reads or writes the session's code or log, not its work".into());
+        }
+        if undo && self.diverged {
+            return with(
+                "a step before it isn't made here as it was made then, so this would take back or bring back a different one".into(),
+            );
+        }
+        if e.partial {
+            return with(
+                "its parameters were cut to fit the log, or had a password, key or token taken out: fill them in to run it".into(),
+            );
+        }
+        if let Some(plugin) = &e.plugin {
+            return with(format!(
+                "the plugin {} asked for it while it ran, so running the plugin's command does it again",
+                quoted(&line(plugin))
+            ));
+        }
+        if let Some(path) = e.inputs.iter().find(|i| i.incomplete.is_none() && self.gone.missing(&i.path)) {
+            return with(format!("it read {}, which is no longer there", line(&path.path)));
+        }
+        if self.format == Format::Command && super::workflows::refused_in_script(&cmd) {
+            // A script's own lines run one by one; anything else a script can't run is run by itself.
+            if cmd == "script.run"
+                && let Some(lines) = params.get("script").and_then(Value::as_str)
+            {
+                return Step::Lines(lines.to_string());
+            }
+            return with("a script can't run it: run it by itself".into());
+        }
+        let mut notes = Vec::new();
+        if let Some(path) = e.inputs.iter().find(|i| i.incomplete.is_none() && self.gone.changed(i)) {
+            notes.push(format!("It read {}, which has changed since.", line(&path.path)));
+        }
+        if DRAWN_AT_THE_VIEW.contains(&cmd.as_str()) {
+            notes.push("It drew the map at the view of the time, which the log doesn't keep: set the view before it.".into());
+        }
+        Step::Run { notes, cmd, params }
+    }
+}
+
+/// The line that runs `cmd` with `params` in `format`.
+fn written(format: Format, cmd: &str, params: &Value) -> String {
+    let empty = params.is_null() || params.as_object().is_some_and(serde_json::Map::is_empty);
+    match format {
+        Format::Python if empty => format!("s.run({})", quoted(cmd)),
+        Format::Python => python(cmd, params),
+        Format::Command if empty => cmd.to_string(),
+        Format::Command => format!("{cmd} {params}"),
+    }
+}
+
+/// Whether `id` can be written as the start of a command line and in a comment: a registered
+/// command's or a plugin's, with no space, quote or control character in it.
+fn writable_id(id: &str) -> bool {
+    !id.is_empty() && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | ':' | '/'))
+}
+
+/// What is known of the files the log's entries read: looked at once each.
+#[derive(Default)]
+struct Files(HashMap<String, Option<(u64, Option<String>)>>);
+
+impl Files {
+    /// The file's size and modification time now, or `None` when it isn't there. Only full local
+    /// paths are looked at; in the browser, none.
+    fn now(&mut self, path: &str) -> Option<Option<(u64, Option<String>)>> {
+        if cfg!(target_arch = "wasm32") || !std::path::Path::new(path).is_absolute() {
+            return None;
+        }
+        Some(
+            self.0
+                .entry(path.to_string())
+                .or_insert_with(|| {
+                    std::fs::metadata(path).ok().map(|m| {
+                        let modified =
+                            m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_nanos().to_string());
+                        (m.len(), modified)
+                    })
+                })
+                .clone(),
+        )
+    }
+
+    fn missing(&mut self, path: &str) -> bool {
+        matches!(self.now(path), Some(None))
+    }
+
+    fn changed(&mut self, read: &rustgis_data::provenance::Fingerprint) -> bool {
+        match self.now(&read.path) {
+            Some(Some((size, modified))) => {
+                read.size.is_some_and(|s| s != size) || read.modified_ns.as_ref().zip(modified.as_ref()).is_some_and(|(a, b)| a != b)
+            }
+            _ => false,
+        }
+    }
+}

@@ -396,7 +396,10 @@ For a script that does again what the agent did, `gp.historyScript` with a `path
 geoprocessing history as a Python script for the [`rustgis` package](python.md), and
 `gp.historyCode` writes one run as Python, a Script pane line or a `rustgis-cli` command. Writing
 it is a file write, so the access level applies. A notebook (`notebook.open`, `notebook.editCell`,
-`notebook.save`) holds code the agent writes itself.
+`notebook.save`) holds code the agent writes itself. `project.sessionScript` writes every command
+the session ran that changed the project or wrote a file, as Python or as `run` lines, from the
+[session log](user-guide/workspace.md#session-log). In the standalone server's own session it is
+an ordinary file command; in the desktop app's it reads the user's log, so it asks at every level.
 An agent's call (`run_command`, each line of `run`, `run_tool`) with a key the command or tool
 doesn't read is refused before it runs, at every access level: run without that key, it could make
 part of a change that then needs Undo, on the desktop in the user's own history. A `run` script with
