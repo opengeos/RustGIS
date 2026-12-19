@@ -331,7 +331,8 @@ fn draws(g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer
         GeometryType::Point if !strokes.is_empty() => strokes.iter().any(|st| mark_draws(s, st)),
         GeometryType::Point => point_draws(s),
         GeometryType::Polyline => s.draws(g) || !strokes.is_empty(),
-        GeometryType::Polygon => s.draws(g) || !fills.is_empty(),
+        // (A fill that shows: No Fill's one transparent fill doesn't.)
+        GeometryType::Polygon => s.draws(g) || fills.iter().any(|f| f.draws(s.fill)),
         _ => s.draws(g),
     }
 }

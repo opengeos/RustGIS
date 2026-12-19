@@ -650,6 +650,15 @@ fn fills_under_no_fill_and_small_dots_are_written_as_drawn() {
     };
     let written = write_style(&l).unwrap();
     assert!(written.text.contains("PointPatternFill"), "class b's own dots: {}", written.text);
+    // Class a takes No Fill's transparent fill.
+    let a_symbol = written.text.split("<symbol ").nth(1).unwrap_or_default();
+    assert!(a_symbol.contains("value=\"0,0,0,0\"") && !a_symbol.contains("PointPatternFill"), "{a_symbol}");
+    // A class switched off drawing nothing under No Fill is written switched off.
+    if let Renderer::Unique { off, classes, .. } = &mut l.renderer {
+        off.insert("a".into());
+        classes[0].1 = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..a };
+    }
+    assert!(write_style(&l).unwrap().text.contains("<category value=\"a\" label=\"a\" symbol=\"0\" render=\"false\""));
     assert!(written.notes.is_empty(), "{:?}", codes(&written));
 
     let mut d = layer(GeometryType::Polygon);
