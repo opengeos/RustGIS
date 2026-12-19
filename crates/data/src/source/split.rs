@@ -438,7 +438,7 @@ mod tests {
             check_workspace: &dyn Fn(usize) -> Result<()>,
             workspace_left: &dyn Fn() -> usize,
             split: &SplitProgress,
-            visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+            _visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
         ) -> Option<Result<super::super::Batch>> {
             self.by_type.fetch_add(1, Relaxed);
             match self.mode {
@@ -468,7 +468,6 @@ mod tests {
                         visit: &mut failing_visit,
                         split: Some(split),
                     };
-                    let _ = visit;
                     Some(push(&mut sink, row, part, Some(&body), 0).map(|_| super::super::Batch::default()))
                 }
             }

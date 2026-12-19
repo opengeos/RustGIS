@@ -965,7 +965,7 @@ mod tests {
             nested = multi(7, &[nested]);
         }
 
-        // Big-endian EWKB with SRID + Z + M (type 3002 | SRID flag = 0x2000_0BB9? ISO 3002 + SRID).
+        // Big-endian EWKB: a line with Z and M, and an SRID (flags 0xE000_0000, SRID 4326).
         let mut ewkb_line_zm = vec![0u8];
         ewkb_line_zm.extend_from_slice(&(0xE000_0002_u32).to_be_bytes());
         ewkb_line_zm.extend_from_slice(&4326_u32.to_be_bytes());
@@ -1013,9 +1013,12 @@ mod tests {
         ];
 
         for (label, bytes) in cases {
-            let exact = decode_workspace(bytes);
-            let bound = decode_workspace_bound(bytes);
-            assert!(bound >= exact, "{label}: bound {bound} < exact {exact}");
+            for end in 0..=bytes.len() {
+                let prefix = &bytes[..end];
+                let exact = decode_workspace(prefix);
+                let bound = decode_workspace_bound(prefix);
+                assert!(bound >= exact, "{label}[..{end}]: bound {bound} < exact {exact}");
+            }
         }
         assert_eq!(decode_workspace_bound(&point), 0);
         assert_eq!(decode_workspace_bound(&line_single), decode_workspace(&line_single));
