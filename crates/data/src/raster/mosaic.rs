@@ -127,23 +127,12 @@ fn tiles(text: &[u8], name: &str, folder: &Path, asset: Option<&str>) -> Result<
 }
 
 /// The local tile paths a STAC ItemCollection at `path` would open for `asset`, using the same
-/// selection rules as [`read`]. Returns `None` when the file is not a regular file, cannot be
-/// read or parsed within [`MAX_LIST_BYTES`], or lists more than [`MAX_TILES`] items.
+/// selection rules as [`read`]. Opens without following symbolic links (`O_NOFOLLOW | O_NONBLOCK`
+/// on Unix) so a link swapped in after a protected-root check cannot be read at admission. Returns
+/// `None` when the file is not a regular file, is a link, cannot be read or parsed within
+/// [`MAX_LIST_BYTES`], or lists more than [`MAX_TILES`] items.
 pub fn tile_places(path: &Path, asset: Option<&str>) -> Option<Vec<PathBuf>> {
-    if !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
-    }
-    let file = options.open(path).ok()?;
-    if !file.metadata().ok()?.is_file() {
-        return None;
-    }
+    let file = crate::io::open_regular_no_follow(path).ok()??;
     let mut text = Vec::new();
     file.take(MAX_LIST_BYTES + 1).read_to_end(&mut text).ok()?;
     if text.len() as u64 > MAX_LIST_BYTES {
@@ -704,6 +693,12 @@ mod tests {
         let junk = dir.0.join("junk.json");
         std::fs::write(&junk, "not json").unwrap();
         assert_eq!(tile_places(&junk, None), None);
+        #[cfg(unix)]
+        {
+            let link = dir.0.join("linked.json");
+            std::os::unix::fs::symlink(&list, &link).unwrap();
+            assert_eq!(tile_places(&link, None), None, "a symbolic link is not read at admission");
+        }
     }
 
     /// Even when a guard binds only the list path (e.g. a list edited after admission), reading

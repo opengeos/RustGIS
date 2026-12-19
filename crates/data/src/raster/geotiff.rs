@@ -2245,7 +2245,7 @@ pub(super) fn read_file_with_pam(
     same_as: Option<&Raster>,
     asked: Option<Asked>,
 ) -> Result<Raster> {
-    let file = crate::provenance::open(path).map_err(err)?;
+    let file = crate::provenance::open(path).map_err(|e| if crate::open_guard::refusal(&e) { DataError::Io(e) } else { err(e) })?;
     let revision = file.metadata().and_then(|metadata| super::file_revision::FileRevision::capture(&metadata));
     if let Some(original) = same_as
         && !revision.as_ref().is_ok_and(|revision| original.is_from(revision))
@@ -2269,7 +2269,7 @@ pub(super) fn read_file_part(
     max: usize,
     same_as: Option<&Raster>,
 ) -> Result<Option<super::PartRead>> {
-    let file = crate::provenance::open(path).map_err(err)?;
+    let file = crate::provenance::open(path).map_err(|e| if crate::open_guard::refusal(&e) { DataError::Io(e) } else { err(e) })?;
     let revision = file.metadata().and_then(|metadata| super::file_revision::FileRevision::capture(&metadata));
     // The part is of the image `same_as` was read from: of another, it would be another place.
     // The revision compared is the one the read is checked against as it goes.

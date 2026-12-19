@@ -2037,10 +2037,10 @@ fn open_lock_file_with(path: &Path, create: bool, mode: u32, between: &mut dyn F
 }
 
 /// Opens an existing regular file for reading without following a symbolic link (on Unix, using
-/// `O_NOFOLLOW | O_NONBLOCK` so neither a swapped link nor a named pipe can bypass the check or
-/// block the open). Returns `Ok(None)` when nothing exists at `path`, and an
-/// [`std::io::ErrorKind::InvalidInput`] error when `path` is a symbolic link, directory, or other
-/// non-regular entry.
+/// `O_NOFOLLOW | O_NONBLOCK`; on Windows, `FILE_FLAG_OPEN_REPARSE_POINT` plus a handle reparse
+/// check so a link swapped in after metadata lookup is never followed). Returns `Ok(None)` when
+/// nothing exists at `path`, and [`std::io::ErrorKind::InvalidInput`] for a symbolic link,
+/// reparse point, directory, or other non-regular entry.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_regular_no_follow(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     let not_regular =
@@ -2058,13 +2058,28 @@ pub fn open_regular_no_follow(path: &Path) -> std::io::Result<Option<std::fs::Fi
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT prevents opening through a swapped final symlink/junction.
+        options.custom_flags(0x0020_0000);
+    }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) if error.raw_os_error() == Some(rustix_eloop()) => return Err(not_regular()),
         Err(error) => return Err(error),
     };
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & REPARSE_POINT != 0 {
+            return Err(not_regular());
+        }
+    }
+    if !meta.is_file() {
         return Err(not_regular());
     }
     Ok(Some(file))
@@ -2255,8 +2270,6 @@ fn open_staged_mode(
         folder: None,
         #[cfg(unix)]
         destination_permissions,
-        #[cfg(not(target_arch = "wasm32"))]
-        private: matches!(privacy, StagePrivacy::Always),
     };
     // The new file takes the old one's mode before any content is written, so a private file
     // (0600) never becomes readable by others. On Windows a new file inherits its folder's access
@@ -2301,9 +2314,6 @@ pub struct StagedWrite {
     /// The destination reserved, and the folder made for it ([`stage_streamed_new`]).
     reserved: Option<std::path::PathBuf>,
     folder: Option<std::path::PathBuf>,
-    /// Whether this staged write was opened owner-only for a new file (`StagePrivacy::Always`).
-    #[cfg(not(target_arch = "wasm32"))]
-    private: bool,
 }
 
 impl StagedWrite {
@@ -2376,13 +2386,14 @@ impl StagedWrite {
     }
 
     /// Installs the staged file only when nothing exists at its destination (no clobber), without
-    /// checking Cancel mid-batch. Returns [`std::io::ErrorKind::AlreadyExists`] if another file,
-    /// link or directory appeared at the destination first, leaving that destination untouched.
+    /// checking Cancel mid-batch. Uses only kernel-enforced atomic no-replace primitives so an
+    /// unfinished file is never exposed at the destination and failure cleanup never unlinks the
+    /// destination. Returns [`std::io::ErrorKind::AlreadyExists`] if another entry appeared first.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn commit_new_unchecked(mut self) -> std::io::Result<()> {
         crate::open_guard::check(&self.path)?;
         if let Some(tmp) = &self.tmp {
-            install_new_file(tmp, &self.path, self.private)?;
+            install_new_file(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
             sync_folder(&self.path);
@@ -2391,22 +2402,24 @@ impl StagedWrite {
     }
 
     /// Installs the staged file after `before_replace` confirms the destination is still what the
-    /// caller validated. Does not follow a final symbolic link and preserves an existing regular
-    /// file's permissions on Unix.
+    /// caller validated. Sets destination permissions on the temporary file before running
+    /// `before_replace` so `rename` executes immediately afterward, without following a final
+    /// symbolic link.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn commit_if<E: From<std::io::Error>>(
         mut self,
         before_replace: impl FnOnce(&Path) -> std::result::Result<(), E>,
     ) -> std::result::Result<(), E> {
         crate::open_guard::check(&self.path)?;
+        #[cfg(unix)]
+        if let Some(tmp) = &self.tmp
+            && let Some(mode) = destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone())
+            && std::fs::metadata(tmp)?.permissions() != mode
+        {
+            std::fs::set_permissions(tmp, mode)?;
+        }
         before_replace(&self.path)?;
         if let Some(tmp) = &self.tmp {
-            #[cfg(unix)]
-            if let Some(mode) = destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone())
-                && std::fs::metadata(tmp)?.permissions() != mode
-            {
-                std::fs::set_permissions(tmp, mode)?;
-            }
             std::fs::rename(tmp, &self.path)?;
             self.tmp = None;
             (self.reserved, self.folder) = (None, None);
@@ -2416,61 +2429,23 @@ impl StagedWrite {
     }
 }
 
-/// Atomically installs `tmp` at `dest` without clobbering an existing entry, using a hard link
-/// when the filesystem supports it and falling back to an exclusive `create_new` copy otherwise.
+/// Atomically installs `tmp` at `dest` without clobbering an existing entry, using `hard_link`
+/// (and `renameat2(RENAME_NOREPLACE)` on Linux when hard links are unsupported). Never creates a
+/// partial file at `dest` and never unlinks `dest` on failure.
 #[cfg(not(target_arch = "wasm32"))]
-fn install_new_file(tmp: &Path, dest: &Path, private: bool) -> std::io::Result<()> {
+fn install_new_file(tmp: &Path, dest: &Path) -> std::io::Result<()> {
     match std::fs::hard_link(tmp, dest) {
         Ok(()) => {
             let _ = std::fs::remove_file(tmp);
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(error) if hard_link_fallback_needed(&error, dest) => {
-            copy_new_file(tmp, dest, private)?;
-            let _ = std::fs::remove_file(tmp);
-            Ok(())
-        }
+        #[cfg(target_os = "linux")]
+        Err(_) => rustix::fs::renameat_with(rustix::fs::CWD, tmp, rustix::fs::CWD, dest, rustix::fs::RenameFlags::NOREPLACE)
+            .map_err(std::io::Error::from),
+        #[cfg(not(target_os = "linux"))]
         Err(error) => Err(error),
     }
-}
-
-/// Whether `hard_link` failed because the filesystem does not support links rather than because
-/// `dest` already exists.
-#[cfg(not(target_arch = "wasm32"))]
-fn hard_link_fallback_needed(error: &std::io::Error, dest: &Path) -> bool {
-    #[cfg(windows)]
-    let os_unsupported = matches!(error.raw_os_error(), Some(1 | 50));
-    #[cfg(not(windows))]
-    let os_unsupported = false;
-    let unsupported = matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied) || os_unsupported;
-    unsupported && std::fs::symlink_metadata(dest).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
-}
-
-/// Copies `tmp` into a brand-new `dest` opened exclusively (`create_new`), removing `dest` if the
-/// copy or sync fails so no partial file is left behind.
-#[cfg(not(target_arch = "wasm32"))]
-fn copy_new_file(tmp: &Path, dest: &Path, private: bool) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    if private {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    #[cfg(not(unix))]
-    let _ = private;
-    let mut dst = options.open(dest)?;
-    let copied = (|| -> std::io::Result<()> {
-        let mut src = std::fs::File::open(tmp)?;
-        std::io::copy(&mut src, &mut dst)?;
-        dst.sync_all()
-    })();
-    drop(dst);
-    if copied.is_err() {
-        let _ = std::fs::remove_file(dest);
-    }
-    copied
 }
 
 impl Drop for StagedWrite {

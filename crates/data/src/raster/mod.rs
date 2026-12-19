@@ -2477,6 +2477,13 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
     if !std::fs::metadata(path)?.is_file() {
         return Err(DataError::Format(format!("{} is not a regular file", path.display())));
     }
+    // Check PAM sidecars before the world-file early return so a refused sidecar is never hidden
+    // by a readable world file (#4795).
+    for sidecar in pam::sidecar_paths(path) {
+        if std::fs::symlink_metadata(&sidecar).is_ok() {
+            crate::open_guard::check(&sidecar)?;
+        }
+    }
     // A world file is compared with the file's whole grid as it is read: read whole.
     // A world file the run's guard refuses stops the read rather than falling back (#4795).
     if let Some((found, read)) = world::beside(path) {
@@ -2484,11 +2491,6 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
             crate::open_guard::check(&found)?;
         }
         return Ok(None);
-    }
-    for sidecar in pam::sidecar_paths(path) {
-        if std::fs::symlink_metadata(&sidecar).is_ok() {
-            crate::open_guard::check(&sidecar)?;
-        }
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
     let snapshot = if let Some(original) = same_as {
@@ -2503,7 +2505,18 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
         }
         snapshot.clone()
     } else {
-        let snapshot = pam::Snapshot::capture(path).map_err(DataError::Format)?;
+        let snapshot = match pam::Snapshot::capture(path) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                // Preserve an open-guard refusal as a typed Io error if a sidecar swapped in mid-read.
+                for sidecar in pam::sidecar_paths(path) {
+                    if std::fs::symlink_metadata(&sidecar).is_ok() {
+                        crate::open_guard::check(&sidecar)?;
+                    }
+                }
+                return Err(DataError::Format(error));
+            }
+        };
         snapshot.revision().map_err(|error| DataError::Format(error.into()))?;
         snapshot
     };

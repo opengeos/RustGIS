@@ -39,11 +39,14 @@ fn mosaic_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs
     let given = |key: &str| ps(p, key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     let path = given("path").ok_or("path is a STAC ItemCollection: a .json file listing GeoTIFF tiles on this computer")?;
     let asset = given("asset");
-    let mut inputs = super::Inputs::layers(std::iter::empty());
     #[cfg(target_arch = "wasm32")]
-    let _ = (path, asset);
+    {
+        let _ = (path, asset);
+        Ok(super::Inputs::layers(std::iter::empty()))
+    }
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let mut inputs = super::Inputs::layers(std::iter::empty());
         let list_path = std::path::Path::new(&path);
         inputs.file_given = Some(list_path.to_path_buf());
         let Some(roots) = crate::policy::protected_roots() else {
@@ -56,22 +59,22 @@ fn mosaic_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs
         let Some(tile_paths) = rustgis_data::raster::mosaic::tile_places(list_path, asset.as_deref()) else {
             return Ok(inputs);
         };
+        // Re-verify after reading in case a parent directory was swapped into a protected root.
+        if rustgis_data::open_guard::in_root(list_path, &roots) != Some(false) {
+            return Ok(inputs);
+        }
         match collect_mosaic_places(list_path, &tile_paths, &roots) {
-            Ok(places) => {
-                let bytes: usize = places.iter().map(|place| place.to_string_lossy().len()).sum();
-                if bytes <= MAX_MOSAIC_PLACES_BYTES {
-                    inputs.file_places = Some(places);
-                }
-            }
+            Ok(places) => inputs.file_places = Some(places),
             Err(unlisted) => inputs.unlisted = unlisted,
         }
+        Ok(inputs)
     }
-    Ok(inputs)
 }
 
-/// Lists the mosaic list file, each local tile it names, and any companion files beside tiles
-/// outside protected roots. Caches folder listings per unique directory so multi-tile folders are
-/// scanned once.
+/// Lists the mosaic list file, each unique local tile it names, and companion files beside tiles
+/// outside protected roots. Deduplicates tiles and collected paths eagerly while enforcing
+/// [`MAX_MOSAIC_PLACES_BYTES`] before retaining additional paths, and verifies each directory is
+/// outside protected roots before calling `read_dir` (#4795).
 #[cfg(not(target_arch = "wasm32"))]
 fn collect_mosaic_places(
     list_path: &std::path::Path,
@@ -79,15 +82,32 @@ fn collect_mosaic_places(
     roots: &[std::path::PathBuf],
 ) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
     use super::Unlisted::{LargeFolder, Unknown};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
 
     let folded = |name: &str| name.chars().flat_map(char::to_lowercase).collect::<String>();
-    let mut places = Vec::with_capacity(tile_paths.len().saturating_add(1));
-    places.push(list_path.to_path_buf());
+    let mut seen_tiles: HashSet<&Path> = HashSet::new();
+    let mut seen_places: HashSet<PathBuf> = HashSet::new();
+    let mut places: Vec<PathBuf> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut push_place = |path: PathBuf| -> Result<(), super::Unlisted> {
+        if !seen_places.insert(path.clone()) {
+            return Ok(());
+        }
+        total_bytes = total_bytes.saturating_add(path.to_string_lossy().len());
+        if total_bytes > MAX_MOSAIC_PLACES_BYTES {
+            return Err(Unknown);
+        }
+        places.push(path);
+        Ok(())
+    };
+    push_place(list_path.to_path_buf())?;
     let mut dir_cache: HashMap<PathBuf, Vec<(String, PathBuf)>> = HashMap::new();
     for tile in tile_paths {
-        places.push(tile.clone());
+        if !seen_tiles.insert(tile.as_path()) {
+            continue;
+        }
+        push_place(tile.clone())?;
         // Never enumerate a protected or unresolved folder; `held_place` will hold the tile itself.
         if rustgis_data::open_guard::in_root(tile, roots) != Some(false) || !tile.is_file() {
             continue;
@@ -97,12 +117,18 @@ fn collect_mosaic_places(
         };
         let stem = folded(&format!("{}.", stem.to_string_lossy()));
         let dir = tile.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if rustgis_data::open_guard::in_root(dir, roots) != Some(false) {
+            continue;
+        }
         let entries = match dir_cache.entry(dir.to_path_buf()) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(slot) => {
                 let mut listed = Vec::new();
                 for (count, entry) in std::fs::read_dir(dir).map_err(|_| Unknown)?.enumerate() {
                     if count >= TILE_FOLDER_LISTED {
+                        if rustgis_data::open_guard::in_root(dir, roots) != Some(false) {
+                            return Err(Unknown);
+                        }
                         return Err(LargeFolder(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())));
                     }
                     let name = entry.map_err(|_| Unknown)?.file_name();
@@ -113,12 +139,11 @@ fn collect_mosaic_places(
         };
         for (name, full) in entries.iter() {
             if name.starts_with(&stem) {
-                places.push(full.clone());
+                push_place(full.clone())?;
             }
         }
     }
     places.sort();
-    places.dedup();
     Ok(places)
 }
 
@@ -241,6 +266,14 @@ mod tests {
 
         assert!(mosaic_inputs(&ctx, &json!({"path": list, "asset": 5})).is_err());
         assert!(mosaic_inputs(&ctx, &json!({})).is_err());
+
+        // Repeated identical tile hrefs are deduplicated eagerly without blowing the byte budget.
+        let repeated: Vec<Value> =
+            (0..200).map(|i| json!({"type": "Feature", "id": format!("dup-{i}"), "assets": {"data": {"href": "tiles/a.tif"}}})).collect();
+        let dup_list = dir.join("dups.json");
+        std::fs::write(&dup_list, json!({"type": "FeatureCollection", "features": repeated}).to_string()).unwrap();
+        let dup_places = mosaic_inputs(&ctx, &json!({"path": dup_list})).unwrap().file_places.expect("duplicates bounded");
+        assert_eq!(dup_places.len(), 3, "list + single unique tile + sidecar: {dup_places:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
