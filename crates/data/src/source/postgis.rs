@@ -12,7 +12,7 @@
 //! `LIMIT`, and statements time out.
 
 mod export;
-pub use export::{ExportTarget, Exported, MAX_NAME_BYTES, check_name, export_columns, export_new_table};
+pub use export::{ExportTarget, Exported, MAX_NAME_BYTES, check_name, export_columns, export_new_table, export_new_table_filtered};
 
 /// Whether two PostgreSQL connections (saved `Database::label()` values or raw DSNs) address the
 /// same database or an ambiguous hostname-vs-IP or Unix-socket-vs-TCP pair on the same database
@@ -105,6 +105,28 @@ pub fn same_database(a: &str, b: &str) -> bool {
     let ea = endpoints(&ca);
     let eb = endpoints(&cb);
     ea.iter().any(|(ha, pa)| eb.iter().any(|(hb, pb)| pa == pb && ha.may_match(hb)))
+}
+
+/// Server-side identity of a connected PostgreSQL cluster and database
+/// (`<system_identifier>:<datname>`), when `pg_control_system()` is readable.
+/// Two distinct connection strings (DNS aliases, LAN IP vs localhost) that reach the same
+/// PostgreSQL cluster and database return the same identity.
+pub fn server_identity(conn: &Conn) -> Option<String> {
+    conn.server_identity().map(str::to_string)
+}
+
+/// Queries the cluster system identifier and current database name on an active client or
+/// transaction. Returns `None` if `pg_control_system()` is unavailable or restricted.
+/// Queries PostgreSQL's cluster `system_identifier` and `current_database()` on `c`.
+/// Returns `Err` on query/transport failure so callers can distinguish transient errors from
+/// absence (`Ok(None)`), and never cache a failed probe.
+pub(super) fn server_identity_on<C: postgres::GenericClient>(c: &mut C) -> std::result::Result<Option<String>, postgres::Error> {
+    let Some(row) = c.query_opt("SELECT system_identifier::text, current_database()::text FROM pg_control_system()", &[])? else {
+        return Ok(None);
+    };
+    let sys: String = row.try_get(0)?;
+    let db: String = row.try_get(1)?;
+    Ok(Some(format!("{sys}:{db}")))
 }
 
 use super::client_pool::{Lease, Pool};
@@ -286,6 +308,8 @@ pub struct Conn {
     plain: AtomicBool,
     /// A connection that saves edits ([`connect_writable`]); every other one is read only.
     writable: bool,
+    /// Server-side cluster + database identity (`<system_identifier>:<datname>`), fetched once.
+    server_id: OnceLock<Option<String>>,
     clients: Pool<PgClient>,
 }
 
@@ -306,7 +330,27 @@ impl Conn {
     fn new(config: postgres::Config, tls: Tls, plain: bool, writable: bool, first: Option<postgres::Client>) -> Self {
         let size = if writable { 1 } else { Pool::<PgClient>::read_size() };
         let first = first.map(|client| PgClient { client, plain });
-        Conn { config, tls, plain: AtomicBool::new(plain), writable, clients: Pool::new(size, first) }
+        Conn { config, tls, plain: AtomicBool::new(plain), writable, server_id: OnceLock::new(), clients: Pool::new(size, first) }
+    }
+
+    /// Server-side cluster + database identity (`<system_identifier>:<datname>`), cached on this
+    /// connection only when the probe succeeds; a transient error is never cached as `None`.
+    pub fn server_identity(&self) -> Option<&str> {
+        if let Some(cached) = self.server_id.get() {
+            return cached.as_deref();
+        }
+        match self.once(("identify", "identified"), server_identity_on) {
+            Ok(id) => {
+                let _ = self.server_id.set(id);
+                self.server_id.get().and_then(Option::as_deref)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Non-blocking accessor for an already-probed [`Conn::server_identity`] (safe on the UI thread).
+    pub fn cached_server_identity(&self) -> Option<&str> {
+        self.server_id.get().and_then(Option::as_deref)
     }
 
     fn is_plain(&self) -> bool {
@@ -1291,6 +1335,9 @@ impl PostgisSource {
     /// Opens a table's geometry column (`family`: the one family to read of a column of mixed
     /// types). `crs` (`EPSG:…`) is the coordinate system of a geometry that doesn't say its own.
     pub fn open(conn: Arc<Conn>, table: Table, family: Option<Family>, crs: Option<&str>) -> Result<Self> {
+        // Probe and cache server identity while opening off the UI thread so reopened project and
+        // layer-file PostGIS sources participate in the server-identity replace guard (#4975).
+        let _ = conn.server_identity();
         let mut notes = crate::loss::Notes::new();
         let g = table.geom();
         // The SRID: the column's, else its rows', else the one given.
@@ -2308,6 +2355,10 @@ impl FeatureSource for PostgisSource {
 
     fn numbers_rows(&self) -> bool {
         self.numbered
+    }
+
+    fn postgis_server_id(&self) -> Option<&str> {
+        self.conn.cached_server_identity()
     }
 
     /// The query's AND-terms that the server applies exactly ([`pg_where`]), added to every read's

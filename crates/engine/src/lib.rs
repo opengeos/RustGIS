@@ -1044,6 +1044,18 @@ struct Restored {
     layers: Vec<rustgis_map::LayerMark>,
 }
 
+/// A live PostGIS layer currently open in the session (loaded for editing or streamed), tracked
+/// in an `Arc<Mutex<...>>` so a background `pg.exportLayer` with `replace: true` can re-check
+/// right before `DROP TABLE` whether a layer was loaded from the target table while it ran.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub(crate) struct LivePostgisLayer {
+    pub(crate) instance_id: u64,
+    pub(crate) name: String,
+    pub(crate) origin: rustgis_map::source::PostgisOrigin,
+    pub(crate) server_id: Option<String>,
+}
+
 pub struct Session {
     pub(crate) constructions: construction::Cache,
     policy: policy::State,
@@ -1272,6 +1284,14 @@ pub struct Session {
     /// The PostGIS database that layers loaded for editing work with (`pg.connect`): its
     /// connection, never with its password. Kept for the session, not in the project.
     pub postgis: Option<String>,
+    /// Server-side identity (`<system_identifier>:<datname>`) of the active [`Self::postgis`]
+    /// connection, when the server allows reading `pg_control_system()`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) postgis_server_id: Option<String>,
+    /// Live snapshot of PostGIS layers across every map in this session, shared with background
+    /// `pg.exportLayer` workers so `replace: true` re-checks active readers right before `DROP TABLE`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) live_postgis: std::sync::Arc<std::sync::Mutex<Vec<LivePostgisLayer>>>,
     /// Source layers' row versions that `pg.saveEdits` or `gpkg.saveEdits` saved over: a layer back on one
     /// (undone, or restored by a failed command, past a save) would write its edits again.
     /// Outside the project, so undo keeps it.
@@ -1780,6 +1800,32 @@ pub(crate) fn edits_features(id: &str) -> bool {
 }
 
 impl Session {
+    /// Refreshes the shared snapshot of open PostGIS layers across every map in this session, for
+    /// background `pg.exportLayer` workers checking concurrent loads before `DROP TABLE`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn sync_live_postgis(&self) {
+        let mut live = Vec::new();
+        for map in &self.project.maps {
+            for layer in &map.layers {
+                let origin =
+                    layer.postgis.as_ref().map(|edit| &edit.origin).or_else(|| layer.source.as_ref().and_then(|src| src.postgis.as_ref()));
+                if let Some(origin) = origin {
+                    live.push(LivePostgisLayer {
+                        instance_id: layer.instance_id(),
+                        name: layer.name.clone(),
+                        origin: origin.clone(),
+                        server_id: layer
+                            .postgis_server_id
+                            .clone()
+                            .or_else(|| layer.source.as_ref().and_then(|s| s.postgis_server_id()).map(str::to_string)),
+                    });
+                }
+            }
+        }
+        if let Ok(mut slot) = self.live_postgis.lock() {
+            *slot = live;
+        }
+    }
     /// Attributes replayed selection effects to their initiating script/model. Ordinary
     /// synchronous actions take a fresh admission, so later user intent wins over queued work.
     pub(crate) fn selection_epoch(&self) -> u64 {
@@ -1962,6 +2008,10 @@ impl Session {
             #[cfg(not(target_arch = "wasm32"))]
             leaves_left_behind: false,
             postgis: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            postgis_server_id: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            live_postgis: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
             saved_over: Vec::new(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -2587,6 +2637,7 @@ impl Session {
                     render::rustgis_tiles::cache::forget(gone);
                 }
                 render::rustgis_tiles::mbtiles::close_unused(files.into_iter());
+                self.sync_live_postgis();
             }
             // Pixels the command read in place (a project, an import) say what they lost.
             if res.is_ok() {

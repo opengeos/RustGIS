@@ -355,6 +355,10 @@ pub struct Layer {
     /// saved to, and the rows' versions as loaded (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgis: Option<source::PostgisEdit>,
+    /// Server-side PostgreSQL cluster + database identity (`<system_identifier>:<datname>`) observed
+    /// when this layer connected to PostGIS; never saved in project files.
+    #[serde(skip)]
+    pub postgis_server_id: Option<String>,
     /// The GeoPackage table this layer's edits save to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpkg: Option<source::GpkgEdit>,
@@ -651,6 +655,7 @@ impl Layer {
             cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
+            postgis_server_id: _,
         } = self;
         dataset.any_saved_crs(pred) || source.as_ref().is_some_and(|s| s.any_saved_crs(pred))
     }
@@ -925,6 +930,7 @@ impl Layer {
             raster: None,
             source: None,
             postgis: None,
+            postgis_server_id: None,
             gpkg: None,
             synced: None,
             connection: String::new(),
@@ -6385,6 +6391,7 @@ impl Layer {
             stroke_reads: _,
             replacement_rev: _,
             diagram: _,
+            postgis_server_id: _,
         } = self;
         let mut out = Vec::new();
         let rustgis_data::Dataset {
