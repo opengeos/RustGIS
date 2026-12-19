@@ -4507,8 +4507,9 @@ mod tests {
         let task = app.session.project.tasks.iter().find(|t| t.name == "Recorded Field").expect("task created");
         assert!(task.steps.iter().any(|s| s.command == "edit.addField"), "{:?}", task.steps);
 
-        // Once a recording already holds the 200-step limit, a pending edit cannot append a step
-        // and must not block stopping.
+        // Even at the 200-step limit, keep Stop Recording blocked while a mutating readjob is
+        // running so the pending edit cannot leak into a subsequent recording, matching
+        // `exportjob::recorded_running_name`.
         app.run("ui.taskRecord", json!({})).unwrap();
         let dummy = rustgis_engine::project::TaskStep {
             title: "Step".into(),
@@ -4519,9 +4520,11 @@ mod tests {
         app.ws.recording.as_mut().unwrap().resize(200, dummy);
         let add2 = json!({"layer":"Countries", "name":"note2", "type":"text"});
         assert_eq!(run(&mut app, "edit.addField", add2).unwrap()["started"], "Add Field");
-        assert!(recorded_running_name(&app).is_none(), "full 200-step recording must not block stopping");
+        assert_eq!(recorded_running_name(&app), Some("Add Field"));
+        let err = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap_err();
+        assert!(err.contains("Add Field"), "unexpected error: {err}");
+        landed(&mut app, 60);
         let done = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap();
         assert_eq!(done["recording"], false);
-        landed(&mut app, 60);
     }
 }

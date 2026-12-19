@@ -2554,7 +2554,7 @@ mod tests {
         s.map_mut().tiles.push(rustgis_engine::map::TileLayer::new(
             "Local",
             rustgis_engine::map::TileKind::PmTiles,
-            "/tmp/nonexistent-reload-tiles.pmtiles",
+            std::env::temp_dir().join("nonexistent-reload-tiles.pmtiles").display().to_string(),
         ));
         assert!(!a.turn_touched_files(), "non-file reads must not mark turn_touched_files");
         let reload_reply = json!({
