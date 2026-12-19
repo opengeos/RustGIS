@@ -58,7 +58,7 @@ pub fn jpeg_lacks_position(bytes: &[u8]) -> bool {
 /// that can't be read, isn't a regular file (a FIFO would block the open) or is one the run isn't admitted to
 /// ([`crate::open_guard::check`]) is not said to lack one either, so it fails as it always has, where the guarded read
 /// refuses it. It walks the segments as [`read_exif`] does and stops at the EXIF, so it reads a few KB wherever the EXIF
-/// lies, plus any run of fill bytes before a marker (up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
+/// lies, plus any fill bytes before the markers (up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
 /// open are two steps, as in `world::places`.
 pub fn file_lacks_position(path: &str) -> bool {
     let path = std::path::Path::new(path);
@@ -106,13 +106,13 @@ fn exif_block_of<R: std::io::BufRead + std::io::Seek>(mut r: R) -> std::io::Resu
     if r.read_exact(&mut two).is_err() || two != [0xFF, 0xD8] {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
+    // Fill bytes before the markers, in all: at most as many as a photo's bytes ([`MAX_BYTES`]), skipped a buffer at a time.
+    let mut fills = 0usize;
     for _ in 0..MAX_SEGMENTS {
         r.read_exact(&mut one)?;
         if one[0] != 0xFF {
             return Ok(Walk::GaveUp);
         }
-        // Fill bytes before a marker, at most as many as a photo's bytes ([`MAX_BYTES`]), skipped a buffer at a time.
-        let mut fills = 0usize;
         let marker = loop {
             let buffered = r.fill_buf()?;
             if buffered.is_empty() {
@@ -614,6 +614,23 @@ mod tests {
         let x = read_exif(&example(true, (33.9, "S"), (151.2, "W"))).unwrap();
         let (lon, lat) = x.position.unwrap();
         assert!(lat < 0.0 && lon < 0.0);
+    }
+
+    /// #4857: the budget of fill bytes is the walk's, not each marker's: three runs of 22 MiB before the picture add up
+    /// past [`MAX_BYTES`], so the walk gives up where each run alone would have passed.
+    #[test]
+    fn the_fill_budget_is_the_walks_in_all() {
+        let walk = |runs: usize| {
+            let mut jpeg = vec![0xFF, 0xD8];
+            for _ in 0..runs {
+                jpeg.extend(std::iter::repeat_n(0xFF, 22 << 20));
+                jpeg.extend([0xE2, 0x00, 0x02]);
+            }
+            jpeg.extend([0xFF, 0xDA]);
+            exif_block_of(std::io::Cursor::new(jpeg))
+        };
+        assert!(matches!(walk(2), Ok(Walk::NoExif)), "two runs fit the budget");
+        assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
     }
 
     /// #4857: cut an EXIF block anywhere and its GPS position is either still read or said unreadable, never dropped unsaid
