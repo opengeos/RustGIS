@@ -255,7 +255,7 @@ fn zones(center: Coord, shown: &[Coord], around: &[Coord], mgrs: bool) -> GridLi
 
 #[derive(Clone, PartialEq, Eq)]
 struct MgrsLabelsKey {
-    projection: String,
+    projection: rustgis_map::Projection,
     center: [u64; 2],
     res: u64,
     bearing: u64,
@@ -264,9 +264,11 @@ struct MgrsLabelsKey {
     height: u64,
     ppp: u64,
     grids: u64,
+    fonts: u32,
 }
 
-static MGRS_LABELS_CACHE: std::sync::Mutex<Vec<(MgrsLabelsKey, Vec<(String, f32, f32)>)>> = std::sync::Mutex::new(Vec::new());
+type MgrsLabelsCache = std::sync::Mutex<Vec<(MgrsLabelsKey, Vec<(String, f32, f32)>)>>;
+static MGRS_LABELS_CACHE: MgrsLabelsCache = std::sync::Mutex::new(Vec::new());
 const MAX_MGRS_LABEL_CACHES: usize = 8;
 
 /// The MGRS graticule's labels on `view` (text, and its center in the view's points), none for
@@ -278,10 +280,13 @@ const MAX_MGRS_LABEL_CACHES: usize = 8;
 /// too small isn't named. Nothing is named in the polar
 /// areas (UPS). `width` measures a text across in points at [`LABEL_PT`].
 pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec<(String, f32, f32)> {
+    labels_in(&MGRS_LABELS_CACHE, map, view, width)
+}
+
+fn labels_in(cache_slot: &MgrsLabelsCache, map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec<(String, f32, f32)> {
     if map.graticule_type != GraticuleType::Mgrs {
         return Vec::new();
     }
-    let proj_code = map.projection.code();
     let center = [view.camera.center.x.to_bits(), view.camera.center.y.to_bits()];
     let res = view.camera.res.to_bits();
     let bearing = view.camera.bearing.to_bits();
@@ -290,9 +295,10 @@ pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec
     let h_bits = view.height.to_bits();
     let ppp = view.pixels_per_point.to_bits();
     let grids = rustgis_data::raster::crs::grid_generation();
-    if let Ok(cache) = MGRS_LABELS_CACHE.lock()
+    let fonts = crate::fonts::font_generation();
+    if let Ok(cache) = cache_slot.lock()
         && let Some((_, cached)) = cache.iter().rev().find(|(k, _)| {
-            k.projection == proj_code
+            k.projection == map.projection
                 && k.center == center
                 && k.res == res
                 && k.bearing == bearing
@@ -301,14 +307,15 @@ pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec
                 && k.height == h_bits
                 && k.ppp == ppp
                 && k.grids == grids
+                && k.fonts == fonts
         })
     {
         return cached.clone();
     }
     let cache_key =
-        MgrsLabelsKey { projection: proj_code.to_string(), center, res, bearing, pitch, width: w_bits, height: h_bits, ppp, grids };
+        MgrsLabelsKey { projection: map.projection.clone(), center, res, bearing, pitch, width: w_bits, height: h_bits, ppp, grids, fonts };
     let out = compute_labels(map, view, width);
-    if let Ok(mut cache) = MGRS_LABELS_CACHE.lock() {
+    if let Ok(mut cache) = cache_slot.lock() {
         cache.retain(|(k, _)| *k != cache_key);
         if cache.len() >= MAX_MGRS_LABEL_CACHES {
             cache.remove(0);
@@ -975,10 +982,11 @@ mod tests {
 
     #[test]
     fn mgrs_labels_cache_reuses_identical_views_and_updates_when_camera_moves() {
+        let local_cache: MgrsLabelsCache = std::sync::Mutex::new(Vec::new());
         let (m, mut view) = mgrs_view(14.5, 48.2, 500.0);
-        let first = labels_on(&m, &view);
+        let first = labels_in(&local_cache, &m, &view, |s| s.len() as f32 * LABEL_PT * 0.62);
         let calls = std::cell::Cell::new(0usize);
-        let second = labels(&m, &view, |s| {
+        let second = labels_in(&local_cache, &m, &view, |s| {
             calls.set(calls.get() + 1);
             s.len() as f32 * LABEL_PT * 0.62
         });
@@ -986,7 +994,7 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(calls.get(), 0, "cache hit must not measure label text");
         view.camera.center.x += 500_000.0;
-        let moved = labels_on(&m, &view);
+        let moved = labels_in(&local_cache, &m, &view, |s| s.len() as f32 * LABEL_PT * 0.62);
         assert_ne!(first, moved);
     }
 }
