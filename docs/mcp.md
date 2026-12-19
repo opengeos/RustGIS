@@ -72,6 +72,16 @@ VS Code (`.vscode/mcp.json`):
 ```
 
 If the agent can't find `rustgis-cli`, give its full path (see [Installation](installation.md)).
+
+Claude Desktop and other clients that install MCP bundles can add RustGIS without installing it
+first. Download the `.mcpb` file for your computer from the
+[latest release](https://github.com/opengeos/RustGIS/releases/latest)
+(`rustgis-mcp-<version>-macos-aarch64.mcpb` for a Mac with Apple silicon, `-windows-x86_64` for
+most Windows PCs) and open it in Claude Desktop. The bundle holds `rustgis-cli` and starts
+`rustgis-cli mcp --sample` at Ask, so the agent works on the World Atlas sample and can't read or
+write your files or reach the internet. To work on your own data, install RustGIS and configure
+`rustgis-cli mcp` as above.
+
 Then ask, for example:
 
 - "Which 5 countries have the largest GDP? Show them on the map."
