@@ -316,13 +316,13 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
         Opened::Model => serde_json::from_str::<Value>(text)
             .ok()
             .filter(|file| crate::model::check_file(file).is_ok())
-            .map(|file| owned_commands_capabilities(std::iter::once(("model.new".to_string(), file)), depth, reads))
+            .map(|file| commands_capabilities_at(std::iter::once(("model.new".to_string(), file)), depth, reads))
             .unwrap_or_default(),
         Opened::Task => crate::project::check_format(text, "task")
             .and_then(|()| serde_json::from_str::<super::Task>(text).map_err(|e| e.to_string()))
             .map(|task| {
                 let steps = task.steps.into_iter().filter(|step| read_as_task_step(&step.command));
-                owned_commands_capabilities(steps.map(|step| (step.command, step.params)), depth, reads)
+                commands_capabilities_at(steps.map(|step| (step.command, step.params)), depth, reads)
             })
             .unwrap_or_default(),
         Opened::Notebook => crate::cmd::notebook::parse(text, "Notebook")
@@ -335,7 +335,7 @@ fn opened_capabilities(kind: Opened, text: &str, depth: usize, reads: &OpenedRea
                     .filter(|cell| cell.kind == crate::cmd::notebook::CellKind::Code)
                     .flat_map(|cell| cell.source.lines().take(crate::cmd::workflows::MAX_SCRIPT_LINES))
                     .filter_map(|line| crate::script_line(line)?.ok());
-                owned_commands_capabilities(lines, depth, reads)
+                commands_capabilities_at(lines, depth, reads)
             })
             .unwrap_or_default(),
         Opened::Styles => style_file_items(text).map(|styles| style_capabilities(&styles)).unwrap_or_default(),
@@ -372,13 +372,6 @@ fn map_text_requires(text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'sta
     }
 }
 
-/// What `commands` require, with what the documents they open require, `depth` levels down. One
-/// command is held at a time and parsed once, not once for each check, and a capability already
-/// found isn't asked for again.
-fn owned_commands_capabilities(commands: impl Iterator<Item = (String, Value)>, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
-    commands_capabilities_at(commands, depth, reads)
-}
-
 /// Shared capability walk for command sequences (shortcuts, tasks, opened models/tasks/notebooks).
 /// Evaluates one step at a time across predicates so inline documents are decoded at most once
 /// within `reads`'s byte budget, and returns capabilities in canonical order without duplicates.
@@ -404,14 +397,16 @@ fn commands_capabilities_at<S: AsRef<str>, V: Borrow<Value>>(
     required
 }
 
-/// Cache key in [`OpenedReads`] for a command whose only capability predicates inspect inline `data`.
-fn inline_data_cache_key(id: &str, params: &Value) -> Option<String> {
+/// Cache key in [`OpenedReads`] and precomputed data digest for a command whose only capability
+/// predicates inspect inline `data`.
+fn inline_data_cache_key<'a>(id: &str, params: &'a Value) -> Option<(String, String, &'a str)> {
     let data = match id {
         "report.existingTemplate" if crate::cmd::ps(params, "layout").is_none() => crate::cmd::ps(params, "data")?,
         "presentation.import" => crate::cmd::ps(params, "data")?,
         _ => return None,
     };
-    Some(format!("InlineData:{id}:{}", rustgis_plugins::package::sha256_hex(data.as_bytes())))
+    let digest = rustgis_plugins::package::sha256_hex(data.as_bytes());
+    Some((format!("InlineData:{id}:{digest}"), digest, data))
 }
 
 /// Evaluates one command step, unwrapping `script.run` lines so each step's inline documents stay
@@ -442,21 +437,19 @@ fn eval_command_step(
         }
         return;
     }
-    if let Some(cache_key) = inline_data_cache_key(id, params) {
+    if let Some((cache_key, digest, data)) = inline_data_cache_key(id, params) {
         let cached = reads.read.borrow().get(&depth).and_then(|digests| digests.get(&cache_key)).cloned();
         if let Some(names) = cached {
-            let mut opened = opened.borrow_mut();
             for name in names {
-                if let Some(idx) = COMMAND_CAPABILITIES.iter().position(|&(cap, _)| cap == name) {
-                    if let Some(slot) = found.get_mut(idx) {
-                        *slot = true;
-                    }
-                } else if !opened.contains(&name) {
-                    opened.push(name);
+                if let Some(idx) = COMMAND_CAPABILITIES.iter().position(|&(cap, _)| cap == name)
+                    && let Some(slot) = found.get_mut(idx)
+                {
+                    *slot = true;
                 }
             }
             return;
         }
+        inline.set_step_digest(data.as_ptr() as usize, data.len(), digest);
         let mut step_names = Vec::new();
         for (hit, &(name, uses)) in found.iter_mut().zip(COMMAND_CAPABILITIES) {
             if uses(id, params) {
@@ -503,12 +496,15 @@ struct InlineWalkState {
     budget: u64,
     bytes_spent: u64,
     exhausted: bool,
+    /// Precomputed digest for the currently borrowed step's `data` slice (cleared before the step
+    /// returns so the address/length pair can never alias a later allocation).
+    step_digest: Option<(usize, usize, String)>,
     step_cache: HashMap<String, CachedInline>,
 }
 
 impl InlineWalkState {
     fn new(budget: u64) -> Self {
-        Self { budget, bytes_spent: 0, exhausted: false, step_cache: HashMap::new() }
+        Self { budget, bytes_spent: 0, exhausted: false, step_digest: None, step_cache: HashMap::new() }
     }
 }
 
@@ -532,11 +528,20 @@ impl InlineWalkGuard {
         Self { prev, finished: false }
     }
 
+    fn set_step_digest(&self, ptr: usize, len: usize, digest: String) {
+        INLINE_WALK.with(|cell| {
+            if let Some(state) = cell.borrow_mut().as_mut() {
+                state.step_digest = Some((ptr, len, digest));
+            }
+        });
+    }
+
     fn sync_and_clear(&self, reads: &OpenedReads) {
         INLINE_WALK.with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
                 reads.bytes.set(reads.bytes.get().saturating_add(state.bytes_spent));
                 state.bytes_spent = 0;
+                state.step_digest = None;
                 state.step_cache.clear();
                 state.budget = reads.budget.saturating_sub(reads.bytes.get());
             }
@@ -635,7 +640,16 @@ fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> 
         if !active {
             return crate::cmd::items::inline_text(params).ok().flatten().map(|t| (None, InlineText::from_cow(t)));
         }
-        let digest = rustgis_plugins::package::sha256_hex(data.as_bytes());
+        let slice_key = (data.as_ptr() as usize, data.len());
+        let digest = INLINE_WALK
+            .with(|cell| {
+                cell.borrow()
+                    .as_ref()
+                    .and_then(|state| state.step_digest.as_ref())
+                    .filter(|(ptr, len, _)| (*ptr, *len) == slice_key)
+                    .map(|(_, _, d)| d.clone())
+            })
+            .unwrap_or_else(|| rustgis_plugins::package::sha256_hex(data.as_bytes()));
         enum Lookup {
             Hit(Option<Rc<str>>),
             Decode { exhausted: bool, remaining: u64 },
@@ -654,9 +668,7 @@ fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> 
             Lookup::Hit(text) => return text.map(|rc| (Some(digest), InlineText::Shared(rc))),
             Lookup::Decode { exhausted, remaining } => (exhausted, remaining),
         };
-        let data_limit = crate::cmd::layout::MAX_LAYOUT;
-        let zip_limit = rustgis_data::zip::MAX_TOTAL as u64;
-        if exhausted || remaining == 0 {
+        if exhausted || remaining == 0 || data.len() as u64 > (remaining / 3).saturating_mul(4) {
             INLINE_WALK.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     state.exhausted = true;
@@ -665,29 +677,17 @@ fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> 
             });
             return None;
         }
-        if data.len() as u64 > (remaining / 3).saturating_mul(4) {
-            INLINE_WALK.with(|cell| {
-                if let Some(state) = cell.borrow_mut().as_mut() {
-                    if remaining < data_limit {
-                        state.exhausted = true;
-                    }
-                    state.step_cache.insert(digest, CachedInline { text: None, layout: None });
-                }
-            });
-            return None;
-        }
         #[cfg(test)]
         INLINE_DECODE_COUNT.with(|c| c.set(c.get().saturating_add(1)));
-        match crate::cmd::items::inline_text_within(params, remaining, usize::try_from(remaining).unwrap_or(usize::MAX)) {
-            Ok(Some(text)) => {
-                let len = text.len() as u64;
+        match crate::cmd::items::inline_text_within_counted(params, remaining, usize::try_from(remaining).unwrap_or(usize::MAX)) {
+            Ok(Some((text, inflated_bytes))) => {
                 let rc: Rc<str> = Rc::from(text.as_ref());
                 let accepted = INLINE_WALK.with(|cell| {
                     let mut borrow = cell.borrow_mut();
                     let Some(state) = borrow.as_mut() else {
                         return true;
                     };
-                    state.bytes_spent = state.bytes_spent.saturating_add(len);
+                    state.bytes_spent = state.bytes_spent.saturating_add(inflated_bytes);
                     if state.bytes_spent > state.budget {
                         state.exhausted = true;
                         state.step_cache.insert(digest.clone(), CachedInline { text: None, layout: None });
@@ -710,8 +710,7 @@ fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> 
             Err(err) => {
                 INLINE_WALK.with(|cell| {
                     if let Some(state) = cell.borrow_mut().as_mut() {
-                        if err != "data must be base64" && err != "not a RustGIS file" && (remaining < data_limit || remaining < zip_limit)
-                        {
+                        if matches!(err, crate::cmd::items::InlineTextError::Budget(_)) {
                             state.exhausted = true;
                         }
                         state.step_cache.insert(digest, CachedInline { text: None, layout: None });
@@ -803,24 +802,27 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         let cached = reads.read.borrow().get(&depth).and_then(|digests| digests.get(&digest)).cloned();
         cached.unwrap_or_else(|| {
             let budget = reads.budget;
-            let spent = reads.bytes.get() >= budget;
-            // A template that can't be decoded (too large for the budget, not base64, a zip this
-            // build refuses) is not told apart by what the computer would say: it requires
+            let remaining = budget.saturating_sub(reads.bytes.get());
+            let spent = remaining == 0;
+            // A template that can't be decoded (too large for the remaining budget, not base64, a
+            // zip this build refuses) is not told apart by what the computer would say: it requires
             // everything, as past the budget. What a project requires can't depend on the computer.
-            let text = if spent {
+            let decoded = if spent {
                 None
             } else if tag == "data" {
-                crate::cmd::items::inline_text_within(params, budget, usize::try_from(budget).unwrap_or(usize::MAX)).ok().flatten()
+                crate::cmd::items::inline_text_within_counted(params, remaining, usize::try_from(remaining).unwrap_or(usize::MAX))
+                    .ok()
+                    .flatten()
             } else {
-                Some(Cow::Borrowed(source))
+                Some((Cow::Borrowed(source), source.len() as u64))
             };
-            let undecoded = !spent && tag == "data" && text.is_none();
-            let bytes = reads.bytes.get().saturating_add(text.as_ref().map_or(0, |t| t.len() as u64));
+            let undecoded = !spent && tag == "data" && decoded.is_none();
+            let bytes = reads.bytes.get().saturating_add(decoded.as_ref().map_or(0, |(_, len)| *len));
             reads.bytes.set(bytes);
             let names = if spent || undecoded || bytes > budget {
                 super::CAPABILITIES.to_vec()
             } else {
-                text.map(|text| opened_capabilities(kind, &text, depth + 1, reads)).unwrap_or_default()
+                decoded.map(|(text, _)| opened_capabilities(kind, &text, depth + 1, reads)).unwrap_or_default()
             };
             reads.read.borrow_mut().entry(depth).or_default().insert(digest, names.clone());
             names
@@ -9142,5 +9144,30 @@ mod north_svg_kind_tests {
         );
         assert!(INLINE_DECODE_COUNT.with(Cell::get) <= 2, "budget must stop decoding once exhausted");
         assert_eq!(capped.len(), super::super::CAPABILITIES.len(), "exhausted budget requires all capabilities conservatively");
+
+        // Multi-member ZIP charges every inflated matching member against the walk budget.
+        let small = serde_json::to_string(&layout).unwrap();
+        let extra = "y".repeat(4500);
+        let multi_zip =
+            rustgis_data::zip::write(&[("a.rgis".to_string(), small.clone().into_bytes()), ("b.rgismap".to_string(), extra.into_bytes())])
+                .unwrap();
+        let multi_params = json!({"data": base64::engine::general_purpose::STANDARD.encode(multi_zip)});
+        let multi_reads = OpenedReads::with_budget(small.len() as u64 + 6000);
+        let _ = commands_capabilities_at([("report.existingTemplate", &multi_params)], 0, &multi_reads);
+        assert!(
+            multi_reads.bytes.get() >= small.len() as u64 + 4500,
+            "all inflated ZIP members must be charged: {}",
+            multi_reads.bytes.get()
+        );
+
+        // Oversized inline presentation data over the walk budget marks the walk exhausted conservatively.
+        let big_presentation = json!({"data": "A".repeat(400)});
+        let tiny_reads = OpenedReads::with_budget(200);
+        let pres_caps = commands_capabilities_at([("presentation.import", &big_presentation)], 0, &tiny_reads);
+        assert_eq!(
+            pres_caps.len(),
+            super::super::CAPABILITIES.len(),
+            "oversized presentation.import data must exhaust walk conservatively"
+        );
     }
 }

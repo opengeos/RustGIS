@@ -49,12 +49,60 @@ pub(crate) fn stored_preferences_blocked(app: &mut RustGisApp) -> bool {
     false
 }
 
+/// Persist `changes` checking readability of the stored value under `Services::update_pref`'s lock
+/// when available so another window's newer-format preferences cannot be overwritten between check
+/// and commit. Returns `Ok(())` when persisted (or no persistence hook is configured), or an error
+/// describing why the commit was refused or deferred.
+pub(crate) fn commit_checked(app: &mut RustGisApp, changes: &str) -> Result<(), String> {
+    if let Some(update) = &app.services.update_pref {
+        let mut unreadable = false;
+        let outcome = update(PREF, &mut |held| {
+            if let Some(existing) = held
+                && !Keymap::preferences_readable(existing)
+            {
+                unreadable = true;
+                return None;
+            }
+            Some(changes.to_owned())
+        });
+        if unreadable || outcome == crate::PrefUpdate::Refused {
+            app.ui.shortcut_preferences_blocked = true;
+            return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
+        }
+        if outcome == crate::PrefUpdate::Busy {
+            return Err(tl!("Another RustGIS window is saving preferences; try again in a moment.").into());
+        }
+        if outcome == crate::PrefUpdate::Failed {
+            return Err(tl!("Could not save keyboard shortcuts.").into());
+        }
+        return Ok(());
+    }
+    if stored_preferences_blocked(app) {
+        return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
+    }
+    if let Some(save) = &app.services.save_pref {
+        save(PREF, changes);
+    }
+    Ok(())
+}
+
 /// Persist only valid differences, preserving unreadable preferences until an explicit reset.
 pub(crate) fn save(app: &mut RustGisApp) {
-    if stored_preferences_blocked(app) {
+    if app.ui.shortcut_preferences_blocked {
         return;
     }
-    save_replacing(app);
+    let defaults = Keymap::new(&app.session.registry);
+    let Some(changes) = app.ui.keymap.preferences(&defaults) else {
+        // Too many changes to store: the saved ones stay as they are, and these apply to this session.
+        app.ui.shortcut_preferences_full = true;
+        return;
+    };
+    app.ui.shortcut_preferences_full = false;
+    if let Err(err) = commit_checked(app, &changes)
+        && !app.ui.shortcut_preferences_blocked
+    {
+        app.session.notify(err, true);
+    }
 }
 
 /// Persist differences unconditionally after an explicit Reset All.

@@ -217,11 +217,14 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
             let text = input(p)?;
             let (merged, summary, skipped) = merge(app, &text)?;
             if p.get("confirm").and_then(Value::as_bool).unwrap_or(false) {
-                if shortcutui::stored_preferences_blocked(app) {
+                if app.ui.shortcut_preferences_blocked {
                     return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
                 }
+                let defaults = Keymap::new(&app.session.registry);
+                let changes = merged.preferences(&defaults).ok_or(tl!("Too many shortcut changes to save."))?;
+                shortcutui::commit_checked(app, &changes)?;
+                app.ui.shortcut_preferences_full = false;
                 app.ui.keymap = merged;
-                shortcutui::save(app);
                 app.ui.shortcut_editor.import = None;
                 shortcutui::report_skipped(app, &skipped);
             } else {
