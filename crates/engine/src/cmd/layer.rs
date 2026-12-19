@@ -2406,6 +2406,17 @@ fn jpeg_without_position(path: &str) -> bool {
         && rustgis_data::raster::world::beside(Path::new(path)).is_none()
 }
 
+/// Whether the read prepared ahead for `path` is a scan's: the decision made then stands, whatever the file is by now
+/// (it can have gone), and its GPS position is not read a second time.
+fn prepared_as_scan(s: &Session, p: &Value, path: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(page), Ok(crs)) = (super::raster::pdf_page(path, p), super::raster::given_crs(p, path, true)) {
+        return super::reads::placed_for(s, &super::raster::read_key(path, page.as_deref(), true, scaled(p), !s.in_place_wait, crs));
+    }
+    let _ = (s, p, path);
+    false
+}
+
 /// Adds photos as points: to the photo layer named `name` when there is one, else to a new one.
 /// `feed` hands the reader one photo at a time, so only one file's bytes are held at once; the
 /// reader stops taking photos when the layer is full. Photos without a GPS position are left out
@@ -3390,7 +3401,8 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = &*gdb_path(path);
     // `"as": "scan"` opens a TIFF, PNG or JPEG as a picture with no coordinates, a photo too. A
     // JPEG with no GPS position (and no world file) is one already, as an untagged PNG is (#4857).
-    let scan = super::raster::wants_scan(p, path)? || jpeg_without_position(path);
+    let scan = super::raster::wants_scan(p, path)?
+        || (rustgis_data::photo::is_photo_name(path) && (prepared_as_scan(s, p, path) || jpeg_without_position(path)));
     // A photo: a point in the photo layer, for a JPEG with a GPS position (one with none, or none
     // that can be read, is a scan above, the second said). A JPEG with a world file beside it (`.jgw`) is a picture placed by
     // it, a raster (#2075).

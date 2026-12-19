@@ -188,3 +188,21 @@ fn a_jpeg_without_a_position_and_with_a_world_file_keeps_its_route() {
     let raster = s.map().layers.last().and_then(|l| l.raster.as_ref()).expect("a raster");
     assert!(raster.data.as_ref().is_some_and(|d| d.georeferenced), "placed by its world file");
 }
+
+/// #4857: a JPEG with no position read ahead as a scan lands as one, as the desktop runs a local file, even if the file is
+/// gone by then: the decision made with the read stands.
+#[test]
+fn a_jpeg_read_ahead_as_a_scan_lands_as_one_when_the_file_is_gone() {
+    let dir = Dir::new("jpeg-ahead");
+    let path = dir.0.join("map.jpg");
+    std::fs::write(&path, rustgis_data::photo::example(true, (0.0, "N"), (0.0, "E"))).unwrap();
+    let mut s = Session::new(Project::default());
+    let p = json!({"path": path.display().to_string()});
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+    assert!(ahead.reads(), "a scan is read off the frame");
+    let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    crate::cmd::reads::read_land(&mut s, read).unwrap();
+    assert!(s.map().layers.last().is_some_and(|l| l.raster.is_some()), "a scan, not a photo that fails on the missing file");
+    assert!(s.map().layer_by_name("Photos").is_none());
+}
