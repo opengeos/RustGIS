@@ -4467,7 +4467,7 @@ impl Session {
         if dropped_named > 0 {
             self.notify_counted(
                 Some(rustgis_data::loss::LossCode::DroppedOverLimit),
-                "older local tile template allowance(s) were dropped because the session limit was reached",
+                "{n} older local tile template allowance(s) were dropped because the session limit was reached",
                 dropped_named,
             );
         }
@@ -4475,7 +4475,7 @@ impl Session {
         if dropped_local > 0 {
             self.notify_counted(
                 Some(rustgis_data::loss::LossCode::DroppedOverLimit),
-                "older local web address allowance(s) were dropped because the session limit was reached",
+                "{n} older local web address allowance(s) were dropped because the session limit was reached",
                 dropped_local,
             );
         }

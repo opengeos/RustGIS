@@ -530,10 +530,25 @@ impl PublicTemplate {
         if self.scheme != other.scheme {
             return false;
         }
-        if let ([a], [b]) = (self.authority_parts.as_slice(), other.authority_parts.as_slice()) {
-            return a == b;
+        match (self.authority_parts.as_slice(), other.authority_parts.as_slice()) {
+            ([a], [b]) => a == b,
+            ([a], parts) => glob_matches(a, parts),
+            (parts, [b]) => glob_matches(b, parts),
+            (a, b) => {
+                // Both authorities contain placeholders: two globs can only match a common
+                // authority if one's fixed prefix is a prefix of the other's and one's fixed
+                // suffix is a suffix of the other's.
+                let prefix_ok = match (a.first(), b.first()) {
+                    (Some(pa), Some(pb)) => pa.starts_with(pb.as_str()) || pb.starts_with(pa.as_str()),
+                    _ => true,
+                };
+                let suffix_ok = match (a.last(), b.last()) {
+                    (Some(sa), Some(sb)) => sa.ends_with(sb.as_str()) || sb.ends_with(sa.as_str()),
+                    _ => true,
+                };
+                prefix_ok && suffix_ok
+            }
         }
-        true
     }
 }
 
@@ -743,7 +758,8 @@ impl PublicOnly {
             && last.contains('.')
             && last != "."
         {
-            self.overflow_suffixes.as_deref().is_some_and(|b| b.contains_parts(&[tpl.scheme.as_bytes(), b"\0", last.as_bytes()]))
+            last.len() <= self.overflow_suffix_max_len
+                && self.overflow_suffixes.as_deref().is_some_and(|b| b.contains_parts(&[tpl.scheme.as_bytes(), b"\0", last.as_bytes()]))
         } else {
             false
         }
@@ -10827,6 +10843,40 @@ Connection: close
         assert_eq!(ceiling_for("http://127.0.0.1/0/1/2.png"), crate::address::Reach::Public);
         assert_eq!(ceiling_for("http://127.0.0.1/5/1/2.png"), crate::address::Reach::Local);
         *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn unrelated_same_scheme_wildcard_restrictions_do_not_saturate_past_named_lan_template() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        allow_named("http://192.168.1.5/{z}/{x}/{y}.png");
+        allow_named("http://{s}.lan.local/{z}/{x}/{y}.png");
+        for i in 0..=(MAX_PUBLIC_TEMPLATES + 8) {
+            restrict_to_public(&format!("http://{{s}}.t{i}.example.org/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert!(!take_public_only_full(), "unrelated wildcard templates must spill instead of saturating");
+        assert_eq!(ceiling_for("http://192.168.1.5/1/2/3.png"), crate::address::Reach::Local);
+        assert_eq!(ceiling_for("http://a.lan.local/1/2/3.png"), crate::address::Reach::Local);
+        assert_eq!(ceiling_for("http://a.t0.example.org/1/2/3.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://unseen.example.invalid/1/2/3.png"), crate::address::Reach::Local);
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn template_in_overflow_respects_suffix_max_len_even_on_bloom_collision() {
+        // Simulate a Bloom filter with every bit set so any contains_parts call collides.
+        let p = PublicOnly {
+            overflow_suffixes: Some(Box::new(Bloom { bits: [u64::MAX; 2048], set_bits: 2048 * 64 })),
+            overflow_suffix_max_len: ".short.io".len(),
+            ..PublicOnly::default()
+        };
+        let short_tpl = PublicTemplate::parse("https://{s}.short.io/{z}/{x}/{y}.png").unwrap();
+        let long_tpl = PublicTemplate::parse("https://{s}.much-longer.example.net/{z}/{x}/{y}.png").unwrap();
+        assert!(p.template_in_overflow(&short_tpl));
+        assert!(
+            !p.template_in_overflow(&long_tpl),
+            "a suffix longer than overflow_suffix_max_len must not be skipped on a Bloom false positive"
+        );
     }
 
     #[test]
