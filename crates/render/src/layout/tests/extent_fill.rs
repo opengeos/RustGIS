@@ -351,7 +351,7 @@ fn globe_outline_bisects_horizon_crossings_and_flat_chords() {
     let radius = g.disc_radius();
 
     // 1. Coarse two-sample edge crossing from centre (0,0) to behind horizon (120,0) must reach
-    //    within 2 px of the right rim rather than stopping at the centre.
+    //    within 2.5 px of the right rim rather than stopping at the centre.
     let crossing = [Some(Coord::new(0.0, 0.0)), Some(Coord::new(120.0, 0.0))];
     let mut canvas = Canvas::new(600, 600).unwrap();
     super::super::frame::outline_lonlat(&mut canvas, &map, &view, &crossing, false, Rgba::rgb(255, 0, 0), 2.0);
@@ -373,7 +373,48 @@ fn globe_outline_bisects_horizon_crossings_and_flat_chords() {
     let mut canvas = Canvas::new(600, 600).unwrap();
     super::super::frame::outline_lonlat(&mut canvas, &map, &view, &chord, false, Rgba::rgb(255, 0, 0), 2.0);
     let pm = canvas.into_pixmap();
-    let hit_mid =
-        (-2..=2).any(|dy| (-2..=2).any(|dx| pm.pixel((mx as i32 + dx) as u32, (my as i32 + dy) as u32).is_some_and(|p| p.red() > 0)));
+    let hit_mid = (-2..=2).any(|dy| {
+        (-2..=2).any(|dx| {
+            let Some(x) = u32::try_from(mx.round() as i32 + dx).ok() else { return false };
+            let Some(y) = u32::try_from(my.round() as i32 + dy).ok() else { return false };
+            pm.pixel(x, y).is_some_and(|p| p.red() > 0)
+        })
+    });
     assert!(hit_mid, "visible chord between two behind-horizon samples must be drawn through ({mx}, {my})");
+
+    // 3. Off-probe Mercator source edge grazing the globe limb: consecutive right-edge samples
+    //    both fall behind the horizon (and miss fixed 0.25/0.5/0.75 probes), yet the interval
+    //    around (80.4, 0) crosses the visible disc for ~19 px on a 600x600 overview.
+    let source_map = Map::new("source");
+    let source_cam = rustgis_map::Camera {
+        center: rustgis_geom::lonlat_to_merc(Coord::new(-9.6, -2.5)),
+        res: 66_791.694_475_964_15,
+        bearing: 0.0,
+        pitch: 0.0,
+    };
+    let ring = super::super::frame::frame_outline_lonlat(&source_map, &source_cam, 300.0, 600.0);
+    let overview_cam =
+        rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.0, 0.0)), res: 20_000.0, bearing: 0.0, pitch: 0.0 };
+    let overview_view = View { width: 600.0, height: 600.0, pixels_per_point: 1.0, camera: overview_cam, sky: false };
+    let overview_g = rustgis_map::globe::Globe::new(&overview_view.camera, overview_view.width, overview_view.height);
+    let (gx, gy) = overview_g.forward(Coord::new(80.4, 0.0)).expect("(80.4, 0.0) is visible on the limb");
+    // Every raw sample in the ring is behind the globe's horizon, so only adaptive chord search
+    // can recover the visible arc.
+    assert!(ring.iter().flatten().all(|&c| overview_g.forward(c).is_none()), "all ring samples should be hidden");
+    let mut canvas = Canvas::new(600, 600).unwrap();
+    super::super::frame::outline_lonlat(&mut canvas, &map, &overview_view, &ring, false, Rgba::rgb(255, 0, 0), 2.0);
+    let pm = canvas.into_pixmap();
+    let hit_limb = (-2..=2).any(|dy| {
+        (-2..=2).any(|dx| {
+            let Some(x) = u32::try_from(gx.round() as i32 + dx).ok() else { return false };
+            let Some(y) = u32::try_from(gy.round() as i32 + dy).ok() else { return false };
+            pm.pixel(x, y).is_some_and(|p| p.red() > 0)
+        })
+    });
+    assert!(hit_limb, "off-probe visible arc near ({gx}, {gy}) must be drawn");
+    let (min_y, max_y) = (0..600u32)
+        .flat_map(|y| (0..600u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| pm.pixel(x, y).is_some_and(|p| p.red() > 0))
+        .fold((u32::MAX, 0u32), |(lo, hi), (_, y)| (lo.min(y), hi.max(y)));
+    assert!(max_y.saturating_sub(min_y) >= 15, "grazing limb arc should span ~19 px, got {}..={}", min_y, max_y);
 }
