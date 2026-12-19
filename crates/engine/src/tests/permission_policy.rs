@@ -343,13 +343,13 @@ fn permission_policy_consent_binds_raw_params_and_default_targets() {
     let (scope, _) = assistant(127);
     let nested = Call::command(
         "layer.addUrl",
-        json!({"url":"https://example.invalid/clean.csv", "token":"RGSYNTH_direct",
-        "note":format!("message {}", json!({"script":format!("layer.addUrl {}", json!({"password":"RGSYNTH_nested","url":"https://example.invalid/x?token=RGSYNTH_url"}))}))}),
+        json!({"url":"https://example.invalid/clean.csv?token=RGSYNTH_direct",
+        "name":format!("message {}", json!({"script":format!("layer.addUrl {}", json!({"password":"RGSYNTH_nested","url":"https://example.invalid/x?token=RGSYNTH_url"}))}))}),
     );
     let shown = pending(&s, &scope, &nested);
     assert!(shown.review().what.contains("clean.csv"));
     assert!(!shown.review().what.contains("RGSYNTH_"));
-    let long = Call::command("layer.addUrl", json!({"url":"https://example.invalid/clean.csv","note":"safe".repeat(1500)}));
+    let long = Call::command("layer.addUrl", json!({"url":"https://example.invalid/clean.csv","name":"safe".repeat(1500)}));
     assert!(matches!(s.review(&scope, &long), Outcome::Refused(e) if e.contains("too long")));
 
     // A single-layer owner falls back to the active layer for a non-scalar selector.
@@ -1561,7 +1561,7 @@ fn permission_policy_effects_follow_saved_locator_streamed_and_time_sources() {
             dates: vec![0., 1.],
             ..Default::default()
         });
-    assert!(matches!(s.review(&scope, &Call::command("time.step", json!({"direction":"next"}))), Outcome::NeedsApproval(_)));
+    assert!(matches!(s.review(&scope, &Call::command("time.step", json!({"by":1}))), Outcome::NeedsApproval(_)));
 }
 
 /// An approval of a layout command is of that layout: one removed and replaced by another with the
@@ -2916,6 +2916,7 @@ fn permission_policy_assistant_full_access_asks_about_unbound_file_operations() 
     let mut s = world();
     s.registry.commands.push(
         crate::CommandSpec::new("test.fileLeaves", "File leaves", "Test", |_, _| Ok(Value::Null))
+            .params(r#"{"path"?: path, "title"?: text}"#)
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view(),
     );
@@ -3918,4 +3919,69 @@ fn changing_the_postgis_connection_invalidates_an_approved_export() {
     let cleared_places = s.planned_child_places(&full, &connect_disconnect_export, 2).unwrap();
     assert!(cleared_places.contains(&json!({"postgis": null})), "{cleared_places:?}");
     assert!(!cleared_places.iter().any(|v| v.to_string().contains("dev.invalid")), "{cleared_places:?}");
+}
+
+/// A history's code written to a file (`path`) takes the file-write effect: at Ask an agent's call
+/// asks (a standalone server, which can't ask, refuses it), at Project folder a new .py in the
+/// project's folder runs and one elsewhere asks, and at Full access it runs anywhere. The file
+/// holds what the command answers; it is never a data or project file.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn permission_policy_history_code_written_to_a_file_follows_the_access_level() {
+    let (mut s, root) = saved_in_a_folder("history");
+    let project = root.join("project");
+    s.run("gp.run", &json!({"tool": "buffer", "params": {"input": "Cities", "distance": 100}})).unwrap();
+    let script = |path: &std::path::Path| Call::command("gp.historyScript", json!({ "path": path }));
+    let code = |path: &std::path::Path| Call::command("gp.historyCode", json!({"run": 0, "as": "cli", "path": path}));
+    // Without a path it reads only, at every level.
+    let ask = outside_agent(AssistantAccess::Ask);
+    assert!(matches!(s.review(&ask, &Call::command("gp.historyScript", json!({}))), Outcome::Allowed));
+    assert!(matches!(s.review(&ask, &Call::command("gp.historyScript", json!({"path": null}))), Outcome::Allowed));
+    // At Ask it asks; a standalone server, with no one to ask, refuses.
+    let inside = project.join("solution.py");
+    pending(&s, &ask, &script(&inside));
+    let standalone = Scope::agent(AgentAccess::Level(AssistantAccess::Ask), false, "stdio", None, Arc::new(Live(AtomicBool::new(true))));
+    assert!(s.run_scoped(standalone, &script(&inside)).is_err());
+    assert!(!inside.exists());
+    // Project folder: a new file in the folder runs, one outside it or already there asks.
+    let folder = outside_agent(AssistantAccess::ProjectFolder);
+    let outside = root.join("outside/solution.py");
+    let out = s.run_scoped(folder.clone(), &script(&inside)).unwrap();
+    let written = std::fs::read_to_string(&inside).unwrap();
+    assert_eq!(out["text"].as_str(), Some(written.as_str()));
+    assert_eq!(out["path"].as_str(), Some(inside.to_str().unwrap()));
+    assert!(written.contains("import rustgis") && written.contains("\"buffer\""), "{written}");
+    s.run_scoped(folder.clone(), &code(&project.join("run.sh"))).unwrap();
+    assert!(std::fs::read_to_string(project.join("run.sh")).unwrap().starts_with("rustgis-cli run --project "));
+    for call in [script(&inside), script(&outside), code(&outside)] {
+        pending(&s, &folder, &call);
+    }
+    // Full access writes anywhere.
+    let full = outside_agent(AssistantAccess::Full);
+    assert!(matches!(s.review(&full, &script(&outside)), Outcome::Allowed));
+    s.run_scoped(full.clone(), &script(&outside)).unwrap();
+    assert!(outside.is_file());
+    // Only code files: never over a project, data or a file with no extension, at any level.
+    for path in [project.join("atlas.rgis"), project.join("data.csv"), project.join("solution")] {
+        let before = std::fs::read(&path).ok();
+        for call in [script(&path), code(&path)] {
+            let e = s.run_scoped(full.clone(), &call).unwrap_err();
+            assert!(e.contains(".py, .sh or .txt"), "{e}");
+        }
+        assert_eq!(std::fs::read(&path).ok(), before, "{}", path.display());
+    }
+    // A .py that is a link to a project: the write would replace the project, so it is refused.
+    #[cfg(unix)]
+    {
+        let link = project.join("export.py");
+        std::os::unix::fs::symlink(project.join("atlas.rgis"), &link).unwrap();
+        let before = std::fs::read(project.join("atlas.rgis")).unwrap();
+        let e = s.run_scoped(full.clone(), &script(&link)).unwrap_err();
+        assert!(e.contains("atlas.rgis") && e.contains(".py, .sh or .txt"), "{e}");
+        assert_eq!(std::fs::read(project.join("atlas.rgis")).unwrap(), before);
+    }
+    for junk in [json!(""), json!(5), json!(["a.py"])] {
+        assert!(s.run("gp.historyScript", &json!({ "path": junk })).is_err(), "{junk}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
