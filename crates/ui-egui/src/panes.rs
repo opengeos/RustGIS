@@ -8188,6 +8188,9 @@ fn scan_numeric_chunk(column: &rustgis_engine::data::ColumnSnapshot, chunk: usiz
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
     column.for_each_in_chunk(chunk, |_, v| {
         if let Some(v) = v.as_f64().filter(|v| v.is_finite()) {
+            // Normalize -0.0 to +0.0 so min/max reduction across parallel chunks matches serial
+            // output bit for bit regardless of chunk completion order.
+            let v = if v == 0.0 { 0.0 } else { v };
             lo = lo.min(v);
             hi = hi.max(v);
         }
@@ -8252,8 +8255,11 @@ fn scan_numeric_range_with_threads(
                     .collect();
                 partials.push(run_worker());
                 for h in handles {
-                    if let Ok(part) = h.join() {
-                        partials.push(part);
+                    match h.join() {
+                        Ok(part) => partials.push(part),
+                        // A panicked worker took its chunks' range with it: end the scan as
+                        // incomplete rather than returning a silently too-narrow range.
+                        Err(_) => stopped.store(true, Ordering::Relaxed),
                     }
                 }
             });
@@ -15969,20 +15975,29 @@ mod install_completion_tests {
         extreme.push(None, vec![rustgis_engine::data::Value::Float(-1e308)]);
         extreme.push(None, vec![rustgis_engine::data::Value::Float(1e308)]);
         assert!(scan_numeric_range(&extreme.features.column_snapshot(0), None).is_none());
-        // Parallel chunk scan over >= SIZE_BY_PARALLEL_MIN_ROWS matches 1-thread output bit for bit.
+        // Parallel chunk scan over >= SIZE_BY_PARALLEL_MIN_ROWS matches 1-thread output bit for
+        // bit, including signed-zero normalization when -0.0 and +0.0 appear in different chunks.
         let mut big = rustgis_engine::data::Dataset::new(
             "Big",
             rustgis_engine::data::GeometryType::Point,
             vec![rustgis_engine::data::Field::new("v", rustgis_engine::data::FieldType::Double)],
         );
         for i in 0..(SIZE_BY_PARALLEL_MIN_ROWS + 500) {
-            big.push(None, vec![rustgis_engine::data::Value::Float((i as f64) * 0.5 - 100.0)]);
+            let v = match i {
+                0 => -0.0,
+                5000 => 0.0,
+                _ => (i as f64) * 0.5,
+            };
+            big.push(None, vec![rustgis_engine::data::Value::Float(v)]);
         }
         let big_snap = big.features.column_snapshot(0);
         let serial = scan_numeric_range_with_threads(&big_snap, None, 1);
         let parallel = scan_numeric_range_with_threads(&big_snap, None, 4);
-        assert_eq!(serial, parallel);
-        assert_eq!(serial, Some((-100.0, ((SIZE_BY_PARALLEL_MIN_ROWS + 499) as f64) * 0.5 - 100.0)));
+        assert_eq!(serial.map(|(a, b)| (a.to_bits(), b.to_bits())), parallel.map(|(a, b)| (a.to_bits(), b.to_bits())));
+        assert_eq!(
+            serial.map(|(a, b)| (a.to_bits(), b.to_bits())),
+            Some((0.0_f64.to_bits(), (((SIZE_BY_PARALLEL_MIN_ROWS + 499) as f64) * 0.5).to_bits()))
+        );
         assert!(scan_numeric_range_with_threads(&big_snap, Some(&cancel), 4).is_none());
         // A pending SizeByDraft drops a stale scan result if the layer's features changed.
         let stale_rows = app.session.map().layer(cities_id).unwrap().dataset.features.allocation_key();
