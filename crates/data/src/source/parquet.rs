@@ -898,15 +898,13 @@ impl FeatureSource for ParquetSource {
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
-        workspace_left: &dyn Fn() -> usize,
+        _workspace_left: &dyn Fn() -> usize,
         split: &super::split::SplitProgress,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         self.attribute();
-        Some(self.visit_rows(
-            None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: Some(workspace_left), visit, split: Some(split) },
-        ))
+        let rows = super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: Some(split) };
+        Some(self.visit_rows(None, rows))
     }
 
     fn visit_whole_rows(

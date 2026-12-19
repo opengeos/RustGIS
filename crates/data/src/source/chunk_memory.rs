@@ -126,6 +126,7 @@ pub(crate) enum ReadRows<'a> {
     Chunks(Chunker<'a>),
     Whole {
         check_workspace: &'a dyn Fn(usize) -> crate::Result<()>,
+        /// Only server walks use this to choose how to measure the WKB decode.
         #[cfg_attr(target_arch = "wasm32", allow(dead_code, reason = "only native server-row admission reads the budget"))]
         workspace_left: Option<&'a dyn Fn() -> usize>,
         visit: &'a mut dyn FnMut(Feature, usize) -> crate::Result<()>,

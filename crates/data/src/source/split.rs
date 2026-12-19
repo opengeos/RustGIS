@@ -95,8 +95,9 @@ pub fn layer_name(name: &str, kind: GeometryType) -> String {
 /// does is read again, and the layers all come from that one read, so from the same state of the
 /// source; a third read, as before, when the split doesn't fit. A database table
 /// ([`FeatureSource::splits_in_one_read`]) is read by type at once, so it is read once with or
-/// without collections, and again only when that read doesn't fit. Beside the dataset the split
-/// holds only the rows that go to the other types.
+/// without collections, and again only when that read doesn't fit. If the server couldn't stop
+/// the statement after a budget refusal, the refusal stands. Beside the dataset the split holds
+/// only the rows that go to the other types.
 pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
     if let Some(read) = src.materialize_collections()? {
         return Ok(read);
@@ -143,8 +144,10 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
     let Some(read) = super::read_whole_rows(src, builder, budget, too_large, Some(&progress)) else { return Ok(None) };
     let (mut batch, held) = match read {
         Err(DataError::Cancelled) => return Err(DataError::Cancelled),
-        // Retry even for the first mixed feature's extra cost, unless the statement already drained.
-        Err(_) if progress.split_refused() && !progress.stop_failed() => return Ok(None),
+        // If the stop failed, the statement already drained. Never repeat it for a budget refusal.
+        Err(_) if progress.stop_failed() && progress.budget_refused() => return Err(refusal()),
+        // Retry even for the first mixed feature's extra cost.
+        Err(_) if progress.split_refused() => return Ok(None),
         // Without copies held, the ordinary read holds as much and is refused too.
         Err(_) if progress.budget_refused() && first && progress.mixed() == 0 => return Err(refusal()),
         Err(_) if progress.budget_refused() => return Ok(None),
@@ -393,7 +396,7 @@ mod tests {
     #[derive(Clone, Copy)]
     enum FailureMode {
         DriverError,
-        SplitBudgetRefusedRedacted { stop_failed: bool },
+        SplitBudgetRefusedRedacted { mixed: usize, stop_failed: bool },
         SplitAllocFailed,
     }
 
@@ -449,16 +452,17 @@ mod tests {
         fn visit_every_kind(
             &self,
             check_workspace: &dyn Fn(usize) -> Result<()>,
-            workspace_left: &dyn Fn() -> usize,
+            _workspace_left: &dyn Fn() -> usize,
             split: &SplitProgress,
             _visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
         ) -> Option<Result<super::super::Batch>> {
             self.by_type.fetch_add(1, Relaxed);
             match self.mode {
                 FailureMode::DriverError => Some(Err(DataError::Format("t: the connection dropped".into()))),
-                FailureMode::SplitBudgetRefusedRedacted { stop_failed } => {
+                FailureMode::SplitBudgetRefusedRedacted { mixed, stop_failed } => {
                     // Simulate a budget refusal during split followed by driver credential redaction
                     // that completely alters the error text.
+                    split.add_mixed(mixed);
                     let _ = check_workspace(usize::MAX);
                     let err = DataError::Format("t: [redacted]".into());
                     split.note_split_refusal(&err);
@@ -478,12 +482,7 @@ mod tests {
                     let row = Feature { id: 1, geometry: Some(geometry), attrs: Vec::new() };
                     let mut failing_visit =
                         |_f: Feature, _d: usize| -> Result<()> { Err(DataError::Format("not enough memory to grow column".into())) };
-                    let mut sink = ReadRows::Whole {
-                        check_workspace,
-                        workspace_left: Some(workspace_left),
-                        visit: &mut failing_visit,
-                        split: Some(split),
-                    };
+                    let mut sink = ReadRows::Whole { check_workspace, workspace_left: None, visit: &mut failing_visit, split: Some(split) };
                     Some(push(&mut sink, row, part, Some(&body), 0).map(|_| super::super::Batch::default()))
                 }
             }
@@ -540,7 +539,7 @@ mod tests {
         assert_eq!(progress.mixed(), 0);
 
         let mut table = Failing::new(true);
-        table.mode = FailureMode::SplitBudgetRefusedRedacted { stop_failed: false };
+        table.mode = FailureMode::SplitBudgetRefusedRedacted { mixed: 0, stop_failed: false };
         let (ds, report) = materialize(&table).unwrap();
         assert_eq!(ds.features.len(), 1);
         assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
@@ -551,10 +550,27 @@ mod tests {
     #[test]
     fn a_failed_stop_on_the_first_split_refusal_does_not_repeat_the_query() {
         let mut table = Failing::new(true);
-        table.mode = FailureMode::SplitBudgetRefusedRedacted { stop_failed: true };
+        table.mode = FailureMode::SplitBudgetRefusedRedacted { mixed: 0, stop_failed: true };
         let error = materialize(&table).unwrap_err().to_string();
         assert!(error.contains("the whole-read budget"), "{error}");
         assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (0, 1));
+    }
+
+    /// Once a mixed feature has been counted, a retry still requires a successful stop.
+    #[test]
+    fn a_failed_stop_after_a_mixed_feature_does_not_repeat_the_query() {
+        let mut table = Failing::new(true);
+        table.mode = FailureMode::SplitBudgetRefusedRedacted { mixed: 1, stop_failed: true };
+        let result = materialize(&table);
+        assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (0, 1));
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("the whole-read budget"), "{error}");
+
+        let mut stopped = Failing::new(true);
+        stopped.mode = FailureMode::SplitBudgetRefusedRedacted { mixed: 1, stop_failed: false };
+        let (_, report) = materialize(&stopped).unwrap();
+        assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
+        assert_eq!((stopped.reads.load(Relaxed), stopped.by_type.load(Relaxed)), (1, 1));
     }
 
     /// A non-budget allocation failure while pushing a collection's other types is reported

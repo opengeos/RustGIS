@@ -1056,14 +1056,12 @@ impl FeatureSource for FgbSource {
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
-        workspace_left: &dyn Fn() -> usize,
+        _workspace_left: &dyn Fn() -> usize,
         split: &super::split::SplitProgress,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(self.visit_file(
-            None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: Some(workspace_left), visit, split: Some(split) },
-        ))
+        let rows = super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: Some(split) };
+        Some(self.visit_file(None, rows))
     }
 }
 

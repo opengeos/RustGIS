@@ -1163,7 +1163,7 @@ impl FeatureSource for GpkgSource {
     ) -> Option<Result<Batch>> {
         Some(self.visit_rows(
             None,
-            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: Some(workspace_left), visit, split: Some(split) },
+            super::chunk_memory::ReadRows::Whole { check_workspace, workspace_left: None, visit, split: Some(split) },
             Some(workspace_left),
             None,
         ))
