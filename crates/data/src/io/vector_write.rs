@@ -107,11 +107,34 @@ pub(crate) fn parquet(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<(Vec<u8>,
 }
 
 pub(crate) fn zipped_shapefile(ds: &Dataset, crs: Crs, limit: &Limit) -> Result<(Vec<u8>, usize)> {
-    let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, limit)?;
+    zipped_shapefile_inner(ds, crs, limit, None).map(|(bytes, left_out, _)| (bytes, left_out))
+}
+
+pub(crate) fn zipped_shapefile_noted(
+    ds: &Dataset,
+    crs: Crs,
+    limit: &Limit,
+    target: &str,
+) -> Result<(Vec<u8>, usize, Vec<crate::loss::Note>)> {
+    zipped_shapefile_inner(ds, crs, limit, Some(target))
+}
+
+fn zipped_shapefile_inner(
+    ds: &Dataset,
+    crs: Crs,
+    limit: &Limit,
+    loss_target: Option<&str>,
+) -> Result<(Vec<u8>, usize, Vec<crate::loss::Note>)> {
+    let mut losses = loss_target.map(|_| super::shapefile_encode::RowLosses::new(&ds.fields));
+    let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, limit, losses.as_mut())?;
     let base: String = ds.name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
     let base = if base.trim().is_empty() { "layer".to_string() } else { base };
     let entries: Vec<_> = parts.into_iter().map(|(ext, bytes)| (format!("{base}.{ext}"), bytes)).collect();
-    Ok((crate::zip::write_within(&entries, limit)?, left_out))
+    let notes = match (loss_target, losses) {
+        (Some(target), Some(losses)) => super::dbf_loss_notes(&ds.fields, &losses.dbf, target),
+        _ => Vec::new(),
+    };
+    Ok((crate::zip::write_within(&entries, limit)?, left_out, notes))
 }
 
 pub(crate) struct PathInput<'a> {
@@ -145,9 +168,10 @@ pub(crate) fn shapefile(input: PathInput<'_>) -> Result<PathWritten> {
     }
     #[cfg(target_arch = "wasm32")]
     {
-        save_shapefile(path, crs, &ds.fields, leaving_out, compare, |files| {
+        let mut losses = leaving_out.then(|| super::shapefile_encode::RowLosses::new(&ds.fields));
+        let mut written = save_shapefile(path, crs, &ds.fields, leaving_out, compare, |files| {
             crate::progress::begin(ds.features.len());
-            let (parts, left_out) = shapefile_parts_in(ds, crs)?;
+            let (parts, left_out, _) = shapefile_parts_within(ds, crs, None, &Limit::none(), losses.as_mut())?;
             let staged = parts
                 .into_iter()
                 .map(|(ext, bytes)| {
@@ -155,6 +179,11 @@ pub(crate) fn shapefile(input: PathInput<'_>) -> Result<PathWritten> {
                 })
                 .collect::<std::io::Result<Vec<_>>>()?;
             Ok((staged, left_out))
-        })
+        })?;
+        if let Some(losses) = losses {
+            let target = path.to_string_lossy();
+            written.notes.extend(super::dbf_loss_notes(&ds.fields, &losses.dbf, &target));
+        }
+        Ok(written)
     }
 }
