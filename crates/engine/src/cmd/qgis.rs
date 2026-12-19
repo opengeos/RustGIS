@@ -3194,8 +3194,7 @@ pub(crate) fn style_pictures_embedded_only(s: &Session) -> bool {
 
 /// Why a picture a style beside a file names by its file isn't read for a caller other than the
 /// user ([`style_pictures_embedded_only`]): it isn't one of the files its call lists.
-const NOT_LISTED: &str =
-    "whose image is a file, which isn't read for a call by the Assistant, an agent or a plugin (only images embedded in the style are)";
+const NOT_LISTED: &str = qgis::IMAGE_NOT_LISTED;
 
 /// Reads a style given as text with a file's contents (`"qgisStyleText"`, [`with_style_text`]) for
 /// the layer called `layer`: only images embedded in it (`base64:`) are read, within

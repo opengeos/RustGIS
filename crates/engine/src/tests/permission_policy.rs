@@ -4059,8 +4059,14 @@ fn permission_policy_full_access_reads_no_picture_file_a_style_beside_the_file_n
     assert!(matches!(s.review(&scope, &call), Outcome::Allowed));
     let agents = s.run_scoped(scope, &call).unwrap().to_string();
     assert!(agents.contains("sites.qml") && agents.contains(unread), "{agents}");
-    let users = s.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
-    assert!(users.contains("sites.qml") && !users.contains(unread), "{users}");
+    // The skip is a loss, under its code, in the answer and among the run's losses.
+    let code = rustgis_data::loss::LossCode::DroppedStylePicture;
+    assert!(agents.contains(code.spec().id), "{agents}");
+    assert!(s.losses_given().iter().any(|(given, _)| *given == code), "{:?}", s.losses_given());
+    let mut own = world();
+    let users = own.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
+    assert!(users.contains("sites.qml") && !users.contains(unread) && !users.contains(code.spec().id), "{users}");
+    assert!(!own.losses_given().iter().any(|(given, _)| *given == code), "{:?}", own.losses_given());
     // Approved at Ask, the add reads what was listed: the style is applied, its picture file isn't read.
     let ask = assistant(35693).0;
     let permit = pending(&s, &ask, &call).allow();
@@ -4077,12 +4083,16 @@ fn permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_nam
     if isolate_process_test("tests::permission_policy::permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_names") {
         return;
     }
+    // The session first, which sets the tests' own plugin folder; then one of this test's, removed
+    // however it ends, so nothing is written to a real one.
+    let mut s = world();
+    let store = TempFolder::new("unguarded-plugins");
+    rustgis_plugins::store::set_dir(Some(store.0.clone()));
+    let protected = rustgis_plugins::store::dir().unwrap();
     let generated = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated");
     let pictures = TempFolder::new("unguarded-pictures");
     let icon = pictures.0.join("icon.svg");
     std::fs::copy(generated.join("data/icon.svg"), &icon).unwrap();
-    let protected = rustgis_plugins::store::dir().unwrap();
-    std::fs::create_dir_all(&protected).unwrap();
     // The style names its picture by its full path, outside the plugin folder.
     let qml = std::fs::read_to_string(generated.join("qml/symbol-svg-marker-no-params.qml")).unwrap();
     std::fs::write(protected.join("sites.qml"), qml.replace("../data/icon.svg", &icon.display().to_string())).unwrap();
@@ -4090,7 +4100,6 @@ fn permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_nam
     let point =
         r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
     std::fs::write(&sites, point).unwrap();
-    let mut s = world();
     let scope = assistant(35694).0.with_access(AssistantAccess::Full);
     let call = Call::command("layer.addData", json!({"path": sites}));
     let permit = pending(&s, &scope, &call).allow();

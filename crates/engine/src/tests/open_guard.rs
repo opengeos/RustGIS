@@ -2279,3 +2279,39 @@ fn open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_
     s.run("map.repairTiles", &json!({"index": 0, "path": mine})).unwrap();
     assert_eq!(s.map().tiles[0].open_guard, Kept::default(), "repaired by the user to another archive");
 }
+
+/// At Ask, an add whose Shapefile part or QGIS style beside the file links into RustGIS's own
+/// folders asks as any add does, and once approved is refused as it opens that part, adding
+/// nothing: only the file the call names runs unguarded under the user's approval. A Shapefile
+/// whose parts are all ordinary files is added once approved.
+#[cfg(unix)]
+#[test]
+fn open_guard_refuses_a_protected_part_of_an_approved_add() {
+    if isolate_process_test("tests::open_guard::open_guard_refuses_a_protected_part_of_an_approved_add") {
+        return;
+    }
+    let mut s = world();
+    let swap = Swap::fresh("protected-part", "sites.geojson", GEOJSON.as_bytes());
+    let shp = swap.folder.join("cities.shp");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": shp})).unwrap();
+    let scope = assistant(AssistantAccess::Ask);
+    let add = |path: &Path| Call::command("layer.addData", json!({"path": path}));
+    let before = s.map().layers.len();
+    let Outcome::NeedsApproval(approved) = s.review(&scope, &add(&shp)) else { panic!("adding a Shapefile at Ask doesn't ask") };
+    s.run_permitted(scope.clone(), approved.allow(), &add(&shp)).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1);
+    // The Shapefile's .dbf, and the style beside the GeoJSON file, made links into the plugin folder.
+    let (dbf, qml) = (swap.folder.join("cities.dbf"), swap.folder.join("sites.qml"));
+    std::fs::copy(&dbf, swap.protected.join("cities.dbf")).unwrap();
+    std::fs::remove_file(&dbf).unwrap();
+    std::os::unix::fs::symlink(swap.protected.join("cities.dbf"), &dbf).unwrap();
+    std::fs::write(swap.protected.join("sites.qml"), "<qgis/>").unwrap();
+    std::os::unix::fs::symlink(swap.protected.join("sites.qml"), &qml).unwrap();
+    for (path, part) in [(&shp, &dbf), (&swap.file, &qml)] {
+        let before = s.map().layers.len();
+        let Outcome::NeedsApproval(approved) = s.review(&scope, &add(path)) else { panic!("{} doesn't ask", path.display()) };
+        let error = s.run_permitted(scope.clone(), approved.allow(), &add(path)).unwrap_err();
+        assert!(error.contains(&format!("{} is in, or links into", part.display())), "{error}");
+        assert_eq!(s.map().layers.len(), before, "{}", path.display());
+    }
+}

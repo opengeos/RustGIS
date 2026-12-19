@@ -29,7 +29,11 @@ impl DecisionContext {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let held = super::protected_files::held_place(_node, &self.protected_roots);
-            let passed = matches!(held, Held::No | Held::Unlisted(_));
+            // Only the file the call names may be in a protected root under the user's approval:
+            // one found with it (a Shapefile's part, the style beside it) keeps the guard, which
+            // refuses it as it is opened, as it did when those parts weren't listed.
+            let passed =
+                matches!(held, Held::No | Held::Unlisted(_) | Held::Protected { with: true, .. } | Held::Unresolved { with: true, .. });
             self.seen.borrow_mut().push((super::protected_files::bound(_node), passed));
             held
         }
@@ -52,7 +56,9 @@ impl DecisionContext {
 /// not a second look, so a file swapped after it is still guarded. A step the user approved while
 /// that was so keeps the guard its review fixed (`approved`, [`Node::guard_opens`]), with the
 /// roots as they are now when they can be listed. `None` when the decision didn't check them, or
-/// found one in a root (which only the user's approval runs) or couldn't resolve one.
+/// found the file the call names in a root (which only the user's approval runs) or couldn't
+/// resolve it; a file found with it there keeps the guard, so an approved run refuses that file
+/// as it opens it.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_guard(
     context: &DecisionContext,
