@@ -1726,10 +1726,15 @@ fn point_offset(
     let parse = |v: &str| v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).unwrap_or(0.0);
     let (x, y) = prop(p, "offset").and_then(|o| o.split_once(',')).map_or((0.0, 0.0), |(x, y)| (parse(x), parse(y)));
     let unit = prop(p, "offset_unit").or(prop(p, SYMBOL_UNIT));
+    // As far as a mark may be put: along (x) as a marker line's offset, across (y) as a stroke's.
+    let mut within = |v: f64, most: f32| {
+        let pt = super::in_points(v, unit, reference, layer, report);
+        if pt.is_finite() { (pt as f32).clamp(-most, most) } else { 0.0 }
+    };
     let (mut x, mut y) = if x == 0.0 && y == 0.0 {
         (0.0, 0.0)
     } else {
-        (signed_points(x, unit, reference, layer, report), signed_points(y, unit, reference, layer, report))
+        (within(x, crate::symbology::MAX_MARKER_INTERVAL), within(y, crate::symbology::MAX_STROKE_OFFSET))
     };
     match prop(p, "horizontal_anchor_point").map(str::trim) {
         Some("0") => x += width / 2.0,

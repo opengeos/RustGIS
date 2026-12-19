@@ -1190,7 +1190,7 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
     style.outlines.extend(other_outline.filter(|_| style.other_values && !other_off));
     style.line_strokes = Some(Vec::new());
     style.fill_layers = Some(Vec::new());
-    style.renderer = Some(Renderer::Unique {
+    let mut unique = Renderer::Unique {
         field,
         classes,
         other,
@@ -1205,7 +1205,15 @@ fn categorized(r: Node, layer: &str, style: &mut Style, report: &mut Report, sym
         keep_order: false,
         off,
         other_off,
-    });
+    };
+    // The categories' order is the legend's in QGIS: kept where RustGIS's own sort differs.
+    let sorted = unique.class_order();
+    if sorted.iter().enumerate().any(|(i, k)| i != *k)
+        && let Renderer::Unique { keep_order, .. } = &mut unique
+    {
+        *keep_order = true;
+    }
+    style.renderer = Some(unique);
     // Its boolean categories, matched to the layer's field or the expression's value where the
     // layer is added (each value once).
     let mut seen = std::collections::BTreeSet::new();

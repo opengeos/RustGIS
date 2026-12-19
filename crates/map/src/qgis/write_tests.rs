@@ -3,7 +3,7 @@
 use super::*;
 use crate::Symbol;
 use crate::fills::{FillLayer, FillPattern};
-use crate::symbology::{Dash, Glyph, LineCap, LineJoin, LineStroke, Marker};
+use crate::symbology::{Dash, Glyph, LineCap, LineJoin, LineStroke, MIN_MARKER_SIZE, Marker};
 use rustgis_data::GeometryType;
 use rustgis_data::loss::LossCode;
 
@@ -321,10 +321,11 @@ fn every_setting_left_out_or_approximated_is_said() {
     });
     let written = write_style(&c).unwrap();
     assert!(
-        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("font characters")),
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("written as A")),
         "{:?}",
         codes(&written)
     );
+    assert!(written.text.contains("<Option name=\"chr\" type=\"QString\" value=\"A\"/>"), "{}", written.text);
     // A clean layer says nothing.
     assert!(write_style(&layer(GeometryType::Point)).unwrap().notes.is_empty());
 
@@ -463,6 +464,91 @@ fn points_stacked_marks_read_back_as_written() {
     let written = write_style(&l).unwrap();
     assert!(written.text.contains("<category value=\"a\" label=\"a\" symbol=\"0\" render=\"true\""), "{}", written.text);
     assert!(written.text.contains("<category value=\"\""), "the rest, drawn by its marks: {}", written.text);
+}
+
+/// The classes are written in the legend's order: sorted as RustGIS sorts them, or as set by
+/// hand, which Import QGIS Style keeps (as QGIS lists its categories as written).
+#[test]
+fn the_class_order_reads_back_as_written() {
+    let a = Symbol::default_for(GeometryType::Point, 0);
+    let unique = |values: &[&str], keep_order: bool| Renderer::Unique {
+        field: "k".into(),
+        classes: values.iter().map(|v| (v.to_string(), a)).collect(),
+        other: a,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order,
+        off: Default::default(),
+        other_off: false,
+    };
+    let listed = |r: &Renderer| -> Vec<String> {
+        let Renderer::Unique { classes, .. } = r else { panic!("{r:?}") };
+        r.class_order().into_iter().map(|i| classes[i].0.clone()).collect()
+    };
+    let mut l = layer(GeometryType::Point);
+    for keep in [true, false] {
+        l.renderer = unique(&["High", "Medium", "Low"], keep);
+        let (back, _) = round_trip(&l);
+        assert_eq!(listed(&back.renderer), listed(&l.renderer), "keep_order {keep}");
+    }
+}
+
+/// Marks of no ink draw nothing, so a class switched off of such marks is written switched off;
+/// a marker smaller than a point is written at a point, as RustGIS draws it; a mark far along
+/// reads back where it was.
+#[test]
+fn marks_are_written_as_drawn() {
+    use crate::symbology::{LineMark, LineMarkers};
+    let mut l = layer(GeometryType::Point);
+    let none = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..Symbol::default_for(GeometryType::Point, 0) };
+    let mark = |color: Rgba, size: f32, along: f32| LineStroke {
+        color: Some(color),
+        markers: Some(LineMarkers {
+            mark: LineMark::Marker(Marker::Circle),
+            size,
+            offset_along: along,
+            outline: None,
+            ..LineMarkers::default()
+        }),
+        ..LineStroke::default()
+    };
+    l.line_strokes = vec![mark(Rgba::TRANSPARENT, 8.0, 0.0)];
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), none)],
+        other: none,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: ["a".to_string()].into(),
+        other_off: false,
+    };
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("render=\"false\""), "{}", written.text);
+
+    let mut p = layer(GeometryType::Point);
+    p.renderer = Renderer::Single(Symbol { size: 0.25, ..Symbol::default_for(GeometryType::Point, 0) });
+    let (back, _) = round_trip(&p);
+    let Renderer::Single(s) = &back.renderer else { panic!("{:?}", back.renderer) };
+    assert!(close(s.size, MIN_MARKER_SIZE), "{s:?}");
+
+    p.line_strokes = vec![mark(Rgba::rgb(200, 0, 0), 6.0, 2000.0), mark(Rgba::rgb(0, 0, 200), 0.0, 0.0)];
+    let (back, _) = round_trip(&p);
+    let along: Vec<f32> = back.line_strokes.iter().filter_map(|st| st.markers.map(|m| m.offset_along)).collect();
+    let sizes: Vec<f32> = back.line_strokes.iter().filter_map(|st| st.markers.map(|m| m.size)).collect();
+    assert!(close(along[0], 2000.0) && close(sizes[1], MIN_MARKER_SIZE), "{along:?} {sizes:?}");
 }
 
 /// A size by field is kept, unused, on a point layer of a single symbol: nothing is lost, nothing

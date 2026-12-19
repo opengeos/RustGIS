@@ -14,7 +14,7 @@ use rustgis_data::loss::{LossCode, Note, Notes};
 use super::QGIS_SCALE;
 use crate::effects::Blend;
 use crate::fills::{FillLayer, FillPattern};
-use crate::symbology::{LineCap, LineJoin, LineMark, LineStroke, Marker, OTHER_VALUES, range_label};
+use crate::symbology::{LineCap, LineJoin, LineMark, LineStroke, MIN_MARKER_SIZE, Marker, OTHER_VALUES, range_label};
 use crate::{Layer, Renderer, Rgba, Symbol};
 
 /// The QGIS version a written style says it is from: one every QGIS since 3.40 reads.
@@ -226,8 +226,10 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
             open(out, "categorizedSymbol", Some(&attr));
             out.push_str("    <categories>\n");
             // A value listed twice draws with its first class, as QGIS's first category of it does.
+            // In the legend's order (QGIS lists the categories as written): sorted, or as set by
+            // hand (`keep_order`); the sort is stable, so a value's first class stays first.
             let mut seen = std::collections::BTreeSet::new();
-            for (value, s) in classes {
+            for (value, s) in layer.renderer.class_order().into_iter().filter_map(|i| classes.get(i)) {
                 if !seen.insert(value.as_str()) {
                     continue;
                 }
@@ -321,10 +323,22 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
 fn draws(g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer]) -> bool {
     match g {
         // A point's marks are drawn in place of its marker.
-        GeometryType::Point if !strokes.is_empty() => strokes.iter().any(|st| st.markers.is_some()),
+        GeometryType::Point if !strokes.is_empty() => strokes.iter().any(|st| mark_draws(s, st)),
         GeometryType::Polyline => s.draws(g) || !strokes.is_empty(),
         GeometryType::Polygon => s.draws(g) || !fills.is_empty(),
         _ => s.draws(g),
+    }
+}
+
+/// Whether a point's mark `st` (of symbol `s`) puts ink down, as `point_marks` draws it: its
+/// fill (the stroke's colour, else the symbol's), or its outline; a hash mark, its line.
+fn mark_draws(s: &Symbol, st: &LineStroke) -> bool {
+    let Some(m) = st.markers else { return false };
+    let fill = st.color.unwrap_or(s.fill);
+    let width = st.width.unwrap_or(s.stroke_width);
+    match m.mark {
+        LineMark::Hash => fill.a() > 0 && width > 0.0,
+        LineMark::Marker(_) => fill.a() > 0 || m.outline.is_some_and(|c| c.a() > 0 && width > 0.0),
     }
 }
 
@@ -385,8 +399,9 @@ fn symbol_xml(kind: &str, layers: &[SymbolLayer], indent: usize) -> String {
 /// the marker, as RustGIS draws them. Marks with no marker draw nothing (written as a marker of no
 /// ink, as RustGIS draws such a point); hash marks are said.
 fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said) -> Vec<SymbolLayer> {
+    // RustGIS draws a marker no smaller than a point.
     if marks.is_empty() {
-        return vec![marker_layer(s, said)];
+        return vec![marker_layer(&Symbol { size: s.size.max(MIN_MARKER_SIZE), ..*s }, said)];
     }
     let mut out = Vec::new();
     for (i, st) in marks.iter().enumerate() {
@@ -401,7 +416,7 @@ fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said
             fill: st.color.unwrap_or(s.fill),
             stroke: outline.unwrap_or(Rgba::TRANSPARENT),
             stroke_width: if outline.is_some() { width } else { 0.0 },
-            size: m.size.max(0.0),
+            size: m.size.max(MIN_MARKER_SIZE),
             marker: shape,
         };
         let mut l = marker_layer(&mark, said);
@@ -439,8 +454,14 @@ fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
     ];
     let class = match s.marker {
         Marker::Char(glyph) => {
-            say_control(&glyph.ch.to_string(), said);
-            props.push(("chr", glyph.ch.to_string()));
+            // One XML can't hold is read back as `A` (an empty character): written so.
+            let ch = if xml_char(glyph.ch) {
+                glyph.ch.to_string()
+            } else {
+                said.approximated("font markers' characters XML can't hold, written as A");
+                "A".to_string()
+            };
+            props.push(("chr", ch));
             say_control(glyph.font.as_str(), said);
             props.push(("font", glyph.font.as_str().to_string()));
             "FontMarker"
