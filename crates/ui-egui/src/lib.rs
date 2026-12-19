@@ -2397,6 +2397,32 @@ fn sync_state_said(app: &mut RustGisApp, landed: Landed) {
     app.session.notify(text, false);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn label_report_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    let layers = v.get("layers").and_then(Value::as_array);
+    let (mut placed, mut unplaced, mut moved) = (0u64, 0u64, 0u64);
+    for entry in layers.into_iter().flatten() {
+        placed = placed.saturating_add(entry.get("placed").and_then(Value::as_u64).unwrap_or(0));
+        unplaced = unplaced.saturating_add(entry.get("unplaced").and_then(Value::as_u64).unwrap_or(0));
+        moved = moved.saturating_add(entry.get("moved").and_then(Value::as_u64).unwrap_or(0));
+    }
+    let text = if placed == 0 && unplaced == 0 {
+        tl!("Label Report: no labels placed or unplaced").to_string()
+    } else if moved > 0 {
+        i18n::fmt(
+            "Label Report: {placed} placed ({moved} moved), {unplaced} unplaced",
+            &[("placed", &placed.to_string()), ("moved", &moved.to_string()), ("unplaced", &unplaced.to_string())],
+        )
+    } else {
+        i18n::fmt(
+            "Label Report: {placed} placed, {unplaced} unplaced",
+            &[("placed", &placed.to_string()), ("unplaced", &unplaced.to_string())],
+        )
+    };
+    app.session.notify(text, false);
+}
+
 impl RustGisApp {
     /// The layer to export: `layer` (an id or name, as commands take it; the dialog's is checked
     /// against its `instance`, so a reused id isn't taken for it), else the active layer.
@@ -5341,10 +5367,27 @@ impl RustGisApp {
             if id == "map.exportBlock" {
                 return self.dispatch_background_start("map.exportBlock", params, exportjob::start);
             }
-            // Table exports, field packages and STAC downloads can all work on large inputs; an
-            // animation draws up to 3,000 frames (#4600).
-            if let Some(command) =
-                ["share.exportTable", "offline.package", "stac.download", "animation.export"].into_iter().find(|c| *c == id)
+            // Table exports, field packages, Share As / Manage shares and STAC downloads can all
+            // work on large inputs; an animation draws up to 3,000 frames (#4600, #2922).
+            if let Some(command) = [
+                "share.exportTable",
+                "offline.package",
+                "stac.download",
+                "animation.export",
+                "share.webMap",
+                "share.webLayer",
+                "share.locator",
+                "share.geodataService",
+                "share.webScene",
+                "share.linkChart",
+                "share.saveWebMap",
+                "share.replaceWebLayer",
+                "share.saveWebScene",
+                "share.saveWebLinkChart",
+                "share.upload",
+            ]
+            .into_iter()
+            .find(|c| *c == id)
             {
                 return self.dispatch_background_start(command, params, exportjob::start);
             }
@@ -5363,6 +5406,11 @@ impl RustGisApp {
             // features are already in memory (#4601).
             if id == "labels.convert" {
                 return readjob::run(self, "labels.convert", params);
+            }
+            // Counting placed/unplaced labels draws a frame of vector layers (#4950).
+            if id == "labels.report" {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run_then(self, "labels.report", params, Some(label_report_said));
             }
         }
         // While a project is read to open, the one it replaces doesn't change: what changed would
@@ -7574,42 +7622,54 @@ impl RustGisApp {
             }
             // Record Task: starts recording, or stops and makes the task (named `name`, else
             // "Recorded Task"). Says whether it is recording and how many steps it has.
-            "ui.taskRecord" => match self.ws.recording.take() {
-                None => {
-                    self.ws.recording = Some(Vec::new());
-                    self.ws.recording_full = false;
-                    self.ws.recording_undo_said = false;
-                    self.ws.recording_shared_said.clear();
-                    self.ws.recording_key_said = false;
-                    self.ws.recording_paste_said = false;
-                    self.ws.record_name.clear();
-                    return Ok(json!({"recording": true, "steps": 0}));
+            "ui.taskRecord" => {
+                #[cfg(not(target_arch = "wasm32"))]
+                if self.ws.recording.is_some()
+                    && let Some(tool) = crate::exportjob::recorded_running_name(self)
+                {
+                    return Err(crate::i18n::fmt(
+                        "{tool} is still running: wait for it, or cancel it, before stopping recording.",
+                        &[("tool", tl_raw!(tool))],
+                    ));
                 }
-                Some(steps) if steps.is_empty() => {
-                    self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
-                    return Ok(json!({"recording": false, "steps": 0}));
-                }
-                Some(steps) => {
-                    let name = p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Recorded Task");
-                    let n = steps.len();
-                    let r = match self.session.run("task.new", &json!({"name": name, "steps": &steps})) {
-                        Ok(r) => r,
-                        Err(e) => {
-                            // The exercise stays recorded: stopping again tries again.
-                            self.ws.recording = Some(steps);
-                            return Err(e);
-                        }
-                    };
-                    if let Some(task) = r.get("task").and_then(Value::as_str) {
-                        self.ws.task = task.to_string();
-                        self.ws.task_step = 0;
-                        self.ws.task_edit = None;
-                        self.ws.task_editing = true;
+                match self.ws.recording.take() {
+                    None => {
+                        self.ws.recording = Some(Vec::new());
+                        self.ws.recording_full = false;
+                        self.ws.recording_undo_said = false;
+                        self.ws.recording_shared_said.clear();
+                        self.ws.recording_key_said = false;
+                        self.ws.recording_paste_said = false;
+                        self.ws.record_name.clear();
+                        return Ok(json!({"recording": true, "steps": 0}));
                     }
-                    self.ui.open_right(RightPane::Tasks);
-                    return Ok(json!({"recording": false, "steps": n, "task": r.get("task")}));
+                    Some(steps) if steps.is_empty() => {
+                        self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
+                        return Ok(json!({"recording": false, "steps": 0}));
+                    }
+                    Some(steps) => {
+                        let name =
+                            p.get("name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Recorded Task");
+                        let n = steps.len();
+                        let r = match self.session.run("task.new", &json!({"name": name, "steps": &steps})) {
+                            Ok(r) => r,
+                            Err(e) => {
+                                // The exercise stays recorded: stopping again tries again.
+                                self.ws.recording = Some(steps);
+                                return Err(e);
+                            }
+                        };
+                        if let Some(task) = r.get("task").and_then(Value::as_str) {
+                            self.ws.task = task.to_string();
+                            self.ws.task_step = 0;
+                            self.ws.task_edit = None;
+                            self.ws.task_editing = true;
+                        }
+                        self.ui.open_right(RightPane::Tasks);
+                        return Ok(json!({"recording": false, "steps": n, "task": r.get("task")}));
+                    }
                 }
-            },
+            }
             "ui.pane.jobs" => toggle_right(&mut self.ui, RightPane::Jobs),
             "ui.pane.profile" => toggle_right(&mut self.ui, RightPane::Profile),
             "ui.pane.timeSeries" => toggle_right(&mut self.ui, RightPane::TimeSeries),

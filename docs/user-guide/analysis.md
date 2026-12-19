@@ -381,7 +381,8 @@ A parameter the tool doesn't have is said, not dropped without a word, since the
 its default: `"unit": "Miles"` for `units` gives *Buffer ignores 'unit' (it reads input, distance,
 units, dissolve, output)*, and the buffers are in kilometers. `gp.run`, a model's steps and
 `gp.batch` all say so, and `model.validate` lists it under `warnings`, which don't keep the model
-from running.
+from running. A run the AI Assistant or an MCP agent asks for is refused instead, with the tool's
+parameters, so it changes nothing ([MCP](../mcp.md)).
 Buffer and Select Layer By Location accept **Kilometers**, **Meters**, **Miles** and **Feet**. Feet are international feet
 (exactly 0.3048 metres): a 500-foot notification radius is 152.4 metres on the ground.
 
@@ -398,7 +399,8 @@ saved as, so save it there first; and a project changed since it was saved needs
 or the script opens it without those changes (a layer added since, say). What gives access is
 taken out of the code: addresses lose their keys, tokens and passwords, a connection its
 password, a pasted private key goes, and a parameter named as a password, key, secret or token
-is left empty (`gp.historyCode` and `gp.historyScript` do the same from a script). A secret
+is left empty (`gp.historyCode` and `gp.historyScript` do the same from a script, and with a
+`path` also write the code to a `.py`, `.sh` or `.txt` file, replacing one that is there). A secret
 written some other way (a token typed into a SQL query, say) can still be there: read the code
 before sharing it. A point buffered where the
 map was clicked is copied as the command that buffered it, with the point.
@@ -1045,12 +1047,19 @@ feature of the clip, erase, overlay, update or split layer with no polygon, and 
 without geometry, a point or line in the polygon layer (as Minimum Bounding Geometry's flat hulls
 are), an empty polygon, or one with a coordinate that isn't a number. Clip also leaves out a mask
 whose polygons, unioned, have no area, and the others a feature of several parts that, unioned, come
-to nothing (Update writes it as it is), saying how many. An input polygon with a coordinate that
-isn't a number is left out by Clip, Intersect and Split and kept uncut by the others, and a line is
-broken at one; each is said, with how many. Clip also says how many input features it leaves out
-for having no geometry, or an empty one. When none of the features of that layer is left, Clip,
-Intersect and Split, whose result would be empty, stop with an error. In all of them, a feature
-selected twice in that layer is used once.
+to nothing (Update writes it as it is), saying how many. Union, Symmetrical Difference and Update
+can write rows of the overlay or update layer's own: Update writes every usable feature, and Union
+and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to
+input rows). A feature left out there for having no polygon or no area therefore has attributes that
+appear nowhere in the output, so the notice is `dropped.feature`. Clip, Erase, Split, Intersect and
+Identity never write a row of the overlay or mask layer's own. Such a feature only cuts or adds
+attributes where it overlaps the input, and one with no polygon or no area gives them nothing to cut
+or join, so their output is the same and the notice is plain.
+An input polygon with a coordinate that isn't a number is left out by Clip, Intersect and Split and
+kept uncut by the others, and a line is broken at one; each is said, with how many. Clip also says
+how many input features it leaves out for having no geometry, or an empty one. When none of the
+features of that layer is left, Clip, Intersect and Split, whose result would be empty, stop with an
+error. In all of them, a feature selected twice in that layer is used once.
 
 **Near** (`near`) copies `input` and adds, for each feature, the nearest feature of `near`: its OID
 as the attribute table shows it (`near_fid`), the distance to it (`near_dist`, in `units`,
@@ -1903,8 +1912,15 @@ Weights, takes its JSON array (`[[1, 3], [0.333, 1]]`). Follow the parameter's h
 needs different list syntax, and check the tool's own help for what a weight field left blank means.
 
 - Raster inputs are passed as their own files; vector layers (or their selection) are written in
-  the first raster input's coordinate system, or, with no raster input, the UTM zone around the
-  data. The latter uses metres; data spanning more than 40° of longitude stays in degrees. Tools
+  the first raster input's coordinate system. With no raster input, layers that are all held in
+  one projected system with an EPSG code (other than Web Mercator) whose datum has no shift from
+  WGS 84 where the data are (NAD83 and ETRS89 systems, not ED50 or NAD27 ones), such as layers read
+  from files in EPSG:5070 or made by **Reproject Vector**, are written in that system, as they are
+  held. The run's messages name it, give its unit when it isn't the metre (a tool reads the
+  distances it is given in that unit: a buffer of 100 in a system in US survey feet is 100 ft), and
+  say how far its scale strays over the data when lengths measured on the plane would be more than
+  0.5% off; such a run isn't refused. Other layers are written in the UTM zone around the data. The
+  zone uses metres; data spanning more than 40° of longitude stays in degrees. Tools
   that read longitude/latitude (Calculate UTM Zone, Calculate Grid Convergence Angle, Geodetic
   Densify, and Add Geometry Attributes measuring geodesically) get the layers in WGS 84
   longitude/latitude instead, the system they read a file in, and the rest of this item doesn't
