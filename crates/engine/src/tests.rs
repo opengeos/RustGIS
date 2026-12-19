@@ -4419,6 +4419,22 @@ fn shaded_relief_keeps_its_tones() {
     assert!(reopened.notices.iter().all(|n| !n.text.contains("tones were set")), "{:?}", reopened.notices);
     // A panel edit, which sends the layer's ramp, is then taken.
     relief(&mut s, json!({"azimuth": 200, "ramp": "Terrain"})).unwrap();
+    // A control that turns a ramp or a light color on sends `"tones": null` with it: the tones go,
+    // and that is said; clearing them alone says nothing.
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"sunColor": "#FFFBF3", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null})).unwrap();
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null, "ramp": null})).unwrap();
     // Given to another renderer they are passed over, and that is said; null says nothing.
     let mark = s.notices.len();
     s.run("raster.symbology", &json!({"type": "stretch", "tones": {"flat": "#CCCCCC"}})).unwrap();
@@ -5102,6 +5118,14 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     s.run("raster.saveReliefPreset", &json!({"remove": "Fiftieth"})).unwrap();
     s.relief_presets_unread = held;
     s.run("raster.saveReliefPreset", &json!({"save": "p3"})).unwrap();
+    // A preset holding a tone this version can't read (not text) isn't saved over; one with a
+    // color is.
+    s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": false}}));
+    let e = s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap_err();
+    assert!(e.contains("tones.flat"), "{e}");
+    s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": "#E8E0D0"}}));
+    s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"remove": "Tonal"})).unwrap();
     // A refused save after a removal in the same call changes neither.
     let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     assert!(s.run("raster.saveReliefPreset", &json!({"remove": "p0", "save": "Alpine"})).is_err(), "a built-in name");

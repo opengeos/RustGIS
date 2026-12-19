@@ -2525,6 +2525,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     // Hand-set class labels and colours dropped as the classes, the ramp or the renderer change.
     let mut dropped = 0usize;
     let mut ramp_replaced = false;
+    let mut tones_removed = false;
     with(s, p, |rl, r| {
         let cur_band = rl.style.renderer.bands().first().copied().unwrap_or(0);
         let bi = bnd.unwrap_or(cur_band).min(r.band_count().saturating_sub(1));
@@ -2699,6 +2700,10 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                 {
                     ramp_replaced = true;
                 }
+                // A ramp or a light color given with `"tones": null` takes the layer's tones: said.
+                if tones.is_none() && cur_tones.is_some() && (ramp.is_some() || sun.is_some() || shade.is_some()) {
+                    tones_removed = true;
+                }
                 if tones.is_some() {
                     if p.get("ramp").is_some_and(|v| !v.is_null()) {
                         return Err(
@@ -2790,6 +2795,9 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     say_dropped_class_style(s, &layer, dropped);
     if ramp_replaced {
         s.notify(format!("{layer}: its Shaded Relief's color ramp was replaced by tones"), false);
+    }
+    if tones_removed {
+        s.notify(format!("{layer}: its Shaded Relief's tones were removed, as a color ramp or a light color colors the relief"), false);
     }
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.
     if method == ClassMethod::Manual
