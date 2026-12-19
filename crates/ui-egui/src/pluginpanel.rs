@@ -126,8 +126,9 @@ pub(crate) fn open_if_asked(app: &mut RustGisApp, id: &str, answer: &Result<Valu
     }
 }
 
-/// Plugin command `id` answered once what it waited for from the web came in: an answer asking
-/// for its panel opens nothing then (the run may not be the user's), and says so.
+/// Plugin command `id` answered once what it waited for from the web came in, whoever ran it: an
+/// answer asking for its panel opens nothing then (the run may not be the user's), and says so
+/// unless that panel is in view already.
 pub(crate) fn not_opened_after_waiting(app: &mut RustGisApp, id: &str, answer: &Result<Value, String>) {
     let Ok(answer) = answer else { return };
     if !answer.get("panel").is_some_and(rustgis_engine::plugins::panel::asks_to_open) {
@@ -135,9 +136,13 @@ pub(crate) fn not_opened_after_waiting(app: &mut RustGisApp, id: &str, answer: &
     }
     // A plugin without a panel has none to open: its panel answers are not taken.
     let Some(command) = rustgis_engine::plugins::command(id).filter(|c| c.plugin.manifest.panel.is_some()) else { return };
-    let name = command.plugin.manifest.name.clone();
+    let plugin = &command.plugin.manifest;
+    if app.ui.right == Some(RightPane::Plugin) && app.ui.plugin_panel.plugin.as_deref() == Some(plugin.id.as_str()) {
+        return;
+    }
+    let name = plugin.name.clone();
     let text = crate::i18n::fmt(
-        "{plugin} asked to open its panel after waiting for the web, which doesn't open it: open it from its ribbon button.",
+        "{plugin} asked to show its panel, but a panel opens only for a command that answers at once, not after waiting for the web: open it from its ribbon button.",
         &[("plugin", &name)],
     );
     app.session.notify(text, false);
@@ -1583,10 +1588,17 @@ mod tests {
         let asked = said(&mut app, Ok(json!({"panel": {"open": true}})));
         assert_eq!(
             asked,
-            ["Test ui-waited asked to open its panel after waiting for the web, which doesn't open it: open it from its ribbon button."]
+            [
+                "Test ui-waited asked to show its panel, but a panel opens only for a command that answers at once, not after waiting for the web: open it from its ribbon button."
+            ]
         );
         assert_ne!(app.ui.right, Some(RightPane::Plugin), "nothing opened");
         assert!(said(&mut app, Ok(json!({"panel": {"open": false}}))).is_empty());
+        // Its panel in view already: nothing to say.
+        app.ui.plugin_panel = State { plugin: Some(id.to_string()), ..State::default() };
+        app.ui.open_right(RightPane::Plugin);
+        assert!(said(&mut app, Ok(json!({"panel": {"open": true}}))).is_empty(), "in view");
+        app.ui.close_right(RightPane::Plugin);
         assert!(said(&mut app, Ok(json!({"layer": "Made"}))).is_empty());
         assert!(said(&mut app, Err("nope".into())).is_empty());
         // A plugin without a panel has none to open, and is told nothing about one.

@@ -701,17 +701,16 @@ mod tests {
         assert_eq!(first["pending"], true, "{first}");
         // Taken before a frame would: it would start the download.
         let taken = h.state_mut().session.take_url_requests();
-        assert_eq!(taken.len(), 1);
-        let download = h.state_mut().session.download_started_for(&taken[0]).unwrap();
+        let [request] = taken.as_slice() else { panic!("one download asked for: {}", taken.len()) };
+        let download = h.state_mut().session.download_started_for(request).unwrap();
         h.step();
         let mark = h.state().session.notice_mark();
-        let landed = crate::serviceui::Landed { id: download, url: url.into(), params: taken[0].params().clone(), origin: None };
+        let landed = crate::serviceui::Landed { id: download, url: url.into(), params: request.params().clone(), origin: None };
         h.state_mut().add_landed(landed, b"name,lon,lat\nA,10,50\n".to_vec());
         h.step();
         assert!(!h.state().session.plugin_retries_waiting(), "it ran again");
         let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        let text =
-            "Test ui-again-open asked to open its panel after waiting for the web, which doesn't open it: open it from its ribbon button.";
+        let text = "Test ui-again-open asked to show its panel, but a panel opens only for a command that answers at once, not after waiting for the web: open it from its ribbon button.";
         assert_eq!(said.iter().filter(|t| t.as_str() == text).count(), 1, "{said:?}");
         assert_ne!(h.state().ui.right, Some(crate::RightPane::Plugin), "nothing opened");
         plugins::unload(id);

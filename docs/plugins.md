@@ -599,15 +599,16 @@ Any command can answer the panel's new state, beside the rest of its answer:
   ids and field names are also ignored and reported. Unknown panel-answer keys are reported too;
   echoed `changed` request metadata is accepted.
 - `"open": true` asks for the panel to be shown, as its ribbon button shows it, when the user ran
-  the command from the ribbon, a shortcut, Command Search, a dialog's Run or a panel button, it
-  succeeded, and it answered at once. The rest of the answer is taken first; then the panel's state
-  command runs, as on opening, and what it answers for the same widgets wins. A panel already in
-  view stays as it is, and `"open": false` closes nothing. A command that waited for the web before
-  answering opens nothing, and a notice says so: a `host.fetch` whose answer isn't kept yet (in the
-  browser; on the desktop, one over 2 MiB), a download it left to the app, a service or cube read.
-  Runs by scripts, the Assistant, MCP, tasks and the command line don't open it. A value other than
-  `true`, `false` or `null` is reported. `open` is new after RustGIS 0.11.0, which reports it as an
-  unknown panel-answer key.
+  the command from the ribbon, the menu bar, a shortcut, Command Search, a dialog's Run or a panel
+  button, it succeeded, and it answered at once. The rest of the answer is taken first; then the
+  panel's state command, if it declares one, runs as on opening, and what it answers for the same
+  widgets wins. A panel already in view stays as it is, and `"open": false` closes nothing. Runs by
+  scripts, the Assistant, MCP, tasks and the command line that answer at once don't open it. A
+  command that waited for the web before answering opens nothing, whoever ran it, and a notice
+  says so unless the panel is in view: a `host.fetch` whose answer isn't kept yet (in the browser;
+  on the desktop, one asking for more than 2 MiB with `maxBytes`), a download it left to the app, a
+  service or cube read. A value other than `true`, `false` or `null` is reported. `open` is new
+  after RustGIS 0.11.0, which reports it as an unknown panel-answer key.
 - A tree's `nodes` are `[{"id": "env", "label": "Environment", "count": 67, "children": [...]}]`:
   `id` is the value the node gives when chosen, unique in the tree; `label` defaults to the id;
   `count` (a whole number) shows at the right of the row. The nodes come before the values in an
