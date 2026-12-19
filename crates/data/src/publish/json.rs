@@ -108,7 +108,7 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
     match single_edited {
         Some(edited) => {
             crate::progress::check()?;
-            if document(&read, &edited).map_err(|e| refused(path, e))? != edited {
+            if document(&read, &edited).map_err(|e| map_publish_err(path, e))? != edited {
                 return Err(refused(path, "the file couldn't hold the edited layer's geometry and values"));
             }
         }
@@ -339,7 +339,7 @@ impl SourceDoc {
         match self {
             Self::Single(doc) => {
                 crate::progress::check()?;
-                let rebuilt = document(as_read, doc).map_err(fmt_err)?;
+                let rebuilt = document(as_read, doc)?;
                 Ok(difference(doc, &rebuilt))
             }
             Self::Collection(col) => {
@@ -363,7 +363,7 @@ impl SourceDoc {
                         has_boxes |= orig_has_box;
                         shapes.insert(orig.get("properties").map(Json::is_null));
                         let mut rebuilt = build_feature(as_read, f, Some(&orig), false, orig_has_box, &mut total).map_err(fmt_err)?;
-                        keep_numbers(&mut rebuilt, &orig).map_err(fmt_err)?;
+                        keep_numbers(&mut rebuilt, &orig)?;
                         if feature_diff.is_none()
                             && let Some(at) = difference(&orig, &rebuilt)
                         {
@@ -375,12 +375,14 @@ impl SourceDoc {
                 col.feature_boxes = has_boxes;
                 col.mixed_prop_shapes = shapes.len() > 1;
                 // Check top-level keys in BTreeMap order (`bbox`, foreign < "features", `features`, foreign > "features").
+                // When feature count changed, `total` was never accumulated; skip the bbox error so
+                // `feature_diff` ("features, whose length changes") is reported cleanly.
                 let bbox_diff = match &col.bbox {
-                    Some(orig_bbox) => {
+                    Some(orig_bbox) if as_read.features.len() == col.ranges.len() => {
                         let total =
                             total.ok_or_else(|| fmt_err("its bbox can't be kept: no geometry is left to bound; export a copy instead"))?;
                         let mut rebuilt_bbox = json!(total);
-                        keep_numbers(&mut rebuilt_bbox, orig_bbox).map_err(fmt_err)?;
+                        keep_numbers(&mut rebuilt_bbox, orig_bbox)?;
                         difference(orig_bbox, &rebuilt_bbox).map(|at| {
                             if at == "the document" {
                                 "bbox".to_string()
@@ -391,7 +393,7 @@ impl SourceDoc {
                             }
                         })
                     }
-                    None => None,
+                    _ => None,
                 };
                 if let Some(d) = bbox_diff {
                     if col.foreign_top.as_deref().is_some_and(|k| k < "bbox") {
@@ -419,7 +421,7 @@ impl SourceDoc {
         match self {
             Self::Single(doc) => {
                 crate::progress::check()?;
-                let edited = document(ds, doc).map_err(fmt_err)?;
+                let edited = document(ds, doc)?;
                 let written = serde_json::to_vec(&InFieldOrder { doc: &edited, fields: &ds.fields }).map_err(fmt_err)?;
                 Ok((written, Vec::new(), None))
             }
@@ -436,13 +438,14 @@ impl SourceDoc {
                         "its features mix absent, null and empty properties; publishing added, removed or reordered rows couldn't keep each one's; export a copy instead",
                     ));
                 }
-                let mut out = Vec::with_capacity(text.len());
+                let mut out = Vec::with_capacity(text.len().min(64 * 1024));
                 out.push(b'{');
                 let mut need_comma = false;
                 let top_bbox = match &col.bbox {
                     Some(orig_bbox) => {
                         let mut pre_total: Option<[f64; 4]> = None;
                         for f in ds.features.rows() {
+                            crate::progress::check()?;
                             if let Some(g) = f.geometry() {
                                 let e = g.extent();
                                 if !e.is_empty() {
@@ -453,7 +456,7 @@ impl SourceDoc {
                         let pre_total = pre_total
                             .ok_or_else(|| fmt_err("its bbox can't be kept: no geometry is left to bound; export a copy instead"))?;
                         let mut bbox = json!(pre_total);
-                        keep_numbers(&mut bbox, orig_bbox).map_err(fmt_err)?;
+                        keep_numbers(&mut bbox, orig_bbox)?;
                         out.extend_from_slice(br#""bbox":"#);
                         serde_json::to_writer(&mut out, &bbox).map_err(fmt_err)?;
                         need_comma = true;
@@ -490,7 +493,7 @@ impl SourceDoc {
                     };
                     let mut feat = build_feature(ds, f, orig.as_ref(), rows_changed, col.feature_boxes, &mut total).map_err(fmt_err)?;
                     if let Some(orig) = &orig {
-                        keep_numbers(&mut feat, orig).map_err(fmt_err)?;
+                        keep_numbers(&mut feat, orig)?;
                     }
                     let start = out.len();
                     serde_json::to_writer(&mut out, &InFieldOrder { doc: &feat, fields: &ds.fields }).map_err(fmt_err)?;
@@ -584,7 +587,7 @@ fn verify_written_collection(
         let slice = output.get(start..end).ok_or_else(|| fmt_err("written feature slice out of bounds"))?;
         let expected: Json = serde_json::from_str(slice).map_err(fmt_err)?;
         let mut rebuilt = build_feature(read, f, Some(&expected), false, expected.get("bbox").is_some(), &mut total).map_err(fmt_err)?;
-        keep_numbers(&mut rebuilt, &expected).map_err(fmt_err)?;
+        keep_numbers(&mut rebuilt, &expected)?;
         if rebuilt != expected {
             return Ok(false);
         }
@@ -592,7 +595,7 @@ fn verify_written_collection(
     if let Some(expected_bbox) = written_top_bbox {
         let Some(total) = total else { return Ok(false) };
         let mut rebuilt_bbox = json!(total);
-        keep_numbers(&mut rebuilt_bbox, expected_bbox).map_err(fmt_err)?;
+        keep_numbers(&mut rebuilt_bbox, expected_bbox)?;
         if rebuilt_bbox != *expected_bbox {
             return Ok(false);
         }
@@ -694,29 +697,29 @@ impl serde::Serialize for PropertiesInFieldOrder<'_> {
 /// Builds only the members RustGIS understands. Comparing the original with its rebuild catches
 /// anything the reader lost. Keeps a collection's name and a feature's external id; ids require
 /// the original one-based row order, since the reader assigns layer ids independently.
-fn document(ds: &Dataset, original: &Json) -> std::result::Result<Json, String> {
-    let kind = original.get("type").and_then(Json::as_str).ok_or("its type is missing")?;
+fn document(ds: &Dataset, original: &Json) -> Result<Json> {
+    let kind = original.get("type").and_then(Json::as_str).ok_or_else(|| fmt_err("its type is missing"))?;
     let originals: Vec<&Json> = match kind {
-        "FeatureCollection" => original.get("features").and_then(Json::as_array).ok_or("its features aren't an array")?.iter().collect(),
+        "FeatureCollection" => {
+            original.get("features").and_then(Json::as_array).ok_or_else(|| fmt_err("its features aren't an array"))?.iter().collect()
+        }
         "Feature" => vec![original],
         _ => Vec::new(),
     };
     let has_ids = originals.iter().any(|f| f.get("id").is_some());
     let rows_changed = ds.features.len() != originals.len() || ds.features.rows().enumerate().any(|(i, f)| f.id() != i as u64 + 1);
     if has_ids && rows_changed {
-        return Err(
-            "it has feature ids; publishing added, removed or reordered rows couldn't preserve their identities; export a copy instead"
-                .into(),
-        );
+        return Err(fmt_err(
+            "it has feature ids; publishing added, removed or reordered rows couldn't preserve their identities; export a copy instead",
+        ));
     }
     // Without fields, each row keeps its original's absent, null or object `properties`, found by
     // position; a changed row set would move those onto other rows.
     let shapes: std::collections::HashSet<Option<bool>> = originals.iter().map(|f| f.get("properties").map(Json::is_null)).collect();
     if ds.fields.is_empty() && shapes.len() > 1 && rows_changed {
-        return Err(
-            "its features mix absent, null and empty properties; publishing added, removed or reordered rows couldn't keep each one's; export a copy instead"
-                .into(),
-        );
+        return Err(fmt_err(
+            "its features mix absent, null and empty properties; publishing added, removed or reordered rows couldn't keep each one's; export a copy instead",
+        ));
     }
     // A bbox describes the coordinates, so it is recomputed from what is written; a source box
     // that doesn't match its own coordinates fails the round trip and is refused.
@@ -725,17 +728,17 @@ fn document(ds: &Dataset, original: &Json) -> std::result::Result<Json, String> 
     crate::progress::begin(ds.features.len());
     let mut features = Vec::with_capacity(ds.features.len());
     for (i, f) in ds.features.rows().enumerate() {
-        crate::progress::step(1).map_err(|e| e.to_string())?;
+        crate::progress::step(1)?;
         let mut properties = serde_json::Map::new();
         if f.values().len() != ds.fields.len() {
-            return Err("a row doesn't have one value per field".into());
+            return Err(fmt_err("a row doesn't have one value per field"));
         }
         for (field, value) in ds.fields.iter().zip(f.values()) {
             if value.is_non_finite() {
-                return Err(format!("field '{}' has a number JSON can't hold", field.name));
+                return Err(fmt_err(format!("field '{}' has a number JSON can't hold", field.name)));
             }
             if properties.insert(field.name.clone(), value.to_json()).is_some() {
-                return Err(format!("field name '{}' occurs more than once", field.name));
+                return Err(fmt_err(format!("field name '{}' occurs more than once", field.name)));
             }
         }
         let mut feature =
@@ -782,17 +785,17 @@ fn document(ds: &Dataset, original: &Json) -> std::result::Result<Json, String> 
                 out["name"] = name.clone();
             }
             if original.get("bbox").is_some() {
-                let total = total.ok_or("its bbox can't be kept: no geometry is left to bound; export a copy instead")?;
+                let total = total.ok_or_else(|| fmt_err("its bbox can't be kept: no geometry is left to bound; export a copy instead"))?;
                 out["bbox"] = json!(total);
             }
             out
         }
-        "Feature" if features.len() == 1 => features.pop().ok_or("the feature is missing")?,
-        "Feature" => return Err("a single Feature can't hold added or removed rows; export a collection instead".into()),
+        "Feature" if features.len() == 1 => features.pop().ok_or_else(|| fmt_err("the feature is missing"))?,
+        "Feature" => return Err(fmt_err("a single Feature can't hold added or removed rows; export a collection instead")),
         _ if ds.fields.is_empty() && features.len() == 1 => {
-            features.first().and_then(|f| f.get("geometry")).cloned().ok_or("the geometry is missing")?
+            features.first().and_then(|f| f.get("geometry")).cloned().ok_or_else(|| fmt_err("the geometry is missing"))?
         }
-        _ => return Err("a bare geometry can't hold attributes or a different number of rows; export a collection instead".into()),
+        _ => return Err(fmt_err("a bare geometry can't hold attributes or a different number of rows; export a collection instead")),
     };
     // A legacy `crs` member says the system the coordinates are in, which they're written in.
     if let (Some(crs), Some(object)) = (original.get("crs"), out.as_object_mut())
@@ -837,8 +840,8 @@ fn grow(acc: &mut Option<[f64; 4]>, [w, s, e, n]: [f64; 4]) {
 /// coordinates are held as f64, but an untouched source `1` need not become `1.0`. Decimal text
 /// is compared as the decimal it says, without rounding through f64, in fixed-point or exponent
 /// form alike (`1e16` and `10000000000000000` match).
-fn keep_numbers(out: &mut Json, original: &Json) -> std::result::Result<(), String> {
-    crate::progress::check().map_err(|e| e.to_string())?;
+fn keep_numbers(out: &mut Json, original: &Json) -> Result<()> {
+    crate::progress::check()?;
     match (out, original) {
         (Json::Number(a), Json::Number(b)) => {
             if a == b {

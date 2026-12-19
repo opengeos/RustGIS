@@ -962,17 +962,12 @@ fn projected_bytes_within(
         }
         writer => {
             crate::progress::begin(ds.features.len());
+            // `export_loss_kind(ext) == Losses::Dbf` is paired exclusively with `ZIPPED_SHAPEFILE`
+            // (`.zip`); if another DBF-backed format is added to `Losses::Dbf`, pair its writer here.
             if export_loss_kind(ext) == Losses::Dbf
                 && let Some(target) = loss_target
             {
-                let (bytes, left_out, notes) = match vector_write::zipped_shapefile_noted(ds, crs, limit, target) {
-                    Ok((bytes, left_out, notes)) => {
-                        let (bytes, left_out) = limit.whole(Ok((bytes, left_out)))?;
-                        (bytes, left_out, notes)
-                    }
-                    Err(e) => return limit.whole(Err(e)).map(|(b, l)| (b, l, Vec::new())),
-                };
-                return Ok((bytes, left_out, notes));
+                return limit.whole(vector_write::zipped_shapefile_noted(ds, crs, limit, target));
             }
             let made = match writer {
                 Some(ByteWriter::Binary(write)) => write(ds, crs, limit),
@@ -8397,7 +8392,7 @@ pub(crate) fn read_shapefile_slices_with_encoding(
 ) -> Result<(Dataset, ReadReport)> {
     use std::io::Cursor;
     let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
-    if crate::dbf::raw_table(dbf).is_some_and(|t| t.deleted > 0) {
+    if crate::dbf::has_deleted_records(dbf) {
         return Err(DataError::Format(format!("{name}: .dbf contains deleted records")));
     }
     let dbf_read = dbf_reader_slice(dbf, cpg, name, override_name)?;
