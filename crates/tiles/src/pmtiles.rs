@@ -2335,7 +2335,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn ready_archive_survives_epoch_floor_reclaim_and_reloads_tiles() {
+    fn untracked_ready_archive_reloads_after_epoch_floor_reclaim() {
         let _turn = crate::cache::turn();
         crate::cache::clear();
         let dir = std::env::temp_dir().join(format!("rustgis-pmtiles-floor-{}", std::process::id()));

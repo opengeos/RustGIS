@@ -4471,6 +4471,14 @@ impl Session {
                 dropped_named,
             );
         }
+        let dropped_local = render::rustgis_tiles::cache::take_named_local_dropped();
+        if dropped_local > 0 {
+            self.notify_counted(
+                Some(rustgis_data::loss::LossCode::DroppedOverLimit),
+                "older local web address allowance(s) were dropped because the session limit was reached",
+                dropped_local,
+            );
+        }
     }
 
     /// Says, once for each version of a layer's geometry (and again for a larger count, as when the

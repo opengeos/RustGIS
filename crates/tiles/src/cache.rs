@@ -471,7 +471,7 @@ pub fn set_fetcher_with_origin(f: impl Fn(String, crate::address::Reach, Fetched
             Box::new(move |result| {
                 done(result.and_then(|fetched| {
                     crate::address::check_reach(&fetched.origin.url, ceiling)?;
-                    if fetched.origin.reach > ceiling {
+                    if !fetched.origin.reach.within(ceiling) {
                         return Err("the fetched answer exceeds its request's network reach".into());
                     }
                     Ok(fetched)
@@ -618,13 +618,15 @@ impl<const WORDS: usize> Bloom<WORDS> {
         Self { bits: [0u64; WORDS], set_bits: 0 }
     }
 
-    fn hashes(key: &[u8]) -> [usize; 4] {
+    fn hashes_parts(parts: &[&[u8]]) -> [usize; 4] {
         let mut h1: u64 = 0xcbf2_9ce4_8422_2325;
         let mut h2: u64 = 0x8422_2325_cbf2_9ce4;
-        for &b in key {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
-            h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+        for part in parts {
+            for &b in *part {
+                h1 ^= u64::from(b);
+                h1 = h1.wrapping_mul(0x0000_0100_0000_01b3);
+                h2 = h2.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ u64::from(b);
+            }
         }
         let mix = |mut x: u64| {
             x ^= x >> 30;
@@ -644,8 +646,8 @@ impl<const WORDS: usize> Bloom<WORDS> {
         ]
     }
 
-    fn insert(&mut self, key: &[u8]) {
-        for bit in Self::hashes(key) {
+    fn insert_parts(&mut self, parts: &[&[u8]]) {
+        for bit in Self::hashes_parts(parts) {
             if let Some(word) = self.bits.get_mut(bit / 64) {
                 let mask = 1u64 << (bit % 64);
                 if (*word & mask) == 0 {
@@ -656,8 +658,16 @@ impl<const WORDS: usize> Bloom<WORDS> {
         }
     }
 
+    fn contains_parts(&self, parts: &[&[u8]]) -> bool {
+        Self::hashes_parts(parts).into_iter().all(|bit| self.bits.get(bit / 64).is_some_and(|w| (*w & (1u64 << (bit % 64))) != 0))
+    }
+
+    fn insert(&mut self, key: &[u8]) {
+        self.insert_parts(&[key]);
+    }
+
     fn contains(&self, key: &[u8]) -> bool {
-        Self::hashes(key).into_iter().all(|bit| self.bits.get(bit / 64).is_some_and(|w| (*w & (1u64 << (bit % 64))) != 0))
+        self.contains_parts(&[key])
     }
 
     /// True once more than half the filter's bits are set.
@@ -683,6 +693,9 @@ struct PublicOnly {
     overflow_origins: Option<Box<Bloom<4096>>>,
     /// Overflow Bloom filter for wildcard-authority template domain suffixes (`scheme\0.suffix`).
     overflow_suffixes: Option<Box<Bloom<2048>>>,
+    /// Longest suffix byte length inserted into `overflow_suffixes`, bounding probes in
+    /// [`Self::overflow_templates_match`] by stored suffix length rather than authority length.
+    overflow_suffix_max_len: usize,
     /// Whether exact or template restrictions have spilled into an approximate overflow Bloom
     /// filter (reported once via [`take_public_only_spilled`]).
     spilled: bool,
@@ -691,6 +704,9 @@ struct PublicOnly {
     /// Number of oldest user-named templates evicted when `named_templates` reached
     /// [`MAX_NAMED_LOCAL`] (reported via [`take_named_templates_dropped`]).
     named_templates_dropped: u32,
+    /// Number of oldest concrete user-named local addresses evicted when `named_order` reached
+    /// [`MAX_NAMED_LOCAL`] (reported via [`take_named_local_dropped`]).
+    named_local_dropped: u32,
     /// Ultimate fail-closed backstop: only engaged if an overflow filter itself exceeds 50% bit
     /// density or more than [`MAX_PUBLIC_TEMPLATES`] entries that cannot safely spill into the
     /// overflow filters accumulate. Reported via [`take_public_only_full`].
@@ -722,14 +738,12 @@ impl PublicOnly {
 
     fn template_in_overflow(&self, tpl: &PublicTemplate) -> bool {
         if let [only] = tpl.authority_parts.as_slice() {
-            let key = format!("{}\0{only}", tpl.scheme);
-            self.overflow_origins.as_deref().is_some_and(|b| b.contains(key.as_bytes()))
+            self.overflow_origins.as_deref().is_some_and(|b| b.contains_parts(&[tpl.scheme.as_bytes(), b"\0", only.as_bytes()]))
         } else if let Some(last) = tpl.authority_parts.last()
             && last.contains('.')
             && last != "."
         {
-            let key = format!("{}\0{last}", tpl.scheme);
-            self.overflow_suffixes.as_deref().is_some_and(|b| b.contains(key.as_bytes()))
+            self.overflow_suffixes.as_deref().is_some_and(|b| b.contains_parts(&[tpl.scheme.as_bytes(), b"\0", last.as_bytes()]))
         } else {
             false
         }
@@ -741,6 +755,7 @@ impl PublicOnly {
         }
         let origins = &mut self.overflow_origins;
         let suffixes = &mut self.overflow_suffixes;
+        let suffix_max_len = &mut self.overflow_suffix_max_len;
         let named_templates = &self.named_templates;
         let mut shed = false;
         self.templates.retain(|(tpl, seq)| {
@@ -751,8 +766,7 @@ impl PublicOnly {
             }
             if let [only] = tpl.authority_parts.as_slice() {
                 let bloom = origins.get_or_insert_with(|| Box::new(Bloom::new()));
-                let key = format!("{}\0{only}", tpl.scheme);
-                bloom.insert(key.as_bytes());
+                bloom.insert_parts(&[tpl.scheme.as_bytes(), b"\0", only.as_bytes()]);
                 shed = true;
                 false
             } else if let Some(last) = tpl.authority_parts.last()
@@ -760,8 +774,8 @@ impl PublicOnly {
                 && last != "."
             {
                 let bloom = suffixes.get_or_insert_with(|| Box::new(Bloom::new()));
-                let key = format!("{}\0{last}", tpl.scheme);
-                bloom.insert(key.as_bytes());
+                bloom.insert_parts(&[tpl.scheme.as_bytes(), b"\0", last.as_bytes()]);
+                *suffix_max_len = (*suffix_max_len).max(last.len());
                 shed = true;
                 false
             } else {
@@ -782,23 +796,32 @@ impl PublicOnly {
             return false;
         }
         let Some((scheme, authority, _)) = split_url_parts(base) else { return false };
-        let auth = authority.to_ascii_lowercase();
-        if let Some(bloom) = self.overflow_origins.as_deref() {
-            let key = format!("{scheme}\0{auth}");
-            if bloom.contains(key.as_bytes()) {
-                return true;
-            }
+        let auth: std::borrow::Cow<'_, str> = if authority.bytes().any(|b| b.is_ascii_uppercase()) {
+            std::borrow::Cow::Owned(authority.to_ascii_lowercase())
+        } else {
+            std::borrow::Cow::Borrowed(authority)
+        };
+        let scheme = scheme.as_bytes();
+        if let Some(bloom) = self.overflow_origins.as_deref()
+            && bloom.contains_parts(&[scheme, b"\0", auth.as_bytes()])
+        {
+            return true;
         }
-        if let Some(bloom) = self.overflow_suffixes.as_deref() {
-            // Probe every character boundary so non-dot suffixes (e.g. `-tiles.example.net` from
-            // `https://{s}-tiles.example.net/...` or `0.0.1` from `http://{switch:127.,...}0.0.1/...`)
-            // never false-negative after template overflow.
-            for (idx, _) in auth.char_indices() {
-                if let Some(suffix) = auth.get(idx..) {
-                    let key = format!("{scheme}\0{suffix}");
-                    if bloom.contains(key.as_bytes()) {
-                        return true;
-                    }
+        if let Some(bloom) = self.overflow_suffixes.as_deref()
+            && self.overflow_suffix_max_len > 0
+        {
+            // Probe every character boundary up to the longest stored suffix length so non-dot
+            // suffixes (e.g. `-tiles.example.net` from `https://{s}-tiles.example.net/...` or
+            // `0.0.1` from `http://{switch:127.,...}0.0.1/...`) never false-negative, without
+            // allocating per probe or scaling past the longest stored suffix.
+            for (idx, _) in auth.char_indices().rev() {
+                if auth.len() - idx > self.overflow_suffix_max_len {
+                    break;
+                }
+                if let Some(suffix) = auth.get(idx..)
+                    && bloom.contains_parts(&[scheme, b"\0", suffix.as_bytes()])
+                {
+                    return true;
                 }
             }
         }
@@ -944,6 +967,10 @@ pub fn allow_named(url: &str) {
             && let Some(oldest) = p.named_order.pop_front()
         {
             p.named_local.remove(&oldest);
+            // Template allowances are tracked and counted separately in `named_templates`.
+            if PublicTemplate::parse(&oldest).is_none() {
+                p.named_local_dropped = p.named_local_dropped.saturating_add(1);
+            }
         }
         p.named_order.push_back(base.to_string());
     }
@@ -1068,6 +1095,13 @@ pub fn take_public_only_spilled() -> bool {
 pub fn take_named_templates_dropped() -> u32 {
     let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
     std::mem::take(&mut p.named_templates_dropped)
+}
+
+/// Number of oldest concrete user-named local addresses evicted after [`MAX_NAMED_LOCAL`] was
+/// reached, resetting the pending count for the session to report.
+pub fn take_named_local_dropped() -> u32 {
+    let mut p = public_only().lock().unwrap_or_else(|e| e.into_inner());
+    std::mem::take(&mut p.named_local_dropped)
 }
 
 /// Whether the addresses recorded as reaching only the internet ([`restrict_to_public`]) have
@@ -2776,7 +2810,7 @@ pub fn post_with_origin(url: &str, post: Post, public: bool, done: FetchedDone) 
     let done: FetchedDone = Box::new(move |r| {
         done(crate::logins::check(&key).map_err(str::to_string).and(r).and_then(|f| {
             crate::address::check_reach(f.origin.url(), ceiling)?;
-            if f.origin.reach() > ceiling {
+            if !f.origin.reach().within(ceiling) {
                 return Err("the fetched answer exceeds its request's network reach".into());
             }
             Ok(f)
@@ -3554,10 +3588,7 @@ mod native {
             let ceiling = if self.public_only { Reach::Public } else { Reach::Local };
             let all = self.inner.resolve(uri, config, timeout)?;
             let mut kept = self.empty();
-            for a in all.iter().filter(|a| {
-                let reach = crate::address::ip_reach(a.ip());
-                reach != crate::address::Reach::Forbidden && ceiling != crate::address::Reach::Forbidden && reach <= ceiling
-            }) {
+            for a in all.iter().filter(|a| crate::address::ip_reach(a.ip()).within(ceiling)) {
                 kept.push(*a);
             }
             if kept.is_empty() {
@@ -10732,6 +10763,11 @@ Connection: close
         }
         assert_eq!(ceiling_for("https://a-tiles.example.net/0/0/0.png"), crate::address::Reach::Public);
         assert_eq!(ceiling_for("http://127.0.0.1/0/0/0.png"), crate::address::Reach::Public);
+        // Bounded suffix probing still matches stored suffixes behind a very long authority prefix
+        // and leaves unrelated long authorities Local.
+        let long_prefix = "a".repeat(4096);
+        assert_eq!(ceiling_for(&format!("https://{long_prefix}-tiles.example.net/0/0/0.png")), crate::address::Reach::Public);
+        assert_eq!(ceiling_for(&format!("https://{long_prefix}.unrelated.example.invalid/0/0/0.png")), crate::address::Reach::Local);
         *public_only().lock().unwrap() = PublicOnly::default();
     }
 
@@ -10760,6 +10796,18 @@ Connection: close
         }
         assert_eq!(take_named_templates_dropped(), 2);
         assert_eq!(take_named_templates_dropped(), 0);
+        // Clean concrete allow_named calls below MAX_NAMED_LOCAL report no dropped addresses;
+        // exceeding MAX_NAMED_LOCAL reports each evicted concrete allowance.
+        assert_eq!(take_named_local_dropped(), 0, "clean run reports no dropped named addresses");
+        *public_only().lock().unwrap() = PublicOnly::default();
+        for i in 0..MAX_NAMED_LOCAL {
+            allow_named(&format!("http://127.0.0.1/exact-{i}.tif"));
+        }
+        assert_eq!(take_named_local_dropped(), 0, "at limit reports no dropped named addresses");
+        allow_named("http://127.0.0.1/exact-overflow-1.tif");
+        allow_named("http://127.0.0.1/exact-overflow-2.tif");
+        assert_eq!(take_named_local_dropped(), 2);
+        assert_eq!(take_named_local_dropped(), 0);
         *public_only().lock().unwrap() = PublicOnly::default();
     }
 

@@ -16,7 +16,10 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// How far an address reaches.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+///
+/// Intentionally does not implement `Ord`: `Forbidden` cannot safely participate in `Ord::min`
+/// or ordering comparisons. Use [`Reach::narrow`] and [`Reach::within`] instead (#2642).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Reach {
     /// The internet.
     Public,
