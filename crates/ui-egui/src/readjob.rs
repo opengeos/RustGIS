@@ -606,6 +606,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
         (true, "service.layers") => tl_raw!("List Service Layers"),
+        (true, "info.fileLayers") => tl_raw!("List Layers in File"),
         (true, "edit.previewShapeConversion") => tl_raw!("Preview Shape Conversion"),
         (true, "raster.imageGrid") => tl_raw!("Original Image Grid"),
         (true, "source.syncState") => tl_raw!("Source File State"),
@@ -1117,6 +1118,31 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
     }
 }
 
+/// Name of a queued or running background read/edit whose completion will append a step to the
+/// active task recording, if any.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    if let Some(job) = &app.reads.job
+        && job.gone.is_none()
+        && !job.control.is_cancelled()
+        && app.records_command(job.asked.command, &job.asked.params)
+    {
+        return Some(job.name);
+    }
+    // Always inspect queued edits until they are actually discarded (a gone/cancelled front job
+    // may still allow later queued edits to run on landing).
+    app.reads.waiting.iter().find_map(|asked| {
+        app.records_command(asked.command, &asked.params).then(|| {
+            asked
+                .ahead
+                .as_ref()
+                .map(|a| a.name)
+                .or_else(|| app.session.registry.get(asked.command).map(|s| s.label))
+                .unwrap_or_else(|| crate::tl_raw!("A read"))
+        })
+    })
+}
+
 /// The open project's revision an open compares as it lands: its state, the state last saved, and
 /// its changes outside Undo.
 fn revision(app: &RustGisApp) -> (u64, Option<u64>, u64) {
@@ -1448,7 +1474,8 @@ mod tests {
     }
 
     /// Adding a PostGIS database in the app connects and probes its tables on the read thread, not
-    /// on the frame; other databases are added where the command runs.
+    /// on the frame, and a DuckDB file's tables are converted there (#4605); MySQL, MariaDB and
+    /// SQL Server are added where the command runs.
     #[test]
     fn a_postgis_database_is_added_off_the_frame() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
@@ -1458,6 +1485,15 @@ mod tests {
         assert!(app.reads.job.is_some(), "read on a thread of its own");
         landed(&mut app, 60);
         assert!(app.session.map().layers.is_empty());
+        // A DuckDB file that isn't there: converted on the read thread, so it fails after the
+        // command has returned, as the PostGIS read above does.
+        let missing = std::env::temp_dir().join(format!("rustgis-missing-{}.duckdb", std::process::id()));
+        app.run("layer.addDatabase", json!({"database": missing})).unwrap();
+        assert!(app.reads.job.is_some(), "converted on a thread of its own");
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty());
+        let named = missing.display().to_string();
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(&named)), "said: {:?}", app.session.notices.last());
         assert!(app.run("layer.addDatabase", json!({"database": "mysql://u@127.0.0.1:1/gis"})).is_err());
         assert!(app.reads.job.is_none());
         // A read whose thread can't start isn't made on the frame instead: refused, to retry,
@@ -4443,5 +4479,63 @@ mod tests {
         assert_eq!(dataset.value(1, 0).to_string(), "not a date");
         assert_eq!(app.session.undo_depth(), depth);
         assert!(app.session.notices.iter().any(|n| n.text.contains("changed after its date preview")));
+    }
+
+    /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is
+    /// running or queued, and succeeds once it lands with the step recorded (#5058).
+    #[test]
+    fn stop_recording_waits_for_running_and_queued_recorded_readjobs() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let calc = json!({"layer":"Countries", "field":"km2", "create":true, "property":"area", "unit":"km2", "scope":"all"});
+        assert_eq!(app.run_by_user("edit.calculateGeometry", calc).unwrap()["started"], "Calculate Geometry");
+        let err = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(err.contains("Calculate Geometry"), "unexpected error: {err}");
+        assert!(app.ws.recording.is_some(), "recording must stay open while edit.calculateGeometry is running");
+        landed(&mut app, 60);
+        let done = app.run("ui.taskRecord", json!({"name": "Recorded Area"})).unwrap();
+        assert_eq!(done["recording"], false);
+        let task = app.session.project.tasks.iter().find(|t| t.name == "Recorded Area").expect("task created");
+        assert!(task.steps.iter().any(|s| s.command == "edit.calculateGeometry"), "{:?}", task.steps);
+
+        // A non-mutating readjob (table.statistics) does not block Stop Recording by itself,
+        // while a mutating readjob queued behind it does.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert_eq!(
+            run(&mut app, "table.statistics", json!({"layer":"Countries", "field":"name"})).unwrap()["started"],
+            "Column Statistics"
+        );
+        assert!(recorded_running_name(&app).is_none(), "view-only readjob must not block stopping");
+        let add = json!({"layer":"Countries", "name":"note", "type":"text"});
+        assert_eq!(run(&mut app, "edit.addField", add).unwrap()["waiting"], 1);
+        assert_eq!(recorded_running_name(&app), Some("Add Field"));
+        let err = app.run("ui.taskRecord", json!({"name": "Queued"})).unwrap_err();
+        assert!(err.contains("Add Field"), "unexpected error: {err}");
+        landed(&mut app, 60);
+        let done = app.run("ui.taskRecord", json!({"name": "Recorded Field"})).unwrap();
+        assert_eq!(done["recording"], false);
+        let task = app.session.project.tasks.iter().find(|t| t.name == "Recorded Field").expect("task created");
+        assert!(task.steps.iter().any(|s| s.command == "edit.addField"), "{:?}", task.steps);
+
+        // Even at the 200-step limit, keep Stop Recording blocked while a mutating readjob is
+        // running so the pending edit cannot leak into a subsequent recording, matching
+        // `exportjob::recorded_running_name`.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let dummy = rustgis_engine::project::TaskStep {
+            title: "Step".into(),
+            instructions: String::new(),
+            command: "layer.color".into(),
+            params: json!({}),
+        };
+        app.ws.recording.as_mut().unwrap().resize(200, dummy);
+        let add2 = json!({"layer":"Countries", "name":"note2", "type":"text"});
+        assert_eq!(run(&mut app, "edit.addField", add2).unwrap()["started"], "Add Field");
+        assert_eq!(recorded_running_name(&app), Some("Add Field"));
+        let err = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap_err();
+        assert!(err.contains("Add Field"), "unexpected error: {err}");
+        landed(&mut app, 60);
+        let done = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap();
+        assert_eq!(done["recording"], false);
     }
 }

@@ -35,6 +35,7 @@ pub fn commands() -> Vec<C> {
             r#"{"paths"?: [JPEG photo files], "folder"?: "a folder of photos (every JPEG in it)", "name"?: "the layer (default Photos; photos join it when it exists)"}"#,
         ),
         C::new("info.fileLayers", "List Layers in File", "Home › Add › Add Data", file_layers).inputs(file_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
+            .read_ahead("List Layers in File", true, file_layers_prepare)
             .view()
             .params(r#"{"path": "string; an ArcGIS package is unpacked (as layer.addData) and its datasets listed by their paths inside it, a file holding several layers by each of them (p30/chile.gdb/roads), with the folder it was unpacked to", "crs"?: "EPSG:… (or ENGINEERING for a model in local metres) for a CityJSON model (.city.json, a .json, or in a zip) or a CityGML model (.gml, .xml, or in a zip): it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows (as layer.addData)", "link"?: "bool: for a file Add Data can link instead of copying (GeoPackage, GeoParquet, FlatGeobuf, Shapefile, .geojson; desktop), also say how it would take it, as link: linked (what it does without stream; for a .geojson, by its size alone, so Add Data sends the answer, as layer.addData unasked also looks at its count) and copy (whether it can be read whole); it opens the tables, up to the first read in place, so only when asked"}"#),
         C::new("info.fileColumns", "List Columns in File", "Home › Add › Add Data › Delimited Text", file_columns).inputs(file_columns_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).view().params(
@@ -3569,7 +3570,12 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     }
     #[cfg(not(target_arch = "wasm32"))]
     if rustgis_data::source::duckdb::is_duckdb_name(path) {
-        return add_tables(s, p, &rustgis_data::source::duckdb::Database::File(path.into()));
+        let db = rustgis_data::source::duckdb::Database::File(path.into());
+        // Converted on the read thread by the desktop app ([`add_data_ahead`]).
+        if let Some(converted) = super::reads::take::<PreparedFile>(s, &duckdb_data_key(path, p)) {
+            return land_file_tables(s, p, &db, converted?);
+        }
+        return add_tables(s, p, &db);
     }
     // A spreadsheet: one sheet ("layer"), read like delimited text.
     if rustgis_data::sheets::is_sheet_name(path) {
@@ -3649,6 +3655,13 @@ type WholeRead = Result<(rustgis_data::Dataset, rustgis_data::ReadReport), Strin
 #[cfg(not(target_arch = "wasm32"))]
 fn dbf_shapefile_key(path: &str) -> String {
     format!("dbf-shapefile:{path}")
+}
+
+/// The key Add Data's conversion of the DuckDB file `path` is taken by (see [`super::reads`]):
+/// the file, and the table and coordinate system asked for.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn duckdb_data_key(path: &str, p: &Value) -> String {
+    format!("duckdb:{}", json!([path, ps(p, "layer"), ps(p, "crs")]))
 }
 
 /// The key Add Data's whole read of `path` is taken by (see [`super::reads`]).
@@ -4359,7 +4372,7 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
 /// GeoJSON read whole, delimited text, a spreadsheet or a city model (CityJSON or CityGML) or DXF
 /// drawing read into its layers, a Shapefile read whole, a large Shapefile or GeoJSON file opened
 /// in place ([`in_place_ahead`]), a standalone dBASE table, or a GeoPackage's raster and feature
-/// tables ([`gpkg_tables_ahead`]). `None` for any other file, which
+/// tables ([`gpkg_tables_ahead`]), or a DuckDB file's tables converted. `None` for any other file, which
 /// [`add_data`] reads as it adds it. Each is picked only where `add_data` takes that read, so a
 /// read made is never wasted; a few it makes whole are left to it (a possible CityJSON `.json`
 /// with a coordinate system or layer given, or a large GeoJSON that isn't a FeatureCollection).
@@ -4463,6 +4476,19 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
         && !(lower.ends_with(".json") && (given("crs") || given("layer")) && may_be_city_model_path(&path))
         && std::fs::metadata(&path)
             .is_ok_and(|m| m.is_file() && (b(p, "stream") == Some(false) || m.len() <= rustgis_data::source::geojson::IN_PLACE_ABOVE));
+    // A DuckDB file: its tables listed and each converted, Cancel looked at between tables, as
+    // Add Data From Database does (#4605); the layers are added where the command runs.
+    // One the command refuses (`fields`, or `columns`, which only Parquet takes) isn't converted.
+    if rustgis_data::source::duckdb::is_duckdb_name(&path) {
+        if fields_given(p).is_some() || columns_heard(p, &path).is_err() {
+            return None;
+        }
+        let key = duckdb_data_key(&path, p);
+        let db = rustgis_data::source::duckdb::Database::File(path.into());
+        let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+        let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+        return Some(ahead(NAME, key, move || -> PreparedFile { convert_file_tables(&db, wanted.as_deref(), crs.as_deref()) }));
+    }
     // A ZIP, a city model, a GML or a GPX file: its layers, read whole. A model named `.json` (not
     // `.city.json`) is a file of several layers only with options given, which Add Data reads as
     // it runs. A KML or KMZ (with its ground overlays) and a LandXML file are read as they are added.
@@ -5065,6 +5091,28 @@ fn file_layers(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     Ok(v)
+}
+
+/// Whether `info.fileLayers` with `p` is read ahead ([`file_layers_prepare`]): an ArcGIS package.
+pub fn lists_package_ahead(p: &Value) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    return ps(p, "path").is_some_and(super::packages::is_package);
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = p;
+        false
+    }
+}
+
+/// [`file_layers`]' read made ahead: an ArcGIS package unpacked and its datasets listed on the read
+/// thread (#4650). Other files are listed as the command runs, as before.
+fn file_layers_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if ps(p, "path").is_some_and(super::packages::is_package) {
+        return Ok(super::packages::list_ahead(s, p).into());
+    }
+    let _ = (s, p);
+    Ok(None::<super::reads::ReadWork>.into())
 }
 
 /// [`file_layers`]' listing.
@@ -6363,7 +6411,12 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
     {
         let db = database_param(p).ok_or("database is required")?;
         // Probed on a thread of its own by the desktop app ([`add_database_ahead`]).
-        if let Some(prepared) = super::reads::take::<PreparedDatabase>(s, &database_key(p)) {
+        // A read placed for this add is a PostGIS probe or a DuckDB file's conversion, by its kind.
+        if matches!(db, rustgis_data::source::duckdb::Database::File(_)) {
+            if let Some(converted) = super::reads::take::<PreparedFile>(s, &database_key(p)) {
+                return land_file_tables(s, p, &db, converted?);
+            }
+        } else if let Some(prepared) = super::reads::take::<PreparedDatabase>(s, &database_key(p)) {
             let (live, listed, probed) = prepared?;
             return land_live(s, p, &db, &live, probed, listed);
         }
@@ -6375,6 +6428,37 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
 /// each probed, or the add's error.
 #[cfg(not(target_arch = "wasm32"))]
 type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>), String>;
+
+/// A DuckDB file's tables converted ahead (#4605), or the add's error.
+#[cfg(not(target_arch = "wasm32"))]
+type PreparedFile = Result<ConvertedFile, String>;
+
+/// A DuckDB file's tables, each converted into GeoParquet in the cache (or why it wasn't), with
+/// how many there were before [`rustgis_data::source::duckdb::MAX_TABLES`] and the names past it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct ConvertedFile {
+    /// The file (and its write-ahead log) as it was before converting: a file changed by the time
+    /// the tables land is refused, so the rows added always come with the file they came from.
+    pub(crate) stamp: Option<FileStamp>,
+    pub(crate) total: usize,
+    pub(crate) skipped: Vec<String>,
+    pub(crate) converted: Vec<(rustgis_data::source::duckdb::Table, rustgis_data::Result<rustgis_data::source::duckdb::Output>)>,
+}
+
+/// A DuckDB file's size and time of change, and its `.wal`'s, if it has one.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type FileStamp = [Option<(u64, std::time::SystemTime)>; 2];
+
+/// What [`FileStamp`] keeps of the DuckDB file `db` now (its `.wal` too, which [`file_stamp`] doesn't
+/// take for a sidecar); `None` for a database that isn't a file.
+#[cfg(not(target_arch = "wasm32"))]
+fn duckdb_stamp(db: &rustgis_data::source::duckdb::Database) -> Option<FileStamp> {
+    let rustgis_data::source::duckdb::Database::File(f) = db else { return None };
+    let stamp = |p: &std::path::Path| std::fs::metadata(p).ok().and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let mut wal = f.clone().into_os_string();
+    wal.push(".wal");
+    Some([stamp(f), stamp(std::path::Path::new(&wal))])
+}
 
 /// The key of `layer.addDatabase`'s read made ahead. It holds the address with its secrets left
 /// out, and a hash of the address as given, so it needn't hold a password as text, and two
@@ -6391,12 +6475,16 @@ fn database_key(p: &Value) -> String {
 }
 
 /// Whether the app runs `layer.addDatabase` with `p` on its read queue: a PostGIS database is
-/// connected to and its tables probed there ([`add_database_ahead`]), others where it runs. Only
-/// the address is read: nothing is remembered before the command is let run.
+/// connected to and its tables probed there, and a DuckDB file's tables converted there
+/// ([`add_database_ahead`], #4605); MySQL, MariaDB and SQL Server where it runs. Only the address
+/// is read: nothing is remembered before the command is let run.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn reads_database_ahead(p: &Value) -> bool {
     let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else { return false };
-    matches!(rustgis_data::source::duckdb::Database::parse_secret(d).0, rustgis_data::source::duckdb::Database::Postgres(_))
+    matches!(
+        rustgis_data::source::duckdb::Database::parse_secret(d).0,
+        rustgis_data::source::duckdb::Database::Postgres(_) | rustgis_data::source::duckdb::Database::File(_)
+    )
 }
 
 /// What `layer.addDatabase` reads of a PostGIS database, made by the desktop app on a thread of
@@ -6412,6 +6500,18 @@ pub fn reads_database_ahead(p: &Value) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     use rustgis_data::source::duckdb::Database;
+    // A DuckDB file: its tables listed and each converted on the read thread, Cancel looked at
+    // between tables (#4605); the layers are added where the command runs.
+    // Only the address is read: a password is remembered when the command runs, not here.
+    if let Some(Database::File(f)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(|d| Database::parse_secret(d).0) {
+        let db = Database::File(std::path::absolute(&f).unwrap_or(f));
+        let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
+        let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+        let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedFile {
+            convert_file_tables(&db, wanted.as_deref(), crs.as_deref())
+        });
+        return Ok(Some(work).into());
+    }
     let Some((db @ Database::Postgres(_), inline)) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()).map(Database::parse_secret)
     else {
         return Ok(super::reads::Preparation::default());
@@ -6444,20 +6544,43 @@ fn add_database_ahead(s: &mut Session, p: &Value, c: super::reads::ReadContext) 
 /// DuckDB file's each converted once into GeoParquet in the cache, a connection's afresh.
 #[cfg(not(target_arch = "wasm32"))]
 fn add_tables(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database) -> CmdResult {
-    use rustgis_data::source::duckdb::{self, Database};
     if let Some(live) = LiveDb::connect(db) {
         return add_live(s, p, db, live);
     }
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    let (path, original) = match db {
+    let converted = convert_file_tables(db, ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()), crs)?;
+    land_file_tables(s, p, db, converted)
+}
+
+/// The name a database is said by, and the one kept as where its layers came from.
+#[cfg(not(target_arch = "wasm32"))]
+fn database_names(db: &rustgis_data::source::duckdb::Database) -> (String, String) {
+    use rustgis_data::source::duckdb::Database;
+    match db {
         Database::File(f) => {
             (f.display().to_string(), std::path::absolute(f).map(|p| p.display().to_string()).unwrap_or_else(|_| f.display().to_string()))
         }
         Database::Postgres(_) | Database::Mysql(_) | Database::Sqlserver(_) => (db.short(), db.label()),
-    };
+    }
+}
+
+/// Lists a database's tables with a geometry column (or the one `wanted` names) and converts each
+/// into GeoParquet in the cache, without the session: where the command runs, or on the desktop's
+/// read thread ([`add_database_ahead`], #4605), Cancel looked at between tables. One table's
+/// failure is the add's error; one of several is kept for [`land_file_tables`] to say. The tables
+/// are converted one after another, as before: each is a run of the `duckdb` program, which takes
+/// the memory and threads a table needs, so several at once would compete for them.
+#[cfg(not(target_arch = "wasm32"))]
+fn convert_file_tables(
+    db: &rustgis_data::source::duckdb::Database,
+    wanted: Option<&str>,
+    crs: Option<&str>,
+) -> Result<ConvertedFile, String> {
+    use rustgis_data::source::duckdb;
+    let (path, _) = database_names(db);
     let path = path.as_str();
     let err = |e: rustgis_data::DataError| e.with_context(path);
-    let tables = match ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()) {
+    let tables = match wanted {
         Some(l) => vec![duckdb::find_table_of(db, l).map_err(err)?],
         None => duckdb::tables_of(db).map_err(err)?,
     };
@@ -6469,23 +6592,47 @@ fn add_tables(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Dat
     let mut tables = tables;
     let skipped: Vec<String> =
         if total > duckdb::MAX_TABLES { tables.split_off(duckdb::MAX_TABLES).iter().map(|t| t.label()).collect() } else { Vec::new() };
+    let single = tables.len() == 1;
+    let stamp = duckdb_stamp(db);
+    let mut converted = Vec::with_capacity(tables.len());
+    for t in tables {
+        rustgis_data::progress::check().map_err(err)?;
+        let out = duckdb::convert_table_of(db, &t, crs);
+        if single && let Err(e) = out {
+            return Err(err(e));
+        }
+        converted.push((t, out));
+    }
+    Ok(ConvertedFile { stamp, total, skipped, converted })
+}
+
+/// Adds the tables [`convert_file_tables`] converted: an empty one left out quietly, one that
+/// failed said, the rest added as layers.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn land_file_tables(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Database, c: ConvertedFile) -> CmdResult {
+    use rustgis_data::source::duckdb;
+    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
+    let (path, original) = database_names(db);
+    let path = path.as_str();
+    let ConvertedFile { stamp, total, skipped, converted } = c;
+    if stamp.is_some() && stamp != duckdb_stamp(db) {
+        return Err(format!("{path} changed while its tables were converted: add it again"));
+    }
     let mut parts = Vec::new();
     let mut empty = 0usize;
-    let single = tables.len() == 1;
-    for t in tables {
-        let out = match duckdb::convert_table_of(db, &t, crs) {
+    for (t, out) in converted {
+        let out = match out {
             Ok(o) => o,
             // Empty tables (common in a PostGIS database: its TIGER geocoder's) are left out quietly.
-            Err(rustgis_data::DataError::Format(m)) if !single && m == duckdb::NO_ROWS => {
+            Err(rustgis_data::DataError::Format(m)) if m == duckdb::NO_ROWS => {
                 empty += 1;
                 continue;
             }
             // A table that fails doesn't stop the others.
-            Err(e) if !single => {
+            Err(e) => {
                 s.notify(e.with_context(format!("{path}: {}", t.label())), true);
                 continue;
             }
-            Err(e) => return Err(err(e)),
         };
         let origin = |family| rustgis_map::source::DuckdbOrigin {
             sql: None,
@@ -8402,18 +8549,12 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
                     // A server that stops answering ranges partway: downloaded, as below. By the
                     // error's own words, not a refusing server's (#3938).
                     Err(e) if rustgis_data::source::remote::reads_whole(&e.to_string()) => {}
-                    Err(e) => {
-                        let e = e.to_string();
-                        return Err(if e.starts_with(url) { e } else { format!("{url}: {e}") });
-                    }
+                    Err(e) => return Err(remote_open_failed(url, &e)),
                 }
             }
             // By the error's own words, not a refusing server's (#3938).
             Err(e) if rustgis_data::source::remote::reads_whole(&e.to_string()) => {}
-            Err(e) => {
-                let e = e.to_string();
-                return Err(if e.starts_with(url) { e } else { format!("{url}: {e}") });
-            }
+            Err(e) => return Err(remote_open_failed(url, &e)),
         }
     }
     // A GeoTIFF: read in place when it is cloud-optimised (tiled), otherwise downloaded whole. One
@@ -9268,6 +9409,17 @@ fn download_parts(
         crate::render::rustgis_tiles::cache::download_public_limited_omitting(&next, left, omit, step);
     } else {
         crate::render::rustgis_tiles::cache::download_limited_omitting(&next, left, omit, step);
+    }
+}
+
+/// Why a file at `url` couldn't be opened to read in place, named by its address. A failure the
+/// network gave (a time limit, a connection that couldn't be made) keeps its code first (#4972).
+fn remote_open_failed(url: &str, e: &rustgis_data::DataError) -> String {
+    let text = e.to_string();
+    let text = if text.starts_with(url) { text } else { format!("{url}: {text}") };
+    match e {
+        rustgis_data::DataError::Network(cause, _) => cause.code().message(text),
+        _ => text,
     }
 }
 
