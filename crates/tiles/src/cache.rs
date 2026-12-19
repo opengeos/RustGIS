@@ -299,6 +299,22 @@ impl Cache {
         });
         self.bytes = self.bytes.saturating_sub(dropped);
     }
+
+    /// Removes pending slots whose captured epoch fell below `floor` after archive-epoch
+    /// reclamation, so an unrelated in-flight read rejected by [`if_archive_current`] never
+    /// leaves its slot wedged in `Entry::Pending`.
+    fn forget_stale_pending(&mut self, floor: u64) {
+        let mut dropped = 0;
+        self.slots.retain(|_, slot| {
+            if matches!(slot.entry, Entry::Pending) && slot.epoch < floor {
+                dropped += slot.bytes();
+                false
+            } else {
+                true
+            }
+        });
+        self.bytes = self.bytes.saturating_sub(dropped);
+    }
 }
 
 fn cache() -> &'static Mutex<Cache> {
@@ -335,11 +351,17 @@ impl ArchiveEpochs {
         self.entries.get(resource_of(url)).copied().unwrap_or(self.floor)
     }
 
-    fn bump(&mut self, url: &str, rev: u64) {
+    /// Records `rev` for `url`, returning `Some(new_floor)` if reclamation advanced `floor`.
+    fn bump(&mut self, url: &str, rev: u64) -> Option<u64> {
         self.entries.insert(resource_of(url).to_string(), rev);
         if self.entries.len() > MAX_ARCHIVE_EPOCHS {
+            let before = self.floor;
             self.reclaim();
+            if self.floor > before {
+                return Some(self.floor);
+            }
         }
+        None
     }
 
     fn reclaim(&mut self) {
@@ -717,10 +739,11 @@ impl PublicOnly {
             }
         }
         if let Some(bloom) = self.overflow_suffixes.as_deref() {
-            for (idx, ch) in auth.char_indices() {
-                if ch == '.'
-                    && let Some(suffix) = auth.get(idx..)
-                {
+            // Probe every character boundary so non-dot suffixes (e.g. `-tiles.example.net` from
+            // `https://{s}-tiles.example.net/...` or `0.0.1` from `http://{switch:127.,...}0.0.1/...`)
+            // never false-negative after template overflow.
+            for (idx, _) in auth.char_indices() {
+                if let Some(suffix) = auth.get(idx..) {
                     let key = format!("{scheme}\0{suffix}");
                     if bloom.contains(key.as_bytes()) {
                         return true;
@@ -806,7 +829,9 @@ fn record_public(base: &str) -> bool {
             }
         }
     }
-    if !p.exact.contains(base) {
+    let already_overflow =
+        p.overflow_exact.as_deref().is_some_and(|b| b.contains(base.as_bytes())) && !p.named_templates.iter().any(|tpl| tpl.matches(base));
+    if !p.exact.contains(base) && !already_overflow {
         if p.exact.len() >= MAX_PUBLIC_ONLY {
             let _ = p.flush_exact_to_overflow();
         }
@@ -814,12 +839,22 @@ fn record_public(base: &str) -> bool {
             p.exact.insert(base.to_string());
             changed = true;
         } else {
-            let bloom = p.overflow_exact.get_or_insert_with(|| Box::new(Bloom::new()));
-            bloom.insert(base.as_bytes());
-            if bloom.is_dense() && !p.saturated {
-                p.saturated = true;
+            // If `exact` stayed full because every entry overrides a named template, fail closed
+            // for any named template matching `base` so exact restrictions never lose precedence
+            // to a named template once spilled into `overflow_exact`.
+            let before_named = p.named_templates.len();
+            p.named_templates.retain(|tpl| !tpl.matches(base));
+            if p.named_templates.len() != before_named {
+                changed = true;
             }
-            changed = true;
+            let bloom = p.overflow_exact.get_or_insert_with(|| Box::new(Bloom::new()));
+            if !bloom.contains(base.as_bytes()) {
+                bloom.insert(base.as_bytes());
+                changed = true;
+                if bloom.is_dense() && !p.saturated {
+                    p.saturated = true;
+                }
+            }
         }
     }
     changed
@@ -1544,15 +1579,23 @@ fn forget_resources(resources: &std::collections::HashSet<String>, bases: &std::
 pub fn reload_archive(url: &str) {
     let resource = resource_of(url);
     let mut epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
-    epochs.bump(resource, next_archive_revision());
-    lock().forget_archive(resource);
+    let floor_advanced = epochs.bump(resource, next_archive_revision());
+    {
+        let mut c = lock();
+        c.forget_archive(resource);
+        if let Some(floor) = floor_advanced {
+            c.forget_stale_pending(floor);
+        }
+    }
     let abandoned = crate::pmtiles::reload_archive(resource);
+    let abandoned_untracked = floor_advanced.map(|_| crate::pmtiles::forget_untracked_loading(&epochs.entries));
     crate::mbtiles::reload_archive(resource);
     crate::source::forget_archive(resource);
     crate::status::retain_urls(|u| resource_of(u) != resource);
     drop(epochs);
     // Dropping callbacks can complete tile answers and start queued reads: never under locks.
     drop(abandoned);
+    drop(abandoned_untracked);
     notify();
 }
 
@@ -1574,11 +1617,21 @@ pub(crate) fn change_cog_header<T>(url: &str, change: impl FnOnce() -> (T, bool)
     let resource = resource_of(url);
     let mut epochs = archive_epochs().lock().unwrap_or_else(|e| e.into_inner());
     let (result, replaced) = change();
-    if replaced {
-        epochs.bump(resource, next_archive_revision());
-        lock().forget_archive(resource);
-    }
+    let abandoned_untracked = if replaced {
+        let floor_advanced = epochs.bump(resource, next_archive_revision());
+        {
+            let mut c = lock();
+            c.forget_archive(resource);
+            if let Some(floor) = floor_advanced {
+                c.forget_stale_pending(floor);
+            }
+        }
+        floor_advanced.map(|_| crate::pmtiles::forget_untracked_loading(&epochs.entries))
+    } else {
+        None
+    };
     drop(epochs);
+    drop(abandoned_untracked);
     if replaced {
         notify();
     }
@@ -10577,5 +10630,70 @@ Connection: close
         assert_eq!(e, "http status: 404");
         let e = download_blocking_omitting_within(&format!("{base}/d"), 1024, within, &[403]).unwrap_err();
         assert_eq!(e, "http status: 404: gone");
+    }
+
+    #[test]
+    fn template_overflow_suffix_matches_dash_and_non_dot_boundaries() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        // Dash-prefixed and non-dot authority suffixes must remain Public after template overflow.
+        restrict_to_public("https://{s}-tiles.example.net/{z}/{x}/{y}.png");
+        restrict_to_public("http://{switch:127.,unused}0.0.1/{z}/{x}/{y}.png");
+        for i in 0..=MAX_PUBLIC_TEMPLATES {
+            restrict_to_public(&format!("https://{{s}}.t{i}.example.org/{{z}}/{{x}}/{{y}}.png"));
+        }
+        assert_eq!(ceiling_for("https://a-tiles.example.net/0/0/0.png"), crate::address::Reach::Public);
+        assert_eq!(ceiling_for("http://127.0.0.1/0/0/0.png"), crate::address::Reach::Public);
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn overflow_exact_preserves_precedence_over_named_template_and_is_idempotent() {
+        let _turn = turn();
+        *public_only().lock().unwrap() = PublicOnly::default();
+        let named_tpl = "http://127.0.0.1/{z}/{x}/{y}.png";
+        allow_named(named_tpl);
+        // Fill exact with entries matching the named template so flush_exact_to_overflow keeps all.
+        for i in 0..MAX_PUBLIC_ONLY {
+            let _ = record_public(&format!("http://127.0.0.1/0/0/{i}.png"));
+        }
+        // One more concrete URL matching the named template overflows into overflow_exact and must
+        // fail closed for the matching named template rather than returning Local.
+        let extra = format!("http://127.0.0.1/0/0/{MAX_PUBLIC_ONLY}.png");
+        assert!(record_public(&extra));
+        assert_eq!(ceiling_for(&extra), crate::address::Reach::Public);
+        // Re-recording the same overflowed URL must not claim a change again.
+        assert!(!record_public(&extra));
+        *public_only().lock().unwrap() = PublicOnly::default();
+    }
+
+    #[test]
+    fn archive_epoch_floor_reclaim_clears_stale_pending_slots() {
+        let _turn = turn();
+        clear();
+        let unrelated = "https://example.test/unrelated-pending-tile.png";
+        let initial_epoch = archive_epoch(unrelated);
+        {
+            let mut c = lock();
+            c.slots.insert(
+                unrelated.to_string(),
+                Slot {
+                    entry: Entry::Pending,
+                    ceiling: crate::address::Reach::Public,
+                    other: None,
+                    used: 1,
+                    asked: Instant::now(),
+                    epoch: initial_epoch,
+                },
+            );
+        }
+        for i in 0..=(MAX_ARCHIVE_EPOCHS + 8) {
+            reload_archive(&format!("https://example.test/reloaded-{i}.pmtiles"));
+        }
+        assert!(
+            !lock().slots.contains_key(unrelated),
+            "advancing archive-epoch floor must clear stale Pending slots for untracked resources"
+        );
+        clear();
     }
 }

@@ -620,6 +620,27 @@ pub(crate) fn reload_archive(archive: &str) -> impl Sized {
     (state, removed)
 }
 
+/// Drops in-flight `Loading` archive and leaf entries whose archive is not explicitly tracked in
+/// `tracked` when `ArchiveEpochs` advances its floor, returning their waiters to drop outside locks.
+pub(crate) fn forget_untracked_loading(tracked: &HashMap<String, u64>) -> impl Sized + use<> {
+    let mut all_archives = archives().lock().unwrap_or_else(|e| e.into_inner());
+    let archive_keys: Vec<String> = all_archives
+        .iter()
+        .filter(|(a, s)| matches!(s, State::Loading(_)) && !tracked.contains_key(a.as_str()))
+        .map(|(a, _)| a.clone())
+        .collect();
+    let removed_archives: Vec<_> = archive_keys.into_iter().filter_map(|k| all_archives.remove(&k)).collect();
+    drop(all_archives);
+    let mut all_leaves = leaves().lock().unwrap_or_else(|e| e.into_inner());
+    let leaf_keys: Vec<_> = all_leaves
+        .iter()
+        .filter(|((a, _), l)| matches!(l, Leaf::Loading(_)) && !tracked.contains_key(a.as_str()))
+        .map(|(k, _)| k.clone())
+        .collect();
+    let removed_leaves: Vec<_> = leaf_keys.into_iter().filter_map(|k| all_leaves.remove(&k)).collect();
+    (removed_archives, removed_leaves)
+}
+
 /// An archive's header and metadata: `Ok(None)` while they are read (the map draws again once
 /// they arrive).
 pub fn info(archive: &str) -> Result<Option<Arc<Info>>, String> {
