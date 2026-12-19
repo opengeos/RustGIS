@@ -155,7 +155,9 @@ fn a_session_script_says_what_it_leaves_out() {
     let mark = clean.notice_mark();
     let text = clean.run("project.sessionScript", &json!({"format": "command"})).unwrap()["text"].as_str().unwrap().to_string();
     assert!(text.contains("turned off here") && !text.contains("Unseen"), "{text}");
-    assert!(clean.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedSessionCommands)), "{text}");
+    let said: Vec<String> =
+        clean.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedSessionCommands)).map(|n| n.text.clone()).collect();
+    assert!(said.len() == 1 && said[0].contains("doesn't hold how many") && !said[0].contains(" 0 "), "{said:?}");
     // Turned off by a script's line, it leaves no entry; the log still counts it. Asked for the
     // state it is in, the log says so rather than that it changed; a failed switch is a comment.
     let mut nested = Session::new(Project::default());

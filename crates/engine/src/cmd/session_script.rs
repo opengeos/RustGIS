@@ -249,8 +249,11 @@ fn script(s: &mut Session, p: &Value) -> CmdResult {
     let dropped = s.log.dropped();
     let n = u64::try_from(comments).unwrap_or(u64::MAX).saturating_add(dropped);
     if n > 0 || cleared || off {
-        let template = if cleared || off {
-            "The session script can't do {n} of the session's commands again as they ran ({comments} are comments saying why, {dropped} are no longer in the session log), and leaves out what ran before the log was cleared or while it was off."
+        // The log doesn't count what ran before it was cleared or while it was off.
+        let template = if (cleared || off) && n == 0 {
+            "The session script leaves out what ran before the session log was cleared or while it was off: the log doesn't hold how many commands that was."
+        } else if cleared || off {
+            "The session script can't do {n} of the session's commands again as they ran ({comments} are comments saying why, {dropped} are no longer in the session log), and leaves out what ran before the log was cleared or while it was off, which the log doesn't count."
         } else {
             "The session script can't do {n} of the session's commands again as they ran: {comments} are comments saying why, {dropped} are no longer in the session log."
         };
