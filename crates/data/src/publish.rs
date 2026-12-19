@@ -581,18 +581,43 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<(&Dataset, &Da
     };
     // File reads number rows anew; persistent layer ids can have gaps after a deletion.
     // Hash-keyed buckets with exact geometry verification retain correspondence without storing a
-    // full serialized copy of every geometry.
-    let mut at: std::collections::HashMap<u64, Vec<(usize, bool)>> = std::collections::HashMap::with_capacity(read.len());
+    // full serialized copy of every geometry. The single-entry variant stays inline so distinct
+    // geometries need no per-row heap allocation.
+    enum RowBucket {
+        One {
+            first: usize,
+            ambiguous: bool,
+        },
+        #[expect(clippy::box_collection, reason = "keeps RowBucket at 16 bytes so non-colliding entries stay inline")]
+        Many(Box<Vec<(usize, bool)>>),
+    }
+    let mut at: std::collections::HashMap<u64, RowBucket> = std::collections::HashMap::with_capacity(read.len());
     for (i, f) in read.iter().enumerate() {
         crate::progress::check()?;
         let hash = number_geometry_key(f.geometry())?;
-        let bucket = at.entry(hash).or_default();
-        if let Some((first, ambiguous)) =
-            bucket.iter_mut().find(|(first, _)| read.get(*first).is_some_and(|r| r.geometry() == f.geometry()))
-        {
-            *ambiguous |= raw.get(*first).zip(raw.get(i)).is_some_and(|(a, b)| a.geometry() != b.geometry());
-        } else {
-            bucket.push((i, false));
+        match at.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(RowBucket::One { first: i, ambiguous: false });
+            }
+            std::collections::hash_map::Entry::Occupied(mut slot) => match slot.get_mut() {
+                RowBucket::One { first, ambiguous } => {
+                    if read.get(*first).is_some_and(|r| r.geometry() == f.geometry()) {
+                        *ambiguous |= raw.get(*first).zip(raw.get(i)).is_some_and(|(a, b)| a.geometry() != b.geometry());
+                    } else {
+                        let existing = (*first, *ambiguous);
+                        *slot.get_mut() = RowBucket::Many(Box::new(vec![existing, (i, false)]));
+                    }
+                }
+                RowBucket::Many(bucket) => {
+                    if let Some((first, ambiguous)) =
+                        bucket.iter_mut().find(|(first, _)| read.get(*first).is_some_and(|r| r.geometry() == f.geometry()))
+                    {
+                        *ambiguous |= raw.get(*first).zip(raw.get(i)).is_some_and(|(a, b)| a.geometry() != b.geometry());
+                    } else {
+                        bucket.push((i, false));
+                    }
+                }
+            },
         }
     }
     let mut rows = Vec::with_capacity(ds.features.len());
@@ -600,13 +625,18 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<(&Dataset, &Da
         // A shape taken as the file holds it is quick, but a layer of many is not.
         crate::progress::check()?;
         let hash = number_geometry_key(f.geometry())?;
-        let matched = at
-            .get(&hash)
-            .and_then(|bucket| bucket.iter().find(|(first, _)| read.get(*first).is_some_and(|r| r.geometry() == f.geometry())));
-        if matched.is_some_and(|(_, ambiguous)| *ambiguous) {
+        let matched = at.get(&hash).and_then(|bucket| match bucket {
+            RowBucket::One { first, ambiguous } => {
+                read.get(*first).is_some_and(|r| r.geometry() == f.geometry()).then_some((*first, *ambiguous))
+            }
+            RowBucket::Many(items) => {
+                items.iter().copied().find(|(first, _)| read.get(*first).is_some_and(|r| r.geometry() == f.geometry()))
+            }
+        });
+        if matched.is_some_and(|(_, ambiguous)| ambiguous) {
             return Err(DataError::Format("several source shapes read as the same geometry but have different native coordinates; their correspondence is ambiguous, so nothing was written".into()));
         }
-        let held = matched.and_then(|&(i, _)| raw.get(i));
+        let held = matched.and_then(|(i, _)| raw.get(i));
         let mut row = f.to_feature();
         match held {
             Some(h) => row.geometry = h.geometry().cloned(),

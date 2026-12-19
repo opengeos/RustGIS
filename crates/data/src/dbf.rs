@@ -409,10 +409,9 @@ pub(crate) fn has_deleted_records(dbf: &[u8]) -> bool {
     let Some(end) = count.checked_mul(record_len) else {
         return false;
     };
-    let Some(records_bytes) = body.get(..end) else {
-        return false;
-    };
-    records_bytes.chunks_exact(record_len).any(|record| record.first() == Some(&b'*'))
+    // A truncated body is scanned as far as it goes: a deleted record that is there is still deleted.
+    let present = body.get(..end.min(body.len())).unwrap_or_default();
+    present.chunks_exact(record_len).any(|record| record.first() == Some(&b'*'))
 }
 
 #[cfg(not(target_arch = "wasm32"))]

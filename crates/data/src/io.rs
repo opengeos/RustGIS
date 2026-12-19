@@ -16437,6 +16437,26 @@ mod tests {
         assert_eq!(shapefile_values_notes(&ds, "a.shp").iter().map(|n| n.loss).collect::<Vec<_>>(), [Some(ChangedCut), Some(DroppedValue)]);
     }
 
+    #[test]
+    fn zipped_shapefile_write_bytes_noted_reports_dbase_value_losses() {
+        use crate::loss::LossCode::{ChangedCut, DroppedValue};
+        let fields = vec![Field::new("note", FieldType::Text), Field::new("issued", FieldType::Date)];
+        let mut lossy = Dataset::new("d", GeometryType::Point, fields.clone());
+        lossy.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text("x".repeat(300)), Value::Text("soon".into())]);
+        let (_, left_out, notes, _) = write_bytes_noted(&lossy, "zip", Crs::LonLat, "a.zip").unwrap();
+        assert_eq!(left_out, 0);
+        let codes: Vec<_> = notes.iter().filter_map(|n| n.loss).collect();
+        assert!(codes.contains(&ChangedCut), "expected ChangedCut in {notes:?}");
+        assert!(codes.contains(&DroppedValue), "expected DroppedValue in {notes:?}");
+
+        let mut clean = Dataset::new("d", GeometryType::Point, fields);
+        clean
+            .push(Some(Geometry::Point(Coord::new(1.0, 2.0))), vec![Value::Text("ok".into()), Value::parse("2026-03-05", FieldType::Date)]);
+        let (_, left_out, notes, _) = write_bytes_noted(&clean, "zip", Crs::LonLat, "a.zip").unwrap();
+        assert_eq!(left_out, 0);
+        assert!(notes.is_empty(), "expected no notes for clean input: {notes:?}");
+    }
+
     /// A Shapefile's date fields are written as `.dbf` dates and read back as dates, whole and
     /// streamed; its date-times as text. A date that isn't one (`20260230`) is null and said, and
     /// its shape is kept; a blank or zero date is just null; a year padded with spaces is read.
