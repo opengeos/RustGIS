@@ -42,8 +42,8 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
         return Ok(read);
     }
     if src.splits_kinds() && src.splits_in_one_read() {
-        // What doesn't fit is read as before, which says it in its own words.
-        return match read_split(src)? {
+        // Only copies that don't fit leave the table to the ordinary read; its other errors are its own.
+        return match read_split(src, true)? {
             Some(read) => Ok(read),
             None => super::materialize(src),
         };
@@ -53,22 +53,26 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
         return Ok(read);
     }
     drop(read);
-    // What doesn't fit is read as before, which says it in its own words.
-    match read_split(src)? {
-        Some(read) => Ok(read),
-        None => super::materialize(src),
+    match read_split(src, false) {
+        Err(DataError::Cancelled) => Err(DataError::Cancelled),
+        Ok(Some(read)) => Ok(read),
+        // The ordinary read just succeeded: what the read by type refuses, it reads as before.
+        Ok(None) | Err(_) => super::materialize(src),
     }
 }
 
-/// [`materialize`]'s read by type; `None` when it doesn't fit the read budget, leaving the source
-/// to the ordinary read.
-fn read_split(src: &dyn FeatureSource) -> Result<Option<(Dataset, ReadReport)>> {
+/// [`materialize`]'s read by type; `None` leaves the source to the ordinary read. A source read
+/// this way first (`first`) has the rules of the ordinary chunked read it replaces
+/// ([`super::read_chunks`]): no row cap, and a read past the budget is refused in the same words,
+/// unless the copies for the other types are what passed it.
+fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, ReadReport)>> {
     // Held until the rows are moved, so a read starting meanwhile plans for what is left.
     let reserved = super::read_budget::reserve();
     let budget = usize::try_from(reserved.bytes()).unwrap_or(usize::MAX);
     let info = src.info();
+    let refusal = || DataError::Format(super::whole_read_refusal(info, reserved.bytes(), reserved.cap()));
     if info.count.is_some_and(|n| n.saturating_mul(size_of::<Feature>() as u64) > reserved.bytes()) {
-        return Ok(None);
+        return if first { Err(refusal()) } else { Ok(None) };
     }
     let mixed = Cell::new(0);
     let refused = Cell::new(false);
@@ -79,11 +83,13 @@ fn read_split(src: &dyn FeatureSource) -> Result<Option<(Dataset, ReadReport)>> 
     let builder = crate::columns::ReadBuilder::new(&info.fields);
     let Some(read) = super::read_whole_rows(src, builder, budget, too_large, Some(&mixed)) else { return Ok(None) };
     let (mut batch, held) = match read {
+        // Without copies, the ordinary read holds as much and is refused too.
+        Err(_) if refused.get() && first && mixed.get() == 0 => return Err(refusal()),
         Err(_) if refused.get() => return Ok(None),
         read => read?,
     };
     // The rows with their copies for the other types, within a whole read's cap.
-    if super::check_read_at_once_summary(info, &batch, held.len()).is_err() {
+    if !first && super::check_read_at_once_summary(info, &batch, held.len()).is_err() {
         return Ok(None);
     }
     if mixed.get() == 0 {
@@ -294,6 +300,85 @@ mod tests {
         assert_eq!(lost_note(&sink, 1).and_then(|n| n.loss), Some(LossCode::DroppedGeometry));
         drop(sink);
         assert_eq!(chunked.len(), 1);
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    /// A source that loses parts in its ordinary read and fails its read by type: `one_read` reads
+    /// by type first, as a database table does. Counts both reads.
+    struct Failing {
+        info: super::super::SourceInfo,
+        one_read: bool,
+        reads: AtomicUsize,
+        by_type: AtomicUsize,
+    }
+
+    impl Failing {
+        fn new(one_read: bool) -> Failing {
+            let info = super::super::SourceInfo {
+                name: "t".into(),
+                format: "test",
+                geometry_type: GeometryType::Point,
+                fields: Vec::new(),
+                extent: rustgis_geom::Extent::EMPTY,
+                count: Some(1),
+                crs: "EPSG:4326".into(),
+                indexed: false,
+                notes: Default::default(),
+                zm_dropped: false,
+            };
+            Failing { info, one_read, reads: AtomicUsize::new(0), by_type: AtomicUsize::new(0) }
+        }
+    }
+
+    impl FeatureSource for Failing {
+        fn info(&self) -> &super::super::SourceInfo {
+            &self.info
+        }
+
+        fn read(&self, _: &super::super::Request) -> Result<super::super::Batch> {
+            self.reads.fetch_add(1, Relaxed);
+            let mut batch = super::super::Batch { complete: true, matched: 1, ..Default::default() };
+            batch.features.push(Feature { id: 1, geometry: Some(Geometry::Point(Coord::new(1.0, 2.0))), attrs: Vec::new() });
+            batch.notes.extend(super::super::part_kept_note(1));
+            Ok(batch)
+        }
+
+        fn splits_kinds(&self) -> bool {
+            true
+        }
+
+        fn splits_in_one_read(&self) -> bool {
+            self.one_read
+        }
+
+        fn visit_every_kind(
+            &self,
+            _: &dyn Fn(usize) -> Result<()>,
+            _: &dyn Fn() -> usize,
+            _: &Cell<usize>,
+            _: &mut dyn FnMut(Feature, usize) -> Result<()>,
+        ) -> Option<Result<super::super::Batch>> {
+            self.by_type.fetch_add(1, Relaxed);
+            Some(Err(DataError::Format("t: the connection dropped".into())))
+        }
+    }
+
+    /// A file whose read by type fails after its ordinary read worked still loads, with the notice
+    /// of the parts lost. A database table is read by type only, so its error is said, not retried.
+    #[test]
+    fn a_failed_read_by_type_falls_back_for_a_file_and_is_said_for_a_table() {
+        let file = Failing::new(false);
+        let (ds, report) = materialize(&file).unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(report.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)));
+        assert!(file.reads.load(Relaxed) >= 2, "read again after the read by type failed");
+        assert_eq!(file.by_type.load(Relaxed), 1);
+
+        let table = Failing::new(true);
+        let error = materialize(&table).unwrap_err().to_string();
+        assert!(error.contains("the connection dropped"), "{error}");
+        assert_eq!((table.reads.load(Relaxed), table.by_type.load(Relaxed)), (0, 1));
     }
 
     /// Rows whose copies don't fit the budget stay where they are.

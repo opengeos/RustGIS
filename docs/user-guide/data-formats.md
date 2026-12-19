@@ -57,7 +57,9 @@ feature is in the layer of each of its types, with the same attributes, so count
 several of these layers count it more than once. A notice says how many features were split. A file
 whose features each have one type still loads as one layer, even when their types differ. Layers
 split from a GeoJSON file can be edited in the project and exported as new files. Publish to Source
-is unavailable because each layer holds only part of the file.
+is unavailable because each layer holds only part of the file. Layers split from a database table
+are ordinary project layers too: they can be edited and exported, but edits aren't saved back to
+the table.
 
 When GeoPackage, GeoParquet and FlatGeobuf files are linked (read in place), inside a zip, read
 by a tool, or too large to split within the memory for whole reads, only the parts of a feature's
