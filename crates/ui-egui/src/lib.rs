@@ -1021,6 +1021,12 @@ pub struct Services {
     /// waits for another copy: [`PrefUpdate::Busy`] instead. `None` where one copy of the app
     /// keeps its preferences (the browser): `save_pref` is used.
     pub update_pref: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Option<String>) -> PrefUpdate>>,
+    /// Like [`Services::update_pref`], but requires the cross-process lock (never writes unlocked)
+    /// and lets the callback refuse to overwrite a value written by a newer build (`Err(())` ->
+    /// [`PrefUpdate::Refused`]). On success (or post-replace sync failure), supersedes any queued
+    /// write for the key. Used for shortcut preferences so an older window or persistent browser
+    /// tab never overwrites a newer build's capability-bearing shortcuts (#5025).
+    pub update_pref_checked: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Result<Option<String>, ()>) -> PrefUpdate>>,
     /// Saves again what `save_pref` left to save while another copy of the app saved its own
     /// preferences (the desktop's), waiting up to the given time for it (none during the run,
     /// a little as the app closes); whether any is still left. `None` where nothing is ever
@@ -1561,6 +1567,10 @@ pub struct UiState {
     pub(crate) shortcut_preferences_blocked: bool,
     /// The shortcut changes are too many to save: they apply only to this session.
     pub(crate) shortcut_preferences_full: bool,
+    /// A checked shortcut save found the preferences lock busy and will be retried.
+    pub(crate) shortcut_preferences_retry: bool,
+    /// Earliest time to retry a busy checked shortcut save.
+    pub(crate) shortcut_preferences_retry_at: Option<web_time::Instant>,
     pub tab_strip_rect: Option<egui::Rect>,
     /// Where the left and right panes were drawn on the last frame, while they show.
     pub pane_rects: [Option<egui::Rect>; 2],
@@ -1906,6 +1916,8 @@ impl Default for UiState {
             label_weights: false,
             shortcut_preferences_blocked: false,
             shortcut_preferences_full: false,
+            shortcut_preferences_retry: false,
+            shortcut_preferences_retry_at: None,
             tab_strip_rect: None,
             pane_rects: [None; 2],
             in_use: inuse::InUse::default(),
@@ -10156,6 +10168,9 @@ impl RustGisApp {
         self.save_relief_presets();
         // After the frame's other saves, so one that found another copy saving is tried again.
         if let Some(retry) = sourcespane::retry_prefs(self) {
+            ctx.request_repaint_after(retry);
+        }
+        if let Some(retry) = shortcutui::retry_save(self) {
             ctx.request_repaint_after(retry);
         }
         cswui::poll(self);

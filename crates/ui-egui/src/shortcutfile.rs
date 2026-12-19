@@ -232,8 +232,11 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 if app.ui.shortcut_preferences_blocked {
                     return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
                 }
-                app.ui.keymap = merged;
-                shortcutui::save(app);
+                let previous = std::mem::replace(&mut app.ui.keymap, merged);
+                if shortcutui::save_checked(app) == crate::PrefUpdate::Refused {
+                    app.ui.keymap = previous;
+                    return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
+                }
                 app.ui.shortcut_editor.import = None;
                 shortcutui::report_skipped(app, &skipped);
             } else {
@@ -300,7 +303,11 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 return Err(tl!("Too many shortcut changes to save.").into());
             }
             app.ui.keymap = next;
-            shortcutui::save(app);
+            if reset_all {
+                shortcutui::save_reset(app);
+            } else {
+                shortcutui::save(app);
+            }
             app.ui.shortcut_editor.import = None;
             Ok(Value::Null)
         }

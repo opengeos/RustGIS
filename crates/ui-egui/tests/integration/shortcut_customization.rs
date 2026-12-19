@@ -475,24 +475,88 @@ fn imported_unknown_plugin_binding_runs_after_plugin_load() {
     assert!(rp::unload("shortcut-late"));
 }
 
-/// Saved preferences remain forward tolerant, while imported typos are rejected atomically.
+/// Saved preferences with unknown binding fields load valid bindings while preserving the stored
+/// text untouched until Reset All, and imported typos are rejected atomically (#5025).
 #[test]
 fn preference_extra_fields_load_but_import_extra_fields_are_rejected() {
     use serde_json::json;
-    let prefs = Arc::new(Mutex::new(HashMap::from([(
-        "shortcut_changes".into(),
-        r#"[{"keys":"D","command":"select.clear","future":true}]"#.into(),
-    )])));
+    let raw = r#"[{"keys":"D","command":"select.clear","future":true}]"#;
+    let prefs = Arc::new(Mutex::new(HashMap::from([("shortcut_changes".into(), raw.into())])));
     let mut h = harness(prefs.clone());
     assert!(h.state().ui.keymap.bindings.iter().any(|b| b.chord.key == egui::Key::D && b.command == "select.clear"));
+    // Unknown field in legacy array marks preferences blocked so edits apply to this session only
+    // and never drop `"future": true` on disk until an explicit Reset All.
     h.state_mut().run("ui.shortcuts.set", json!({"keys":"F8","command":"ui.theme"})).unwrap();
-    assert!(prefs.lock().unwrap()["shortcut_changes"].contains("F8"), "extra fields must not block subsequent saves");
-    let reloaded = harness(prefs.clone());
+    assert!(h.state().ui.keymap.bindings.iter().any(|b| b.chord.key == egui::Key::F8 && b.command == "ui.theme"));
+    assert_eq!(prefs.lock().unwrap()["shortcut_changes"], raw, "unknown fields must be preserved until Reset All");
+    // Reloading still sees the original stored binding; explicit Reset All replaces it and unlocks saving.
+    let mut reloaded = harness(prefs.clone());
     assert!(reloaded.state().ui.keymap.bindings.iter().any(|b| b.chord.key == egui::Key::D && b.command == "select.clear"));
+    reloaded.state_mut().run("ui.shortcuts.reset", Value::Null).unwrap();
+    reloaded.state_mut().run("ui.shortcuts.set", json!({"keys":"F8","command":"ui.theme"})).unwrap();
+    assert!(prefs.lock().unwrap()["shortcut_changes"].contains("F8"), "clean preferences save normally after Reset All");
     let before = h.state().ui.keymap.clone();
     let text = json!({"rustgis_shortcuts":1,"bindings":[{"keys":"D","command":"ui.theme","parms":{}}]}).to_string();
     assert!(h.state_mut().run("ui.shortcuts.import", json!({"text":text,"confirm":true})).is_err());
     assert_eq!(h.state().ui.keymap, before);
+}
+
+/// Concurrent newer shortcut preferences saved by another window or tab are never overwritten by
+/// an older window's edits or confirmed imports, and busy locks retry cleanly (#5025).
+#[test]
+fn checked_shortcut_save_protects_concurrent_newer_envelope_and_retries_busy() {
+    use rustgis_ui_egui::PrefUpdate;
+    use serde_json::json;
+    let stored = Arc::new(Mutex::new(HashMap::<String, String>::new()));
+    let busy_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let (s_load, s_save, s_upd, b_upd) = (stored.clone(), stored.clone(), stored.clone(), busy_once.clone());
+    let mut app = RustGisApp::new(Session::new(Project::default())).with_services(Services {
+        load_pref: Some(Box::new(move |k| s_load.lock().unwrap().get(k).cloned())),
+        save_pref: Some(Box::new(move |k, v| {
+            s_save.lock().unwrap().insert(k.into(), v.into());
+        })),
+        update_pref_checked: Some(Box::new(move |k, f| {
+            if b_upd.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                return PrefUpdate::Busy;
+            }
+            let mut guard = s_upd.lock().unwrap();
+            let held = guard.get(k).cloned();
+            match f(held.as_deref()) {
+                Err(()) => PrefUpdate::Refused,
+                Ok(None) => PrefUpdate::Unchanged,
+                Ok(Some(v)) => {
+                    guard.insert(k.into(), v);
+                    PrefUpdate::Saved
+                }
+            }
+        })),
+        ..Default::default()
+    });
+    // First edit sees Busy, marks retry; exit flush retries and saves cleanly.
+    app.run("ui.shortcuts.set", json!({"keys":"F8","command":"select.clear"})).unwrap();
+    assert!(stored.lock().unwrap().get("shortcut_changes").is_none(), "busy lock must not write");
+    app.save_prefs_at_exit(std::time::Duration::from_millis(50));
+    assert!(stored.lock().unwrap()["shortcut_changes"].contains("F8"), "busy retry must persist once lock clears");
+
+    // Another window/tab saves a newer capability envelope while this window is still open.
+    let newer = r#"{"requires":["future.shortcut-cap"],"bindings":[{"keys":"F7","command":"ui.theme"}]}"#;
+    stored.lock().unwrap().insert("shortcut_changes".into(), newer.into());
+
+    // Ordinary edit applies in memory but refuses to overwrite the newer envelope on disk.
+    app.run("ui.shortcuts.set", json!({"keys":"F9","command":"ui.theme"})).unwrap();
+    assert_eq!(stored.lock().unwrap()["shortcut_changes"], newer);
+    assert!(app.session.notices.iter().any(|n| n.text.contains("Reset All")));
+
+    // Confirmed import is also refused without overwriting disk or replacing the active keymap.
+    let before = app.ui.keymap.clone();
+    let doc = json!({"rustgis_shortcuts":1,"bindings":[{"keys":"F6","command":"select.clear"}]}).to_string();
+    assert!(app.run("ui.shortcuts.import", json!({"text":doc,"confirm":true})).is_err());
+    assert_eq!(app.ui.keymap, before);
+    assert_eq!(stored.lock().unwrap()["shortcut_changes"], newer);
+
+    // Explicit Reset All replaces the newer envelope as requested.
+    app.run("ui.shortcuts.reset", Value::Null).unwrap();
+    assert_ne!(stored.lock().unwrap()["shortcut_changes"], newer);
 }
 
 /// Export/import must work even when valid saved preferences reach the exact payload limit.
