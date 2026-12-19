@@ -8044,7 +8044,7 @@ fn read_dbf(
     ds.features = builder.finish();
     report.messages.extend(deleted_records_note(name, left_out, false));
     dbf_notices(&ds, &mut report, &counts);
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, Some(*budget));
     match report.skipped {
         0 => {}
         1 => report.messages.push(crate::loss::Note::loss(
@@ -8498,7 +8498,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     if ds.geometry_type == GeometryType::None {
         ds.geometry_type = if not_numbers > 0 && source_kind != GeometryType::None { source_kind } else { header_kind };
     }
-    integral_numeric_to_integer(&mut ds, &decimals);
+    integral_numeric_to_integer(&mut ds, &decimals, None);
     // Held in its own system when it has one RustGIS converts; only coordinates read as
     // longitude/latitude are checked for being so.
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
@@ -8577,8 +8577,9 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
 
 /// A dBASE Numeric column with no decimals declared whose values are all whole numbers
 /// within ±9.0e15 is read as Integer. A column with decimals declared (decimals > 0)
-/// remains Double.
-fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
+/// remains Double. The values changed are typed again within `scratch` bytes (if given): what the
+/// read has left.
+fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8], scratch: Option<usize>) {
     const LIMIT: f64 = 9.0e15;
     for fi in 0..ds.fields.len() {
         if ds.fields.get(fi).map(|f| f.ty) != Some(FieldType::Double) {
@@ -8600,7 +8601,7 @@ fn integral_numeric_to_integer(ds: &mut Dataset, decimals: &[u8]) {
             f.ty = FieldType::Integer;
         }
         ds.features
-            .try_each_value_mut(fi, |_, v| {
+            .try_each_value_mut_within(fi, scratch, |_, v| {
                 if let Value::Float(x) = *v {
                     *v = Value::Int(x as i64);
                 }
@@ -11229,10 +11230,10 @@ mod tests {
             ds
         };
         let mut missing = layer();
-        integral_numeric_to_integer(&mut missing, &[]);
+        integral_numeric_to_integer(&mut missing, &[], None);
         assert_eq!(missing.fields[0].ty, FieldType::Double);
         let mut none_declared = layer();
-        integral_numeric_to_integer(&mut none_declared, &[0]);
+        integral_numeric_to_integer(&mut none_declared, &[0], None);
         assert_eq!(none_declared.fields[0].ty, FieldType::Integer);
     }
 

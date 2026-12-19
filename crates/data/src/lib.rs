@@ -853,7 +853,9 @@ impl<'de> serde::de::Visitor<'de> for RowsVisitor {
                     "row widths would add too much attribute padding: repair the layer's extra attributes before opening it",
                 ));
             }
-            features.try_extend_read(part, next_width).map_err(|_| A::Error::custom("not enough memory to store the layer's rows"))?;
+            features
+                .try_extend_read(part, next_width, None)
+                .map_err(|_| A::Error::custom("not enough memory to store the layer's rows"))?;
             progress::check().map_err(A::Error::custom)?;
             if last {
                 return Ok(features);

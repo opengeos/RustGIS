@@ -144,6 +144,17 @@ impl Typed {
         len.saturating_mul(size_of::<i64>()).saturating_add(if nulls { len.div_ceil(64).saturating_mul(size_of::<u64>()) } else { 0 })
     }
 
+    /// What typing a chunk of `len` rows allocates while its values are still held: the numbers
+    /// and, with an empty row, the bits, each its own allocation.
+    fn scratch_for(len: usize, nulls: bool) -> usize {
+        allocation_block(len.saturating_mul(size_of::<i64>())).saturating_add(if nulls { Self::bits_scratch(len) } else { 0 })
+    }
+
+    /// The bits of a chunk of `len` rows, as allocated.
+    fn bits_scratch(len: usize) -> usize {
+        allocation_block(len.div_ceil(64).saturating_mul(size_of::<u64>()))
+    }
+
     /// `values` as numbers, if [`number_kind`] found them all of one type: `None` when the
     /// buffers can't be had, and the caller keeps the values.
     fn of(values: &[Value], ints: bool, nulls: bool) -> Option<Typed> {
@@ -229,6 +240,7 @@ impl Typed {
         if value.is_null() {
             if self.set.is_empty() {
                 let words = self.len().div_ceil(64);
+                crate::rows_copy::allocate(Self::bits_scratch(self.len()));
                 let Ok(mut all) = reserved::<u64>(words) else {
                     // Undo the number written: the caller promotes the chunk instead.
                     self.restore(i, &old);
@@ -314,11 +326,13 @@ impl Col {
         Col { dense: values, dict: None, typed: None }
     }
 
-    /// `values` as numbers when they are all numbers of one type or Null, else as they are: what a
-    /// part built from a batch keeps, with no encoder scratch beyond the numbers.
-    pub(crate) fn typed_or_dense(values: Vec<Value>) -> Col {
+    /// `values` as numbers when they are all numbers of one type or Null and their buffers fit in
+    /// `scratch` bytes (if given), else as they are: what a part built from a batch keeps, with no
+    /// encoder scratch beyond the numbers.
+    pub(crate) fn typed_or_dense(values: Vec<Value>, scratch: Option<usize>) -> Col {
         if values.len() >= DICT_MIN_ROWS
             && let Some((ints, nulls)) = number_kind(&values)
+            && scratch.is_none_or(|limit| Typed::scratch_for(values.len(), nulls) <= limit)
             && let Some(typed) = Typed::of(&values, ints, nulls)
         {
             return Col { dense: Vec::new(), dict: None, typed: Some(typed) };
@@ -345,8 +359,8 @@ impl Col {
             Ok(col) => return col,
             Err(values) => values,
         };
-        if let (Some((ints, nulls)), Some(bytes)) = (kind, typed_bytes)
-            && budget.is_none_or(|limit| allocation_block(bytes) <= limit)
+        if let Some((ints, nulls)) = kind
+            && budget.is_none_or(|limit| Typed::scratch_for(len, nulls) <= limit)
             && let Some(typed) = Typed::of(&values, ints, nulls)
         {
             return Col { dense: Vec::new(), dict: None, typed: Some(typed) };
@@ -550,11 +564,6 @@ impl Col {
     }
 
     #[cfg(test)]
-    pub(crate) fn last(&self) -> Option<&Value> {
-        self.len().checked_sub(1).and_then(|i| self.get(i))
-    }
-
-    #[cfg(test)]
     pub(crate) fn as_ptr(&self) -> *const Value {
         if let Some(t) = &self.typed {
             return match &t.nums {
@@ -617,7 +626,10 @@ impl Col {
                 Ok(old) => old,
                 // A value of another type: this chunk alone is kept as values from now on, at most
                 // `PART` rows, the footprint `main` holds for every part.
-                Err(value) => self.make_dense().get_mut(i).map(|cell| std::mem::replace(cell, value)),
+                Err(value) => {
+                    crate::rows_copy::allocate(self.decoded_bytes());
+                    self.make_dense().get_mut(i).map(|cell| std::mem::replace(cell, value))
+                }
             };
         }
         match self.dict.as_deref_mut() {
@@ -1501,8 +1513,14 @@ impl Table {
     }
 
     /// Appends a read batch to a table owned by its reader. All variable-sized destination
-    /// buffers are reserved before filling them. The reader discards the table on error.
-    pub(crate) fn try_extend_read(&mut self, rows: Vec<Feature>, width: usize) -> Result<(), std::collections::TryReserveError> {
+    /// buffers are reserved before filling them. A part's numbers are typed only within `scratch`
+    /// bytes (if given) beyond what the reader holds. The reader discards the table on error.
+    pub(crate) fn try_extend_read(
+        &mut self,
+        rows: Vec<Feature>,
+        width: usize,
+        scratch: Option<usize>,
+    ) -> Result<(), std::collections::TryReserveError> {
         if rows.is_empty() {
             return Ok(());
         }
@@ -1543,6 +1561,15 @@ impl Table {
                     c.push(attrs.next().unwrap_or(Value::Null));
                 }
             }
+            // A part this batch completes is typed as one read whole is.
+            if p.len() == PART {
+                for c in &mut p.cols {
+                    let col = Arc::make_mut(c);
+                    if !col.is_encoded() {
+                        *col = Col::typed_or_dense(std::mem::take(&mut col.dense), scratch);
+                    }
+                }
+            }
         }
         while !rows.as_slice().is_empty() {
             let n = rows.len().min(PART);
@@ -1561,10 +1588,10 @@ impl Table {
                     c.push(attrs.next().unwrap_or(Value::Null));
                 }
             }
-            // Numbers are typed, which takes no scratch beyond the numbers and a quarter of the
+            // Numbers are typed, which takes no scratch beyond the numbers and a third of the
             // values they replace; nothing else is encoded: a bounded area read checks its budget
             // against dense rows.
-            cols.extend(values.into_iter().map(|c| Arc::new(Col::typed_or_dense(c))));
+            cols.extend(values.into_iter().map(|c| Arc::new(Col::typed_or_dense(c, scratch))));
             self.parts.push(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols });
         }
         self.restart();
@@ -1630,11 +1657,13 @@ impl Table {
             let grown = allocation_block(DICT16_MAX.saturating_mul(size_of::<Value>()))
                 .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<u16>())))
                 .saturating_add(allocation_block(column.len().saturating_mul(size_of::<u16>())));
-            // A typed column promotes without growing first.
+            // A typed column promotes without growing first, but a Null written to one with no
+            // empty row adds its bits before that.
+            let bits = column.typed.as_ref().filter(|t| t.set.is_empty()).map_or(0, |t| Typed::bits_scratch(t.len()));
             let worst = if column.dict.is_some() {
                 piece_bytes.saturating_add(column.decoded_bytes()).saturating_add(grown)
             } else if column.is_encoded() {
-                piece_bytes.saturating_add(column.decoded_bytes())
+                piece_bytes.saturating_add(column.decoded_bytes()).saturating_add(bits)
             } else {
                 piece_bytes
             };
@@ -1958,11 +1987,13 @@ impl Table {
     }
 
     /// Calls `f` on field `field`'s value in each row, in order, to change it in place, copying
-    /// the parts of the column another owner holds first.
+    /// the parts of the column another owner holds first. Each part changed is typed or encoded
+    /// again within `scratch` bytes (if given).
     pub(crate) fn each_value_mut<E>(
         &mut self,
         field: usize,
         copy: &mut dyn FnMut(usize),
+        scratch: Option<usize>,
         mut f: impl FnMut(usize, &mut Value) -> Result<(), E>,
     ) -> Result<(), E> {
         let mut row = 0usize;
@@ -1974,7 +2005,7 @@ impl Table {
             }
             // The values changed (a reader's text read as numbers, whole numbers as integers) are
             // stored as a reader's are, typed or encoded where that keeps less.
-            Arc::make_mut(c).encode(None);
+            Arc::make_mut(c).encode(scratch);
         }
         Ok(())
     }
@@ -2390,18 +2421,19 @@ mod tests {
     #[test]
     fn reader_reserves_destination_columns() {
         let mut t = Table::default();
-        assert!(t.try_extend_read(rows(1), usize::MAX).is_err());
+        assert!(t.try_extend_read(rows(1), usize::MAX, None).is_err());
         assert_eq!(t.len(), 0);
         let mut t = Table::default();
-        t.try_extend_read(rows(PART - 1), 2).unwrap();
+        t.try_extend_read(rows(PART - 1), 2, None).unwrap();
         t.try_extend_read(
             vec![Feature::new(5_000, None, vec![Value::Null, Value::Null, Value::Int(3)]), Feature::new(5_001, None, vec![])],
             3,
+            None,
         )
         .unwrap();
         assert_eq!(t.len(), PART + 1);
-        assert_eq!(t.parts()[0].cols[2].first(), Some(&Value::Null));
-        assert_eq!(t.parts()[0].cols[2].last(), Some(&Value::Int(3)));
+        assert_eq!(t.parts()[0].cols[2].cloned(0), Some(Value::Null));
+        assert_eq!(t.parts()[0].cols[2].cloned(PART - 1), Some(Value::Int(3)));
         assert_eq!(t.parts()[1].cols[2].to_vec(), vec![Value::Null]);
     }
 
@@ -2744,21 +2776,32 @@ mod tests {
         let keep: Vec<bool> = (0..t.len()).map(|i| i.is_multiple_of(2)).collect();
         t.retain(&keep, &mut |_| {});
         assert_eq!(column_values(&t), left.iter().step_by(2).map(|&i| value(i)).collect::<Vec<_>>());
-        // Read batches type their parts too; appending to a typed tail decodes it first.
+        // Read batches type their parts too; appending to a typed tail decodes it first, and the
+        // part a later batch completes is typed again.
+        let ints = |range: std::ops::Range<usize>| -> Vec<Feature> {
+            range.map(|i| Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64)])).collect()
+        };
         let mut read = Table::default();
-        read.try_extend_read((0..PART + 100).map(|i| Feature::new(i as u64 + 1, None, vec![Value::Int(i as i64)])).collect(), 1).unwrap();
+        read.try_extend_read(ints(0..PART + 100), 1, None).unwrap();
         assert!(read.parts().iter().all(|p| p.cols[0].is_typed()));
-        read.try_extend_read(vec![Feature::new(1, None, vec![Value::Null])], 1).unwrap();
-        let mut expected: Vec<Value> = (0..PART + 100).map(|i| Value::Int(i as i64)).collect();
-        expected.push(Value::Null);
+        read.try_extend_read(vec![Feature::new(1, None, vec![Value::Null])], 1, None).unwrap();
+        assert!(!read.parts()[1].cols[0].is_typed());
+        read.try_extend_read(ints(PART + 101..PART * 2), 1, None).unwrap();
+        assert!(read.parts()[1].cols[0].is_typed());
+        let mut expected: Vec<Value> = (0..PART * 2).map(|i| Value::Int(i as i64)).collect();
+        expected[PART + 100] = Value::Null;
         assert_eq!(column_values(&read), expected);
+        // With no room to type them, a batch's numbers are kept as they are.
+        let mut tight = Table::default();
+        tight.try_extend_read(ints(0..PART), 1, Some(0)).unwrap();
+        assert!(!tight.parts()[0].cols[0].is_typed());
     }
 
     #[test]
     fn values_changed_in_place_are_typed_again() {
         // A reader's whole floats read as integers (a dBASE Numeric field), and text read as numbers.
         let mut t = column_of(PART, |i| Value::Float(i as f64));
-        t.each_value_mut(0, &mut |_| {}, |_, v| {
+        t.each_value_mut(0, &mut |_| {}, None, |_, v| {
             if let Value::Float(f) = *v {
                 *v = Value::Int(f as i64);
             }

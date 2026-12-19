@@ -599,12 +599,17 @@ impl Features {
         t.extend(rows, &mut copy);
     }
 
-    /// Appends rows to a fresh reader-owned table, propagating allocation failures. A reader
-    /// discards the table if allocation fails.
-    pub(crate) fn try_extend_read(&mut self, rows: Vec<Feature>, width: usize) -> Result<(), std::collections::TryReserveError> {
+    /// Appends rows to a fresh reader-owned table, propagating allocation failures, typing numbers
+    /// within `scratch` bytes (if given). A reader discards the table if allocation fails.
+    pub(crate) fn try_extend_read(
+        &mut self,
+        rows: Vec<Feature>,
+        width: usize,
+        scratch: Option<usize>,
+    ) -> Result<(), std::collections::TryReserveError> {
         self.max_id = None;
         let (table, _) = self.table_mut(true);
-        table.try_extend_read(rows, width)
+        table.try_extend_read(rows, width, scratch)
     }
 
     /// Removes row `row`, moving the rows after it up one, and returns it; `None`, and nothing
@@ -675,11 +680,22 @@ impl Features {
     /// the parts of the column a copy of the layer (an Undo snapshot) holds. An error from `f`
     /// stops it there, the rows before changed.
     pub fn try_each_value_mut<E>(&mut self, field: usize, f: impl FnMut(usize, &mut Value) -> Result<(), E>) -> Result<(), E> {
+        self.try_each_value_mut_within(field, None, f)
+    }
+
+    /// [`Features::try_each_value_mut`] for a reader, typing or encoding the parts changed only
+    /// within the `scratch` bytes (if given) its read has left.
+    pub(crate) fn try_each_value_mut_within<E>(
+        &mut self,
+        field: usize,
+        scratch: Option<usize>,
+        f: impl FnMut(usize, &mut Value) -> Result<(), E>,
+    ) -> Result<(), E> {
         if field >= self.table.ncols() || self.is_empty() {
             return Ok(());
         }
         let (t, mut copy) = self.table_mut(false);
-        t.each_value_mut(field, &mut copy, f)
+        t.each_value_mut(field, &mut copy, scratch, f)
     }
 
     /// Calls `visit` with the rows as features, a part (up to a few thousand rows) at a time, in
