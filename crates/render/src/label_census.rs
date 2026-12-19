@@ -3,6 +3,7 @@
 //! report. Nothing is kept, and no placement changes, when none is open.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use rustgis_map::LabelKey;
 
@@ -17,8 +18,6 @@ pub struct CensusPlaced {
     pub x: f32,
     pub y: f32,
     pub text: String,
-    /// Distinct characters in this label that had no glyph in its font or fallbacks (#4992).
-    pub missing_glyphs: Vec<char>,
 }
 
 /// A label left out: for want of room, past the labels a placement reads, or under a frame's grid
@@ -34,6 +33,9 @@ pub struct CensusLeftOut {
 pub struct LabelCensus {
     pub placed: Vec<CensusPlaced>,
     pub left_out: Vec<CensusLeftOut>,
+    /// Distinct characters with no glyph in the label's font or fallbacks, stored sparsely only
+    /// for placed labels that actually lost glyphs so clean maps pay zero per-label overhead (#4992).
+    pub missing_by_placed: HashMap<LabelKey, Box<[char]>>,
 }
 
 thread_local! {
@@ -99,6 +101,7 @@ pub(crate) fn record(
 ) {
     OPEN.with_borrow_mut(|open| {
         let Some(census) = open else { return };
+        census.missing_by_placed.clear();
         census.placed = labels
             .iter()
             .skip(fixed)
@@ -106,8 +109,11 @@ pub(crate) fn record(
             .filter(|(l, (key, _))| key.0 != u32::MAX && !l.text.is_empty())
             .map(|(l, (key, moved))| {
                 let (x, y) = middle(l);
-                let missing_glyphs = crate::text::missing_glyphs_for_label(l);
-                CensusPlaced { key, moved, x, y, text: one_line(&l.text), missing_glyphs }
+                let missing = crate::text::missing_glyphs_for_label(l);
+                if !missing.is_empty() {
+                    census.missing_by_placed.insert(key, missing.into_boxed_slice());
+                }
+                CensusPlaced { key, moved, x, y, text: one_line(&l.text) }
             })
             .collect();
         census.left_out = left_out
@@ -123,13 +129,14 @@ pub(crate) fn record(
 pub(crate) fn cover_all(keys: impl IntoIterator<Item = LabelKey>) {
     OPEN.with_borrow_mut(|open| {
         let Some(census) = open else { return };
-        let gone: std::collections::HashSet<LabelKey> = keys.into_iter().collect();
+        let gone: HashSet<LabelKey> = keys.into_iter().collect();
         if gone.is_empty() {
             return;
         }
         let prev = std::mem::take(&mut census.placed);
         for p in prev {
             if gone.contains(&p.key) {
+                census.missing_by_placed.remove(&p.key);
                 census.left_out.push(CensusLeftOut { key: p.key, text: p.text });
             } else {
                 census.placed.push(p);

@@ -9,7 +9,7 @@
 //! answer is the map as it was when the command was asked, whatever changes while it is drawn:
 //! the command has nothing to apply that could go stale.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use rustgis_data::loss::{LossCode, Note};
 use rustgis_map::{LabelKey, Layer, Map};
@@ -356,17 +356,17 @@ fn count(job: Job) -> Result<(Value, usize, usize, Vec<Note>), String> {
     let wanted: Vec<&Layer> = map.layers.iter().filter(|l| layers.contains(&l.id)).collect();
     let wanted_at: HashMap<u32, usize> = wanted.iter().enumerate().map(|(at, l)| (l.id, at)).collect();
     let mut names: BTreeMap<(usize, usize, u64), Name> = BTreeMap::new();
-    let mut missing_by_layer: Vec<std::collections::BTreeSet<char>> = vec![std::collections::BTreeSet::new(); wanted.len()];
+    let mut missing_by_layer: Vec<BTreeSet<char>> = vec![BTreeSet::new(); wanted.len()];
     let place_of = |key: LabelKey| wanted_at.get(&key.0).map(|&at| (at, key.2, key.1));
     for (i, p) in census.placed.iter().enumerate() {
         if i.is_multiple_of(1024) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
         }
         let Some(at) = place_of(p.key) else { continue };
-        if !p.missing_glyphs.is_empty()
+        if let Some(missing) = census.missing_by_placed.get(&p.key)
             && let Some(bucket) = missing_by_layer.get_mut(at.0)
         {
-            bucket.extend(p.missing_glyphs.iter().copied());
+            bucket.extend(missing.iter().copied());
         }
         let name = names.entry(at).or_insert_with(|| Name { placed: None, moved: false, text: p.text.clone() });
         name.moved |= p.moved;

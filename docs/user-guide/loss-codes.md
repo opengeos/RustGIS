@@ -1007,7 +1007,7 @@ Points, lines or polygons in view were left out of the obstacles that labels kee
 
 **Where you see it:** drawing or exporting a map (or running `labels.report`) when layers marked as label obstacles have more features, line samples or polygon rings in view than a frame's obstacle budget holds.
 
-**What to do:** Zoom in, filter the layer, or lower its obstacle weight so fewer features need to be tracked as obstacles.
+**What to do:** Zoom in, filter the layer, or set its obstacle weight to zero if labels may overlap its features.
 
 ### `approximated.label-report` { #approximated.label-report }
 

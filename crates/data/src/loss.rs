@@ -531,7 +531,7 @@ loss_codes! {
         "approximated.label-obstacles",
         Approximated,
         "Points, lines or polygons in view were left out of the obstacles that labels keep clear of, because a frame holds only as many obstacles as memory allows and walks only so much of its lines, outlines and fills.",
-        "Zoom in, filter the layer, or lower its obstacle weight so fewer features need to be tracked as obstacles.",
+        "Zoom in, filter the layer, or set its obstacle weight to zero if labels may overlap its features.",
     ),
     ApproximatedLabelReport => (
         "approximated.label-report",
