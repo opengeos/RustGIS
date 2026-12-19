@@ -128,11 +128,8 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         for note in &info.notes {
             s.say(note.clone().prefixed(&name));
         }
-        if editable.matched > limit as u64 {
-            s.notify(
-                format!("{name}: loaded {n} of {} rows; the others aren't edited, and saving leaves them as they are", editable.matched),
-                false,
-            );
+        if let Some(note) = gpkg_load_limit_note(n, editable.matched, limit) {
+            s.say(note.prefixed(&name));
         }
         if let Some(note) = skipped_gpkg_note(editable.skipped) {
             s.say(note.prefixed(&name));
@@ -440,12 +437,8 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
         ..edit.clone()
     };
     let mut notes = info.notes.clone();
-    if editable.matched > limit as u64 {
-        notes.push(format!(
-            "loaded {} of {} rows; the others aren't edited, and saving leaves them as they are",
-            ds.features.len(),
-            editable.matched
-        ));
+    if let Some(note) = gpkg_load_limit_note(ds.features.len(), editable.matched, limit) {
+        notes.push(note);
     }
     if let Some(note) = skipped_gpkg_note(editable.skipped) {
         notes.push(note);
@@ -501,6 +494,18 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
     }
 }
 
+/// Coded loss notice when a GeoPackage editable read matched more rows than `limit`; `None` when
+/// every matching row fell within `limit`.
+#[cfg(not(target_arch = "wasm32"))]
+fn gpkg_load_limit_note(loaded: usize, matched: u64, limit: usize) -> Option<rustgis_data::loss::Note> {
+    (matched > limit as u64).then(|| {
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedOverLimit,
+            format!("loaded {loaded} of {matched} rows; the others aren't edited, and saving leaves them as they are"),
+        )
+    })
+}
+
 /// Coded loss notice for GeoPackage rows skipped because their geometry could not be read;
 /// `None` when every row read cleanly.
 #[cfg(not(target_arch = "wasm32"))]
@@ -517,7 +522,7 @@ fn skipped_gpkg_note(skipped: u64) -> Option<rustgis_data::loss::Note> {
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::skipped_gpkg_note;
+    use super::{gpkg_load_limit_note, skipped_gpkg_note};
 
     #[test]
     fn gpkg_skipped_rows_emit_dropped_feature_code_only_when_skipped() {
@@ -528,5 +533,11 @@ mod tests {
         let two = skipped_gpkg_note(2).unwrap();
         assert_eq!(two.loss, Some(rustgis_data::loss::LossCode::DroppedFeature));
         assert!(two.text.contains("2 rows") && two.text.contains("weren't loaded"), "{}", two.text);
+
+        assert!(gpkg_load_limit_note(5, 5, 100).is_none());
+        assert!(gpkg_load_limit_note(3, 5, 100).is_none());
+        let over = gpkg_load_limit_note(99, 150, 100).unwrap();
+        assert_eq!(over.loss, Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+        assert!(over.text.contains("loaded 99 of 150 rows"), "{}", over.text);
     }
 }

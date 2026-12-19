@@ -581,15 +581,16 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
     }
 }
 
-/// Emits the truncation notice on `pg.addLayer` only when the table matched more rows than `limit`,
-/// rather than when undecodable rows were skipped below the limit.
+/// Emits the truncation notice on `pg.addLayer` with `LossCode::DroppedOverLimit` only when the
+/// table matched more rows than `limit`, rather than when undecodable rows were skipped below the
+/// limit.
 #[cfg(not(target_arch = "wasm32"))]
 fn emit_load_limit_notice(s: &mut Session, layer_name: &str, loaded: u64, matched: u64, limit: usize) {
     if matched > limit as u64 {
-        s.notify(
+        s.say(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedOverLimit,
             format!("{layer_name}: loaded {loaded} of {matched} rows; narrow them with a condition (where) to edit the others"),
-            false,
-        );
+        ));
     }
 }
 
@@ -938,13 +939,14 @@ mod tests {
         assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
         assert!(said[0].text.starts_with("Parcels: 2 rows"), "{}", said[0].text);
 
-        // Rows exceeding LIMIT emit both the LIMIT notice and the DroppedFeature notice.
+        // Rows exceeding LIMIT emit both the DroppedOverLimit notice and the DroppedFeature notice.
         let mark = s.notice_mark();
         super::emit_load_limit_notice(&mut s, "Parcels", 99, 150, 100);
         super::emit_editable_read_notes(&mut s, "Parcels", 1, None, None);
         let said = s.notices_since(mark);
         assert_eq!(said.len(), 2, "{said:?}");
-        assert!(said[0].loss().is_none() && said[0].text.contains("loaded 99 of 150 rows"), "{}", said[0].text);
+        assert_eq!(said[0].loss(), Some(rustgis_data::loss::LossCode::DroppedOverLimit));
+        assert!(said[0].text.contains("loaded 99 of 150 rows"), "{}", said[0].text);
         assert_eq!(said[1].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
         assert!(said[1].text.starts_with("Parcels: 1 row"), "{}", said[1].text);
     }
