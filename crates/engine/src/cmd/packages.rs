@@ -848,15 +848,82 @@ pub(crate) fn say_unremoved(s: &mut Session, (named, total): &(Vec<PathBuf>, usi
     }
 }
 
+/// `info.fileLayers`' read of a package: the package unpacked (or its folder found) and its
+/// datasets' layers listed, each in a session of its own whose notices are said by the command.
+struct ListRead {
+    listed: Result<(Opened, Vec<Option<DatasetLayers>>), String>,
+}
+
+/// One dataset's listing ([`super::layer::listed_layers`]) and what it said; `None` for a raster
+/// GDAL reads, listed by its name.
+struct DatasetLayers {
+    listing: Result<Value, String>,
+    /// Each notice's text, whether it is an error, its loss code, and whether it is a warning.
+    said: Vec<(String, bool, Option<rustgis_data::loss::LossCode>, bool)>,
+}
+
+/// The key a package's listing is placed under: the whole call.
+fn list_key(p: &Value) -> String {
+    format!("package-layers:{p}")
+}
+
+/// `info.fileLayers`' read of a package, made on its read thread (#4650): unpacked, and each of
+/// its datasets listed, as [`list`] would here, its progress and Cancel the read's. The command
+/// takes it ([`list`]).
+pub(crate) fn list_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
+    let path = ps(p, "path")?.to_string();
+    let packages = folder(s, &path).ok()?;
+    let p = p.clone();
+    Some(super::reads::ahead("List Layers in File", list_key(&p), move || ListRead { listed: unpack_and_list(&path, &packages, &p) }))
+}
+
+/// The package at `path` unpacked and its datasets listed ([`ListRead`]).
+fn unpack_and_list(path: &str, packages: &Path, p: &Value) -> Result<(Opened, Vec<Option<DatasetLayers>>), String> {
+    let opened = open(path, packages, &json!({"path": path}))?;
+    let mut listed = Vec::with_capacity(opened.contents.items.len());
+    // One session for the listings, its notices taken after each.
+    let mut own = Session::new(crate::Project::default());
+    rustgis_data::progress::begin(opened.contents.items.len());
+    for item in &opened.contents.items {
+        // Cancel looked at between datasets too, which a reader may not.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        // Listed by its name: its subdatasets aren't `info.fileLayers`'s to list.
+        if is_gdal_raster(item) {
+            listed.push(None);
+            rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+            continue;
+        }
+        // A dataset's own count is part of this one dataset, and must not reset the package's
+        // monotonic dataset count. Cancel still reaches the listing through the cancel-only probe.
+        let listing = rustgis_data::progress::without_counting(|| {
+            super::layer::listed_layers(&mut own, &listing_params(&opened.unpacked.folder.join(item), p))
+        });
+        // A listing Cancel stopped is the read's outcome, not this dataset's failure.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let warning = |n: &crate::Notice| n.severity == rustgis_data::diagnostics::Severity::Warning;
+        let said = own.notices.drain(..).map(|n| (n.text.clone(), n.error, n.loss(), warning(&n))).collect();
+        listed.push(Some(DatasetLayers { listing, said }));
+        rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
+    }
+    Ok((opened, listed))
+}
+
 /// `info.fileLayers` of a package: unpacks it (or finds its folder) and lists its datasets, a
 /// file holding several layers, and a geodatabase holding one, by each of them
-/// (`p30/chile.gdb/roads`).
+/// (`p30/chile.gdb/roads`). Run by the desktop's `app.run` (Command Search, List Tables), the
+/// unpack and the listings are made ahead, on a read thread ([`list_ahead`]); other callers list
+/// on their own thread.
 pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let path = super::layer::s_req(p, "path")?;
-    let packages = folder(s, path)?;
-    let opened = open(path, &packages, &json!({"path": path}));
+    let read = match super::reads::take::<ListRead>(s, &list_key(p)) {
+        Some(read) => read.listed,
+        None => {
+            let packages = folder(s, path)?;
+            unpack_and_list(path, &packages, p)
+        }
+    };
     s.say_packages_left_behind();
-    let Opened { contents, unpacked, .. } = opened?;
+    let (Opened { contents, unpacked, .. }, listings) = read?;
     let shown = Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned());
     // Said once a session for each package, as Add Data says them.
     if s.packages_said.insert((unpacked.folder.clone(), unpacked.id.clone())) {
@@ -865,15 +932,20 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let mut layers = Vec::new();
     let mut rasters = Vec::new();
     let mut unlisted: Vec<String> = Vec::new();
-    for item in &contents.items {
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    for (item, listed) in contents.items.iter().zip(listings) {
         let name = item_name(item);
-        // Listed by its name: its subdatasets aren't `info.fileLayers`'s to list.
-        if is_gdal_raster(item) {
+        let Some(DatasetLayers { listing, said }) = listed else {
             layers.push(name);
             continue;
+        };
+        // What each listing said, said here: a loss with its code, a warning as a warning.
+        for (text, error, loss, warning) in said {
+            match loss {
+                Some(code) => s.say(rustgis_data::loss::Note::loss(code, text)),
+                None if warning && !error => s.warn(text),
+                None => s.notify(text, error),
+            }
         }
-        let listing = super::layer::listed_layers(s, &listing_params(&unpacked.folder.join(item), p));
         // Listed by its name still, for Add Data to say what is wrong with it; said after, once.
         if let Err(e) = &listing {
             unlisted.push(format!("{name} ({e})"));
@@ -1004,11 +1076,58 @@ mod tests {
     /// A CityJSON model that lists two layers, `m Road` and `m Building`.
     const MODEL: &[u8] = br#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[0,0,0],[10,0,0],[10,10,0],[0,10,0]],"CityObjects":{"r":{"type":"Road","geometry":[{"type":"MultiPoint","lod":"0","boundaries":[0,1]}]},"b":{"type":"Building","geometry":[{"type":"MultiSurface","lod":"0","boundaries":[[[0,1,2,3]]]}]}}}"#;
 
+    /// Listing this model starts an inner progress count of three CityObjects.
+    const THREE_OBJECT_MODEL: &[u8] = br#"{"type":"CityJSON","version":"2.0","transform":{"scale":[1,1,1],"translate":[0,0,0]},"vertices":[[0,0,0]],"CityObjects":{"a":{"type":"Road","geometry":[{"type":"MultiPoint","lod":"0","boundaries":[0]}]},"b":{"type":"Road","geometry":[{"type":"MultiPoint","lod":"0","boundaries":[0]}]},"c":{"type":"Road","geometry":[{"type":"MultiPoint","lod":"0","boundaries":[0]}]}}}"#;
+
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("rustgis-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// A reused package's listing counts datasets, without an inner format resetting that count.
+    #[test]
+    fn a_package_listing_counts_each_dataset() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[derive(Default)]
+        struct Counted {
+            done: AtomicU64,
+            total: AtomicU64,
+        }
+        impl rustgis_data::progress::Probe for Counted {
+            fn cancelled(&self) -> bool {
+                false
+            }
+            fn begin(&self, total: u64) {
+                self.total.store(total, Ordering::Relaxed);
+                self.done.store(0, Ordering::Relaxed);
+            }
+            fn advance(&self, n: u64) {
+                self.done.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+
+        let dir = scratch("package-listing-progress");
+        let path = package_of(
+            &dir,
+            &[("esriinfo/item.pkinfo", INFO), ("p30/a.city.json", THREE_OBJECT_MODEL), ("p30/b.city.json", THREE_OBJECT_MODEL)],
+        );
+        let packages = dir.join("Packages");
+        let p = json!({"path": path.display().to_string()});
+        unpack_and_list(&path.display().to_string(), &packages, &p).unwrap();
+
+        let probe = Arc::new(Counted::default());
+        let installed = rustgis_data::progress::install(Some(probe.clone()));
+        let (_, listed) = unpack_and_list(&path.display().to_string(), &packages, &p).unwrap();
+        drop(installed);
+
+        assert_eq!(listed.len(), 2);
+        assert_eq!(probe.total.load(Ordering::Relaxed), 2, "the package has two datasets");
+        assert_eq!(probe.done.load(Ordering::Relaxed), 2, "both datasets were listed");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A dataset holding several layers is listed once for all the layers of it named; one named
@@ -1142,6 +1261,40 @@ mod tests {
             .find(|n| n.text.contains("2000 of its datasets weren't added; the first, p30/bad.gpkg/n0: "))
             .unwrap_or_else(|| panic!("{notices:?}"));
         assert!(said.loss().is_some() && !said.text.ends_with("n0: "), "{}", said.text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A package's listing says again what its datasets' own listings said, as the session listing
+    /// them heard it: clean datasets give no loss notice, and a dataset that couldn't be listed is
+    /// said once, listed by its name (#4650).
+    #[test]
+    fn a_package_listing_says_its_datasets_notices_once() {
+        let dir = scratch("package-layers-notices");
+        let gpkg = many_tables(&dir, 3, 2);
+        let towns = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let path = package_of(
+            &dir,
+            &[
+                ("esriinfo/item.pkinfo", INFO),
+                ("p30/many.gpkg", &gpkg),
+                ("p30/bad.gpkg", b"not a GeoPackage"),
+                ("p30/towns.geojson", towns),
+            ],
+        );
+        let mut s = Session::new(crate::Project::default());
+        s.set_packages_folder(Some(dir.join("Packages")));
+        let mark = s.notice_mark();
+        let listed = list(&mut s, &json!({"path": path.display().to_string()})).unwrap();
+        assert_eq!(listed["count"], 7, "{listed}");
+        let notices = s.notices_since(mark);
+        assert!(notices.iter().all(|n| n.loss().is_none() && !n.error), "{notices:?}");
+        let unlisted: Vec<_> = notices.iter().filter(|n| n.text.contains("couldn't be listed")).collect();
+        assert_eq!(unlisted.len(), 1, "{notices:?}");
+        assert!(
+            unlisted[0].text.starts_with("P.mpkx: the layers of 1 dataset couldn't be listed, so it is listed by its name: p30/bad.gpkg ("),
+            "{}",
+            unlisted[0].text
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
