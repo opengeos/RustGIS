@@ -711,6 +711,13 @@ fn a_marker_lines_offset_past_the_farthest_is_said() {
             "{mark} {line}: {across:?} {along:?}"
         );
     }
+    // The line's own along offset past the farthest, a mark's taking it back: read as is.
+    let line_along = r#"0"/><Option name="offset_along_line" type="QString" value="20000"/><Option name="offset_along_line_unit" type="QString" value="Pixel"#;
+    let (cut, _, along, _) = read("-15000,0", line_along);
+    assert!(!cut && along.iter().any(|x| close(*x, 5000.0)), "{along:?}");
+    // An infinite one is past the farthest.
+    let (cut, across, _, not_number) = read("0,inf", "0");
+    assert!(cut && !not_number && across.iter().any(|y| close(*y, most)), "{across:?}");
     let (cut, _, along, _) = read("20000,0", "0");
     assert!(cut && along.iter().any(|x| close(*x, crate::symbology::MAX_MARKER_INTERVAL)), "{along:?}");
 }

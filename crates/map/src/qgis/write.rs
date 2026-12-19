@@ -152,7 +152,7 @@ fn left_out(layer: &Layer, said: &mut Said) {
         said.dropped("its definition query or time window, which filter the features drawn, and which a QGIS style doesn't hold");
     }
     if layer.priority != 0 {
-        said.dropped("its draw priority above other layers, which a QGIS style has no setting for");
+        said.dropped("its draw priority over or under other layers, which a QGIS style has no setting for");
     }
 }
 
@@ -633,7 +633,7 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
             }
             FillPattern::Dots { marker, size, outline, outline_width, spacing, displacement, offset } => {
                 // RustGIS draws a dot no smaller than a point (one of no size not at all).
-                if size > 0.0 && size < MIN_MARKER_SIZE {
+                if size > 0.0 && size < MIN_MARKER_SIZE && (c.a() > 0 || outline.is_some_and(|o| o.a() > 0 && outline_width > 0.0)) {
                     said.approximated(SMALLEST);
                 }
                 let size = if size > 0.0 { size.max(MIN_MARKER_SIZE) } else { size };
