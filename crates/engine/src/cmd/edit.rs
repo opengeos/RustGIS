@@ -2000,7 +2000,11 @@ fn delete_field(s: &mut Session, p: &Json) -> CmdResult {
         };
         NoticeText::format(
             key,
-            [("layer", l.name.clone().into()), ("classes", clauses_gone.join(", ").into()), ("field", removed.clone().into())],
+            [
+                ("layer", l.name.clone().into()),
+                ("classes", NoticeText::list_capped(clauses_gone.into_iter().map(NoticeText::from).collect())),
+                ("field", removed.clone().into()),
+            ],
         )
     });
     let [label_note, priority_note] = [label_gone, priority_gone].map(|mut gone| match gone.len() {
@@ -2400,12 +2404,10 @@ fn and_text(mut parts: Vec<NoticeText>) -> NoticeText {
     }
 }
 
-/// Joins independently translatable phrases with `"; "`.
+/// Joins independently translatable phrases, naming at most [`NoticeText::list_capped`]'s cap
+/// and counting the rest so a layer with many label classes stays bounded in recursion depth.
 fn semi_text(items: impl IntoIterator<Item = NoticeText>) -> NoticeText {
-    items
-        .into_iter()
-        .reduce(|first, next| NoticeText::format("{first}; {next}", [("first", first), ("next", next)]))
-        .unwrap_or_else(|| String::new().into())
+    NoticeText::list_capped(items.into_iter().collect())
 }
 
 pub(crate) type TableHandler = fn(&mut Session, &Json) -> CmdResult;
@@ -5318,5 +5320,24 @@ mod point_tests {
         assert!(del_translated.iter().any(|t| t.contains("UMRISSFARBE and UMRISSBREITE")), "{del_translated:?}");
         assert!(del_translated.iter().any(|t| t.contains("Default's FARBE")), "{del_translated:?}");
         assert!(del_translated.iter().any(|t| t.contains("Default's PRIORITAET")), "{del_translated:?}");
+
+        // Regression test: deleting a field referenced by >5 label classes caps the list via
+        // NoticeText::list_capped so recursion depth stays bounded.
+        s.run("edit.addField", &json!({"layer": id, "name": "many", "type": "double"})).unwrap();
+        {
+            let l = s.map_mut().layer_mut(id).unwrap();
+            l.labels.classes.clear();
+            for i in 0..8 {
+                let mut cls = l.labels.default.clone();
+                cls.name = format!("Class{i}");
+                cls.where_ = Some(format!("\"many\" > {i}"));
+                cls.by.size = Some("\"many\"".into());
+                l.labels.classes.push(cls);
+            }
+        }
+        let many_mark = s.notice_mark();
+        s.run("edit.deleteField", &json!({"layer": id, "field": "many"})).unwrap();
+        let many_notices: Vec<String> = s.notices_since(many_mark).iter().map(|n| n.text.clone()).collect();
+        assert!(many_notices.iter().any(|t| t.contains("3 more")), "expected capped class list: {many_notices:?}");
     }
 }
