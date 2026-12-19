@@ -33,26 +33,35 @@ pub fn layer_name(name: &str, kind: GeometryType) -> String {
 ///
 /// A source whose read loses no parts is read once, as [`super::materialize`] reads it. One that
 /// does is read again, and the layers all come from that one read, so from the same state of the
-/// source; a third read, as before, when the split doesn't fit. Beside the dataset the split holds
-/// only the rows that go to the other types.
+/// source; a third read, as before, when the split doesn't fit. A database table
+/// ([`FeatureSource::splits_in_one_read`]) is read by type at once, so it is read once with or
+/// without collections, and again only when that read doesn't fit. Beside the dataset the split
+/// holds only the rows that go to the other types.
 pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
     if let Some(read) = src.materialize_collections()? {
         return Ok(read);
+    }
+    if src.splits_kinds() && src.splits_in_one_read() {
+        // What doesn't fit is read as before, which says it in its own words.
+        return match read_split(src)? {
+            Some(read) => Ok(read),
+            None => super::materialize(src),
+        };
     }
     let read = super::materialize(src)?;
     if !src.splits_kinds() || !read.1.messages.iter().any(|n| n.loss == Some(LossCode::DroppedGeometry)) {
         return Ok(read);
     }
     drop(read);
-    match read_split(src) {
-        Err(DataError::Cancelled) => Err(DataError::Cancelled),
-        Ok(Some(read)) => Ok(read),
-        // What the ordinary read refuses too, it says in its own words.
-        Ok(None) | Err(_) => super::materialize(src),
+    // What doesn't fit is read as before, which says it in its own words.
+    match read_split(src)? {
+        Some(read) => Ok(read),
+        None => super::materialize(src),
     }
 }
 
-/// [`materialize`]'s read by type; `None`, as an error, leaves the source to the ordinary read.
+/// [`materialize`]'s read by type; `None` when it doesn't fit the read budget, leaving the source
+/// to the ordinary read.
 fn read_split(src: &dyn FeatureSource) -> Result<Option<(Dataset, ReadReport)>> {
     // Held until the rows are moved, so a read starting meanwhile plans for what is left.
     let reserved = super::read_budget::reserve();
@@ -62,12 +71,21 @@ fn read_split(src: &dyn FeatureSource) -> Result<Option<(Dataset, ReadReport)>> 
         return Ok(None);
     }
     let mixed = Cell::new(0);
-    let too_large = || DataError::Format(format!("{}: past the read budget", info.name));
+    let refused = Cell::new(false);
+    let too_large = || {
+        refused.set(true);
+        DataError::Format(format!("{}: past the read budget", info.name))
+    };
     let builder = crate::columns::ReadBuilder::new(&info.fields);
     let Some(read) = super::read_whole_rows(src, builder, budget, too_large, Some(&mixed)) else { return Ok(None) };
-    let (mut batch, held) = read?;
+    let (mut batch, held) = match read {
+        Err(_) if refused.get() => return Ok(None),
+        read => read?,
+    };
     // The rows with their copies for the other types, within a whole read's cap.
-    super::check_read_at_once_summary(info, &batch, held.len())?;
+    if super::check_read_at_once_summary(info, &batch, held.len()).is_err() {
+        return Ok(None);
+    }
     if mixed.get() == 0 {
         return super::materialize_batch(src, batch, Some(held)).map(Some);
     }
@@ -161,10 +179,10 @@ fn row_bytes(row: crate::RowRef<'_>, width: usize) -> usize {
 /// is lost.
 pub(crate) fn mixed_note(features: usize) -> Note {
     Note::plain(if features == 1 {
-        "1 feature mixes points, lines or polygons, so each type has a layer of its own, with the feature's attributes in each".to_string()
+        "1 feature has more than one geometry type, so each type has a layer of its own, with the feature's attributes in each".to_string()
     } else {
         format!(
-            "{features} features mix points, lines or polygons, so each type has a layer of its own, with the features' attributes in each"
+            "{features} features have more than one geometry type, so each type has a layer of its own, with the features' attributes in each"
         )
     })
 }

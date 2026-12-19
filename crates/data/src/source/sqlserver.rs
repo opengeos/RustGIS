@@ -1357,7 +1357,8 @@ impl SqlServerSource {
         Ok(out)
     }
 
-    /// Walks the table, failing once the server has sent nothing for `idle`.
+    /// Walks the table into `sink` (chunks, or a whole read that takes each type of a collection
+    /// as a row), failing once the server has sent nothing for `idle`.
     fn walk_rows(&self, extent: Option<Extent>, mut sink: super::chunk_memory::ReadRows<'_>, idle: Duration) -> Result<Batch> {
         let req = Request { extent, limit: usize::MAX, own: None };
         let mut out = Batch { complete: true, ..Batch::default() };
@@ -1529,6 +1530,10 @@ impl FeatureSource for SqlServerSource {
     }
 
     fn splits_kinds(&self) -> bool {
+        true
+    }
+
+    fn splits_in_one_read(&self) -> bool {
         true
     }
 

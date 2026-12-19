@@ -2288,6 +2288,10 @@ impl FeatureSource for PostgisSource {
         true
     }
 
+    fn splits_in_one_read(&self) -> bool {
+        true
+    }
+
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
@@ -2301,7 +2305,8 @@ impl FeatureSource for PostgisSource {
 
 impl PostgisSource {
     /// Every row a complete read gives (in `extent`, when given), streamed in one statement and so
-    /// one snapshot, a row at a time, and handed on as chunks fill: it holds one row and one chunk.
+    /// one snapshot, a row at a time, and handed to `sink`: in chunks as they fill, holding one row
+    /// and one chunk, or row by row, each type of a collection as a row, for a whole read.
     /// A table without a key is numbered in that statement, as a complete read numbers it. Counts
     /// the rows read.
     ///

@@ -1293,6 +1293,10 @@ impl FeatureSource for MysqlSource {
         true
     }
 
+    fn splits_in_one_read(&self) -> bool {
+        true
+    }
+
     fn visit_every_kind(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
@@ -1306,7 +1310,8 @@ impl FeatureSource for MysqlSource {
 
 impl MysqlSource {
     /// Every row a complete read gives (in `extent`, when given) in one statement, streamed from
-    /// the server a row at a time and handed on as chunks fill, with the ids a complete read
+    /// the server a row at a time and handed to `sink`: in chunks as they fill, or row by row,
+    /// each type of a collection as a row, for a whole read. The ids are those a complete read
     /// gives (a table without a key is numbered in that statement). The session's statement
     /// timeout is lifted for it. Counts rows and checks Cancel as each arrives; on Cancel, or a
     /// visit that fails, the statement is stopped on the server ([`Conn::kill_query`]) before its
