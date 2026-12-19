@@ -257,21 +257,14 @@ impl Monitor {
         }
     }
 
-    /// RustGIS wrote `key` (a GeoPackage save, an export into it); `before` is what was there
-    /// just before the write and `next_scan` the number the next scan will have. Only targets
-    /// whose data matched `before` take `result` (what was there just after the write) as
-    /// theirs, once two scans after the write agree; a change another program makes before or
-    /// after the save then still differs from what they hold. `stale` are targets whose data
-    /// the write didn't refresh (another layer on the table it wrote): they stay marked.
-    /// `writer` is the target whose data it did refresh (the saving layer), if any.
-    pub(crate) fn wrote(&mut self, key: &str, before: Seen, result: Seen, stale: HashSet<Target>, writer: Option<&Target>, next_scan: u64) {
-        let mut keys: Vec<String> = Vec::new();
+    /// Watched keys matching `key` or referring to the same underlying file as `before` (through
+    /// symlinks, `..`, or alternate case spellings on case-insensitive volumes) (#2643).
+    pub(crate) fn matching_keys(&self, key: &str, before: &Seen) -> Vec<String> {
+        let mut keys = Vec::new();
         if self.watches(key) {
             keys.push(key.to_string());
         }
-        // Also match watched aliases that resolve to the same underlying file (symlinks, `..`,
-        // or alternate case spellings) using the observation thread's OS file identity (#2643).
-        if let Seen::Present(ref before_obs) = before {
+        if let Seen::Present(before_obs) = before {
             for (other_key, src) in &self.sources {
                 if other_key == key {
                     continue;
@@ -283,8 +276,35 @@ impl Monitor {
                 }
             }
         }
+        keys
+    }
+
+    /// RustGIS wrote `key` (a GeoPackage save, an export into it); `before` is what was there
+    /// just before the write and `next_scan` the number the next scan will have. Only targets
+    /// whose data matched `before` take `result` (what was there just after the write) as
+    /// theirs, once two scans after the write agree; a change another program makes before or
+    /// after the save then still differs from what they hold. `stale` are targets whose data
+    /// the write didn't refresh (another layer on the table it wrote): they stay marked.
+    /// `writer` is the target whose data it did refresh (the saving layer), if any.
+    #[cfg(test)]
+    pub(crate) fn wrote(&mut self, key: &str, before: Seen, result: Seen, stale: HashSet<Target>, writer: Option<&Target>, next_scan: u64) {
+        let keys = self.matching_keys(key, &before);
+        self.wrote_keys(&keys, before, result, stale, writer, next_scan);
+    }
+
+    /// Records a write across an already-resolved set of watched keys (the written key and any
+    /// watched aliases whose stale targets have already been included in `stale`).
+    pub(crate) fn wrote_keys(
+        &mut self,
+        keys: &[String],
+        before: Seen,
+        result: Seen,
+        stale: HashSet<Target>,
+        writer: Option<&Target>,
+        next_scan: u64,
+    ) {
         for target_key in keys {
-            let source = self.sources.entry(target_key).or_default();
+            let source = self.sources.entry(target_key.clone()).or_default();
             // A second write right after the first, with nothing between them, continues it; its
             // writer is refreshed by it, whatever the first left stale.
             let (before, stale) = match source.wrote.take() {
@@ -310,18 +330,19 @@ impl Monitor {
 }
 
 /// A path as the targets reading it are grouped: absolute, without resolving links on the UI
-/// thread (file-identity matching across symlinks runs on the observation thread via
-/// `Observation::same_file`). On macOS and Windows, case is folded so two case spellings of one
-/// file map to a single watched key (#2643).
+/// thread (file-identity matching across symlinks and case-insensitive Unix volumes runs on the
+/// observation thread via `Observation::same_file`). On Windows, case is folded so two case
+/// spellings of one file map to a single watched key; on Linux and macOS, case is kept so
+/// case-sensitive volumes keep distinct case-variant files independently watched (#2643).
 pub(crate) fn key(path: &str) -> String {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.into());
     // Rebuilt from its components: a `.` step is dropped.
     let normalized = absolute.components().collect::<std::path::PathBuf>().display().to_string();
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(target_os = "windows")]
     {
         normalized.to_lowercase()
     }
-    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    #[cfg(not(target_os = "windows"))]
     {
         normalized
     }
@@ -766,17 +787,31 @@ pub(crate) fn plan_write(app: &RustGisApp, command: &str, params: &Value) -> Opt
     if !app.diskwatch.monitor.watches(&key) {
         return None;
     }
-    let stale = if command == "data.convert" {
-        // The explicit format can differ from the suffix: even a .gpkg is replaced whole.
-        app.diskwatch.found.iter().filter(|f| f.key == key).map(|f| f.target.clone()).collect()
-    } else if command == "source.publish" {
-        // Every other layer on the file keeps the rows it read.
-        app.diskwatch.found.iter().filter(|f| f.key == key && Some(&f.target) != writer.as_ref()).map(|f| f.target.clone()).collect()
-    } else {
-        stale_for(&app.diskwatch.found, &key, &path, &table, writer.as_ref())
+    let kind = match command {
+        "data.convert" => WriteKind::Convert,
+        "source.publish" => WriteKind::Publish,
+        _ => WriteKind::Table,
     };
+    let stale = stale_for_kind(&app.diskwatch.found, kind, &key, &path, &table, writer.as_ref());
     let verified = command == "source.publish";
-    Some(Write { before: None, result: None, key, path, stale, writer, table, verified })
+    Some(Write { before: None, result: None, key, path, stale, writer, table, kind, verified })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WriteKind {
+    Convert,
+    Publish,
+    Table,
+}
+
+fn stale_for_kind(found: &[Found], kind: WriteKind, key: &str, path: &str, table: &str, writer: Option<&Target>) -> HashSet<Target> {
+    match kind {
+        // The explicit format can differ from the suffix: even a .gpkg is replaced whole.
+        WriteKind::Convert => found.iter().filter(|f| f.key == key).map(|f| f.target.clone()).collect(),
+        // Every other layer on the file keeps the rows it read.
+        WriteKind::Publish => found.iter().filter(|f| f.key == key && Some(&f.target) != writer).map(|f| f.target.clone()).collect(),
+        WriteKind::Table => stale_for(found, key, path, table, writer),
+    }
 }
 
 /// [`plan_write`] for a save or export that writes here, on the UI thread: the file is written
@@ -800,6 +835,7 @@ pub(crate) struct Write {
     writer: Option<Target>,
     /// The table written, as predicted, then as the engine named it.
     table: String,
+    kind: WriteKind,
     /// A publish: it checked the file's contents against the writer's record first.
     verified: bool,
 }
@@ -845,23 +881,39 @@ pub(crate) fn ran(app: &mut RustGisApp, command: &str, params: &Value, answer: &
 /// (`answer.table`: it renames reserved and control-character names) decides which layers it
 /// left stale. A write here (not on a thread) is looked at once more, here: it ran here.
 pub(crate) fn wrote(app: &mut RustGisApp, mut write: Write, answer: &Value) {
-    if let Some(table) = answer.get("table").and_then(Value::as_str)
+    let table_renamed = if let Some(table) = answer.get("table").and_then(Value::as_str)
         && !table.eq_ignore_ascii_case(&write.table)
     {
         write.table = table.to_string();
-        write.stale = stale_for(&app.diskwatch.found, &write.key, &write.path, &write.table, write.writer.as_ref());
-    }
+        true
+    } else {
+        false
+    };
     let result = write.result.take().unwrap_or_else(|| look(&write.path));
     // Not looked at before the write (its thread couldn't): nothing to tell it from an outside
     // change, so it acknowledges nothing.
     let Some(before) = write.before.take() else { return };
+    // Resolve all watched keys referring to this file (including symlinks and alternate case
+    // spellings) before computing stale and failed-reader targets so an alias whose data was not
+    // refreshed stays marked Changed (#2643).
+    let matched_keys = app.diskwatch.monitor.matching_keys(&write.key, &before);
+    if table_renamed {
+        write.stale.clear();
+        for k in &matched_keys {
+            write.stale.extend(stale_for_kind(&app.diskwatch.found, write.kind, k, &write.path, &write.table, write.writer.as_ref()));
+        }
+    } else {
+        for k in matched_keys.iter().filter(|k| k.as_str() != write.key) {
+            write.stale.extend(stale_for_kind(&app.diskwatch.found, write.kind, k, &write.path, &write.table, write.writer.as_ref()));
+        }
+    }
     // A layer read in place from the table written that has an error now (the write's own re-read
     // couldn't reopen it, or it was already failing) didn't read the new rows: it stays marked.
     let unopened: Vec<Target> = app
         .diskwatch
         .found
         .iter()
-        .filter(|f| f.key == write.key && f.streamed)
+        .filter(|f| matched_keys.iter().any(|k| k == &f.key) && f.streamed)
         .filter(|f| match &f.target {
             Target::Layer { map, layer } => app
                 .session
@@ -881,7 +933,7 @@ pub(crate) fn wrote(app: &mut RustGisApp, mut write: Write, answer: &Value) {
     write.stale.extend(unopened);
     let w = &mut app.diskwatch;
     // A scan under way started before the write; the next one is the first after it.
-    w.monitor.wrote(&write.key, before, result, write.stale, write.writer.as_ref(), w.scans + 1);
+    w.monitor.wrote_keys(&matched_keys, before, result, write.stale, write.writer.as_ref(), w.scans + 1);
     if write.verified
         && let Some(writer) = &write.writer
     {
@@ -1844,5 +1896,39 @@ mod tests {
             .unwrap();
         scan(&mut app, &ctx, 3);
         assert_eq!(app.diskwatch.status(&reader), Status::Changed, "the layer still shows the replaced table's old rows");
+    }
+
+    /// Replacing a file via `data.convert` while a symlink alias is also watched keeps the alias
+    /// marked Changed because conversion did not refresh the alias layer's rows (#2643).
+    #[cfg(unix)]
+    #[test]
+    fn convert_keeps_watched_symlink_alias_marked_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.geojson");
+        let alias = dir.path().join("alias.geojson");
+        std::fs::write(
+            &real,
+            r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let real_id = layer_id(app.run("layer.addData", json!({"path": real})).unwrap());
+        let alias_id = layer_id(app.run("layer.addData", json!({"path": alias})).unwrap());
+        let map_id = app.session.map().instance_id();
+        let alias_target = Target::Layer { map: map_id, layer: app.session.map().layer(alias_id).unwrap().instance_id() };
+        app.watch_files = true;
+        let ctx = egui::Context::default();
+        scan(&mut app, &ctx, 2);
+        assert_eq!(app.diskwatch.status(&alias_target), Status::Unchanged);
+        // Edit the real layer in memory, then overwrite real.geojson with data.convert.
+        app.run("edit.setValue", json!({"layer": real_id, "row": 0, "field": "n", "value": 99999})).unwrap();
+        app.run("data.convert", json!({"layer": real_id, "path": real, "format": "geojson"})).unwrap();
+        scan(&mut app, &ctx, 3);
+        assert_eq!(
+            app.diskwatch.status(&alias_target),
+            Status::Changed,
+            "symlink alias was not refreshed by data.convert and must stay Changed"
+        );
     }
 }

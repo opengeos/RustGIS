@@ -15973,6 +15973,7 @@ mod tests {
                         K::Choice(c) => serde_json::json!(c.first().copied().unwrap_or_default()),
                         K::Field | K::NumericField | K::CoordinateField => serde_json::json!("v"),
                         K::PolygonLayer => serde_json::json!("polys"),
+                        K::LineLayer => serde_json::json!("lines"),
                         K::Path => continue,
                         _ => serde_json::json!("pts"),
                     },

@@ -63,7 +63,7 @@ pub fn idle(app: &RustGisApp) -> Result<(), String> {
 /// Name of a running background export/share whose completion will append a step to the active
 /// task recording, if any.
 pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
-    app.export_job.as_ref().filter(|j| j.table_step.is_some()).map(|j| j.name)
+    app.export_job.as_ref().filter(|j| j.table_step.as_ref().is_some_and(|s| s.recording_gen == app.ws.recording_gen)).map(|j| j.name)
 }
 
 /// Refuses a save while an export or another save runs (one at a time). A read or table edit
@@ -148,7 +148,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
     let Some(job) = &mut app.export_job else { return false };
     let done = job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     let Some((done, write)) = done else { return true };
-    let (started, command) = (job.started.clone(), job.command);
+    let (started, command, name) = (job.started.clone(), job.command, job.name);
     let cancelled = job.control.is_cancelled();
     let table_step = job.table_step.take();
     app.export_job = None;
@@ -165,10 +165,18 @@ pub fn land(app: &mut RustGisApp) -> bool {
         app.session.keep_background_failure(mark, command, error, on, outcome);
     }
     if let Ok(answer) = &landed {
-        if let Some(step) = table_step
-            && app.ws.recording_gen == step.recording_gen
-        {
-            app.record_step(command, &step.params, step.active);
+        if let Some(step) = table_step {
+            if app.ws.recording.is_some() && app.ws.recording_gen == step.recording_gen {
+                app.record_step(command, &step.params, step.active);
+            } else {
+                app.session.notify(
+                    crate::i18n::fmt(
+                        "{tool} finished after its task recording ended, so it was not added to the current recording.",
+                        &[("tool", tl_raw!(name))],
+                    ),
+                    false,
+                );
+            }
         }
         if let Some(write) = write {
             crate::diskwatch::wrote(app, write, answer);
@@ -583,7 +591,7 @@ mod tests {
     }
 
     /// A background Export Table started during one recording must not append into a later
-    /// recording started after the first stopped (#2643).
+    /// recording started after the first ended, and must notify rather than dropping silently (#2643).
     #[test]
     fn background_export_does_not_record_into_a_later_recording() {
         let mut app = RustGisApp::with_sample();
@@ -594,15 +602,23 @@ mod tests {
         app.run("layer.addDataText", json!({"fileName": "ranks.csv", "text": "name,score\na,1\n"})).unwrap();
         app.run("ui.taskRecord", Value::Null).unwrap();
         start(&mut app, "share.exportTable", json!({"table": "ranks", "path": path.display().to_string()})).unwrap();
-        // Stop recording #1 and start recording #2 before the export lands.
+        // Stopping recording #1 directly is refused while its export is still running.
+        assert!(app.run("ui.taskRecord", Value::Null).is_err());
+        // Simulate recording #1 ending before the export lands and recording #2 starting.
+        app.ws.recording = None;
         app.run("ui.taskRecord", Value::Null).unwrap();
-        app.run("ui.taskRecord", Value::Null).unwrap();
+        let mark = app.session.notice_mark();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while land(&mut app) {
             assert!(std::time::Instant::now() < end, "Export Table never landed");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for background export completion
         }
         assert!(app.ws.recording.as_ref().unwrap().is_empty(), "export from recording #1 must not land in recording #2");
+        assert!(
+            app.session.notices_since(mark).iter().any(|n| n.text.contains("Export Table") && n.text.contains("recording")),
+            "dropping a recorded export step across a recording boundary must notify: {:?}",
+            app.session.notices_since(mark)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

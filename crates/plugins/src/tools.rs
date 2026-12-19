@@ -49,7 +49,7 @@ fn leak(s: impl Into<String>) -> &'static str {
     new
 }
 
-fn kind(decl: &crate::manifest::ParamDecl) -> ParamKind {
+pub(crate) fn kind(decl: &crate::manifest::ParamDecl) -> ParamKind {
     match decl.kind.as_str() {
         "layer" => ParamKind::Layer,
         "vectorLayer" => ParamKind::VectorLayer,

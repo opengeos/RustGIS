@@ -82,9 +82,10 @@ impl FileRevision {
 pub struct Observation {
     primary: Option<FileRevision>,
     companions: Vec<Option<FileRevision>>,
-    /// Canonical path captured on the observation thread for cross-spelling / symlink identity
-    /// matching without blocking the UI thread (#2643).
-    #[cfg(not(target_arch = "wasm32"))]
+    /// Canonical path captured on non-Unix desktop platforms (Windows) for cross-spelling /
+    /// symlink identity matching without blocking the UI thread (#2643). On Unix, `(dev, ino)`
+    /// in `primary` identifies the file directly.
+    #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
     resolved: Option<std::path::PathBuf>,
 }
 
@@ -116,38 +117,47 @@ impl Observation {
         if has_extension(path, &["mbtiles"]) {
             sqlite_sidecars(path, "archive", &mut companions)?;
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
         let resolved = std::fs::canonicalize(path).ok();
         Ok(Self {
             primary,
             companions,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
             resolved,
         })
     }
 
     /// Whether two observations refer to the same underlying file on disk (even through a
     /// symlink, `..`, or different letter case on case-insensitive filesystems) (#2643).
+    /// On Unix (Linux and macOS), `(dev, ino)` is authoritative so case-sensitive volumes keep
+    /// distinct case-variant files separate while case-insensitive volumes and symlinks match.
     pub fn same_file(&self, other: &Self) -> bool {
         #[cfg(unix)]
-        if let (Some(a), Some(b)) = (&self.primary, &other.primary)
-            && a.identity_change.0 == b.identity_change.0
-            && a.identity_change.1 == b.identity_change.1
         {
-            return true;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        if let (Some(a), Some(b)) = (&self.resolved, &other.resolved) {
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
-            if a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase() {
-                return true;
+            if let (Some(a), Some(b)) = (&self.primary, &other.primary) {
+                return a.identity_change.0 == b.identity_change.0 && a.identity_change.1 == b.identity_change.1;
             }
-            #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-            if a == b {
-                return true;
-            }
+            false
         }
-        false
+        #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
+        {
+            if let (Some(a), Some(b)) = (&self.resolved, &other.resolved) {
+                #[cfg(windows)]
+                {
+                    return a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase();
+                }
+                #[cfg(not(windows))]
+                {
+                    return a == b;
+                }
+            }
+            false
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = other;
+            false
+        }
     }
 
     /// Metadata only: safe for an archive's final landing, with no scan or decompression.
@@ -188,12 +198,12 @@ impl Observation {
             wal.push(".wal");
             companions.push(FileRevision::read(Path::new(&wal), Presence::Sidecar, "source")?);
         }
-        #[cfg(not(target_arch = "wasm32"))]
+        #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
         let resolved = std::fs::canonicalize(path).ok();
         Ok(Self {
             primary,
             companions,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), not(unix)))]
             resolved,
         })
     }
@@ -292,6 +302,30 @@ mod tests {
             std::fs::remove_file(&main).unwrap();
             assert!(Observation::source(&path).unwrap().missing());
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn same_file_matches_symlinks_and_distinguishes_separate_files() {
+        let dir = dir("same-file");
+        let a = dir.join("Alpha.geojson");
+        let b = dir.join("alpha.geojson");
+        let link = dir.join("alias.geojson");
+        std::fs::write(&a, b"{}").unwrap();
+        std::os::unix::fs::symlink(&a, &link).unwrap();
+        let obs_a = Observation::source(&a.display().to_string()).unwrap();
+        let obs_link = Observation::source(&link.display().to_string()).unwrap();
+        assert!(obs_a.same_file(&obs_link), "symlink to same file must match");
+        if !b.exists() {
+            std::fs::write(&b, b"{}").unwrap();
+            let obs_b = Observation::source(&b.display().to_string()).unwrap();
+            assert!(!obs_a.same_file(&obs_b), "distinct files differing only in case must not match");
+        }
+        let other = dir.join("other.geojson");
+        std::fs::write(&other, b"{}").unwrap();
+        let obs_other = Observation::source(&other.display().to_string()).unwrap();
+        assert!(!obs_a.same_file(&obs_other));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

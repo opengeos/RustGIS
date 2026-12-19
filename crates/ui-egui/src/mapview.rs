@@ -108,16 +108,24 @@ pub struct Popup {
     /// The project it was opened on (`Session::opened`): answers still on their way when another
     /// project opens are dropped.
     pub opened: u64,
-    /// Source generation when the popup opened, so background reloads invalidate stale attributes (#2643).
-    sources: u64,
-    /// Arc-shared feature snapshots of vector layers shown in this popup when it opened (zero copy).
-    layer_features: Option<Vec<(u32, rustgis_engine::data::Features)>>,
+    /// Weak identity stamps for vector layers shown in this popup when it opened, so reloads or
+    /// edits refresh or close stale attributes without holding a strong `Arc` copy of the table (#2643).
+    layer_stamps: Option<Vec<LayerStamp>>,
     /// The WMS layers being asked what is at the point, whose features join the list.
     pub asks: Vec<Ask>,
     /// When it opened: it waits for the WMS layers' answers up to [`ASK_WAIT`] from then.
     since: web_time::Instant,
     pixel_read: Option<crate::Slot<Result<rustgis_engine::cmd::reads::Read, String>>>,
     pixel_control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+}
+
+/// Non-owning identity of a layer shown in an open Identify popup: `rows` is a `Weak` handle so
+/// edits can mutate in place without forcing `Arc::make_mut` to copy the whole table (#2643).
+struct LayerStamp {
+    id: u32,
+    instance: u64,
+    replacement: u64,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
 }
 
 /// How long a pop-up waits for the WMS layers asked before it shows what was found: then their
@@ -186,13 +194,33 @@ impl Popup {
             index: 0,
             map,
             opened,
-            sources: rustgis_engine::map::source::generation(),
-            layer_features: None,
+            layer_stamps: None,
             asks,
             since: web_time::Instant::now(),
             pixel_read: None,
             pixel_control: rustgis_engine::analysis::control::Control::stoppable(),
         }
+    }
+
+    /// Captures weak identity stamps for the vector layers listed in this popup from `map`, so a
+    /// subsequent reload or edit is detected even if it lands before the first visible frame (#2643).
+    fn capture_layers(&mut self, map: &rustgis_engine::map::Map) {
+        let results = self.info["results"].as_array().cloned().unwrap_or_else(|| vec![self.info.clone()]);
+        let mut stamps = Vec::new();
+        for r in &results {
+            if let Some(id) = r.get("layerId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+                && !stamps.iter().any(|s: &LayerStamp| s.id == id)
+                && let Some(layer) = map.layer(id)
+            {
+                stamps.push(LayerStamp {
+                    id,
+                    instance: layer.instance_id(),
+                    replacement: layer.replacement_revision(),
+                    rows: layer.dataset.features.allocation_key(),
+                });
+            }
+        }
+        self.layer_stamps = Some(stamps);
     }
 
     /// Whether it waits for the WMS layers asked, to show their answers and what was found
@@ -2586,9 +2614,11 @@ struct MovingLabel {
     class: String,
     project: u64,
     map: usize,
-    /// Source generation and Arc-shared feature handle when grabbed, so a reload cancels the drag (#2643).
-    sources: u64,
-    features: Option<rustgis_engine::data::Features>,
+    /// Non-owning layer and table identity when grabbed, so a reload or edit cancels the drag
+    /// without holding a strong `Arc` clone or reacting to unrelated background reads (#2643).
+    layer_instance: u64,
+    replacement: u64,
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
 }
 
 /// The layer's label drawn at a point of the map view (relative to it as `rect` is), topmost first:
@@ -3916,11 +3946,13 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         } else if let Some(l) = label
             && let Some((layer, feature, class)) = l.collide.source
             && let Some(class) = label_class_name(app, layer, class)
+            && let Some(layer_ref) = app.session.map().layer(layer)
         {
             let (project, map) = (app.session.opened, app.session.project.active_map);
-            let sources = rustgis_engine::map::source::generation();
-            let features = app.session.map().layer(layer).map(|l| l.dataset.features.clone());
-            app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, sources, features });
+            let layer_instance = layer_ref.instance_id();
+            let replacement = layer_ref.replacement_revision();
+            let rows = layer_ref.dataset.features.allocation_key();
+            app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, layer_instance, replacement, rows });
             DragKind::Label { origin }
         } else if middle {
             crate::boxedit::cancel(app);
@@ -3981,8 +4013,11 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             m.project == app.session.opened
                 && m.map == app.session.project.active_map
                 && app.session.tool == Tool::MoveLabel
-                && m.sources == rustgis_engine::map::source::generation()
-                && m.features.as_ref().is_none_or(|f| app.session.map().layer(m.layer).is_some_and(|l| l.dataset.features.shares(f)))
+                && app.session.map().layer(m.layer).is_some_and(|l| {
+                    l.instance_id() == m.layer_instance
+                        && l.replacement_revision() == m.replacement
+                        && l.dataset.features.allocation_key().ptr_eq(&m.rows)
+                })
         });
         if !same || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             app.map.cancel_label_drag();
@@ -4369,7 +4404,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 app.map.popup = match r {
                     Ok(v) if !v.is_null() => {
                         select_first_found(app, &v);
-                        Some(Popup::new(v, c, app.session.project.active_map, app.session.opened))
+                        let mut popup = Popup::new(v, c, app.session.project.active_map, app.session.opened);
+                        popup.capture_layers(app.session.map());
+                        Some(popup)
                     }
                     _ => {
                         clear_selection_quietly(app);
@@ -5131,28 +5168,14 @@ enum Home<'a> {
 /// removed layer leave its list, and it closes when the one it shows is gone or another map is in
 /// view. Checked once per change of the session.
 fn follow_popup(app: &mut RustGisApp) {
-    let current_sources = rustgis_engine::map::source::generation();
-    // Capture initial Arc-shared feature handles on the first frame after the popup opens so a
-    // subsequent `layer.reloadData` that replaces the layer's data is detected immediately (#2643).
+    // Fallback for callers that construct a Popup directly without calling `capture_layers`.
     if let Some(pp) = &mut app.map.popup
-        && pp.layer_features.is_none()
+        && pp.layer_stamps.is_none()
         && pp.map == app.session.project.active_map
     {
-        let map = app.session.map();
-        let results = pp.info["results"].as_array().cloned().unwrap_or_else(|| vec![pp.info.clone()]);
-        let mut snaps = Vec::new();
-        for r in &results {
-            if let Some(id) = r.get("layerId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
-                && !snaps.iter().any(|(seen, _)| *seen == id)
-                && let Some(layer) = map.layer(id)
-            {
-                snaps.push((id, layer.dataset.features.clone()));
-            }
-        }
-        pp.layer_features = Some(snaps);
+        pp.capture_layers(app.session.map());
     }
-    let sources_changed = app.map.popup.as_ref().is_some_and(|pp| pp.sources != current_sources);
-    if app.map.popup_rev == app.session.revision && !sources_changed {
+    if app.map.popup_rev == app.session.revision {
         return;
     }
     app.map.popup_rev = app.session.revision;
@@ -5164,19 +5187,35 @@ fn follow_popup(app: &mut RustGisApp) {
         app.map.popup = None;
         return;
     }
-    // A background source reload invalidates streamed features or replaced layer snapshots (#2643).
-    if sources_changed {
-        app.map.popup = None;
-        return;
+    let mut changed_layers = std::collections::HashSet::new();
+    let mut reloaded_windowed = std::collections::HashSet::new();
+    let mut replaced_instances = std::collections::HashSet::new();
+    if let Some(stamps) = &pp.layer_stamps {
+        for s in stamps {
+            if let Some(l) = map.layer(s.id) {
+                if l.instance_id() != s.instance {
+                    replaced_instances.insert(s.id);
+                    continue;
+                }
+                let replaced = l.replacement_revision() != s.replacement;
+                let rows_changed = replaced || !l.dataset.features.allocation_key().ptr_eq(&s.rows);
+                if replaced && l.dataset.windowed {
+                    reloaded_windowed.insert(s.id);
+                } else if rows_changed {
+                    changed_layers.insert(s.id);
+                }
+            }
+        }
     }
-    let layer_changed = pp
-        .layer_features
-        .as_ref()
-        .is_some_and(|snaps| snaps.iter().any(|(id, snap)| map.layer(*id).is_some_and(|l| !l.dataset.features.shares(snap))));
+    let has_results_array = pp.info.get("results").and_then(Value::as_array).is_some();
     let mut results = pp.info["results"].as_array().cloned().unwrap_or_else(|| vec![pp.info.clone()]);
     let home = |r: &Value| match r.get("layerId").and_then(Value::as_u64) {
         None => Home::NoLayer,
-        Some(id) => u32::try_from(id).ok().and_then(|id| map.layer(id)).map_or(Home::LayerGone, Home::Layer),
+        Some(id) => u32::try_from(id)
+            .ok()
+            .filter(|id| !replaced_instances.contains(id))
+            .and_then(|id| map.layer(id))
+            .map_or(Home::LayerGone, Home::Layer),
     };
     // The feature ids sought in each layer, found in one pass over it.
     let mut sought: std::collections::HashMap<u32, std::collections::HashSet<u64>> = Default::default();
@@ -5186,36 +5225,44 @@ fn follow_popup(app: &mut RustGisApp) {
         }
     }
     let mut found = std::collections::HashSet::new();
-    let mut refreshed_attrs: std::collections::HashMap<(u32, u64), serde_json::Map<String, Value>> = Default::default();
+    let mut refreshed: std::collections::HashMap<(u32, u64), (usize, serde_json::Map<String, Value>)> = Default::default();
     for (id, fids) in &sought {
         if let Some(layer) = map.layer(*id) {
-            for f in layer.dataset.features.rows().filter(|f| fids.contains(&f.id())) {
+            let refresh = changed_layers.contains(id);
+            for (row, f) in layer.dataset.features.rows().enumerate() {
+                if !fids.contains(&f.id()) {
+                    continue;
+                }
                 found.insert((*id, f.id()));
-                if layer_changed {
+                if refresh {
                     let mut attrs = serde_json::Map::new();
-                    for (field, val) in layer.dataset.fields.iter().zip(f.values()) {
-                        attrs.insert(field.name.clone(), json!(val.to_string()));
+                    for (i, field) in layer.dataset.fields.iter().enumerate() {
+                        attrs.insert(field.name.clone(), json!(layer.dataset.value(row, i).to_string()));
                     }
-                    refreshed_attrs.insert((*id, f.id()), attrs);
+                    refreshed.insert((*id, f.id()), (row, attrs));
                 }
             }
         }
     }
     let mut attributes_updated = false;
-    if layer_changed {
+    if !changed_layers.is_empty() {
         for r in &mut results {
             if let (Some(id), Some(fid)) = (r.get("layerId").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok()), r["fid"].as_u64())
-                && let Some(attrs) = refreshed_attrs.get(&(id, fid))
+                && let Some((row, attrs)) = refreshed.get(&(id, fid))
                 && let Some(obj) = r.as_object_mut()
             {
+                obj.insert("row".into(), json!(*row));
                 obj.insert("attributes".into(), Value::Object(attrs.clone()));
                 attributes_updated = true;
             }
         }
-        if let Some(snaps) = &mut pp.layer_features {
-            for (id, snap) in snaps.iter_mut() {
-                if let Some(layer) = map.layer(*id) {
-                    *snap = layer.dataset.features.clone();
+        if let Some(stamps) = &mut pp.layer_stamps {
+            for s in stamps.iter_mut() {
+                if let Some(layer) = map.layer(s.id)
+                    && layer.instance_id() == s.instance
+                {
+                    s.replacement = layer.replacement_revision();
+                    s.rows = layer.dataset.features.allocation_key();
                 }
             }
         }
@@ -5226,8 +5273,15 @@ fn follow_popup(app: &mut RustGisApp) {
             // A tile layer's answer, while the layer draws (as `with_answers` keeps them).
             Home::NoLayer => r["tileLayer"].as_str().is_none_or(|name| map.tiles.iter().any(|t| t.name == name && t.draws())),
             Home::LayerGone => false,
-            // A streamed layer holds a window of its features: one outside it isn't gone.
-            Home::Layer(l) => r["fid"].as_u64().is_none_or(|fid| l.dataset.windowed || found.contains(&(l.id, fid))),
+            // A streamed layer holds a window of its features: one outside it isn't gone, unless
+            // the layer itself was reloaded and its old window cleared (#2643).
+            Home::Layer(l) => {
+                if reloaded_windowed.contains(&l.id) {
+                    false
+                } else {
+                    r["fid"].as_u64().is_none_or(|fid| l.dataset.windowed || found.contains(&(l.id, fid)))
+                }
+            }
         })
         .collect();
     let index = pp.index.min(results.len().saturating_sub(1));
@@ -5238,7 +5292,7 @@ fn follow_popup(app: &mut RustGisApp) {
     if here.iter().all(|h| *h) {
         if attributes_updated {
             let mut info = results.first().cloned().unwrap_or_else(|| pp.info.clone());
-            if let Value::Object(o) = &mut info {
+            if has_results_array && let Value::Object(o) = &mut info {
                 o.insert("results".into(), Value::Array(results));
             }
             pp.info = info;
@@ -10528,5 +10582,58 @@ mod tests {
         // Drawing a new feature doesn't have the limit.
         add_vertex(&mut app, Tool::CreateLine, Coord::new(0.2, 0.2));
         assert_eq!(app.map.sketch.len(), limit + 1);
+    }
+
+    /// An open Identify popup survives unrelated background source reads (`source::wake()`),
+    /// refreshes attributes when its layer is edited without holding a strong `Arc` copy, and
+    /// closes a windowed layer's stale entry when that layer is reloaded (#2643).
+    #[test]
+    fn popup_refreshes_attributes_and_ignores_unrelated_source_wake() {
+        let mut app = RustGisApp::with_sample();
+        let cities = app.session.map().layer_by_name("Cities").unwrap();
+        let layer_id = cities.id;
+        let fid = cities.dataset.features.row(0).unwrap().id();
+        let name_idx = cities.dataset.field_index("name").unwrap();
+        let orig_name = cities.dataset.value(0, name_idx).to_string();
+        let info = json!({
+            "layer": "Cities",
+            "layerId": layer_id,
+            "row": 0,
+            "fid": fid,
+            "attributes": {"name": orig_name},
+            "results": [{
+                "layer": "Cities",
+                "layerId": layer_id,
+                "row": 0,
+                "fid": fid,
+                "attributes": {"name": orig_name}
+            }]
+        });
+        let mut popup = Popup::new(info, Coord::new(0.0, 0.0), app.session.project.active_map, app.session.opened);
+        popup.capture_layers(app.session.map());
+        app.map.popup = Some(popup);
+        app.map.popup_rev = app.session.revision;
+        // Unrelated background source reads must NOT close the popup.
+        rustgis_engine::map::source::wake();
+        follow_popup(&mut app);
+        assert!(app.map.popup.is_some(), "unrelated source::wake() must not close popup");
+        // Popup holds only a Weak allocation key, so editing replaces the allocation without
+        // forcing an extra copy from a strong Popup Arc.
+        let before_key = app.session.map().layer(layer_id).unwrap().dataset.features.allocation_key();
+        app.run("edit.setValue", json!({"layer": layer_id, "row": 0, "field": "name", "value": "Renamed City"})).unwrap();
+        assert!(!before_key.ptr_eq(&app.session.map().layer(layer_id).unwrap().dataset.features.allocation_key()));
+        follow_popup(&mut app);
+        let pp = app.map.popup.as_ref().expect("popup stays open with refreshed attributes");
+        assert_eq!(pp.info["attributes"]["name"], json!("Renamed City"));
+        assert_eq!(pp.info["results"][0]["attributes"]["name"], json!("Renamed City"));
+        // Reloading a windowed (streamed) layer closes its stale popup entry.
+        {
+            let l = app.session.map_mut().layer_mut(layer_id).unwrap();
+            l.dataset.windowed = true;
+            l.touch_replacement();
+        }
+        app.session.revision += 1;
+        follow_popup(&mut app);
+        assert!(app.map.popup.is_none(), "reloading a windowed layer must close its stale popup");
     }
 }
