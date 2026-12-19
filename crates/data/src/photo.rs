@@ -186,7 +186,11 @@ impl<'a> Tiff<'a> {
     /// lie in the block, and so do the values of those with a tag in `tags`, which [`Tiff::entries`] would drop unsaid.
     fn complete(&self, offset: usize, tags: &[u16]) -> bool {
         let Some(n) = self.u16(offset) else { return false };
-        let n = usize::from(n).min(MAX_ENTRIES);
+        let n = usize::from(n);
+        // Past the entries `entries` reads ([`MAX_ENTRIES`]), the rest would be dropped unsaid: not read in full.
+        if n > MAX_ENTRIES {
+            return false;
+        }
         let fits = offset.checked_add(2).and_then(|e| e.checked_add(n * 12)).is_some_and(|end| end <= self.b.len());
         fits && (0..n).all(|i| {
             let e = offset + 2 + i * 12;
@@ -631,6 +635,24 @@ mod tests {
         };
         assert!(matches!(walk(2), Ok(Walk::NoExif)), "two runs fit the budget");
         assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
+    }
+
+    /// #4857: an IFD that counts more entries than are read (a GPS pointer could sit past them) is said unreadable.
+    #[test]
+    fn an_ifd_with_more_entries_than_are_read_is_said_unreadable() {
+        let jpeg = example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let at = jpeg.windows(6).position(|w| w == b"Exif\0\0").unwrap() + 6;
+        let end = at - 8 + usize::from(u16::from_be_bytes([jpeg[at - 8], jpeg[at - 7]]));
+        let mut block = jpeg[at..end].to_vec();
+        assert!(read_exif_block(&block).is_some_and(|x| !x.gps_unreadable));
+        let ifd0 = usize::try_from(u32::from_le_bytes([block[4], block[5], block[6], block[7]])).unwrap();
+        for (count, said) in [(MAX_ENTRIES, false), (MAX_ENTRIES + 1, true)] {
+            block[ifd0..ifd0 + 2].copy_from_slice(&u16::try_from(count).unwrap().to_le_bytes());
+            // The block is too short to hold that many entries too, so pad it: only the count is under test.
+            let mut padded = block.clone();
+            padded.resize(ifd0 + 2 + count * 12 + 16, 0);
+            assert_eq!(read_exif_block(&padded).is_some_and(|x| x.gps_unreadable), said, "{count} entries");
+        }
     }
 
     /// #4857: cut an EXIF block anywhere and its GPS position is either still read or said unreadable, never dropped unsaid
