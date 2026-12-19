@@ -492,7 +492,7 @@ impl Key {
                 if !water.sampled_shores {
                     return true;
                 }
-                water.retry.is_none() && *cached_z >= *req_z
+                false
             }
             _ => false,
         }
@@ -1957,9 +1957,12 @@ mod tests {
         };
         let k10 = key_at(10, TerrainEncoding::Terrarium);
         let complete = empty(true, None);
-        assert!(k10.reusable_for(&key_at(8, TerrainEncoding::Terrarium), &complete), "zooming out reuses finer read");
+        assert!(k10.reusable_for(&key_at(10, TerrainEncoding::Terrarium), &complete), "same zoom reuses shore read");
+        assert!(
+            !k10.reusable_for(&key_at(8, TerrainEncoding::Terrarium), &complete),
+            "different zoom re-reads to stay view-history independent"
+        );
         assert!(!k10.reusable_for(&key_at(11, TerrainEncoding::Terrarium), &complete), "zooming in re-reads finer shores");
-        assert!(!k10.reusable_for(&key_at(12, TerrainEncoding::Terrarium), &complete), "zooming in re-reads finer shores");
         assert!(!k10.reusable_for(&key_at(10, TerrainEncoding::Mapbox), &complete), "different encoding never reuses");
         let level_only = empty(false, None);
         assert!(k10.reusable_for(&key_at(15, TerrainEncoding::Terrarium), &level_only), "level-field water ignores tile zoom");

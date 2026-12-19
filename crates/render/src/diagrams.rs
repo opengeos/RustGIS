@@ -16,8 +16,9 @@ use crate::Canvas;
 
 use crate::paint;
 
-/// Cached per-feature diagram anchors for a layer in one map projection, invalidated automatically
-/// when the layer's table, projection key, CRS or datum grids change (#2640).
+/// Cached per-feature diagram anchors for a layer in one map projection and simplification level,
+/// invalidated automatically when the layer's table, geometry revision, projection key, CRS,
+/// datum grids or thinning tolerance change (#2640).
 struct AnchorEntry {
     table: Weak<rustgis_data::Table>,
     globe: bool,
@@ -25,6 +26,7 @@ struct AnchorEntry {
     crs: rustgis_data::raster::Crs,
     geometry_rev: u64,
     grid_gen: u64,
+    lod_bits: u64,
     /// Sparse map of cached row anchors, bounded to `MAX_ANCHORS_PER_LAYER` so large layers never
     /// allocate a slot per feature.
     anchors: std::collections::HashMap<usize, Option<Coord>>,
@@ -34,60 +36,88 @@ static ANCHOR_CACHE: Mutex<Vec<AnchorEntry>> = Mutex::new(Vec::new());
 const MAX_ANCHOR_CACHES: usize = 8;
 const MAX_ANCHORS_PER_LAYER: usize = 16_384;
 
-/// Returns the cached diagram anchor for `row` of `ds` in the current projection, computing and
-/// storing [`anchor`] on first draw so subsequent frames do not re-run polygon interior scans.
-pub(crate) fn anchor_cached(
-    ds: &rustgis_data::Dataset,
-    geometry_rev: u64,
-    grid_gen: u64,
-    globe: bool,
-    proj_key: &str,
-    row: usize,
-    g: &Geometry,
-) -> Option<Coord> {
-    let table = ds.features.allocation_key();
-    let crs = ds.coord_crs();
-    let len = ds.features.len();
-    if row >= len {
-        return anchor(g);
+/// Per-layer handle that checks out a layer's cached anchor map once per frame (avoiding per-row
+/// `Mutex` locks, `allocation_key`, and `coord_crs` work) and returns it to [`ANCHOR_CACHE`] on drop.
+pub(crate) struct LayerAnchors {
+    entry: std::cell::RefCell<Option<AnchorEntry>>,
+    len: usize,
+}
+
+impl LayerAnchors {
+    pub(crate) fn open(ds: &rustgis_data::Dataset, geometry_rev: u64, grid_gen: u64, globe: bool, proj_key: &str, lod_bits: u64) -> Self {
+        let table = ds.features.allocation_key();
+        let crs = ds.coord_crs();
+        let len = ds.features.len();
+        let existing = ANCHOR_CACHE.lock().ok().and_then(|mut cache| {
+            cache.retain(|e| e.table.strong_count() > 0);
+            cache
+                .iter()
+                .position(|e| {
+                    e.table.ptr_eq(&table)
+                        && e.globe == globe
+                        && e.crs == crs
+                        && e.geometry_rev == geometry_rev
+                        && e.grid_gen == grid_gen
+                        && e.lod_bits == lod_bits
+                        && e.proj_key == proj_key
+                })
+                .map(|i| cache.remove(i))
+        });
+        let entry = existing.unwrap_or_else(|| AnchorEntry {
+            table,
+            globe,
+            proj_key: proj_key.to_string(),
+            crs,
+            geometry_rev,
+            grid_gen,
+            lod_bits,
+            anchors: std::collections::HashMap::new(),
+        });
+        Self { entry: std::cell::RefCell::new(Some(entry)), len }
     }
-    if let Ok(cache) = ANCHOR_CACHE.lock()
-        && let Some(entry) = cache.iter().find(|e| {
-            e.table.ptr_eq(&table)
-                && e.globe == globe
-                && e.crs == crs
-                && e.geometry_rev == geometry_rev
-                && e.grid_gen == grid_gen
-                && e.proj_key == proj_key
-        })
-        && let Some(cached) = entry.anchors.get(&row)
-    {
-        return *cached;
+
+    pub(crate) fn get_or_compute(&self, row: usize, g: &Geometry) -> Option<Coord> {
+        if row >= self.len {
+            return anchor(g);
+        }
+        let mut slot = self.entry.borrow_mut();
+        let Some(entry) = slot.as_mut() else {
+            return anchor(g);
+        };
+        if let Some(&cached) = entry.anchors.get(&row) {
+            return cached;
+        }
+        let computed = anchor(g);
+        if entry.anchors.len() < MAX_ANCHORS_PER_LAYER {
+            entry.anchors.insert(row, computed);
+        }
+        computed
     }
-    let computed = anchor(g);
-    if let Ok(mut cache) = ANCHOR_CACHE.lock() {
-        cache.retain(|e| e.table.strong_count() > 0);
-        if let Some(entry) = cache.iter_mut().find(|e| {
-            e.table.ptr_eq(&table)
-                && e.globe == globe
-                && e.crs == crs
-                && e.geometry_rev == geometry_rev
-                && e.grid_gen == grid_gen
-                && e.proj_key == proj_key
-        }) {
-            if entry.anchors.len() < MAX_ANCHORS_PER_LAYER {
-                entry.anchors.insert(row, computed);
-            }
-        } else {
+}
+
+impl Drop for LayerAnchors {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.get_mut().take() else { return };
+        if entry.anchors.is_empty() {
+            return;
+        }
+        if let Ok(mut cache) = ANCHOR_CACHE.lock() {
+            cache.retain(|e| {
+                e.table.strong_count() > 0
+                    && !(e.table.ptr_eq(&entry.table)
+                        && e.globe == entry.globe
+                        && e.crs == entry.crs
+                        && e.geometry_rev == entry.geometry_rev
+                        && e.grid_gen == entry.grid_gen
+                        && e.lod_bits == entry.lod_bits
+                        && e.proj_key == entry.proj_key)
+            });
             if cache.len() >= MAX_ANCHOR_CACHES {
                 cache.remove(0);
             }
-            let mut anchors = std::collections::HashMap::new();
-            anchors.insert(row, computed);
-            cache.push(AnchorEntry { table, globe, proj_key: proj_key.to_string(), crs, geometry_rev, grid_gen, anchors });
+            cache.push(entry);
         }
     }
-    computed
 }
 
 /// Draws the diagram `d` for one feature at device pixel (`x`, `y`), whose category values
@@ -587,17 +617,20 @@ mod tests {
         };
         ds.push(Some(sq(0.0)), vec![]);
         let g0 = ds.features.geometry(0).unwrap().clone();
-        let a1 = anchor_cached(&ds, 1, 0, false, "merc", 0, &g0).unwrap();
-        let a2 = anchor_cached(&ds, 1, 0, false, "merc", 0, &g0).unwrap();
+        let a1 = LayerAnchors::open(&ds, 1, 0, false, "merc", 0).get_or_compute(0, &g0).unwrap();
+        let a2 = LayerAnchors::open(&ds, 1, 0, false, "merc", 0).get_or_compute(0, &g0).unwrap();
         assert_eq!(a1, a2);
         assert!((a1.x - 1.0).abs() < 1e-9 && (a1.y - 1.0).abs() < 1e-9);
+        // Changing thinning tolerance (LOD) invalidates the cache entry.
+        let a_lod = LayerAnchors::open(&ds, 1, 0, false, "merc", 4.0_f64.to_bits()).get_or_compute(0, &sq(2.0)).unwrap();
+        assert!((a_lod.x - 3.0).abs() < 1e-9 && (a_lod.y - 1.0).abs() < 1e-9);
         // Bumping geometry_rev invalidates even before table allocation changes.
-        let a_rev = anchor_cached(&ds, 2, 0, false, "merc", 0, &sq(4.0)).unwrap();
+        let a_rev = LayerAnchors::open(&ds, 2, 0, false, "merc", 0).get_or_compute(0, &sq(4.0)).unwrap();
         assert!((a_rev.x - 5.0).abs() < 1e-9 && (a_rev.y - 1.0).abs() < 1e-9);
         // Editing the table replaces its allocation key, so the next lookup computes the new anchor.
         ds.features.edit_rows(|rows| rows[0].geometry = Some(sq(10.0)));
         let g1 = ds.features.geometry(0).unwrap().clone();
-        let a3 = anchor_cached(&ds, 2, 0, false, "merc", 0, &g1).unwrap();
+        let a3 = LayerAnchors::open(&ds, 2, 0, false, "merc", 0).get_or_compute(0, &g1).unwrap();
         assert!((a3.x - 11.0).abs() < 1e-9 && (a3.y - 1.0).abs() < 1e-9);
     }
 }

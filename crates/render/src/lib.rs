@@ -7838,6 +7838,15 @@ fn render_frame_attempt(
                 // Grown by the largest diagram, as a point's marks are.
                 (d, d.field_indices(ds_ptr), f64::from(diagrams::reach(d) * ctx.ppp) * map_per_px)
             });
+            let anchor_lod: u64 = if globe.is_some() || display_only {
+                0
+            } else if thin_complete || !layer.thinned_cache(thin_tol).same(layer.projected_cache()) {
+                rustgis_map::lod::level(thin_tol).map_or(thin_tol, rustgis_map::lod::tolerance).to_bits()
+            } else {
+                0
+            };
+            let layer_anchors = (diagram.is_some() && !display_only)
+                .then(|| diagrams::LayerAnchors::open(ds_ptr, layer.geometry_rev, anchor_grids, globe.is_some(), &key, anchor_lod));
             // Where row's chart goes in the view, and what it shows; `None` when it has none there.
             let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
@@ -7849,10 +7858,9 @@ fn render_frame_attempt(
                 if !visible(&Extent::new(e.min_x - r, e.min_y - r, e.max_x + r, e.max_y + r)) {
                     return None;
                 }
-                let anchor = if display_only {
-                    diagrams::anchor(g)?
-                } else {
-                    diagrams::anchor_cached(ds_ptr, layer.geometry_rev, anchor_grids, globe.is_some(), &key, row, g)?
+                let anchor = match layer_anchors.as_ref() {
+                    Some(anchors) => anchors.get_or_compute(row, g)?,
+                    None => diagrams::anchor(g)?,
                 };
                 let (x, y) = ctx.px(anchor);
                 let (values, total) = d.values_at(ds_ptr, row, fields)?;

@@ -263,7 +263,6 @@ struct MgrsLabelsKey {
     width: u64,
     height: u64,
     ppp: u64,
-    probe: [u32; 2],
     grids: u64,
 }
 
@@ -290,7 +289,6 @@ pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec
     let w_bits = view.width.to_bits();
     let h_bits = view.height.to_bits();
     let ppp = view.pixels_per_point.to_bits();
-    let probe = [width("33U").to_bits(), width("33U VP").to_bits()];
     let grids = rustgis_data::raster::crs::grid_generation();
     if let Ok(cache) = MGRS_LABELS_CACHE.lock()
         && let Some((_, cached)) = cache.iter().rev().find(|(k, _)| {
@@ -302,14 +300,13 @@ pub(crate) fn labels(map: &Map, view: &View, width: impl Fn(&str) -> f32) -> Vec
                 && k.width == w_bits
                 && k.height == h_bits
                 && k.ppp == ppp
-                && k.probe == probe
                 && k.grids == grids
         })
     {
         return cached.clone();
     }
     let cache_key =
-        MgrsLabelsKey { projection: proj_code.to_string(), center, res, bearing, pitch, width: w_bits, height: h_bits, ppp, probe, grids };
+        MgrsLabelsKey { projection: proj_code.to_string(), center, res, bearing, pitch, width: w_bits, height: h_bits, ppp, grids };
     let out = compute_labels(map, view, width);
     if let Ok(mut cache) = MGRS_LABELS_CACHE.lock() {
         cache.retain(|(k, _)| *k != cache_key);
@@ -980,9 +977,14 @@ mod tests {
     fn mgrs_labels_cache_reuses_identical_views_and_updates_when_camera_moves() {
         let (m, mut view) = mgrs_view(14.5, 48.2, 500.0);
         let first = labels_on(&m, &view);
-        let second = labels_on(&m, &view);
+        let calls = std::cell::Cell::new(0usize);
+        let second = labels(&m, &view, |s| {
+            calls.set(calls.get() + 1);
+            s.len() as f32 * LABEL_PT * 0.62
+        });
         assert!(!first.is_empty());
         assert_eq!(first, second);
+        assert_eq!(calls.get(), 0, "cache hit must not measure label text");
         view.camera.center.x += 500_000.0;
         let moved = labels_on(&m, &view);
         assert_ne!(first, moved);
