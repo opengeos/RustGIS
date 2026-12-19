@@ -26,6 +26,7 @@ struct AnchorEntry {
     crs: rustgis_data::raster::Crs,
     geometry_rev: u64,
     grid_gen: u64,
+    cache_gen: u64,
     lod_bits: u64,
     /// Sparse map of cached row anchors, bounded to `MAX_ANCHORS_PER_LAYER` so large layers never
     /// allocate a slot per feature.
@@ -44,7 +45,15 @@ pub(crate) struct LayerAnchors {
 }
 
 impl LayerAnchors {
-    pub(crate) fn open(ds: &rustgis_data::Dataset, geometry_rev: u64, grid_gen: u64, globe: bool, proj_key: &str, lod_bits: u64) -> Self {
+    pub(crate) fn open(
+        ds: &rustgis_data::Dataset,
+        geometry_rev: u64,
+        grid_gen: u64,
+        cache_gen: u64,
+        globe: bool,
+        proj_key: &str,
+        lod_bits: u64,
+    ) -> Self {
         let table = ds.features.allocation_key();
         let crs = ds.coord_crs();
         let len = ds.features.len();
@@ -58,6 +67,7 @@ impl LayerAnchors {
                         && e.crs == crs
                         && e.geometry_rev == geometry_rev
                         && e.grid_gen == grid_gen
+                        && e.cache_gen == cache_gen
                         && e.lod_bits == lod_bits
                         && e.proj_key == proj_key
                 })
@@ -70,6 +80,7 @@ impl LayerAnchors {
             crs,
             geometry_rev,
             grid_gen,
+            cache_gen,
             lod_bits,
             anchors: std::collections::HashMap::new(),
         });
@@ -88,9 +99,10 @@ impl LayerAnchors {
             return cached;
         }
         let computed = anchor(g);
-        if entry.anchors.len() < MAX_ANCHORS_PER_LAYER {
-            entry.anchors.insert(row, computed);
+        if entry.anchors.len() >= MAX_ANCHORS_PER_LAYER {
+            entry.anchors.clear();
         }
+        entry.anchors.insert(row, computed);
         computed
     }
 }
@@ -109,6 +121,7 @@ impl Drop for LayerAnchors {
                         && e.crs == entry.crs
                         && e.geometry_rev == entry.geometry_rev
                         && e.grid_gen == entry.grid_gen
+                        && e.cache_gen == entry.cache_gen
                         && e.lod_bits == entry.lod_bits
                         && e.proj_key == entry.proj_key)
             });
@@ -617,20 +630,23 @@ mod tests {
         };
         ds.push(Some(sq(0.0)), vec![]);
         let g0 = ds.features.geometry(0).unwrap().clone();
-        let a1 = LayerAnchors::open(&ds, 1, 0, false, "merc", 0).get_or_compute(0, &g0).unwrap();
-        let a2 = LayerAnchors::open(&ds, 1, 0, false, "merc", 0).get_or_compute(0, &g0).unwrap();
+        let a1 = LayerAnchors::open(&ds, 1, 0, 0, false, "merc", 0).get_or_compute(0, &g0).unwrap();
+        let a2 = LayerAnchors::open(&ds, 1, 0, 0, false, "merc", 0).get_or_compute(0, &g0).unwrap();
         assert_eq!(a1, a2);
         assert!((a1.x - 1.0).abs() < 1e-9 && (a1.y - 1.0).abs() < 1e-9);
         // Changing thinning tolerance (LOD) invalidates the cache entry.
-        let a_lod = LayerAnchors::open(&ds, 1, 0, false, "merc", 4.0_f64.to_bits()).get_or_compute(0, &sq(2.0)).unwrap();
+        let a_lod = LayerAnchors::open(&ds, 1, 0, 0, false, "merc", 4.0_f64.to_bits()).get_or_compute(0, &sq(2.0)).unwrap();
         assert!((a_lod.x - 3.0).abs() < 1e-9 && (a_lod.y - 1.0).abs() < 1e-9);
+        // Bumping cache_gen (e.g. Layer::clear_cache) invalidates the cache entry.
+        let a_clear = LayerAnchors::open(&ds, 1, 0, 1, false, "merc", 0).get_or_compute(0, &sq(6.0)).unwrap();
+        assert!((a_clear.x - 7.0).abs() < 1e-9 && (a_clear.y - 1.0).abs() < 1e-9);
         // Bumping geometry_rev invalidates even before table allocation changes.
-        let a_rev = LayerAnchors::open(&ds, 2, 0, false, "merc", 0).get_or_compute(0, &sq(4.0)).unwrap();
+        let a_rev = LayerAnchors::open(&ds, 2, 0, 0, false, "merc", 0).get_or_compute(0, &sq(4.0)).unwrap();
         assert!((a_rev.x - 5.0).abs() < 1e-9 && (a_rev.y - 1.0).abs() < 1e-9);
         // Editing the table replaces its allocation key, so the next lookup computes the new anchor.
         ds.features.edit_rows(|rows| rows[0].geometry = Some(sq(10.0)));
         let g1 = ds.features.geometry(0).unwrap().clone();
-        let a3 = LayerAnchors::open(&ds, 2, 0, false, "merc", 0).get_or_compute(0, &g1).unwrap();
+        let a3 = LayerAnchors::open(&ds, 2, 0, 0, false, "merc", 0).get_or_compute(0, &g1).unwrap();
         assert!((a3.x - 11.0).abs() < 1e-9 && (a3.y - 1.0).abs() < 1e-9);
     }
 }

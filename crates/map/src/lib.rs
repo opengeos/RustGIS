@@ -548,6 +548,15 @@ fn next_layer_instance() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Monotonic counter bumped whenever any layer drops its projected/thinned geometry cache,
+/// letting downstream render caches invalidate entries built from pre-clear geometry.
+static CACHE_CLEARS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Returns the current layer geometry-cache invalidation generation.
+pub fn cache_generation() -> u64 {
+    CACHE_CLEARS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 impl Layer {
     /// Whether the fields it will read haven't come yet: a streamed or raster layer holds none
     /// until its reader gives them. A layer with no fields and no reader (one with only geometry,
@@ -2458,6 +2467,7 @@ impl Layer {
 
     /// Drops the projected geometry cache (the feature cache).
     pub fn clear_cache(&mut self) {
+        CACHE_CLEARS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.display = None;
         self.display_levels.clear();
         self.display_rejected.clear();

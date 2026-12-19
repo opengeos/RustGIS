@@ -964,6 +964,9 @@ impl PartGrid {
         let to_cell = |v: f64, lo: f64, span: f64| -> usize { (((v - lo) / span * side as f64).floor().max(0.0) as usize).min(side - 1) };
         let mut total = 0usize;
         for (idx, (_, _, e)) in parts.iter().enumerate() {
+            if e.is_empty() {
+                continue;
+            }
             let cx0 = to_cell(e.min_x, x0, w);
             let cx1 = to_cell(e.max_x, x0, w);
             let cy0 = to_cell(e.min_y, y0, h);
@@ -4528,5 +4531,19 @@ mod tests {
         assert!(cancelled_cut.units.iter().all(Vec::is_empty), "cancelled layer_cut must return an empty cut");
         let full = layer_cut(layer, &b, false, None, &Default::default());
         assert!(full.units.iter().any(|side| side.iter().any(|u| u.2.is_some())), "cancelled cut must not be cached");
+        // An out-of-range longitude part produces an empty projected extent; PartGrid::build must
+        // skip it without underflowing cell coordinates even alongside valid parts.
+        let mut with_oob = layer.clone();
+        with_oob.dataset.push(
+            Some(Geometry::Polygon(vec![vec![vec![
+                Coord::new(-1e308, -10.0),
+                Coord::new(1e308, -10.0),
+                Coord::new(1e308, 10.0),
+                Coord::new(-1e308, 10.0),
+            ]]])),
+            vec![rustgis_data::Value::Text("oob".into())],
+        );
+        let oob_cut = units_checked(&with_oob, &b, false, &Default::default()).unwrap();
+        assert!(oob_cut.units.iter().any(|side| side.iter().any(|u| u.2.is_some())));
     }
 }

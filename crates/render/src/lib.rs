@@ -7845,8 +7845,10 @@ fn render_frame_attempt(
             } else {
                 0
             };
-            let layer_anchors = (diagram.is_some() && !display_only)
-                .then(|| diagrams::LayerAnchors::open(ds_ptr, layer.geometry_rev, anchor_grids, globe.is_some(), &key, anchor_lod));
+            let anchor_cache_gen = rustgis_map::cache_generation();
+            let layer_anchors = (diagram.is_some() && !display_only).then(|| {
+                diagrams::LayerAnchors::open(ds_ptr, layer.geometry_rev, anchor_grids, anchor_cache_gen, globe.is_some(), &key, anchor_lod)
+            });
             // Where row's chart goes in the view, and what it shows; `None` when it has none there.
             let chart_at = |row: usize| -> Option<(f32, f32, Vec<(f64, rustgis_map::Rgba)>, f64)> {
                 let (d, fields, r) = diagram.as_ref()?;
