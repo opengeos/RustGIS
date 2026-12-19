@@ -580,7 +580,7 @@ mod tests {
     }
 
     /// Record Task refuses to stop while a recorded background share is running, appends the step
-    /// once it succeeds, and records nothing when a background share is cancelled (#5016).
+    /// once it succeeds, and records nothing when a background share fails or is cancelled (#5016).
     #[test]
     fn background_share_refuses_stop_recording_and_records_only_on_success() {
         let mut app = RustGisApp::with_sample();
@@ -612,6 +612,18 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for failing share finish
         }
         assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1, "failed share must not be recorded");
+
+        // A cancelled background share must not append a step or install its output.
+        let cancel_path = dir.join("map_cancelled.html");
+        start(&mut app, "share.webMap", json!({"path": cancel_path.display().to_string()})).unwrap();
+        app.export_job.as_ref().unwrap().control.cancel();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while land(&mut app) {
+            assert!(std::time::Instant::now() < end, "cancelled share.webMap never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: polling for cancelled share finish
+        }
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 1, "cancelled share must not be recorded");
+        assert!(!cancel_path.exists(), "cancelled share must not leave output file");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

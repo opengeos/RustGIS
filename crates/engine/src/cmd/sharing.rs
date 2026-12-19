@@ -610,9 +610,7 @@ fn share(s: &mut Session, p: &Value, kind: &str) -> CmdResult {
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
     let path = target(s, p, &name, ext)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if is_upload_active(Path::new(&path)) {
-        return Err(format!("{path} has an upload in progress; wait for it, or cancel it, before sharing there"));
-    }
+    reject_if_upload_active(&path)?;
     // A share of another kind (or an uploaded file) at that path isn't replaced.
     if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
         return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
@@ -728,25 +726,71 @@ fn revalidate_store(s: &Session, expected: Option<&(String, String)>) -> Result<
     let Some((name, path)) = expected else {
         return Ok(());
     };
-    if s.project.data_stores.iter().any(|d| d.name.eq_ignore_ascii_case(name) && d.path == *path) {
+    if s.project.data_stores.iter().any(|d| d.this_session && d.name.eq_ignore_ascii_case(name) && d.path == *path) {
         Ok(())
     } else {
         Err(format!("data store '{name}' was removed or changed before the operation finished"))
     }
 }
 
+/// Process-wide set of lexically normalized destination paths with an active `share.upload`,
+/// guarded so concurrent uploads and shares to the same destination are refused without blocking
+/// filesystem resolution on the desktop window thread.
 #[cfg(not(target_arch = "wasm32"))]
 static ACTIVE_UPLOADS: std::sync::Mutex<Option<std::collections::HashSet<PathBuf>>> = std::sync::Mutex::new(None);
 
 #[cfg(not(target_arch = "wasm32"))]
 fn upload_lock_key(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut out = PathBuf::new();
+    let mut has_root = false;
+    let mut normal_depth = 0usize;
+    for comp in abs.components() {
+        match comp {
+            Component::Prefix(p) => {
+                #[cfg(windows)]
+                out.push(p.as_os_str().to_string_lossy().to_lowercase());
+                #[cfg(not(windows))]
+                out.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                out.push(comp.as_os_str());
+                has_root = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if normal_depth > 0 {
+                    out.pop();
+                    normal_depth -= 1;
+                } else if !has_root {
+                    out.push(comp.as_os_str());
+                }
+            }
+            Component::Normal(c) => {
+                #[cfg(windows)]
+                out.push(c.to_string_lossy().to_lowercase());
+                #[cfg(not(windows))]
+                out.push(c);
+                normal_depth += 1;
+            }
+        }
+    }
+    out
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn is_upload_active(path: &Path) -> bool {
     let key = upload_lock_key(path);
     ACTIVE_UPLOADS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|set| set.contains(&key))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn reject_if_upload_active(path: &str) -> Result<(), String> {
+    if is_upload_active(Path::new(path)) {
+        return Err(format!("{path} has an upload in progress; wait for it, or cancel it, before sharing there"));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -792,9 +836,7 @@ fn share_work(
     let ext = KINDS.iter().find(|k| k.0 == kind).map_or("bin", |k| k.1);
     let path = target(s, p, &name_hint, ext)?;
     let store_snapshot = selected_store(s, p);
-    if is_upload_active(Path::new(&path)) {
-        return Err(format!("{path} has an upload in progress; wait for it, or cancel it, before sharing there"));
-    }
+    reject_if_upload_active(&path)?;
     if let Some(other) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
         return Err(format!("{path} already holds the shared {} '{}'; choose another name or path", other.kind, other.name));
     }
@@ -866,9 +908,7 @@ fn share_work(
                 return Err(format!("shared item {expected_id} was removed or replaced before the update finished"));
             }
             revalidate_store(s, store_snapshot.as_ref())?;
-            if is_upload_active(Path::new(&path)) {
-                return Err(format!("{path} has an upload in progress; wait for it, or cancel it, before sharing there"));
-            }
+            reject_if_upload_active(&path)?;
             if let Some(other_item) = s.project.shared.iter().find(|i| i.path == path && i.kind != kind) {
                 return Err(format!(
                     "{path} already holds the shared {} '{}'; choose another name or path",
@@ -1002,14 +1042,7 @@ fn save_web_link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Wo
 
 #[cfg(not(target_arch = "wasm32"))]
 fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
-    let (dest, store) = upload_target(&s.input_context(), p)?;
-    let store_path = s
-        .project
-        .data_stores
-        .iter()
-        .find(|d| d.name.eq_ignore_ascii_case(&store))
-        .map(|d| d.path.clone())
-        .ok_or_else(|| format!("no data store '{store}'"))?;
+    let UploadTarget { dest, store, store_path } = upload_target(&s.input_context(), p)?;
     let store_snapshot = (store.clone(), store_path);
     let src = ps(p, "path").ok_or("path is required")?.to_string();
     let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
@@ -1017,7 +1050,6 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
     let reservation = UploadReservation::reserve(&dest, &store, &file)?;
     Ok(Box::new(move || {
         use std::io::{Read, Write};
-        let reservation = reservation;
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let from = rustgis_data::provenance::open(&src).map_err(|e| rustgis_data::DataError::Io(e).with_context(&src))?;
         let len = from.metadata().map_err(|e| rustgis_data::DataError::Io(e).with_context(&src))?.len();
@@ -1035,7 +1067,7 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
                 Self::Io(e)
             }
         }
-        let (staged, bytes) = rustgis_data::io::stage_streamed_new(&dest, None, |to| -> Result<u64, UploadErr> {
+        let (staged, bytes) = rustgis_data::io::stage_streamed_exclusive(&dest, |to| -> Result<u64, UploadErr> {
             let mut buf = [0u8; 64 * 1024];
             let mut bytes = 0u64;
             loop {
@@ -1088,9 +1120,15 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
             check_shared_room(s)?;
             {
                 let _probe = rustgis_analysis::control::install_progress(control);
-                staged.commit().map_err(|e| super::exports::io_error(&e, dest.display()))?;
+                staged.commit_new().map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::AlreadyExists {
+                        format!("{store} already has a file named {file}")
+                    } else {
+                        super::exports::io_error(&e, dest.display())
+                    }
+                })?;
             }
-            share_edit(s, "Upload File", |s| {
+            if let Err(e) = share_edit(s, "Upload File", |s| {
                 make_room(s)?;
                 recorded_id = s.project.shared.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
                 s.project.shared.push(SharedItem {
@@ -1106,7 +1144,10 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
                     remote: None,
                 });
                 Ok(Value::Null)
-            })?;
+            }) {
+                let _ = std::fs::remove_file(&dest);
+                return Err(e);
+            }
             *answer = json!({"item": recorded_id, "path": path, "bytes": bytes});
             Ok(())
         });
@@ -1183,8 +1224,15 @@ fn data_store(s: &mut Session, p: &Value) -> CmdResult {
     Ok(json!({"stores": s.project.data_stores}))
 }
 
+struct UploadTarget {
+    dest: PathBuf,
+    store: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    store_path: String,
+}
+
 /// Resolves the same destination for approval and the upload itself.
-fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<(PathBuf, String), String> {
+fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<UploadTarget, String> {
     if input.downloads_files() {
         return Err("the web app can't copy files into a folder; upload files to a data store in the desktop app".into());
     }
@@ -1197,11 +1245,16 @@ fn upload_target(input: &super::InputContext<'_>, p: &Value) -> Result<(PathBuf,
         None => input.project.data_stores.first().ok_or("register a data store first (Publish › Manage › Data Stores)")?,
     };
     usable(store)?;
-    Ok((Path::new(&store.path).join(file.to_string_lossy().as_ref()), store.name.clone()))
+    Ok(UploadTarget {
+        dest: Path::new(&store.path).join(file.to_string_lossy().as_ref()),
+        store: store.name.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        store_path: store.path.clone(),
+    })
 }
 
 fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
-    let (dest, name) = upload_target(input, p)?;
+    let UploadTarget { dest, store: name, .. } = upload_target(input, p)?;
     let mut inputs = super::Inputs::layers(std::iter::empty());
     inputs.review_places.push(dest.display().to_string());
     inputs.state = json!({"path": dest, "store": name});
@@ -1212,9 +1265,11 @@ fn upload_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::In
 
 /// `share.upload`: copies a file into a data store, never over a file there.
 fn upload(s: &mut Session, p: &Value) -> CmdResult {
-    let (dest, store) = upload_target(&s.input_context(), p)?;
+    let UploadTarget { dest, store, .. } = upload_target(&s.input_context(), p)?;
     let src = ps(p, "path").ok_or("path is required")?;
     let file = dest.file_name().ok_or("path must name a file")?.to_string_lossy().into_owned();
+    #[cfg(not(target_arch = "wasm32"))]
+    let _reservation = UploadReservation::reserve(&dest, &store, &file)?;
     // A file of that name in the store (another upload, or a share) is never overwritten.
     if dest.exists() {
         return Err(format!("{store} already has a file named {file}"));
@@ -2983,21 +3038,92 @@ mod tests {
             crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
                 .unwrap();
         let started = run.started();
-        // While upload is active, synchronous share.webStyle to the same destination must be refused.
+        // While upload is active, synchronous share.webStyle to the same destination (directly or
+        // via a non-normalized equivalent path) and synchronous share.upload must be refused.
         let dest = store_dir.join("Places.json");
         let conflict = s.run("share.webStyle", &json!({"layer": "Places", "path": dest.to_string_lossy().as_ref()})).unwrap_err();
         assert!(conflict.contains("upload in progress"), "{conflict}");
+        let sub = store_dir.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let equiv_dest = sub.join("..").join("Places.json");
+        let equiv_conflict =
+            s.run("share.webStyle", &json!({"layer": "Places", "path": equiv_dest.to_string_lossy().as_ref()})).unwrap_err();
+        assert!(equiv_conflict.contains("upload in progress"), "{equiv_conflict}");
+        let sync_upload_conflict =
+            s.run("share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"})).unwrap_err();
+        assert!(sync_upload_conflict.contains("upload in progress"), "{sync_upload_conflict}");
+        let _ = std::fs::remove_dir(&sub);
 
         // Complete the worker, then unregister the data store before landing: commit must refuse
-        // and clean up the staged/reserved file.
+        // and clean up the staged file.
         let wrote = run.run(&rustgis_analysis::control::Control::stoppable());
         s.run("share.dataStore", &json!({"remove": "Local"})).unwrap();
         let err = crate::cmd::exports::export_land(&mut s, started, wrote).unwrap_err();
         assert!(err.contains("was removed or changed"), "{err}");
         assert!(!dest.exists(), "removed-store upload must not leave file behind");
 
-        // Re-register store and verify store-selected background share.webMap also revalidates.
+        // Re-register store and verify an unconfirmed (project-loaded) store is also refused on
+        // landing, even when its name and path match.
         s.run("share.dataStore", &json!({"name": "Local", "path": store_dir.to_string_lossy().as_ref()})).unwrap();
+        let unconfirmed_run =
+            crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
+                .unwrap();
+        let unconfirmed_started = unconfirmed_run.started();
+        let unconfirmed_wrote = unconfirmed_run.run(&rustgis_analysis::control::Control::stoppable());
+        s.project.data_stores[0].this_session = false;
+        let unconfirmed_err = crate::cmd::exports::export_land(&mut s, unconfirmed_started, unconfirmed_wrote).unwrap_err();
+        assert!(unconfirmed_err.contains("was removed or changed"), "{unconfirmed_err}");
+        assert!(!dest.exists(), "unconfirmed-store upload must not leave file behind");
+        s.project.data_stores[0].this_session = true;
+
+        // If another writer installs `dest` after the worker stages, landing must refuse without
+        // overwriting that file.
+        let race_run =
+            crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
+                .unwrap();
+        let race_started = race_run.started();
+        let race_wrote = race_run.run(&rustgis_analysis::control::Control::stoppable());
+        std::fs::write(&dest, b"external-owner").unwrap();
+        let race_err = crate::cmd::exports::export_land(&mut s, race_started, race_wrote).unwrap_err();
+        assert!(race_err.contains("already has a file named"), "{race_err}");
+        assert_eq!(std::fs::read(&dest).unwrap(), b"external-owner");
+        std::fs::remove_file(&dest).unwrap();
+
+        // If recording is refused at landing (all MAX_ITEMS slots held by remote items), the
+        // store directory stays empty.
+        let full_run =
+            crate::cmd::exports::export_start(&mut s, "share.upload", &json!({"path": src.to_string_lossy().as_ref(), "store": "Local"}))
+                .unwrap();
+        let full_started = full_run.started();
+        let full_wrote = full_run.run(&rustgis_analysis::control::Control::stoppable());
+        s.project.shared = (1..=MAX_ITEMS as u32)
+            .map(|id| SharedItem {
+                id,
+                kind: "webLayer".into(),
+                name: format!("Remote {id}"),
+                source: "Places".into(),
+                path: String::new(),
+                created: 0.0,
+                updated: 0.0,
+                bytes: 0,
+                this_session: true,
+                remote: Some(RemoteItem {
+                    server: "https://example.test".into(),
+                    connection: "c".into(),
+                    dataset_key: format!("rustgis-{id}"),
+                    dataset_id: None,
+                    project: String::new(),
+                    map: String::new(),
+                    layer_id: None,
+                }),
+            })
+            .collect();
+        let full_err = crate::cmd::exports::export_land(&mut s, full_started, full_wrote).unwrap_err();
+        assert!(full_err.contains("already lists"), "{full_err}");
+        assert!(std::fs::read_dir(&store_dir).unwrap().next().is_none(), "store dir must stay empty after refused record");
+        s.project.shared.clear();
+
+        // Verify store-selected background share.webMap also revalidates.
         let map_run = crate::cmd::exports::export_start(&mut s, "share.webMap", &json!({"store": "Local"})).unwrap();
         let map_started = map_run.started();
         let map_wrote = map_run.run(&rustgis_analysis::control::Control::stoppable());
