@@ -5038,11 +5038,11 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.label(egui::RichText::new(tl!(head)).font(semibold(12.5)).color(stroke));
-                for m in msgs {
+                for (i, m) in msgs.iter().enumerate() {
                     if *ok {
                         ui.label(egui::RichText::new(m).size(11.5));
                     } else {
-                        crate::diagnosticlog::error_line(ui, m, |text| text.size(11.5));
+                        ui.push_id(i, |ui| crate::diagnosticlog::error_line(ui, m, |text| text.size(11.5)));
                     }
                 }
             });

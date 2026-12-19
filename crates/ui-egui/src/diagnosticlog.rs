@@ -757,7 +757,7 @@ pub(crate) fn error_line(ui: &mut Ui, message: &str, style: impl FnOnce(RichText
     match plain_cause(message) {
         Some(cause) => {
             ui.label(style(RichText::new(crate::i18n::shaped(&cause))));
-            message_details(ui, message);
+            ui.push_id("error_line", |ui| message_details(ui, message));
         }
         None => {
             ui.label(style(RichText::new(message)));
