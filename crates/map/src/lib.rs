@@ -1140,19 +1140,29 @@ impl Layer {
         if let Some(info) = self.source.as_ref().and_then(|s| s.info()) {
             self.dataset.zm_dropped |= info.zm_dropped;
         }
-        let Some(src) = &mut self.source else { return false };
-        src.window_fields = Some(self.dataset.fields.len());
-        // The view keeps up to its limit of the features the query keeps (#1456). A table without a
-        // key whose rows the new query numbers anew gives its features other ids: the selection,
-        // by id, would land on other features, so it is let go, with a notice.
-        let selected = !self.selection.is_empty() || !src.saved_selection.is_empty();
-        if src.set_query(self.definition_query.as_deref(), &self.dataset.fields, env) && selected {
-            self.selection.clear();
-            // Said on each clearing, not once for the opening: each is a new action of the user's.
-            src.say(rustgis_data::loss::Note::plain(
-                "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew",
-            ));
+        let renumbered = {
+            let Some(src) = &mut self.source else { return false };
+            src.window_fields = Some(self.dataset.fields.len());
+            // The view keeps up to its limit of the features the query keeps (#1456). A table
+            // without a key whose rows the new query numbers anew gives its features other ids:
+            // the selection, by id, would land on other features, so it is let go, with a notice,
+            // and the replacement revision bumps so open windowed Identify popups and other
+            // id-keyed UI state close instead of refreshing against a reused id (#5064).
+            let selected = !self.selection.is_empty() || !src.saved_selection.is_empty();
+            let renumbered = src.set_query(self.definition_query.as_deref(), &self.dataset.fields, env);
+            if renumbered && selected {
+                self.selection.clear();
+                // Said on each clearing, not once for the opening: each is a new action of the user's.
+                src.say(rustgis_data::loss::Note::plain(
+                    "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew",
+                ));
+            }
+            renumbered
+        };
+        if renumbered {
+            self.touch_replacement();
         }
+        let Some(src) = &mut self.source else { return false };
         // A failed read leaves nothing drawn for it (its error shows in Layers), not the
         // previous view's features.
         match src.poll(block) {
