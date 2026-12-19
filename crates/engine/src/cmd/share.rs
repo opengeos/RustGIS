@@ -986,7 +986,14 @@ pub(crate) fn write_layer(
         (Cow::Borrowed(&l.dataset), rustgis_map::Unreadable::default())
     };
     let query = l.definition_query.as_deref();
-    let mut query_report = if chunks.is_none() {
+    // An in-memory layer with a definition query streams through a bounded chunk adapter on
+    // desktop formats that support chunked writing, avoiding a ~1x dataset clone in `filter_dataset`.
+    let stream_in_memory = download.is_none()
+        && !l.is_streamed()
+        && chunks.is_none()
+        && rustgis_data::export::streams(&ext)
+        && query.is_some_and(|q| !q.trim().is_empty());
+    let mut query_report = if chunks.is_none() && !stream_in_memory {
         rustgis_data::export::filter_dataset(&mut whole, query).map_err(|e| e.to_string())?
     } else {
         Default::default()
@@ -1010,81 +1017,89 @@ pub(crate) fn write_layer(
     let lonlat_extent;
     let declaration_changes;
     let mut stream_zm_noted = false;
-    let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = match &chunks {
-        Some((src, layer)) => {
-            let (e, table) = rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, query)
-                .map_err(|e| super::exports::data_error(&e, path))?;
-            query_report = e.query;
-            declaration_changes = e.declaration_changes;
-            lonlat_extent = e.lonlat_extent;
-            if lonlat_extent.is_some() {
-                stream_zm_noted = e.read_notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
-            }
-            csv_points |= e.csv.points;
-            // Counted as the chunks were written, as the layer holds none of them.
-            let unfit = rustgis_data::source::parquet::unfit_note(&layer.fields, &e.unfit, path);
-            let moved = rustgis_data::web_mercator_moved_note(path, &layer.name, e.beyond_web_mercator);
-            let mut dates: rustgis_data::loss::Notes = rustgis_data::source::unread_dates_note(&layer.fields, &e.unread_dates)
-                .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name)))
-                .into_iter()
-                .collect();
-            dates.extend(
-                rustgis_data::source::rounded_dates_note(&layer.fields, &e.rounded_dates)
-                    .map(|n| n.map_text(|n| format!("{path}: {}: {n} when read for the export", layer.name))),
-            );
-            dates.extend(
-                rustgis_data::source::null_text_note(&layer.fields, &e.null_text)
-                    .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name))),
-            );
-            dates.extend(
-                rustgis_data::source::not_utf8_note(&layer.fields, &e.not_utf8, e.not_utf8_in)
-                    .map(|n| n.prefixed(&format!("{path}: {}", layer.name))),
-            );
-            dates.extend(rustgis_data::io::utc_dates_note(&layer.fields, &e.utc_dates, path));
-            dates.extend(rustgis_data::io::fine_dates_note(&layer.fields, &e.fine_dates, path));
-            if ext == "fgb" {
-                dates.extend(rustgis_data::io::fgb_empty_dates_note(&layer.fields, &e.written_values, path));
-            }
-            dates.extend(e.date_messages.iter().map(|n| n.clone().map_text(|t| format!("{path}: {t}"))));
-            dates.extend(
-                e.read_notes.iter().map(|n| n.clone().map_text(|t| format!("{path}: {}: {t} when read for the export", layer.name))),
-            );
-            if lonlat_extent.is_some() {
-                dates.extend(l.added_source_fields_note(&layer.fields).map(|n| n.prefixed(&format!("{path}: {}", layer.name))));
-            }
-            let mut format_notes: rustgis_data::loss::Notes = e.csv.notes(&ds.fields, path).into();
-            format_notes.extend(e.csv.coordinates_note_in(&ds.fields, path, crs));
-            format_notes.extend(rustgis_data::io::unplaced_export_note(path, &layer.name, e.unplaced, crs));
-            // Text that reading the file back changes: CSV reads a blank cell as null; KML and GPX trim
-            // their values.
-            format_notes.extend(e.text.notes(&ds.fields, path));
-            format_notes.extend(e.format_notes);
-            (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
+    let streamed_export = chunks.is_some() || stream_in_memory;
+    let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = if streamed_export {
+        let ((e, table), layer) = match &chunks {
+            Some((src, layer)) => (
+                rustgis_data::export::write_source_filtered(src.as_ref(), layer, Path::new(&path), crs, &gpkg, query)
+                    .map_err(|e| super::exports::data_error(&e, path))?,
+                layer,
+            ),
+            None => (
+                rustgis_data::export::write_dataset_filtered(&l.dataset, Path::new(&path), crs, &gpkg, query)
+                    .map_err(|e| super::exports::data_error(&e, path))?,
+                &l.dataset,
+            ),
+        };
+        query_report = e.query;
+        declaration_changes = e.declaration_changes;
+        lonlat_extent = e.lonlat_extent;
+        if lonlat_extent.is_some() {
+            stream_zm_noted = e.read_notes.iter().any(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm));
         }
-        None => {
-            let mut format_notes = rustgis_data::io::export_losses_notes_in(ds, &ext, rustgis_data::io::name_field(ds), path, crs)
-                .map_err(|e| e.to_string())?;
-            // The layer's box in longitude/latitude comes back with the write, taken from the places
-            // converted for the file when it is written there, so each is converted once.
-            let (written, lonlat) = if let Some(room) = download {
-                let (bytes, left_out, notes, lonlat) =
-                    room.encode(path, |limit| rustgis_data::io::write_bytes_noted_within(ds, &ext, crs, path, limit))?;
-                held = Some(std::sync::Arc::new(bytes));
-                (PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }, lonlat)
-            } else {
-                rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg).map_err(|e| super::exports::data_error(&e, path))?
-            };
-            lonlat_extent = Some(lonlat);
-            let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
-            declaration_changes = changes;
-            // What the writer says of the file: features left out, values changed, old parts kept.
-            format_notes.extend(notes);
-            let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
-            let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
-            let mut dates = read_notes(path, &ds.name, &unreadable);
-            dates.extend(gpkg_dates_note(ds, &ext, path));
-            (ds.features.len().saturating_sub(left_out), left_out, unread, table, unfit, null_numbers, None, format_notes, dates)
+        csv_points |= e.csv.points;
+        // Counted as the chunks were written, as the layer holds none of them.
+        let unfit = rustgis_data::source::parquet::unfit_note(&layer.fields, &e.unfit, path);
+        let moved = rustgis_data::web_mercator_moved_note(path, &layer.name, e.beyond_web_mercator);
+        let mut dates: rustgis_data::loss::Notes = rustgis_data::source::unread_dates_note(&layer.fields, &e.unread_dates)
+            .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name)))
+            .into_iter()
+            .collect();
+        dates.extend(
+            rustgis_data::source::rounded_dates_note(&layer.fields, &e.rounded_dates)
+                .map(|n| n.map_text(|n| format!("{path}: {}: {n} when read for the export", layer.name))),
+        );
+        dates.extend(
+            rustgis_data::source::null_text_note(&layer.fields, &e.null_text)
+                .map(|n| n.map_text(|n| format!("{path}: {}: {n} (empty in the export)", layer.name))),
+        );
+        dates.extend(
+            rustgis_data::source::not_utf8_note(&layer.fields, &e.not_utf8, e.not_utf8_in)
+                .map(|n| n.prefixed(&format!("{path}: {}", layer.name))),
+        );
+        dates.extend(rustgis_data::io::utc_dates_note(&layer.fields, &e.utc_dates, path));
+        dates.extend(rustgis_data::io::fine_dates_note(&layer.fields, &e.fine_dates, path));
+        dates.extend(rustgis_data::io::text_in_dates_note(&layer.fields, &e.text_in_dates, path));
+        dates.extend(rustgis_data::io::unheld_yes_no_note(&layer.fields, &e.unheld_yes_no, path));
+        if ext == "fgb" {
+            dates.extend(rustgis_data::io::fgb_empty_dates_note(&layer.fields, &e.written_values, path));
         }
+        dates.extend(e.date_messages.iter().map(|n| n.clone().map_text(|t| format!("{path}: {t}"))));
+        dates.extend(e.read_notes.iter().map(|n| n.clone().map_text(|t| format!("{path}: {}: {t} when read for the export", layer.name))));
+        if lonlat_extent.is_some() {
+            dates.extend(l.added_source_fields_note(&layer.fields).map(|n| n.prefixed(&format!("{path}: {}", layer.name))));
+        }
+        let mut format_notes: rustgis_data::loss::Notes = e.csv.notes(&ds.fields, path).into();
+        format_notes.extend(e.csv.coordinates_note_in(&ds.fields, path, crs));
+        format_notes.extend(rustgis_data::io::unplaced_export_note(path, &layer.name, e.unplaced, crs));
+        // Text that reading the file back changes: CSV reads a blank cell as null; KML and GPX trim
+        // their values.
+        format_notes.extend(e.text.notes(&ds.fields, path));
+        format_notes.extend(e.format_notes);
+        (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
+    } else {
+        let mut format_notes =
+            rustgis_data::io::export_losses_notes_in(ds, &ext, rustgis_data::io::name_field(ds), path, crs).map_err(|e| e.to_string())?;
+        // The layer's box in longitude/latitude comes back with the write, taken from the places
+        // converted for the file when it is written there, so each is converted once.
+        let (written, lonlat) = if let Some(room) = download {
+            let (bytes, left_out, notes, lonlat) =
+                room.encode(path, |limit| rustgis_data::io::write_bytes_noted_within(ds, &ext, crs, path, limit))?;
+            held = Some(std::sync::Arc::new(bytes));
+            (PathWritten { left_out, table: None, notes, declaration_changes: DeclarationChanges::Unchanged }, lonlat)
+        } else {
+            rustgis_data::io::write_path_placed(ds, Path::new(&path), crs, &gpkg).map_err(|e| super::exports::data_error(&e, path))?
+        };
+        lonlat_extent = Some(lonlat);
+        let PathWritten { left_out, table, notes, declaration_changes: changes } = written;
+        declaration_changes = changes;
+        // What the writer says of the file: features left out, values changed, old parts kept.
+        format_notes.extend(notes);
+        let unfit = if parquet { rustgis_data::source::parquet::values_note(ds, path) } else { None };
+        let null_numbers = rustgis_data::export::numbers_written_as_null(&ds.features, &ds.fields, &ext);
+        let mut dates = read_notes(path, &ds.name, &unreadable);
+        dates.extend(gpkg_dates_note(ds, &ext, path));
+        (ds.features.len().saturating_sub(left_out), left_out, unread, table, unfit, null_numbers, None, format_notes, dates)
     };
     // Use the extent of the rows kept by the export when available. Streamed writers count
     // vertices moved in Web Mercator separately. A raster layer's extent is its raster's.
@@ -1103,7 +1118,7 @@ pub(crate) fn write_layer(
     let mut dbf_notes = rustgis_data::loss::Notes::new();
     if shapefile {
         dbf_notes.extend(rustgis_data::io::shapefile_names_note(&ds.fields, path));
-        if chunks.is_none() {
+        if !streamed_export {
             dbf_notes.extend(rustgis_data::io::shapefile_geometry_notes(ds, path, crs));
         }
     }

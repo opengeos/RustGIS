@@ -6906,8 +6906,10 @@ fn land_live(
             };
             let (database, table, family, crs) = (original.clone(), t.label(), Some(family), crs.map(str::to_string));
             let (pg, my, ms);
+            let mut pg_server_id = None;
             let origin = match live {
-                LiveDb::Postgis(_) => {
+                LiveDb::Postgis(conn) => {
+                    pg_server_id = rustgis_data::source::postgis::server_identity(conn);
                     pg = rustgis_map::source::PostgisOrigin { database, table, family, crs };
                     Origin::Postgis(&pg)
                 }
@@ -6935,7 +6937,16 @@ fn land_live(
             added = true;
             features = features.saturating_add(r["features"].as_u64().unwrap_or(0));
             streamed |= r["streamed"].as_bool().unwrap_or(false);
-            ids.extend(r["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()));
+            let new_ids: Vec<u32> =
+                r["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
+            if let Some(server_id) = pg_server_id {
+                for id in &new_ids {
+                    if let Some(layer) = s.map_mut().layer_mut(*id) {
+                        layer.postgis_server_id = Some(server_id.clone());
+                    }
+                }
+            }
+            ids.extend(new_ids);
         }
         if !added && !failed {
             empty += 1;
