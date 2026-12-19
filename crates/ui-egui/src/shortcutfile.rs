@@ -96,11 +96,19 @@ fn merge(app: &RustGisApp, text: &str) -> Result<(Keymap, Value, Vec<Chord>), St
     if text.len() > MAX_FILE_BYTES {
         return Err(tl!("Shortcut file exceeds the size limit.").into());
     }
-    let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if value.get("rustgis_shortcuts").and_then(Value::as_u64).is_some_and(|version| version != 1) {
-        return Err(tl!("Unsupported shortcut file version.").into());
-    }
-    let doc: Document = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    let doc: Document = match serde_json::from_str(text) {
+        Ok(doc) => doc,
+        Err(err) => {
+            if serde_json::from_str::<Value>(text)
+                .ok()
+                .and_then(|v| v.get("rustgis_shortcuts").and_then(Value::as_u64))
+                .is_some_and(|version| version != 1)
+            {
+                return Err(tl!("Unsupported shortcut file version.").into());
+            }
+            return Err(err.to_string());
+        }
+    };
     if doc.rustgis_shortcuts != 1 {
         return Err(tl!("Unsupported shortcut file version.").into());
     }
@@ -182,6 +190,10 @@ fn document(app: &RustGisApp) -> Result<String, String> {
     if text.len() > MAX_FILE_BYTES {
         return Err(tl!("Shortcut file exceeds the size limit.").into());
     }
+    // Verify the final root-object document parses within serde_json's nesting limit for import.
+    if serde_json::from_str::<Document>(&text).is_err() {
+        return Err(tl!("Too many shortcut changes to save.").into());
+    }
     Ok(text)
 }
 
@@ -220,11 +232,8 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 if app.ui.shortcut_preferences_blocked {
                     return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
                 }
-                let defaults = Keymap::new(&app.session.registry);
-                let changes = merged.preferences(&defaults).ok_or(tl!("Too many shortcut changes to save."))?;
-                shortcutui::commit_checked(app, &changes)?;
-                app.ui.shortcut_preferences_full = false;
                 app.ui.keymap = merged;
+                shortcutui::save(app);
                 app.ui.shortcut_editor.import = None;
                 shortcutui::report_skipped(app, &skipped);
             } else {
@@ -291,11 +300,7 @@ pub fn run(app: &mut RustGisApp, id: &str, p: &Value) -> Result<Value, String> {
                 return Err(tl!("Too many shortcut changes to save.").into());
             }
             app.ui.keymap = next;
-            if reset_all {
-                shortcutui::save_replacing(app);
-            } else {
-                shortcutui::save(app);
-            }
+            shortcutui::save(app);
             app.ui.shortcut_editor.import = None;
             Ok(Value::Null)
         }

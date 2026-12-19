@@ -668,7 +668,7 @@ fn walk_inline_text(params: &Value) -> Option<(Option<String>, InlineText<'_>)> 
             Lookup::Hit(text) => return text.map(|rc| (Some(digest), InlineText::Shared(rc))),
             Lookup::Decode { exhausted, remaining } => (exhausted, remaining),
         };
-        if exhausted || remaining == 0 || data.len() as u64 > (remaining / 3).saturating_mul(4) {
+        if exhausted || remaining == 0 || data.trim().len() as u64 > remaining.div_ceil(3).saturating_mul(4) {
             INLINE_WALK.with(|cell| {
                 if let Some(state) = cell.borrow_mut().as_mut() {
                     state.exhausted = true;
@@ -790,9 +790,9 @@ fn collect_opened_project(found: &RefCell<Vec<&'static str>>, reads: &OpenedRead
         _ => return,
     };
     let Some(source) = source else { return };
-    // A source longer than the whole budget (as base64, a third more for a `data`) is known to
-    // require everything, and isn't hashed.
-    let longest = if tag == "data" { (reads.budget / 3).saturating_mul(4) } else { reads.budget };
+    // A source longer than the whole budget (as base64, a third more rounded up for padding on a
+    // `data`) is known to require everything, and isn't hashed.
+    let longest = if tag == "data" { reads.budget.div_ceil(3).saturating_mul(4) } else { reads.budget };
     let names: Vec<&'static str> = if depth >= MAX_OPENED_DEPTH || source.len() as u64 > longest {
         super::CAPABILITIES.to_vec()
     } else {
@@ -9168,6 +9168,26 @@ mod north_svg_kind_tests {
             pres_caps.len(),
             super::super::CAPABILITIES.len(),
             "oversized presentation.import data must exhaust walk conservatively"
+        );
+
+        // Damaged ZIPs (bad CRC/payload or truncated "PK" prefix) require nothing and never exhaust the walk.
+        let mut bad_crc_zip = rustgis_data::zip::write(&[("template.rgis".to_string(), small.into_bytes())]).unwrap();
+        let payload_offset = 30 + "template.rgis".len() + 4;
+        if let Some(byte) = bad_crc_zip.get_mut(payload_offset) {
+            *byte ^= 0xFF;
+        }
+        assert!(rustgis_data::zip::read(&bad_crc_zip).is_err(), "fixture must be a damaged ZIP");
+        let bad_crc_params = json!({"data": base64::engine::general_purpose::STANDARD.encode(&bad_crc_zip)});
+        assert!(commands_capabilities([("report.existingTemplate", &bad_crc_params)]).is_empty(), "damaged ZIP must not exhaust walk");
+        let pk_prefix = json!({"data": "UEs="});
+        assert!(commands_capabilities([("presentation.import", &pk_prefix)]).is_empty(), "truncated PK must not exhaust walk");
+
+        // Padded base64 whose decoded size fits the remaining budget is inspected instead of rejected.
+        let padded_style = json!({"data": "W10gIA=="});
+        let five_byte_reads = OpenedReads::with_budget(5);
+        assert!(
+            commands_capabilities_at([("style.add", &padded_style)], 0, &five_byte_reads).is_empty(),
+            "4-byte padded base64 must fit a 5-byte remaining budget"
         );
     }
 }

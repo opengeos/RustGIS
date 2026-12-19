@@ -499,9 +499,15 @@ impl InlineTextError {
 /// [`package_text_within`] returning both the first matching member's text and the total bytes
 /// inflated across all matching members in the package.
 pub(crate) fn package_text_within_counted(bytes: &[u8], budget: usize) -> Result<(String, u64), InlineTextError> {
-    let cap = budget.min(rustgis_data::zip::MAX_TOTAL);
-    let entries = rustgis_data::zip::read_matching_within(bytes, |n| crate::project::is_project_file(n) || n.ends_with(".rgismap"), cap)
-        .map_err(|e| if cap < rustgis_data::zip::MAX_TOTAL { InlineTextError::Budget(e) } else { InlineTextError::Invalid(e) })?;
+    let entries = rustgis_data::zip::read_matching_within_kind(
+        bytes,
+        |n| crate::project::is_project_file(n) || n.ends_with(".rgismap"),
+        budget.min(rustgis_data::zip::MAX_TOTAL),
+    )
+    .map_err(|e| match e {
+        rustgis_data::zip::ReadWithinError::Budget(m) => InlineTextError::Budget(m),
+        rustgis_data::zip::ReadWithinError::Other(m) => InlineTextError::Invalid(m),
+    })?;
     let total_inflated = entries.iter().map(|(_, d)| d.len() as u64).fold(0u64, u64::saturating_add);
     let (_, data) = entries
         .into_iter()
@@ -2428,15 +2434,19 @@ pub(crate) fn inline_text_within(p: &Value, limit: u64, inflated: usize) -> Resu
 pub(crate) fn inline_text_within_counted(p: &Value, limit: u64, inflated: usize) -> Result<Option<(Cow<'_, str>, u64)>, InlineTextError> {
     if let Some(d) = ps(p, "data") {
         use base64::Engine;
-        if d.len() as u64 > (limit / 3).saturating_mul(4) {
+        let trimmed = d.trim();
+        if trimmed.len() as u64 > limit.div_ceil(3).saturating_mul(4) {
             return Err(InlineTextError::Budget(too_large()));
         }
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(d.trim())
+            .decode(trimmed)
             .map_err(|_| InlineTextError::Invalid("data must be base64".into()))?;
         if bytes.starts_with(b"PK") {
             return package_text_within_counted(&bytes, inflated.min(rustgis_data::zip::MAX_TOTAL))
                 .map(|(t, total)| Some((t.into(), total)));
+        }
+        if bytes.len() as u64 > limit {
+            return Err(InlineTextError::Budget(too_large()));
         }
         let text = String::from_utf8(bytes).map_err(|_| InlineTextError::Invalid("not a RustGIS file".into()))?;
         let len = text.len() as u64;

@@ -34,79 +34,11 @@ impl Editor {
     }
 }
 
-/// Whether saved shortcut preferences are unreadable by this build (at startup or written since
-/// then by a newer build) and must be preserved until an explicit Reset All.
-pub(crate) fn stored_preferences_blocked(app: &mut RustGisApp) -> bool {
-    if app.ui.shortcut_preferences_blocked {
-        return true;
-    }
-    if let Some(existing) = app.services.load_pref.as_ref().and_then(|load| load(PREF))
-        && !Keymap::preferences_readable(&existing)
-    {
-        app.ui.shortcut_preferences_blocked = true;
-        return true;
-    }
-    false
-}
-
-/// Persist `changes` checking readability of the stored value under `Services::update_pref`'s lock
-/// when available so another window's newer-format preferences cannot be overwritten between check
-/// and commit. Returns `Ok(())` when persisted (or no persistence hook is configured), or an error
-/// describing why the commit was refused or deferred.
-pub(crate) fn commit_checked(app: &mut RustGisApp, changes: &str) -> Result<(), String> {
-    if let Some(update) = &app.services.update_pref {
-        let mut unreadable = false;
-        let outcome = update(PREF, &mut |held| {
-            if let Some(existing) = held
-                && !Keymap::preferences_readable(existing)
-            {
-                unreadable = true;
-                return None;
-            }
-            Some(changes.to_owned())
-        });
-        if unreadable || outcome == crate::PrefUpdate::Refused {
-            app.ui.shortcut_preferences_blocked = true;
-            return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
-        }
-        if outcome == crate::PrefUpdate::Busy {
-            return Err(tl!("Another RustGIS window is saving preferences; try again in a moment.").into());
-        }
-        if outcome == crate::PrefUpdate::Failed {
-            return Err(tl!("Could not save keyboard shortcuts.").into());
-        }
-        return Ok(());
-    }
-    if stored_preferences_blocked(app) {
-        return Err(tl!("Reset unreadable saved shortcuts before importing.").into());
-    }
-    if let Some(save) = &app.services.save_pref {
-        save(PREF, changes);
-    }
-    Ok(())
-}
-
 /// Persist only valid differences, preserving unreadable preferences until an explicit reset.
 pub(crate) fn save(app: &mut RustGisApp) {
     if app.ui.shortcut_preferences_blocked {
         return;
     }
-    let defaults = Keymap::new(&app.session.registry);
-    let Some(changes) = app.ui.keymap.preferences(&defaults) else {
-        // Too many changes to store: the saved ones stay as they are, and these apply to this session.
-        app.ui.shortcut_preferences_full = true;
-        return;
-    };
-    app.ui.shortcut_preferences_full = false;
-    if let Err(err) = commit_checked(app, &changes)
-        && !app.ui.shortcut_preferences_blocked
-    {
-        app.session.notify(err, true);
-    }
-}
-
-/// Persist differences unconditionally after an explicit Reset All.
-pub(crate) fn save_replacing(app: &mut RustGisApp) {
     let defaults = Keymap::new(&app.session.registry);
     if let Some(changes) = app.ui.keymap.preferences(&defaults) {
         app.ui.shortcut_preferences_full = false;
@@ -361,7 +293,7 @@ pub fn show(app: &mut RustGisApp, ctx: &Context) {
         editor.pending = None;
         editor.notice_clipboard = false;
         editor.notice_reserved = false;
-        save_replacing(app);
+        save(app);
     }
     if let Some(chord) = remove {
         app.ui.keymap.remove(chord);
