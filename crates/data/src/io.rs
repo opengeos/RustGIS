@@ -16455,6 +16455,21 @@ mod tests {
         let (_, left_out, notes, _) = write_bytes_noted(&clean, "zip", Crs::LonLat, "a.zip").unwrap();
         assert_eq!(left_out, 0);
         assert!(notes.is_empty(), "expected no notes for clean input: {notes:?}");
+
+        // Also cover the file-path route (`write_path_to` -> `write_path_as` -> `projected_bytes_within`).
+        let dir = std::env::temp_dir().join(format!("rustgis-zip-notes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (path_left_out, _, path_notes) = write_path_to(&lossy, &dir.join("lossy.zip"), Crs::LonLat, &GpkgTable::default()).unwrap();
+        assert_eq!(path_left_out, 0);
+        let path_codes: Vec<_> = path_notes.iter().filter_map(|n| n.loss).collect();
+        assert!(path_codes.contains(&ChangedCut), "expected ChangedCut on path route in {path_notes:?}");
+        assert!(path_codes.contains(&DroppedValue), "expected DroppedValue on path route in {path_notes:?}");
+        let (path_left_out, _, path_clean_notes) =
+            write_path_to(&clean, &dir.join("clean.zip"), Crs::LonLat, &GpkgTable::default()).unwrap();
+        assert_eq!(path_left_out, 0);
+        assert!(path_clean_notes.is_empty(), "expected no notes for clean zip path: {path_clean_notes:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Shapefile's date fields are written as `.dbf` dates and read back as dates, whole and
