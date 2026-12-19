@@ -2429,8 +2429,8 @@ fn install_photos(
     if ds.features.is_empty() {
         return Err(report.messages.first().map(|m| m.text.clone()).unwrap_or_else(|| "no photo with a GPS position".into()));
     }
-    // The reader took no more than there was room for at prepare time; if another landing filled
-    // the layer in the meantime, report every dropped photo with a counted loss notice.
+    // The prepared read took up to MAX_PHOTOS; apply the layer's live room at landing and report
+    // every photo that no longer fits with a counted loss notice.
     let added = ds.features.len().min(room);
     let dropped_over = ds.features.len().saturating_sub(added);
     if dropped_over > 0 {
@@ -2497,32 +2497,90 @@ struct PhotosAhead {
     report: rustgis_data::ReadReport,
 }
 
+/// Reads one regular photo file up to [`photo::MAX_BYTES`], rejecting non-regular paths before
+/// opening them (so a FIFO cannot block Cancel) and bounding the read itself against growing files.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_photo_bytes(path: &Path) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let m = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !m.is_file() {
+        return Err("not a regular file".into());
+    }
+    if m.len() > photo::MAX_BYTES as u64 {
+        return Err(format!("larger than {} MB", photo::MAX_BYTES >> 20));
+    }
+    let file = rustgis_data::provenance::open(path).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
+        return Err("not a regular file".into());
+    }
+    let mut bytes = Vec::new();
+    let limit = (photo::MAX_BYTES as u64).saturating_add(1);
+    (&file).take(limit).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() > photo::MAX_BYTES {
+        return Err(format!("larger than {} MB", photo::MAX_BYTES >> 20));
+    }
+    rustgis_data::provenance::buffer(path, &file, &bytes);
+    Ok(bytes)
+}
+
+/// Collects up to `max_listed` matching photo files from directory `entries`, counting unreadable
+/// entries and noting when more matching photos exist past the cap.
+#[cfg(not(target_arch = "wasm32"))]
+fn collect_folder_photos(
+    entries: impl Iterator<Item = std::io::Result<std::path::PathBuf>>,
+    max_listed: usize,
+) -> Result<(Vec<std::path::PathBuf>, usize, bool), String> {
+    let mut found: Vec<std::path::PathBuf> = Vec::new();
+    let mut unreadable = 0usize;
+    let mut truncated = false;
+    for entry in entries {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        match entry {
+            Ok(p) => {
+                if photo::is_photo_name(&p.to_string_lossy()) && p.is_file() {
+                    if found.len() >= max_listed {
+                        truncated = true;
+                        break;
+                    }
+                    found.push(p);
+                }
+            }
+            Err(_) => unreadable = unreadable.saturating_add(1),
+        }
+    }
+    // Sorted by name within the listed cap so results are ordered predictably without holding
+    // unbounded directory entries in memory.
+    found.sort();
+    Ok((found, unreadable, truncated))
+}
+
 /// Lists any folder entries and reads, parses and thumbnails each photo file, reporting progress
 /// and honouring Cancel between folder entries and between every photo.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_photos_work(name: &str, mut paths: Vec<std::path::PathBuf>, folder: Option<String>, room: usize) -> Result<PhotosAhead, String> {
+fn read_photos_work(name: &str, paths: Vec<std::path::PathBuf>, folder: Option<String>, room: usize) -> Result<PhotosAhead, String> {
+    read_photos_work_with(name, paths, folder, room, MAX_LISTED)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn read_photos_work_with(
+    name: &str,
+    mut paths: Vec<std::path::PathBuf>,
+    folder: Option<String>,
+    room: usize,
+    max_listed: usize,
+) -> Result<PhotosAhead, String> {
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
+    let mut folder_note: Option<(String, usize, bool)> = None;
     if let Some(folder) = folder {
         let entries = std::fs::read_dir(&folder).map_err(|e| format!("{folder}: {e}"))?;
-        // Sorted by name before the reader takes the first photos, so which ones are kept
-        // doesn't depend on the order the folder lists them in.
-        let mut found: Vec<std::path::PathBuf> = Vec::new();
-        for entry in entries {
-            rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            if let Ok(entry) = entry {
-                let p = entry.path();
-                if photo::is_photo_name(&p.to_string_lossy()) && p.is_file() {
-                    found.push(p);
-                    if found.len() >= MAX_LISTED {
-                        break;
-                    }
-                }
-            }
-        }
-        found.sort();
+        let (found, unreadable, truncated) = collect_folder_photos(entries.map(|e| e.map(|de| de.path())), max_listed)?;
         paths.extend(found);
+        if unreadable > 0 || truncated {
+            folder_note = Some((folder, unreadable, truncated));
+        }
     }
-    if paths.is_empty() {
+    let unreadable = folder_note.as_ref().map_or(0, |(_, u, _)| *u);
+    if paths.is_empty() && unreadable == 0 {
         return Err("give \"paths\" (photo files) or a \"folder\" of photos".into());
     }
     rustgis_data::progress::begin(paths.len());
@@ -2534,19 +2592,42 @@ fn read_photos_work(name: &str, mut paths: Vec<std::path::PathBuf>, folder: Opti
             break;
         }
         let shown = path.display().to_string();
-        match std::fs::metadata(path) {
-            Ok(m) if m.len() > photo::MAX_BYTES as u64 => reader.leave_out(format!("{shown}: larger than {} MB", photo::MAX_BYTES >> 20)),
-            // Read, parsed and thumbnailed, then the bytes are dropped before the next.
-            Ok(_) => match rustgis_data::provenance::read(path) {
-                Ok(bytes) => reader.add(&shown, &bytes),
-                Err(e) => reader.leave_out(format!("{shown}: {e}")),
-            },
+        // Read, parsed and thumbnailed, then the bytes are dropped before the next.
+        match read_photo_bytes(path) {
+            Ok(bytes) => reader.add(&shown, &bytes),
             Err(e) => reader.leave_out(format!("{shown}: {e}")),
         }
         rustgis_data::progress::step(1).map_err(|e| e.to_string())?;
     }
-    let (ds, report) = reader.finish();
+    let (ds, mut report) = reader.finish();
+    if let Some((folder, unreadable, truncated)) = folder_note {
+        append_folder_listing_notices(&mut report, &folder, unreadable, truncated, max_listed);
+    }
     Ok(PhotosAhead { ds, report })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn append_folder_listing_notices(
+    report: &mut rustgis_data::ReadReport,
+    folder: &str,
+    unreadable: usize,
+    truncated: bool,
+    max_listed: usize,
+) {
+    if unreadable > 0 {
+        report.skipped = report.skipped.saturating_add(unreadable);
+        let what = if unreadable == 1 { "1 folder entry".to_string() } else { format!("{unreadable} folder entries") };
+        report.messages.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedFeature,
+            format!("{folder}: {what} couldn't be read"),
+        ));
+    }
+    if truncated {
+        report.messages.push(rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedOverLimit,
+            format!("{folder}: listing stopped at {max_listed} photos"),
+        ));
+    }
 }
 
 /// Extracts `layer.addPhotos` inputs from `p`: target layer name, explicit paths, and optional folder.
@@ -2560,17 +2641,16 @@ fn photo_inputs(p: &Value) -> (String, Vec<std::path::PathBuf>, Option<String>) 
 }
 
 /// Prepares `layer.addPhotos` to list folder entries, hash/read photo bytes and decode EXIF/thumbnails
-/// off the desktop UI thread with progress and Cancel.
+/// off the desktop UI thread with progress and Cancel. Reads up to `MAX_PHOTOS` off-thread so
+/// `install_photos` applies the target layer's live room at landing without under-adding if the
+/// layer is shrunk or removed before landing.
 #[cfg(not(target_arch = "wasm32"))]
-fn prepare_add_photos(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+fn prepare_add_photos(_s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let (name, paths, folder) = photo_inputs(p);
     if paths.is_empty() && folder.is_none() {
         return Err("give \"paths\" (photo files) or a \"folder\" of photos".into());
     }
-    let existing = s.map().layers.iter().find(|l| l.name == name && photo::is_photo_layer(&l.dataset)).map(|l| l.id);
-    let held = existing.and_then(|id| s.map().layer(id)).map_or(0, |l| l.dataset.features.len());
-    let room = photo::MAX_PHOTOS.saturating_sub(held);
-    Ok(Some(super::reads::ahead("Add Photos", PHOTOS_KEY.into(), move || read_photos_work(&name, paths, folder, room))).into())
+    Ok(Some(super::reads::ahead("Add Photos", PHOTOS_KEY.into(), move || read_photos_work(&name, paths, folder, photo::MAX_PHOTOS))).into())
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -14497,6 +14577,68 @@ mod geodatabase_tests {
             s.notices_since(mark2).iter().any(|n| n.loss == Some(LossCode::DroppedOverLimit) && n.text.contains("1 photo")),
             "expected DroppedOverLimit(1), got {:?}",
             s.notices_since(mark2)
+        );
+
+        // Shrinking the full layer before landing a prepared read must add all prepared photos
+        // against the live room, with no false full-layer loss notice.
+        let ahead3 = super::super::reads::read_ahead(&mut s, "layer.addPhotos", &both).unwrap();
+        let done3 = ahead3.run(&Control::new()).unwrap();
+        s.map_mut().layer_mut(id).unwrap().dataset.features.edit_rows(|rows| rows.truncate(1));
+        let mark3 = s.notice_mark();
+        let out3 = super::super::reads::read_land(&mut s, done3).unwrap();
+        assert_eq!(out3["photos"], 2);
+        assert_eq!(out3["skipped"], 0);
+        assert!(
+            s.notices_since(mark3).iter().all(|n| n.loss.is_none()),
+            "shrinking the layer before landing must not emit a loss notice: {:?}",
+            s.notices_since(mark3)
+        );
+
+        // Non-regular explicit paths (e.g. a directory) are rejected before reading with a loss notice.
+        let bad_dir = dir.join("subdir");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        let with_dir = serde_json::json!({"paths": [p1.display().to_string(), bad_dir.display().to_string()], "name": "Trip2"});
+        let mark4 = s.notice_mark();
+        let out4 = s.run("layer.addPhotos", &with_dir).unwrap();
+        assert_eq!(out4["photos"], 1);
+        assert_eq!(out4["skipped"], 1);
+        assert!(
+            s.notices_since(mark4).iter().any(|n| n.loss == Some(LossCode::DroppedFeature) && n.text.contains("not a regular file")),
+            "expected DroppedFeature for non-regular path, got {:?}",
+            s.notices_since(mark4)
+        );
+
+        // Folder listing notices: clean folder emits none; truncation emits DroppedOverLimit;
+        // unreadable directory entries emit DroppedFeature.
+        let clean = super::read_photos_work_with("Clean", Vec::new(), Some(dir.display().to_string()), photo::MAX_PHOTOS, 10).unwrap();
+        assert_eq!(clean.ds.features.len(), 2);
+        assert!(clean.report.messages.is_empty(), "clean folder must emit no notices: {:?}", clean.report.messages);
+
+        let capped = super::read_photos_work_with("Capped", Vec::new(), Some(dir.display().to_string()), photo::MAX_PHOTOS, 1).unwrap();
+        assert_eq!(capped.ds.features.len(), 1);
+        assert!(
+            capped
+                .report
+                .messages
+                .iter()
+                .any(|m| m.loss == Some(LossCode::DroppedOverLimit) && m.text.contains("listing stopped at 1 photos")),
+            "expected DroppedOverLimit on folder cap, got {:?}",
+            capped.report.messages
+        );
+
+        let entries: Vec<std::io::Result<std::path::PathBuf>> =
+            vec![Ok(p1.clone()), Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied"))];
+        let (found, unreadable, truncated) = super::collect_folder_photos(entries.into_iter(), 10).unwrap();
+        assert_eq!(found, vec![p1]);
+        assert_eq!(unreadable, 1);
+        assert!(!truncated);
+        let mut rep = rustgis_data::ReadReport::default();
+        super::append_folder_listing_notices(&mut rep, "/photos", unreadable, truncated, 10);
+        assert_eq!(rep.skipped, 1);
+        assert!(
+            rep.messages.iter().any(|m| m.loss == Some(LossCode::DroppedFeature) && m.text.contains("1 folder entry couldn't be read")),
+            "expected DroppedFeature for unreadable entry, got {:?}",
+            rep.messages
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

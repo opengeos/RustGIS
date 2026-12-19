@@ -1369,6 +1369,9 @@ fn find_discovered_layer<'a>(
 /// without a check.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::reads::ReadWork>, String> {
+    if !s.policy_user() {
+        return Ok(None);
+    }
     let owned = without_token(p)?;
     let p = owned.as_ref().unwrap_or(p);
     let p = crate::service_logins::request_params(s, p)?.into_owned();
@@ -1379,6 +1382,7 @@ pub(crate) fn adding_ahead(s: &mut Session, p: &Value) -> Result<Option<super::r
     let session_anonymous = s.web_logins.is_anonymous();
     Ok(Some(super::reads::ahead("Add Service Layer", "service.add".into(), move || {
         let mut copy = Session::new(crate::Project::default());
+        copy.web_logins.set_anonymous(session_anonymous);
         let mut discovery = Err("service discovery did not run".into());
         let mut features = None;
         let mut losses = Vec::new();
@@ -3617,5 +3621,24 @@ mod tests {
         assert_eq!(hits.load(Ordering::SeqCst), 1, "landing must not re-download on the UI thread");
         assert!(s.map().layer_by_name("Pts").is_some(), "{answer}");
         let _ = server.join();
+    }
+
+    #[test]
+    fn adding_ahead_skips_non_user_scope_and_carries_anonymous_flag() {
+        let text = r#"<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink">
+<Service><Title>Test WMS</Title></Service>
+<Capability><Request><GetMap><Format>image/png</Format><DCPType><HTTP><Get><OnlineResource xlink:href="https://anon-read-ahead.example/wms?"/></Get></HTTP></DCPType></GetMap></Request>
+<Layer><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
+        let params = json!({"url": "https://anon-read-ahead.example/wms", "type": "wms", "layer": "roads", "text": text});
+        let mut s = Session::new(crate::Project::default());
+        let non_user = s.with_scope(crate::policy::Scope::peer(), |s| adding_ahead(s, &params)).unwrap().unwrap();
+        assert!(non_user.is_none(), "non-User scopes must not prepare on a User-scoped worker copy");
+
+        s.web_logins.set_anonymous(true);
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "service.add", &params).unwrap();
+        assert!(ahead.reads(), "anonymous User session still prepares off-thread");
+        let done = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+        crate::cmd::reads::read_land(&mut s, done).unwrap();
+        assert!(s.map().tiles.last().is_some_and(|t| t.anonymous), "landed layer must stay anonymous");
     }
 }
