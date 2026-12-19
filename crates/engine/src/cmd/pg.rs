@@ -365,6 +365,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         }
         let schema_notes = schema_change_notes(l, &old_fields, partial);
         s.notify(format!("{name}: edits discarded; {n} rows loaded again from {}", edit.origin.table), false);
+        emit_load_limit_notice(s, &name, n as u64, editable.matched, limit);
         emit_editable_read_notes(s, &name, editable.skipped, unread, parts);
         for note in schema_notes {
             s.say(note);
