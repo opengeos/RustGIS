@@ -724,18 +724,8 @@ fn share_work(
     if !s.project.shared.iter().any(|i| i.path == path) {
         check_shared_room(s)?;
     }
-    let construction_notes = match kind {
-        "webMap" | "geodataService" | "webScene" if s.constructions.len > 0 => {
-            let m = map_of(s, p)?;
-            s.constructions.output_notes(m.layers.iter().filter(|l| shared_layer(kind, l)).map(|l| (m.instance_id(), l)))?
-        }
-        "webLayer" | "locator" => {
-            let l = layer_of(s, p)?;
-            s.constructions.export_notes(s.map().instance_id(), &l)?
-        }
-        _ => Vec::new(),
-    };
     let project = s.project.clone();
+    let constructions = s.constructions.clone();
     let active_layer = s.active_layer;
     let view = s.view_size;
     let p = p.clone();
@@ -746,6 +736,18 @@ fn share_work(
         copy.undo_memory.memory = None;
         copy.active_layer = active_layer;
         copy.view_size = view;
+        let construction_notes = match kind {
+            "webMap" | "geodataService" | "webScene" if constructions.len > 0 => {
+                let m = map_of(&copy, &p)?;
+                constructions.output_notes(m.layers.iter().filter(|l| shared_layer(kind, l)).map(|l| (m.instance_id(), l)))?
+            }
+            "webLayer" | "locator" => {
+                let l = layer_of(&copy, &p)?;
+                constructions.export_notes(copy.map().instance_id(), &l)?
+            }
+            _ => Vec::new(),
+        };
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let ((name, bytes, source), chart_note) = if kind == "linkChart" {
             link_chart_item(&copy, &p, Output::UNLIMITED)?
         } else {
@@ -917,71 +919,33 @@ fn save_web_link_chart_work(s: &Session, p: &Value) -> Result<super::exports::Wo
     share_work(s, &q, "linkChart", "Save Web Link Chart", Some(item_id))
 }
 
-/// Temporary file staged for `share.upload`: removes itself on drop if delivery never runs or fails.
+/// File created atomically with `create_new(true)` on the worker thread for `share.upload`:
+/// removes itself on drop if the worker fails, is cancelled, or delivery never runs/fails, and
+/// disarms with zero I/O on the window thread once the `SharedItem` is recorded.
 #[cfg(not(target_arch = "wasm32"))]
 struct StagedUpload(Option<std::path::PathBuf>);
 
 #[cfg(not(target_arch = "wasm32"))]
 impl StagedUpload {
-    fn create(dest: &Path) -> Result<(Self, std::fs::File), String> {
-        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let dir = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-        let pid = std::process::id();
-        for _ in 0..64 {
-            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let tmp = dir.join(format!(".rustgis-upload-{pid}-{n}.tmp"));
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                Ok(f) => return Ok((Self(Some(tmp)), f)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(super::exports::io_error(&e, dest.display())),
-            }
+    fn create(dest: &Path, store: &str, file: &str) -> Result<(Self, std::fs::File), String> {
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(dest) {
+            Ok(f) => Ok((Self(Some(dest.to_path_buf())), f)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(format!("{store} already has a file named {file}")),
+            Err(e) => Err(super::exports::io_error(&e, dest.display())),
         }
-        Err(format!("{}: could not create temporary upload file", dest.display()))
     }
 
-    /// Installs the staged file at `dest` without overwriting an existing file.
-    fn commit(mut self, dest: &Path, store: &str, file: &str) -> Result<(), String> {
-        let Some(tmp) = self.0.take() else { return Ok(()) };
-        match std::fs::hard_link(&tmp, dest) {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&tmp);
-                Ok(())
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                let _ = std::fs::remove_file(&tmp);
-                Err(format!("{store} already has a file named {file}"))
-            }
-            Err(_) => {
-                // `create_new` guarantees we never replace a file created after `dest.exists()`.
-                let mut to = match std::fs::OpenOptions::new().write(true).create_new(true).open(dest) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let _ = std::fs::remove_file(&tmp);
-                        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            format!("{store} already has a file named {file}")
-                        } else {
-                            super::exports::io_error(&e, dest.display())
-                        });
-                    }
-                };
-                let copied = std::fs::File::open(&tmp).and_then(|mut from| std::io::copy(&mut from, &mut to).map(drop));
-                let _ = std::fs::remove_file(&tmp);
-                if let Err(e) = copied {
-                    drop(to);
-                    let _ = std::fs::remove_file(dest);
-                    return Err(super::exports::io_error(&e, dest.display()));
-                }
-                Ok(())
-            }
-        }
+    /// Keeps the uploaded file once delivery succeeds.
+    fn disarm(mut self) {
+        self.0 = None;
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Drop for StagedUpload {
     fn drop(&mut self) {
-        if let Some(tmp) = self.0.take() {
-            let _ = std::fs::remove_file(tmp);
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -1005,7 +969,7 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
         }
         rustgis_data::progress::begin(usize::try_from(len).unwrap_or(usize::MAX));
         let mut from = Read::take(from, MAX_UPLOAD + 1);
-        let (staged, mut to) = StagedUpload::create(&dest)?;
+        let (staged, mut to) = StagedUpload::create(&dest, &store, &file)?;
         let mut buf = [0u8; 64 * 1024];
         let mut bytes = 0u64;
         loop {
@@ -1043,8 +1007,7 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
             let mut recorded_id = 0u32;
             let path_for_edit = path.clone();
             check_shared_room(s)?;
-            staged.commit(&dest, &store, &file)?;
-            let res = share_edit(s, "Upload File", |s| {
+            share_edit(s, "Upload File", |s| {
                 make_room(s)?;
                 recorded_id = s.project.shared.iter().map(|i| i.id).max().unwrap_or(0).saturating_add(1);
                 s.project.shared.push(SharedItem {
@@ -1060,11 +1023,8 @@ fn upload_work(s: &Session, p: &Value) -> Result<super::exports::Work, String> {
                     remote: None,
                 });
                 Ok(Value::Null)
-            });
-            if let Err(e) = res {
-                let _ = std::fs::remove_file(&dest);
-                return Err(e);
-            }
+            })?;
+            staged.disarm();
             *answer = json!({"item": recorded_id, "path": path, "bytes": bytes});
             Ok(())
         });
