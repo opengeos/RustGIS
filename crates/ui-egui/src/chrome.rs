@@ -2674,7 +2674,9 @@ fn toast_label(
 
 /// Adds a wrapped toast label capped to two rows with an ellipsis. In an Arabic-script interface,
 /// right-to-left text is capped in logical order before display conversion so the ellipsis sits at
-/// the logical end (visual left) instead of popping the logical start of row 2.
+/// the logical end (visual left) instead of popping the logical start of row 2, while still
+/// keeping egui's two-row cap active for LTR-start mixed lines and oversized single words that
+/// `rtl::fit_max_rows` leaves unbroken.
 fn toast_two_row_label(ui: &mut Ui, slot: &'static str, text: &str, size: f32, color: egui::Color32) -> egui::Response {
     let font = egui::FontId::proportional(size);
     let rtl = crate::i18n::current().script() == crate::i18n::Script::Arabic && crate::i18n::has_rtl(text);
@@ -2682,10 +2684,8 @@ fn toast_two_row_label(ui: &mut Ui, slot: &'static str, text: &str, size: f32, c
     let id = egui::IdSalt::new((slot, fitted.as_str()));
     ui.push_id(id, |ui| {
         let mut job = egui::text::LayoutJob::single_section(fitted, egui::TextFormat::simple(font, color));
-        if !rtl {
-            job.wrap.max_rows = 2;
-            job.wrap.overflow_character = Some('…');
-        }
+        job.wrap.max_rows = 2;
+        job.wrap.overflow_character = Some('…');
         ui.add(egui::Label::new(job).wrap())
     })
     .inner
@@ -3667,6 +3667,41 @@ mod tests {
         assert!(phone_rows.len() >= 2, "expected phone wrapped rows, got: {phone_label:?}");
         assert!(phone_rows[0].starts_with("لایه انتخاب"), "phone row 1 should start with first words: {phone_rows:?}");
         assert_eq!(phone_rows.join(" "), logical);
+
+        // `toast_two_row_label` keeps the two-row cap in Persian UI even when `rtl::fit_max_rows`
+        // leaves an LTR-start mixed-script line or an oversized single word unbroken.
+        let mut two_row_heights = Vec::new();
+        let mut h2 = egui_kittest::Harness::builder().with_size(vec2(220.0, 200.0)).build_ui_state(
+            |ui, heights: &mut Vec<f32>| {
+                ui.ctx().set_missing_glyph_policy(egui::MissingGlyphPolicy::Tofu);
+                heights.clear();
+                let single = super::toast_two_row_label(ui, "single", "کوتاه", 12.0, egui::Color32::WHITE);
+                let ltr_mixed = super::toast_two_row_label(
+                    ui,
+                    "ltr_mixed",
+                    "Export failed for layer تهران because the destination directory is read-only and has many extra words to wrap past two rows",
+                    12.0,
+                    egui::Color32::WHITE,
+                );
+                let long_word = super::toast_two_row_label(
+                    ui,
+                    "long_word",
+                    &"تهران".repeat(30),
+                    12.0,
+                    egui::Color32::WHITE,
+                );
+                heights.push(single.rect.height());
+                heights.push(ltr_mixed.rect.height());
+                heights.push(long_word.rect.height());
+            },
+            two_row_heights,
+        );
+        h2.run();
+        two_row_heights = h2.state().clone();
+        let row_h = two_row_heights[0];
+        assert!(row_h > 0.0, "{two_row_heights:?}");
+        assert!(two_row_heights[1] <= row_h * 2.5, "LTR-start mixed toast exceeded two rows: {two_row_heights:?}");
+        assert!(two_row_heights[2] <= row_h * 2.5, "oversized single-word RTL toast exceeded two rows: {two_row_heights:?}");
     }
 
     #[test]

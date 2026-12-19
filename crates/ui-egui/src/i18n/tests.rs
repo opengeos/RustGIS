@@ -440,3 +440,27 @@ fn persian_messages_with_a_latin_name_first_are_laid_out_right_to_left() {
         assert!(rustgis_engine::data::display_marks::back_to_front(&text), "{template}: {text}");
     }
 }
+
+#[test]
+fn fitted_cache_bounds_total_bytes_and_skips_oversized_strings() {
+    let mut cache = FittedCache::default();
+    let keep_key = ("سلام".to_owned(), 200, 1, 0);
+    cache.insert(keep_key.clone(), "سلام".to_owned());
+    assert_eq!(cache.map.len(), 1);
+    let kept_bytes = cache.bytes;
+
+    // Strings larger than FITTED_MAX_ENTRY_BYTES are not cached and do not evict existing entries.
+    let huge = "س".repeat(FITTED_MAX_ENTRY_BYTES + 16);
+    cache.insert((huge.clone(), 200, 1, 0), huge);
+    assert_eq!(cache.map.len(), 1);
+    assert_eq!(cache.bytes, kept_bytes);
+    assert!(cache.map.contains_key(&keep_key));
+
+    // Repeated width buckets for a large-but-cacheable string stay within FITTED_MAX_BYTES.
+    let chunk = "ا".repeat(FITTED_MAX_ENTRY_BYTES / 2);
+    for bucket in 0..40u64 {
+        cache.insert((chunk.clone(), bucket * 8, 1, 0), chunk.clone());
+        assert!(cache.bytes <= FITTED_MAX_BYTES, "cache exceeded byte cap: {}", cache.bytes);
+        assert!(cache.map.len() <= FITTED_MAX_ENTRIES, "cache exceeded entry cap: {}", cache.map.len());
+    }
+}

@@ -36,6 +36,19 @@
 use rustgis_engine::data::display_marks::{back_to_front, strong, visual_line};
 pub use rustgis_engine::data::display_marks::{has_rtl, has_rtl_letter, visual};
 
+/// Breaks `s` into display-form rows whose widths fit `max_width`.
+fn fit_rows(s: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> Vec<String> {
+    let mut rows = Vec::new();
+    for line in s.split('\n') {
+        if back_to_front(line) {
+            fit_line(line, max_width, width, &mut rows);
+        } else {
+            rows.push(line.to_owned());
+        }
+    }
+    rows
+}
+
 /// `s` broken into lines whose display form is no wider than `max_width`, so the
 /// toolkit's own wrapping never has to: it fills rows from the start of a
 /// back-to-front line's glyph stream — the end of the sentence — so every row is
@@ -50,15 +63,7 @@ pub fn fit(s: &str, max_width: f32, width: &dyn Fn(&str) -> f32) -> String {
     if !has_rtl(s) || !max_width.is_finite() || max_width <= 0.0 {
         return s.to_owned();
     }
-    let mut rows = Vec::new();
-    for line in s.split('\n') {
-        if back_to_front(line) {
-            fit_line(line, max_width, width, &mut rows);
-        } else {
-            rows.push(line.to_owned());
-        }
-    }
-    rows.join("\n")
+    fit_rows(s, max_width, width).join("\n")
 }
 
 /// Like [`fit`], capped to at most `max_rows` rows. When more rows are needed, the last kept row
@@ -69,14 +74,7 @@ pub fn fit_max_rows(s: &str, max_width: f32, max_rows: usize, width: &dyn Fn(&st
     if max_rows == 0 || !has_rtl(s) || !max_width.is_finite() || max_width <= 0.0 {
         return fit(s, max_width, width);
     }
-    let mut rows = Vec::new();
-    for line in s.split('\n') {
-        if back_to_front(line) {
-            fit_line(line, max_width, width, &mut rows);
-        } else {
-            rows.push(line.to_owned());
-        }
-    }
+    let mut rows = fit_rows(s, max_width, width);
     if rows.len() <= max_rows {
         return rows.join("\n");
     }
