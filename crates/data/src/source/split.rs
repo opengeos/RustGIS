@@ -155,9 +155,9 @@ fn read_split(src: &dyn FeatureSource, first: bool) -> Result<Option<(Dataset, R
         return Ok(None);
     }
     if progress.mixed() == 0 {
-        return super::materialize_batch(src, batch, Some(held)).map(Some);
+        return super::materialize_batch(src, batch, Some(held), None).map(Some);
     }
-    let mut ds = super::batch_dataset(src, Vec::new(), Some(held))?;
+    let mut ds = super::batch_dataset(src, Vec::new(), Some(held), None)?;
     let Some(split) = split(&mut ds, budget)? else { return Ok(None) };
     batch.notes.push(mixed_note(progress.mixed()));
     let mut report = super::finish_batch(src, &ds, batch)?;

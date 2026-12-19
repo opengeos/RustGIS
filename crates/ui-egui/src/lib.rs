@@ -550,7 +550,7 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
 pub const SCRIPT_FILE_MAX_BYTES: usize = 1024 * 1024;
 
 /// Maximum portable shortcut document size: saved overrides plus room for version metadata.
-pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + 100;
+pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_PREF_ENVELOPE_BYTES + 100;
 
 /// Starts the name of a file the web shell's tool file picker put in the inbox: it goes to the
 /// Tools pane's file parameter, not onto the map.
@@ -5313,6 +5313,14 @@ impl RustGisApp {
             if let Some(command) = rustgis_engine::cmd::shown::COMMANDS.into_iter().find(|c| *c == id)
                 && rustgis_engine::cmd::shown::measures(&self.session, command, &params)
             {
+                return readjob::run(self, command, params);
+            }
+            // Applying or pasting a symbology that reads `$area` on a layer whose counts aren't
+            // cached yet scans off the window thread, with Cancel (#4381).
+            if let Some(command) = rustgis_engine::cmd::design::AREA_COMMANDS.into_iter().find(|c| *c == id)
+                && rustgis_engine::cmd::design::measures_ambiguous_areas(&self.session, command, &params)
+            {
+                let params = if params.is_null() { json!({}) } else { params };
                 return readjob::run(self, command, params);
             }
             // Selecting by radius measures every drawn feature: on a thread of its own (#3241).
