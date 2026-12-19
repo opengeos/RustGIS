@@ -130,6 +130,8 @@ fn zipped_shapefile_inner(
     let base: String = ds.name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '-' | '_' | ' ') { c } else { '_' }).collect();
     let base = if base.trim().is_empty() { "layer".to_string() } else { base };
     let entries: Vec<_> = parts.into_iter().map(|(ext, bytes)| (format!("{base}.{ext}"), bytes)).collect();
+    // Emit only `dbf_loss_notes` here (matching `shapefile_export::write_dataset`); `TextLosses`
+    // for `.zip` and `.shp` are emitted once by `export_losses_notes_in` in the caller.
     let notes = match (loss_target, losses) {
         (Some(target), Some(losses)) => super::dbf_loss_notes(&ds.fields, &losses.dbf, target),
         _ => Vec::new(),
@@ -182,6 +184,7 @@ pub(crate) fn shapefile(input: PathInput<'_>) -> Result<PathWritten> {
         })?;
         if let Some(losses) = losses {
             let target = path.to_string_lossy();
+            // Match `shapefile_export::write_dataset`: `TextLosses` come from `export_losses_notes_in`.
             written.notes.extend(super::dbf_loss_notes(&ds.fields, &losses.dbf, &target));
         }
         Ok(written)
