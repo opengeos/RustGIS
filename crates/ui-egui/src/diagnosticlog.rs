@@ -493,8 +493,8 @@ fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geomet
 }
 
 /// Adds a layer "Parcels" of `n` polygons whose rings cross themselves and one valid square, and
-/// runs Check Geometry on it, for tests and screenshots of geometry rows. Its live identity.
-#[cfg(all(any(test, feature = "testing"), target_os = "linux"))]
+/// runs Check Geometry on it, for tests of geometry rows. Its live identity.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn flag_invalid_parcels(app: &mut RustGisApp, n: usize) -> u64 {
     use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
     use rustgis_engine::geom::Coord;

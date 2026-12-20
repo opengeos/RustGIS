@@ -298,7 +298,7 @@ impl GeometryAttention<'_> {
             .filter(|(_, n)| **n > 0)
             .map(|((id, words), n)| (*id, *words, usize::try_from(*n).unwrap_or(usize::MAX)))
             .collect();
-        problems.sort_by(|a, b| b.2.cmp(&a.2));
+        problems.sort_by_key(|a| std::cmp::Reverse(a.2));
         problems
     }
 
@@ -924,7 +924,8 @@ mod tests {
     }
 
     fn set_geometry(s: &mut Session, row: usize, shape: &Geometry) {
-        let Geometry::Polygon(parts) = shape else { unreachable!("a polygon") };
+        assert!(matches!(shape, Geometry::Polygon(_)), "a polygon");
+        let Geometry::Polygon(parts) = shape else { return };
         let rings: Vec<Vec<[f64; 2]>> = parts[0].iter().map(|ring| ring.iter().map(|c| [c.x, c.y]).collect()).collect();
         let geometry = json!({"type": "Polygon", "coordinates": rings});
         s.run("edit.setGeometry", &json!({"layer": "Parcels", "row": row, "geometry": geometry})).unwrap();
