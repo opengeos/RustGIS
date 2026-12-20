@@ -418,14 +418,14 @@ impl GeometryAttention<'_> {
 
     /// The row's actions: none while its map can't be told from an earlier one of the same name;
     /// the tools only while no other layer of its map has its name (they find their input by
-    /// name); selecting only while the layer is as checked.
+    /// name); selecting only while the layer is as checked and held whole.
     pub fn actions(&self) -> Vec<GeometryAction> {
         if self.map_name_taken {
             return Vec::new();
         }
         let named = self.map.layers.iter().filter(|other| other.name.eq_ignore_ascii_case(&self.layer.name)).count() == 1;
         let mut actions = Vec::new();
-        if self.status == Status::Open {
+        if self.status == Status::Open && !self.layer.is_streamed() {
             actions.push(GeometryAction::Select { layer: self.layer.id });
         }
         if named {
@@ -473,12 +473,13 @@ impl GeometryAttention<'_> {
 
     /// Where each flagged feature `wanted` is in the layer now, looking only at the row it had when
     /// checked: the cost is the features asked for, whatever the layer's size, so it can run on the
-    /// window's thread. While the layer is as checked ([`Status::Open`]) each is at its row then; a
-    /// layer read in place holds its rows for the view, so one whose row there doesn't hold its id
-    /// isn't found. After an edit (or its data replaced) nothing is compared: an identical copy can
-    /// move into a deleted feature's row, so no row can be taken for the feature until a check.
+    /// window's thread. While the layer is as checked ([`Status::Open`]) each is at its row then,
+    /// unless that row no longer holds its id (saving to a database gives features their ids). After
+    /// an edit (or its data replaced) nothing is compared: an identical copy can move into a deleted
+    /// feature's row, so no row can be taken for the feature until a check. Nor for a layer read in
+    /// place: the check's rows are positions in what it read, not in the part held for the view.
     fn locate<'b>(&self, wanted: impl Iterator<Item = &'b Flagged>) -> Vec<(&'b Flagged, Option<usize>, Now)> {
-        if self.status == Status::NeedsRechecking {
+        if self.status == Status::NeedsRechecking || self.layer.is_streamed() {
             return wanted.map(|f| (f, None, Now::NotCompared)).collect();
         }
         let features = &self.layer.dataset.features;
@@ -590,10 +591,10 @@ pub struct FeatureRow {
 pub enum Now {
     /// At its row as checked, which holds what was checked.
     AsChecked,
-    /// A layer read in place: its row in the part read for the view doesn't hold it.
+    /// Not at its row as checked: moved, deleted, or its id changed.
     NotFound,
-    /// The layer changed since the check ([`Status::NeedsRechecking`]): not compared, so what the
-    /// check found is all that is said of it until Check Geometry runs again.
+    /// The layer changed since the check ([`Status::NeedsRechecking`]), or is read in place: not
+    /// compared, so what the check found is all that is said of it.
     NotCompared,
 }
 
@@ -690,10 +691,17 @@ pub(crate) fn listed(s: &mut Session, p: &Value) -> crate::CmdResult {
 }
 
 /// The rows of the layer that hold the flagged features `p` names: all of them, or those with its
-/// `fingerprint` (and its feature `id` and `row`, when given). Also how many of them no row holds
-/// (a layer read in place). Refused after an edit: no row can be taken for a flagged feature then.
+/// `fingerprint` (and its feature `id` and `row`, when given). Also how many of them aren't at their
+/// rows as checked. Refused for a layer read in place, and after an edit: no row can be taken for a
+/// flagged feature then.
 fn flagged_rows(s: &Session, p: &Value) -> Result<(u32, Vec<usize>, usize), String> {
     let row = row_of(s, p)?;
+    if row.layer.is_streamed() {
+        return Err(format!(
+            "{} is read in place, so the features Check Geometry flagged can't be found in it again here. Load all its features (Layers › Load All Features, or layer.loadAll) and run Check Geometry again, or use the check's output layer.",
+            row.layer.name
+        ));
+    }
     if row.status == Status::NeedsRechecking {
         return Err(format!(
             "{} changed since Check Geometry ran, so its flagged features can't be told apart from what it holds now. Run Check again.",
@@ -739,23 +747,22 @@ fn flagged_rows(s: &Session, p: &Value) -> Result<(u32, Vec<usize>, usize), Stri
     Ok((row.layer.id, rows, missing))
 }
 
-/// What a selection or zoom left out: features outside what a layer read in place holds for the
-/// view.
+/// What a selection or zoom left out: features not at their rows as checked.
 fn say_missing(s: &mut Session, layer: u32, missing: usize) {
     if missing == 0 {
         return;
     }
     let name = s.map().layer(layer).map_or(String::new(), |l| l.name.clone());
     let text = if missing == 1 {
-        "1 of the flagged features is outside the part of it read for the view".to_string()
+        "1 of the flagged features isn't at its row as checked: moved, deleted, or its id changed".to_string()
     } else {
-        format!("{} of the flagged features are outside the part of it read for the view", thousands(missing))
+        format!("{} of the flagged features aren't at their rows as checked: moved, deleted, or their ids changed", thousands(missing))
     };
     s.notify(format!("{text}: {name}"), false);
 }
 
 /// `attention.select`: selects the flagged features, or those with a fingerprint, while the layer
-/// is as checked, and says how many it couldn't (outside the view of a layer read in place).
+/// is as checked, and says how many it couldn't (not at their rows as checked).
 /// Runs on the window's thread: it looks only at the flagged features' rows (no feature is
 /// fingerprinted), so its work is bounded by the page or the flagged features.
 pub(crate) fn select(s: &mut Session, p: &Value) -> crate::CmdResult {
@@ -779,7 +786,7 @@ pub(crate) fn zoom_to(s: &mut Session, p: &Value) -> crate::CmdResult {
     if extent.is_empty() {
         say_missing(s, layer, missing);
         return Err(if rows.is_empty() {
-            "the feature is not in the part of the layer read for the view".to_string()
+            "the feature isn't at its row as checked: moved, deleted, or its id changed".to_string()
         } else {
             "the feature has no shape to zoom to".to_string()
         });
@@ -1348,6 +1355,33 @@ mod tests {
         let rows = rows(&mut s);
         assert_eq!(rows.len(), 1, "{rows:?}");
         assert_eq!(rows[0]["subject"]["id"], s.map().layer_by_name("Old").unwrap().id);
+    }
+
+    /// A layer read in place holds rows for the view, not the rows the check read: its flagged
+    /// features are never looked for there, offer no actions, and Select and Zoom to are refused.
+    #[test]
+    fn a_layer_read_in_place_is_never_compared() {
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Parcels", GeometryType::Polygon, vec![]);
+        ds.push(Some(bowtie(0.0)), vec![]);
+        ds.push(Some(square(2.0)), vec![]);
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let inner = rustgis_data::source::open_shared("parcels.fgb", bytes.clone(), None).unwrap();
+        let source = rustgis_map::source::SourceLayer::from_bytes("parcels.fgb", bytes, None, inner);
+        let mut layer = rustgis_map::Layer::new_streamed(10, source);
+        layer.name = "Parcels".into();
+        s.map_mut().layers.push(layer);
+        s.map_mut().sync_sources(&rustgis_geom::Extent::new(-10.0, -10.0, 10.0, 10.0), 1000.0, true);
+        check(&mut s, "Parcels");
+        let row = rows(&mut s)[0].clone();
+        assert!(row["actions"].as_array().unwrap().iter().all(|a| a["cmd"] != "attention.select"), "{row}");
+        let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        let feature = &page["features"][0];
+        assert_eq!((feature["now"].clone(), feature["actions"].clone()), (json!("notCompared"), json!([])), "{page}");
+        let refused = s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap_err();
+        assert!(refused.starts_with("Parcels is read in place"), "{refused}");
+        let zoom = json!({"layer": "Parcels", "kind": "geometry-invalid", "fingerprint": feature["subject"]["fingerprint"]});
+        assert!(s.run("attention.zoomTo", &zoom).unwrap_err().starts_with("Parcels is read in place"));
     }
 
     #[test]

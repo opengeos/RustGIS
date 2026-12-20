@@ -479,7 +479,7 @@ fn geometry_row(
 /// A listed feature's line: "Feature 11 · exterior ring of part 1 crosses itself", what is wrong
 /// with it as the check found it, and, after an edit, that it wasn't compared since. Without that
 /// description, the names of its problems: for a feature too large to describe here or not
-/// compared, and for one outside the view of a layer read in place when `kinds` (the row's
+/// compared, and for one not at its row as checked when `kinds` (the row's
 /// features have more than one kind, so the row's summary doesn't say which this one has).
 fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geometry::FeatureRow, kinds: bool) -> egui::text::LayoutJob {
     use crate::i18n::fmt;
@@ -497,7 +497,7 @@ fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geomet
     let now = match feature.now {
         Now::AsChecked => None,
         Now::NotCompared => Some(tl!("not compared since the edit")),
-        Now::NotFound => Some(tl!("outside the part read for the view")),
+        Now::NotFound => Some(tl!("isn't at its row as checked: moved, deleted, or its id changed")),
     };
     if let Some(now) = now {
         add(RichText::new(format!(" · {now}")).italics().color(t.text_dim));
