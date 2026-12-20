@@ -23,7 +23,7 @@ type LayerSystems =
     (rustgis_engine::data::raster::Crs, Option<rustgis_engine::data::raster::Crs>, Option<rustgis_engine::data::raster::Crs>);
 
 /// The pixel grid of a raster: its size, its pixels in the file's, and where it lies.
-type Grid = (u32, u32, (f64, f64), (f64, f64), rustgis_engine::data::raster::GeoTransform);
+type Grid = (rustgis_engine::data::raster::SampleGrid, (f64, f64), (f64, f64), rustgis_engine::data::raster::GeoTransform);
 
 /// The map, layer and pixel grid an image point was clicked on.
 type PickedOn = (u64, String, Option<Grid>);
@@ -489,11 +489,9 @@ fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f
         .data
         .as_ref()
         .ok_or_else(|| raster.error.clone().unwrap_or_else(|| tl!("The layer's pixels aren't read yet").to_string()))?;
-    // A layer read reduced holds bigger pixels than its file's.
-    let ((sx, sy), (ox, oy)) = (r.file_pixels(), r.file_origin());
     r.pixel_position(c)
         .filter(|(col, row)| (0.0..f64::from(r.width)).contains(col) && (0.0..f64::from(r.height)).contains(row))
-        .map(|(col, row)| (col * sx + ox, row * sy + oy))
+        .map(|(col, row)| r.file_position(col, row))
         .ok_or_else(|| tl!("Click inside the image of the layer").to_string())
 }
 
@@ -507,7 +505,7 @@ fn georef_pick(app: &mut RustGisApp) {
     };
     // Another map may hold a layer of the same name, and a reload may give the layer another grid.
     let pixels = app.session.map().layer_by_name(&app.workflow.layer).and_then(|l| l.raster.as_ref()?.data.as_ref());
-    let grid = pixels.map(|r| (r.width, r.height, r.file_pixels(), r.file_origin(), r.transform));
+    let grid = pixels.map(|r| (r.file_grid(), r.file_pixels(), r.file_origin(), r.transform));
     let target = (app.session.map().instance_id(), app.workflow.layer.clone(), grid);
     let other_layer =
         app.workflow.georef_image.as_ref().is_some_and(|((map, layer, on), ..)| (*map, layer, on) != (target.0, &target.1, &target.2));
@@ -2007,7 +2005,8 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                             let p = json!({"layer": app.workflow.layer, "points": pts, "transform": t, "name": name});
                             start_georef(app, "raster.georeference", p);
                         } else {
-                            run(app, "raster.georeference", json!({"layer": app.workflow.layer, "points": pts}));
+                            let p = json!({"layer": app.workflow.layer, "points": pts});
+                            start_georef(app, "raster.georeference", p);
                         }
                     }
                 }

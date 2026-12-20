@@ -162,6 +162,9 @@ applied),
 "manual"` or `"breaks"`, which an older reader refuses, or runs as five Natural Breaks classes with
 at most an "ignores 'breaks'" notice (#4074); a Classify layer saved with manual breaks needs
 nothing, as an older reader draws and keeps it as saved),
+`scan-exif` (a scan placed with its JPEG orientation or original sampling step, stored as `scan_exif`; older
+readers would lay the stored pixels over the box chosen for the turned picture or lose the
+original file grid for control points after placement by extent),
 `raster-scaled` (a raster layer whose values are in physical units, a band's scale and offset
 applied, stored as `scaled`, which an older reader would read as stored and save without; or a
 GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),

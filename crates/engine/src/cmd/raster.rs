@@ -763,6 +763,9 @@ fn add_raster_with_reason(
         let bbox = layer.placement.unwrap_or_else(|| scan_box(s, d.width, d.height));
         Arc::make_mut(d).place(bbox).map_err(|e| format!("{name}: {e}"))?;
         layer.placement = Some(bbox);
+        if d.scan_exif() {
+            layer.scan_exif = d.scan_mapping();
+        }
         laid = Some(bbox);
     }
     // A local engineering drawing and a layer with a place on the globe never share a map

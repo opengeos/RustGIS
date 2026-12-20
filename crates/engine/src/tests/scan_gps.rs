@@ -4,6 +4,186 @@ use super::layout_credits::Dir;
 use super::*;
 use base64::Engine as _;
 
+fn jpeg_scan(tag: u8) -> Vec<u8> {
+    jpeg_scan_size(tag, 40, 20)
+}
+
+fn jpeg_scan_size(tag: u8, w: u32, h: u32) -> Vec<u8> {
+    use image::ImageEncoder as _;
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend([tag, 0, 0, 0, 0, 0, 0, 0]);
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder.encode_image(&image::RgbImage::from_fn(w, h, |x, y| image::Rgb([x as u8 * 6, y as u8 * 10, 0]))).unwrap();
+    bytes
+}
+
+/// #5100: saved control points always address file pixels, including for a warp.
+/// The reference uses the same JPEG with no rotation or mirror.
+#[test]
+fn scan_file_points_place_the_stored_pixels() {
+    for resampling in [None, Some("nearest"), Some("bilinear"), Some("cubic")] {
+        for tag in [6, 2, 3, 4, 5, 7, 8, 1] {
+            let bytes = jpeg_scan(tag);
+            let stored = image::load_from_memory(&bytes).unwrap().into_rgb8();
+            let mut s = Session::new(Project::default());
+            let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            s.run("layer.addDataBytes", &json!({"fileName":"portrait.jpg","data":data,"as":"scan"})).unwrap();
+            let mut args = json!({"layer":"portrait","points":[[0,0,10,2],[40,0,14,2],[0,20,10,0],[40,20,14,0]]});
+            if let Some(method) = resampling {
+                args["transform"] = json!("affine");
+                args["cellSize"] = json!(0.1);
+                args["resampling"] = json!(method);
+            }
+            s.run("raster.georeference", &args).unwrap();
+            let r = s.map().layers.last().unwrap().raster.as_ref().unwrap().data.as_ref().unwrap();
+            assert_eq!((r.width, r.height), stored.dimensions(), "EXIF {tag}, {resampling:?}");
+            assert!((r.transform.origin_x - 10.).abs() < 1e-9 && (r.transform.origin_y - 2.).abs() < 1e-9);
+            for (c, band) in r.bands.iter().take(3).enumerate() {
+                assert!(band.data.iter().copied().eq(stored.pixels().map(|p| f32::from(p[c]))), "EXIF {tag}, {resampling:?}");
+            }
+        }
+    }
+}
+
+fn portrait(tag: u8) -> Session {
+    let mut s = Session::new(Project::default());
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg_scan(tag));
+    s.run("layer.addDataBytes", &json!({"fileName":"portrait.jpg","data":data,"as":"scan"})).unwrap();
+    s
+}
+
+#[test]
+fn scan_file_points_survive_placing_by_extent_and_reopening() {
+    let dir = Dir::new("scan-placed");
+    let project = dir.0.join("placed.rgis");
+    let layer = |s: &Session| crate::cmd::imagery::raster(s, &json!({"layer":"portrait"})).unwrap();
+    for (tag, step) in [(6, 1), (2, 1), (6, 2), (1, 2)] {
+        let mut s = portrait(tag);
+        if step > 1 {
+            let r = layer(&s);
+            let reduced = (*r).clone().read_at_step(step, (r.width * step, r.height * step));
+            s.map_mut().layers.last_mut().unwrap().raster.as_mut().unwrap().data = Some(std::sync::Arc::new(reduced));
+        }
+        let original = layer(&s);
+        s.run("raster.georeference", &json!({"layer":"portrait","extent":[10,0,12,4]})).unwrap();
+        s.run("project.save", &json!({"path":project})).unwrap();
+        let mut again = Session::new(Project::default());
+        again.run("project.open", &json!({"path":project})).unwrap();
+        let reopened = layer(&again);
+        assert_eq!(reopened.file_grid(), original.file_grid());
+        assert_eq!(reopened.file_position(0.5, 0.5), original.file_position(0.5, 0.5));
+        let args = json!({"layer":"portrait","points":[[0,0,10,2],[40*step,20*step,14,0]]});
+        s.run("raster.georeference", &args).unwrap();
+        again.run("raster.georeference", &args).unwrap();
+        assert_eq!(layer(&again).transform, layer(&s).transform);
+        assert_eq!(layer(&again).bands[0].data, layer(&s).bands[0].data);
+        // A shift restores file order. Its pixels can still be a reduced sample.
+        again.run("project.save", &json!({"path":project})).unwrap();
+        let mut shifted = Session::new(Project::default());
+        shifted.run("project.open", &json!({"path":project})).unwrap();
+        assert_eq!(layer(&shifted).file_position(1., 1.), (f64::from(step), f64::from(step)));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scan_file_shift_runs_ahead_and_refuses_replaced_pixels() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let mut s = portrait(6);
+    let args = json!({"layer":"portrait","points":[[0,0,10,2],[40,20,14,0]]});
+    let start = |s: &mut Session| read_ahead(s, "raster.georeference", &args).unwrap();
+    let job = start(&mut s);
+    assert!(job.reads());
+    let cancel = Control::new();
+    cancel.cancel();
+    assert!(job.run(&cancel).is_err());
+    let read = start(&mut s).run(&Control::new()).unwrap();
+    s.run("raster.georeference", &json!({"layer":"portrait","extent":[10,0,12,4]})).unwrap();
+    assert!(read_land(&mut s, read).unwrap_err().contains("layer changed"));
+    let read = start(&mut s).run(&Control::new()).unwrap();
+    let landed = read_land(&mut s, read).unwrap();
+    let r = out_raster(&s, &landed);
+    assert_eq!((r.width, r.height), (40, 20));
+    assert_eq!(landed["extent"], json!([10.0, 0.0, 14.0, 2.0]));
+}
+
+/// A pending placement must not follow a reload even if the path and layer id
+/// are unchanged and the first JPEG had no rotation.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scan_file_shift_refuses_a_reload_at_the_same_path() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let dir = Dir::new("scan-reload");
+    let path = dir.0.join("photo.jpg");
+    for tag in [1, 6] {
+        std::fs::write(&path, jpeg_scan(tag)).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path":path, "as":"scan"})).unwrap();
+        let id = s.map().layers[0].id;
+        let args = json!({"layer":id,"points":[[0,0,10,2],[40,20,14,0]]});
+        let job = read_ahead(&mut s, "raster.georeference", &args).unwrap();
+        std::fs::write(&path, jpeg_scan_size(tag, 20, 10)).unwrap();
+        s.run("layer.reloadData", &json!({"layer":id})).unwrap();
+        let r = crate::cmd::imagery::raster(&s, &args).unwrap();
+        assert_eq!(r.file_grid().size(), (20, 10));
+        let read = job.run(&Control::new()).unwrap();
+        assert!(read_land(&mut s, read).unwrap_err().contains("layer changed"));
+        assert!(std::sync::Arc::ptr_eq(&r, &crate::cmd::imagery::raster(&s, &args).unwrap()));
+    }
+}
+
+/// A scan placed before #5100 used the stored pixels, including for a phone portrait.
+#[test]
+fn jpeg_placement_reopens_in_the_order_used_to_lay_out_the_scan() {
+    let dir = Dir::new("scan-exif");
+    let path = dir.0.join("portrait.jpg");
+    let project = dir.0.join("portrait.rgis");
+    for tag in [6, 2] {
+        let bytes = jpeg_scan(tag);
+        std::fs::write(&path, &bytes).unwrap();
+        let stored = image::load_from_memory(&bytes).unwrap().into_rgb8();
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+        let data = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        s.run("layer.addDataBytes", &json!({"fileName":"embedded.jpg","data":data,"as":"scan"})).unwrap();
+        s.run("project.save", &json!({"path":project})).unwrap();
+        let mut saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+        assert!(saved["requires"].as_array().unwrap().contains(&json!("scan-exif")));
+        let mut again = Session::new(Project::default());
+        again.run("project.open", &json!({"path":project})).unwrap();
+        assert_eq!(again.map().layers.len(), 2);
+        for (before, after) in s.map().layers.iter().zip(&again.map().layers) {
+            let a = before.raster.as_ref().unwrap().data.as_ref().unwrap();
+            let b = after.raster.as_ref().unwrap().data.as_ref().unwrap();
+            assert_eq!((b.width, b.height), if tag == 6 { (20, 40) } else { (40, 20) });
+            assert_eq!(a.transform, b.transform);
+            assert_eq!(a.bands[0].data, b.bands[0].data);
+        }
+
+        // A legacy project has the original landscape box and no EXIF marker.
+        saved["requires"].as_array_mut().unwrap().retain(|v| v != "scan-exif");
+        for layer in saved["maps"][0]["layers"].as_array_mut().unwrap() {
+            let raster = layer["raster"].as_object_mut().unwrap();
+            raster.remove("scan_exif");
+            raster.insert("placement".into(), json!([10., 0., 12., 1.]));
+        }
+        std::fs::write(&project, serde_json::to_vec(&saved).unwrap()).unwrap();
+        let mut old = Session::new(Project::default());
+        old.run("project.open", &json!({"path":project})).unwrap();
+        assert_eq!(old.map().layers.len(), 2);
+        for layer in &old.map().layers {
+            let scan = layer.raster.as_ref().unwrap().data.as_ref().unwrap();
+            assert_eq!((scan.width, scan.height), stored.dimensions(), "EXIF {tag}");
+            assert_eq!((scan.transform.pixel_width, scan.transform.pixel_height), (0.05, -0.05));
+            assert!(scan.bands[0].data.iter().copied().eq(stored.pixels().map(|p| f32::from(p[0]))));
+        }
+    }
+}
+
 /// The GPS notices since `mark`.
 fn said(s: &Session, mark: u64) -> usize {
     s.notices_since(mark).iter().filter(|n| n.loss().is_some_and(|l| l.spec().id == "dropped.photo-position")).count()
