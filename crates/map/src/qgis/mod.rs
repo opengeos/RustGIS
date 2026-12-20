@@ -401,7 +401,7 @@ pub struct Style {
     pub heat_units: Option<String>,
     /// What the heat map draws otherwise than QGIS, noted where it was read and taken back where
     /// the layer it goes on draws none ([`Style::not_heated`]). Import metadata only.
-    pub heat_notes: Vec<(NoteKind, String)>,
+    pub heat_notes: Vec<(NoteKind, Option<LossCode>, String)>,
     /// Its points drawn as clusters (QGIS's point cluster renderer), applied to a point layer.
     pub cluster: Option<crate::effects::Cluster>,
     /// Its points drawn displaced (QGIS's point displacement renderer), applied to a point layer.
@@ -1024,7 +1024,12 @@ impl Style {
                     })
                     .count();
                 if level > 0 {
-                    report.skipped(name, format!("the 2.5D height of {level} of {rows} features, whose `{f}` is {what}: drawn flat"));
+                    report.lost(
+                        name,
+                        NoteKind::Skipped,
+                        LossCode::ApproximatedQgisImport,
+                        format!("the 2.5D height of {level} of {rows} features, whose `{f}` is {what}: drawn flat"),
+                    );
                 }
             }
             if crs.is_none() {
@@ -1042,7 +1047,7 @@ impl Style {
         if layer.geometry_type() == rustgis_data::GeometryType::Polygon {
             layer.extrusion = None;
         }
-        report.skipped(name, flat);
+        report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, flat);
     }
 
     /// For a layer a 2.5D style didn't raise: takes back the notes on how it is raised (once per
@@ -1062,8 +1067,8 @@ impl Style {
     /// For a layer this style's heat map didn't go on (a raster, tiles, a layer that isn't of
     /// points, one left out): takes back the notes on how it is drawn.
     pub fn not_heated(&self, name: &str, report: &mut Report) {
-        for (kind, t) in &self.heat_notes {
-            report.forget(name, *kind, t);
+        for (kind, loss, t) in &self.heat_notes {
+            report.forget_coded(name, *kind, *loss, t);
         }
     }
 
@@ -1079,7 +1084,12 @@ impl Style {
     /// a layer that isn't of points, which draws with the renderer inside them.
     pub fn check_grouping(&self, layer: &crate::Layer, name: &str, report: &mut Report) {
         if let Some(what) = self.grouping_renderer().filter(|_| layer.geometry_type() != rustgis_data::GeometryType::Point) {
-            report.skipped(name, format!("its {what} renderer, which groups only points: its features drawn ungrouped"));
+            report.lost(
+                name,
+                NoteKind::Skipped,
+                LossCode::ApproximatedQgisImport,
+                format!("its {what} renderer, which groups only points: its features drawn ungrouped"),
+            );
         }
     }
 

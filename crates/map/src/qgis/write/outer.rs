@@ -343,7 +343,7 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
             // (At a stop placed twice, a jump, the ramp gives the first colour: its second just past.)
             let (below, there) = (drawn(t - 1e-9), drawn(t + 1e-9));
             // One on a sample (as a ramp read back holds them) adds nothing but a jump.
-            if below == there && places.iter().chain(&turned).any(|(p, c)| (p - t).abs() < 1e-6 && *c == there) {
+            if below == there && places.iter().any(|(p, c)| (p - t).abs() < 1e-6 && *c == there) {
                 continue;
             }
             // Placed as Import QGIS Style reads a stop's place back (single precision), so it

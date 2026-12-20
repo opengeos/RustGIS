@@ -5215,6 +5215,8 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(l.extrusion.is_some());
     assert_eq!(texts(&report), ["the 2.5D height of 2 of 3 features, whose `value` is no number above 0: drawn flat"]);
+    // A loss of how the layer is drawn, so `--strict` sees it.
+    assert_eq!(report.notes[0].loss, Some(rustgis_data::loss::LossCode::ApproximatedQgisImport));
     l.dataset.features.truncate_rows(1);
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
@@ -5812,6 +5814,15 @@ fn point_cluster_and_displacement_renderers_are_read() {
     let t = texts(&report);
     assert!(t.iter().any(|t| t.contains("point displacement distance in map units, taken as QGIS's default 3 mm")), "{t:?}");
     assert!(t.iter().any(|t| t.contains("centre symbol's square shape, drawn as a circle")), "{t:?}");
+    // Losses of how the layer is drawn, so `--strict` sees them.
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.text.contains("drawn as a circle") && n.loss == Some(rustgis_data::loss::LossCode::ApproximatedQgisImport)),
+        "{:?}",
+        report.notes
+    );
     // A centre outline dashed and 0.5 mm wide: drawn solid and half a point wide, noted; a clear
     // centre symbol keeps its place and draws nothing, as in QGIS, unnoted.
     let text = std::fs::read_to_string(dir.join("renderer-pointDisplacement.qml")).unwrap();

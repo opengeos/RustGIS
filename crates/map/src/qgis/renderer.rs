@@ -320,14 +320,14 @@ fn two_and_a_half_d<'a, 'i>(
     // is taken off.
     style.extrusion = Some(None);
     let Some(symbol) = child(r, "symbol") else {
-        report.skipped(layer, unread);
+        report.lost(layer, NoteKind::Skipped, LossCode::ApproximatedQgisImport, unread);
         return;
     };
     let layers: Vec<Node> = symbol.children().filter(|c| c.has_tag_name("layer")).collect();
     let sub = |i: usize| layers.get(i).and_then(|l| child(*l, "symbol"));
     let fill_of = |n: Node| child(n, "layer").and_then(|l| super::prop(&super::props(l), "color").and_then(super::color));
     let Some(roof) = sub(2) else {
-        report.skipped(layer, unread);
+        report.lost(layer, NoteKind::Skipped, LossCode::ApproximatedQgisImport, unread);
         return;
     };
     // Read as the renderer's other symbols are, so the roof's data-defined colours and outline
@@ -350,12 +350,19 @@ fn two_and_a_half_d<'a, 'i>(
     let vars = layer_variables(r);
     let var = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.trim());
     let Some(height) = var("qgis_25d_height").filter(|h| !h.is_empty()) else {
-        report.skipped(layer, "its 2.5D height, which isn't set (QGIS draws such a layer flat): drawn flat");
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            LossCode::ApproximatedQgisImport,
+            "its 2.5D height, which isn't set (QGIS draws such a layer flat): drawn flat",
+        );
         return;
     };
     let Some((field, height, factor)) = extrusion_height(height) else {
-        report.skipped(
+        report.lost(
             layer,
+            NoteKind::Skipped,
+            LossCode::ApproximatedQgisImport,
             format!(
                 "its 2.5D height `{}`, which RustGIS's extrusion doesn't take (a number above 0, a field, or a field times a number above 0): drawn flat",
                 super::quoted_expression(height)
@@ -450,13 +457,12 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
     // Kept as written: a field of its name is looked up before it is read as an expression, once
     // the layer's fields are known ([`super::Style::check_heat`]).
     heat.weight = r.attribute("weight_expression").map(str::trim).filter(|w| !w.is_empty()).map(str::to_string);
-    // The data isn't read here, so whether a weight goes below 0 isn't known: said as a may.
-    if heat.weight.is_some() {
-        note(
-            NoteKind::Approximated,
-            "its heat map weight, where a weight below 0 adds nothing (QGIS takes it off), if there is one".into(),
-        );
-    }
+    // The data isn't read here, so whether a weight goes below 0 isn't known: said as a may,
+    // not a loss.
+    let may = heat
+        .weight
+        .is_some()
+        .then(|| "its heat map weight, where a weight below 0 adds nothing (QGIS takes it off), if there is one".to_string());
     // QGIS takes a maximum that doesn't read, or isn't above 0, as none: the densest place.
     heat.max = num("max_value").filter(|m| *m > 0.0);
     match child(r, "colorramp").and_then(|c| heat_ramp(c, &mut note)) {
@@ -484,8 +490,15 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
         note(NoteKind::Approximated, "its heat map render quality, which RustGIS picks for itself".into());
     }
     note(NoteKind::Approximated, "its heat map legend's colour bar, shown as the layer's point symbol".into());
+    // How it is drawn otherwise than in QGIS: a loss of its look.
     for (kind, text) in &notes {
-        report.note(layer, *kind, text.clone());
+        report.lost(layer, *kind, LossCode::ApproximatedQgisImport, text.clone());
+    }
+    let mut notes: Vec<(NoteKind, Option<LossCode>, String)> =
+        notes.into_iter().map(|(k, t)| (k, Some(LossCode::ApproximatedQgisImport), t)).collect();
+    if let Some(t) = may {
+        report.note(layer, NoteKind::Approximated, t.clone());
+        notes.push((NoteKind::Approximated, None, t));
     }
     style.heat = Some(heat);
     style.heat_notes = notes;
@@ -504,7 +517,12 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     let cluster = kind == "pointCluster";
     let what = if cluster { "point cluster" } else { "point displacement" };
     if style.heat.is_some() {
-        report.skipped(layer, format!("its {what} renderer around a heat map, which is drawn alone"));
+        report.lost(
+            layer,
+            NoteKind::Skipped,
+            LossCode::ApproximatedQgisImport,
+            format!("its {what} renderer around a heat map, which is drawn alone"),
+        );
         return;
     }
     let mut notes: Vec<(NoteKind, String)> = Vec::new();
@@ -604,10 +622,11 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
         }
         style.displacement = Some(d);
     }
+    // How they are drawn otherwise than in QGIS: a loss of the layer's look.
     for (kind, text) in &notes {
-        report.note(layer, *kind, text.clone());
+        report.lost(layer, *kind, LossCode::ApproximatedQgisImport, text.clone());
     }
-    style.grouping_notes.extend(notes.into_iter().map(|(k, t)| (k, None, t)).chain(coded));
+    style.grouping_notes.extend(notes.into_iter().map(|(k, t)| (k, Some(LossCode::ApproximatedQgisImport), t)).chain(coded));
 }
 
 /// A point cluster or displacement renderer's distance (`tolerance` in its `toleranceUnit`) in

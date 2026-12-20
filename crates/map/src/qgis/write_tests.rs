@@ -1036,6 +1036,12 @@ fn a_heat_map_reads_back_as_written() {
     let (back, report) = round_trip(&l);
     let h = back.aggregation.and_then(|a| a.heat).expect("a heat map");
     assert!(near(h.radius, 30.0) && !h.metres && h.max == Some(5.0), "{h:?}");
+    // Read back, a weight below 0 is a may too: a plain note.
+    assert!(
+        report.notes.iter().any(|n| n.text.starts_with("its heat map weight, where a weight below 0") && n.loss.is_none()),
+        "{:?}",
+        report.notes
+    );
     // The first colour is clear: QGIS paints nothing where no point reaches.
     assert!(!report.notes.iter().any(|n| n.text.contains("lowest density")), "{:?}", report.notes);
     // As written, nothing below a fifth is more opaque than RustGIS's fade draws.
@@ -1048,7 +1054,11 @@ fn a_heat_map_reads_back_as_written() {
     let text = format!("{}{},255{}", &text[..at], rgb.join(","), &text[end..]);
     let mut report = Report::default();
     super::read_style(&text, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
-    assert!(report.notes.iter().any(|n| n.text.contains("drawn fainter than QGIS")), "{:?}", report.notes);
+    assert!(
+        report.notes.iter().any(|n| n.text.contains("drawn fainter than QGIS") && n.loss == Some(LossCode::ApproximatedQgisImport)),
+        "{:?}",
+        report.notes
+    );
     // (Opaque from the start: the fade takes it down to clear at 0, as written.)
     assert_eq!(crate::effects::heat_colour(&h.ramp, 0.0).a(), 0);
     let low = |r: &crate::Ramp| crate::effects::heat_colour(r, 0.0125).a();
@@ -1157,6 +1167,33 @@ fn a_heat_map_reads_back_as_written() {
         assert!(off.iter().all(|d| *d <= 3), "{t}: {want:?} {got:?}");
     }
     assert_eq!(crate::effects::heat_colour(&h.ramp, 0.2100002).r(), 255);
+    // Three turns closer than a millionth: the last one's colour, the same as the first jump's
+    // below, doesn't make it one of that jump's.
+    let green = Rgba::rgb(0, 255, 0);
+    let (second, third) = (f64::from(0.2100001_f32), f64::from(0.2100009_f32));
+    let ramp = crate::color::CustomRamp::new(
+        "k",
+        crate::color::RampKind::Sequential,
+        vec![
+            (Some(0.0), blue),
+            (Some(0.21), blue),
+            (Some(0.21), red),
+            (Some(second), red),
+            (Some(second), green),
+            (Some(third), blue),
+            (Some(1.0), blue),
+        ],
+    )
+    .unwrap();
+    let ramp = crate::Ramp::Custom(Box::new(ramp));
+    l.aggregation = heat(HeatMap { ramp: ramp.clone(), ..HeatMap::default() });
+    let (back, _) = round_trip(&l);
+    let h = back.aggregation.as_ref().and_then(|a| a.heat.as_ref()).expect("a heat map");
+    for t in [0.205, 0.211, 0.215] {
+        let (want, got) = (crate::effects::heat_colour(&ramp, t), crate::effects::heat_colour(&h.ramp, t));
+        let off = [want.r().abs_diff(got.r()), want.g().abs_diff(got.g()), want.b().abs_diff(got.b()), want.a().abs_diff(got.a())];
+        assert!(off.iter().all(|d| *d <= 3), "{t}: {want:?} {got:?}");
+    }
     // More edges than the style has room for: those left out said, counted.
     let swatches: Vec<_> = (0..200u32).map(|k| (None, Rgba::rgb((k % 2 * 255) as u8, 0, (k % 3 * 100) as u8))).collect();
     let many = crate::color::CustomRamp::new("q", crate::color::RampKind::Qualitative, swatches).unwrap();
