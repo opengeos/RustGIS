@@ -1420,21 +1420,27 @@ fn services(
     let http_ctx = ctx.clone();
     let (pref_notes, pref_ctx) = (notes.clone(), ctx.clone());
     let (checked_notes, checked_ctx) = (notes.clone(), ctx.clone());
-    // Deduplicate consecutive identical browser storage errors until a write succeeds (matching
-    // desktop/mobile `settings_saved`), while still reporting any distinct failure kind.
-    let last_storage_err: Rc<std::cell::RefCell<Option<String>>> = Rc::new(std::cell::RefCell::new(None));
-    let checked_storage_err = last_storage_err.clone();
-    fn report_storage_err(last: &std::cell::RefCell<Option<String>>, notes: &Notes, ctx: &egui::Context, key: &str, detail: String) {
+    // Report each distinct browser storage failure kind at most once per session (even when kinds
+    // alternate) so repeated edits under full or unavailable storage never flood notices or
+    // repaint loops.
+    let storage_errs_said: Rc<std::cell::RefCell<std::collections::BTreeSet<String>>> =
+        Rc::new(std::cell::RefCell::new(std::collections::BTreeSet::new()));
+    let checked_storage_errs = storage_errs_said.clone();
+    fn report_storage_err(
+        said: &std::cell::RefCell<std::collections::BTreeSet<String>>,
+        notes: &Notes,
+        ctx: &egui::Context,
+        key: &str,
+        detail: String,
+    ) {
         log::warn!("couldn't save preference {key} to browser storage: {detail}");
-        let mut last = last.borrow_mut();
-        if last.as_deref() == Some(detail.as_str()) {
+        if !said.borrow_mut().insert(detail.clone()) {
             return;
         }
         let text = rustgis_ui_egui::i18n::fmt(
             "Settings could not be saved in browser storage ({detail}). Changes apply only to this session.",
             &[("detail", &detail)],
         );
-        *last = Some(detail);
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, false));
         ctx.request_repaint();
     }
@@ -1447,7 +1453,7 @@ fn services(
             move |key: &str, value: &str| {
                 let Some(s) = storage() else {
                     report_storage_err(
-                        &last_storage_err,
+                        &storage_errs_said,
                         &pref_notes,
                         &pref_ctx,
                         key,
@@ -1455,15 +1461,10 @@ fn services(
                     );
                     return;
                 };
-                match s.set_item(&format!("rustgis.{key}"), value) {
-                    Ok(()) => *last_storage_err.borrow_mut() = None,
-                    Err(err) => {
-                        let detail = js_sys::Reflect::get(&err, &"name".into())
-                            .ok()
-                            .and_then(|n| n.as_string())
-                            .unwrap_or_else(|| format!("{err:?}"));
-                        report_storage_err(&last_storage_err, &pref_notes, &pref_ctx, key, detail);
-                    }
+                if let Err(err) = s.set_item(&format!("rustgis.{key}"), value) {
+                    let detail =
+                        js_sys::Reflect::get(&err, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_else(|| format!("{err:?}"));
+                    report_storage_err(&storage_errs_said, &pref_notes, &pref_ctx, key, detail);
                 }
             },
         )
@@ -1480,7 +1481,7 @@ fn services(
             use rustgis_ui_egui::PrefUpdate;
             let Some(s) = storage() else {
                 report_storage_err(
-                    &checked_storage_err,
+                    &checked_storage_errs,
                     &checked_notes,
                     &checked_ctx,
                     key,
@@ -1494,7 +1495,7 @@ fn services(
                 Err(err) => {
                     let detail =
                         js_sys::Reflect::get(&err, &"name".into()).ok().and_then(|n| n.as_string()).unwrap_or_else(|| format!("{err:?}"));
-                    report_storage_err(&checked_storage_err, &checked_notes, &checked_ctx, key, detail);
+                    report_storage_err(&checked_storage_errs, &checked_notes, &checked_ctx, key, detail);
                     return PrefUpdate::Failed;
                 }
             };
@@ -1502,16 +1503,13 @@ fn services(
                 Err(()) => PrefUpdate::Refused,
                 Ok(None) => PrefUpdate::Unchanged,
                 Ok(Some(next)) => match s.set_item(&full_key, &next) {
-                    Ok(()) => {
-                        *checked_storage_err.borrow_mut() = None;
-                        PrefUpdate::Saved
-                    }
+                    Ok(()) => PrefUpdate::Saved,
                     Err(err) => {
                         let detail = js_sys::Reflect::get(&err, &"name".into())
                             .ok()
                             .and_then(|n| n.as_string())
                             .unwrap_or_else(|| format!("{err:?}"));
-                        report_storage_err(&checked_storage_err, &checked_notes, &checked_ctx, key, detail);
+                        report_storage_err(&checked_storage_errs, &checked_notes, &checked_ctx, key, detail);
                         PrefUpdate::Failed
                     }
                 },
