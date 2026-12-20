@@ -414,6 +414,15 @@ pub(crate) fn write_chunks(
 /// Writes a layer in memory. With `leaving_out` (a caller that takes the notes), they begin with
 /// the values its `.dbf` can't hold.
 pub(crate) fn write_dataset(ds: &Dataset, path: &Path, crs: Crs, leaving_out: bool, compare: bool) -> Result<PathWritten> {
+    let (mut written, counted) = write_dataset_counted(ds, path, crs, leaving_out, compare)?;
+    if leaving_out {
+        written.notes.splice(..0, dbf_loss_notes(&ds.fields, &counted.losses.dbf, &path.to_string_lossy()));
+    }
+    Ok(written)
+}
+
+/// [`write_dataset`], giving what the rows came to rather than notes of it.
+fn write_dataset_counted(ds: &Dataset, path: &Path, crs: Crs, leaving_out: bool, compare: bool) -> Result<(PathWritten, Piece)> {
     let layer = (ds.fields.as_slice(), ds.geometry_type);
     let (n, threads) = (ds.features.len(), crate::threads::max());
     let rows: Rows<'_> = &|i| ds.features.row(i);
@@ -423,11 +432,36 @@ pub(crate) fn write_dataset(ds: &Dataset, path: &Path, crs: Crs, leaving_out: bo
     let mut sized = Sizing::new(&ds.fields);
     sized.count_all(n, rows, layer, threads)?;
     let target = Target { path, crs, leaving_out, compare, changing: false };
-    let (mut written, counted) = write_parts(layer, &target, &sized, threads, |parts| parts.write(n, rows, &crate::progress::step))?;
-    if leaving_out {
-        written.notes.splice(..0, dbf_loss_notes(&ds.fields, &counted.losses.dbf, &path.to_string_lossy()));
-    }
-    Ok(written)
+    write_parts(layer, &target, &sized, threads, |parts| parts.write(n, rows, &crate::progress::step))
+}
+
+/// Writes a layer in memory as a zipped Shapefile at `path`, its parts named `base` inside: they
+/// are encoded as [`write_dataset`] encodes them, into a private folder beside the archive (on the
+/// disk it is written to), then deflated into it one at a time, so neither the parts nor the
+/// archive is held in memory. Gives how many features it left out and, with `loss_target`, the
+/// notes of the values its `.dbf` couldn't hold, naming `loss_target`.
+pub(crate) fn write_zipped(
+    ds: &Dataset,
+    path: &Path,
+    crs: Crs,
+    base: &str,
+    loss_target: Option<&str>,
+) -> Result<(usize, Vec<crate::loss::Note>)> {
+    let at = super::link_target(path)?;
+    let folder = at.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let parts = tempfile::Builder::new().prefix(".rustgis-zip-").tempdir_in(folder)?;
+    let (written, counted) = write_dataset_counted(ds, &parts.path().join(format!("{base}.shp")), crs, false, false)?;
+    // In the order the archive has always held them.
+    let exts = ["shp", "shx", "dbf"].into_iter().chain(shapefile_prj(crs).map(|_| "prj")).chain(["cpg"]);
+    let entries = exts
+        .map(|ext| {
+            let name = format!("{base}.{ext}");
+            File::open(parts.path().join(&name)).map(|file| (name, file))
+        })
+        .collect::<std::io::Result<Vec<_>>>()?;
+    super::write_atomic_with(path, |out| crate::zip::write_files(&entries, out))?;
+    let notes = loss_target.map(|target| dbf_loss_notes(&ds.fields, &counted.losses.dbf, target)).unwrap_or_default();
+    Ok((written.left_out, notes))
 }
 
 #[cfg(test)]
