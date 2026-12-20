@@ -336,6 +336,13 @@ pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
                 x.position = Some((lon, lat));
             }
         }
+        // A camera with no fix may write 0/0 for each part of both coordinates: as silent as a 0, 0 fix.
+        let blank = |tag: u16| {
+            find(&es, tag).is_some_and(|e| {
+                matches!(e.ty, 5 | 10) && e.at.checked_add(4).and_then(|b| Some((t.u32(e.at)?, t.u32(b)?))) == Some((0, 0))
+            })
+        };
+        no_fix |= blank(0x0002) && blank(0x0004);
         // Coordinates written that give no position, a 0, 0 no-fix aside: a GPS block with only its version has none to read.
         x.gps_unreadable |= (find(&es, 0x0002).is_some() || find(&es, 0x0004).is_some()) && x.position.is_none() && !no_fix;
         x.altitude = find(&es, 0x0006).and_then(|e| t.rational(e, 0)).map(|a| {
@@ -714,8 +721,21 @@ mod tests {
         assert!(matches!(fill(80, 60), Ok(Walk::GaveUp)), "fill past the budget");
         assert!(matches!(fill(50, 60), Ok(Walk::Exif(_))), "fill within it");
         assert!(unreadable(&after(vec![0xFF, 0xE2, 0x00, 0x00])));
+        // A camera's no fix written as 0/0 in each rational (the 0, 0 fix's bytes, zeroed).
+        let blank = {
+            let mut b = example(true, (0.0, "N"), (0.0, "E"));
+            let zero: Vec<u8> = [0u32, 1, 0, 1, 0, 1000].iter().flat_map(|v| v.to_le_bytes()).collect();
+            let at: Vec<usize> = b.windows(24).enumerate().filter(|(_, w)| *w == zero.as_slice()).map(|(i, _)| i).collect();
+            assert_eq!(at.len(), 2, "latitude and longitude");
+            for i in at {
+                b[i..i + 24].fill(0);
+            }
+            b
+        };
+        assert!(read_exif(&blank).is_some_and(|x| x.position.is_none()));
         // Not said: a position, a camera's 0, 0 with no fix, a JPEG with no EXIF, and what isn't a JPEG.
         for (name, bytes) in [
+            ("blank", blank),
             ("tagged", tagged.clone()),
             ("nofix", example(true, (0.0, "N"), (0.0, "E"))),
             ("no-exif", b"\xFF\xD8\xFF\xD9".to_vec()),
