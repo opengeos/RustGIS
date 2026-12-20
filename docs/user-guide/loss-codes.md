@@ -478,7 +478,7 @@ Draw effects of an imported style were left out: the drop shadows and outer glow
 
 ### `dropped.qgis-export` { #dropped.qgis-export }
 
-A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, classes of an empty value, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, definition queries and time windows, points' hash marks, lines of markers and arrow lines), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).
+A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (labels, classes of an empty value, diagrams, sizes, colours and angles from fields or expressions, masks, points' hash marks, lines of markers and arrow lines), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, definition queries and time windows, Merge features or Fill outside polygons, or a heat map, clusters or displacement on a layer that isn't of points, kept but not drawn, an extrusion's base and its walls facing away), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, or in degrees, written flat, and the point symbols kept under a heat map).
 
 **Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
 
@@ -979,7 +979,7 @@ A web style draws part of a layer's symbology differently from the map, such as 
 
 ### `approximated.qgis-export` { #approximated.qgis-export }
 
-An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, gradient and shapeburst fills written as their first colour, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
+An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, gradient and shapeburst fills written as their first colour, an extrusion raised on the map by QGIS's 2.5D renderer, a heat map's weight where a weight below 0 takes heat off in QGIS, a heat map weight by a field of text, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
 
 **Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
 

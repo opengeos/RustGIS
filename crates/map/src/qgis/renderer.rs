@@ -15,6 +15,10 @@ use crate::color::Ramp;
 use crate::symbol_by::SymbolBy;
 use crate::symbology::{ClassMethod, LineStroke, Renderer, Symbol};
 
+/// The expression a cluster's circle is filled by from its points' colour (QGIS's own colour
+/// where they differ): read as a cluster of no fill of its own.
+pub(super) const CLUSTER_COLOUR: &str = "@cluster_color";
+
 /// The most classes a renderer is imported with: every feature is matched against them.
 pub(super) const MAX_CLASSES: usize = 4096;
 
@@ -533,7 +537,7 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     if cluster {
         let mut c = Cluster { distance, ..Cluster::default() };
         match centre {
-            Some(sym) => cluster_symbol(sym, &mut c, &mut note),
+            Some(sym) => cluster_symbol(sym, &mut c, style.renderer.as_ref(), &mut note),
             // Its symbol left out: QGIS's own, a 4 mm circle in its red with the number in white.
             None => c.fill = Some(crate::Rgba::rgb(245, 75, 80)),
         }
@@ -739,10 +743,10 @@ fn faded(c: crate::Rgba, alpha: f32) -> crate::Rgba {
 }
 
 /// A cluster's symbol (`sym`) into `c`: its first simple marker as the circle (its size, fill and
-/// outline colour) and a font marker writing `@cluster_size` as the number's colour; another
-/// layer, another shape, a number of another size or by another expression (RustGIS writes the
-/// count), noted.
-fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl FnMut(NoteKind, String)) {
+/// outline colour, none of its own where it is filled by its points' colour, [`CLUSTER_COLOUR`])
+/// and a font marker writing `@cluster_size` as the number's colour; another layer, another
+/// shape, a number of another size or by another expression (RustGIS writes the count), noted.
+fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, renderer: Option<&Renderer>, note: &mut impl FnMut(NoteKind, String)) {
     let (layers, alpha) = marker_layers(sym);
     let mut circle = None;
     let mut count = None;
@@ -757,8 +761,15 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
         };
         match l.attribute("class") {
             Some("SimpleMarker") if circle.is_none() => {
-                data_defined_notes(*l, "cluster symbol", None, note);
-                circle = Some(super::props(*l));
+                // Filled by its points' colour (QGIS's `@cluster_color`, its own colour where they
+                // differ): RustGIS's cluster of no fill of its own.
+                let by_points = super::symbol::active_properties_in(*l, "data_defined_properties")
+                    .into_iter()
+                    .filter(|(name, _)| *name == "fillColor")
+                    .find_map(|(_, p)| super::symbol::property_text(p))
+                    .is_some_and(|t| t.trim() == CLUSTER_COLOUR);
+                data_defined_notes(*l, "cluster symbol", by_points.then_some("fillColor"), note);
+                circle = Some((super::props(*l), by_points));
             }
             Some("FontMarker") if count.is_none() => match writes_count() {
                 Some(e) => {
@@ -773,13 +784,24 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, note: &mut impl Fn
     // A number of its own: none unless a layer writes it.
     c.count = None;
     match &circle {
-        Some(p) => {
+        Some((p, by_points)) => {
             let shape = super::prop(p, "name").map(str::trim).unwrap_or("circle");
             if shape != "circle" {
                 let shown = super::quoted_expression(shape);
                 note(NoteKind::Approximated, format!("its cluster symbol's {shown} shape, drawn as a circle"));
             }
             c.fill = Some(faded(colour_or(p, "color", crate::Rgba::rgb(255, 0, 0), "cluster symbol's colour", "red", note), alpha));
+            if *by_points {
+                // Where they differ, QGIS fills it with its own colour, RustGIS with the first
+                // point's symbol's: alike where every point is drawn with one symbol.
+                if !matches!(renderer, Some(Renderer::Single(_)) | None) {
+                    note(
+                        NoteKind::Approximated,
+                        "its cluster symbol's colour where its points' colours differ, drawn as the first point's".into(),
+                    );
+                }
+                c.fill = None;
+            }
             let none = super::prop(p, "outline_style").map(str::trim) == Some("no");
             if !none {
                 outline_notes(p, "cluster symbol", note);
@@ -886,6 +908,10 @@ fn centre_symbol(sym: Node, d: &mut crate::effects::Displacement, note: &mut imp
         Some(faded(o, alpha)).filter(|o| o.a() > 0)
     };
     centre_size(&p, d, note);
+    // A clear circle of no size and no outline (as RustGIS writes none) keeps no room: none.
+    if d.centre.is_some_and(|c| c.a() == 0) && d.centre_outline.is_none() && d.centre_size == 0.0 {
+        d.centre = None;
+    }
 }
 
 /// The centre symbol's size from its marker layer's settings `p` into `d`, held to RustGIS's
@@ -970,8 +996,46 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
         _ => return None,
     };
     let first = stops.first()?.1;
-    let ramp = CustomRamp::new("QGIS heat map", RampKind::Sequential, stops).ok()?;
+    let stops = unfaded(stops.into_iter().map(|(at, c)| (at.unwrap_or(0.0), c)).collect());
+    let ramp = CustomRamp::new("QGIS heat map", RampKind::Sequential, stops.into_iter().map(|(at, c)| (Some(at), c)).collect()).ok()?;
     Some((Ramp::Custom(Box::new(ramp)), first))
+}
+
+/// How many positions below [`crate::effects::HEAT_FADE`] a heat map ramp is given, so its fade is
+/// taken off between its own stops there too (a fortieth of the ramp apart).
+const UNFADED_STEPS: usize = 8;
+
+/// A QGIS heat map ramp's stops (by position, 0 to 1, in order) as RustGIS draws QGIS's colours:
+/// RustGIS fades the densities below [`crate::effects::HEAT_FADE`] in from clear
+/// ([`crate::effects::heat_colour`]), so the stops there are made as much more opaque (one that
+/// would pass opaque stays opaque: a ramp opaque at its start keeps RustGIS's fade, noted by the
+/// caller). Positions are added there, where the ramp has room for them; the one at 0 (no density,
+/// drawn by neither) is kept as it is.
+fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> Vec<(f64, crate::Rgba)> {
+    use crate::effects::HEAT_FADE;
+    if stops.len() + UNFADED_STEPS <= crate::color::MAX_RAMP_STOPS {
+        let colour_at = |stops: &[(f64, crate::Rgba)], t: f64| {
+            let i = stops.partition_point(|(at, _)| *at <= t);
+            match (i.checked_sub(1).and_then(|i| stops.get(i)), stops.get(i)) {
+                (Some((a, x)), Some((b, y))) if b > a => x.lerp(*y, (t - a) / (b - a)),
+                (Some((_, x)), _) | (None, Some((_, x))) => *x,
+                (None, None) => crate::Rgba::TRANSPARENT,
+            }
+        };
+        let added: Vec<(f64, crate::Rgba)> = (1..=UNFADED_STEPS)
+            .map(|k| k as f64 * HEAT_FADE / UNFADED_STEPS as f64)
+            .filter(|t| !stops.iter().any(|(at, _)| (at - t).abs() < 1e-9))
+            .map(|t| (t, colour_at(&stops, t)))
+            .collect();
+        stops.extend(added);
+        stops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    }
+    for (at, c) in &mut stops {
+        if *at > 0.0 && *at < HEAT_FADE {
+            *c = c.with_alpha((f64::from(c.a()) * HEAT_FADE / *at).round().min(255.0) as u8);
+        }
+    }
+    stops
 }
 
 /// A 2.5D height expression as an extrusion's field, height and factor: a number (`25`), a
