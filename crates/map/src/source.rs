@@ -202,6 +202,10 @@ pub struct SourceLayer {
     /// Losses from a conversion actually performed while opening, consumed once by its caller.
     #[serde(skip)]
     conversion_notes_unsaid: rustgis_data::loss::Notes,
+    /// For notes a conversion made again off the frame gave ([`SourceLayer::reconvert_off_frame`]),
+    /// the mark every copy of the layer it landed on shares: set by the first to say them.
+    #[serde(skip)]
+    conversion_notes_said: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Values in date fields a view read found weren't dates ([`Batch::unread_dates`]), until
     /// said by [`SourceLayer::take_unread_dates`]; once said, later reads aren't counted again.
     /// Kept for each window read ([`Tally`]): a window read again replaces its counts.
@@ -977,9 +981,11 @@ type Reconverted = Arc<Mutex<Reconversion>>;
 struct Reconversion {
     /// The layer it made, or why it failed.
     made: Option<Result<SourceLayer, String>>,
-    /// Whether a copy of the layer took its notes: only the first to land says them, so a copy
-    /// landing later (an Undo step, a map duplicated while it ran) doesn't say them again.
-    noted: bool,
+    /// Set once a copy of the layer has said its notes ([`SourceLayer::take_conversion_notes`]):
+    /// every copy lands them, and only the first to say them does, so a copy said later (an Undo
+    /// step, a map duplicated while it ran) doesn't say them again, and one never said (a layout
+    /// page's, an export's, let go) leaves them to the layer.
+    said: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl OpeningState {
@@ -1482,6 +1488,7 @@ impl SourceLayer {
             conversion_info: _,
             conversion_fallback: _,
             conversion_notes_unsaid: _,
+            conversion_notes_said: _,
             unread_dates: _,
             rounded_dates: _,
             unread_dates_said: _,
@@ -2220,6 +2227,7 @@ impl SourceLayer {
                 self.handle = new.handle;
                 self.conversion_info = new.conversion_info;
                 self.conversion_notes_unsaid = self.conversion_info.as_ref().map(|info| info.notes.clone()).unwrap_or_default();
+                self.conversion_notes_said = None;
                 self.opening = None;
                 self.reset();
                 self.clear_error();
@@ -2369,24 +2377,21 @@ impl SourceLayer {
                 Some(result) => {
                     self.opening = None;
                     // A conversion made again lands as one made in place: its path and notes too.
-                    // Cloned, not taken: every copy of the layer waiting for it takes it, and the
-                    // first to land its notes. Cancelled, it is the cancel that lands, whatever the
-                    // conversion had come to.
-                    let reconverted = slot.reconverted.as_ref().filter(|_| !cancelled).and_then(|r| r.lock().ok()?.made.clone());
+                    // Cloned, not taken: every copy of the layer waiting for it takes it, its notes
+                    // with the mark that they are said once by them all. Cancelled, it is the
+                    // cancel that lands, whatever the conversion had come to.
+                    let reconverted = slot
+                        .reconverted
+                        .as_ref()
+                        .filter(|_| !cancelled)
+                        .and_then(|r| r.lock().ok().and_then(|r| Some((r.made.clone()?, r.said.clone()))));
                     let r = match (result, reconverted) {
-                        (Ok(_), Some(Ok(new))) => {
-                            let first = slot
-                                .reconverted
-                                .as_ref()
-                                .and_then(|r| r.lock().ok())
-                                .is_some_and(|mut r| !std::mem::replace(&mut r.noted, true));
+                        (Ok(_), Some((Ok(new), said))) => {
                             let r = self.restored_conversion(Ok(new));
-                            if !first {
-                                self.conversion_notes_unsaid.clear();
-                            }
+                            self.conversion_notes_said = Some(said);
                             r
                         }
-                        (Err(_), Some(Err(e))) => self.restored_conversion(Err(e)),
+                        (Err(_), Some((Err(e), _))) => self.restored_conversion(Err(e)),
                         (result, _) => self.opened(result.map_err(|e| e.message())),
                     };
                     self.login = r.is_err() && slot.login.load(Ordering::Relaxed);
@@ -2943,7 +2948,13 @@ impl SourceLayer {
 
     /// Takes diagnostics only from a fresh conversion performed by [`Self::open`].
     pub fn take_conversion_notes(&mut self) -> rustgis_data::loss::Notes {
-        std::mem::take(&mut self.conversion_notes_unsaid)
+        let notes = std::mem::take(&mut self.conversion_notes_unsaid);
+        // A conversion made again off the frame: said by the first copy of the layer only.
+        let said = self.conversion_notes_said.take();
+        if notes.is_empty() || said.is_some_and(|said| said.swap(true, Ordering::Relaxed)) {
+            return Default::default();
+        }
+        notes
     }
 
     /// Every feature of the source, up to the read limit (a source by its web address fetching
@@ -3089,6 +3100,7 @@ impl SourceLayer {
             conversion_info: _,
             conversion_fallback: _,
             conversion_notes_unsaid: _,
+            conversion_notes_said: _,
             unread_dates: _,
             rounded_dates: _,
             unread_dates_said: _,
@@ -3199,6 +3211,7 @@ impl SourceLayer {
             self.conversion_info.clone_from(&copy.conversion_info);
             self.conversion_fallback = copy.conversion_fallback.take();
             self.conversion_notes_unsaid = std::mem::take(&mut copy.conversion_notes_unsaid);
+            self.conversion_notes_said = copy.conversion_notes_said.take();
             (self.login, self.schema_refused) = (copy.login, copy.schema_refused);
         }
     }
@@ -3768,6 +3781,7 @@ impl SourceLayer {
             conversion_info: _,
             conversion_fallback: _,
             conversion_notes_unsaid: _,
+            conversion_notes_said: _,
             unread_dates: _,
             rounded_dates: _,
             unread_dates_said: _,
@@ -4693,15 +4707,11 @@ mod tests {
         assert!(source.take_conversion_notes().is_empty());
     }
 
-    /// A conversion made again off the frame ([`super::SourceLayer::reconvert_off_frame`]) lands
-    /// on every copy of its layer with its path and reader, and its notes on the first to land
-    /// only: a copy landing later (an Undo step, a map duplicated while it ran) doesn't say them
-    /// again (#4605).
+    /// A layer waiting for a conversion made again off the frame, which gives it `note`, and the
+    /// open that makes it (as [`super::SourceLayer::reconvert_off_frame`] does, without DuckDB).
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn a_reconversion_gives_its_notes_to_the_first_copy_to_land_only() {
+    fn reconversion_of(note: &'static str) -> (super::SourceLayer, super::LocalOpen) {
         use std::sync::{Arc, atomic::AtomicU8};
-        let note = "DuckDB: 1 rows without a geometry were left out";
         let info = rustgis_data::source::SourceInfo {
             name: "Survey".into(),
             format: "test",
@@ -4732,6 +4742,37 @@ mod tests {
             }),
             Some(reconverted),
         );
+        (live, open)
+    }
+
+    /// A copy of the layer drawn elsewhere (a layout page, an export) may open a conversion made
+    /// again off the frame before the layer does, and be let go without giving it back: the layer
+    /// still says what the conversion lost when it lands, once (#4605).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_reconversion_a_copy_opens_first_leaves_its_notes_to_the_layer() {
+        let note = "DuckDB: 1 rows without a geometry were left out";
+        let (mut live, open) = reconversion_of(note);
+        let mut copy = live.clone();
+        open.run();
+        copy.open().unwrap();
+        assert_eq!(copy.path.as_deref(), Some("/fresh/survey.parquet"));
+        drop(copy);
+        live.open().unwrap();
+        assert_eq!(live.path.as_deref(), Some("/fresh/survey.parquet"));
+        assert_eq!(live.take_conversion_notes(), vec![note]);
+        assert!(live.take_conversion_notes().is_empty());
+    }
+
+    /// A conversion made again off the frame ([`super::SourceLayer::reconvert_off_frame`]) lands
+    /// on every copy of its layer with its path and reader, and its notes are said by the first
+    /// copy to say them only: a copy said later (an Undo step, a map duplicated while it ran)
+    /// doesn't say them again (#4605).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_reconversion_says_its_notes_once_for_every_copy_of_the_layer() {
+        let note = "DuckDB: 1 rows without a geometry were left out";
+        let (mut live, open) = reconversion_of(note);
         let mut copy = live.clone();
         assert!(!live.reconversion_landed());
         open.run();
