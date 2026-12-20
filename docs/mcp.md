@@ -96,11 +96,11 @@ it first. Download the `.mcpb` file for your computer from the
 (`rustgis-mcp-<version>-macos-aarch64.mcpb` for a Mac with Apple silicon, `-windows-x86_64` for
 most Windows PCs) and open it in Claude Desktop. The bundle holds `rustgis-cli` and starts
 `rustgis-cli mcp --sample --folder <data folder>`: the agent works on the World Atlas sample, with
-Project folder access in the **Data folder** setting (your Documents folder unless you choose
-another). It adds data from files there and exports to new files there, and can't overwrite a file,
-open a hidden one, or reach your other files or the internet through RustGIS. Like any
-`rustgis-cli mcp`, it offers the agent the [skills](user-guide/assistant.md#skills) you have turned
-on. For another access level, install RustGIS and configure `rustgis-cli mcp` as above.
+Project folder access in the **Data folder** you choose during setup. It adds data from files there
+and exports to new files there, and can't overwrite a file, open a hidden one, or reach your other
+files or the internet through RustGIS. Like any `rustgis-cli mcp`, it offers the agent the
+[skills](user-guide/assistant.md#skills) you have turned on. For another access level, install
+RustGIS and configure `rustgis-cli mcp` as above.
 
 Then ask, for example:
 
@@ -522,8 +522,9 @@ its instructions.
 
 - `DIR` must be a folder that exists, inside your home folder or beside it: not the home folder
   itself, one above it, a filesystem's root, or a hidden folder (or one inside one). `~` and
-  relative paths are read as in your shell. Links on the way to `DIR` are followed once, at the
-  start; if one leads elsewhere later, files ask again.
+  relative paths are read as in your shell. Links on the way to `DIR` are resolved at the start to
+  record the target folder and checked again on each file operation; while `DIR` is gone, no longer
+  a folder, or a link leads elsewhere, files ask again.
 - It sets the level, so it can't be combined with `--yes` or another `--access` (`--access project`
   is allowed), nor with `--attach`, where the desktop app's own setting holds.
 - `--sample`, `--project` and `--data` open what they name as before, from anywhere. With

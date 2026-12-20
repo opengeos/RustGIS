@@ -400,6 +400,11 @@ fn mcp_folder_refuses_conflicts_and_unusable_folders() {
         (&["mcp", "--folder", "~"], "mcp --folder ~: that is the home folder, one above it or a filesystem's root"),
         (&["mcp", "--folder", ".hidden"], "mcp --folder .hidden: that is a hidden folder, or inside one"),
         (&["mcp", "--folder", ".config/sub"], "mcp --folder .config/sub: that is a hidden folder, or inside one"),
+        (&["mcp", "--folder=data", "--access", "full"], "give the folder after a space"),
+        (&["mcp", "--folder=data"], "give the folder after a space"),
+        (&["ask", "--folder", "data", "hi"], "--folder belongs to mcp"),
+        (&["run", "--folder", "data"], "--folder belongs to mcp"),
+        (&["explain", "--folder", "data"], "--folder belongs to mcp"),
         (&["mcp", "--folder", "--sample"], "mcp --folder: expected a value, found the option --sample"),
     ] {
         let out = command(&dir, args).env("HOME", &dir.0).env("USERPROFILE", &dir.0).stdin(Stdio::null()).output().unwrap();

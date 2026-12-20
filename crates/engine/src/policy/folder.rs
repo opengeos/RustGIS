@@ -57,14 +57,15 @@ pub struct GrantedFolder {
     /// As given: paths may name it so (on Windows, the real one starts `\\?\`), and it is looked
     /// up again at each check.
     given: PathBuf,
-    /// Where it led when it was granted. A link on the way that later leads elsewhere ends the
-    /// grant rather than moving it.
+    /// Where it led when it was granted. Checked again on each use: while a link on the way leads
+    /// elsewhere, or the folder is gone or replaced by a file, files ask instead of following the
+    /// change.
     real: PathBuf,
 }
 
 impl GrantedFolder {
     /// Checks `folder`: a full path to a folder that exists, below the home folder or beside it.
-    /// Links in its path are followed now, once.
+    /// Links in its path are resolved now to record the target folder.
     pub fn new(folder: &Path) -> Result<Self, String> {
         if !folder.is_absolute() {
             return Err("give the folder's full path".into());
@@ -99,7 +100,7 @@ impl Session {
     /// through links.
     pub fn assistant_project_folder(&self) -> Result<PathBuf, NoProjectFolder> {
         if let Some(granted) = &self.policy.folder {
-            // Gone, no longer a folder, or a link on the way now leads elsewhere: no folder, so files ask.
+            // While gone, no longer a folder, or a link on the way leads elsewhere: no folder, so files ask.
             return granted.given.canonicalize().ok().filter(|real| *real == granted.real && real.is_dir()).ok_or(NoProjectFolder::Unsaved);
         }
         let folder = self

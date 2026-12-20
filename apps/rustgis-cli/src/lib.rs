@@ -1086,6 +1086,9 @@ fn read_error(why: rustgis_assistant::framing::Error, source: &str) -> String {
 /// `--yes` or another `--access`, and with `--attach`, where the app's own setting holds. `None`
 /// without it.
 fn mcp_folder(args: &[String]) -> Result<Option<rustgis_engine::policy::GrantedFolder>, String> {
+    if args.iter().any(|a| a.starts_with("--folder=")) {
+        return Err("mcp --folder: give the folder after a space, as --folder DIR".into());
+    }
     let Some(given) = opt(args, "--folder") else { return Ok(None) };
     if args.iter().filter(|a| *a == "--folder").count() > 1 {
         return Err("mcp --folder: give one folder".into());
@@ -1353,6 +1356,10 @@ fn cli(args: Vec<String>) -> u8 {
         }
     };
     // Before plugins load or anything is read or downloaded.
+    if cmd != "mcp" && args.iter().any(|a| a == "--folder" || a.starts_with("--folder=")) {
+        eprintln!("rustgis-cli: --folder belongs to mcp");
+        return 2;
+    }
     if let Err(e) = check_values(cmd, &args) {
         eprintln!("rustgis-cli: {e}");
         return 2;
