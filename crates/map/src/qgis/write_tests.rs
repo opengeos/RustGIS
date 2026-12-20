@@ -1217,6 +1217,26 @@ fn a_heat_map_reads_back_as_written() {
     );
 }
 
+/// Clusters or displacement kept under a heat map (which RustGIS draws alone): left out, said.
+#[test]
+fn grouping_under_a_heat_map_is_said() {
+    use crate::effects::{Aggregation, Cluster, HeatMap};
+    let mut l = layer(GeometryType::Point);
+    let alone = Aggregation { hexagons: false, size: 12.0, heat: Some(HeatMap::default()), cluster: None, displacement: None };
+    l.aggregation = Some(alone.clone());
+    let written = write_style(&l).unwrap();
+    assert!(!codes(&written).iter().any(|(_, t)| t.contains("not drawn under its heat map")), "{:?}", codes(&written));
+    l.aggregation = Some(Aggregation { cluster: Some(Cluster::default()), ..alone });
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    assert!(
+        said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport)
+            && t.starts_with("its point clusters or displacement, kept but not drawn under its heat map")),
+        "{said:?}"
+    );
+    assert!(written.text.contains("heatmapRenderer") && !written.text.contains("pointCluster"), "{}", written.text);
+}
+
 #[test]
 fn grouping_on_a_layer_not_of_points_is_said() {
     use crate::effects::{Aggregation, Cluster, HeatMap};

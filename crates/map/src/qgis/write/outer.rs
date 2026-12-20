@@ -43,6 +43,12 @@ pub(super) fn renderers(out: &mut String, layer: &Layer, g: GeometryType, said: 
     }
     // A heat map hides the points, as QGIS's heat map renderer takes the place of the layer's.
     if let Some(h) = aggregation.and_then(|a| a.heat.as_ref()) {
+        // (RustGIS draws clusters and displacement only where there is no heat map.)
+        if aggregation.is_some_and(|a| a.cluster.is_some() || a.displacement.is_some()) {
+            said.dropped(
+                "its point clusters or displacement, kept but not drawn under its heat map, which a QGIS style can't keep undrawn",
+            );
+        }
         heat_map(out, layer, h, &effect, said);
         return out.len() <= most;
     }
