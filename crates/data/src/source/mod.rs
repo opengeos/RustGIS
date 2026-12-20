@@ -1998,9 +1998,9 @@ fn read_whole_rows(
     };
     let mut parts = |rows: crate::columns::BuiltRows, beside: usize| {
         let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
-        builder.append(rows.0, budget.saturating_sub(beside), &too_large)?;
+        let result = builder.append(rows.0, budget.saturating_sub(beside), &too_large);
         held.set(builder.held_bytes());
-        Ok(())
+        result
     };
     let result = match split {
         Some(_) if !src.splits_kinds() => None,

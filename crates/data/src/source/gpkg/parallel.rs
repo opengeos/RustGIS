@@ -118,9 +118,11 @@ impl Split {
 struct Done {
     builder: ReadBuilder,
     batch: Batch,
+    /// Heap bytes held by `batch` counter buffers until `add` consumes them.
+    batch_bytes: usize,
     /// The features that kept only some of their parts.
     part_kept: usize,
-    /// What it took from the budget, its rows included.
+    /// What it took from the budget, its rows and `batch` buffers included.
     allowance: usize,
     /// The rows it stepped through, for the progress.
     rows: u64,
@@ -310,23 +312,36 @@ impl GpkgSource {
             let before = workspace_left();
             let done_parts = done.builder.part_count();
             let next_encode = done.builder.tail_encode_bound();
-            let slack = done.allowance.saturating_sub(done.builder.held_bytes());
+            // Exclude `done.batch`'s retained buffers from join-time scratch headroom until `add`
+            // consumes them.
+            let parts_allowance = done.allowance.saturating_sub(done.batch_bytes);
+            let slack = parts_allowance.saturating_sub(done.builder.held_bytes());
             let want = prev_encode.saturating_add(ReadBuilder::append_index_bound(joined_parts, done_parts)).saturating_sub(slack);
             let extra = take_up_to(room, want);
-            let reserved = done.allowance.saturating_add(extra);
+            let reserved = parts_allowance.saturating_add(extra);
             let beside = before.saturating_sub(reserved).max(fixed);
             // Parts the layer can't take are read again on one connection, which refuses them
             // as it would have.
             if parts(BuiltRows(done.builder), beside).is_err() {
-                room.fetch_add(reserved, Relaxed);
+                let grew = before.saturating_sub(workspace_left());
+                let returned = reserved.saturating_add(done.batch_bytes);
+                drop(done.batch);
+                if returned >= grew {
+                    room.fetch_add(returned - grew, Relaxed);
+                } else {
+                    let _ = take_up_to(room, grew - returned);
+                }
                 return Ok(Some(after));
             }
             let grew = before.saturating_sub(workspace_left());
-            // Publish the net allowance change atomically so retained bytes are never exposed as free.
-            if reserved >= grew {
-                room.fetch_add(reserved - grew, Relaxed);
+            add(out, done.batch);
+            // Publish the net allowance change atomically once `done.batch` is consumed so
+            // retained bytes are never exposed as free.
+            let settled = reserved.saturating_add(done.batch_bytes);
+            if settled >= grew {
+                room.fetch_add(settled - grew, Relaxed);
             } else {
-                let _ = take_up_to(room, grew - reserved);
+                let _ = take_up_to(room, grew - settled);
             }
             if done_parts > 0 {
                 joined_parts = joined_parts.saturating_add(done_parts);
@@ -334,7 +349,6 @@ impl GpkgSource {
             }
             #[cfg(test)]
             JOINED.with(|n| n.set(n.get() + done.rows));
-            add(out, done.batch);
             *part_kept = part_kept.saturating_add(done.part_kept);
             after = Keys::After(last);
             crate::progress::step(usize::try_from(done.rows).unwrap_or(usize::MAX))?;
@@ -440,13 +454,22 @@ impl GpkgSource {
             return None;
         };
         let builder = builder.into_inner();
-        let kept = builder.held_bytes().min(allowance.get());
+        let batch_kept = batch_bytes(&batch);
+        let kept = builder.held_bytes().saturating_add(batch_kept).min(allowance.get());
         let excess = allowance.get() - kept;
         if excess > 0 {
             room.fetch_add(excess, Relaxed);
         }
-        Some(Done { builder, batch, part_kept, allowance: kept, rows: counting.rows.load(Relaxed) })
+        Some(Done { builder, batch, batch_bytes: batch_kept.min(kept), part_kept, allowance: kept, rows: counting.rows.load(Relaxed) })
     }
+}
+
+/// Heap bytes held by a range's `Batch` counter buffers while it waits to be joined.
+fn batch_bytes(batch: &Batch) -> usize {
+    use crate::memory::allocation_block as block;
+    [&batch.unread_dates, &batch.rounded_dates, &batch.not_utf8, &batch.null_text]
+        .into_iter()
+        .fold(0usize, |n, v| n.saturating_add(block(v.capacity().saturating_mul(size_of::<usize>()))))
 }
 
 /// Takes up to `want` bytes from `room`, returning how many it took.
@@ -633,7 +656,7 @@ mod tests {
         let writer = rusqlite::Connection::open(&path).unwrap();
         // While the snapshot read lock is held, switching to WAL must be refused.
         let switch = writer.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
-        assert!(switch.is_err() || switch.as_deref().is_ok_and(|m| !m.eq_ignore_ascii_case("wal")));
+        assert!(switch.is_err(), "expected WAL switch to fail under snapshot lock, got {switch:?}");
         drop(planned);
 
         // Once the snapshot ends, switching to WAL between BEGIN and the first read is detected
@@ -654,17 +677,30 @@ mod tests {
         assert_eq!(split.counts, one.counts);
     }
 
-    /// Cancel stops a split read part way, and the read fails as cancelled.
+    /// Cancel stops a split read part way, both inside workers and at join, and the read fails as
+    /// cancelled.
     #[test]
     fn a_split_read_stops_when_cancelled() {
         use crate::progress::{self, tests::Counted};
+        use std::sync::atomic::Ordering::Relaxed;
         let dir = tempfile::tempdir().unwrap();
         let path = fixture(dir.path(), true);
+
+        // Cancel inside a worker's per-row progress check (`Counting::cancelled`).
+        let probe = std::sync::Arc::new(Counted { after_checks: Some(2_000), ..Default::default() });
+        let _probe = progress::install(Some(probe.clone()));
+        let error = read(&path, threads(4), 1 << 40).map(|r| r.joined).unwrap_err();
+        assert!(matches!(error, crate::DataError::Cancelled), "{error}");
+        let done = probe.done.load(Relaxed);
+        assert!(done < 17_000, "{done} rows counted");
+        drop(_probe);
+
+        // Cancel once the reader's join count crosses 3,000 rows.
         let probe = Counted::cancelling_after(3_000);
         let _probe = progress::install(Some(probe.clone()));
         let error = read(&path, threads(4), 1 << 40).map(|r| r.joined).unwrap_err();
         assert!(matches!(error, crate::DataError::Cancelled), "{error}");
-        let done = probe.done.load(std::sync::atomic::Ordering::Relaxed);
+        let done = probe.done.load(Relaxed);
         assert!(done < 17_000, "{done} rows counted");
     }
 
