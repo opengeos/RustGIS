@@ -944,7 +944,10 @@ mod tests {
                 self.inner.read(req)
             }
             fn narrowed(&self, query: &Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
-                self.inner.narrowed(query, fields)
+                self.inner.narrowed(query, fields).map(|mut narrowed| {
+                    narrowed.source = Box::new(Gated { inner: narrowed.source, gate: self.gate.clone() });
+                    narrowed
+                })
             }
             fn numbers_rows(&self) -> bool {
                 self.inner.numbers_rows()
@@ -989,6 +992,47 @@ mod tests {
                 (layer.selection.is_empty(), said),
                 (numbered, numbered),
                 "pending selection must clear with notice iff numbered={numbered}"
+            );
+        }
+
+        // Changing the map projection while a renumbered read is pending must also drop a
+        // selection made on the old window rather than parking those synthetic ids.
+        for numbered in [true, false] {
+            let narrowing = Narrowing { whole: points(|_| true), applied: Applied::Exactly };
+            let inner: Box<dyn FeatureSource> = if numbered { Box::new(Numbered(narrowing)) } else { Box::new(narrowing) };
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let gated = Gated { inner, gate: gate.clone() };
+            let mut map = crate::Map::new("pending-select-reproject");
+            let id = map.add_streamed("weeks", super::super::SourceLayer::from_path("weeks.fgb", None, Box::new(gated)));
+            settle(&mut map, &extent);
+            gate.0.lock().unwrap().0 = true;
+            {
+                let layer = map.layer_mut(id).unwrap();
+                layer.selection.clear();
+                layer.definition_query = Some("week = 2".into());
+            }
+            assert!(map.sync_sources(&extent, 1.0, false), "renumbered read must still be pending");
+            {
+                let layer = map.layer_mut(id).unwrap();
+                let row = (0..layer.dataset.features.len()).find(|&r| layer.dataset.features.value(r, 0) == Value::Int(2)).unwrap();
+                layer.selection.push(row);
+            }
+            // Trigger projection-change window discard in `sync_sources_reaching`.
+            map.projection = crate::Projection::Globe;
+            assert!(map.sync_sources(&extent, 1.0, false), "reprojected read must still be pending");
+            {
+                let (lock, cv) = &*gate;
+                lock.lock().unwrap().1 = true;
+                cv.notify_all();
+            }
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            let notes = layer.source.as_mut().unwrap().take_read_notes();
+            let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
+            assert_eq!(
+                (layer.selection.is_empty(), said),
+                (numbered, numbered),
+                "reprojected pending selection must clear with notice iff numbered={numbered}"
             );
         }
     }

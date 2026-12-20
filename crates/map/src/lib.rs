@@ -1117,15 +1117,23 @@ impl Layer {
                 }
                 Err(error) => {
                     // Hide a refused window without losing its feature-id selection. Taking
-                    // the parked vector avoids copying it again on each refused frame.
+                    // the parked vector avoids copying it again on each refused frame. When a
+                    // renumbered read is pending, do not park stale synthetic ids (#5106): let
+                    // `install` drop them and emit the selection-cleared notice.
+                    let renumbering = self.source.as_ref().is_some_and(|s| s.renumber_pending);
                     let mut selected = Vec::new();
                     if let Some(source) = &mut self.source {
-                        selected = std::mem::take(&mut source.saved_selection);
+                        if !renumbering {
+                            selected = std::mem::take(&mut source.saved_selection);
+                        }
                         source.schema_refused = true;
                         source.error = Some(error);
                     }
-                    selected.extend(self.selection.iter().filter_map(|row| self.dataset.features.row(*row)).map(|feature| feature.id()));
-                    self.selection.clear();
+                    if !renumbering {
+                        selected
+                            .extend(self.selection.iter().filter_map(|row| self.dataset.features.row(*row)).map(|feature| feature.id()));
+                        self.selection.clear();
+                    }
                     self.install(Vec::new());
                     if let Some(source) = &mut self.source {
                         source.saved_selection = selected;
@@ -1206,7 +1214,8 @@ impl Layer {
         // Rows selected while a renumbered read was pending use the old synthetic numbering and
         // must not bind onto renumbered features in the newly installed window (#5106).
         let renumbering = self.source.as_ref().is_some_and(|s| s.renumber_pending);
-        if renumbering && !self.selection.is_empty() {
+        let parked = self.source.as_mut().map(|src| std::mem::take(&mut src.saved_selection)).unwrap_or_default();
+        if renumbering && (!self.selection.is_empty() || !parked.is_empty()) {
             self.selection.clear();
             if let Some(src) = &mut self.source {
                 src.say(rustgis_data::loss::Note::plain(
@@ -1219,8 +1228,8 @@ impl Layer {
         } else {
             self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect()
         };
-        if let Some(src) = &mut self.source {
-            ids.extend(std::mem::take(&mut src.saved_selection));
+        if !renumbering {
+            ids.extend(parked);
         }
         let fields = self.dataset.fields.len();
         self.clear_cache();
@@ -5412,10 +5421,18 @@ impl Map {
                 if changed || (!block && layer.view_cache_bytes() > bytes) {
                     // Preserve ids while discarding a window that no longer fits. The next
                     // installed window resolves the selection against its authoritative ids.
-                    let mut selected: Vec<_> =
-                        layer.selection.iter().filter_map(|r| layer.dataset.features.row(*r)).map(|f| f.id()).collect();
+                    // When a renumbered read is pending, do not park stale synthetic ids (#5106):
+                    // let `install` drop them and emit the selection-cleared notice.
+                    let renumbering = layer.source.as_ref().is_some_and(|s| s.renumber_pending);
+                    let mut selected: Vec<_> = if renumbering {
+                        Vec::new()
+                    } else {
+                        layer.selection.iter().filter_map(|r| layer.dataset.features.row(*r)).map(|f| f.id()).collect()
+                    };
                     if let Some(src) = &mut layer.source {
-                        selected.append(&mut src.saved_selection);
+                        if !renumbering {
+                            selected.append(&mut src.saved_selection);
+                        }
                         src.reset_window();
                     }
                     layer.install(Vec::new());
