@@ -18,11 +18,22 @@ fn the_sign_in_page_asks_for_read_only_earth_engine_with_pkce() {
     );
     assert_eq!(redirect_uri(8123), "http://127.0.0.1:8123/");
     assert_eq!(
-        exchange_body("id.apps.googleusercontent.com", "4/c d", "http://127.0.0.1:7291/", "v"),
+        exchange_body("id.apps.googleusercontent.com", None, "4/c d", "http://127.0.0.1:7291/", "v"),
         "grant_type=authorization_code&client_id=id.apps.googleusercontent.com&code=4%2Fc%20d\
          &redirect_uri=http%3A%2F%2F127.0.0.1%3A7291%2F&code_verifier=v"
     );
-    assert_eq!(refresh_body("id", "1//r"), "grant_type=refresh_token&client_id=id&refresh_token=1%2F%2Fr");
+    assert_eq!(refresh_body("id", None, "1//r"), "grant_type=refresh_token&client_id=id&refresh_token=1%2F%2Fr");
+    // A client secret goes only when given.
+    assert_eq!(
+        exchange_body("id", Some("GOCSPX-s_1"), "c", "http://127.0.0.1:7291/", "v"),
+        "grant_type=authorization_code&client_id=id&client_secret=GOCSPX-s_1&code=c\
+         &redirect_uri=http%3A%2F%2F127.0.0.1%3A7291%2F&code_verifier=v"
+    );
+    assert_eq!(
+        refresh_body("id", Some("GOCSPX-s_1"), "r"),
+        "grant_type=refresh_token&client_id=id&client_secret=GOCSPX-s_1&refresh_token=r"
+    );
+    assert!(valid_client_secret("GOCSPX-a_b9") && !valid_client_secret("") && !valid_client_secret("a b") && !valid_client_secret("a&b"));
 }
 
 #[test]
@@ -80,8 +91,9 @@ fn the_session_renews_and_signs_out() {
         expires_at,
         username: String::new(),
     };
-    sign_in("my-ee-project", client, grant("old", now_secs() + 10));
-    assert_eq!(signed_in().map(|i| (i.project, i.renews)), Some(("my-ee-project".to_string(), true)));
+    sign_in("my-ee-project", client, None, grant("old", now_secs() + 10));
+    assert_eq!(signed_in().map(|i| (i.project, i.renews, i.expired)), Some(("my-ee-project".to_string(), true, false)));
+    assert!(holds_client(client) && !holds_client("43-y.apps.googleusercontent.com"));
     let mut asked = Vec::new();
     let fresh = authorization_fresh_using(|endpoint, body| {
         asked.push((endpoint.to_string(), body.to_string()));
@@ -97,18 +109,31 @@ fn the_session_renews_and_signs_out() {
     );
     // Fresh: no request.
     assert_eq!(authorization_fresh_using(|_, _| panic!("a fresh token isn't renewed")).as_deref(), Some("Bearer new"));
-    // Google not reached: kept, and not tried again at once.
-    sign_in("my-ee-project", client, grant("old", now_secs() + 10));
-    assert_eq!(authorization_fresh_using(|_, _| Err("Google answered HTTP 503".into())).as_deref(), Some("Bearer old"));
+    // Google not reached: kept, and not tried again at once. A client secret given goes along.
+    sign_in("my-ee-project", client, Some("GOCSPX-s_1"), grant("old", now_secs() + 10));
+    let mut sent = String::new();
+    let unreached = authorization_fresh_using(|_, body| {
+        sent = body.to_string();
+        Err("Google answered HTTP 503".into())
+    });
+    assert_eq!(unreached.as_deref(), Some("Bearer old"));
+    assert_eq!(
+        sent,
+        "grant_type=refresh_token&client_id=42-x.apps.googleusercontent.com&client_secret=GOCSPX-s_1&refresh_token=1%2F%2Frefresh"
+    );
     assert!(renewal_due().is_none());
     // Refused: the session ends.
-    sign_in("my-ee-project", client, grant("old", now_secs() + 10));
+    sign_in("my-ee-project", client, None, grant("old", now_secs() + 10));
     let refused = authorization_fresh_using(|_, _| {
         Ok(br#"{"error":"invalid_grant","error_description":"Token has been expired or revoked."}"#.to_vec())
     });
     assert!(refused.is_none() && signed_in().is_none());
+    // Expired, with nothing to renew it: said.
+    sign_in("my-ee-project", client, None, Grant { refresh_token: None, ..grant("old", now_secs() - 1) });
+    assert_eq!(signed_in().map(|i| (i.renews, i.expired)), Some((false, true)));
+    assert!(authorization().is_none());
     // A sign-out forgets the session and revokes its refresh token.
-    sign_in("my-ee-project", client, grant("old", now_secs() + 3600));
+    sign_in("my-ee-project", client, None, grant("old", now_secs() + 3600));
     let r = sign_out().unwrap();
     assert_eq!((r.endpoint.as_str(), r.body.as_str()), ("https://oauth2.googleapis.com/revoke", "token=1%2F%2Frefresh"));
     assert!(signed_in().is_none() && authorization().is_none() && sign_out().is_none());

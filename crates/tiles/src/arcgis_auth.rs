@@ -886,17 +886,26 @@ mod native {
         post_form_claimed(url, body, &None)
     }
 
+    /// [`post_form`] to `who`'s endpoint (`"Google"`), whose errors name it.
+    pub(crate) fn post_form_to(who: &str, url: &str, body: &str) -> Result<Vec<u8>, String> {
+        post_form_named(who, url, body, &None)
+    }
+
     /// Checks a download's owned predicate after request preparation, directly at renewal send.
     /// Interactive sign-in and sign-out use `post_form` without a download predicate.
     fn post_form_claimed(url: &str, body: &str, still: &Option<crate::cache::Still>) -> Result<Vec<u8>, String> {
+        post_form_named("the portal", url, body, still)
+    }
+
+    fn post_form_named(who: &str, url: &str, body: &str, still: &Option<crate::cache::Still>) -> Result<Vec<u8>, String> {
         let resp = send_form(
             still,
             || agent(true).post(url).header("Content-Type", "application/x-www-form-urlencoded").header("Accept", "application/json"),
-            |req| req.send(body).map_err(|e| format!("couldn't reach the portal: {e}")),
+            |req| req.send(body).map_err(|e| format!("couldn't reach {who}: {e}")),
         )?;
         let status = resp.status().as_u16();
         if status >= 500 {
-            return Err(format!("the portal answered HTTP {status}"));
+            return Err(format!("{who} answered HTTP {status}"));
         }
         crate::cache::read_bounded(resp.into_body(), 1 << 20)
     }
@@ -1174,6 +1183,15 @@ mod native {
         assert!(!revoked(br#"{"success": false}"#));
         assert!(!revoked(br#"{"error": {"code": 400, "error": "invalid_request"}}"#));
         assert!(!revoked(b"<html>Bad Gateway</html>"));
+    }
+
+    /// A form's errors name the server it went to: the portal, or Google for Earth Engine.
+    #[cfg(test)]
+    #[test]
+    fn form_errors_name_their_server() {
+        let blocked = "http://169.254.169.254/";
+        assert!(post_form(blocked, "").unwrap_err().starts_with("couldn't reach the portal: "));
+        assert!(post_form_to("Google", blocked, "").unwrap_err().starts_with("couldn't reach Google: "));
     }
 
     #[cfg(test)]

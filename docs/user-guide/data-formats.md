@@ -741,13 +741,14 @@ a connection, and a sign-in renews itself until the portal's session ends (two w
 **Sign out** (`arcgis.signOut`) forgets it (and, on the desktop, revokes it with the portal); `arcgis.status` lists
 the sessions.
 
-**Google Earth Engine** signs in the same way, on Google's page, from the command search or a
-script on the desktop and the command line (not in the browser): `ee.signIn` with `"project"`, your
-Google Cloud project registered for Earth Engine, and `"clientId"`, the client ID of a Desktop app
-OAuth client of that project, whose loopback redirect (`http://127.0.0.1:7291/`) needs no
-registration. It asks for read-only access to Earth Engine. The session lives in memory and renews
-itself; `ee.status` shows it, and `ee.signOut` forgets it and revokes it at Google. No command reads
-Earth Engine data with it yet.
+**Google Earth Engine** signs in the same way, on Google's page, from a script on the desktop, the
+command line or Python (not in the browser): `ee.signIn` with `"project"`, your Google Cloud project
+registered for Earth Engine, and `"clientId"`, the client ID of a Desktop app OAuth client of that
+project, whose loopback redirect (`http://127.0.0.1:7291/`) needs no registration. If Google answers
+that the client secret is missing, add `"clientSecret"`, shown beside the client ID; it stays in
+memory. It asks for read-only access to Earth Engine. The session lives in memory; `ee.status`
+shows it and says when its access token has expired, and `ee.signOut` forgets it and revokes it at
+Google. No command reads Earth Engine data with it yet.
 
 ### Catalogues
 

@@ -127,7 +127,7 @@ edit.updateBox layer? row featureId? box
 edit.updateCircle layer? row featureId? circle
 edit.vertex layer? row action part? ring? index lon? lat? x? y?
 ee.cancelSignIn
-ee.signIn project clientId port?
+ee.signIn project clientId clientSecret? port?
 ee.signOut
 ee.status
 embeddings.add dataset url? year? bands? stretch? dimension? bbox? name? ran?

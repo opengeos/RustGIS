@@ -57,6 +57,12 @@ pub fn valid_project(id: &str) -> bool {
         && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// Whether `secret` reads as an OAuth client secret as Google gives them (`GOCSPX-…`): letters,
+/// digits, hyphens and underscores.
+pub fn valid_client_secret(secret: &str) -> bool {
+    !secret.is_empty() && secret.len() <= 200 && secret.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+}
+
 /// Whether `id` is an OAuth client ID as Google gives them (ending in `.apps.googleusercontent.com`).
 pub fn valid_client_id(id: &str) -> bool {
     id.len() <= 200
@@ -79,20 +85,21 @@ pub fn authorize_url(client_id: &str, redirect_uri: &str, challenge: &str, state
     format!("{AUTHORIZE}?{query}")
 }
 
-/// The form exchanging the browser's code for tokens.
-pub fn exchange_body(client_id: &str, code: &str, redirect_uri: &str, verifier: &str) -> String {
-    form(&[
-        ("grant_type", "authorization_code"),
-        ("client_id", client_id),
-        ("code", code),
-        ("redirect_uri", redirect_uri),
-        ("code_verifier", verifier),
-    ])
+/// The form exchanging the browser's code for tokens. `client_secret` goes only when given: a
+/// Desktop client's secret, which Google may ask for although it isn't kept secret on a desktop.
+pub fn exchange_body(client_id: &str, client_secret: Option<&str>, code: &str, redirect_uri: &str, verifier: &str) -> String {
+    let mut params = vec![("grant_type", "authorization_code"), ("client_id", client_id)];
+    params.extend(client_secret.map(|c| ("client_secret", c)));
+    params.extend([("code", code), ("redirect_uri", redirect_uri), ("code_verifier", verifier)]);
+    form(&params)
 }
 
-/// The form renewing an access token.
-pub fn refresh_body(client_id: &str, refresh_token: &str) -> String {
-    form(&[("grant_type", "refresh_token"), ("client_id", client_id), ("refresh_token", refresh_token)])
+/// The form renewing an access token, with the client secret when one was given.
+pub fn refresh_body(client_id: &str, client_secret: Option<&str>, refresh_token: &str) -> String {
+    let mut params = vec![("grant_type", "refresh_token"), ("client_id", client_id)];
+    params.extend(client_secret.map(|c| ("client_secret", c)));
+    params.push(("refresh_token", refresh_token));
+    form(&params)
 }
 
 /// Reads Google's token answer. A refusal is `{"error": "…", "error_description": "…"}`, often
@@ -122,6 +129,8 @@ pub fn parse_grant(body: &[u8], now: i64) -> Result<Grant, String> {
 struct Session {
     project: String,
     client_id: String,
+    /// Sent with renewals when the sign-in was given one; never shown.
+    client_secret: Option<String>,
     access_token: String,
     /// Unix seconds.
     expires_at: i64,
@@ -148,15 +157,19 @@ pub struct Info {
     pub expires_at: i64,
     /// Whether it renews itself.
     pub renews: bool,
+    /// Whether the access token has expired: no request works with it until it is renewed or
+    /// the user signs in again.
+    pub expired: bool,
 }
 
 /// Keeps a sign-in for `project` for the session, replacing the one kept before. The one replaced
 /// isn't revoked: Google revokes an account's whole grant to a client, so revoking it could end the
 /// new sign-in too.
-pub fn sign_in(project: &str, client_id: &str, grant: Grant) {
+pub fn sign_in(project: &str, client_id: &str, client_secret: Option<&str>, grant: Grant) {
     *session() = Some(Session {
         project: project.to_string(),
         client_id: client_id.to_string(),
+        client_secret: client_secret.map(str::to_string),
         access_token: grant.access_token,
         expires_at: grant.expires_at,
         refresh_token: grant.refresh_token,
@@ -166,7 +179,18 @@ pub fn sign_in(project: &str, client_id: &str, grant: Grant) {
 
 /// The session kept, if any.
 pub fn signed_in() -> Option<Info> {
-    session().as_ref().map(|s| Info { project: s.project.clone(), expires_at: s.expires_at, renews: s.refresh_token.is_some() })
+    let now = now_secs();
+    session().as_ref().map(|s| Info {
+        project: s.project.clone(),
+        expires_at: s.expires_at,
+        renews: s.refresh_token.is_some(),
+        expired: s.expires_at <= now,
+    })
+}
+
+/// Whether the session kept was signed in with `client_id`.
+pub fn holds_client(client_id: &str) -> bool {
+    session().as_ref().is_some_and(|s| s.client_id == client_id)
 }
 
 /// The `Authorization` header's value for an Earth Engine request, while the access token hasn't
@@ -194,7 +218,7 @@ pub fn renewal_due() -> Option<Renewal> {
     let refresh = s.refresh_token.as_ref()?;
     (s.expires_at - now <= REFRESH_MARGIN && now >= s.retry_at).then(|| Renewal {
         endpoint: TOKEN.to_string(),
-        body: refresh_body(&s.client_id, refresh),
+        body: refresh_body(&s.client_id, s.client_secret.as_deref(), refresh),
         refresh: refresh.clone(),
     })
 }
@@ -255,7 +279,7 @@ mod native {
     use std::sync::{Arc, Mutex};
 
     use super::Info;
-    use crate::arcgis_auth::{Callback, bind, post_form, random_token, revoke_all, serve_callback};
+    use crate::arcgis_auth::{Callback, bind, post_form_to, random_token, revoke_all, serve_callback};
 
     /// The sign-in under way, or how the last one ended.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -299,6 +323,7 @@ mod native {
     struct Pending {
         project: String,
         client_id: String,
+        client_secret: Option<String>,
         redirect: String,
         verifier: String,
         state: String,
@@ -308,12 +333,15 @@ mod native {
     /// `client_id`: binds the callback server on `port` and gives Google's sign-in page to open
     /// in the browser. The session is kept when the browser comes back ([`progress`] tells); the
     /// wait runs on its own thread.
-    pub fn start_sign_in(project: &str, client_id: &str, port: u16) -> Result<String, String> {
+    pub fn start_sign_in(project: &str, client_id: &str, client_secret: Option<&str>, port: u16) -> Result<String, String> {
         if !super::valid_project(project) {
             return Err(format!("{project:?} isn't a Google Cloud project ID"));
         }
         if !super::valid_client_id(client_id) {
             return Err(format!("{client_id:?} isn't a Google OAuth client ID"));
+        }
+        if client_secret.is_some_and(|c| !super::valid_client_secret(c)) {
+            return Err("the client secret isn't a Google OAuth client secret".into());
         }
         cancel_sign_in();
         let redirect = super::redirect_uri(port);
@@ -328,7 +356,14 @@ mod native {
             f.progress = Progress::Pending { project: project.to_string() };
             f.cancel = Some(cancel.clone());
         }
-        let pending = Pending { project: project.to_string(), client_id: client_id.to_string(), redirect, verifier, state };
+        let pending = Pending {
+            project: project.to_string(),
+            client_id: client_id.to_string(),
+            client_secret: client_secret.map(str::to_string),
+            redirect,
+            verifier,
+            state,
+        };
         let spawned = std::thread::Builder::new().name("rustgis-ee-sign-in".into()).spawn(move || {
             let result = serve(&listener, &cancel, &pending);
             let mut f = flow();
@@ -364,27 +399,36 @@ mod native {
 
     /// Exchanges the code and keeps the session; a sign-in cancelled meanwhile revokes its grant.
     fn finish(p: &Pending, code: &str, cancel: &AtomicBool) -> Result<Info, String> {
-        let body = post_form(super::TOKEN, &super::exchange_body(&p.client_id, code, &p.redirect, &p.verifier))?;
+        let body = post_form_to(
+            "Google",
+            super::TOKEN,
+            &super::exchange_body(&p.client_id, p.client_secret.as_deref(), code, &p.redirect, &p.verifier),
+        )?;
         let grant = super::parse_grant(&body, super::now_secs())?;
         if cancel.load(Ordering::SeqCst) {
+            // Google revokes an account's whole grant to a client: revoking this one could end
+            // the session kept with the same client too, while RustGIS still shows it.
+            if super::holds_client(&p.client_id) {
+                return Err("the sign-in was cancelled; its token wasn't revoked at Google, as that could end the sign-in kept with the same client too".into());
+            }
             let revocation = super::revocation(&grant.access_token, grant.refresh_token.as_deref());
             // No thread to send it on: sent here, on the sign-in's own thread, so the grant
             // RustGIS doesn't keep isn't left live without a word.
             if let Err(unsent) = revoke_all(vec![revocation])
-                && unsent.iter().any(|r| post_form(&r.endpoint, &r.body).is_err())
+                && unsent.iter().any(|r| post_form_to("Google", &r.endpoint, &r.body).is_err())
             {
                 return Err("the sign-in was cancelled, but Google couldn't be reached to revoke its token: it may stay valid there until it expires".into());
             }
             return Err("the sign-in was cancelled".into());
         }
-        super::sign_in(&p.project, &p.client_id, grant);
+        super::sign_in(&p.project, &p.client_id, p.client_secret.as_deref(), grant);
         super::signed_in().ok_or_else(|| "the sign-in wasn't kept".into())
     }
 
     /// Like [`authorization`](super::authorization), renewing the access token first when it is
     /// about to expire. A refused renewal ends the session; Google not reached keeps it.
     pub fn authorization_fresh() -> Option<String> {
-        authorization_fresh_using(post_form)
+        authorization_fresh_using(|url, body| post_form_to("Google", url, body))
     }
 
     fn renewing() -> &'static Mutex<()> {
