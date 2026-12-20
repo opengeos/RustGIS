@@ -767,10 +767,11 @@ classes, or of a layer in degrees, written flat) is said with
 [`dropped.qgis-export`](loss-codes.md#dropped.qgis-export), as are the point symbols kept under a
 heat map; proportional symbols, written as one symbol, classes by an expression, written as RustGIS
 has it, image markers, written as circles, gradient and shapeburst fills, written as their first
-colour, an extrusion, raised by QGIS on the map rather than in RustGIS's oblique view, and a heat
-map's weight, where a weight below 0 takes heat off in QGIS, with
-[`approximated.qgis-export`](loss-codes.md#approximated.qgis-export). A raster's or a graphics
-layer's style isn't written.
+colour, and an extrusion, raised by QGIS on the map rather than in RustGIS's oblique view, with
+[`approximated.qgis-export`](loss-codes.md#approximated.qgis-export). A heat map's weight gets a
+plain notice: a weight below 0, if there is one, takes heat off in QGIS (RustGIS adds nothing), and
+a field of text's values that aren't numbers count 1 there. A raster's or a graphics layer's style
+isn't written.
 
 ## Layers pane terminology
 

@@ -396,44 +396,17 @@ fn field_weight(layer: &Layer, name: &str) -> String {
 /// it wraps.
 fn heat_weight(layer: &Layer, w: &str, said: &mut Said) -> String {
     let w = w.trim();
-    let ds = &layer.dataset;
-    let rows = ds.features.len();
-    // A weight below 0 adds nothing in RustGIS; QGIS takes it off. Counted over the points the
-    // layer holds; a layer read in place holds only some, so it is said without a count.
-    if let Ok(e) = rustgis_data::query::parse_fields(w, ds) {
-        let env = rustgis_data::query::Env::default();
-        let below = (0..rows).filter(|&r| rustgis_data::query::value(&e, ds, r, &env).as_f64().is_some_and(|v| v < 0.0)).count();
-        if layer.is_streamed() {
-            said.approximated(
-                "its heat map weight below 0, which takes heat off in QGIS (RustGIS adds nothing), at points of the layer read in place, if there are any (not counted)",
-            );
-        } else if below > 0 {
-            said.approximated(format!(
-                "its heat map weight below 0 at {below} of {rows} points, which takes heat off in QGIS (RustGIS adds nothing)"
-            ));
-        }
-    }
-    let field = ds.field_index(w).and_then(|i| ds.fields.get(i).map(|f| (i, f)));
-    if let Some((i, f)) = field {
+    // A weight below 0 adds nothing in RustGIS; QGIS takes it off. Whether a point weighs so
+    // depends on the rows and the drawing (its scale), which a style is written without reading:
+    // said as what may be, not a loss.
+    said.plain("its heat map weight, where a weight below 0 takes heat off in QGIS (RustGIS adds nothing), if there is one");
+    let field = layer.dataset.field_index(w).and_then(|i| layer.dataset.fields.get(i));
+    if let Some(f) = field {
         use rustgis_data::FieldType;
         let bare = field_weight(layer, &f.name);
         // Read bare, a text that isn't a number counts 1 in QGIS (none in RustGIS).
         if !matches!(f.ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) && bare == f.name {
-            let words = (0..rows)
-                .filter(|&r| {
-                    let v = ds.value(r, i);
-                    !v.is_null() && v.as_f64().is_none() && !v.to_string().trim().is_empty()
-                })
-                .count();
-            if layer.is_streamed() {
-                said.approximated(
-                    "its heat map weight from a field of text, whose values that aren't numbers QGIS counts as 1 (RustGIS: none), at points of the layer read in place, if there are any (not counted)",
-                );
-            } else if words > 0 {
-                said.approximated(format!(
-                    "its heat map weight from a field of text, whose values that aren't numbers ({words} of {rows} points) QGIS counts as 1 (RustGIS: none)"
-                ));
-            }
+            said.plain("its heat map weight from a field of text, whose values that aren't numbers (blank ones too), if there are any, QGIS counts as 1 (RustGIS: none)");
         }
         return bare;
     }

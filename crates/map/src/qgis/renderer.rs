@@ -296,8 +296,7 @@ pub(super) fn field_name(attr: &str) -> Option<String> {
     if let Some(quoted) = a.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
         // Each quote inside doubled; a lone one ends the name, so this is more than a name.
         let name = quoted.replace("\"\"", "\"");
-        return (!name.is_empty() && !name.replace('"', "").is_empty() && quoted.matches('"').count() == 2 * name.matches('"').count())
-            .then_some(name);
+        return (!name.is_empty() && quoted.matches('"').count() == 2 * name.matches('"').count()).then_some(name);
     }
     (!a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| a.to_string())
 }

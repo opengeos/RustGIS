@@ -54,6 +54,15 @@ impl Said {
     fn approximated(&mut self, text: impl Into<String>) {
         self.note(LossCode::ApproximatedQgisExport, text);
     }
+
+    /// What QGIS may draw otherwise, depending on what the style isn't written from (the rows,
+    /// the drawing): not a loss.
+    fn plain(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        if !self.notes.iter().any(|n| n.text == text) {
+            self.notes.push(Note::plain(text));
+        }
+    }
 }
 
 /// `layer`'s style as a QGIS layer style: refused for a raster (whose colouring isn't written

@@ -1022,21 +1022,16 @@ fn a_heat_map_reads_back_as_written() {
     l.aggregation = heat(HeatMap { radius: 30.0, metres: false, weight: Some("value".into()), max: Some(5.0), ramp: crate::Ramp::Inferno });
     let written = write_style(&l).unwrap();
     let said = codes(&written);
-    // No point weighs below 0: nothing said of it.
-    assert!(!said.iter().any(|(_, t)| t.starts_with("its heat map weight below 0")), "{said:?}");
+    // A weight below 0 may take heat off in QGIS: said, not as a loss.
+    assert!(said.iter().any(|(c, t)| c.is_none() && t.starts_with("its heat map weight, where a weight below 0")), "{said:?}");
+    // A field of text read bare: its values that aren't numbers may count 1 in QGIS, said the same way.
+    let mut texts = l.clone();
+    texts.dataset.fields.push(rustgis_data::Field::new("label", rustgis_data::FieldType::Text));
+    texts.aggregation = heat(HeatMap { weight: Some("label".into()), ..HeatMap::default() });
+    let text_written = write_style(&texts).unwrap();
+    let text_said = codes(&text_written);
+    assert!(text_said.iter().any(|(c, t)| c.is_none() && t.starts_with("its heat map weight from a field of text")), "{text_said:?}");
     assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.starts_with("its symbols, kept under")), "{said:?}");
-    // One that does: counted, said.
-    let mut weighed = l.clone();
-    for v in [-1.0, 2.0] {
-        weighed.dataset.push(None, vec![rustgis_data::Value::Float(v)]);
-    }
-    let written = write_style(&weighed).unwrap();
-    let said = codes(&written);
-    assert!(
-        said.iter()
-            .any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("its heat map weight below 0 at 1 of 2 points")),
-        "{said:?}"
-    );
     assert!(written.text.contains("weight_expression=\"value\""), "{}", written.text);
     let (back, report) = round_trip(&l);
     let h = back.aggregation.and_then(|a| a.heat).expect("a heat map");
@@ -1253,6 +1248,9 @@ fn an_extrusion_reads_back_as_written() {
     let (back, _) = round_trip(&l);
     let b = back.extrusion.expect("an extrusion");
     assert!(b.field.is_none() && near(b.height * b.factor, 8.0), "{b:?}");
+    // A name of quotes alone reads as that name; a lone quote inside makes an expression.
+    assert_eq!(super::renderer::field_name("\"\"\"\"").as_deref(), Some("\""));
+    assert_eq!(super::renderer::field_name("\"a\" + \"b\""), None);
     // A field whose name holds a quote reads back.
     let mut q = l.clone();
     q.dataset.fields.push(rustgis_data::Field::new("roof\"height", rustgis_data::FieldType::Double));
