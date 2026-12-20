@@ -105,18 +105,19 @@ fn exif_block_of<R: std::io::BufRead + std::io::Seek>(r: R) -> std::io::Result<W
     exif_block_within(r, MAX_BYTES)
 }
 
-/// [`exif_block_of`] with the budget of bytes given (a photo's size limit, [`MAX_BYTES`], but for the tests): the fill bytes and
-/// the segments passed over count against it, as the photo reader reads no file larger.
+/// [`exif_block_of`] with the budget of bytes given (a photo's size limit, [`MAX_BYTES`], but for the tests): every byte the
+/// walk takes, the segment holding the EXIF included, counts against it, as the photo reader takes no file larger.
 fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usize) -> std::io::Result<Walk> {
     let mut one = [0u8; 1];
     let mut two = [0u8; 2];
     if r.read_exact(&mut two).is_err() || two != [0xFF, 0xD8] {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    // Fill bytes and segments passed over, in all: the walk stops where the photo reader's limit would.
-    let mut fills = 0usize;
+    // Every byte consumed so far (the start of the image first): the walk stops where the photo reader's limit would.
+    let mut used = 2usize;
     for _ in 0..MAX_SEGMENTS {
         r.read_exact(&mut one)?;
+        used = used.saturating_add(1);
         if one[0] != 0xFF {
             return Ok(Walk::GaveUp);
         }
@@ -128,12 +129,13 @@ fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usiz
             let run = buffered.iter().take_while(|b| **b == 0xFF).count();
             let more = run == buffered.len();
             r.consume(run);
-            fills = fills.saturating_add(run);
-            if fills > budget {
+            used = used.saturating_add(run);
+            if used > budget {
                 return Ok(Walk::GaveUp);
             }
             if !more {
                 r.read_exact(&mut one)?;
+                used = used.saturating_add(1);
                 break one[0];
             }
         };
@@ -147,7 +149,9 @@ fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usiz
         }
         r.read_exact(&mut two)?;
         let len = u16::from_be_bytes(two);
-        if len < 2 {
+        // The length counts its own two bytes. Checked before the segment is read, whether it holds the EXIF or not.
+        used = used.saturating_add(usize::from(len));
+        if len < 2 || used > budget {
             return Ok(Walk::GaveUp);
         }
         if marker == 0xE1 {
@@ -158,10 +162,6 @@ fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usiz
             }
         } else {
             r.seek(std::io::SeekFrom::Current(i64::from(len) - 2))?;
-        }
-        fills = fills.saturating_add(usize::from(len));
-        if fills > budget {
-            return Ok(Walk::GaveUp);
         }
     }
     Ok(Walk::GaveUp)
@@ -642,7 +642,7 @@ mod tests {
     }
 
     /// #4857: the budget of fill bytes is the walk's, not each marker's: three runs of 22 bytes before the picture add up
-    /// past a budget of 60, so the walk gives up where each run alone would have passed.
+    /// (25 bytes each with their marker and length) past a budget of 60, so the walk gives up where each run alone would have passed.
     #[test]
     fn the_fill_budget_is_the_walks_in_all() {
         let walk = |runs: usize| {
@@ -658,19 +658,31 @@ mod tests {
         assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
     }
 
-    /// #4857: the segments passed over count against the budget too: the EXIF past the photo's size limit is not read, as the
-    /// photo reader refuses a file that large.
+    /// The length of the first APP1 segment of a JPEG, its own two bytes included.
+    fn app1_len(jpeg: &[u8]) -> usize {
+        let at = jpeg.windows(6).position(|w| w == b"Exif\0\0").unwrap();
+        usize::from(u16::from_be_bytes([jpeg[at - 2], jpeg[at - 1]]))
+    }
+
+    /// #4857: every byte the walk takes counts against the budget, the segment holding the EXIF and the segments passed over
+    /// before it: an EXIF that ends past the photo's size limit is not returned, as the photo reader refuses a file that large.
     #[test]
-    fn segments_passed_over_count_against_the_budget() {
+    fn every_byte_up_to_the_exif_counts_against_the_budget() {
         let jpeg = example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let len = app1_len(&jpeg);
         let after = |segments: usize| {
             // An APP2 segment of 22 bytes (20 of payload) each, before the EXIF.
             let lead = [&[0xFF, 0xE2, 0x00, 22][..], &[0u8; 20]].concat().repeat(segments);
             [&jpeg[..2], &lead, &jpeg[2..]].concat()
         };
-        let walk = |segments: usize| exif_block_within(std::io::Cursor::new(after(segments)), 60);
-        assert!(matches!(walk(2), Ok(Walk::Exif(_))), "two segments fit the budget");
-        assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
+        let walk = |segments: usize, budget: usize| exif_block_within(std::io::Cursor::new(after(segments)), budget);
+        // The start of the image, each lead segment (its 0xFF, its marker and its 22), then the EXIF's own 0xFF, marker and length.
+        let used = |segments: usize| 2 + 24 * segments + 2 + len;
+        assert!(matches!(walk(2, used(2)), Ok(Walk::Exif(_))), "the whole walk is the budget");
+        assert!(matches!(walk(2, used(2) - 1), Ok(Walk::GaveUp)), "one byte more than the budget");
+        assert!(matches!(walk(3, used(2)), Ok(Walk::GaveUp)), "a third segment");
+        assert!(matches!(walk(0, 3 + len), Ok(Walk::GaveUp)), "the EXIF alone, a byte short");
+        assert!(matches!(walk(0, 4 + len), Ok(Walk::Exif(_))), "the EXIF alone");
     }
 
     /// #4857: an IFD that counts more entries than are read (a GPS pointer could sit past them) is said unreadable.
@@ -728,9 +740,11 @@ mod tests {
         assert!(unreadable(&example(true, (95.0, "N"), (11.885_126, "E"))));
         assert!(unreadable(&example(false, (43.467_157, "N"), (200.0, "W"))));
         assert!(unreadable(&after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(300))));
-        let fill = |n: usize, budget: usize| exif_block_within(std::io::Cursor::new(after(vec![0xFF; n])), budget);
-        assert!(matches!(fill(80, 60), Ok(Walk::GaveUp)), "fill past the budget");
-        assert!(matches!(fill(50, 60), Ok(Walk::Exif(_))), "fill within it");
+        // Fill bytes before the EXIF count too: the budget is exactly what the walk takes (the image start, the 0xFF that starts
+        // the marker, the fill, the marker byte and the segment).
+        let fill = |n: usize| exif_block_within(std::io::Cursor::new(after(vec![0xFF; n])), 4 + 50 + app1_len(&tagged));
+        assert!(matches!(fill(50), Ok(Walk::Exif(_))), "fill within the budget");
+        assert!(matches!(fill(51), Ok(Walk::GaveUp)), "fill past it");
         assert!(unreadable(&after(vec![0xFF, 0xE2, 0x00, 0x00])));
         // A camera's no fix written as 0/0 in each rational (the 0, 0 fix's bytes, zeroed).
         let blank = {
