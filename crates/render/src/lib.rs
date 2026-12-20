@@ -2769,6 +2769,11 @@ fn render_pass(
                     .map(|m| m.id);
                 std::iter::once(l.id).chain(mask)
             })
+            // A drawn tile layer's mask layer too (#2530).
+            .chain(map.tiles.iter().filter(|t| t.draws()).filter_map(|t| {
+                let name = t.mask.as_deref()?;
+                map.layers.iter().find(|m| m.name.eq_ignore_ascii_case(name) && m.geometry_type() == GeometryType::Polygon).map(|m| m.id)
+            }))
             .collect()
     };
     if !complete_layers.is_empty() {
@@ -5991,7 +5996,7 @@ fn holds_picture(cmds: &[gpu_scene::DrawCmd]) -> bool {
 }
 
 /// Whether a frame of `map` for `view` can start from a kept picture and keep its own
-/// ([`frame_cache`]): flat and north-up, with no layer drawing from another (a mask, the swipe,
+/// ([`frame_cache`]): flat and north-up, with no layer drawing from another (a mask, a tile layer's too, the swipe,
 /// labels turned square to another layer's lines or curved along a guide layer, terrain water).
 fn keeps_pictures(map: &Map, view: &View) -> bool {
     view.camera.bearing == 0.0
@@ -6003,6 +6008,7 @@ fn keeps_pictures(map: &Map, view: &View) -> bool {
             .layers
             .iter()
             .all(|l| l.mask.is_none() && l.raster_mask.is_none() && l.labels.in_order().all(|c| c.square_to.is_none() && c.guide.is_none()))
+        && map.tiles.iter().all(|t| t.mask.is_none())
 }
 
 #[derive(PartialEq, Eq)]
@@ -6522,6 +6528,8 @@ fn render_frame_attempt(
     let mut tile_out = tiles::TileOutput::default();
     // Each tile layer's place, worked out once a frame.
     let tile_slots = map.tile_slots();
+    // Tile layers shown only inside a polygon layer's shapes (#2530).
+    let tile_masks = tile_masks(map, &ctx, w, h, &flat, &key, failed_source)?;
     macro_rules! draw_tiles {
         ($over:expr) => {{
             let over: Option<u32> = $over;
@@ -6537,25 +6545,37 @@ fn render_frame_attempt(
                 // full-screen Image command (a pointless upload, and it poisons the camera fast
                 // path's `has_images`). On the GPU raster tile layers are placed as tiles, which
                 // move with the camera.
-                let tile_gpu = (gpu && shown).then_some(tiles::Gpu {
-                    cmds: &mut cmds,
-                    dirty: &mut cpu_dirty,
-                    runs: &mut runs,
-                    // A tilted view's bands are drawn at their own densities: their tiles as pictures.
-                    meshes: !matches!(labels_to, Labels::Tilted(..)),
-                    // Only a frame for the view itself (not a turned or tilted view's north-up stand-in).
-                    live: backend == Backend::GpuLive && matches!(labels_to, Labels::Own),
-                });
+                // A tilted view's bands are drawn at their own densities: their tiles as pictures.
+                let meshes = !matches!(labels_to, Labels::Tilted(..));
+                // Only a frame for the view itself (not a turned or tilted view's north-up stand-in).
+                let live = backend == Backend::GpuLive && matches!(labels_to, Labels::Own);
                 let blended = |i: &usize| map.tiles.get(*i).is_some_and(|t| t.blend != rustgis_map::effects::Blend::Normal);
-                if pm.is_recording() && which.iter().any(blended) {
+                let mask_of = |i: &usize| tile_masks.iter().find(|(t, _)| t == i).map(|(_, m)| m);
+                let recording = pm.is_recording();
+                if which.iter().any(|i| mask_of(i).is_some()) || (recording && which.iter().any(blended)) {
                     // A recording's pixels hold nothing of the vectors under them, so a blended
                     // tile layer is drawn alone (over nothing its blend leaves it as it is) and
-                    // placed with its blend; the others go on the pixels, each in its turn.
+                    // placed with its blend; the others go on the pixels, each in its turn. A
+                    // masked one (#2530) is drawn alone too, on the CPU, cut by its mask, as a
+                    // masked layer is.
                     for i in which.iter().rev() {
                         let one = std::slice::from_ref(i);
-                        if blended(i) {
-                            let Some(mut own) = Pixmap::new(w, h) else { continue };
-                            tile_out.add(tiles::draw(&mut own, map, one, view, tile_place, tile_labels, None));
+                        let mask = mask_of(i);
+                        if mask.is_some() || (recording && blended(i)) {
+                            let Some(mut own) = Pixmap::new(w, h) else {
+                                // Drawn uncut, a masked layer would show outside its mask.
+                                if mask.is_some() {
+                                    return None;
+                                }
+                                continue;
+                            };
+                            let mut drawn = tiles::draw(&mut own, map, one, view, tile_place, tile_labels, None);
+                            if let Some(m) = mask {
+                                own.apply_mask(m);
+                                // And its labels whose anchor the mask hides.
+                                drawn.labels.retain(|(l, _)| mask_shows(m, l.x, l.y, 0.0, view.pixels_per_point).0);
+                            }
+                            tile_out.add(drawn);
                             let blend = map.tiles.get(*i).map_or(tiny_skia::BlendMode::SourceOver, |t| blend_mode(t.blend));
                             pm.draw_pixmap(
                                 0,
@@ -6565,11 +6585,23 @@ fn render_frame_attempt(
                                 Transform::identity(),
                                 None,
                             );
+                            if gpu {
+                                cpu_dirty = true;
+                            }
                         } else {
-                            tile_out.add(tiles::draw(pm.pixels(), map, one, view, tile_place, tile_labels, None));
+                            let gpu_one = (gpu && shown).then_some(tiles::Gpu {
+                                cmds: &mut cmds,
+                                dirty: &mut cpu_dirty,
+                                runs: &mut runs,
+                                meshes,
+                                live,
+                            });
+                            tile_out.add(tiles::draw(pm.pixels(), map, one, view, tile_place, tile_labels, gpu_one));
                         }
                     }
                 } else {
+                    let tile_gpu =
+                        (gpu && shown).then_some(tiles::Gpu { cmds: &mut cmds, dirty: &mut cpu_dirty, runs: &mut runs, meshes, live });
                     tile_out.add(tiles::draw(pm.pixels(), map, &which, view, tile_place, tile_labels, tile_gpu));
                 }
                 if !gpu {
@@ -10857,6 +10889,141 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
     }
 }
 
+/// Fills `m` where the shapes of `by`, a polygon layer's name, cover the picture (the first
+/// polygon layer of that name, as `layer.mask` finds it), the whole picture when there is none:
+/// a layer's mask or a tile layer's (#2530). The shapes' path is kept in `paths`, by the mask
+/// layer's place, for the frame's other masks by it. `None` when its read failed, its source
+/// layer's identity returned through `failed_source`.
+fn polygon_mask(
+    map: &mut Map,
+    ctx: &Ctx,
+    flat: &rustgis_map::projection::Flat,
+    key: &str,
+    by: Option<&str>,
+    paths: &mut std::collections::HashMap<usize, Option<tiny_skia::Path>>,
+    failed_source: &mut Option<u64>,
+    m: &mut tiny_skia::Mask,
+) -> Option<()> {
+    let found =
+        by.and_then(|n| map.layers.iter().position(|l| l.name.eq_ignore_ascii_case(n) && l.geometry_type() == GeometryType::Polygon));
+    // No (or no usable) mask layer: everything shows.
+    let Some(mi) = found else {
+        if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, m.width() as f32, m.height() as f32) {
+            m.fill_path(&PathBuilder::from_rect(r), FillRule::Winding, false, Transform::identity());
+        }
+        return Some(());
+    };
+    if let std::collections::hash_map::Entry::Vacant(entry) = paths.entry(mi) {
+        let mut pb = PathBuilder::new();
+        // The mask's shapes go straight into the path, without copying them.
+        let mut add = |g: &Geometry| {
+            if let Geometry::Polygon(polys) = g {
+                for r in polys.iter().flatten() {
+                    ctx.ring_path(&mut pb, r, true);
+                }
+            }
+        };
+        if let Some(source) = map.layers.get(mi).and_then(|l| l.source.as_ref()).and_then(|s| s.chunk_source()) {
+            // Its features come in the source's own system: in longitude/latitude for
+            // the globe, as the map draws them on a flat map.
+            let crs = source.coord_crs();
+            let to_lonlat = crs.to(rustgis_data::raster::Crs::LonLat).ok();
+            let held = flat.held(crs).ok();
+            // On a map drawn in the file's own system, every shape it draws, those
+            // longitude/latitude can't place too, as the layer's own read takes them.
+            let whole = (ctx.globe.is_none()
+                && crs != rustgis_data::raster::Crs::LonLat
+                && source.reads_own_box()
+                && held.as_ref().is_some_and(|h| h.is_identity()))
+            .then(|| {
+                ViewRead::Request(rustgis_data::source::Request {
+                    extent: None,
+                    limit: usize::MAX,
+                    own: Some((crs, rustgis_data::source::whole_plane())),
+                })
+            });
+            let result = visit_draw(source.as_ref(), whole.as_ref(), Some(&[]), &mut |features| {
+                for feature in features {
+                    let (_, geometry, _) = feature.into_parts();
+                    if let Some(g) = geometry {
+                        let g = match (ctx.globe.is_some(), crs == rustgis_data::raster::Crs::LonLat) {
+                            (true, true) => g,
+                            (true, false) => match &to_lonlat {
+                                Some(to) => to.geometry(&g),
+                                None => continue,
+                            },
+                            (false, true) => flat.project(&g),
+                            (false, false) => match &held {
+                                Some(held) => held.geometry(&g).0,
+                                None => continue,
+                            },
+                        };
+                        add(&g);
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                if let Some(s) = map.layers.get_mut(mi).and_then(|l| l.source.as_mut()) {
+                    s.error = Some(e.to_string());
+                }
+                *failed_source = map.layers.get(mi).map(|layer| layer.instance_id());
+                return None;
+            }
+            if let Some(source) = map.layers.get_mut(mi).and_then(|l| l.source.as_mut()) {
+                source.clear_whole_draw_error();
+            }
+        } else if let Some(ml) = map.layers.get_mut(mi) {
+            if ctx.globe.is_some() {
+                // In longitude/latitude: its copy there when it is held in another system.
+                if ml.lonlat_in().is_empty() {
+                    ml.dataset.features.rows().filter_map(|f| f.geometry()).for_each(&mut add);
+                } else {
+                    ml.lonlat_cache().iter().flatten().for_each(&mut add);
+                }
+            } else {
+                ml.projected_in(flat, key).iter().flatten().for_each(&mut add);
+            }
+        }
+        entry.insert(pb.finish());
+    }
+    if let Some(p) = paths.get(&mi).and_then(Option::as_ref) {
+        m.fill_path(p, FillRule::EvenOdd, true, Transform::identity());
+    }
+    Some(())
+}
+
+/// The mask of every drawn tile layer masked by a polygon layer (#2530), by its place among the
+/// map's tile layers: inside the mask layer's polygons, as [`layer_masks`] makes a layer's, the
+/// whole picture when there is no polygon layer of that name. `None` when a mask can't be
+/// allocated or its read failed (its source layer's identity through `failed_source`): drawn
+/// unmasked, the tile layer would be whole.
+fn tile_masks(
+    map: &mut Map,
+    ctx: &Ctx,
+    w: u32,
+    h: u32,
+    flat: &rustgis_map::projection::Flat,
+    key: &str,
+    failed_source: &mut Option<u64>,
+) -> Option<Vec<(usize, tiny_skia::Mask)>> {
+    let wanted: Vec<(usize, String)> = map
+        .tiles
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| t.draws() && t.opacity > 0.0)
+        .filter_map(|(i, t)| Some((i, t.mask.clone()?)))
+        .collect();
+    let mut out = Vec::with_capacity(wanted.len());
+    let mut paths = std::collections::HashMap::new();
+    for (i, by) in wanted {
+        let mut m = tiny_skia::Mask::new(w, h)?;
+        polygon_mask(map, ctx, flat, key, Some(&by), &mut paths, failed_source, &mut m)?;
+        out.push((i, m));
+    }
+    Some(out)
+}
+
 /// The mask of every masked or swiped layer (of those `only` names, when given): inside its mask
 /// layer's polygons, where its mask raster's values show it (#3147, `full_res` as rasters are
 /// drawn) and left of the swipe divider. `grown` is how far the picture reaches past the one the
@@ -10892,96 +11059,7 @@ fn layer_masks(
     for (id, by, values, swipe) in wanted {
         // A mask that can't be allocated fails the frame: drawn unmasked, its layer would be whole.
         let mut m = tiny_skia::Mask::new(w, h)?;
-        match by
-            .as_deref()
-            .and_then(|n| map.layers.iter().position(|l| l.name.eq_ignore_ascii_case(n) && l.geometry_type() == GeometryType::Polygon))
-        {
-            Some(mi) => {
-                if let std::collections::hash_map::Entry::Vacant(entry) = paths.entry(mi) {
-                    let mut pb = PathBuilder::new();
-                    // The mask's shapes go straight into the path, without copying them.
-                    let mut add = |g: &Geometry| {
-                        if let Geometry::Polygon(polys) = g {
-                            for r in polys.iter().flatten() {
-                                ctx.ring_path(&mut pb, r, true);
-                            }
-                        }
-                    };
-                    if let Some(source) = map.layers.get(mi).and_then(|l| l.source.as_ref()).and_then(|s| s.chunk_source()) {
-                        // Its features come in the source's own system: in longitude/latitude for
-                        // the globe, as the map draws them on a flat map.
-                        let crs = source.coord_crs();
-                        let to_lonlat = crs.to(rustgis_data::raster::Crs::LonLat).ok();
-                        let held = flat.held(crs).ok();
-                        // On a map drawn in the file's own system, every shape it draws, those
-                        // longitude/latitude can't place too, as the layer's own read takes them.
-                        let whole = (ctx.globe.is_none()
-                            && crs != rustgis_data::raster::Crs::LonLat
-                            && source.reads_own_box()
-                            && held.as_ref().is_some_and(|h| h.is_identity()))
-                        .then(|| {
-                            ViewRead::Request(rustgis_data::source::Request {
-                                extent: None,
-                                limit: usize::MAX,
-                                own: Some((crs, rustgis_data::source::whole_plane())),
-                            })
-                        });
-                        let result = visit_draw(source.as_ref(), whole.as_ref(), Some(&[]), &mut |features| {
-                            for feature in features {
-                                let (_, geometry, _) = feature.into_parts();
-                                if let Some(g) = geometry {
-                                    let g = match (ctx.globe.is_some(), crs == rustgis_data::raster::Crs::LonLat) {
-                                        (true, true) => g,
-                                        (true, false) => match &to_lonlat {
-                                            Some(to) => to.geometry(&g),
-                                            None => continue,
-                                        },
-                                        (false, true) => flat.project(&g),
-                                        (false, false) => match &held {
-                                            Some(held) => held.geometry(&g).0,
-                                            None => continue,
-                                        },
-                                    };
-                                    add(&g);
-                                }
-                            }
-                            Ok(())
-                        });
-                        if let Err(e) = result {
-                            if let Some(s) = map.layers.get_mut(mi).and_then(|l| l.source.as_mut()) {
-                                s.error = Some(e.to_string());
-                            }
-                            *failed_source = map.layers.get(mi).map(|layer| layer.instance_id());
-                            return None;
-                        }
-                        if let Some(source) = map.layers.get_mut(mi).and_then(|l| l.source.as_mut()) {
-                            source.clear_whole_draw_error();
-                        }
-                    } else if let Some(ml) = map.layers.get_mut(mi) {
-                        if ctx.globe.is_some() {
-                            // In longitude/latitude: its copy there when it is held in another system.
-                            if ml.lonlat_in().is_empty() {
-                                ml.dataset.features.rows().filter_map(|f| f.geometry()).for_each(&mut add);
-                            } else {
-                                ml.lonlat_cache().iter().flatten().for_each(&mut add);
-                            }
-                        } else {
-                            ml.projected_in(flat, key).iter().flatten().for_each(&mut add);
-                        }
-                    }
-                    entry.insert(pb.finish());
-                }
-                if let Some(p) = paths.get(&mi).and_then(Option::as_ref) {
-                    m.fill_path(p, FillRule::EvenOdd, true, Transform::identity());
-                }
-            }
-            // No (or no usable) mask layer: everything shows.
-            None => {
-                if let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32) {
-                    m.fill_path(&PathBuilder::from_rect(r), FillRule::Winding, false, Transform::identity());
-                }
-            }
-        }
+        polygon_mask(map, ctx, flat, key, by.as_deref(), &mut paths, failed_source, &mut m)?;
         if let Some(x) = swipe
             && let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, (w as f64 * (grown + x) / (1.0 + 2.0 * grown)) as f32, h as f32)
         {

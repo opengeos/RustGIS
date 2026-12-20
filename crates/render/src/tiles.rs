@@ -1761,6 +1761,41 @@ pub(crate) mod tests {
         assert_eq!(pixel(&mut m), [20, 20, 200, 255]);
     }
 
+    /// A tile layer masked by a polygon layer (#2530) draws only inside its shapes, as a masked
+    /// layer does, the mask layer hidden or not; without a polygon layer of that name, whole.
+    #[test]
+    fn a_masked_tile_layer_draws_only_inside_its_masks_polygons() {
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        // The view's western half, from 10°E (its middle) westward.
+        let mut d = Dataset::new("Area", GeometryType::Polygon, vec![]);
+        let ring =
+            vec![Coord::new(0.0, 40.0), Coord::new(10.0, 40.0), Coord::new(10.0, 60.0), Coord::new(0.0, 60.0), Coord::new(0.0, 40.0)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let area = m.add_dataset(d);
+        m.layer_mut(area).unwrap().visible = false;
+        let at = |m: &mut Map| {
+            let camera = Camera { center: lonlat_to_merc(Coord::new(10.0, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+            let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+            let pm = tiny_skia::Pixmap::decode_png(&crate::render_png(m, &view).unwrap()).unwrap();
+            let rgba = |x, y| pm.pixel(x, y).map(|p| [p.red(), p.green(), p.blue(), p.alpha()]).unwrap();
+            (rgba(40, 50), rgba(160, 50))
+        };
+        let (_, bare) = at(&mut m);
+        assert_ne!(bare, [220, 20, 20, 255]);
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        assert_eq!(at(&mut m), ([220, 20, 20, 255], [220, 20, 20, 255]), "unmasked, whole");
+        m.tiles[0].mask = Some("area".into());
+        assert_eq!(at(&mut m), ([220, 20, 20, 255], bare), "inside the mask and not outside it");
+        m.layer_mut(area).unwrap().visible = true;
+        assert_eq!(at(&mut m).1, bare, "the mask layer shown");
+        m.layer_mut(area).unwrap().visible = false;
+        m.tiles[0].mask = Some("Nowhere".into());
+        assert_eq!(at(&mut m), ([220, 20, 20, 255], [220, 20, 20, 255]), "no such polygon layer: whole");
+    }
+
     #[test]
     fn draws_raster_tiles_and_styles() {
         serve();
