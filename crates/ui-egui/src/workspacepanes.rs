@@ -14,6 +14,9 @@ pub struct WorkspaceState {
     pub task_step: usize,
     /// The steps recorded so far while Record Task is on.
     pub recording: Option<Vec<rustgis_engine::project::TaskStep>>,
+    /// Monotonic generation bumped each time a new recording starts, so background exports from
+    /// an earlier recording never append into a later one (#2643).
+    pub recording_gen: u64,
     /// The recording reached a task's 200 steps (and said so).
     pub recording_full: bool,
     /// The recording said that Undo keeps a recorded step.
@@ -132,7 +135,11 @@ fn heading(ui: &mut Ui, text: &str) {
 fn message(app: &RustGisApp, ui: &mut Ui) {
     if let Some((m, err)) = &app.ws.message {
         let c = if *err { Color32::from_rgb(0xC0, 0x30, 0x30) } else { ui.visuals().weak_text_color() };
-        ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        if *err {
+            crate::diagnosticlog::error_line(ui, m, |text| text.small().color(c));
+        } else {
+            ui.label(egui::RichText::new(m.as_str()).small().color(c));
+        }
     }
 }
 

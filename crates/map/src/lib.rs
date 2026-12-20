@@ -79,6 +79,8 @@ use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
+const RENUMBERED_SELECTION_CLEARED: &str = "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew";
+
 /// The backdrop drawn under every layer. Each is drawn from the built-in world outline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Basemap {
@@ -355,6 +357,10 @@ pub struct Layer {
     /// saved to, and the rows' versions as loaded (desktop only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub postgis: Option<source::PostgisEdit>,
+    /// Server-side PostgreSQL cluster + database identity (`<system_identifier>:<datname>`) observed
+    /// when this layer connected to PostGIS; never saved in project files.
+    #[serde(skip)]
+    pub postgis_server_id: Option<String>,
     /// The GeoPackage table this layer's edits save to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpkg: Option<source::GpkgEdit>,
@@ -651,6 +657,7 @@ impl Layer {
             cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
+            postgis_server_id: _,
         } = self;
         dataset.any_saved_crs(pred) || source.as_ref().is_some_and(|s| s.any_saved_crs(pred))
     }
@@ -925,6 +932,7 @@ impl Layer {
             raster: None,
             source: None,
             postgis: None,
+            postgis_server_id: None,
             gpkg: None,
             synced: None,
             connection: String::new(),
@@ -1142,16 +1150,16 @@ impl Layer {
         }
         let Some(src) = &mut self.source else { return false };
         src.window_fields = Some(self.dataset.fields.len());
-        // The view keeps up to its limit of the features the query keeps (#1456). A table without a
-        // key whose rows the new query numbers anew gives its features other ids: the selection,
-        // by id, would land on other features, so it is let go, with a notice.
+        // The view keeps up to its limit of the features the query keeps (#1456). A table without
+        // a key whose rows the new query numbers anew gives its features other ids: selections
+        // already present are let go here, and selections made or parked while the read is pending
+        // are let go when its non-empty rows install. `SourceLayer` marks `renumber_pending` so
+        // that install also bumps `replacement_revision` atomically with the new rows (#5064).
         let selected = !self.selection.is_empty() || !src.saved_selection.is_empty();
         if src.set_query(self.definition_query.as_deref(), &self.dataset.fields, env) && selected {
             self.selection.clear();
             // Said on each clearing, not once for the opening: each is a new action of the user's.
-            src.say(rustgis_data::loss::Note::plain(
-                "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew",
-            ));
+            src.say(rustgis_data::loss::Note::plain(RENUMBERED_SELECTION_CLEARED));
         }
         // A failed read leaves nothing drawn for it (its error shows in Layers), not the
         // previous view's features.
@@ -1198,13 +1206,26 @@ impl Layer {
         ids
     }
 
-    /// Replaces a streamed layer's features, keeping the selection (by feature id).
+    /// Replaces a streamed layer's features, keeping the selection by feature id, except that a
+    /// non-empty renumbered install drops selections whose ids belong to the old numbering.
     fn install(&mut self, features: Vec<rustgis_data::Feature>) {
         let areas = self.source.as_ref().and_then(|source| source.ready_cache.as_ref()).map(|cache| cache.areas).unwrap_or_default();
-        let mut ids: std::collections::HashSet<u64> =
-            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
-        if let Some(src) = &mut self.source {
-            ids.extend(std::mem::take(&mut src.saved_selection));
+        let renumbered = !features.is_empty() && self.source.as_mut().is_some_and(|src| std::mem::take(&mut src.renumber_pending));
+        let mut ids = std::collections::HashSet::new();
+        if renumbered {
+            let selected = self.selection.iter().any(|row| self.dataset.features.row(*row).is_some());
+            if let Some(src) = &mut self.source {
+                let parked = !src.saved_selection.is_empty();
+                src.saved_selection.clear();
+                if selected || parked {
+                    src.say(rustgis_data::loss::Note::plain(RENUMBERED_SELECTION_CLEARED));
+                }
+            }
+        } else {
+            ids.extend(self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()));
+            if let Some(src) = &mut self.source {
+                ids.extend(std::mem::take(&mut src.saved_selection));
+            }
         }
         let fields = self.dataset.fields.len();
         self.clear_cache();
@@ -1224,6 +1245,9 @@ impl Layer {
             self.dataset.features.rows().enumerate().filter(|(_, f)| ids.contains(&f.id())).map(|(i, _)| i).collect()
         };
         self.touch_geometry();
+        if renumbered {
+            self.touch_replacement();
+        }
         if let Some(cache) = self.source.as_mut().and_then(|s| s.ready_cache.take()) {
             self.projected = cache.projected;
             self.projected_own = cache.own;
@@ -2631,6 +2655,9 @@ impl Layer {
         self.query_mask = Default::default();
         self.legend_classes = Default::default();
         self.touch_geometry();
+        if self.source.as_mut().is_some_and(|s| std::mem::take(&mut s.renumber_pending)) {
+            self.touch_replacement();
+        }
     }
 
     /// After Undo or Redo puts this layer, read in place, back in place of `live` (the same layer
@@ -5338,6 +5365,21 @@ impl Map {
         block: bool,
         env: &rustgis_data::query::Env,
     ) -> bool {
+        self.sync_sources_reaching(view, own, scale, block, env, |_| None)
+    }
+
+    /// [`Map::sync_sources_in`] for a view whose layers draw past it (drop shadows and outer
+    /// glows, #4613): `reach_view` may return a grown `(lonlat, own)` extent for a layer whose
+    /// effect reaches past the view, or `None` to keep `(view, own)` as given.
+    pub fn sync_sources_reaching(
+        &mut self,
+        view: &Extent,
+        own: Option<&Extent>,
+        scale: f64,
+        block: bool,
+        env: &rustgis_data::query::Env,
+        mut reach_view: impl FnMut(&Layer) -> Option<(Extent, Option<Extent>)>,
+    ) -> bool {
         if self.reads_left {
             return false;
         }
@@ -5391,9 +5433,13 @@ impl Map {
         let flat = self.flat();
         // The view in map units with the map's system, for each layer to take once its source is
         // open and says its own system ([`Layer::sync_source_with`]).
-        let own = own.and_then(|o| Self::own_system_of(&flat, &self.projection).map(|system| MapView { flat: &flat, system, view: *o }));
+        let own_sys = Self::own_system_of(&flat, &self.projection);
         for l in self.layers.iter_mut().filter(|l| l.is_streamed() && l.visible && l.in_scale_range(scale) && !held.contains(&l.id)) {
-            pending |= l.sync_source_with(view, own.as_ref(), block, env);
+            let grown = reach_view(l);
+            let l_view = grown.as_ref().map_or(view, |(v, _)| v);
+            let l_own_ext = grown.as_ref().map_or(own.copied(), |(_, o)| *o);
+            let l_own = l_own_ext.and_then(|o| own_sys.map(|system| MapView { flat: &flat, system, view: o }));
+            pending |= l.sync_source_with(l_view, l_own.as_ref(), block, env);
         }
         // A view kept for its frames fits in what its share leaves beside the rows it holds now,
         // hidden or not: a share shrunk by another streamed layer, or a larger view installed,
@@ -6366,6 +6412,7 @@ impl Layer {
             stroke_reads: _,
             replacement_rev: _,
             diagram: _,
+            postgis_server_id: _,
         } = self;
         let mut out = Vec::new();
         let rustgis_data::Dataset {
