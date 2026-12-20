@@ -15,6 +15,9 @@ const LOCATOR64: u32 = 0x0706_4B50;
 /// The most a member's record may hold past its compressed data: its local header, a name and an
 /// extra field of up to 64 KiB each, and a data descriptor.
 const RECORD_EXTRA: u64 = 30 + 2 * 65_535 + 24;
+/// The most members fetched by range for one layer, one request each: past it, the archive is
+/// downloaded whole, as before.
+pub const MAX_PARTS: usize = 64;
 
 fn u16_at(b: &[u8], i: usize) -> Option<u16> {
     Some(u16::from_le_bytes(b.get(i..i.checked_add(2)?)?.try_into().ok()?))
@@ -145,7 +148,7 @@ impl Directory {
     /// The records `want` (Add Data's `"layer"`) needs, in the directory's order, or `None` when
     /// only the whole archive tells ([`choose`]) or its records don't lie where the directory says.
     pub fn pick(&self, want: &str) -> Option<Vec<Part>> {
-        let chosen = choose(self.entries.iter().map(|e| e.name.as_str()), want)?;
+        let chosen = choose(self.entries.iter().map(|e| e.name.as_str()), want).filter(|c| c.len() <= MAX_PARTS)?;
         // A record runs to the next one, or to the directory.
         let mut starts: Vec<u64> = self.entries.iter().map(|e| e.local).chain([self.at]).collect();
         starts.sort_unstable();
@@ -169,7 +172,8 @@ impl Directory {
 /// overviews beside it, which that reader reads or names. Another layer, picked by its name among
 /// the layers the archive gives: the members whose names give that layer (its file name without
 /// the extension, or that name's last word), with every file of theirs that the reader joins
-/// (a Shapefile's `.dbf`, `.prj`, `.cpg`). Not when a member could give layers of other names (a
+/// (a Shapefile's `.dbf`, `.prj`, `.cpg`); only a member the zip reader reads as a layer
+/// (`io::gives_zip_layer`) names one. Not when a member could give layers of other names (a
 /// file of several layers, a city model, a nested zip, vector tiles), nor for `want` naming a
 /// folder or a layer split by geometry (`points`, `lines`, `polygons`).
 pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Vec<usize>> {
@@ -227,7 +231,9 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     if names.iter().any(|n| member(n) && several(n)) {
         return None;
     }
-    // The layer a member gives is named by its file name without the extension.
+    // The layer a member gives is named by its file name without the extension. A member the zip
+    // reader doesn't read as a layer (a picture, a PDF, a raster) names none: asked for, the whole
+    // archive's read says which layers there are, as before.
     let picks = |stem: &str| {
         stem == want
             || stem.rsplit(' ').next() == Some(want.as_str())
@@ -235,7 +241,7 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     };
     let mut stems: Vec<String> = names
         .iter()
-        .filter(|n| member(n))
+        .filter(|n| member(n) && crate::io::gives_zip_layer(n))
         .filter_map(|n| {
             let (path, _) = n.rsplit_once('.')?;
             picks(&leaf(path)).then(|| path.to_string())
@@ -251,7 +257,7 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
 
 /// The records fetched, put together as a zip of their own: each as it came, its directory record
 /// as the archive's (but for where it now starts).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Assembly {
     out: Vec<u8>,
     central: Vec<u8>,
@@ -259,6 +265,17 @@ pub struct Assembly {
 }
 
 impl Assembly {
+    /// Room for `parts` of `directory` and their directory records, held once, as the zip will.
+    pub fn new(directory: &Directory, parts: &[Part]) -> Assembly {
+        let central: usize = parts.iter().filter_map(|p| directory.entries.get(p.entry)).map(|e| e.record.len()).sum();
+        let records = parts.iter().map(|p| usize::try_from(p.len()).unwrap_or(usize::MAX)).fold(0usize, usize::saturating_add);
+        Assembly {
+            out: Vec::with_capacity(records.saturating_add(central).saturating_add(22)),
+            central: Vec::with_capacity(central),
+            count: 0,
+        }
+    }
+
     /// Adds `record`, the octets fetched for `part` of `directory`, once it is the record the
     /// directory says (its local header, its name, room for its data).
     pub fn add(&mut self, directory: &Directory, part: &Part, record: Vec<u8>) -> Result<(), &'static str> {
@@ -279,11 +296,7 @@ impl Assembly {
         let at = u32::try_from(self.out.len()).map_err(|_| "too large for a zip")?;
         let mut central = central.to_vec();
         central.get_mut(42..46).ok_or(wrong)?.copy_from_slice(&at.to_le_bytes());
-        if self.out.is_empty() {
-            self.out = record;
-        } else {
-            self.out.extend_from_slice(&record);
-        }
+        self.out.extend_from_slice(&record);
         self.central.extend_from_slice(&central);
         self.count = self.count.checked_add(1).ok_or("too many members")?;
         Ok(())
@@ -338,6 +351,129 @@ mod tests {
         assert_eq!(chosen(&["a.csv", "b.gdb/a00000001.gdbtable"], "a"), None);
         // A name's last word picks it.
         assert_eq!(chosen(&["Escolas 2023.csv", "x.csv"], "2023"), Some(vec![0]));
+        // A member that isn't read as a layer names none: the whole archive says which there are.
+        assert_eq!(chosen(&["dados.csv", "mapa.tif"], "mapa"), None);
+    }
+
+    /// A member as [`build`] writes it.
+    struct Member {
+        name: String,
+        data: Vec<u8>,
+        /// Sizes and checksum after the data (bit 3), zero in the local header.
+        descriptor: bool,
+        local_extra: u16,
+        comment: u16,
+    }
+
+    fn member(name: &str, data: Vec<u8>) -> Member {
+        Member { name: name.to_string(), data, descriptor: false, local_extra: 0, comment: 0 }
+    }
+
+    /// A zip of stored `members`.
+    fn build(members: &[Member]) -> Vec<u8> {
+        let (mut out, mut central) = (Vec::new(), Vec::new());
+        let le16 = |v: &mut Vec<u8>, n: u16| v.extend_from_slice(&n.to_le_bytes());
+        let le32 = |v: &mut Vec<u8>, n: u32| v.extend_from_slice(&n.to_le_bytes());
+        for m in members {
+            let (crc, len, at) = (crate::zip::crc32(&m.data), m.data.len() as u32, out.len() as u32);
+            let flags = if m.descriptor { 8 } else { 0 };
+            le32(&mut out, LOCAL);
+            le16(&mut out, 20);
+            le16(&mut out, flags);
+            le16(&mut out, 0);
+            le32(&mut out, 0);
+            for v in if m.descriptor { [0, 0, 0] } else { [crc, len, len] } {
+                le32(&mut out, v);
+            }
+            le16(&mut out, m.name.len() as u16);
+            le16(&mut out, m.local_extra);
+            out.extend_from_slice(m.name.as_bytes());
+            out.extend(std::iter::repeat_n(0u8, usize::from(m.local_extra)));
+            out.extend_from_slice(&m.data);
+            if m.descriptor {
+                for v in [0x0807_4B50, crc, len, len] {
+                    le32(&mut out, v);
+                }
+            }
+            le32(&mut central, CENTRAL);
+            le16(&mut central, 20);
+            le16(&mut central, 20);
+            le16(&mut central, flags);
+            le16(&mut central, 0);
+            le32(&mut central, 0);
+            for v in [crc, len, len] {
+                le32(&mut central, v);
+            }
+            le16(&mut central, m.name.len() as u16);
+            le16(&mut central, 0);
+            le16(&mut central, m.comment);
+            central.extend_from_slice(&[0; 8]);
+            le32(&mut central, at);
+            central.extend_from_slice(m.name.as_bytes());
+            central.extend(std::iter::repeat_n(b'c', usize::from(m.comment)));
+        }
+        let (at, size, n) = (out.len() as u32, central.len() as u32, members.len() as u16);
+        out.extend_from_slice(&central);
+        le32(&mut out, END);
+        le32(&mut out, 0);
+        le16(&mut out, n);
+        le16(&mut out, n);
+        le32(&mut out, size);
+        le32(&mut out, at);
+        le16(&mut out, 0);
+        out
+    }
+
+    /// What `want` reads of `archive` by range, as the parts asked for would come, read back.
+    fn by_range(archive: &[u8], want: &str) -> Option<Vec<(String, Vec<u8>)>> {
+        let directory = match after_tail(&archive[archive.len() - TAIL as usize..]) {
+            AfterTail::Directory(d) => d,
+            AfterTail::Fetch { first, last, entries } => {
+                Directory::parse(archive[first as usize..=last as usize].to_vec(), first, entries).unwrap()
+            }
+            other => panic!("{other:?}"),
+        };
+        let parts = directory.pick(want)?;
+        let mut built = Assembly::new(&directory, &parts);
+        for p in &parts {
+            built.add(&directory, p, archive[p.first as usize..=p.last as usize].to_vec()).unwrap();
+        }
+        Some(crate::zip::read(&built.finish().unwrap()).unwrap())
+    }
+
+    fn filler() -> Member {
+        member("filler.bin", vec![7; 70_000])
+    }
+
+    /// A record whose sizes follow its data (bit 3) and whose local extra field isn't the
+    /// directory's is taken whole, descriptor and all.
+    #[test]
+    fn a_record_with_a_data_descriptor_and_its_own_extra_field_reads() {
+        let csv = b"a,b\n1,2\n".to_vec();
+        let t = Member { descriptor: true, local_extra: 8, ..member("t.csv", csv.clone()) };
+        let archive = build(&[filler(), t]);
+        assert_eq!(by_range(&archive, "t"), Some(vec![("t.csv".to_string(), csv)]));
+    }
+
+    /// A directory longer than the last bytes asked for is asked for by its place.
+    #[test]
+    fn a_directory_past_the_tail_is_fetched_by_its_place() {
+        let a = Member { comment: 40_000, ..member("a.csv", b"x\n1\n".to_vec()) };
+        let b = Member { comment: 40_000, ..member("b.csv", b"y\n2\n".to_vec()) };
+        let archive = build(&[a, b]);
+        assert!(matches!(after_tail(&archive[archive.len() - TAIL as usize..]), AfterTail::Fetch { entries: 2, .. }));
+        assert_eq!(by_range(&archive, "b"), Some(vec![("b.csv".to_string(), b"y\n2\n".to_vec())]));
+    }
+
+    /// More members than [`MAX_PARTS`] for one layer: the whole archive, not a request each.
+    #[test]
+    fn more_members_than_the_most_fetched_are_read_whole() {
+        let mut members = vec![filler(), member("x.csv", b"v\n1\n".to_vec())];
+        members.extend((0..MAX_PARTS).map(|i| member(&format!("x.{i}"), vec![1])));
+        let archive = build(&members);
+        assert_eq!(by_range(&archive, "x"), None);
+        members.truncate(MAX_PARTS);
+        assert!(by_range(&build(&members), "x").is_some());
     }
 
     #[test]

@@ -28,7 +28,7 @@ const CRC_TABLE: [u32; 256] = {
     table
 };
 
-fn crc32(data: &[u8]) -> u32 {
+pub(crate) fn crc32(data: &[u8]) -> u32 {
     !crc32_update(u32::MAX, data)
 }
 

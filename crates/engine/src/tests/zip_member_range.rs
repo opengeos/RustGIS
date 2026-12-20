@@ -96,6 +96,12 @@ struct Served {
 }
 
 fn serve(body: Vec<u8>, ranges: bool) -> Served {
+    serve_changing(body, ranges, None)
+}
+
+/// [`serve`], with an ETag that changes after the first `after` answers (none when `None`): a file
+/// replaced between requests.
+fn serve_changing(body: Vec<u8>, ranges: bool, after: Option<usize>) -> Served {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (log, sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
@@ -110,7 +116,12 @@ fn serve(body: Vec<u8>, ranges: bool) -> Served {
             }
             let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
             let range = head.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(|r| r.trim().to_string());
-            log2.lock().unwrap().push(range.clone().unwrap_or_default());
+            let asked = {
+                let mut log = log2.lock().unwrap();
+                log.push(range.clone().unwrap_or_default());
+                log.len()
+            };
+            let etag = after.map(|n| format!("ETag: \"v{}\"\r\n", usize::from(asked > n))).unwrap_or_default();
             let len = body.len();
             let span = range.filter(|_| ranges).and_then(|r| {
                 let (a, b) = r.split_once('-')?;
@@ -126,7 +137,7 @@ fn serve(body: Vec<u8>, ranges: bool) -> Served {
                 None => ("200 OK", &body[..], String::new()),
             };
             let accept = if ranges { "Accept-Ranges: bytes\r\n" } else { "" };
-            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{accept}{extra}Connection: close\r\n\r\n", part.len());
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{accept}{etag}{extra}Connection: close\r\n\r\n", part.len());
             for chunk in part.chunks(16 << 10) {
                 if stream.write_all(chunk).is_err() {
                     break;
@@ -215,4 +226,39 @@ fn a_server_without_ranges_still_gives_the_member_from_the_whole_archive() {
     let e = s.run("layer.addUrl", &json!({"url": format!("{}/t.zip", ranged.base), "layer": "nada"})).unwrap_err();
     assert!(e.contains("no layer 'nada'") && e.contains("escolas"), "{e}");
     assert!(ranged.ranges.lock().unwrap().iter().any(String::is_empty), "{:?}", ranged.ranges.lock().unwrap());
+}
+
+/// The whole archive, once, and nothing by range after its last bytes: for a layer of more members
+/// than are fetched by range one at a time, and for a file whose ETag changed between answers.
+#[test]
+fn many_members_or_a_changed_file_are_read_from_one_whole_download() {
+    let rows = b"lon,lat\n-43,-20\n".to_vec();
+    let mut entries: Vec<(String, Vec<u8>)> = vec![("x.csv".into(), rows), ("filler.bin".into(), noise(100_000))];
+    entries.extend((0..70).map(|i| (format!("x.{i}"), vec![1u8])));
+    let named: Vec<(&str, &[u8], bool)> = entries.iter().map(|(n, b)| (n.as_str(), b.as_slice(), false)).collect();
+    let many = zip(&named);
+    let whole_once = |served: &Served| {
+        let asked = served.ranges.lock().unwrap().clone();
+        assert_eq!(asked.iter().filter(|r| r.is_empty()).count(), 1, "{asked:?}");
+        asked.len()
+    };
+    let served = serve(many, true);
+    let mut s = world();
+    let r = s.run("layer.addUrl", &json!({"url": format!("{}/t.zip", served.base), "layer": "x"})).unwrap();
+    assert_eq!(features(&s, &r["layer"]), 1, "{r}");
+    assert_eq!(whole_once(&served), 2);
+
+    // The ETag the archive's last bytes came with isn't the member's: the file changed.
+    let changed = serve_changing(archive(), true, Some(1));
+    let url = format!("{}/t.zip", changed.base);
+    let r = s.run("layer.addUrl", &json!({"url": url, "layer": "escolas"})).unwrap();
+    assert_eq!(features(&s, &r["layer"]), 2_000, "{r}");
+    whole_once(&changed);
+    // The app's download, from a server whose file changes the same way.
+    let changed = serve_changing(archive(), true, Some(1));
+    let (tx, rx) = std::sync::mpsc::channel();
+    let url = format!("{}/t.zip", changed.base);
+    crate::cmd::layer::download_data_picking(&url, false, Some("escolas"), 1 << 30, Box::new(move |r| drop(tx.send(r))));
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap(), archive());
+    whole_once(&changed);
 }
