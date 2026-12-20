@@ -1,0 +1,410 @@
+//! Signing in to Google Earth Engine (#3368), so its REST API can be read with the user's own
+//! Earth Engine access.
+//!
+//! The sign-in is OAuth 2.0 authorization code with PKCE (S256) in the system browser, as
+//! [`arcgis_auth`](crate::arcgis_auth) does for ArcGIS, against Google's endpoints: the user
+//! signs in on Google's own page, so RustGIS never sees a password. It uses the user's own OAuth
+//! client, a Desktop app client of their Google Cloud project, as an ArcGIS Enterprise portal
+//! registers its own app: a Desktop client's loopback redirect ([`redirect_uri`],
+//! `http://127.0.0.1:7291/` by default) needs no registration. The one scope asked for is
+//! [`SCOPE`], read-only: RustGIS doesn't write assets, and a wider scope would only widen what a
+//! leaked token can do.
+//!
+//! One session is kept at a time: the Cloud project Earth Engine requests name, and its tokens.
+//! It lives in memory for the session: never in a project, a connection or the settings. The
+//! access token is renewed with the refresh token before it expires, and a sign-out revokes the
+//! refresh token at Google.
+//!
+//! The requests and answers are built and read here (sans I/O); the callback server, the renewal
+//! and the revocation are desktop only.
+
+use std::sync::Mutex;
+
+use serde_json::Value;
+
+use crate::arcgis_auth::{Grant, Revocation, form, valid_token};
+
+/// Google's sign-in page.
+pub const AUTHORIZE: &str = "https://accounts.google.com/o/oauth2/v2/auth";
+/// Google's token endpoint: the code exchange and the renewals.
+pub const TOKEN: &str = "https://oauth2.googleapis.com/token";
+/// Google's revocation endpoint.
+pub const REVOKE: &str = "https://oauth2.googleapis.com/revoke";
+/// Read-only access to Earth Engine: maps, pixels and features, never writes.
+pub const SCOPE: &str = "https://www.googleapis.com/auth/earthengine.readonly";
+/// The callback server's port, unless another is given (ArcGIS's is 7290).
+pub const PORT: u16 = 7291;
+/// The callback's path.
+pub const CALLBACK: &str = "/";
+/// An access token is renewed this long before it expires (seconds).
+const REFRESH_MARGIN: i64 = 60;
+/// After Google couldn't be reached for a renewal, how long until it is tried again (seconds).
+const RETRY_RENEWAL: i64 = 30;
+/// An access token's lifetime when Google's answer doesn't give one (seconds).
+const DEFAULT_LIFETIME: i64 = 3600;
+
+/// The redirect address of a sign-in whose callback server listens on `port`.
+pub fn redirect_uri(port: u16) -> String {
+    format!("http://127.0.0.1:{port}{CALLBACK}")
+}
+
+/// Whether `id` is a Google Cloud project ID: 6 to 30 lowercase letters, digits and hyphens,
+/// starting with a letter and not ending with a hyphen.
+pub fn valid_project(id: &str) -> bool {
+    (6..=30).contains(&id.len())
+        && id.starts_with(|c: char| c.is_ascii_lowercase())
+        && !id.ends_with('-')
+        && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+/// Whether `id` is an OAuth client ID as Google gives them (ending in `.apps.googleusercontent.com`).
+pub fn valid_client_id(id: &str) -> bool {
+    id.len() <= 200
+        && id
+            .strip_suffix(".apps.googleusercontent.com")
+            .is_some_and(|head| !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+}
+
+/// Google's sign-in page for a Desktop client, asking for [`SCOPE`] only.
+pub fn authorize_url(client_id: &str, redirect_uri: &str, challenge: &str, state: &str) -> String {
+    let query = form(&[
+        ("client_id", client_id),
+        ("redirect_uri", redirect_uri),
+        ("response_type", "code"),
+        ("scope", SCOPE),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        ("state", state),
+    ]);
+    format!("{AUTHORIZE}?{query}")
+}
+
+/// The form exchanging the browser's code for tokens.
+pub fn exchange_body(client_id: &str, code: &str, redirect_uri: &str, verifier: &str) -> String {
+    form(&[
+        ("grant_type", "authorization_code"),
+        ("client_id", client_id),
+        ("code", code),
+        ("redirect_uri", redirect_uri),
+        ("code_verifier", verifier),
+    ])
+}
+
+/// The form renewing an access token.
+pub fn refresh_body(client_id: &str, refresh_token: &str) -> String {
+    form(&[("grant_type", "refresh_token"), ("client_id", client_id), ("refresh_token", refresh_token)])
+}
+
+/// Reads Google's token answer. A refusal is `{"error": "…", "error_description": "…"}`, often
+/// with HTTP 400. A grant that leaves out [`SCOPE`] (the user unticked it on Google's page) is
+/// refused: no Earth Engine request would work with it.
+pub fn parse_grant(body: &[u8], now: i64) -> Result<Grant, String> {
+    let v: Value = serde_json::from_slice(body).map_err(|_| "Google's token answer isn't JSON".to_string())?;
+    if let Some(e) = v.get("error") {
+        let code = e.as_str().unwrap_or("error");
+        let why = match v.get("error_description").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
+            Some(d) => format!("{code} ({d})"),
+            None => code.to_string(),
+        };
+        return Err(format!("Google refused the sign-in: {}", why.chars().take(300).collect::<String>()));
+    }
+    let token = v.get("access_token").and_then(Value::as_str).filter(|t| valid_token(t)).ok_or("Google gave no access token")?;
+    if let Some(granted) = v.get("scope").and_then(Value::as_str)
+        && !granted.split(' ').any(|s| s == SCOPE)
+    {
+        return Err("Google didn't grant access to Earth Engine: sign in again and allow it on Google's page".into());
+    }
+    let refresh = v.get("refresh_token").and_then(Value::as_str).filter(|t| valid_token(t)).map(str::to_string);
+    let lifetime = v.get("expires_in").and_then(Value::as_i64).filter(|s| *s > 0).unwrap_or(DEFAULT_LIFETIME).min(366 * 86_400);
+    Ok(Grant { access_token: token.to_string(), refresh_token: refresh, expires_at: now.saturating_add(lifetime), username: String::new() })
+}
+
+struct Session {
+    project: String,
+    client_id: String,
+    access_token: String,
+    /// Unix seconds.
+    expires_at: i64,
+    refresh_token: Option<String>,
+    /// Unix seconds before which a renewal isn't tried again (after Google couldn't be reached).
+    retry_at: i64,
+}
+
+fn session() -> std::sync::MutexGuard<'static, Option<Session>> {
+    static S: Mutex<Option<Session>> = Mutex::new(None);
+    S.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn now_secs() -> i64 {
+    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+/// What may be shown about the session: never its tokens.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Info {
+    /// The Cloud project Earth Engine requests name.
+    pub project: String,
+    /// When the access token expires (Unix seconds).
+    pub expires_at: i64,
+    /// Whether it renews itself.
+    pub renews: bool,
+}
+
+/// Keeps a sign-in for `project` for the session, replacing the one kept before. The one replaced
+/// isn't revoked: Google revokes an account's whole grant to a client, so revoking it could end the
+/// new sign-in too.
+pub fn sign_in(project: &str, client_id: &str, grant: Grant) {
+    *session() = Some(Session {
+        project: project.to_string(),
+        client_id: client_id.to_string(),
+        access_token: grant.access_token,
+        expires_at: grant.expires_at,
+        refresh_token: grant.refresh_token,
+        retry_at: 0,
+    });
+}
+
+/// The session kept, if any.
+pub fn signed_in() -> Option<Info> {
+    session().as_ref().map(|s| Info { project: s.project.clone(), expires_at: s.expires_at, renews: s.refresh_token.is_some() })
+}
+
+/// The `Authorization` header's value for an Earth Engine request, while the access token hasn't
+/// expired.
+pub fn authorization() -> Option<String> {
+    let now = now_secs();
+    session().as_ref().filter(|s| s.expires_at > now).map(|s| format!("Bearer {}", s.access_token))
+}
+
+/// A renewal to send: the token request renewing the session.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Renewal {
+    /// The token endpoint, and the form to POST to it.
+    pub endpoint: String,
+    pub body: String,
+    refresh: String,
+}
+
+/// The renewal the session needs: it has a refresh token, its access token is about to expire,
+/// and Google wasn't just found unreachable.
+pub fn renewal_due() -> Option<Renewal> {
+    let now = now_secs();
+    let guard = session();
+    let s = guard.as_ref()?;
+    let refresh = s.refresh_token.as_ref()?;
+    (s.expires_at - now <= REFRESH_MARGIN && now >= s.retry_at).then(|| Renewal {
+        endpoint: TOKEN.to_string(),
+        body: refresh_body(&s.client_id, refresh),
+        refresh: refresh.clone(),
+    })
+}
+
+/// Lands a renewal's answer: a new access token is kept; a refusal ends the session; Google not
+/// reached (`Err`), or an answer that isn't a JSON object (a proxy's error page), keeps it and
+/// holds off renewing for a while. Nothing changes for a session signed out or replaced since.
+pub fn renewal_done(r: &Renewal, answer: Result<&[u8], String>) {
+    let mut guard = session();
+    let Some(s) = guard.as_mut().filter(|s| s.refresh_token.as_deref() == Some(r.refresh.as_str())) else { return };
+    let answer = answer.and_then(|body| {
+        if serde_json::from_slice::<Value>(body).is_ok_and(|v| v.is_object()) {
+            Ok(body)
+        } else {
+            Err("Google's answer isn't JSON".to_string())
+        }
+    });
+    match answer.map(|body| parse_grant(body, now_secs())) {
+        Ok(Ok(grant)) => {
+            s.access_token = grant.access_token;
+            s.expires_at = grant.expires_at;
+            if grant.refresh_token.is_some() {
+                s.refresh_token = grant.refresh_token;
+            }
+        }
+        Ok(Err(e)) => {
+            log::warn!("{}: the Earth Engine sign-in ended: {e}", s.project);
+            *guard = None;
+        }
+        Err(e) => {
+            log::warn!("{}: couldn't renew the Earth Engine sign-in: {e}", s.project);
+            s.retry_at = now_secs() + RETRY_RENEWAL;
+        }
+    }
+}
+
+/// The revocation of a grant: its refresh token, or its access token when it has none (Google
+/// revokes the refresh token with its access token).
+fn revocation(access_token: &str, refresh_token: Option<&str>) -> Revocation {
+    Revocation { endpoint: REVOKE.to_string(), body: form(&[("token", refresh_token.unwrap_or(access_token))]) }
+}
+
+/// Forgets the session. Returns the revocation to send, or `None` when none was kept.
+pub fn sign_out() -> Option<Revocation> {
+    session().take().map(|s| revocation(&s.access_token, s.refresh_token.as_deref()))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The desktop and the command line: the callback server, renewing and revoking.
+
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::*;
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    use super::Info;
+    use crate::arcgis_auth::{Callback, bind, post_form, random_token, revoke_all, serve_callback};
+
+    /// The sign-in under way, or how the last one ended.
+    #[derive(Clone, Debug, Default, PartialEq, Eq)]
+    pub enum Progress {
+        #[default]
+        Idle,
+        /// Waiting for the browser to come back from Google's page.
+        Pending {
+            project: String,
+        },
+        Done(Info),
+        Failed(String),
+    }
+
+    struct Flow {
+        progress: Progress,
+        cancel: Option<Arc<AtomicBool>>,
+    }
+
+    fn flow() -> std::sync::MutexGuard<'static, Flow> {
+        static F: Mutex<Flow> = Mutex::new(Flow { progress: Progress::Idle, cancel: None });
+        F.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The sign-in under way, or how the last one ended.
+    pub fn progress() -> Progress {
+        flow().progress.clone()
+    }
+
+    /// Stops a sign-in under way.
+    pub fn cancel_sign_in() {
+        let mut f = flow();
+        if let Some(c) = f.cancel.take() {
+            c.store(true, Ordering::SeqCst);
+        }
+        if matches!(f.progress, Progress::Pending { .. }) {
+            f.progress = Progress::Failed("the sign-in was cancelled".into());
+        }
+    }
+
+    struct Pending {
+        project: String,
+        client_id: String,
+        redirect: String,
+        verifier: String,
+        state: String,
+    }
+
+    /// Starts signing in to Earth Engine for `project` with a Desktop OAuth client's
+    /// `client_id`: binds the callback server on `port` and gives Google's sign-in page to open
+    /// in the browser. The session is kept when the browser comes back ([`progress`] tells); the
+    /// wait runs on its own thread.
+    pub fn start_sign_in(project: &str, client_id: &str, port: u16) -> Result<String, String> {
+        if !super::valid_project(project) {
+            return Err(format!("{project:?} isn't a Google Cloud project ID"));
+        }
+        if !super::valid_client_id(client_id) {
+            return Err(format!("{client_id:?} isn't a Google OAuth client ID"));
+        }
+        cancel_sign_in();
+        let redirect = super::redirect_uri(port);
+        let listener = bind(port)?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let verifier = random_token()?;
+        let state = random_token()?;
+        let url = super::authorize_url(client_id, &redirect, &crate::arcgis_auth::pkce_challenge(&verifier), &state);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut f = flow();
+            f.progress = Progress::Pending { project: project.to_string() };
+            f.cancel = Some(cancel.clone());
+        }
+        let pending = Pending { project: project.to_string(), client_id: client_id.to_string(), redirect, verifier, state };
+        let spawned = std::thread::Builder::new().name("rustgis-ee-sign-in".into()).spawn(move || {
+            let result = serve(&listener, &cancel, &pending);
+            let mut f = flow();
+            // A newer sign-in replaced this one: its outcome isn't this one's to tell.
+            if !cancel.load(Ordering::SeqCst) {
+                f.progress = match result {
+                    Ok(info) => Progress::Done(info),
+                    Err(e) => Progress::Failed(e),
+                };
+                f.cancel = None;
+            }
+        });
+        if let Err(e) = spawned {
+            let why = format!("the system refused a thread to wait for the sign-in on ({e})");
+            let mut f = flow();
+            f.progress = Progress::Failed(why.clone());
+            f.cancel = None;
+            return Err(why);
+        }
+        Ok(url)
+    }
+
+    fn serve(listener: &TcpListener, cancel: &AtomicBool, p: &Pending) -> Result<Info, String> {
+        let callback = Callback { path: super::CALLBACK, state: &p.state, who: "Google" };
+        serve_callback(
+            listener,
+            cancel,
+            &callback,
+            |code| finish(p, code, cancel),
+            |info| format!("RustGIS is signed in to Earth Engine for the project {}. You can close this tab.", info.project),
+        )
+    }
+
+    /// Exchanges the code and keeps the session; a sign-in cancelled meanwhile revokes its grant.
+    fn finish(p: &Pending, code: &str, cancel: &AtomicBool) -> Result<Info, String> {
+        let body = post_form(super::TOKEN, &super::exchange_body(&p.client_id, code, &p.redirect, &p.verifier))?;
+        let grant = super::parse_grant(&body, super::now_secs())?;
+        if cancel.load(Ordering::SeqCst) {
+            let revocation = super::revocation(&grant.access_token, grant.refresh_token.as_deref());
+            // No thread to send it on: sent here, on the sign-in's own thread, so the grant
+            // RustGIS doesn't keep isn't left live without a word.
+            if let Err(unsent) = revoke_all(vec![revocation])
+                && unsent.iter().any(|r| post_form(&r.endpoint, &r.body).is_err())
+            {
+                return Err("the sign-in was cancelled, but Google couldn't be reached to revoke its token: it may stay valid there until it expires".into());
+            }
+            return Err("the sign-in was cancelled".into());
+        }
+        super::sign_in(&p.project, &p.client_id, grant);
+        super::signed_in().ok_or_else(|| "the sign-in wasn't kept".into())
+    }
+
+    /// Like [`authorization`](super::authorization), renewing the access token first when it is
+    /// about to expire. A refused renewal ends the session; Google not reached keeps it.
+    pub fn authorization_fresh() -> Option<String> {
+        authorization_fresh_using(post_form)
+    }
+
+    fn renewing() -> &'static Mutex<()> {
+        static RENEWING: Mutex<()> = Mutex::new(());
+        &RENEWING
+    }
+
+    /// [`authorization_fresh`], its token request sent by `post` (a test's token endpoint).
+    pub(super) fn authorization_fresh_using(post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
+        if super::renewal_due().is_some() {
+            // One renewal at a time: the others wait for it, then find the token fresh.
+            let _one = renewing().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(r) = super::renewal_due() {
+                let answer = post(&r.endpoint, &r.body);
+                super::renewal_done(&r, answer.as_deref().map_err(String::clone));
+            }
+        }
+        super::authorization()
+    }
+}
+
+#[cfg(test)]
+mod tests;
