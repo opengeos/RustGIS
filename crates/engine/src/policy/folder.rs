@@ -1,5 +1,5 @@
 //! The assistant's Project folder access (#3568): which file commands stay inside the saved
-//! project's folder. Everything not shown to stay inside asks, so each rule here fails closed: an
+//! project's folder, or a folder granted in its place. Everything not shown to stay inside asks, so each rule here fails closed: an
 //! unlisted command, format or parameter, a path that can't be resolved, a link.
 
 use super::{
@@ -50,10 +50,55 @@ fn file_command(id: &str) -> Option<(Use, &'static [&'static str])> {
     })
 }
 
+/// A folder given for Project folder access in place of the saved project's folder, as
+/// `rustgis-cli mcp --folder` gives one: the same rules, rooted there, whatever project is open.
+#[derive(Clone, Debug)]
+pub struct GrantedFolder {
+    /// As given: paths may name it so (on Windows, the real one starts `\\?\`), and it is looked
+    /// up again at each check.
+    given: PathBuf,
+    /// Where it led when it was granted. A link on the way that later leads elsewhere ends the
+    /// grant rather than moving it.
+    real: PathBuf,
+}
+
+impl GrantedFolder {
+    /// Checks `folder`: a full path to a folder that exists, below the home folder or beside it.
+    /// Links in its path are followed now, once.
+    pub fn new(folder: &Path) -> Result<Self, String> {
+        if !folder.is_absolute() {
+            return Err("give the folder's full path".into());
+        }
+        let real = match folder.canonicalize() {
+            Ok(real) => real,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err("that folder doesn't exist".into()),
+            Err(e) => return Err(format!("that folder can't be read ({e})")),
+        };
+        if !real.is_dir() {
+            return Err("that is a file, not a folder".into());
+        }
+        let home = std::env::home_dir().and_then(|home| home.canonicalize().ok());
+        if too_broad(&real, home.as_deref()) {
+            return Err("that is the home folder, one above it or a filesystem's root; choose a folder inside it".into());
+        }
+        Ok(Self { given: folder.to_path_buf(), real })
+    }
+
+    /// The folder it leads to.
+    pub fn real(&self) -> &Path {
+        &self.real
+    }
+}
+
 impl Session {
-    /// The folder of the saved project's file, resolved through links: where the assistant's
-    /// Project folder access works.
+    /// Where the assistant's Project folder access works: the granted folder
+    /// ([`Self::grant_assistant_folder`]), else the folder of the saved project's file, resolved
+    /// through links.
     pub fn assistant_project_folder(&self) -> Result<PathBuf, NoProjectFolder> {
+        if let Some(granted) = &self.policy.folder {
+            // Gone, or a link on the way now leads elsewhere: no folder, so files ask.
+            return granted.given.canonicalize().ok().filter(|real| *real == granted.real).ok_or(NoProjectFolder::Unsaved);
+        }
         let folder = self
             .path
             .as_deref()
@@ -66,6 +111,21 @@ impl Session {
             return Err(NoProjectFolder::TooBroad);
         }
         Ok(folder)
+    }
+
+    /// Makes Project folder access work in `folder` for the rest of the session, whatever
+    /// project is opened or saved: the project's own folder no longer counts.
+    pub fn grant_assistant_folder(&mut self, folder: GrantedFolder) {
+        self.policy.folder = Some(folder);
+    }
+
+    /// The folder as paths may spell it besides its real path: the granted one as given, else the
+    /// saved project's as saved.
+    fn spelled_project_folder(&self) -> Option<&Path> {
+        match &self.policy.folder {
+            Some(granted) => Some(&granted.given),
+            None => self.path.as_deref().and_then(Path::parent),
+        }
     }
 }
 
@@ -83,7 +143,7 @@ pub(super) fn stays_inside(s: &Session, node: &Node, folder: &Path) -> bool {
     }
     // Use the owner's binding, including inputs an export reopens.
     let Some(bound) = &node.file_places else { return false };
-    let Some(saved_folder) = s.path.as_deref().and_then(Path::parent) else { return false };
+    let Some(saved_folder) = s.spelled_project_folder() else { return false };
     let Op::Command(spec) = &node.op else { return false };
     let Some((how, extensions)) = file_command(spec.id) else { return false };
     let Some(params) = node.params.as_object() else { return false };
