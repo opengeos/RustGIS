@@ -1761,7 +1761,13 @@ fn point_offset(
 /// (one past it, infinite too, at `most`); one cut, or not a number (drawn at none), is said.
 fn held_offset(v: f64, most: f32, layer: &str, report: &mut Report) -> f32 {
     if v.is_nan() {
-        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedMarkOffset, "markers' offsets that aren't numbers, drawn at none");
+        // (Text that isn't a number, or infinite offsets both ways, whose sum isn't one.)
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            LossCode::ApproximatedMarkOffset,
+            "markers' offsets that aren't numbers, or infinite both ways so their sum isn't one, drawn at none",
+        );
         return 0.0;
     }
     let kept = v.clamp(-f64::from(most), f64::from(most)) as f32;
@@ -1783,7 +1789,7 @@ fn offset_number(v: &str, layer: &str, report: &mut Report) -> f64 {
     if v.is_empty() {
         return 0.0;
     }
-    // (An infinite one is held at the farthest, as one past it.)
+    // An infinite one is kept, for `held_offset` to hold at the farthest, as one past it.
     v.parse::<f64>().ok().filter(|v| !v.is_nan()).unwrap_or_else(|| held_offset(f64::NAN, 0.0, layer, report).into())
 }
 

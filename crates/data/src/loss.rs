@@ -626,7 +626,7 @@ loss_codes! {
     ApproximatedMarkOffset => (
         "approximated.mark-offset",
         Approximated,
-        "Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number drawn at none.",
+        "Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number, or offsets infinite both ways whose sum isn't a number, drawn at none.",
         "Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.",
     ),
     ApproximatedResolution => (

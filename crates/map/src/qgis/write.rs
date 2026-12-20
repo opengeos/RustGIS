@@ -331,7 +331,8 @@ fn draws(g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer
         // A point's marks are drawn in place of its marker.
         GeometryType::Point if !strokes.is_empty() => strokes.iter().any(|st| mark_draws(s, st)),
         GeometryType::Point => point_draws(s),
-        GeometryType::Polyline => s.draws(g) || !strokes.is_empty(),
+        // A line's strokes take its symbol's stroke's place; one that shows draws.
+        GeometryType::Polyline if !strokes.is_empty() => strokes.iter().any(|st| line_stroke_draws(s, st)),
         GeometryType::Polygon if fills.is_empty() => s.draws(g),
         // Stacked fills take the symbol's fill's place (No Fill's one transparent fill shows
         // nothing); its outline stays.
@@ -344,6 +345,25 @@ fn draws(g: GeometryType, s: &Symbol, strokes: &[LineStroke], fills: &[FillLayer
 /// marker of no size at.
 fn point_draws(s: &Symbol) -> bool {
     Symbol { size: s.size.max(MIN_MARKER_SIZE), ..*s }.draws(GeometryType::Point)
+}
+
+/// Whether a line's stroke `st` (of symbol `s`) puts ink down, as RustGIS draws it: an arrow (a
+/// fill or an outline that shows) and marks (an image; a hash of some width and colour; a marker
+/// in a colour or with an outline that shows) instead of a line, else a line of some width in a
+/// colour that shows. (An image that doesn't decode, or a blank character, counts as ink.)
+fn line_stroke_draws(s: &Symbol, st: &LineStroke) -> bool {
+    let (c, w) = st.resolve(s);
+    let w = if w.is_nan() { 0.0 } else { w };
+    let arrow = st.arrow.is_some_and(|a| c.a() > 0 || a.outline.is_some_and(|o| o.a() > 0 && w > 0.0));
+    let marks = st.markers.is_some_and(|m| match m.mark {
+        LineMark::Marker(Marker::Picture(p)) if !p.is_default() => true,
+        LineMark::Hash => w > 0.0 && c.a() > 0,
+        LineMark::Marker(_) => c.a() > 0 || m.outline.is_some_and(|o| o.a() > 0 && w > 0.0),
+    });
+    if st.arrow.is_some() || st.markers.is_some() {
+        return arrow || marks;
+    }
+    w > 0.0 && c.a() > 0
 }
 
 /// Whether a point's mark `st` (of symbol `s`) puts ink down, as `point_marks` draws it: its

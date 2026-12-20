@@ -687,7 +687,7 @@ fn a_marker_lines_offset_past_the_farthest_is_said() {
         let mut back = layer(GeometryType::Polyline);
         style.apply(&mut back);
         let said = |start: &str| report.notes.iter().any(|n| n.text.starts_with(start) && n.loss == Some(LossCode::ApproximatedMarkOffset));
-        let (cut, not_number) = (said("markers' offsets past"), said("markers' offsets that aren't numbers"));
+        let (cut, not_number) = (said("markers' offsets past"), said("markers' offsets that aren't numbers, or infinite both ways"));
         let across: Vec<f32> = back.line_strokes.iter().map(|st| st.offset).collect();
         let along: Vec<f32> = back.line_strokes.iter().filter_map(|st| st.markers.map(|m| m.offset_along)).collect();
         (cut, across, along, not_number)
@@ -776,6 +776,52 @@ fn the_rest_switched_off_is_written_when_it_draws() {
     let (back, _) = round_trip(&l);
     let Renderer::Unique { other: o, .. } = &back.renderer else { panic!("{:?}", back.renderer) };
     assert!(!o.draws(GeometryType::Point), "{o:?}");
+}
+
+/// A line class switched off is written switched off where its strokes show nothing: they take
+/// its symbol's stroke's place.
+#[test]
+fn a_line_class_off_draws_by_its_strokes() {
+    let mut l = layer(GeometryType::Polyline);
+    let clear = Symbol { stroke: Rgba::TRANSPARENT, ..Symbol::default_for(GeometryType::Polyline, 0) };
+    let shown = Symbol { stroke: Rgba::rgb(200, 0, 0), ..clear };
+    let unique = |a: Symbol, strokes: Vec<LineStroke>| Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), a)],
+        other: shown,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: [("a".to_string(), strokes)].into(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: ["a".to_string()].into(),
+        other_off: false,
+    };
+    let render = |l: &crate::Layer| {
+        let text = write_style(l).unwrap().text;
+        text.split("<category value=\"a\"")
+            .nth(1)
+            .and_then(|t| t.split("render=\"").nth(1))
+            .map(|t| t.starts_with("true"))
+            .unwrap_or_default()
+    };
+    let stroke = |c: Rgba| LineStroke { color: Some(c), width: Some(2.0), ..LineStroke::default() };
+    // A clear stroke over a shown symbol's: nothing shows.
+    l.renderer = unique(shown, vec![stroke(Rgba::TRANSPARENT)]);
+    assert!(!render(&l));
+    l.renderer = unique(clear, vec![stroke(Rgba::rgb(0, 0, 200))]);
+    assert!(render(&l));
+    // An arrow of a clear fill with an outline that shows, and one with marks that show.
+    let arrow = |outline: Option<Rgba>| crate::symbology::LineArrow { outline, ..crate::symbology::LineArrow::default() };
+    let clear_stroke = stroke(Rgba::TRANSPARENT);
+    l.renderer = unique(clear, vec![LineStroke { arrow: Some(arrow(Some(Rgba::rgb(0, 0, 0)))), ..clear_stroke }]);
+    assert!(render(&l));
+    l.renderer = unique(clear, vec![LineStroke { arrow: Some(arrow(None)), ..clear_stroke }]);
+    assert!(!render(&l));
 }
 
 /// Every style of the corpus, read and written, writes the same again when read back: what the
