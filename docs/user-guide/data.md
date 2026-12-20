@@ -2427,7 +2427,7 @@ itself, and so does another Symbology type. To put tones back on a relief with a
 color left out or `null` is its default, and a new object replaces the whole. Left out, the layer's tones
 are kept. A relief preset keeps them, and applied to a layer with a color ramp, which a preset leaves as
 it is, the tones are left out and that is said (`dropped.relief-color`). A file that sets tones beside a ramp or a light color is
-repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given to a toned relief takes the tones off, and tones given to a relief with a ramp take the ramp off; both are said as `dropped.relief-color`. A project that sets tones needs
+repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given with `"tones": null` to a toned relief takes the tones off, `layer.ramp` and another Symbology type do so without it, and tones given to a relief with a ramp take the ramp off; each is said as `dropped.relief-color`. A project that sets tones needs
 `shaded-relief-tones`. The Shaded Relief panel has no buttons for them yet.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
