@@ -390,16 +390,13 @@ fn mark_draws(s: &Symbol, st: &LineStroke) -> bool {
     }
 }
 
-/// A field named in a renderer's `attr`: quoted, as QGIS reads a name with spaces. One with a
-/// double quote in it can't be named so, and is said.
+/// A field named in a renderer's `attr`: quoted, as QGIS reads a name with spaces, a double
+/// quote in it doubled (as QGIS 4.4.0 reads `"a""b"` as the field `a"b`).
 fn quoted_field(field: &str, said: &mut Said) -> String {
-    if field.contains('"') {
-        said.approximated(format!("its classes by the field {field}, whose name QGIS can't read with its double quote"));
-    }
     if field.chars().any(|c| !xml_char(c)) {
         said.approximated("its classes by a field whose name holds characters XML can't hold, written without them");
     }
-    format!("\"{field}\"")
+    format!("\"{}\"", field.replace('"', "\"\""))
 }
 
 /// One symbol layer: its QGIS class, its pass (symbol level) and settings, and a symbol inside it.

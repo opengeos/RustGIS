@@ -66,12 +66,13 @@ pub(super) fn renderers(out: &mut String, layer: &Layer, g: GeometryType, said: 
     if let Some(d) = aggregation.and_then(|a| a.displacement.as_ref()) {
         return wrapped(out, layer, g, "pointDisplacement", &displacement_attrs(d), &centre_symbol(d), &effect, said, most);
     }
-    if layer.inverts() {
+    // (Only as a map draws them: not for a layer read in place, which a map draws apart.)
+    if layer.inverts() && layer.inverted_apart_on(false, false).is_none() {
         // QGIS's "Merge polygons before rendering": RustGIS's fill outside merged polygons.
-        let attrs = format!(" preprocessing=\"{}\"", u8::from(layer.merges()));
+        let attrs = format!(" preprocessing=\"{}\"", u8::from(layer.merges() && layer.merged_apart_on(false).is_none()));
         return wrapped(out, layer, g, "invertedPolygonRenderer", &attrs, "", &effect, said, most);
     }
-    if layer.merges() {
+    if layer.merges() && layer.merged_apart_on(false).is_none() {
         return wrapped(out, layer, g, "mergedFeatureRenderer", "", "", &effect, said, most);
     }
     renderer(out, layer, g, said, most, 0, &effect)
@@ -104,10 +105,10 @@ fn wrapped(
 /// Says Merge features or Fill outside set on a layer that draws its features apart, which a
 /// renderer written around its own would merge (QGIS has no such setting kept undrawn).
 fn merged_notes(layer: &Layer, said: &mut Said) {
-    if let Some(why) = layer.inverted_apart_on(false, false).filter(|_| !layer.inverts()) {
+    if let Some(why) = layer.inverted_apart_on(false, false) {
         said.dropped(format!("its Fill outside polygons, kept but not drawn ({why}), which a QGIS style can't keep undrawn"));
     }
-    if let Some(why) = layer.merged_apart() {
+    if let Some(why) = layer.merged_apart_on(false) {
         said.dropped(format!("its Merge features, kept but not drawn ({why}), which a QGIS style can't keep undrawn"));
     }
 }
@@ -326,17 +327,17 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
     let at = |k: usize| k as f64 / HEAT_STOPS as f64;
     // As RustGIS draws a density `t` (Import QGIS Style takes the fade back off).
     let drawn = |t: f64| crate::effects::heat_colour(&h.ramp, t);
-    // A custom ramp's own stops are written too, where it may turn between the samples: its
-    // colours just below and just past each one, both where it jumps.
+    // Where the ramp turns between the samples (a custom ramp's own stops, a qualitative ramp's
+    // edges between swatches), written too: its colours just below and just past, both where it
+    // jumps.
     let mut places: Vec<(f64, crate::Rgba)> = (1..HEAT_STOPS).map(|k| (at(k), drawn(at(k)))).collect();
     // (As many as Import QGIS Style takes back with room to unfade: past them, sampled only.)
     let room = crate::color::MAX_RAMP_STOPS - 2 - crate::qgis::renderer::UNFADED_STEPS;
-    if let crate::Ramp::Custom(c) = &h.ramp {
+    let turns = h.ramp.turns();
+    if !turns.is_empty() {
         let mut left = 0;
         // Each place once: a jump's two stops share one.
-        let mut own_places: Vec<f64> = c.stops().iter().map(|(t, _)| *t).filter(|t| *t > 0.0 && *t < 1.0).collect();
-        own_places.dedup();
-        for t in own_places {
+        for t in turns {
             // (At a stop placed twice, a jump, the ramp gives the first colour: its second just past.)
             let (below, there) = (drawn(t - 1e-9), drawn(t + 1e-9));
             // One on a sample (as a ramp read back holds them) adds nothing but a jump.
@@ -347,14 +348,21 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
             // writes the same again.
             let t = f64::from(t as f32);
             let own = if below == there { vec![(t, there)] } else { vec![(t, below), (t, there)] };
-            if places.len() + own.len() > room {
+            // A jump on a sample takes its place (the sample is one of its two colours).
+            let on_sample = below != there && places.iter().any(|(p, _)| (p - t).abs() < 1e-6);
+            if places.len() + own.len() - usize::from(on_sample) > room {
                 left += 1;
                 continue;
+            }
+            if on_sample {
+                places.retain(|(p, _)| (p - t).abs() >= 1e-6);
             }
             places.extend(own);
         }
         if left > 0 {
-            said.approximated(format!("{left} of its heat map colour ramp's stops, drawn as its colours sampled a fortieth apart"));
+            said.approximated(format!(
+                "{left} of the places where its heat map colour ramp turns, drawn as its colours sampled a fortieth apart"
+            ));
         }
     }
     // (In order; a jump's two colours keep theirs.)
@@ -410,21 +418,20 @@ fn heat_weight(layer: &Layer, w: &str, said: &mut Said) -> String {
         }
         return bare;
     }
-    // QGIS's counting, as Import QGIS Style writes it: QGIS counts the weight inside so.
-    if let Some(inner) = counted(w, "1") {
-        return inner.to_string();
-    }
-    // Counted as RustGIS counts it already (as written here).
-    if counted(w, "0").is_some() {
-        return w.to_string();
-    }
-    if crate::qgis::to_sql(w).as_deref() != Some(w) {
+    // QGIS's counting, as Import QGIS Style writes it (QGIS counts the weight inside so), or
+    // RustGIS's (as written here): what it wraps is read as any other weight.
+    let (inner, written) = match (counted(w, "1"), counted(w, "0")) {
+        (Some(inner), _) => (inner, inner.to_string()),
+        (None, Some(inner)) => (inner, w.to_string()),
+        (None, None) => (w, format!("coalesce(to_real({w}), 0)")),
+    };
+    if crate::qgis::to_sql(inner).as_deref() != Some(inner) {
         said.approximated(format!(
             "its heat map weight `{}`, written as RustGIS has it, which QGIS may read otherwise",
-            crate::qgis::quoted_expression(w)
+            crate::qgis::quoted_expression(inner)
         ));
     }
-    format!("coalesce(to_real({w}), 0)")
+    written
 }
 
 /// The weight `inner` of `w` when `w` is `coalesce(to_real(inner), or)` as a whole (not one

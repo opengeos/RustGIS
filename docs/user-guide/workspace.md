@@ -751,15 +751,16 @@ polygon renderers (both: "Merge polygons before rendering"); point clusters and 
 as QGIS's renderers of them, with the cluster's circle and number, filled with the points' own
 colour (`@cluster_color`) where it has no fill of its own, and the displacement's placement, ring
 and centre symbol; a heat map as QGIS's heat map renderer, its ramp faded in over the lowest fifth
-as RustGIS draws it (QGIS paints a ramp's first colour over the whole view) and its weight counting
-nothing where it gives no number, as RustGIS counts it; and an extrusion as QGIS's 2.5D renderer,
-its height in the layer's units (with its fixed height for rows whose field holds no number, and for
-every row where the layer no longer has the field), the walls in the roof's colour, lit where
-RustGIS lights them, with QGIS's shadow for a cast shadow, raised straight up the map. Graduated
-Colors' first and last classes are written open, as RustGIS draws a value below the first bound or
-above the last in those classes. Sizes are written in millimetres, which QGIS takes at 96 pixels to
-the inch as RustGIS's points are, and scales divided by 0.945. What the style can't hold yet
-(labels, diagrams, sizes, colours and angles by field or expression, masks, points' hash marks,
+as RustGIS draws it (QGIS paints a ramp's first colour over the whole view), with the places it
+turns (a custom ramp's own stops, the edges between a qualitative ramp's swatches), and its weight
+counting nothing where it gives no number, as RustGIS counts it; and an extrusion as QGIS's 2.5D
+renderer, its height in the layer's units (with its fixed height for rows whose field holds no
+number, and for every row where the layer no longer has the field), the walls in the roof's colour,
+lit where RustGIS lights them, with QGIS's shadow for a cast shadow, raised straight up the map.
+Graduated Colors' first and last classes are written open, as RustGIS draws a value below the first
+bound or above the last in those classes. Sizes are written in millimetres, which QGIS takes at 96
+pixels to the inch as RustGIS's points are, and scales divided by 0.945. What the style can't hold
+yet (labels, diagrams, sizes, colours and angles by field or expression, masks, points' hash marks,
 lines of markers and arrows), QGIS has no setting for (bins, display filters, draw priority,
 definition queries and time windows, Merge features or Fill outside kept but not drawn, an
 extrusion's base and walls facing away) or a 2.5D renderer can't draw (an extrusion of a layer with

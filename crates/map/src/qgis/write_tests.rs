@@ -1114,6 +1114,42 @@ fn a_heat_map_reads_back_as_written() {
     assert!(text.contains(&format!("{at};0,0,0,0;rgb;ccw:{at};255,0,0,255;rgb;ccw")), "{text}");
     let (back, _) = round_trip(&l);
     assert!(write_style(&back).unwrap().text.contains(&format!("{at};0,0,0,0;rgb;ccw:{at};255,0,0,255;rgb;ccw")));
+    // A qualitative ramp keeps the edges between its swatches: each density in its nearest
+    // swatch's colour, also between the samples.
+    for ramp in [crate::Ramp::Harbour, crate::Ramp::from_name("Paired").unwrap()] {
+        l.aggregation = heat(HeatMap { ramp: ramp.clone(), ..HeatMap::default() });
+        let (back, _) = round_trip(&l);
+        let h = back.aggregation.as_ref().and_then(|a| a.heat.as_ref()).expect("a heat map");
+        assert!(!ramp.turns().is_empty());
+        for edge in ramp.turns() {
+            for t in [edge - 0.004, edge + 0.004] {
+                let (want, got) = (crate::effects::heat_colour(&ramp, t), crate::effects::heat_colour(&h.ramp, t));
+                let off = [want.r().abs_diff(got.r()), want.g().abs_diff(got.g()), want.b().abs_diff(got.b()), want.a().abs_diff(got.a())];
+                assert!(off.iter().all(|d| *d <= 3), "{t}: {want:?} {got:?}");
+            }
+        }
+    }
+    // More edges than the style has room for: those left out said, counted.
+    let swatches: Vec<_> = (0..200u32).map(|k| (None, Rgba::rgb((k % 2 * 255) as u8, 0, (k % 3 * 100) as u8))).collect();
+    let many = crate::color::CustomRamp::new("q", crate::color::RampKind::Qualitative, swatches).unwrap();
+    l.aggregation = heat(HeatMap { ramp: crate::Ramp::Custom(Box::new(many)), ..HeatMap::default() });
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    assert!(
+        said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport)
+            && t.ends_with("of the places where its heat map colour ramp turns, drawn as its colours sampled a fortieth apart")
+            && t.split(' ').next().and_then(|n| n.parse::<usize>().ok()).is_some_and(|n| n > 0 && n < 199)),
+        "{said:?}"
+    );
+    // A weight QGIS counts its own way (as Import QGIS Style writes it) that reads otherwise in
+    // QGIS (the drawing's scale) is said as any other.
+    l.aggregation = heat(HeatMap { weight: Some("coalesce(to_real(if(@map_scale < 10000, 1, 2)), 1)".into()), ..HeatMap::default() });
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    assert!(
+        said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("which QGIS may read otherwise")),
+        "{said:?}"
+    );
 }
 
 #[test]
@@ -1164,6 +1200,50 @@ fn merged_and_inverted_read_back_as_written() {
         assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.starts_with(start)), "{start}: {said:?}");
     }
     assert!(!written.text.contains("invertedPolygonRenderer") && !written.text.contains("mergedFeatureRenderer"));
+    // Read in place, a map draws them apart too: left out, said.
+    let mut l = layer(GeometryType::Polygon);
+    (l.merged, l.inverted) = (true, true);
+    l.source = Some(Default::default());
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    for start in ["its Fill outside polygons, kept but not drawn", "its Merge features, kept but not drawn"] {
+        assert!(
+            said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.starts_with(start) && t.contains("read in place")),
+            "{start}: {said:?}"
+        );
+    }
+    assert!(!written.text.contains("invertedPolygonRenderer") && !written.text.contains("mergedFeatureRenderer"));
+}
+
+/// A class field whose name holds a double quote: written doubled, as QGIS reads it, and read
+/// back as the field.
+#[test]
+fn a_class_field_with_a_double_quote_reads_back() {
+    let mut l = layer(GeometryType::Point);
+    let a = Symbol { fill: Rgba::rgb(200, 10, 10), stroke: Rgba::rgb(0, 0, 0), stroke_width: 1.5, size: 9.0, marker: Marker::Square };
+    l.renderer = Renderer::Unique {
+        field: "roof\"height".into(),
+        classes: vec![("a".into(), a)],
+        other: a,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: false,
+    };
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    assert!(written.text.contains("attr=\"&quot;roof&quot;&quot;height&quot;\""), "{}", written.text);
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    let Renderer::Unique { field, expression, .. } = &back.renderer else { panic!("{:?}", back.renderer) };
+    assert_eq!((field.as_str(), expression), ("roof\"height", &None));
 }
 
 /// An extrusion written as QGIS's 2.5D renderer: its height by a field times its factor in the
