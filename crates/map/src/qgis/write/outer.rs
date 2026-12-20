@@ -336,12 +336,14 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
     let turns = h.ramp.turns();
     if !turns.is_empty() {
         let mut left = 0;
+        // Apart from the samples: a jump takes a sample's place, never another turn's.
+        let mut turned: Vec<(f64, crate::Rgba)> = Vec::new();
         // Each place once: a jump's two stops share one.
         for t in turns {
             // (At a stop placed twice, a jump, the ramp gives the first colour: its second just past.)
             let (below, there) = (drawn(t - 1e-9), drawn(t + 1e-9));
             // One on a sample (as a ramp read back holds them) adds nothing but a jump.
-            if below == there && places.iter().any(|(p, c)| (p - t).abs() < 1e-6 && *c == there) {
+            if below == there && places.iter().chain(&turned).any(|(p, c)| (p - t).abs() < 1e-6 && *c == there) {
                 continue;
             }
             // Placed as Import QGIS Style reads a stop's place back (single precision), so it
@@ -350,15 +352,16 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
             let own = if below == there { vec![(t, there)] } else { vec![(t, below), (t, there)] };
             // A jump on a sample takes its place (the sample is one of its two colours).
             let on_sample = below != there && places.iter().any(|(p, _)| (p - t).abs() < 1e-6);
-            if places.len() + own.len() - usize::from(on_sample) > room {
+            if places.len() + turned.len() + own.len() - usize::from(on_sample) > room {
                 left += 1;
                 continue;
             }
             if on_sample {
                 places.retain(|(p, _)| (p - t).abs() >= 1e-6);
             }
-            places.extend(own);
+            turned.extend(own);
         }
+        places.extend(turned);
         if left > 0 {
             said.approximated(format!(
                 "{left} of the places where its heat map colour ramp turns, drawn as its colours sampled a fortieth apart"

@@ -1129,6 +1129,34 @@ fn a_heat_map_reads_back_as_written() {
             }
         }
     }
+    // Two jumps closer than a millionth (apart in single precision): both kept.
+    let blue = Rgba::rgb(0, 0, 255);
+    let red = Rgba::rgb(255, 0, 0);
+    let second_jump = f64::from(0.2100005_f32);
+    let ramp = crate::color::CustomRamp::new(
+        "j",
+        crate::color::RampKind::Sequential,
+        vec![
+            (Some(0.0), blue),
+            (Some(0.21), blue),
+            (Some(0.21), red),
+            (Some(second_jump), red),
+            (Some(second_jump), blue),
+            (Some(1.0), blue),
+        ],
+    )
+    .unwrap();
+    let ramp = crate::Ramp::Custom(Box::new(ramp));
+    l.aggregation = heat(HeatMap { ramp: ramp.clone(), ..HeatMap::default() });
+    let (back, _) = round_trip(&l);
+    let h = back.aggregation.as_ref().and_then(|a| a.heat.as_ref()).expect("a heat map");
+    // Blue on either side, red between the two jumps.
+    for t in [0.205, 0.2100002, 0.215] {
+        let (want, got) = (crate::effects::heat_colour(&ramp, t), crate::effects::heat_colour(&h.ramp, t));
+        let off = [want.r().abs_diff(got.r()), want.g().abs_diff(got.g()), want.b().abs_diff(got.b()), want.a().abs_diff(got.a())];
+        assert!(off.iter().all(|d| *d <= 3), "{t}: {want:?} {got:?}");
+    }
+    assert_eq!(crate::effects::heat_colour(&h.ramp, 0.2100002).r(), 255);
     // More edges than the style has room for: those left out said, counted.
     let swatches: Vec<_> = (0..200u32).map(|k| (None, Rgba::rgb((k % 2 * 255) as u8, 0, (k % 3 * 100) as u8))).collect();
     let many = crate::color::CustomRamp::new("q", crate::color::RampKind::Qualitative, swatches).unwrap();
@@ -1272,6 +1300,7 @@ fn an_extrusion_reads_back_as_written() {
         assert!(written.text.contains("styleCategories=\"Symbology|Rendering|CustomProperties\""), "{}", written.text);
         // Drawn in the order QGIS's 2.5D renderer sorts its features by (farthest first).
         assert!(written.text.contains("type=\"25dRenderer\"") && written.text.contains("enableorderby=\"1\""), "{}", written.text);
+        assert!(written.text.contains("<orderByClause asc=\"0\" nullsFirst=\"1\">distance("), "{}", written.text);
         let (back, _) = round_trip(&l);
         let b = back.extrusion.clone().expect("an extrusion");
         assert_eq!((&b.field, b.lighting, b.shadows), (&x.field, x.lighting, x.shadows), "{}", written.text);
