@@ -324,8 +324,10 @@ impl Session {
         {
             asked_now.push((number, asked));
         }
-        if !self.last_url_requests.contains(&number) {
-            self.last_url_requests.push(number);
+        if let Some(tracked) = self.last_url_requests.as_mut()
+            && !tracked.contains(&number)
+        {
+            tracked.push(number);
         }
         self.request_only = true;
         Ok(json!({"pending":true,"url":p.get("url").and_then(Value::as_str).map(crate::sources::redact)}))
@@ -389,10 +391,15 @@ impl Session {
             .find(|r| self.is_live_queued_url_request(r) && r.params.get("request").and_then(Value::as_u64) == Some(number))
             .map(|r| r.key)
     }
-    /// Returns and clears the request numbers created or joined by [`Self::request_url`] since
-    /// the last call.
-    pub fn take_last_url_requests(&mut self) -> Vec<u64> {
-        std::mem::take(&mut self.last_url_requests)
+    /// Begins collecting request numbers created or joined by [`Self::request_url`], returning any
+    /// outer tracking buffer to pass back into [`Self::take_last_url_requests`] when done (#5123).
+    pub fn track_url_requests(&mut self) -> Option<Vec<u64>> {
+        self.last_url_requests.replace(Vec::new())
+    }
+    /// Stops the current tracking scope, restores `previous`, and returns the request numbers
+    /// created or joined since the matching [`Self::track_url_requests`] call.
+    pub fn take_last_url_requests(&mut self, previous: Option<Vec<u64>>) -> Vec<u64> {
+        std::mem::replace(&mut self.last_url_requests, previous).unwrap_or_default()
     }
     /// Whether any live, deliverable queued URL request satisfies `predicate` (for example, a
     /// recordable bbox `layer.addUrl` queued earlier in the same UI frame before the frame loop
@@ -608,5 +615,39 @@ mod tests {
         let view = json!({"url": "https://x.org/a.tif", "bbox": "view", "cellSize": null});
         assert!(asked_window(&view, &json!({"bbox": "view"})), "a null cell size is none given");
         assert!(!asked_window(&json!({"url": "https://x.org/a.tif"}), &json!({})), "no box asked");
+    }
+
+    /// Callers that do not opt into `track_url_requests()` must not accumulate request numbers in
+    /// `Session::last_url_requests`, while opt-in tracking captures created and joined requests
+    /// without duplicates and restores outer tracking on completion (#5123).
+    #[test]
+    fn url_request_tracking_is_opt_in_and_clears_on_take() {
+        let mut s = crate::Session::new(crate::Project::default());
+        let first = json!({"url": "https://example.invalid/a.fgb", "bbox": [1.0, 2.0, 3.0, 4.0]});
+        let second = json!({"url": "https://example.invalid/b.fgb", "bbox": [5.0, 6.0, 7.0, 8.0]});
+
+        // Untracked calls leave `last_url_requests` as `None`.
+        s.request_url(&first).unwrap();
+        assert!(s.last_url_requests.is_none());
+        assert!(s.take_last_url_requests(None).is_empty());
+
+        // Opt-in tracking records both newly created and joined requests once, and restores `None`.
+        let outer = s.track_url_requests();
+        assert!(outer.is_none());
+        s.request_url(&first).unwrap(); // joins existing `first`
+        s.request_url(&second).unwrap(); // creates `second`
+        s.request_url(&second).unwrap(); // joins `second` (deduped)
+        let inner = s.track_url_requests();
+        assert_eq!(inner.as_ref().map(Vec::len), Some(2));
+        s.request_url(&first).unwrap();
+        assert_eq!(s.take_last_url_requests(inner).len(), 1);
+        let tracked = s.take_last_url_requests(outer);
+        assert_eq!(tracked.len(), 2);
+        assert!(s.last_url_requests.is_none());
+
+        // Subsequent untracked calls retain nothing.
+        let third = json!({"url": "https://example.invalid/c.fgb", "bbox": [9.0, 10.0, 11.0, 12.0]});
+        s.request_url(&third).unwrap();
+        assert!(s.last_url_requests.is_none());
     }
 }
