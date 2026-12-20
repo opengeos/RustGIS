@@ -6529,7 +6529,8 @@ fn render_frame_attempt(
     // Each tile layer's place, worked out once a frame.
     let tile_slots = map.tile_slots();
     // Tile layers shown only inside a polygon layer's shapes (#2530).
-    let tile_masks = tile_masks(map, &ctx, w, h, &flat, &key, failed_source)?;
+    let mut mask_paths = MaskPaths::new();
+    let tile_masks = tile_masks(map, &ctx, w, h, &flat, &key, &mut mask_paths, failed_source)?;
     macro_rules! draw_tiles {
         ($over:expr) => {{
             let over: Option<u32> = $over;
@@ -6676,7 +6677,7 @@ fn render_frame_attempt(
     let n_layers = map.layers.len();
     // Masks: layers shown only inside another layer's polygons or where a raster's values say,
     // or left of the swipe divider.
-    let masks = layer_masks(map, &ctx, w, h, &flat, &key, scale, 0.0, full_res_rasters, failed_source, None)?;
+    let masks = layer_masks_in(map, &ctx, w, h, &flat, &key, scale, 0.0, full_res_rasters, failed_source, None, &mut mask_paths)?;
     // The lines point labels are turned square to (#2263), on the screen.
     // Of those held in another system, the ids, noted read once a label is squared to them.
     let mut square_held = std::collections::HashMap::new();
@@ -10889,6 +10890,10 @@ pub(crate) fn blend_mode(b: rustgis_map::effects::Blend) -> tiny_skia::BlendMode
     }
 }
 
+/// The path of each polygon mask layer's shapes on a frame's picture, by its place in the map's
+/// layers: read once a frame, for every layer and tile layer it masks.
+type MaskPaths = std::collections::HashMap<usize, Option<tiny_skia::Path>>;
+
 /// Fills `m` where the shapes of `by`, a polygon layer's name, cover the picture (the first
 /// polygon layer of that name, as `layer.mask` finds it), the whole picture when there is none:
 /// a layer's mask or a tile layer's (#2530). The shapes' path is kept in `paths`, by the mask
@@ -10900,7 +10905,7 @@ fn polygon_mask(
     flat: &rustgis_map::projection::Flat,
     key: &str,
     by: Option<&str>,
-    paths: &mut std::collections::HashMap<usize, Option<tiny_skia::Path>>,
+    paths: &mut MaskPaths,
     failed_source: &mut Option<u64>,
     m: &mut tiny_skia::Mask,
 ) -> Option<()> {
@@ -11005,6 +11010,7 @@ fn tile_masks(
     h: u32,
     flat: &rustgis_map::projection::Flat,
     key: &str,
+    paths: &mut MaskPaths,
     failed_source: &mut Option<u64>,
 ) -> Option<Vec<(usize, tiny_skia::Mask)>> {
     let wanted: Vec<(usize, String)> = map
@@ -11015,10 +11021,9 @@ fn tile_masks(
         .filter_map(|(i, t)| Some((i, t.mask.clone()?)))
         .collect();
     let mut out = Vec::with_capacity(wanted.len());
-    let mut paths = std::collections::HashMap::new();
     for (i, by) in wanted {
         let mut m = tiny_skia::Mask::new(w, h)?;
-        polygon_mask(map, ctx, flat, key, Some(&by), &mut paths, failed_source, &mut m)?;
+        polygon_mask(map, ctx, flat, key, Some(&by), paths, failed_source, &mut m)?;
         out.push((i, m));
     }
     Some(out)
@@ -11044,6 +11049,25 @@ fn layer_masks(
     failed_source: &mut Option<u64>,
     only: Option<&[u32]>,
 ) -> Option<Vec<(u32, tiny_skia::Mask)>> {
+    let mut paths = MaskPaths::new();
+    layer_masks_in(map, ctx, w, h, flat, key, scale, grown, full_res, failed_source, only, &mut paths)
+}
+
+/// [`layer_masks`], with the mask layers' paths read so far this frame (a tile layer's mask's).
+fn layer_masks_in(
+    map: &mut Map,
+    ctx: &Ctx,
+    w: u32,
+    h: u32,
+    flat: &rustgis_map::projection::Flat,
+    key: &str,
+    scale: f64,
+    grown: f64,
+    full_res: bool,
+    failed_source: &mut Option<u64>,
+    only: Option<&[u32]>,
+    paths: &mut MaskPaths,
+) -> Option<Vec<(u32, tiny_skia::Mask)>> {
     type Wanted = (u32, Option<String>, Option<rustgis_map::effects::ValueMask>, Option<f64>);
     let wanted: Vec<Wanted> = map
         .layers
@@ -11055,11 +11079,10 @@ fn layer_masks(
         })
         .collect();
     let mut out = Vec::new();
-    let mut paths = std::collections::HashMap::new();
     for (id, by, values, swipe) in wanted {
         // A mask that can't be allocated fails the frame: drawn unmasked, its layer would be whole.
         let mut m = tiny_skia::Mask::new(w, h)?;
-        polygon_mask(map, ctx, flat, key, by.as_deref(), &mut paths, failed_source, &mut m)?;
+        polygon_mask(map, ctx, flat, key, by.as_deref(), paths, failed_source, &mut m)?;
         if let Some(x) = swipe
             && let Some(r) = tiny_skia::Rect::from_xywh(0.0, 0.0, (w as f64 * (grown + x) / (1.0 + 2.0 * grown)) as f32, h as f32)
         {

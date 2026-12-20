@@ -13746,6 +13746,32 @@ fn a_tile_layer_takes_a_polygon_layer_as_its_mask() {
     assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
 }
 
+/// Removing the polygon layer a tile layer is masked by (#2530) takes the mask off, so the tile
+/// layer draws whole as it is shown and saved, and says so once; undo brings both back. Removing
+/// a layer no tile layer is masked by says nothing of tile layers.
+#[test]
+fn removing_a_tile_layers_mask_layer_takes_its_mask_off_and_says_so() {
+    let mut s = world();
+    let drought = json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true});
+    s.run("map.addTiles", &drought).unwrap();
+    let said = |s: &mut Session, command: &str, params: Value| {
+        let mark = s.notice_mark();
+        s.run(command, &params).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("tile layer(s)")).collect::<Vec<_>>()
+    };
+    assert_eq!(said(&mut s, "layer.remove", json!({"layer": "Cities"})), Vec::<String>::new(), "no tile layer masked by it");
+    s.run("map.setTiles", &json!({"name": "Drought", "mask": "Countries"})).unwrap();
+    assert_eq!(
+        said(&mut s, "layer.remove", json!({"layer": "Countries"})),
+        ["1 tile layer(s) were masked by the removed layer 'Countries': their mask is taken off, so they draw whole"]
+    );
+    assert_eq!(s.map().tiles[0].mask, None);
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.map().layer_by_name("Countries").is_some());
+    assert_eq!(s.map().tiles[0].mask.as_deref(), Some("Countries"));
+}
+
 fn offline_field_session(layers: &[&str], empty: bool) -> Session {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
     use rustgis_geom::Coord;
