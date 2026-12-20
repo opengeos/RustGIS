@@ -2376,6 +2376,12 @@ pub struct RustGisApp {
     seen_project: Option<std::path::PathBuf>,
 }
 
+/// Says how many features Calculate Geometry wrote, as it ran here or once it lands (#4568).
+fn geometry_said(app: &mut RustGisApp, landed: Landed) {
+    let Landed::Ran(Ok(v)) = landed else { return };
+    app.session.notify(i18n::fmt("Calculated {rows} features", &[("rows", &v["rows"].to_string())]), false);
+}
+
 /// Says what `source.syncState` found, once its check lands: whether the layer and its file are
 /// in step, and which parts of the file changed. A check that failed was said already.
 #[cfg(not(target_arch = "wasm32"))]
@@ -5001,6 +5007,21 @@ impl RustGisApp {
         if id.starts_with(rustgis_engine::plugins::PREFIX) {
             return self.ask_plugin(id, params).map(|()| Value::Null);
         }
+        // Calculate Geometry's work grows with the features: on a thread of its own on the desktop,
+        // with progress and Cancel; its count said once it lands, or at once where it runs here (#4568).
+        if id == "edit.calculateGeometry" {
+            // While a project opens, the run below refuses it at once, as before, so the dialog keeps
+            // what was entered.
+            #[cfg(not(target_arch = "wasm32"))]
+            if self.reads_off_frame && !readjob::opening(self) {
+                let mut params = params;
+                i18n::logical_params(&mut params);
+                return readjob::run_then(self, "edit.calculateGeometry", params, Some(geometry_said));
+            }
+            let result = self.run(id, params);
+            geometry_said(self, Landed::Ran(result.clone()));
+            return result;
+        }
         if id == "raster.imageGrid" {
             #[cfg(not(target_arch = "wasm32"))]
             if self.reads_off_frame {
@@ -5219,7 +5240,7 @@ impl RustGisApp {
             // adding a service's layer or importing a QGIS project changes the project the open
             // replaces: refused.
             if readjob::opening(self) {
-                if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase") {
+                if matches!(id, "layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addDatabase" | "layer.addPhotos") {
                     return readjob::hold_for_open(self, id, params);
                 }
                 // Before the routes below start them (an export, a queued read or table edit, a
@@ -5237,13 +5258,23 @@ impl RustGisApp {
             if id == "service.layers" {
                 return readjob::run(self, "service.layers", params);
             }
+            // An ArcGIS package is unpacked and its datasets listed off the frame (#4650), as the
+            // layer picker lists it on a thread of its own.
+            if id == "info.fileLayers" && rustgis_engine::cmd::layer::lists_package_ahead(&params) {
+                return readjob::run(self, "info.fileLayers", params);
+            }
             if id == "service.add" {
                 return readjob::run(self, "service.add", params);
             }
             if id == "layer.repairSource" {
                 return readjob::run(self, "layer.repairSource", params);
             }
-            // A PostGIS database is connected to and its tables probed off the frame.
+            // Geotagged photos are listed, hashed, parsed and thumbnailed off the frame.
+            if id == "layer.addPhotos" {
+                return readjob::run(self, "layer.addPhotos", params);
+            }
+            // A PostGIS database is connected to and its tables probed off the frame, and a DuckDB
+            // file's tables converted there (#4605).
             if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
                 return readjob::run(self, "layer.addDatabase", params);
             }
@@ -5267,6 +5298,11 @@ impl RustGisApp {
                 && let Some((command, _)) = rustgis_engine::cmd::edit::table_edit_in_background(id)
             {
                 return readjob::run(self, command, params);
+            }
+            // Calculate Geometry asked by the Assistant or an attached agent: on a thread of its own
+            // as well (#4568). Its reply is theirs; only the user's run says the count, as before.
+            if id == "edit.calculateGeometry" {
+                return readjob::run(self, "edit.calculateGeometry", params);
             }
             // The topology check's work grows with the layers: on a thread of its own (#1291).
             if id == "topology.validate" {
@@ -5444,7 +5480,9 @@ impl RustGisApp {
         let coord = |key| params.get(key).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         if let (false, Some(lon), Some(lat)) = (info.is_null(), coord("lon"), coord("lat")) {
             let map = self.session.project.active_map;
-            self.map.popup = Some(mapview::Popup::new(info.clone(), rustgis_engine::geom::Coord::new(lon, lat), map, self.session.opened));
+            let mut popup = mapview::Popup::new(info.clone(), rustgis_engine::geom::Coord::new(lon, lat), map, self.session.opened);
+            popup.capture_layers(self.session.map());
+            self.map.popup = Some(popup);
             mapview::start_pixel_read(self, ahead);
         } else {
             self.map.popup = None;
@@ -5865,10 +5903,46 @@ impl RustGisApp {
         }
     }
 
+    /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
+    /// Keep aligned with the skip rules in [`Self::record_step`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn records_command(&self, id: &str, params: &Value) -> bool {
+        if id.starts_with("ui.")
+            || id.starts_with("task.")
+            || id.starts_with("project.")
+            || matches!(
+                id,
+                "edit.undo"
+                    | "edit.redo"
+                    | "layer.select"
+                    | "edit.applyShapeConversion"
+                    | "layer.pasteSymbology"
+                    | "layer.paste"
+                    | "layer.addDownload"
+            )
+        {
+            return false;
+        }
+        if !self.session.registry.get(id).is_some_and(|c| c.mutates || id == "share.exportTable") {
+            return false;
+        }
+        if self.ui.landing_summary && matches!(id, "cube.trend" | "cube.reduce") {
+            return false;
+        }
+        if matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()) {
+            return false;
+        }
+        let private_filter = id == "layer.addUrl" && params.get("where").is_some_and(rustgis_engine::sources::private_filter);
+        if private_filter || rustgis_engine::sources::holds_secret(params) {
+            return false;
+        }
+        serde_json::to_vec(params).map_or(0, |b| b.len()) <= MAX_STEP_BYTES
+    }
+
     /// Record Task: adds a command that changed the project or exported a table as a step. Not
     /// panes and dialogs (`ui.*`), tasks themselves, or what only moves the view. A colour, outline
     /// or transparency set again on the same layer (dragged in its picker) updates the step it just
-    /// made.
+    /// made. Keep the skip rules aligned with `records_command` (desktop Stop Recording guard).
     /// `active` is the active layer's name from [`Self::layer_acted_on`], read before it ran.
     fn record_step(&mut self, id: &str, params: &Value, active: Option<(String, bool)>) {
         if self.ws.recording.is_none() {
@@ -7626,7 +7700,8 @@ impl RustGisApp {
             "ui.taskRecord" => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.ws.recording.is_some()
-                    && let Some(tool) = crate::exportjob::recorded_running_name(self)
+                    && let Some(tool) =
+                        crate::exportjob::recorded_running_name(self).or_else(|| crate::readjob::recorded_running_name(self))
                 {
                     return Err(crate::i18n::fmt(
                         "{tool} is still running: wait for it, or cancel it, before stopping recording.",
@@ -7636,6 +7711,7 @@ impl RustGisApp {
                 match self.ws.recording.take() {
                     None => {
                         self.ws.recording = Some(Vec::new());
+                        self.ws.recording_gen = self.ws.recording_gen.wrapping_add(1);
                         self.ws.recording_full = false;
                         self.ws.recording_undo_said = false;
                         self.ws.recording_shared_said.clear();

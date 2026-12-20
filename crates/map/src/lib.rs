@@ -482,6 +482,10 @@ pub struct Layer {
     /// Bumped whenever geometry changes so caches rebuild.
     #[serde(default)]
     pub geometry_rev: u64,
+    /// Per-layer counter bumped by [`Layer::clear_cache`] so downstream render caches invalidate
+    /// entries for this layer without affecting other layers or temporary copies.
+    #[serde(skip)]
+    cache_gen: u64,
     /// Its fill and outline levels read with other than saved, to be said where it was read
     /// ([`fills::de_level`]); none for a layer not read from a file.
     #[serde(skip)]
@@ -648,6 +652,7 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
             postgis_server_id: _,
@@ -953,6 +958,7 @@ impl Layer {
             row_boxes: Default::default(),
             drawn: DrawnBy::default(),
             geometry_rev: 0,
+            cache_gen: 0,
             levels_unread: LevelsUnread::default(),
             stroke_reads: StrokeReads::default(),
             view_memory: Default::default(),
@@ -1142,9 +1148,11 @@ impl Layer {
         }
         let Some(src) = &mut self.source else { return false };
         src.window_fields = Some(self.dataset.fields.len());
-        // The view keeps up to its limit of the features the query keeps (#1456). A table without a
-        // key whose rows the new query numbers anew gives its features other ids: the selection,
-        // by id, would land on other features, so it is let go, with a notice.
+        // The view keeps up to its limit of the features the query keeps (#1456). A table without
+        // a key whose rows the new query numbers anew gives its features other ids: the selection,
+        // by id, would land on other features, so it is let go, with a notice; `SourceLayer` also
+        // marks `renumber_pending` so `install` bumps `replacement_revision` atomically with the
+        // new rows (#5064).
         let selected = !self.selection.is_empty() || !src.saved_selection.is_empty();
         if src.set_query(self.definition_query.as_deref(), &self.dataset.fields, env) && selected {
             self.selection.clear();
@@ -1224,6 +1232,9 @@ impl Layer {
             self.dataset.features.rows().enumerate().filter(|(_, f)| ids.contains(&f.id())).map(|(i, _)| i).collect()
         };
         self.touch_geometry();
+        if self.source.as_mut().is_some_and(|s| std::mem::take(&mut s.renumber_pending)) {
+            self.touch_replacement();
+        }
         if let Some(cache) = self.source.as_mut().and_then(|s| s.ready_cache.take()) {
             self.projected = cache.projected;
             self.projected_own = cache.own;
@@ -2464,6 +2475,10 @@ impl Layer {
 
     /// Drops the projected geometry cache (the feature cache).
     pub fn clear_cache(&mut self) {
+        // Monotonic token per clear: keeps invalidation per-layer while ensuring independently
+        // cleared clones of the same layer never share a cache generation.
+        static NEXT_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        self.cache_gen = NEXT_CACHE_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.display = None;
         self.display_levels.clear();
         self.display_rejected.clear();
@@ -2602,6 +2617,13 @@ impl Layer {
         self.geometry_rev
     }
 
+    /// Per-layer generation bumped by [`Layer::clear_cache`] so downstream render caches
+    /// invalidate pre-clear entries for this layer without disturbing other layers or temporary
+    /// copies.
+    pub fn cache_gen(&self) -> u64 {
+        self.cache_gen
+    }
+
     /// Whether features are selected that no row read holds, parked by their ids for the next read
     /// of a layer read in place.
     fn parks_selection(&self) -> bool {
@@ -2620,6 +2642,9 @@ impl Layer {
         self.query_mask = Default::default();
         self.legend_classes = Default::default();
         self.touch_geometry();
+        if self.source.as_mut().is_some_and(|s| std::mem::take(&mut s.renumber_pending)) {
+            self.touch_replacement();
+        }
     }
 
     /// After Undo or Redo puts this layer, read in place, back in place of `live` (the same layer
@@ -5327,6 +5352,21 @@ impl Map {
         block: bool,
         env: &rustgis_data::query::Env,
     ) -> bool {
+        self.sync_sources_reaching(view, own, scale, block, env, |_| None)
+    }
+
+    /// [`Map::sync_sources_in`] for a view whose layers draw past it (drop shadows and outer
+    /// glows, #4613): `reach_view` may return a grown `(lonlat, own)` extent for a layer whose
+    /// effect reaches past the view, or `None` to keep `(view, own)` as given.
+    pub fn sync_sources_reaching(
+        &mut self,
+        view: &Extent,
+        own: Option<&Extent>,
+        scale: f64,
+        block: bool,
+        env: &rustgis_data::query::Env,
+        mut reach_view: impl FnMut(&Layer) -> Option<(Extent, Option<Extent>)>,
+    ) -> bool {
         if self.reads_left {
             return false;
         }
@@ -5380,9 +5420,13 @@ impl Map {
         let flat = self.flat();
         // The view in map units with the map's system, for each layer to take once its source is
         // open and says its own system ([`Layer::sync_source_with`]).
-        let own = own.and_then(|o| Self::own_system_of(&flat, &self.projection).map(|system| MapView { flat: &flat, system, view: *o }));
+        let own_sys = Self::own_system_of(&flat, &self.projection);
         for l in self.layers.iter_mut().filter(|l| l.is_streamed() && l.visible && l.in_scale_range(scale) && !held.contains(&l.id)) {
-            pending |= l.sync_source_with(view, own.as_ref(), block, env);
+            let grown = reach_view(l);
+            let l_view = grown.as_ref().map_or(view, |(v, _)| v);
+            let l_own_ext = grown.as_ref().map_or(own.copied(), |(_, o)| *o);
+            let l_own = l_own_ext.and_then(|o| own_sys.map(|system| MapView { flat: &flat, system, view: o }));
+            pending |= l.sync_source_with(l_view, l_own.as_ref(), block, env);
         }
         // A view kept for its frames fits in what its share leaves beside the rows it holds now,
         // hidden or not: a share shrunk by another streamed layer, or a larger view installed,
@@ -6350,6 +6394,7 @@ impl Layer {
             query_mask: _,
             legend_classes: _,
             geometry_rev: _,
+            cache_gen: _,
             levels_unread: _,
             stroke_reads: _,
             replacement_rev: _,

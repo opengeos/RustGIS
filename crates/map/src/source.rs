@@ -280,6 +280,10 @@ pub struct SourceLayer {
     /// explicit source reset discards them. Display-only resets preserve them in `sync_sources`.
     #[serde(skip)]
     pub(crate) saved_selection: Vec<u64>,
+    /// Set when `set_query` renumbers a keyless source; consumed in `Layer::install` so the
+    /// replacement revision bumps atomically with the new window's rows (#5064).
+    #[serde(skip)]
+    pub(crate) renumber_pending: bool,
     /// The datum grids this window was read with ([`rustgis_data::raster::crs::grid_generation`]):
     /// a window read before a grid arrived is read again, as after a change of projection.
     #[serde(skip)]
@@ -1483,6 +1487,7 @@ impl SourceLayer {
             row_order: _,
             row_order_refused: _,
             saved_selection: _,
+            renumber_pending: _,
             grids: _,
             window_fields: _,
             query: _,
@@ -2654,6 +2659,9 @@ impl SourceLayer {
                         Err(rustgis_data::source::remote::Failed::Other(e)) => {
                             Err(rustgis_data::diagnostics::message_with_address(&url, &e).into())
                         }
+                        Err(rustgis_data::source::remote::Failed::Network(cause, e)) => {
+                            Err(OpenFailure { detail: rustgis_data::diagnostics::message_with_address(&url, &e), code: Some(cause.code()) })
+                        }
                         Err(e) => {
                             Err(rustgis_data::diagnostics::message_with_address(&url, &format!("couldn't be downloaded ({e:?})")).into())
                         }
@@ -2980,6 +2988,7 @@ impl SourceLayer {
             remeasure: _,
             full_read: _,
             saved_selection: _,
+            renumber_pending: _,
             grids: _,
             window_fields: _,
             query: _,
@@ -3191,6 +3200,7 @@ impl SourceLayer {
             }
             if renumbered {
                 self.saved_selection.clear();
+                self.renumber_pending = true;
             }
             return renumbered;
         }
@@ -3605,6 +3615,7 @@ impl SourceLayer {
             row_order: _,
             row_order_refused: _,
             saved_selection: _,
+            renumber_pending: _,
             grids: _,
             window_fields: _,
             query: _,
@@ -3998,6 +4009,38 @@ mod tests {
     /// What a read that found a ring whose area is ambiguous counted.
     fn ambiguous() -> super::AmbiguousAreas {
         super::AmbiguousAreas { rings: 1, features: 1 }
+    }
+
+    /// A window read for a view is not reused by one panned so that what a shadow casts onto it
+    /// comes from past the window (#4613): the issue's table at a quarter of its size.
+    #[test]
+    fn a_window_is_not_reused_where_shadows_reach_past_it() {
+        use rustgis_geom::Extent;
+        let rows = |min_x: f64, max_x: f64| Extent::new(min_x, -5.0, max_x, 5.0);
+        let mut layer = super::SourceLayer::default();
+        // The first read for the view 0 to 30: the view padded by half its size either way.
+        let first = layer.wanted_in(&rows(0.0, 30.0), None).expect("a first read");
+        assert_eq!(first.extent.min_x, -15.0);
+        assert_eq!(first.extent.max_x, 45.0);
+        layer.window = Some(super::Window {
+            extent: first.extent,
+            complete: true,
+            whole: false,
+            matched: 0,
+            kept: 0,
+            filtered: false,
+            narrowed: None,
+            own: None,
+        });
+        // Panned to 14.75 to 44.75: a shadow reaching 10 to the right comes from as far as 54.75,
+        // past the window's 45.
+        let panned = rows(14.75, 44.75);
+        assert!(layer.wanted_in(&panned, None).is_none(), "without a shadow the window still serves it");
+        let grown = rows(14.75, 54.75);
+        let again = layer.wanted_in(&grown, None).expect("a shadow reaching past the window reads again");
+        assert!(again.extent.max_x >= 54.75, "the new read holds the features casting onto the view: {:?}", again.extent);
+        // A shadow that stays within the window keeps it.
+        assert!(layer.wanted_in(&rows(14.75, 44.9), None).is_none());
     }
 
     fn a_window(west: f64) -> super::Window {

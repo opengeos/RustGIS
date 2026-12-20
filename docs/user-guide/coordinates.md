@@ -162,9 +162,11 @@ The exceptions:
 - another body, such as the Moon or Mars, is measured on its sphere;
 - radius selections and the Neighborhood Explorer use a local Mercator distance;
 - the drawing tools' boxes and circles use the layer's supported projected grid, or for a
-  geographic layer the map's supported projected EPSG grid when it is not Web Mercator, before
-  falling back to Web Mercator grid metres; traverses use Web Mercator grid metres
-  ([Editing](editing.md));
+  geographic layer the map's supported projected EPSG grid when it is not Web Mercator, or on a Web
+  Mercator or longitude/latitude map whose view is at most about 2,000 km wide (18° of longitude at
+  the equator, scaled by cos(latitude) up to 60° of longitude, within 80° S to 84° N) the WGS 84 UTM
+  zone around the centre of the view, before falling back to Web Mercator grid metres; traverses use
+  Web Mercator grid metres ([Editing](editing.md));
 - Tabulate Intersection's percentages and shares compare areas as the map draws them.
 
 ## Distances and tolerances
@@ -184,12 +186,12 @@ These are known limits. Where RustGIS can tell one applies, it says so:
   ([`dropped.zm`](loss-codes.md#dropped.zm)); city models keep heights as fields. There are no
   vertical or compound coordinate systems yet (a compound system is read by its horizontal part),
   so heights that are kept carry no vertical datum. A Shapefile or raster `.prj`, a GDAL
-  `.aux.xml`, a GeoPackage, FlatGeobuf, File Geodatabase or PDF whose coordinate system gives
-  heights says their vertical system isn't kept
+  `.aux.xml`, a GeoPackage, FlatGeobuf, File Geodatabase, PDF, LAS or LAZ WKT record, or Zarr
+  store whose coordinate system gives heights says their vertical system isn't kept
   ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), on another body than the Earth
   too, where a vertical system written after the body's own (`…],VERTCS[…]`, as Esri writes it)
-  is refused instead, with the reason. Other readers don't say it yet, such as LAS and LAZ, Zarr,
-  a GeoTIFF's vertical GeoKey, imported QGIS projects and a tool's coordinate system given as WKT.
+  is refused instead, with the reason. Other readers don't say it yet, such as a GeoTIFF or LAS
+  vertical GeoKey, imported QGIS projects and a tool's coordinate system given as WKT.
 - **Coordinate epochs.** In a system that moves with the ground (ITRF, a WGS 84 realisation), the
   date the coordinates are valid at isn't kept, so positions are read as if the system didn't
   change over time. GeoParquet and GeoPackage files that give an epoch say so
