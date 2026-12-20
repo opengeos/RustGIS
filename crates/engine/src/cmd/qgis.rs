@@ -3801,9 +3801,11 @@ fn heat_hides_diagram(s: &Session, id: Option<u32>, name: &str, report: &mut Rep
 }
 
 /// A raster draws as it did: an inverted polygon or merged feature renderer (or the two nested)
-/// in its style is said, as on a layer of points.
+/// in its style is said, as on a layer of points. (One around a renderer that draws nothing is
+/// said already, as it is read.)
 fn raster_wrappers(style: &qgis::Style, name: &str, report: &mut Report) {
-    if style.inverted || style.inverted_around_merged {
+    let around = style.renderer.is_some();
+    if (style.inverted && around) || style.inverted_around_merged {
         report.lost(
             name,
             NoteKind::Skipped,
@@ -3811,7 +3813,7 @@ fn raster_wrappers(style: &qgis::Style, name: &str, report: &mut Report) {
             "its inverted polygon renderer, which fills only around polygons",
         );
     }
-    if style.merged {
+    if style.merged && around {
         report.lost(
             name,
             NoteKind::Skipped,
