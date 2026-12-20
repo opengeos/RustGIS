@@ -545,10 +545,10 @@ fn update_checked_in(
     sync: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> Result<Updated, String> {
     let _guard = WRITE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (_held, unlocked) = match lock(path)? {
+    let _held = match lock(path)? {
         Locked::Busy => return Ok(Updated::Busy),
-        Locked::Held(held) => (Some(held), None),
-        Locked::Unlockable(why) => (None, Some(why)),
+        Locked::Held(held) => held,
+        Locked::Unlockable(why) => return Err(format!("the preferences can't be locked, so this change isn't saved: {why}")),
     };
     let replaced = std::cell::Cell::new(false);
     let done = write_raw(
@@ -571,13 +571,6 @@ fn update_checked_in(
             sync(p)
         },
     );
-    if let (Some(why), true) = (unlocked, replaced.get()) {
-        let mut unlocked = UNLOCKED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let std::collections::btree_map::Entry::Vacant(entry) = unlocked.entry(path.to_path_buf()) {
-            log::warn!("preferences saved without a lock: {why}");
-            entry.insert((why, false));
-        }
-    }
     let id = (path.to_path_buf(), key.to_string());
     // Clear any superseded queued write once the file was replaced (even if post-replace directory
     // sync failed), when the file already matches, or when a newer build's setting is present.
@@ -2006,6 +1999,14 @@ mod tests {
         assert_eq!(pending_in(&path, key), None);
         let (retried, left) = retry_pending_in(Some(&path), std::time::Duration::ZERO);
         assert!(retried.is_empty() && !left);
+        assert_eq!(read_at(&path).unwrap().get(key), Some(&Value::String(r#"[{"keys":"F9","command":"select.clear"}]"#.into())));
+
+        // 5. When the lock file cannot be locked (e.g., a directory stands in its place),
+        // `update_checked_in` refuses the unlocked write and leaves the file untouched.
+        std::fs::remove_file(&lock_path).unwrap();
+        std::fs::create_dir(&lock_path).unwrap();
+        let err = update_checked_in(&path, key, |_| Ok(Some("[]".into())), sync_directory).unwrap_err();
+        assert!(err.contains("can't be locked"), "{err}");
         assert_eq!(read_at(&path).unwrap().get(key), Some(&Value::String(r#"[{"keys":"F9","command":"select.clear"}]"#.into())));
         std::fs::remove_dir_all(dir).unwrap();
     }

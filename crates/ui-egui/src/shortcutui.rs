@@ -199,7 +199,7 @@ pub(crate) fn save_checked(app: &mut RustGisApp) -> crate::PrefUpdate {
                 app.ui.shortcut_preferences_retry_at = Some(web_time::Instant::now() + RETRY_DELAY);
             }
             crate::PrefUpdate::Refused if overtaken => notify_overtaken(app),
-            crate::PrefUpdate::Refused => block_for_newer(app, reset_target.is_some() && !closure_ran),
+            crate::PrefUpdate::Refused => block_for_newer(app, !closure_ran),
             crate::PrefUpdate::Failed => {
                 app.ui.shortcut_preferences_retry = false;
                 app.ui.shortcut_preferences_retry_at = None;
@@ -270,6 +270,14 @@ pub(crate) fn save_reset(app: &mut RustGisApp) {
     app.ui.shortcut_preferences_retry_at = None;
     app.ui.shortcut_preferences_reset_target = Some(ShortcutReset::Current);
     let _ = save_checked(app);
+}
+
+/// Schedules a repaint after [`RETRY_DELAY`] when a checked shortcut save during `ui` found the
+/// preferences lock busy so an idle window wakes to run [`retry_save`] (#5025).
+pub(crate) fn wake_after_ui(app: &RustGisApp, ctx: &Context) {
+    if app.ui.shortcut_preferences_retry && !app.ui.shortcut_preferences_blocked {
+        ctx.request_repaint_after(RETRY_DELAY);
+    }
 }
 
 /// Retries a checked shortcut save that previously found the preferences lock busy.
@@ -837,8 +845,18 @@ mod tests {
         assert!(app.ui.shortcut_preferences_overtaken);
 
         // 4. Unreplaceable stored value (closure never runs) sets persistent unreplaceable label
-        // that does not promise Reset All can replace it.
+        // that does not promise Reset All can replace it, for both ordinary saves and Reset All.
+        app.ui.shortcut_preferences_blocked = false;
+        app.ui.shortcut_preferences_unreplaceable = false;
+        app.ui.shortcut_preferences_overtaken = false;
         refuse_before_closure.set(true);
+        assert_eq!(save_checked(&mut app), crate::PrefUpdate::Refused);
+        assert!(app.ui.shortcut_preferences_blocked);
+        assert!(app.ui.shortcut_preferences_unreplaceable);
+        let ordinary_label = status_label(&app.ui).expect("ordinary pre-callback unreplaceable label");
+        assert!(ordinary_label.contains("cannot be replaced"), "unexpected label: {ordinary_label}");
+        assert!(!ordinary_label.contains("Reset All replaces"), "unreplaceable label must not promise Reset All: {ordinary_label}");
+
         save_reset(&mut app);
         assert!(app.ui.shortcut_preferences_blocked);
         assert!(app.ui.shortcut_preferences_unreplaceable);

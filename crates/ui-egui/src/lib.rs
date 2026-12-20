@@ -10734,6 +10734,7 @@ impl RustGisApp {
         // What a save during `ui` left to save (the data sources, other settings) is tried again
         // on a later frame, which an idle window wouldn't otherwise draw.
         sourcespane::wake_after_ui(self, &ctx);
+        shortcutui::wake_after_ui(self, &ctx);
         // egui times clicks by the frame they arrive in: at a slow frame rate the two clicks of a
         // double-click land too far apart for its default delay (#1321). It reads the delay when
         // the next frame begins, before that frame's `logic`, so it's set here, from this frame's
