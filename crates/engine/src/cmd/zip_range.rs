@@ -275,6 +275,8 @@ pub(crate) fn fetch_blocking(url: &str, want: &str, public: bool) -> Result<(Vec
     if let Ranged::Zip(zip, note) = ranged(url, want, cache::MAX_DOWNLOAD, get)? {
         return Ok((zip, note));
     }
+    // A Cancel asked for during the ranged read stops it here, not after a whole download.
+    rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let w = remaining();
     if w.is_zero() {
         return Err(timed_out());

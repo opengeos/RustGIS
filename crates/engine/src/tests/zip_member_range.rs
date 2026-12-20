@@ -276,13 +276,11 @@ fn many_members_or_a_changed_file_are_read_from_one_whole_download() {
 
 /// The notices since `mark` that say what a read by range left out.
 fn left_out(s: &Session, mark: u64) -> Vec<String> {
-    let said = s.notices_since(mark).iter().any(|n| n.text.contains("not read: only the files of layer"));
-    assert!(
-        !said || s.losses_given().iter().any(|(code, _)| *code == rustgis_data::loss::LossCode::DroppedFeature),
-        "{:?}",
-        s.losses_given()
-    );
-    s.notices_since(mark).iter().filter(|n| n.text.contains("not read: only the files of layer")).map(|n| n.text.clone()).collect()
+    let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("not read: only the files of layer")).collect();
+    for n in &said {
+        assert_eq!(n.loss(), Some(rustgis_data::loss::LossCode::DroppedFeature), "{}", n.text);
+    }
+    said.iter().map(|n| n.text.clone()).collect()
 }
 
 /// Members a read by range left out are said once, by the command and by the app's download;
@@ -315,6 +313,44 @@ fn a_read_by_range_says_once_what_it_left_out() {
     assert_eq!(features(&s, &r["layer"]), 6_000, "{r}");
     assert!(left_out(&s, mark).is_empty(), "{:?}", left_out(&s, mark));
     assert!(alone.ranges.lock().unwrap().iter().all(|r| !r.is_empty()), "{:?}", alone.ranges.lock().unwrap());
+
+    // A macOS resource fork beside it isn't a member left out: no reader reads it.
+    let forked = serve(zip(&[("escolas.csv", csv.as_bytes(), false), ("__MACOSX/._escolas.csv", b"fork", false)]), true);
+    let mark = s.notice_mark();
+    let r = s.run("layer.addUrl", &json!({"url": format!("{}/t.zip", forked.base), "layer": "escolas"})).unwrap();
+    assert_eq!(features(&s, &r["layer"]), 6_000, "{r}");
+    assert!(left_out(&s, mark).is_empty(), "{:?}", left_out(&s, mark));
+    assert!(forked.ranges.lock().unwrap().iter().all(|r| !r.is_empty()), "{:?}", forked.ranges.lock().unwrap());
+}
+
+/// A Cancel asked for while the ranged read fails stops before the whole archive is downloaded.
+#[test]
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
+fn a_cancel_during_the_ranged_read_downloads_nothing_whole() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/t.zip", listener.local_addr().unwrap());
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let asked = Arc::new(AtomicUsize::new(0));
+    let (stop2, asked2, body) = (stop.clone(), asked.clone(), archive());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            // Cancel is pressed while the server answers, with no range, the first request.
+            stop2.store(true, Ordering::SeqCst);
+            asked2.fetch_add(1, Ordering::SeqCst);
+            let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+            let _ = stream.write_all(&body);
+        }
+    });
+    let _stop = rustgis_data::progress::also_stop_when(stop);
+    let got = crate::cmd::zip_range::fetch_blocking(&url, "escolas", false);
+    assert!(got.is_err(), "{:?}", got.as_ref().map(|(zip, _)| zip.len()));
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
 /// A table of one row whose `nome` is `nome`, stored, beside a large file: the same length and

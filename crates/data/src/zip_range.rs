@@ -146,9 +146,9 @@ impl Directory {
         Ok(Directory { bytes, at, entries: found })
     }
 
-    /// How many members (not folders) the archive holds.
+    /// How many members (not folders, not macOS resource forks) the archive holds.
     pub fn members(&self) -> usize {
-        self.entries.iter().filter(|e| !e.name.ends_with('/')).count()
+        self.entries.iter().filter(|e| !e.name.ends_with('/') && !fork(&e.name)).count()
     }
 
     /// The records `want` (Add Data's `"layer"`) needs, in the directory's order, or `None` when
@@ -190,7 +190,6 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     let names: Vec<String> = names.map(str::to_ascii_lowercase).collect();
     let leaf = |n: &str| n.rsplit('/').next().unwrap_or(n).to_string();
     let folder = |n: &str| n.rsplit_once('/').map(|(f, _)| f.to_string());
-    let fork = |n: &str| n.split('/').any(|part| part == "__macosx" || part.starts_with("._"));
     let member = |n: &str| !n.ends_with('/') && !fork(n);
     if crate::io::is_zip_geotiff_layer(&want) {
         let named = leaf(&want);
@@ -266,10 +265,25 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     (!chosen.is_empty()).then(|| chosen.into_iter().collect())
 }
 
+/// Whether `name` is a macOS resource fork (in `__MACOSX/`, or `._` before its name), which no
+/// reader reads.
+fn fork(name: &str) -> bool {
+    name.split('/').any(|part| part.eq_ignore_ascii_case("__macosx") || part.starts_with("._"))
+}
+
+/// The most a member is inflated to: the whole archive's reader's limit for one member.
+const MOST_EXPANDED: u64 =
+    (if crate::zip::MAX_ENTRY < crate::zip::MAX_TOTAL { crate::zip::MAX_ENTRY } else { crate::zip::MAX_TOTAL }) as u64;
+
 /// Whether a member's stored data `body` (stored, method 0, or Deflate, 8) expands to `expanded`
 /// octets whose CRC-32 is `crc`: inflated a piece at a time, never held, and no further than
-/// `expanded` and one more octet. Another method, or data that doesn't inflate, isn't.
-fn holds(method: u16, body: &[u8], crc: u32, expanded: u64) -> bool {
+/// `expanded` and one more octet. A member said to expand past `most` isn't inflated and isn't;
+/// nor is another method, or data that doesn't inflate. Inflating one member can't be
+/// interrupted.
+fn holds(method: u16, body: &[u8], crc: u32, expanded: u64, most: u64) -> bool {
+    if expanded > most {
+        return false;
+    }
     match method {
         0 => body.len() as u64 == expanded && crate::zip::crc32(body) == crc,
         8 => {
@@ -318,7 +332,8 @@ impl Assembly {
     }
 
     /// Adds `record`, the octets fetched for `part` of `directory`, once it is the record the
-    /// directory says (its local header, its name, room for its data).
+    /// directory says (its local header, its name, its data's size and CRC-32, a member that
+    /// expands within the whole reader's limit for one). Inflating one member can't be interrupted.
     pub fn add(&mut self, directory: &Directory, part: &Part, record: Vec<u8>) -> Result<(), &'static str> {
         let wrong = "a member's record isn't where the directory says";
         let e = directory.entries.get(part.entry).ok_or(wrong)?;
@@ -339,7 +354,7 @@ impl Assembly {
         let body = usize::try_from(e.compressed).ok().and_then(|n| record.get(start..start.checked_add(n)?)).ok_or(wrong)?;
         let field = |at: usize| u32_at(central, at).ok_or(wrong);
         let (method, flags) = (u16_at(central, 10).ok_or(wrong)?, u16_at(central, 8).ok_or(wrong)?);
-        if flags & 1 != 0 || !holds(method, body, field(16)?, u64::from(field(24)?)) {
+        if flags & 1 != 0 || !holds(method, body, field(16)?, u64::from(field(24)?), MOST_EXPANDED) {
             return Err("a member's data isn't what the directory says");
         }
         let at = u32::try_from(self.out.len()).map_err(|_| "too large for a zip")?;
@@ -502,6 +517,24 @@ mod tests {
 
     fn filler() -> Member {
         member("filler.bin", vec![7; 70_000])
+    }
+
+    /// A member is checked against its directory record only within the most inflated for one:
+    /// past it, it isn't inflated, and the whole archive is read.
+    #[test]
+    fn a_member_past_the_most_inflated_is_not_inflated() {
+        use std::io::Write;
+        let data = vec![7u8; 100];
+        let mut deflate = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::default());
+        deflate.write_all(&data).unwrap();
+        let body = deflate.finish().unwrap();
+        let crc = crate::zip::crc32(&data);
+        assert!(holds(8, &body, crc, 100, 100));
+        assert!(holds(0, &data, crc, 100, 100));
+        assert!(!holds(8, &body, crc, 100, 99));
+        assert!(!holds(0, &data, crc, 100, 99));
+        assert!(!holds(8, &body, crc, MOST_EXPANDED + 1, MOST_EXPANDED));
+        assert!(!holds(8, &body, crc.wrapping_add(1), 100, 100));
     }
 
     /// A record whose sizes follow its data (bit 3) and whose local extra field isn't the

@@ -7,7 +7,7 @@ use crate::capped::{Limit, PIECE};
 /// Most entries read from an archive (plain zip holds at most 65,535; ZIP64 isn't read).
 const MAX_ENTRIES: usize = 65_535;
 /// Largest entry inflated (1 GiB).
-const MAX_ENTRY: usize = 1 << 30;
+pub(crate) const MAX_ENTRY: usize = 1 << 30;
 /// Most bytes inflated from one archive, all entries together (less in the browser).
 pub const MAX_TOTAL: usize = if cfg!(target_arch = "wasm32") { 256 << 20 } else { 1 << 30 };
 
