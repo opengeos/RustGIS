@@ -6037,7 +6037,8 @@ impl RustGisApp {
             if p.get("window").is_some_and(Value::is_object) {
                 self.records_command("layer.addDownload", p)
             } else {
-                let has_bbox = p.get("bbox").is_some_and(|v| v.is_array() || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("view")));
+                let has_bbox =
+                    p.get("bbox").is_some_and(|v| v.is_array() || v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("view")));
                 has_bbox && self.records_command("layer.addUrl", p)
             }
         });
