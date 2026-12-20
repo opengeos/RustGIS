@@ -336,7 +336,7 @@ pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
                 x.position = Some((lon, lat));
             }
         }
-        // A camera with no fix may write 0/0 for each part of both coordinates: as silent as a 0, 0 fix.
+        // A camera with no fix may write 0/0 as the degrees of both coordinates: as silent as a 0, 0 fix.
         let blank = |tag: u16| {
             find(&es, tag).is_some_and(|e| {
                 matches!(e.ty, 5 | 10) && e.at.checked_add(4).and_then(|b| Some((t.u32(e.at)?, t.u32(b)?))) == Some((0, 0))
