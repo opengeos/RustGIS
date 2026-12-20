@@ -312,6 +312,8 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
     let radius = h.drawn_radius();
     let (radius, unit) = if h.metres { (num(radius), "7") } else { (mm(radius), "0") };
     let weight = h.weight.as_deref().map(|w| heat_weight(layer, w, said)).unwrap_or_default();
+    // A field's name or an expression with characters XML can't hold names another: said.
+    super::say_control(&weight, said);
     let attrs = format!(
         " radius=\"{radius}\" radius_unit=\"{unit}\" radius_map_unit_scale=\"3x:0,0,0,0,0,0\" max_value=\"{}\" quality=\"3\" weight_expression=\"{}\"",
         num(h.drawn_max().unwrap_or(0.0)),
@@ -321,7 +323,41 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
     let at = |k: usize| k as f64 / HEAT_STOPS as f64;
     // As RustGIS draws a density `t` (Import QGIS Style takes the fade back off).
     let drawn = |t: f64| crate::effects::heat_colour(&h.ramp, t);
-    let stops: Vec<String> = (1..HEAT_STOPS).map(|k| format!("{};{};rgb;ccw", num(at(k)), color(drawn(at(k))))).collect();
+    // A custom ramp's own stops are written too, where it may turn between the samples: its
+    // colours just below and just past each one, both where it jumps.
+    let mut places: Vec<(f64, crate::Rgba)> = (1..HEAT_STOPS).map(|k| (at(k), drawn(at(k)))).collect();
+    // (As many as Import QGIS Style takes back with room to unfade: past them, sampled only.)
+    let room = crate::color::MAX_RAMP_STOPS - 2 - crate::qgis::renderer::UNFADED_STEPS;
+    if let crate::Ramp::Custom(c) = &h.ramp {
+        let mut left = 0;
+        // Each place once: a jump's two stops share one.
+        let mut own_places: Vec<f64> = c.stops().iter().map(|(t, _)| *t).filter(|t| *t > 0.0 && *t < 1.0).collect();
+        own_places.dedup();
+        for t in own_places {
+            // (At a stop placed twice, a jump, the ramp gives the first colour: its second just past.)
+            let (below, there) = (drawn(t - 1e-9), drawn(t + 1e-9));
+            // One on a sample (as a ramp read back holds them) adds nothing but a jump.
+            if below == there && places.iter().any(|(p, _)| (p - t).abs() < 1e-6) {
+                continue;
+            }
+            // Placed as Import QGIS Style reads a stop's place back (single precision), so it
+            // writes the same again.
+            let t = f64::from(t as f32);
+            let own = if below == there { vec![(t, there)] } else { vec![(t, below), (t, there)] };
+            if places.len() + own.len() > room {
+                left += 1;
+                continue;
+            }
+            places.extend(own);
+        }
+        if left > 0 {
+            said.approximated(format!("{left} of its heat map colour ramp's stops, drawn as its colours sampled a fortieth apart"));
+        }
+    }
+    // (In order; a jump's two colours keep theirs.)
+    places.sort_by(|a, b| a.0.total_cmp(&b.0));
+    places.dedup();
+    let stops: Vec<String> = places.iter().map(|&(t, c)| format!("{};{};rgb;ccw", num(t), color(c))).collect();
     out.push_str("    <colorramp name=\"[source]\" type=\"gradient\">\n      <Option type=\"Map\">\n");
     for (k, v) in [
         ("color1", color(drawn(0.0))),
@@ -467,6 +503,8 @@ fn two_and_a_half_d(
     let height = match &x.field {
         Some(f) => {
             let name = format!("\"{}\"", f.replace('"', "\"\""));
+            // A row whose field holds no number stands at the fixed height, as RustGIS draws it.
+            let name = if x.height != 0.0 { format!("coalesce(to_real({name}), {})", num(x.height)) } else { name };
             if factor == 1.0 { name } else { format!("{name} * {}", num(factor)) }
         }
         None => num(x.height * factor),

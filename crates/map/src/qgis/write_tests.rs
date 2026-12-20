@@ -904,6 +904,52 @@ fn shadow_glow_and_reference_scale_read_back_as_written() {
 /// read back as they were: a cluster of its own fill and of its points' colour, with and without
 /// its number; a displacement on rings with and without a centre symbol.
 #[test]
+fn a_faded_cluster_symbol_in_its_points_colour_keeps_its_opacity() {
+    use crate::effects::{Aggregation, Cluster};
+    let mut l = layer(GeometryType::Point);
+    l.renderer = Renderer::Single(Symbol { fill: Rgba::rgb(10, 120, 200), ..Symbol::default_for(GeometryType::Point, 0) });
+    let c = Cluster { distance: 15.0, size: 20.0, fill: None, outline: Rgba::rgb(0, 0, 0), count: None };
+    l.aggregation = Some(Aggregation { hexagons: false, size: 24.0, heat: None, cluster: Some(c), displacement: None });
+    let read = |l: &crate::Layer, alpha: &str| {
+        let text =
+            write_style(l).unwrap().text.replace("name=\"centerSymbol\" alpha=\"1\"", &format!("name=\"centerSymbol\" alpha=\"{alpha}\""));
+        let mut report = Report::default();
+        let style = super::read_style(&text, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+        let mut back = layer(GeometryType::Point);
+        style.apply(&mut back);
+        let notes: Vec<String> = report.notes.iter().map(|n| n.text.clone()).collect();
+        (back.aggregation.and_then(|a| a.cluster).expect("clusters").fill, notes)
+    };
+    let opacity = |n: &Vec<String>| n.iter().any(|t| t.starts_with("its cluster symbol's opacity"));
+    // Opaque: its points' colour, nothing said.
+    let (fill, notes) = read(&l, "1");
+    assert!(fill.is_none() && !opacity(&notes), "{fill:?} {notes:?}");
+    // Faded over one symbol: that symbol's colour, faded.
+    let (fill, notes) = read(&l, "0.5");
+    assert_eq!(fill, Some(Rgba::new(10, 120, 200, 128)));
+    assert!(!opacity(&notes), "{notes:?}");
+    // Faded over classes: its points' colours as they are, said.
+    l.renderer = Renderer::Unique {
+        field: "v".into(),
+        classes: vec![("a".into(), Symbol::default_for(GeometryType::Point, 0))],
+        other: Symbol::default_for(GeometryType::Point, 1),
+        ramp: crate::Ramp::Ember,
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: Vec::new(),
+        class_fills: Default::default(),
+        other_fills: Vec::new(),
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: false,
+    };
+    let (fill, notes) = read(&l, "0.5");
+    assert!(fill.is_none() && opacity(&notes), "{fill:?} {notes:?}");
+}
+
+#[test]
 fn clusters_and_displacement_read_back_as_written() {
     use crate::effects::{Aggregation, Cluster, Displacement, Placement};
     let mut l = layer(GeometryType::Point);
@@ -970,7 +1016,15 @@ fn a_heat_map_reads_back_as_written() {
     assert!(near(h.radius, 30.0) && !h.metres && h.max == Some(5.0), "{h:?}");
     // The first colour is clear: QGIS paints nothing where no point reaches.
     assert!(!report.notes.iter().any(|n| n.text.contains("lowest density")), "{:?}", report.notes);
-    assert_eq!(h.ramp.at(0.0).a(), 0);
+    // (Opaque from the start: the fade takes it down to clear at 0, as written.)
+    assert_eq!(crate::effects::heat_colour(&h.ramp, 0.0).a(), 0);
+    let low = |r: &crate::Ramp| crate::effects::heat_colour(r, 0.0125).a();
+    assert!(
+        (i16::from(low(&h.ramp)) - i16::from(low(&crate::Ramp::Inferno))).abs() <= 2,
+        "{} {}",
+        low(&h.ramp),
+        low(&crate::Ramp::Inferno)
+    );
     for t in [0.2, 0.5, 0.77, 1.0] {
         let (a, b) = (crate::Ramp::Inferno.at(t), h.ramp.at(t));
         let off = |x: u8, y: u8| (i16::from(x) - i16::from(y)).abs();
@@ -1002,6 +1056,31 @@ fn a_heat_map_reads_back_as_written() {
     l.aggregation = heat(HeatMap { weight: Some("Total \"pop\"".into()), ..HeatMap::default() });
     let text = write_style(&l).unwrap().text;
     assert!(text.contains("weight_expression=\"coalesce(to_real(&quot;Total &quot;&quot;pop&quot;&quot;&quot;), 0)\""), "{text}");
+    // A name with a character XML can't hold: written without it, said.
+    l.dataset.fields.push(rustgis_data::Field::new("w\u{1}", rustgis_data::FieldType::Integer));
+    l.aggregation = heat(HeatMap { weight: Some("w\u{1}".into()), ..HeatMap::default() });
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    assert!(said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("XML can't hold")), "{said:?}");
+    // A custom ramp's own stops are kept, a jump's two colours too.
+    let ramp = crate::color::CustomRamp::new(
+        "c",
+        crate::color::RampKind::Sequential,
+        vec![
+            (Some(0.0), Rgba::new(0, 0, 0, 0)),
+            (Some(0.21), Rgba::new(0, 0, 0, 0)),
+            (Some(0.21), Rgba::rgb(255, 0, 0)),
+            (Some(1.0), Rgba::rgb(255, 0, 0)),
+        ],
+    )
+    .unwrap();
+    l.aggregation = heat(HeatMap { ramp: crate::Ramp::Custom(Box::new(ramp)), ..HeatMap::default() });
+    let text = write_style(&l).unwrap().text;
+    // (At 0.21 in single precision, as Import QGIS Style reads it back.)
+    let at = format!("{}", f64::from(0.21_f32));
+    assert!(text.contains(&format!("{at};0,0,0,0;rgb;ccw:{at};255,0,0,255;rgb;ccw")), "{text}");
+    let (back, _) = round_trip(&l);
+    assert!(write_style(&back).unwrap().text.contains(&format!("{at};0,0,0,0;rgb;ccw:{at};255,0,0,255;rgb;ccw")));
 }
 
 #[test]
@@ -1068,6 +1147,7 @@ fn an_extrusion_reads_back_as_written() {
     for x in [
         Extrusion { field: Some("floors".into()), factor: 3.0, lighting: true, shadows: true, ..Extrusion::default() },
         Extrusion { field: None, height: 12.0, factor: 1.0, lighting: false, shadows: false, ..Extrusion::default() },
+        Extrusion { field: Some("floors".into()), height: 4.0, factor: 3.0, lighting: true, shadows: false, ..Extrusion::default() },
     ] {
         l.extrusion = Some(x.clone());
         let written = write_style(&l).unwrap();
@@ -1079,7 +1159,12 @@ fn an_extrusion_reads_back_as_written() {
         let (back, _) = round_trip(&l);
         let b = back.extrusion.clone().expect("an extrusion");
         assert_eq!((&b.field, b.lighting, b.shadows), (&x.field, x.lighting, x.shadows), "{}", written.text);
-        assert!(near(b.height * b.factor, x.height * x.factor) || (x.field.is_some() && near(b.factor, x.factor)), "{b:?}");
+        if x.field.is_some() {
+            // The factor and the height of a row whose field holds no number, each kept.
+            assert!(near(b.factor, x.factor) && near(b.height, x.height), "{b:?}");
+        } else {
+            assert!(near(b.height * b.factor, x.height * x.factor), "{b:?}");
+        }
         assert!(matches!(&back.renderer, Renderer::Single(s) if s.fill == roof.fill), "{:?}", back.renderer);
     }
     // With classes: written flat, said.

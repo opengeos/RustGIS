@@ -800,7 +800,18 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, renderer: Option<&
                         "its cluster symbol's colour where its points' colours differ, drawn as the first point's".into(),
                     );
                 }
-                c.fill = None;
+                c.fill = match renderer {
+                    // A symbol faded: its points' one colour, as faded (QGIS fades it so).
+                    Some(Renderer::Single(s)) if alpha < 1.0 => Some(faded(s.fill, alpha)),
+                    _ if alpha < 1.0 => {
+                        note(
+                            NoteKind::Approximated,
+                            format!("its cluster symbol's opacity ({alpha}), drawn in its points' colours as they are"),
+                        );
+                        None
+                    }
+                    _ => None,
+                };
             }
             let none = super::prop(p, "outline_style").map(str::trim) == Some("no");
             if !none {
@@ -1003,14 +1014,15 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
 
 /// How many positions below [`crate::effects::HEAT_FADE`] a heat map ramp is given, so its fade is
 /// taken off between its own stops there too (a fortieth of the ramp apart).
-const UNFADED_STEPS: usize = 8;
+pub(super) const UNFADED_STEPS: usize = 8;
 
 /// A QGIS heat map ramp's stops (by position, 0 to 1, in order) as RustGIS draws QGIS's colours:
 /// RustGIS fades the densities below [`crate::effects::HEAT_FADE`] in from clear
 /// ([`crate::effects::heat_colour`]), so the stops there are made as much more opaque (one that
 /// would pass opaque stays opaque: a ramp opaque at its start keeps RustGIS's fade, noted by the
-/// caller). Positions are added there, where the ramp has room for them; the one at 0 (no density,
-/// drawn by neither) is kept as it is.
+/// caller). Positions are added there, where the ramp has room for them. The one at 0 takes the
+/// opacity the ramp reaches just past it, so RustGIS's fade from there gives QGIS's colours
+/// rising from it (no density at all is drawn by neither).
 fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> Vec<(f64, crate::Rgba)> {
     use crate::effects::HEAT_FADE;
     if stops.len() + UNFADED_STEPS <= crate::color::MAX_RAMP_STOPS {
@@ -1035,24 +1047,41 @@ fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> Vec<(f64, crate::Rgba)> {
             *c = c.with_alpha((f64::from(c.a()) * HEAT_FADE / *at).round().min(255.0) as u8);
         }
     }
+    // (Only from a stop the fade was taken off: a ramp with no room for the added positions
+    // keeps the stop at 0 as it is.)
+    if let Some(a) = stops.iter().find(|(at, _)| *at > 0.0 && *at < HEAT_FADE).map(|(_, c)| c.a()) {
+        for (_, c) in stops.iter_mut().filter(|(at, _)| *at <= 0.0) {
+            *c = c.with_alpha(a);
+        }
+    }
     stops
 }
 
-/// A 2.5D height expression as an extrusion's field, height and factor: a number (`25`), a
-/// field (`"floors"`), or a field times a number either way round (`"floors" * 3`). A height or
-/// factor of 0 or less (QGIS's roof at or below the ground) isn't taken.
+/// A 2.5D height expression as an extrusion's field, height and factor: a number (`25`), a field
+/// (`"floors"`), a field with the height of a row it gives no number for
+/// (`coalesce(to_real("floors"), 4)`), or either field times a number either way round
+/// (`"floors" * 3`). A height or factor of 0 or less (QGIS's roof at or below the ground) isn't
+/// taken.
 pub(super) fn extrusion_height(expr: &str) -> Option<(Option<String>, f64, f64)> {
     let number = |s: &str| s.trim().parse::<f64>().ok().filter(|v| v.is_finite());
     if let Some(h) = number(expr) {
         return (h > 0.0).then_some((None, h, 1.0));
     }
-    if let Some(f) = field_name(expr) {
-        return Some((Some(f), 0.0, 1.0));
+    // A field with the height of a row whose field holds no number, as Export QGIS Style
+    // writes RustGIS's (`coalesce(to_real("f"), 12)`).
+    let fallback = |s: &str| {
+        let inner = s.trim().strip_prefix("coalesce(to_real(")?.strip_suffix(')')?;
+        let (f, h) = inner.rsplit_once("),")?;
+        Some((field_name(f)?, number(h).filter(|&h| h > 0.0)?))
+    };
+    let field = |s: &str| field_name(s).map(|f| (f, 0.0)).or_else(|| fallback(s));
+    if let Some((f, h)) = field(expr) {
+        return Some((Some(f), h, 1.0));
     }
     let (a, b) = split_outside_quotes(expr, '*')?;
-    match (field_name(a), number(b), number(a), field_name(b)) {
+    match (field(a), number(b), number(a), field(b)) {
         // (A bare number is never a field here: `2020 * 2` is no field named 2020.)
-        (Some(f), Some(k), None, _) | (_, None, Some(k), Some(f)) if k > 0.0 => Some((Some(f), 0.0, k)),
+        (Some((f, h)), Some(k), None, _) | (_, None, Some(k), Some((f, h))) if k > 0.0 => Some((Some(f), h, k)),
         _ => None,
     }
 }

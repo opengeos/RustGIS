@@ -5219,6 +5219,20 @@ fn a_two_and_a_half_d_renderer_is_an_extrusion() {
     let mut report = Report::default();
     s.check_extrusion(&mut l, "polygons", &mut report);
     assert!(report.notes.is_empty(), "{:?}", report.notes);
+    // With a height for rows whose field holds no number, only numbers of 0 or less lie flat.
+    let mut fallback = s.clone();
+    if let Some(Some(x)) = fallback.extrusion.as_mut() {
+        x.height = 4.0;
+    }
+    l.dataset.push(None, vec![rustgis_data::Value::Text("b".into()), rustgis_data::Value::Null]);
+    let mut report = Report::default();
+    fallback.check_extrusion(&mut l, "polygons", &mut report);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    l.dataset.push(None, vec![rustgis_data::Value::Text("c".into()), rustgis_data::Value::Int(-2)]);
+    let mut report = Report::default();
+    fallback.check_extrusion(&mut l, "polygons", &mut report);
+    assert_eq!(texts(&report), ["the 2.5D height of 1 of 3 features, whose `value` is a number of 0 or less: drawn flat"]);
+    l.dataset.features.truncate_rows(1);
     // A layer read in place holds only its view's rows: said, without a count. Its source not
     // open yet (none here), its units are taken as metres, said.
     l.dataset.features.truncate_rows(0);
@@ -5363,7 +5377,10 @@ fn a_heat_map_renderer_is_a_heat_map() {
     let h = s.heat.clone().unwrap();
     assert!((h.radius - 8.0 * 96.0 / 25.4).abs() < 1e-9 && !h.metres, "{h:?}");
     assert_eq!((h.weight.as_deref(), h.max), (Some("value"), None));
-    assert_eq!(ramp_at(&h, 0.0), Rgba::new(255, 255, 178, 0));
+    // At 0 the opacity the ramp reaches just past it, which RustGIS's fade takes down to clear
+    // there, as QGIS's ramp rises from clear (no density at all is drawn by neither).
+    assert_eq!(ramp_at(&h, 0.0), Rgba::new(255, 255, 178, 104));
+    assert_eq!(crate::effects::heat_colour(&h.ramp, 0.0).a(), 0);
     assert_eq!(ramp_at(&h, 0.5), Rgba::rgb(253, 141, 60));
     assert_eq!(ramp_at(&h, 1.0), Rgba::rgb(189, 0, 38));
     let t = texts(&report);

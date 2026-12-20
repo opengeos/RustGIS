@@ -425,7 +425,8 @@ Each layer keeps its look:
   map units or metres, which RustGIS can't group by, as QGIS's default 3 mm, noted); a cluster's
   symbol as the circle (its first simple marker's size, fill and outline colour; a fill set by
   `@cluster_color` alone, QGIS's points' colour, is read as the points' own colour, the first
-  point's where they differ, noted for a layer with classes) and the number
+  point's where they differ, noted for a layer with classes; a symbol faded keeps its opacity
+  over a single symbol's colour and is noted over classes) and the number
   written on it (a font marker writing `@cluster_size`, in its colour, at four fifths of the
   circle as QGIS's default symbol does); a displacement's placement (ring, concentric rings or
   grid), its ring's colour (none where it is clear) and width, the room added to the ring, and its
@@ -444,7 +445,9 @@ Each layer keeps its look:
   one is drawn, noted. The 2.5D renderer becomes an
   [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
   (a number above 0, a field, or a field times a number above 0, in the layer's units and
-  converted to metres; features whose field holds no number above 0 lie flat, counted, or for a
+  converted to metres; a field may give a height for rows it holds no number in, as
+  `coalesce(to_real("floors"), 4)`; features whose field holds no number above 0 (or, with such
+  a height, a number of 0 or less) lie flat, counted, or for a
   layer read in place said without a count; another expression, a layer in degrees or a missing
   field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
   shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
@@ -748,7 +751,8 @@ points' own colour (`@cluster_color`) where it has no fill of its own, and the d
 placement, ring and centre symbol; a heat map as QGIS's heat map renderer, its ramp faded in over
 the lowest fifth as RustGIS draws it (QGIS paints a ramp's first colour over the whole view) and
 its weight counting nothing where it gives no number, as RustGIS counts it; and an extrusion as
-QGIS's 2.5D renderer, its height in the layer's units, the walls in the roof's colour, lit where
+QGIS's 2.5D renderer, its height in the layer's units (with its fixed height for rows whose field
+holds no number), the walls in the roof's colour, lit where
 RustGIS lights them, with QGIS's shadow for a cast shadow, raised straight up the map. Graduated
 Colors' first and last classes are written open, as RustGIS draws a value below the first bound or
 above the last in those classes. Sizes are written in millimetres, which QGIS takes at 96 pixels

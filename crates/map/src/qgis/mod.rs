@@ -1006,20 +1006,25 @@ impl Style {
         } else {
             // Features whose height is no number, or 0 or less, lie flat (QGIS draws no number
             // flat, and RustGIS's extrusion rises no lower than the ground): counted, said.
+            // (Where the expression gives a height for no number, only numbers of 0 or less lie flat.)
+            let fallback = x.height > 0.0;
+            let what = if fallback { "a number of 0 or less" } else { "no number above 0" };
             if let Some(f) = x.field.as_deref().filter(|_| layer.is_streamed()) {
                 // A layer read in place holds only its view's rows: said, without a count.
                 report.skipped(
                     name,
-                    format!("the 2.5D height of features whose `{f}` is no number above 0, if there are any (not counted: the layer is read in place): drawn flat"),
+                    format!("the 2.5D height of features whose `{f}` is {what}, if there are any (not counted: the layer is read in place): drawn flat"),
                 );
             } else if let Some((f, i)) = x.field.as_deref().and_then(|f| Some((f, layer.dataset.field_index(f)?))) {
                 let rows = layer.dataset.features.len();
-                let level = (0..rows).filter(|&r| layer.dataset.value(r, i).as_f64().is_none_or(|v| !(v.is_finite() && v > 0.0))).count();
+                let level = (0..rows)
+                    .filter(|&r| match layer.dataset.value(r, i).as_f64().filter(|v| v.is_finite()) {
+                        Some(v) => v <= 0.0,
+                        None => !fallback,
+                    })
+                    .count();
                 if level > 0 {
-                    report.skipped(
-                        name,
-                        format!("the 2.5D height of {level} of {rows} features, whose `{f}` is no number above 0: drawn flat"),
-                    );
+                    report.skipped(name, format!("the 2.5D height of {level} of {rows} features, whose `{f}` is {what}: drawn flat"));
                 }
             }
             if crs.is_none() {
