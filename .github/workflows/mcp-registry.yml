@@ -170,18 +170,22 @@ jobs:
 
       # The registry refuses a pypi package whose version isn't on PyPI. python.yml uploads
       # `rustgis-mcp` after the release's `rustgis` wheels, perhaps after the image is ready: wait
-      # for it in what is left of the three hours. A package still missing then (its upload failed,
-      # or PyPI wasn't set up for it) is left out, so the image and the bundles are still listed.
+      # for it in what is left of the three hours, and at least ten minutes after slow bundles. Each
+      # request is capped so a stalled one can't keep the step from its deadline. A package still
+      # missing then (its upload failed, or PyPI wasn't set up for it) is left out, so the image and
+      # the bundles are still listed.
       # The registry can't change a published version, so that version stays without it.
       - name: Wait for the PyPI package
         env:
           VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
+          deadline=$(( $(date +%s) + 600 ))
+          [ "$WAIT_UNTIL" -gt "$deadline" ] && deadline="$WAIT_UNTIL"
           for id in $(jq -r '.packages[] | select(.registryType == "pypi") | .identifier' "$RUNNER_TEMP/server.json"); do
-            until curl -fsS -o /dev/null "https://pypi.org/pypi/$id/$VERSION/json"; do
-              if [ "$(date +%s)" -ge "$WAIT_UNTIL" ]; then
-                echo "::warning::$id $VERSION isn't on PyPI after 3 hours, so this listing leaves out the PyPI package; the image and the MCP bundles are still listed. A registry version can't be changed once published, so running this workflow again for $VERSION won't add it: the PyPI package is listed again from the next release. If this run stops before publishing, running it by hand with -f version=$VERSION once $id $VERSION is on PyPI lists it with this version."
+            until curl -fsS --max-time 30 -o /dev/null "https://pypi.org/pypi/$id/$VERSION/json"; do
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "::warning::$id $VERSION isn't on PyPI by the deadline (3 hours, or 10 minutes after the bundles), so this listing leaves out the PyPI package; the image and the MCP bundles are still listed. A registry version can't be changed once published, so running this workflow again for $VERSION won't add it: the PyPI package is listed again from the next release. If this run stops before publishing, running it by hand with -f version=$VERSION once $id $VERSION is on PyPI lists it with this version."
                 jq --arg id "$id" '.packages |= map(select(.registryType != "pypi" or .identifier != $id))' \
                   "$RUNNER_TEMP/server.json" > "$RUNNER_TEMP/server.json.new"
                 mv "$RUNNER_TEMP/server.json.new" "$RUNNER_TEMP/server.json"
