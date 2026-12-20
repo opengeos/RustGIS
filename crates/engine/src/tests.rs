@@ -33,6 +33,9 @@ mod symbology_copy;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
+#[cfg(all(feature = "geolibre", not(target_arch = "wasm32")))]
+#[path = "tests/geolibre_left.rs"]
+mod geolibre_left;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/geotiff_crs.rs"]
 mod geotiff_crs;
@@ -13706,6 +13709,75 @@ fn layer_effects_and_imagery_tools() {
     assert!(p.map().layer_by_name("Countries").unwrap().extrusion.is_some() && p.workspaces.len() == 2);
 }
 
+/// A tile layer takes a polygon layer as its mask (#2530), as a feature or raster layer does:
+/// map.setTiles sets it under the layer's own name, lists it, saves it and takes it off with null
+/// or ""; another kind of layer is refused, saying so; renaming the mask layer keeps it, and the
+/// change is undone as any other.
+#[test]
+fn a_tile_layer_takes_a_polygon_layer_as_its_mask() {
+    let mut s = world();
+    let drought = json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true});
+    s.run("map.addTiles", &drought).unwrap();
+    let mask = |s: &Session| s.map().tiles[0].mask.clone();
+    let listed = s.run("map.setTiles", &json!({"name": "Drought", "mask": "countries"})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"));
+    assert_eq!(listed[0]["mask"], "Countries");
+    let refused = s.run("map.setTiles", &json!({"name": "Drought", "mask": "Cities"})).unwrap_err().to_string();
+    assert_eq!(refused, "no polygon layer 'Cities'");
+    let refused = s.run("map.setTiles", &json!({"name": "Drought", "mask": {"raster": "Cities"}})).unwrap_err().to_string();
+    assert_eq!(refused, "a tile layer's mask is a polygon layer's name, or null for none");
+    s.run("map.setTiles", &json!({"name": "Drought", "opacity": 0.5})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"), "kept by a refusal and by another key");
+    // Saved with the project, which an older reader is told it needs, and read back.
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert_eq!(saved["requires"], json!(["tile-mask"]));
+    let reopened = Project::from_json(&saved.to_string()).unwrap();
+    assert_eq!(reopened.map().tiles[0].mask.as_deref(), Some("Countries"));
+    // The mask layer renamed: the tile layer follows it.
+    s.run("layer.rename", &json!({"layer": "Countries", "name": "Nations"})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Nations"));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"));
+    // Taken off, and back with undo.
+    let listed = s.run("map.setTiles", &json!({"name": "Drought", "mask": null})).unwrap();
+    assert_eq!(mask(&s), None);
+    assert!(listed[0].get("mask").is_none(), "{listed}");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"));
+    s.run("map.setTiles", &json!({"name": "Drought", "mask": " "})).unwrap();
+    assert_eq!(mask(&s), None);
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+}
+
+/// Removing the polygon layer a tile layer is masked by (#2530) takes the mask off, so the tile
+/// layer draws whole as it is shown and saved, and says so once; undo brings both back. Removing
+/// a layer no tile layer is masked by says nothing of tile layers.
+#[test]
+fn removing_a_tile_layers_mask_layer_takes_its_mask_off_and_says_so() {
+    let mut s = world();
+    let drought = json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true});
+    s.run("map.addTiles", &drought).unwrap();
+    let said = |s: &mut Session, command: &str, params: Value| {
+        let mark = s.notice_mark();
+        s.run(command, &params).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.text.contains("tile layer(s)")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
+    };
+    assert_eq!(said(&mut s, "layer.remove", json!({"layer": "Cities"})), [], "no tile layer masked by it");
+    s.run("map.setTiles", &json!({"name": "Drought", "mask": "Countries"})).unwrap();
+    assert_eq!(
+        said(&mut s, "layer.remove", json!({"layer": "Countries"})),
+        [(
+            "1 tile layer(s) were masked by the removed layer 'Countries': their mask is taken off, so they draw whole".to_string(),
+            Some(rustgis_data::loss::LossCode::DroppedMask)
+        )]
+    );
+    assert_eq!(s.map().tiles[0].mask, None);
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.map().layer_by_name("Countries").is_some());
+    assert_eq!(s.map().tiles[0].mask.as_deref(), Some("Countries"));
+}
+
 fn offline_field_session(layers: &[&str], empty: bool) -> Session {
     use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
     use rustgis_geom::Coord;
@@ -15734,6 +15806,7 @@ fn plugin_tools_run_off_the_session() {
     let update = |s: &Session| {
         let dataset = s.map().layer_by_name("Cities").unwrap().dataset.clone();
         Ok(rustgis_analysis::ToolResult {
+            findings: None,
             losses: Vec::new(),
             output: rustgis_analysis::Output::Update { layer: "Cities".into(), dataset },
             messages: vec![],
@@ -35090,14 +35163,8 @@ fn rasters_without_coordinates_open_laid_over_the_view() {
     for (name, bytes, (w, h, bands)) in &files {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        // A JPEG is a photo by default (without a GPS position it is named and left out).
-        let jpeg = name.ends_with(".jpg");
-        let mut q = json!({"path": path.display().to_string()});
-        if jpeg {
-            assert!(s.run("layer.addData", &q).is_err(), "a photo without a position is not added");
-            assert!(s.map().layer_by_name("print").is_none());
-            q["as"] = json!("scan");
-        }
+        // A JPEG with no GPS position opens as a scan too, as the TIFF and the PNG do (#4857).
+        let q = json!({"path": path.display().to_string()});
         let r = s.run("layer.addData", &q).unwrap();
         let stem = name.split('.').next().unwrap();
         assert_eq!((r["width"].as_u64(), r["height"].as_u64(), r["bands"].as_u64()), (Some(*w), Some(*h), Some(*bands)), "{r}");
@@ -35112,10 +35179,7 @@ fn rasters_without_coordinates_open_laid_over_the_view() {
         assert!(rl.placement.is_some());
         // The web app's way: the bytes.
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let mut q = json!({"fileName": name, "data": b64, "name": format!("{stem} upload")});
-        if jpeg {
-            q["as"] = json!("scan");
-        }
+        let q = json!({"fileName": name, "data": b64, "name": format!("{stem} upload")});
         let r = s.run("layer.addDataBytes", &q).unwrap();
         assert_eq!((r["georeferenced"].clone(), r["width"].as_u64()), (json!(false), Some(*w)), "{r}");
     }

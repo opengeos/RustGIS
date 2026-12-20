@@ -725,6 +725,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Data cubes' summaries plugin commands left to read off the frame (#3183), with callbacks in
     // the browser (#3883).
     summaries_status(app, ui, t);
+    geolibre_run_status(app, ui, t);
     crate::geocodeui::status(app, ui);
 }
 
@@ -853,8 +854,40 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
 
+/// The GeoLibre run a plugin command left to the app in the web app (#3890), naming its tool and
+/// command, with Cancel: the command runs again once the run has landed, or says it was cancelled.
+/// A cancelled run the page started still holds the runner until it ends, so it stays, its Cancel
+/// off. The runner gives no count, so only the spinner shows it is running.
+fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let Some((running, _, cancelled)) = &app.gp.left_run else { return };
+    let (name, command, cancelled) = (running.name.clone(), running.command.clone(), *cancelled);
+    let size = StripSize::of(app);
+    sep(ui, t);
+    ui.spinner();
+    let mut cancel = size.cancel_first(ui, !cancelled);
+    cancel |= size.cancel_last(ui, !cancelled);
+    let title = crate::pluginstart::title(app, &command);
+    let text = if cancelled {
+        crate::i18n::fmt("Cancelling {tool}…", &[("tool", &name)])
+    } else {
+        crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &name), ("command", &title)])
+    };
+    ui.add(egui::Label::new(egui::RichText::new(text).size(size.text).color(t.text_dim)).truncate());
+    let stop = match app.gp.left_run.as_mut() {
+        Some((running, _, cancelled)) if cancel && !*cancelled => {
+            *cancelled = true;
+            Some(running.clone())
+        }
+        _ => None,
+    };
+    if let Some(running) = stop {
+        app.session.geolibre_run_cancelled(&running);
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+}
+
 /// Whether work is running that the status bar shows with its progress and Cancel: an export, a
-/// file or a layer being read, a download, a plugin command's summary.
+/// file or a layer being read, a download, a plugin command's summary or GeoLibre run.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
@@ -865,7 +898,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || overviews_opening(app).next().is_some() {
         return true;
     }
-    if !app.session.plugin_summaries().is_empty() {
+    if !app.session.plugin_summaries().is_empty() || app.gp.left_run.is_some() {
         return true;
     }
     app.ui.history_jump.is_some() || !app.ui.downloads.is_empty() || reads_under_way(app)
@@ -894,6 +927,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
         overview_status(app, ui, &t);
     }
     summaries_status(app, ui, &t);
+    geolibre_run_status(app, ui, &t);
     if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
     }
@@ -3842,6 +3876,54 @@ mod tests {
         assert_eq!(h.state().session.map().instance_id(), in_view);
         let said = format!("Two maps are named {name}.");
         assert!(h.state().session.notices.iter().any(|n| n.error && n.text.starts_with(&said)), "{:?}", h.state().session.notices);
+    }
+
+    /// A layer Check Geometry flagged: one row with its count in the badge, actions bound to that
+    /// layer, its features a page at a time, Needs rechecking after an edit, gone with its layer.
+    #[test]
+    fn a_geometry_row_counts_lists_and_binds_to_its_layer() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let instance = crate::diagnosticlog::flag_invalid_parcels(&mut app, 25);
+        // Tall enough to show a whole page of features without scrolling the pane.
+        let id = app.session.map().layers.iter().find(|l| l.instance_id() == instance).unwrap().id;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 2000.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        // No toast: the badge changing is the only signal (decision 24).
+        assert!(!h.state().map.toasts.iter().any(|toast| toast.text.contains("invalid geometry")));
+        h.get_by_label("1 needs attention").click();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_some());
+        assert!(h.query_by_label("25 features have invalid geometry.").is_some());
+        assert!(h.query_by_label("Needs rechecking").is_none());
+        h.get_by_label("Show features (25)").click();
+        h.run();
+        assert!(h.query_by_label("1–20 of 25").is_some());
+        h.get_by_label("Next page").click();
+        h.run();
+        assert!(h.query_by_label("21–25 of 25").is_some());
+        h.get_by_label("Select flagged").click();
+        h.run();
+        assert_eq!(h.state().session.map().layer(id).unwrap().selection.len(), 25);
+        assert_eq!(h.state().session.active_layer, Some(id));
+        // An edit to a flagged shape: the row stays, marked.
+        h.state_mut().run("edit.enable", json!({"on": true})).unwrap();
+        let square = json!({"type": "Polygon", "coordinates": [[[-90.0, 35.0], [-89.995, 35.0], [-89.995, 35.005], [-90.0, 35.0]]]});
+        h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": square})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Needs rechecking").is_some());
+        assert!(h.query_by_label("1 needs attention").is_some(), "a row needing a recheck still counts");
+        h.state_mut().run("layer.remove", json!({"layer": id})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_none());
+        assert!(h.query_by_label_contains("need attention").is_none());
     }
 
     /// Command Search runs Export Table through its dialog, once there is a table to export.
