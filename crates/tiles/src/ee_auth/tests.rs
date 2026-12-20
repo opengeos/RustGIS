@@ -198,12 +198,12 @@ fn cancels_and_sign_outs_tell_how_they_ended() {
         )))
     };
     assert_eq!(revoked(), unrevoked("couldn't reach Google: offline"));
-    revoke_with(z, &r, |_, _| Ok(br#"{"error":"invalid_token","error_description":"Token expired or revoked"}"#.to_vec()));
+    revoke_with(z, &r, |_, _| Ok((400, br#"{"error":"invalid_token","error_description":"Token expired or revoked"}"#.to_vec())));
     assert_eq!(revoked(), unrevoked("Google refused it: invalid_token (Token expired or revoked)"));
-    revoke_with(z, &r, |_, _| Ok(b"<html>".to_vec()));
+    revoke_with(z, &r, |_, _| Ok((200, b"<html>".to_vec())));
     assert_eq!(revoked(), unrevoked("Google's answer isn't JSON"));
     for done in [&b""[..], b"{}"] {
-        revoke_with(z, &r, |_, _| Ok(done.to_vec()));
+        revoke_with(z, &r, |_, _| Ok((200, done.to_vec())));
         assert_eq!(revoked(), Some(Revoked::Done));
     }
     // A cancelled sign-in's revocation: what Google answered is its outcome, and a token left
@@ -215,7 +215,7 @@ fn cancels_and_sign_outs_tell_how_they_ended() {
         Err("couldn't reach Google: offline".into())
     });
     assert_eq!((said.as_str(), warning().as_deref()), (unreached, Some(unreached)));
-    assert_eq!(after_cancel(y, &grant, |_, _| Ok(Vec::new())), "the sign-in was cancelled");
+    assert_eq!(after_cancel(y, &grant, |_, _| Ok((200, Vec::new()))), "the sign-in was cancelled");
     assert_eq!(warning().as_deref(), Some(unreached));
     // Still said when a new sign-in starts...
     start_sign_in("my-ee-project", x, None, 0).unwrap();
@@ -232,10 +232,23 @@ fn cancels_and_sign_outs_tell_how_they_ended() {
     assert_eq!(warning(), Some(format!("{unreached}; {held}")));
     let _ = sign_out();
     // Cleared by a confirmed sign-out of its client only.
-    revoke_with(y, &r, |_, _| Ok(Vec::new()));
+    revoke_with(y, &r, |_, _| Ok((200, Vec::new())));
     assert_eq!(warning().as_deref(), Some(unreached));
     revoke_with(x, &r, |_, _| Err("couldn't reach Google: offline".into()));
     assert_eq!(warning().as_deref(), Some(unreached));
-    revoke_with(x, &r, |_, _| Ok(b"{}".to_vec()));
+    // Only a 2xx answer confirms a revocation: an empty 400 doesn't.
+    revoke_with(x, &r, |_, _| Ok((400, Vec::new())));
+    assert_eq!(revoked(), unrevoked("Google answered HTTP 400"));
+    assert_eq!(warning().as_deref(), Some(unreached));
+    assert_eq!(
+        after_cancel(x, &grant, |_, _| Ok((400, Vec::new()))).replace("Google answered HTTP 400", "couldn't reach Google: offline"),
+        unreached
+    );
+    revoke_with(x, &r, |_, _| Ok((200, b"{}".to_vec())));
+    assert_eq!(warning(), None);
+    // A cancelled sign-in's revocation Google confirms clears what was said of its client too.
+    after_cancel(x, &grant, |_, _| Err("couldn't reach Google: offline".into()));
+    assert_eq!(warning().as_deref(), Some(unreached));
+    assert_eq!(after_cancel(x, &grant, |_, _| Ok((200, Vec::new()))), "the sign-in was cancelled");
     assert_eq!(warning(), None);
 }

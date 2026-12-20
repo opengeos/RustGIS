@@ -898,6 +898,15 @@ mod native {
     }
 
     fn post_form_named(who: &str, url: &str, body: &str, still: &Option<crate::cache::Still>) -> Result<Vec<u8>, String> {
+        post_form_answer(who, url, body, still).map(|(_, answer)| answer)
+    }
+
+    /// [`post_form_to`], with the answer's HTTP status (below 500) beside it.
+    pub(crate) fn post_form_status(who: &str, url: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
+        post_form_answer(who, url, body, &None)
+    }
+
+    fn post_form_answer(who: &str, url: &str, body: &str, still: &Option<crate::cache::Still>) -> Result<(u16, Vec<u8>), String> {
         let resp = send_form(
             still,
             || agent(true).post(url).header("Content-Type", "application/x-www-form-urlencoded").header("Accept", "application/json"),
@@ -907,7 +916,7 @@ mod native {
         if status >= 500 {
             return Err(format!("{who} answered HTTP {status}"));
         }
-        crate::cache::read_bounded(resp.into_body(), 1 << 20)
+        Ok((status, crate::cache::read_bounded(resp.into_body(), 1 << 20)?))
     }
 
     /// Request preparation (including TLS setup) can wait; the final send has its own check.

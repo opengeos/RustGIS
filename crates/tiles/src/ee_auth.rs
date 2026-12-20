@@ -310,7 +310,7 @@ mod native {
     use std::sync::{Arc, Mutex};
 
     use super::Info;
-    use crate::arcgis_auth::{Callback, Grant, Revocation, bind, post_form_to, random_token, serve_callback};
+    use crate::arcgis_auth::{Callback, Grant, Revocation, bind, post_form_status, post_form_to, random_token, serve_callback};
 
     /// The sign-in under way, or how the last one ended.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -507,19 +507,21 @@ mod native {
             Err(grant) => grant,
         };
         // Sent here, on the sign-in's own thread: what Google answered is the sign-in's outcome.
-        Err(after_cancel(&p.client_id, &grant, |url, body| post_form_to("Google", url, body)))
+        Err(after_cancel(&p.client_id, &grant, |url, body| post_form_status("Google", url, body)))
     }
 
     /// What a sign-in cancelled after Google gave its grant ends with: its grant revoked with
     /// `post` (a test's endpoint), or, when it can't be, why its token stays valid, which is also
     /// the [`warning`] for its client.
-    pub(super) fn after_cancel(client_id: &str, grant: &Grant, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> String {
+    pub(super) fn after_cancel(client_id: &str, grant: &Grant, post: impl FnOnce(&str, &str) -> Result<(u16, Vec<u8>), String>) -> String {
         // Google revokes an account's whole grant to a client: revoking this one could end the
         // session kept with the same client too, while RustGIS still shows it.
         let said = if super::holds_client(client_id) { HELD.to_string() } else { revoke_cancelled(grant, post) };
+        // Confirmed (the plain cancel), Google has revoked the account's whole grant to the
+        // client, as a sign-out's revocation does: what was said of it goes.
+        let mut f = flow();
+        f.unrevoked.retain(|(c, _)| c != client_id);
         if said != CANCELLED {
-            let mut f = flow();
-            f.unrevoked.retain(|(c, _)| c != client_id);
             f.unrevoked.push((client_id.to_string(), said.clone()));
         }
         said
@@ -527,7 +529,7 @@ mod native {
 
     /// Revokes a cancelled sign-in's grant with `post` (a test's endpoint) and gives what the
     /// sign-in ends with: the cancel, or that its token stays valid at Google.
-    pub(super) fn revoke_cancelled(grant: &Grant, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> String {
+    pub(super) fn revoke_cancelled(grant: &Grant, post: impl FnOnce(&str, &str) -> Result<(u16, Vec<u8>), String>) -> String {
         let r = super::revocation(&grant.access_token, grant.refresh_token.as_deref());
         match unconfirmed(post(&r.endpoint, &r.body)) {
             None => CANCELLED.into(),
@@ -541,7 +543,7 @@ mod native {
         flow().revoked = Some(Revoked::Sending);
         let spawned = std::thread::Builder::new()
             .name("rustgis-ee-revoke".into())
-            .spawn(move || revoke_with(&client_id, &r, |url, body| post_form_to("Google", url, body)));
+            .spawn(move || revoke_with(&client_id, &r, |url, body| post_form_status("Google", url, body)));
         if let Err(e) = spawned {
             flow().revoked =
                 Some(Revoked::Failed(unrevoked("the signed-out token", &format!("the system refused a thread to send it on: {e}"))));
@@ -551,7 +553,7 @@ mod native {
     /// Sends `r`, the revocation of a session signed in with `client_id`, with `post` (a test's
     /// endpoint) and tells how it went. Confirmed, Google has revoked the account's whole grant to
     /// that client: the tokens cancelled sign-ins left valid with it are no longer said.
-    pub(super) fn revoke_with(client_id: &str, r: &Revocation, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) {
+    pub(super) fn revoke_with(client_id: &str, r: &Revocation, post: impl FnOnce(&str, &str) -> Result<(u16, Vec<u8>), String>) {
         let outcome = match unconfirmed(post(&r.endpoint, &r.body)) {
             None => Revoked::Done,
             Some(why) => Revoked::Failed(unrevoked("the signed-out token", &why)),
@@ -565,15 +567,21 @@ mod native {
 
     /// Why Google's answer to a revocation doesn't confirm it, if it doesn't. Google answers a
     /// revocation with HTTP 200 and no error; a refusal is `{"error": "…"}`, often with HTTP 400.
-    fn unconfirmed(answer: Result<Vec<u8>, String>) -> Option<String> {
-        let body = match answer {
-            Ok(body) => body,
+    /// Only a 2xx answer confirms it.
+    fn unconfirmed(answer: Result<(u16, Vec<u8>), String>) -> Option<String> {
+        let (status, body) = match answer {
+            Ok(answer) => answer,
             Err(e) => return Some(e),
         };
+        let json = serde_json::from_slice::<serde_json::Value>(&body);
+        let refused = json.as_ref().is_ok_and(|v| v.get("error").is_some());
+        if !(200..300).contains(&status) && !refused {
+            return Some(format!("Google answered HTTP {status}"));
+        }
         if body.iter().all(u8::is_ascii_whitespace) {
             return None;
         }
-        match serde_json::from_slice::<serde_json::Value>(&body) {
+        match json {
             Ok(v) if v.get("error").is_none() => None,
             Ok(v) => {
                 let code = v["error"].as_str().unwrap_or("error");
