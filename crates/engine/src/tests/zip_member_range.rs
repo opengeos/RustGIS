@@ -101,6 +101,7 @@ fn serve(body: Vec<u8>, ranges: bool) -> Served {
 
 /// [`serve`], with an ETag that changes after the first `after` answers (none when `None`): a file
 /// replaced between requests.
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 fn serve_changing(body: Vec<u8>, ranges: bool, after: Option<usize>) -> Served {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -261,4 +262,41 @@ fn many_members_or_a_changed_file_are_read_from_one_whole_download() {
     crate::cmd::layer::download_data_picking(&url, false, Some("escolas"), 1 << 30, Box::new(move |r| drop(tx.send(r))));
     assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap(), archive());
     whole_once(&changed);
+}
+
+/// The notices since `mark` that say what a read by range left out.
+fn left_out(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().filter(|n| n.text.contains("not read: only the files of layer")).map(|n| n.text.clone()).collect()
+}
+
+/// Members a read by range left out are said once, by the command and by the app's download;
+/// nothing is said when the layer's files are all the archive holds.
+#[test]
+fn a_read_by_range_says_once_what_it_left_out() {
+    let said = ["2 members of t.zip not read: only the files of layer 'Escolas' were fetched".to_string()];
+    let served = serve(archive(), true);
+    let url = format!("{}/t.zip", served.base);
+    let mut s = world();
+    let mark = s.notice_mark();
+    s.run("layer.addUrl", &json!({"url": url, "layer": "Escolas"})).unwrap();
+    assert_eq!(left_out(&s, mark), said);
+
+    let mark = s.notice_mark();
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cmd::layer::download_data_picking(&url, false, Some("Escolas"), 1 << 30, Box::new(move |r| drop(tx.send(r))));
+    let got = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+    let id = s.download_started();
+    assert!(s.download_landed(id, got));
+    s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": "Escolas"})).unwrap();
+    assert_eq!(left_out(&s, mark), said);
+
+    // A zip of the layer's file alone, larger than its last bytes asked for: read by range, silent.
+    let rows: String = (0..6_000).map(|i| format!("{},{},{}\n", -43.0 + f64::from(i) * 1e-4, -20.0, i)).collect();
+    let csv = format!("lon,lat,n\n{rows}");
+    let alone = serve(zip(&[("escolas.csv", csv.as_bytes(), false)]), true);
+    let mark = s.notice_mark();
+    let r = s.run("layer.addUrl", &json!({"url": format!("{}/t.zip", alone.base), "layer": "escolas"})).unwrap();
+    assert_eq!(features(&s, &r["layer"]), 6_000, "{r}");
+    assert!(left_out(&s, mark).is_empty(), "{:?}", left_out(&s, mark));
+    assert!(alone.ranges.lock().unwrap().iter().all(|r| !r.is_empty()), "{:?}", alone.ranges.lock().unwrap());
 }

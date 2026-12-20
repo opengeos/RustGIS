@@ -8683,6 +8683,8 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
                 return add_cog(s, p, url, true);
             }
         }
+        // The members of a zip a read by range left out (#5084), said once it is added.
+        let mut unfetched = None;
         let bytes = if is_grads_address(url) {
             download_grads_blocking_with(url, public, anonymous)?
         } else if rustgis_data::io::shapefile_part_urls(url).is_some() {
@@ -8691,7 +8693,9 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             super::zip_range::wanted(url, ps(p, "layer"), b(p, "whole") == Some(true)).filter(|_| p.get("bytes").is_none_or(Value::is_null))
         {
             // Only the members "layer" picks, by range, where the server answers ranges (#5084).
-            super::zip_range::fetch_blocking(&fetch_url, want, public).map_err(named)?
+            let (zip, note) = super::zip_range::fetch_blocking(&fetch_url, want, public).map_err(named)?;
+            unfetched = note;
+            zip
         } else if public {
             crate::render::rustgis_tiles::cache::download_public_within(
                 &fetch_url,
@@ -8718,7 +8722,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             super::raster::ByteRead { asked, encoding: encoding.as_deref(), fetched: is_grads_address(url), ..Default::default() },
         )
         .map_err(named)?;
-        for note in [left_out, cut].into_iter().flatten() {
+        for note in [left_out, cut, unfetched].into_iter().flatten() {
             s.notify(note, false);
         }
         if let Some(note) = unread {
@@ -9408,16 +9412,18 @@ pub fn download_data_picking(url: &str, public: bool, layer: Option<&str>, max: 
     if let Some(want) = super::zip_range::wanted(url, layer, false) {
         let ceiling =
             if public { crate::render::rustgis_tiles::address::Reach::Public } else { crate::render::rustgis_tiles::address::Reach::Local };
+        // Each request counts into the download's progress, as its first does.
+        let progress = cache::current_progress();
+        let counted = progress.clone();
         let get: super::zip_range::Get = std::sync::Arc::new(move |u: &str, max: usize, done: cache::FetchedDone| {
-            cache::download_limited_reaching_with_origin(u, max, None, ceiling, done)
+            cache::with_progress(counted.clone(), || cache::download_limited_reaching_with_origin(u, max, None, ceiling, done))
         });
         let at = url.to_string();
-        let whole: super::zip_range::Whole =
-            Box::new(
-                move |done: cache::Done| {
-                    if public { cache::download_public_limited(&at, max, done) } else { cache::download_limited(&at, max, done) }
-                },
-            );
+        let whole: super::zip_range::Whole = Box::new(move |done: cache::Done| {
+            cache::with_progress(progress, || {
+                if public { cache::download_public_limited(&at, max, done) } else { cache::download_limited(&at, max, done) }
+            })
+        });
         return super::zip_range::fetch(url.to_string(), want.to_string(), max, get, whole, done);
     }
     if is_grads_address(url) {
@@ -11192,6 +11198,8 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let asked = if coverage { super::raster::coverage_system(s, p, &url) } else { None };
     // A service's answer said so already ([`features_answer`](super::service::features_answer)).
     let unread = if service || coverage { None } else { unread_pages_note(p, &url, &bytes) };
+    // The members of a zip the app's read by range left out (#5084), said once it is added.
+    let unfetched = super::zip_range::take_left_out(&url, ps(p, "layer"));
     let r = super::raster::add_named_bytes_read(
         s,
         p,
@@ -11200,7 +11208,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         b(p, "zoom"),
         super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref(), fetched: is_grads_address(&url) },
     )?;
-    for note in [left_out, cut].into_iter().flatten() {
+    for note in [left_out, cut, unfetched].into_iter().flatten() {
         s.notify(note, false);
     }
     if let Some(note) = unread {

@@ -41,9 +41,10 @@ pub enum AfterTail {
     Unsupported(&'static str),
 }
 
-/// What comes after an archive's last bytes, `tail` (at most [`TAIL`] of them).
-pub fn after_tail(tail: &[u8]) -> AfterTail {
-    if (tail.len() as u64) < TAIL {
+/// What comes after an archive's last bytes, `tail`, of the `asked` last ones (at most [`TAIL`]):
+/// fewer than asked are the whole archive.
+pub fn after_tail(tail: &[u8], asked: u64) -> AfterTail {
+    if (tail.len() as u64) < asked {
         return AfterTail::Whole;
     }
     // The end record is the last one, as the zip reader finds it.
@@ -145,6 +146,11 @@ impl Directory {
         Ok(Directory { bytes, at, entries: found })
     }
 
+    /// How many members (not folders) the archive holds.
+    pub fn members(&self) -> usize {
+        self.entries.iter().filter(|e| !e.name.ends_with('/')).count()
+    }
+
     /// The records `want` (Add Data's `"layer"`) needs, in the directory's order, or `None` when
     /// only the whole archive tells ([`choose`]) or its records don't lie where the directory says.
     pub fn pick(&self, want: &str) -> Option<Vec<Part>> {
@@ -186,15 +192,6 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     let folder = |n: &str| n.rsplit_once('/').map(|(f, _)| f.to_string());
     let fork = |n: &str| n.split('/').any(|part| part == "__macosx" || part.starts_with("._"));
     let member = |n: &str| !n.ends_with('/') && !fork(n);
-    // Members named `stem` or `stem.<anything>` (in `stem`'s folder).
-    let beside = |stem: &str| {
-        names
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| member(n) && (*n == stem || n.starts_with(&format!("{stem}."))))
-            .map(|(i, _)| i)
-            .collect::<Vec<usize>>()
-    };
     if crate::io::is_zip_geotiff_layer(&want) {
         let named = leaf(&want);
         let stem = named.rsplit_once('.').map_or(named.as_str(), |(s, _)| s).to_string();
@@ -247,12 +244,28 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
             picks(&leaf(path)).then(|| path.to_string())
         })
         .collect();
+    if stems.is_empty() {
+        return None;
+    }
     stems.sort();
     stems.dedup();
-    let mut chosen: Vec<usize> = stems.iter().flat_map(|s| beside(s)).collect();
-    chosen.sort_unstable();
-    chosen.dedup();
-    (!chosen.is_empty()).then_some(chosen)
+    // The members named `stem` or `stem.<anything>`, by each such `stem`, found once for all.
+    let mut beside: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
+    for (i, n) in names.iter().enumerate().filter(|(_, n)| member(n)) {
+        let dots = n.match_indices('.').map(|(at, _)| at).chain([n.len()]);
+        for at in dots {
+            beside.entry(n.get(..at).unwrap_or(n)).or_default().push(i);
+        }
+    }
+    // Past MAX_PARTS, the whole archive: no more are looked for.
+    let mut chosen = std::collections::BTreeSet::new();
+    for i in stems.iter().filter_map(|s| beside.get(s.as_str())).flatten() {
+        chosen.insert(*i);
+        if chosen.len() > MAX_PARTS {
+            return None;
+        }
+    }
+    (!chosen.is_empty()).then(|| chosen.into_iter().collect())
 }
 
 /// The records fetched, put together as a zip of their own: each as it came, its directory record
@@ -353,6 +366,12 @@ mod tests {
         assert_eq!(chosen(&["Escolas 2023.csv", "x.csv"], "2023"), Some(vec![0]));
         // A member that isn't read as a layer names none: the whole archive says which there are.
         assert_eq!(chosen(&["dados.csv", "mapa.tif"], "mapa"), None);
+        // Thousands of members a layer's name gives: the whole archive, found without visiting
+        // every name for each.
+        let many: Vec<String> = (0..20_000).map(|i| format!("d{i:05}/x.csv")).collect();
+        assert_eq!(choose(many.iter().map(String::as_str), "x"), None);
+        let few: Vec<String> = (0..3).map(|i| format!("d{i}/x.csv")).chain(["d0/x.prj".to_string(), "d0/x.csv.cst".into()]).collect();
+        assert_eq!(choose(few.iter().map(String::as_str), "x"), Some(vec![0, 1, 2, 3, 4]));
     }
 
     /// A member as [`build`] writes it.
@@ -426,7 +445,7 @@ mod tests {
 
     /// What `want` reads of `archive` by range, as the parts asked for would come, read back.
     fn by_range(archive: &[u8], want: &str) -> Option<Vec<(String, Vec<u8>)>> {
-        let directory = match after_tail(&archive[archive.len() - TAIL as usize..]) {
+        let directory = match after_tail(&archive[archive.len() - TAIL as usize..], TAIL) {
             AfterTail::Directory(d) => d,
             AfterTail::Fetch { first, last, entries } => {
                 Directory::parse(archive[first as usize..=last as usize].to_vec(), first, entries).unwrap()
@@ -461,7 +480,7 @@ mod tests {
         let a = Member { comment: 40_000, ..member("a.csv", b"x\n1\n".to_vec()) };
         let b = Member { comment: 40_000, ..member("b.csv", b"y\n2\n".to_vec()) };
         let archive = build(&[a, b]);
-        assert!(matches!(after_tail(&archive[archive.len() - TAIL as usize..]), AfterTail::Fetch { entries: 2, .. }));
+        assert!(matches!(after_tail(&archive[archive.len() - TAIL as usize..], TAIL), AfterTail::Fetch { entries: 2, .. }));
         assert_eq!(by_range(&archive, "b"), Some(vec![("b.csv".to_string(), b"y\n2\n".to_vec())]));
     }
 
@@ -478,11 +497,15 @@ mod tests {
 
     #[test]
     fn a_short_answer_is_the_whole_archive_and_zip64_is_read_whole() {
-        assert!(matches!(after_tail(b"PK"), AfterTail::Whole));
+        assert!(matches!(after_tail(b"PK", TAIL), AfterTail::Whole));
+        // As many as were asked for (fewer than TAIL, the most a download may take) aren't the whole archive.
+        let mut short = vec![0u8; 100];
+        short[78..82].copy_from_slice(&END.to_le_bytes());
+        assert!(!matches!(after_tail(&short, 100), AfterTail::Whole));
         let mut tail = vec![0u8; TAIL as usize];
         let n = tail.len();
         tail[n - 22..n - 18].copy_from_slice(&END.to_le_bytes());
         tail[n - 42..n - 38].copy_from_slice(&LOCATOR64.to_le_bytes());
-        assert!(matches!(after_tail(&tail), AfterTail::Unsupported("ZIP64")));
+        assert!(matches!(after_tail(&tail, TAIL), AfterTail::Unsupported("ZIP64")));
     }
 }
