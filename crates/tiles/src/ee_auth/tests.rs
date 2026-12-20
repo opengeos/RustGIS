@@ -1,6 +1,12 @@
 use super::*;
 
-// The session is shared by the process's tests: only `the_session_renews_and_signs_out` keeps one.
+// The session and the sign-in's progress are shared by the process's tests: the tests that
+// change them take turns.
+#[cfg(not(target_arch = "wasm32"))]
+fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    TURN.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// The sign-in page asks Google for the read-only Earth Engine scope alone, with the PKCE
 /// challenge of the verifier and the loopback redirect; the exchange sends the verifier back.
@@ -73,6 +79,15 @@ fn token_answers() {
     );
     assert_eq!(parse_grant(b"<html>", 0).unwrap_err(), "Google's token answer isn't JSON");
     assert_eq!(parse_grant(br#"{"access_token":"bad token\r\nX: y"}"#, 0).unwrap_err(), "Google gave no access token");
+    // The sign-in's answer must say it granted Earth Engine; a renewal's may leave `scope` out.
+    assert_eq!(
+        parse_sign_in_grant(br#"{"access_token":"t"}"#, 0).unwrap_err(),
+        "Google didn't grant access to Earth Engine: sign in again and allow it on Google's page"
+    );
+    assert!(
+        parse_sign_in_grant(br#"{"access_token":"t","scope":"openid https://www.googleapis.com/auth/earthengine.readonly"}"#, 0).is_ok()
+    );
+    assert!(parse_grant(br#"{"access_token":"t"}"#, 0).is_ok());
     // No lifetime: an hour.
     assert_eq!(parse_grant(br#"{"access_token":"t"}"#, 0).unwrap().expires_at, 3600);
     // Its Debug form hides the tokens.
@@ -84,6 +99,7 @@ fn token_answers() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_session_renews_and_signs_out() {
+    let _turn = one_at_a_time();
     let client = "42-x.apps.googleusercontent.com";
     let grant = |token: &str, expires_at: i64| Grant {
         access_token: token.into(),
@@ -137,4 +153,63 @@ fn the_session_renews_and_signs_out() {
     let r = sign_out().unwrap();
     assert_eq!((r.endpoint.as_str(), r.body.as_str()), ("https://oauth2.googleapis.com/revoke", "token=1%2F%2Frefresh"));
     assert!(signed_in().is_none() && authorization().is_none() && sign_out().is_none());
+    // A sign-in kept tells it at once; when its session ends (signed out, or its renewal
+    // refused), its progress is idle again rather than signed in beside no session.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let info = keep("my-ee-project", client, None, grant("kept", now_secs() + 3600), &cancel).unwrap();
+    assert_eq!(progress(), Progress::Done(info));
+    let _ = sign_out();
+    assert_eq!(progress(), Progress::Idle);
+    keep("my-ee-project", client, None, grant("kept", now_secs() + 10), &cancel).unwrap();
+    assert!(authorization_fresh_using(|_, _| Ok(br#"{"error":"invalid_grant"}"#.to_vec())).is_none());
+    assert_eq!(progress(), Progress::Idle);
+    // Cancelled before it is kept: nothing is kept, and the grant comes back to be revoked.
+    cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    let back = keep("my-ee-project", client, None, grant("cancelled", now_secs() + 3600), &cancel).unwrap_err();
+    assert_eq!(back.access_token, "cancelled");
+    assert!(signed_in().is_none() && progress() == Progress::Idle);
+}
+
+/// A cancelled sign-in's warning reaches its progress, or the warning when a newer sign-in
+/// replaced it; a sign-out's revocation tells how it went at the token endpoint.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn cancels_and_sign_outs_tell_how_they_ended() {
+    let _turn = one_at_a_time();
+    let held = "the sign-in was cancelled; its token wasn't revoked at Google, as that could end the sign-in kept with the same client too";
+    let started = {
+        let mut f = flow();
+        f.started += 1;
+        f.started
+    };
+    tell(started, Err(held.into()));
+    assert_eq!(progress(), Progress::Failed(held.to_string()));
+    // Replaced by a newer sign-in: what it left is the warning; a plain cancel leaves nothing.
+    flow().started += 1;
+    tell(started, Err(UNREACHED.into()));
+    tell(started, Err("the sign-in was cancelled".into()));
+    assert_eq!(
+        warning().as_deref(),
+        Some("the sign-in was cancelled, but Google couldn't be reached to revoke its token: it may stay valid there until it expires")
+    );
+    assert_eq!(progress(), Progress::Failed(held.to_string()));
+    let r = Revocation { endpoint: REVOKE.into(), body: "token=1%2F%2Fr".into() };
+    revoke_with(&r, |url, body| {
+        assert_eq!((url, body), ("https://oauth2.googleapis.com/revoke", "token=1%2F%2Fr"));
+        Err("couldn't reach Google: offline".into())
+    });
+    let unrevoked = |why: &str| {
+        Some(Revoked::Failed(format!(
+            "the signed-out token wasn't revoked at Google ({why}): it stays valid there until it expires or its access is removed in your Google Account"
+        )))
+    };
+    assert_eq!(revoked(), unrevoked("couldn't reach Google: offline"));
+    revoke_with(&r, |_, _| Ok(br#"{"error":"invalid_token","error_description":"Token expired or revoked"}"#.to_vec()));
+    assert_eq!(revoked(), unrevoked("Google refused it: invalid_token (Token expired or revoked)"));
+    revoke_with(&r, |_, _| Ok(b"<html>".to_vec()));
+    assert_eq!(revoked(), unrevoked("Google's answer isn't JSON"));
+    for done in [&b""[..], b"{}"] {
+        revoke_with(&r, |_, _| Ok(done.to_vec()));
+        assert_eq!(revoked(), Some(Revoked::Done));
+    }
 }

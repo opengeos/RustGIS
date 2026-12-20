@@ -6914,6 +6914,8 @@ fn hostile_skips(id: &str) -> bool {
                     // Signs every session out, which the process's other tests use (its junk is
                     // covered by an_arcgis_token_in_a_service_address_reaches_its_layers).
                     | "arcgis.signOut"
+                    // Signs out of Earth Engine, which `cmd::ee`'s tests sign in to without sending.
+                    | "ee.signOut"
     )
 }
 

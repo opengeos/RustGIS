@@ -748,7 +748,10 @@ project, whose loopback redirect (`http://127.0.0.1:7291/`) needs no registratio
 that the client secret is missing, add `"clientSecret"`, shown beside the client ID; it stays in
 memory. It asks for read-only access to Earth Engine. The session lives in memory; `ee.status`
 shows it and says when its access token has expired, and `ee.signOut` forgets it and revokes it at
-Google. No command reads Earth Engine data with it yet.
+Google. No command reads Earth Engine data with it yet. The sign-in waits for the browser while
+RustGIS keeps running: a one-shot `rustgis-cli run --cmd 'ee.signIn={…}'` prints the sign-in address
+and exits before the browser comes back, so sign in from the desktop app, Python, or an MCP session
+(`rustgis-cli mcp`).
 
 ### Catalogues
 

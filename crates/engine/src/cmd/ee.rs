@@ -44,7 +44,11 @@ pub fn status() -> Value {
         }
         v
     });
-    json!({"session": session, "signIn": progress()})
+    let mut status = json!({"session": session, "signIn": progress(), "signOut": revocation()});
+    if let w @ Value::String(_) = warning() {
+        status["warning"] = w;
+    }
+    status
 }
 
 /// What `ee.status` says of a session whose access token has expired.
@@ -59,6 +63,35 @@ fn progress() -> Value {
         Progress::Done(i) => json!({"state": "signedIn", "project": i.project}),
         Progress::Failed(e) => json!({"state": "failed", "error": e}),
     }
+}
+
+/// How the last sign-out's revocation at Google went; null when none was sent.
+#[cfg(not(target_arch = "wasm32"))]
+fn revocation() -> Value {
+    use ee_auth::Revoked;
+    match ee_auth::revoked() {
+        None => Value::Null,
+        Some(Revoked::Sending) => json!({"state": "revoking"}),
+        Some(Revoked::Done) => json!({"state": "revoked"}),
+        Some(Revoked::Failed(e)) => json!({"state": "failed", "error": e}),
+    }
+}
+
+/// The browser doesn't sign in, so it doesn't revoke either.
+#[cfg(target_arch = "wasm32")]
+fn revocation() -> Value {
+    Value::Null
+}
+
+/// What a cancelled sign-in replaced by a newer one left to say (a token it couldn't revoke).
+#[cfg(not(target_arch = "wasm32"))]
+fn warning() -> Value {
+    ee_auth::warning().map_or(Value::Null, Value::from)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn warning() -> Value {
+    Value::Null
 }
 
 /// The browser doesn't sign in (see `start`).
@@ -120,23 +153,24 @@ fn start(_project: &str, _client_id: &str, _client_secret: Option<&str>, _port: 
     Err("signing in to Earth Engine needs the desktop app or the command line".into())
 }
 
-/// Said when a sign-out's revocation couldn't be sent.
-#[cfg(not(target_arch = "wasm32"))]
-const UNREVOKED: &str = "Earth Engine's sign-in token wasn't revoked at Google: the system refused a thread to send the revocation on, so Google still accepts the token.";
-
-fn sign_out(s: &mut Session, _p: &Value) -> CmdResult {
+/// Cancels a sign-in under way first, so it can't keep a session after the sign-out, then forgets
+/// the session and revokes it at Google off the window's thread; `ee.status` tells how that went.
+fn sign_out(_s: &mut Session, _p: &Value) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    ee_auth::cancel_sign_in();
     let revocation = ee_auth::sign_out();
     let signed_out = revocation.is_some();
-    // Sent off the window's thread; refused a thread, it is said rather than sent here.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(r) = revocation
-        && crate::render::rustgis_tiles::arcgis_auth::revoke_all(vec![r]).is_err()
-    {
-        s.notify(UNREVOKED.to_string(), true);
+    if let Some(r) = revocation {
+        ee_auth::revoke(r);
     }
     #[cfg(target_arch = "wasm32")]
-    let _ = (s, revocation);
-    Ok(json!({"signedOut": signed_out, "session": Value::Null}))
+    let _ = revocation;
+    let mut out = json!({"signedOut": signed_out, "session": Value::Null});
+    if signed_out {
+        out["signOut"] = self::revocation();
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -179,6 +213,13 @@ mod tests {
         }
     }
 
+    /// The session and the sign-in's progress are the process's: the tests that change them take
+    /// turns (the hostile runs leave `ee.signOut` out, see `hostile_skips`).
+    fn one_at_a_time() -> std::sync::MutexGuard<'static, ()> {
+        static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        TURN.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// A client secret of the wrong kind is refused without being repeated.
     #[test]
     fn a_client_secret_is_refused_without_its_value() {
@@ -203,13 +244,16 @@ mod tests {
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_client_secret_reaches_no_record() {
+        let _turn = one_at_a_time();
         let secret = "GOCSPX-sentinel_3368";
         let mut s = Session::new(crate::Project::default());
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let params =
             json!({"project": "my-ee-project", "clientId": "1-a.apps.googleusercontent.com", "clientSecret": secret, "port": port});
         let result = s.run("ee.signIn", &params).unwrap();
-        s.run("ee.cancelSignIn", &json!({})).unwrap();
+        // A sign-out cancels the sign-in under way, so it can't keep a session after it.
+        assert_eq!(s.run("ee.signOut", &json!({})).unwrap(), json!({"signedOut": false, "session": null}));
+        assert_eq!(s.run("ee.status", &json!({})).unwrap()["signIn"], json!({"state": "failed", "error": "the sign-in was cancelled"}));
         let mut recording = Vec::new();
         s.log.write(&mut recording, false).unwrap();
         let text = format!("{result}\n{}\n{:?}", String::from_utf8(recording).unwrap(), s.notices);
@@ -222,6 +266,7 @@ mod tests {
     /// An expired session is said, with what to do.
     #[test]
     fn status_says_an_expired_session() {
+        let _turn = one_at_a_time();
         use crate::render::rustgis_tiles::arcgis_auth::Grant;
         let mut s = Session::new(crate::Project::default());
         assert_eq!(s.run("ee.status", &json!({})).unwrap()["session"], Value::Null);
