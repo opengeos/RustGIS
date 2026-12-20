@@ -773,17 +773,17 @@ pixels to the inch as RustGIS's points are, and scales divided by 0.945. What th
 yet (labels, diagrams, sizes, colours and angles by field or expression, masks, points' hash marks,
 lines of markers and arrows), isn't in a style at all (definition queries, which QGIS keeps on the
 layer as its filter, and time windows), QGIS has no setting for (bins, display filters, draw
-priority, Merge features or Fill outside kept but not drawn, clusters or displacement kept under a
-heat map, an extrusion's base and walls facing away) or a 2.5D renderer can't draw (an extrusion of
-a layer with classes, or of a layer in degrees, written flat) is said with
-[`dropped.qgis-export`](loss-codes.md#dropped.qgis-export), as are the point symbols kept under a
-heat map; proportional symbols, written as one symbol, classes by an expression, written as RustGIS
-has it, image markers, written as circles, gradient and shapeburst fills, written as their first
-colour, and an extrusion, raised by QGIS on the map rather than in RustGIS's oblique view, with
-[`approximated.qgis-export`](loss-codes.md#approximated.qgis-export). A heat map's weight gets a
-plain notice: a weight below 0, if there is one, takes heat off in QGIS (RustGIS adds nothing), and
-a field of text's values that aren't numbers count 1 there. A raster's or a graphics layer's style
-isn't written.
+priority, an extrusion's base and walls facing away), a style can't keep undrawn (Merge features or
+Fill outside kept but not drawn, clusters or displacement kept under a heat map) or a 2.5D renderer
+can't draw (an extrusion of a layer with classes, or of a layer in degrees, written flat) is said
+with [`dropped.qgis-export`](loss-codes.md#dropped.qgis-export), as are the point symbols kept under
+a heat map; proportional symbols, written as one symbol, classes by an expression, written as
+RustGIS has it, image markers, written as circles, gradient and shapeburst fills, written as their
+first colour, and an extrusion, raised by QGIS on the map rather than in RustGIS's oblique view,
+with [`approximated.qgis-export`](loss-codes.md#approximated.qgis-export). A heat map's weight gets
+a plain notice: a weight below 0, if there is one, takes heat off in QGIS (RustGIS adds nothing),
+and a field of text's values that aren't numbers count 1 there. A raster's or a graphics layer's
+style isn't written.
 
 ## Layers pane terminology
 
