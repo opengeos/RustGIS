@@ -170,12 +170,14 @@ fn the_session_renews_and_signs_out() {
     assert!(signed_in().is_none() && progress() == Progress::Idle);
 }
 
-/// A cancelled sign-in's warning reaches its progress, or the warning when a newer sign-in
-/// replaced it; a sign-out's revocation tells how it went at the token endpoint.
+/// A cancelled sign-in's outcome is its progress; a token it left valid at Google is said until
+/// a sign-out of its client is confirmed revoked; a sign-out's revocation tells how it went at the
+/// token endpoint.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn cancels_and_sign_outs_tell_how_they_ended() {
     let _turn = one_at_a_time();
+    let (x, y, z) = ("42-x.apps.googleusercontent.com", "43-y.apps.googleusercontent.com", "44-z.apps.googleusercontent.com");
     let held = "the sign-in was cancelled; its token wasn't revoked at Google, as that could end the sign-in kept with the same client too";
     let started = {
         let mut f = flow();
@@ -184,50 +186,56 @@ fn cancels_and_sign_outs_tell_how_they_ended() {
     };
     tell(started, Err(held.into()));
     assert_eq!(progress(), Progress::Failed(held.to_string()));
-    // Replaced by a newer sign-in: what it left is the warning; a plain cancel leaves nothing.
-    flow().started += 1;
-    let unreached = "the sign-in was cancelled, but its token wasn't revoked at Google (couldn't reach Google: offline): it stays valid there until it expires or its access is removed in your Google Account";
-    tell(started, Err(unreached.into()));
-    tell(started, Err("the sign-in was cancelled".into()));
-    assert_eq!(warning().as_deref(), Some(unreached));
-    assert_eq!(progress(), Progress::Failed(held.to_string()));
+    // A sign-out's revocation.
     let r = Revocation { endpoint: REVOKE.into(), body: "token=1%2F%2Fr".into() };
-    revoke_with(&r, |url, body| {
+    revoke_with(z, &r, |url, body| {
         assert_eq!((url, body), ("https://oauth2.googleapis.com/revoke", "token=1%2F%2Fr"));
         Err("couldn't reach Google: offline".into())
     });
     let unrevoked = |why: &str| {
         Some(Revoked::Failed(format!(
-            "the signed-out token wasn't revoked at Google ({why}): it stays valid there until it expires or its access is removed in your Google Account"
+            "the signed-out token wasn't revoked at Google ({why}): it stays valid there until its access is removed in your Google Account"
         )))
     };
     assert_eq!(revoked(), unrevoked("couldn't reach Google: offline"));
-    revoke_with(&r, |_, _| Ok(br#"{"error":"invalid_token","error_description":"Token expired or revoked"}"#.to_vec()));
+    revoke_with(z, &r, |_, _| Ok(br#"{"error":"invalid_token","error_description":"Token expired or revoked"}"#.to_vec()));
     assert_eq!(revoked(), unrevoked("Google refused it: invalid_token (Token expired or revoked)"));
-    revoke_with(&r, |_, _| Ok(b"<html>".to_vec()));
+    revoke_with(z, &r, |_, _| Ok(b"<html>".to_vec()));
     assert_eq!(revoked(), unrevoked("Google's answer isn't JSON"));
     for done in [&b""[..], b"{}"] {
-        revoke_with(&r, |_, _| Ok(done.to_vec()));
+        revoke_with(z, &r, |_, _| Ok(done.to_vec()));
         assert_eq!(revoked(), Some(Revoked::Done));
     }
-    // A cancelled sign-in's revocation: what Google answered is its outcome.
+    // A cancelled sign-in's revocation: what Google answered is its outcome, and a token left
+    // valid is the warning.
+    let unreached = "the sign-in was cancelled, but its token wasn't revoked at Google (couldn't reach Google: offline): it stays valid there until its access is removed in your Google Account";
     let grant = Grant { access_token: "a".into(), refresh_token: Some("1//r".into()), expires_at: 0, username: String::new() };
-    let said = revoke_cancelled(&grant, |url, body| {
+    let said = after_cancel(x, &grant, |url, body| {
         assert_eq!((url, body), ("https://oauth2.googleapis.com/revoke", "token=1%2F%2Fr"));
         Err("couldn't reach Google: offline".into())
     });
-    assert_eq!(said, unreached);
-    assert_eq!(revoke_cancelled(&grant, |_, _| Ok(Vec::new())), "the sign-in was cancelled");
-    // The warning goes when a session is kept, and when a new sign-in starts.
-    tell(started, Err(unreached.into()));
-    let cancel = std::sync::atomic::AtomicBool::new(false);
-    keep("my-ee-project", "42-x.apps.googleusercontent.com", None, grant.clone(), &cancel).unwrap();
-    assert_eq!(warning(), None);
-    let _ = sign_out();
-    tell(started, Err(unreached.into()));
-    start_sign_in("my-ee-project", "42-x.apps.googleusercontent.com", None, 0).unwrap();
-    assert_eq!(warning(), None);
+    assert_eq!((said.as_str(), warning().as_deref()), (unreached, Some(unreached)));
+    assert_eq!(after_cancel(y, &grant, |_, _| Ok(Vec::new())), "the sign-in was cancelled");
+    assert_eq!(warning().as_deref(), Some(unreached));
+    // Still said when a new sign-in starts...
+    start_sign_in("my-ee-project", x, None, 0).unwrap();
+    assert_eq!(warning().as_deref(), Some(unreached));
     cancel_sign_in();
-    // Its thread, cancelled, tells nothing once a newer sign-in is counted.
+    // (its thread, cancelled, tells nothing once a newer sign-in is counted)
     flow().started += 1;
+    // ...and when a session with another client is kept.
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    keep("my-ee-project", y, None, grant.clone(), &cancel).unwrap();
+    assert_eq!(warning().as_deref(), Some(unreached));
+    // A token left valid beside the session with its client: said for that client too.
+    assert_eq!(after_cancel(y, &grant, |_, _| panic!("a token beside its client's session isn't revoked")), held);
+    assert_eq!(warning(), Some(format!("{unreached}; {held}")));
+    let _ = sign_out();
+    // Cleared by a confirmed sign-out of its client only.
+    revoke_with(y, &r, |_, _| Ok(Vec::new()));
+    assert_eq!(warning().as_deref(), Some(unreached));
+    revoke_with(x, &r, |_, _| Err("couldn't reach Google: offline".into()));
+    assert_eq!(warning().as_deref(), Some(unreached));
+    revoke_with(x, &r, |_, _| Ok(b"{}".to_vec()));
+    assert_eq!(warning(), None);
 }

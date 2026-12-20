@@ -157,11 +157,11 @@ fn start(_project: &str, _client_id: &str, _client_secret: Option<&str>, _port: 
 fn sign_out(_s: &mut Session, _p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     ee_auth::cancel_sign_in();
-    let revocation = ee_auth::sign_out();
+    let revocation = ee_auth::sign_out_client();
     let signed_out = revocation.is_some();
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(r) = revocation {
-        ee_auth::revoke(r);
+    if let Some((client_id, r)) = revocation {
+        ee_auth::revoke(client_id, r);
     }
     #[cfg(target_arch = "wasm32")]
     let _ = revocation;

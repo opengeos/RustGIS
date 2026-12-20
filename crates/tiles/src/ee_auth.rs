@@ -289,7 +289,12 @@ fn revocation(access_token: &str, refresh_token: Option<&str>) -> Revocation {
 
 /// Forgets the session. Returns the revocation to send, or `None` when none was kept.
 pub fn sign_out() -> Option<Revocation> {
-    session().take().map(|s| revocation(&s.access_token, s.refresh_token.as_deref()))
+    sign_out_client().map(|(_, r)| r)
+}
+
+/// [`sign_out`], with the client the session was signed in with.
+pub fn sign_out_client() -> Option<(String, Revocation)> {
+    session().take().map(|s| (s.client_id, revocation(&s.access_token, s.refresh_token.as_deref())))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -338,13 +343,16 @@ mod native {
         cancel: Option<Arc<AtomicBool>>,
         /// How many sign-ins were started: a sign-in tells its outcome only while it is the latest.
         pub(super) started: u64,
-        /// What a cancelled sign-in, replaced by a newer one before it ended, left to say.
-        warning: Option<String>,
+        /// What cancelled sign-ins said of tokens they left valid at Google, one per client: said
+        /// until a sign-out of that client is confirmed revoked (Google then revokes the account's
+        /// whole grant to it).
+        unrevoked: Vec<(String, String)>,
         revoked: Option<Revoked>,
     }
 
     pub(super) fn flow() -> std::sync::MutexGuard<'static, Flow> {
-        static F: Mutex<Flow> = Mutex::new(Flow { progress: Progress::Idle, cancel: None, started: 0, warning: None, revoked: None });
+        static F: Mutex<Flow> =
+            Mutex::new(Flow { progress: Progress::Idle, cancel: None, started: 0, unrevoked: Vec::new(), revoked: None });
         F.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -358,10 +366,11 @@ mod native {
         f.progress.clone()
     }
 
-    /// What a cancelled sign-in, replaced by a newer one before it ended, left to say: a token it
-    /// couldn't revoke.
+    /// What cancelled sign-ins said of tokens they left valid at Google, until a sign-out of their
+    /// client is confirmed revoked.
     pub fn warning() -> Option<String> {
-        flow().warning.clone()
+        let f = flow();
+        (!f.unrevoked.is_empty()).then(|| f.unrevoked.iter().map(|(_, text)| text.as_str()).collect::<Vec<_>>().join("; "))
     }
 
     /// How the last sign-out's revocation went, if one was sent.
@@ -415,7 +424,6 @@ mod native {
             let mut f = flow();
             f.started += 1;
             f.progress = Progress::Pending { project: project.to_string() };
-            f.warning = None;
             f.cancel = Some(cancel.clone());
             f.started
         };
@@ -441,25 +449,18 @@ mod native {
         Ok(url)
     }
 
-    /// Tells how sign-in number `started` ended: as the progress while it is the latest (a session
-    /// it kept was told as it was kept, see [`keep`]); replaced by a newer one, what it left to say
-    /// beyond its cancel is kept as the [`warning`].
+    /// Tells how sign-in number `started` ended, as the progress while it is the latest (a session
+    /// it kept was told as it was kept, see [`keep`]). A token a cancelled sign-in left valid is
+    /// the [`warning`] whether or not it is the latest (see [`after_cancel`]).
     pub(super) fn tell(started: u64, result: Result<(), String>) {
         let mut f = flow();
-        match result {
-            _ if f.started != started => {
-                if let Err(e) = result
-                    && e != CANCELLED
-                {
-                    f.warning = Some(e);
-                }
-            }
-            Ok(()) => f.cancel = None,
-            Err(e) => {
-                f.progress = Progress::Failed(e);
-                f.cancel = None;
-            }
+        if f.started != started {
+            return;
         }
+        if let Err(e) = result {
+            f.progress = Progress::Failed(e);
+        }
+        f.cancel = None;
     }
 
     fn serve(listener: &TcpListener, cancel: &AtomicBool, p: &Pending) -> Result<Info, String> {
@@ -489,7 +490,6 @@ mod native {
         }
         let info = super::sign_in(project, client_id, client_secret, grant);
         f.progress = Progress::Done(info.clone());
-        f.warning = None;
         f.cancel = None;
         Ok(info)
     }
@@ -506,13 +506,23 @@ mod native {
             Ok(info) => return Ok(info),
             Err(grant) => grant,
         };
+        // Sent here, on the sign-in's own thread: what Google answered is the sign-in's outcome.
+        Err(after_cancel(&p.client_id, &grant, |url, body| post_form_to("Google", url, body)))
+    }
+
+    /// What a sign-in cancelled after Google gave its grant ends with: its grant revoked with
+    /// `post` (a test's endpoint), or, when it can't be, why its token stays valid, which is also
+    /// the [`warning`] for its client.
+    pub(super) fn after_cancel(client_id: &str, grant: &Grant, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> String {
         // Google revokes an account's whole grant to a client: revoking this one could end the
         // session kept with the same client too, while RustGIS still shows it.
-        if super::holds_client(&p.client_id) {
-            return Err(HELD.into());
+        let said = if super::holds_client(client_id) { HELD.to_string() } else { revoke_cancelled(grant, post) };
+        if said != CANCELLED {
+            let mut f = flow();
+            f.unrevoked.retain(|(c, _)| c != client_id);
+            f.unrevoked.push((client_id.to_string(), said.clone()));
         }
-        // Sent here, on the sign-in's own thread: what Google answered is the sign-in's outcome.
-        Err(revoke_cancelled(&grant, |url, body| post_form_to("Google", url, body)))
+        said
     }
 
     /// Revokes a cancelled sign-in's grant with `post` (a test's endpoint) and gives what the
@@ -527,24 +537,30 @@ mod native {
 
     /// Sends a sign-out's revocation off the caller's thread; [`revoked`] tells how it went. A
     /// thread refused is told at once.
-    pub fn revoke(r: Revocation) {
+    pub fn revoke(client_id: String, r: Revocation) {
         flow().revoked = Some(Revoked::Sending);
         let spawned = std::thread::Builder::new()
             .name("rustgis-ee-revoke".into())
-            .spawn(move || revoke_with(&r, |url, body| post_form_to("Google", url, body)));
+            .spawn(move || revoke_with(&client_id, &r, |url, body| post_form_to("Google", url, body)));
         if let Err(e) = spawned {
             flow().revoked =
                 Some(Revoked::Failed(unrevoked("the signed-out token", &format!("the system refused a thread to send it on: {e}"))));
         }
     }
 
-    /// Sends `r` with `post` (a test's endpoint) and tells how it went.
-    pub(super) fn revoke_with(r: &Revocation, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) {
+    /// Sends `r`, the revocation of a session signed in with `client_id`, with `post` (a test's
+    /// endpoint) and tells how it went. Confirmed, Google has revoked the account's whole grant to
+    /// that client: the tokens cancelled sign-ins left valid with it are no longer said.
+    pub(super) fn revoke_with(client_id: &str, r: &Revocation, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) {
         let outcome = match unconfirmed(post(&r.endpoint, &r.body)) {
             None => Revoked::Done,
             Some(why) => Revoked::Failed(unrevoked("the signed-out token", &why)),
         };
-        flow().revoked = Some(outcome);
+        let mut f = flow();
+        if outcome == Revoked::Done {
+            f.unrevoked.retain(|(c, _)| c != client_id);
+        }
+        f.revoked = Some(outcome);
     }
 
     /// Why Google's answer to a revocation doesn't confirm it, if it doesn't. Google answers a
@@ -572,9 +588,7 @@ mod native {
     }
 
     fn unrevoked(what: &str, why: &str) -> String {
-        format!(
-            "{what} wasn't revoked at Google ({why}): it stays valid there until it expires or its access is removed in your Google Account"
-        )
+        format!("{what} wasn't revoked at Google ({why}): it stays valid there until its access is removed in your Google Account")
     }
 
     /// Like [`authorization`](super::authorization), renewing the access token first when it is
