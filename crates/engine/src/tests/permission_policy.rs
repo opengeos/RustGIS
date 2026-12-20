@@ -3559,7 +3559,6 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     let at = |name: &str| project.join(name);
     let rows = s.map().layer_by_name("Cities").unwrap().dataset.clone();
     let table = s.project.add_table(rows);
-    s.run("share.exportLayer", &json!({"layer": "Cities", "path": at("cities.shp")})).unwrap();
     let calls = [
         Call::command("layer.addData", json!({"path": at("data.csv"), "qgisStyle": false})),
         Call::command("info.fileLayers", json!({"path": at("data.csv")})),
@@ -3571,8 +3570,6 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
         // A relative path is read from the project's folder, and checked there (#3390).
         Call::command("layer.addData", json!({"path": "sub/inner.csv", "qgisStyle": false})),
         Call::command("share.exportLayer", json!({"layer": "Cities", "path": "relative.geojson"})),
-        Call::command("layer.addData", json!({"path": at("cities.shp")})),
-        Call::command("info.fileLayers", json!({"path": at("cities.shp")})),
         // The style beside it is one of the files listed, whether or not one is there.
         Call::command("layer.addData", json!({"path": at("data.csv")})),
     ];
@@ -3607,7 +3604,7 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
     let at = |name: &str| project.join(name).display().to_string();
     let read = |path: String| Call::command("layer.addData", json!({ "path": path }));
     let write = |path: String| Call::command("share.exportLayer", json!({"layer": "Cities", "path": path}));
-    s.run("share.exportLayer", &json!({"layer": "Cities", "path": root.join("outside/cities.shp")})).unwrap();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": project.join("cities.shp")})).unwrap();
     #[cfg_attr(not(any(unix, windows)), expect(unused_mut, reason = "platform-specific hidden files and links"))]
     let mut calls = vec![
         // Relative paths are read from the project's folder (#3390): one leading out of it asks.
@@ -3616,9 +3613,9 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
         read(at("sub/../data.csv")),
         read(at("../outside/out.csv")),
         read(root.join("outside/out.csv").display().to_string()),
-        // A Shapefile outside the folder asks as any file there does.
-        read(root.join("outside/cities.shp").display().to_string()),
-        read(at("../outside/cities.shp")),
+        // A Shapefile asks even in the folder: its companion files aren't checked there.
+        read(at("cities.shp")),
+        Call::command("info.fileLayers", json!({"path": at("cities.shp")})),
         read(at(".secret.csv")),
         read(at(".git/x.csv")),
         read(format!("{} ", at("data.csv"))),

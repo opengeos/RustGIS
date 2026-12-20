@@ -2283,7 +2283,8 @@ fn open_guard_kept_by_a_tile_layer_repaired_to_another_archive_is_the_runs_that_
 /// At Ask, an add whose Shapefile part or QGIS style beside the file links into RustGIS's own
 /// folders asks as any add does, and once approved is refused as it opens that part, adding
 /// nothing: only the file the call names runs unguarded under the user's approval. A Shapefile
-/// whose parts are all ordinary files is added once approved.
+/// whose parts are all ordinary files is added once approved, and so is one that is itself in a
+/// protected folder, as it was before its parts were listed.
 #[cfg(unix)]
 #[test]
 fn open_guard_refuses_a_protected_part_of_an_approved_add() {
@@ -2314,4 +2315,13 @@ fn open_guard_refuses_a_protected_part_of_an_approved_add() {
         assert!(error.contains(&format!("{} is in, or links into", part.display())), "{error}");
         assert_eq!(s.map().layers.len(), before, "{}", path.display());
     }
+    // A Shapefile that is itself in the plugin folder decides alone, as before its parts were
+    // listed: it asks at every level, and the user's approval adds it, parts and all.
+    let inside = swap.protected.join("towns.shp");
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": inside})).unwrap();
+    let before = s.map().layers.len();
+    let full = assistant(AssistantAccess::Full);
+    let Outcome::NeedsApproval(approved) = s.review(&full, &add(&inside)) else { panic!("a protected Shapefile doesn't ask") };
+    s.run_permitted(full, approved.allow(), &add(&inside)).unwrap();
+    assert_eq!(s.map().layers.len(), before + 1);
 }
