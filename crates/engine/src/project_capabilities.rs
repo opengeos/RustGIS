@@ -1024,24 +1024,22 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
 /// order. Check names without opening linked files or decoding task payloads.
 fn command_imports_jpeg(id: &str, params: &Value) -> bool {
     use crate::cmd::ps;
+    // Only uploads have fixed contents. Never open a path or fetch a URL
+    // while saving a task. At replay the decoder checks the bytes, so a
+    // linked PNG may be a JPEG and a linked KML may be a KMZ.
+    let may_start_with =
+        |prefix: &str| id != "layer.addDataBytes" || ps(params, "data").is_some_and(|d| d.trim_start().starts_with(prefix));
     let picture = |name: &str| {
-        if rustgis_data::photo::is_photo_name(name) {
-            return true;
-        }
         let lower = name.to_ascii_lowercase();
-        // A JPEG under a PNG name also reaches the scan decoder. Its
-        // first three bytes (FF D8 FF) are /9j/ in the base64 upload.
-        if lower.ends_with(".png") {
-            return ps(params, "data").is_some_and(|d| d.trim_start().starts_with("/9j/"));
+        if rustgis_data::photo::is_photo_name(name) || lower.ends_with(".png") {
+            return may_start_with("/9j/"); // FF D8 FF, base64
         }
-        // A selected vector layer excludes ground overlays. Plain KML
-        // text cannot provide a picture beside the document or in a KMZ.
+        // Picking a vector layer excludes ground overlays. A plain KML
+        // upload has no neighbouring pictures. A KMZ can supply its own.
         if ps(params, "layer").is_some_and(|l| !l.trim().is_empty()) {
             return false;
         }
-        lower.ends_with(".kmz")
-            || (lower.ends_with(".kml")
-                && (id == "layer.addData" || ps(params, "data").is_some_and(|d| d.trim_start().starts_with("UEsD"))))
+        lower.ends_with(".kmz") || (lower.ends_with(".kml") && may_start_with("UEsD")) // PK 03, base64
     };
     match id {
         "script.run" => ps(params, "script").is_some_and(|s| script_uses(s, command_imports_jpeg)),
@@ -5740,6 +5738,8 @@ mod tests {
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
             (&["scan-exif"], "layer.addData", json!({"path": "photo.jpg", "as": "scan"})),
             (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/overlay.kmz "})),
+            (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/photo.PNG?v=3"})),
+            (&["scan-exif"], "layer.addDownload", json!({"url": "https://x.org/photo.png", "id": 1})),
             (&[], "layer.addData", json!({"path": "roads.kml", "layer": "roads"})),
             (&[], "layer.addDataText", json!({"fileName": "points.kml", "text": "<kml><Placemark/></kml>"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),

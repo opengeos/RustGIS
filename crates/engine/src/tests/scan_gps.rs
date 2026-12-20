@@ -74,6 +74,8 @@ fn scan_task_requires_exif_for_jpeg_imports() {
     step.command = "layer.addData".into();
     step.params = json!({"path":"example.jpeg"});
     assert!(needs_exif(&step));
+    step.params = json!({"path":"portrait.png"});
+    assert!(needs_exif(&step), "a linked .png can contain a JPEG");
     step.params = json!({"path":"example.tif","as":"scan"});
     assert!(!needs_exif(&step));
 }
