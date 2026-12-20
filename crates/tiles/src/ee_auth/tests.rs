@@ -252,3 +252,22 @@ fn cancels_and_sign_outs_tell_how_they_ended() {
     assert_eq!(after_cancel(x, &grant, |_, _| Ok((200, Vec::new()))), "the sign-in was cancelled");
     assert_eq!(warning(), None);
 }
+
+/// A sign-in started over one still running cancels it: the earlier one can't keep its session
+/// after a cancel that reaches only the newer one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_sign_in_started_over_another_cancels_it() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let _turn = one_at_a_time();
+    let (first, second) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+    install("my-ee-project", first.clone());
+    install("my-ee-project", second.clone());
+    assert!(first.load(Ordering::SeqCst) && !second.load(Ordering::SeqCst));
+    let grant = Grant { access_token: "a".into(), refresh_token: None, expires_at: i64::MAX, username: String::new() };
+    assert!(keep("my-ee-project", "42-x.apps.googleusercontent.com", None, grant, &first).is_err());
+    assert!(signed_in().is_none());
+    cancel_sign_in();
+    assert!(second.load(Ordering::SeqCst));
+}

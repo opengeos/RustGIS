@@ -420,13 +420,7 @@ mod native {
         let state = random_token()?;
         let url = super::authorize_url(client_id, &redirect, &crate::arcgis_auth::pkce_challenge(&verifier), &state);
         let cancel = Arc::new(AtomicBool::new(false));
-        let started = {
-            let mut f = flow();
-            f.started += 1;
-            f.progress = Progress::Pending { project: project.to_string() };
-            f.cancel = Some(cancel.clone());
-            f.started
-        };
+        let started = install(project, cancel.clone());
         let pending = Pending {
             project: project.to_string(),
             client_id: client_id.to_string(),
@@ -447,6 +441,20 @@ mod native {
             return Err(why);
         }
         Ok(url)
+    }
+
+    /// Makes a sign-in for `project`, stopped by `cancel`, the one under way, and gives its number.
+    /// The one it replaces is cancelled here too: two starts overlapping past the first one's
+    /// `cancel_sign_in` would otherwise leave it running, able to keep its session after a cancel
+    /// that reaches only the newer one.
+    pub(super) fn install(project: &str, cancel: Arc<AtomicBool>) -> u64 {
+        let mut f = flow();
+        f.started += 1;
+        f.progress = Progress::Pending { project: project.to_string() };
+        if let Some(replaced) = f.cancel.replace(cancel) {
+            replaced.store(true, Ordering::SeqCst);
+        }
+        f.started
     }
 
     /// Tells how sign-in number `started` ended, as the progress while it is the latest (a session
