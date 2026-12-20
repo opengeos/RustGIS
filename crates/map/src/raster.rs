@@ -96,6 +96,9 @@ pub struct RasterLayer {
     /// The last reload failure; transient, like the decoded pixels.
     #[serde(skip)]
     pub error: Option<String>,
+    /// `true` when landed pixels were refused as the other kind than their map's (#1971).
+    #[serde(skip)]
+    pub kind_refused: bool,
     /// Statistics of the pixels the style's mask leaves, worked out on the first draw.
     #[serde(skip)]
     masked: MaskedStats,
@@ -714,6 +717,7 @@ impl RasterLayer {
             style,
             data: Some(Arc::new(r)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -787,6 +791,7 @@ impl RasterLayer {
             style,
             data: Some(Arc::new(raster)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -862,6 +867,7 @@ impl RasterLayer {
             style,
             data: Some(Arc::new(raster)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -942,6 +948,7 @@ impl RasterLayer {
             style: RasterStyle::placeholder(),
             data: None,
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -1157,6 +1164,7 @@ impl RasterLayer {
         self.overview_display = None;
         self.overview_progress = None;
         self.error = None;
+        self.kind_refused = false;
         self.failed_at = None;
         self.failures = 0;
         self.background = false;
@@ -1195,6 +1203,7 @@ impl RasterLayer {
                     self.background = !wait;
                     self.opening = None;
                     self.error = None;
+                    self.kind_refused = false;
                     self.failed_at = None;
                     self.failures = 0;
                 }
@@ -1567,6 +1576,7 @@ impl RasterLayer {
                     self.overview_display = Some(OverviewDisplay::Opened);
                 }
                 self.error = None;
+                self.kind_refused = false;
                 self.failed_at = None;
                 self.failures = 0;
             }
@@ -1636,6 +1646,7 @@ impl RasterLayer {
             data,
             // What it says, not what it draws.
             error: _,
+            kind_refused: _,
             // Worked out from the pixels and the style.
             masked: _,
             cast: _,
@@ -5204,6 +5215,7 @@ impl RasterLayer {
             style: _,
             data: _,
             error: _,
+            kind_refused: _,
             masked: _,
             cast: _,
             opening: _,

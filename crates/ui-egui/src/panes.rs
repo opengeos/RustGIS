@@ -2830,6 +2830,12 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
             ui.close();
         }
     }
+    if l.is_raster() && crate::analysispane::section_shown(&app.session, "georeference") && ui.button(tl!("Georeference…")).clicked() {
+        if let Err(e) = app.run("ui.georeference", json!({"layer": l.id})) {
+            app.session.notify(e, true);
+        }
+        ui.close();
+    }
     if !l.is_raster() && ui.button(tl!(if l.labels.enabled { "Turn Labels Off" } else { "Label" })).clicked() {
         let _ = app.run("labels.enable", json!({"layer": l.id}));
         ui.close();
@@ -3457,6 +3463,29 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
             }
         }
         Err(e) => app.gp.last = Some((false, vec![e])),
+    }
+}
+
+/// Runs a built-in tool from outside the Geoprocessing pane (a Needs attention row's Check again),
+/// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
+/// desktop. While another tool runs, its form opens with these values instead, to run from there.
+pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if app.gp.tool_run.is_some() {
+            let _ = app.run("ui.gp.open", json!({"tool": tool, "values": params}));
+            return;
+        }
+        start_tool_run(app, tool, &params, ctx);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ctx;
+        let r = app.run("gp.run", json!({"tool": tool, "params": params}));
+        app.gp.last = Some(match r {
+            Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
+            Err(e) => (false, vec![e]),
+        });
     }
 }
 

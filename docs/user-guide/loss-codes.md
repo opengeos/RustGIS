@@ -358,9 +358,9 @@ An ArcGIS package held data outside the folders RustGIS opens (its commondata fo
 
 A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.
 
-**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read as they are read with it, or whose tile layers' files are missing, one notice per kind naming the layers, and a layer linked to a local file whose read fails. A raster read after the project shows (in the background or in place) that fails says so with a notice of its own, without this code, and a tile archive that is there but damaged isn't checked as the project opens. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
+**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read as they are read with it, or whose tile layers' files are missing, one notice per kind naming the layers, and a layer linked to a local file whose read fails. A raster read after the project shows (in the background or in place) that fails says so with a notice of its own, without this code, and a tile archive that is there but damaged isn't checked as the project opens. A raster whose file is read, however it lands, as the other kind than its map (a local engineering drawing on a map with a place on the globe, or the other way round) isn't shown there, said with this code. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
 
-**What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source.
+**What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source. A raster read as the other kind than its map: add it to a map of its own.
 
 ### `dropped.package-item` { #dropped.package-item }
 
@@ -594,6 +594,25 @@ QGIS Project's answer, and the notice it gives, for a call by the Assistant, an 
 plugin, counting the markers drawn as circles. Your own call reads the pictures.
 
 **What to do:** Run Add Data, Import QGIS Style or Import QGIS Project yourself in RustGIS to read the pictures; or embed the pictures in the style or project.
+
+### `dropped.marker-picture` { #dropped.marker-picture }
+
+A marker of a QGIS style or project was drawn as a circle because the picture it names couldn't be read. For any caller, this can happen when RustGIS doesn't read its address, its file is missing or unreadable, the import has no folder for its relative name, it isn't a PNG, JPEG or SVG RustGIS reads, or it is past an import, image, pixel or memory limit.
+
+**Where you see it:** Add Data's answer (its `qgisStyle` notes), or Import QGIS Style's or Import
+QGIS Project's answer, and the notice it gives, whenever a named raster or SVG marker picture
+cannot be read. This includes pictures at web addresses or network shares, pictures inside a
+`.qgz`, relative names when the import has no folder, missing or unreadable files, images RustGIS
+does not read, and pictures past an import or image limit. A style supplied as `qgisStyleText`
+has no folder and reads only its embedded pictures, for every caller. Markers with no picture and
+markers whose picture comes from a field or expression are plain notes instead, because they do
+not name an unread picture. An empty `base64:` value also names no picture. Print layout shapes and
+lines take only a symbol's fill, stroke, width and dash (they do not draw marker layers or look up
+marker pictures), so a picture named inside a layout symbol gets a plain note instead. A raster
+layer does not use a vector style's symbols, so pictures named only by those symbols do not give
+this loss; the skipped note says that the symbols were left out.
+
+**What to do:** Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.
 
 ### `dropped.element` { #dropped.element }
 
@@ -1087,7 +1106,7 @@ The output of a GeoLibre tool is taken to be in the coordinate system of the too
 
 The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.
 
-**Where you see it:** reading a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
+**Where you see it:** reading a GeoPackage table in the undefined Cartesian system (srs_id -1), or a GeoTIFF or a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
 
 **What to do:** If the coordinates are in another unit, or have a place on the globe, give the coordinate system ("crs" when adding the data, or Define Projection).
 

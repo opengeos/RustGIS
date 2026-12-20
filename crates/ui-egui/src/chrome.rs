@@ -654,8 +654,9 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.spacing_mut().item_spacing.x = 6.0;
     ui.spacing_mut().button_padding.x = 3.0;
     sep(ui, t);
-    // Pointer coordinates.
-    let format = app.map.coord_format;
+    // Pointer coordinates: on a local engineering drawing's map, in its metres, as degrees, UTM
+    // and MGRS name no place there (#1971).
+    let format = crate::coordreadout::on_map(app.map.coord_format, app.session.map());
     let earth = app.session.map().body().is_earth();
     // Kept after the pointer leaves the map, so a click here still shows the position;
     // dimmed then, to tell it from a live one.
@@ -672,7 +673,11 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Dimmed, not disabled: in its frame, disabled text would look like a button that is off.
     let color = if live { t.text } else { t.text_dim };
     let resp = ui.add(egui::Button::new(egui::RichText::new(text).monospace().size(11.5).color(color)).small());
-    if resp.on_hover_text(format.hover()).clicked() {
+    // A drawing's map reads in its metres whatever format is chosen: a click there would step
+    // through formats it doesn't show.
+    if app.session.map().projection == rustgis_engine::map::Projection::Engineering {
+        let _ = resp.on_hover_text(tl!("A local engineering drawing's map reads in its own metres"));
+    } else if resp.on_hover_text(format.hover()).clicked() {
         let _ = app.run("ui.coordinateFormat", Value::Null);
     }
     let projection = match &app.session.map().projection {
@@ -1405,7 +1410,7 @@ pub(crate) fn behind_a_dialog(app: &RustGisApp, ctx: &egui::Context) -> bool {
 fn dialogs_up(app: &RustGisApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    let asked = (app.map.deleting.is_some(), app.mb.asking(), crate::saveprompt::waiting(app));
+    let asked = (app.map.deleting.is_some(), app.mb.asking(), crate::saveprompt::waiting(app), app.workflow.georef_asking());
     (app.dialogs.open, asked, app.ui.command_search.is_some(), app.ui.backstage, app.session.opened).hash(&mut hasher);
     hasher.finish()
 }
@@ -3876,6 +3881,54 @@ mod tests {
         assert_eq!(h.state().session.map().instance_id(), in_view);
         let said = format!("Two maps are named {name}.");
         assert!(h.state().session.notices.iter().any(|n| n.error && n.text.starts_with(&said)), "{:?}", h.state().session.notices);
+    }
+
+    /// A layer Check Geometry flagged: one row with its count in the badge, actions bound to that
+    /// layer, its features a page at a time, Needs rechecking after an edit, gone with its layer.
+    #[test]
+    fn a_geometry_row_counts_lists_and_binds_to_its_layer() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let instance = crate::diagnosticlog::flag_invalid_parcels(&mut app, 25);
+        // Tall enough to show a whole page of features without scrolling the pane.
+        let id = app.session.map().layers.iter().find(|l| l.instance_id() == instance).unwrap().id;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 2000.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        // No toast: the badge changing is the only signal (decision 24).
+        assert!(!h.state().map.toasts.iter().any(|toast| toast.text.contains("invalid geometry")));
+        h.get_by_label("1 needs attention").click();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_some());
+        assert!(h.query_by_label("25 features have invalid geometry.").is_some());
+        assert!(h.query_by_label("Needs rechecking").is_none());
+        h.get_by_label("Show features (25)").click();
+        h.run();
+        assert!(h.query_by_label("1–20 of 25").is_some());
+        h.get_by_label("Next page").click();
+        h.run();
+        assert!(h.query_by_label("21–25 of 25").is_some());
+        h.get_by_label("Select flagged").click();
+        h.run();
+        assert_eq!(h.state().session.map().layer(id).unwrap().selection.len(), 25);
+        assert_eq!(h.state().session.active_layer, Some(id));
+        // An edit to a flagged shape: the row stays, marked.
+        h.state_mut().run("edit.enable", json!({"on": true})).unwrap();
+        let square = json!({"type": "Polygon", "coordinates": [[[-90.0, 35.0], [-89.995, 35.0], [-89.995, 35.005], [-90.0, 35.0]]]});
+        h.state_mut().run("edit.setGeometry", json!({"layer": id, "row": 0, "geometry": square})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Needs rechecking").is_some());
+        assert!(h.query_by_label("1 needs attention").is_some(), "a row needing a recheck still counts");
+        h.state_mut().run("layer.remove", json!({"layer": id})).unwrap();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_none());
+        assert!(h.query_by_label_contains("need attention").is_none());
     }
 
     /// Command Search runs Export Table through its dialog, once there is a table to export.
