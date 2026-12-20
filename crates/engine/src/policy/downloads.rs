@@ -324,6 +324,9 @@ impl Session {
         {
             asked_now.push((number, asked));
         }
+        if !self.last_url_requests.contains(&number) {
+            self.last_url_requests.push(number);
+        }
         self.request_only = true;
         Ok(json!({"pending":true,"url":p.get("url").and_then(Value::as_str).map(crate::sources::redact)}))
     }
@@ -378,6 +381,18 @@ impl Session {
     /// Keys of live, deliverable queued URL requests waiting for [`Self::take_url_requests`].
     pub fn queued_url_keys(&self) -> Vec<u64> {
         self.url_requests.iter().filter(|r| self.is_live_queued_url_request(r)).map(|r| r.key).collect()
+    }
+    /// Key of the live, deliverable queued URL request carrying `"request": number`, if present.
+    pub fn queued_url_key_for_request(&self, number: u64) -> Option<u64> {
+        self.url_requests
+            .iter()
+            .find(|r| self.is_live_queued_url_request(r) && r.params.get("request").and_then(Value::as_u64) == Some(number))
+            .map(|r| r.key)
+    }
+    /// Returns and clears the request numbers created or joined by [`Self::request_url`] since
+    /// the last call.
+    pub fn take_last_url_requests(&mut self) -> Vec<u64> {
+        std::mem::take(&mut self.last_url_requests)
     }
     /// Whether any live, deliverable queued URL request satisfies `predicate` (for example, a
     /// recordable bbox `layer.addUrl` queued earlier in the same UI frame before the frame loop

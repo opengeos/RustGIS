@@ -5621,6 +5621,7 @@ impl RustGisApp {
             diskwatch::reading(self, id, &params);
         }
         self.session.new_map_basemap = Some(self.theme_basemap());
+        let _ = self.session.take_last_url_requests();
         let before_url_keys: Option<std::collections::HashSet<u64>> =
             self.ws.recording.is_some().then(|| self.session.queued_url_keys().into_iter().collect());
         let mut r = match dispatch {
@@ -5733,10 +5734,28 @@ impl RustGisApp {
         let queued_window = id == "layer.addUrl"
             && r.as_ref().is_ok_and(|answer| answer["pending"] == true)
             && params.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+        let touched_requests = self.session.take_last_url_requests();
         if let (Some(before), Some(rec_gen)) = (before_url_keys, self.current_recording_gen()) {
             for key in self.session.queued_url_keys() {
                 if !before.contains(&key) {
                     self.ui.recorded_url_requests.insert(key, rec_gen);
+                }
+            }
+            // Also track a recording that joins an existing queued or in-flight request (same
+            // URL + params re-issued after recording started, #5114).
+            for number in touched_requests {
+                if let Some(key) = self.session.queued_url_key_for_request(number) {
+                    self.ui.recorded_url_requests.insert(key, rec_gen);
+                }
+                for (dl_id, _, p, _, _, _) in &self.ui.window_reads {
+                    if p.get("request").and_then(Value::as_u64) == Some(number) {
+                        self.ui.recorded_downloads.insert(*dl_id, rec_gen);
+                    }
+                }
+                for t in &self.ui.table_reads {
+                    if t.params.get("request").and_then(Value::as_u64) == Some(number) {
+                        self.ui.recorded_downloads.insert(t.id, rec_gen);
+                    }
                 }
             }
         }
@@ -12805,6 +12824,28 @@ mod record_tests {
         let stopped = app.run("ui.taskRecord", json!({"name": "AfterQueuedDrain"})).unwrap();
         assert_eq!(stopped["recording"], json!(false));
         app.cancel_download(pre_id);
+
+        // Re-issuing the same bbox `layer.addUrl` after recording starts joins the existing queued
+        // request without creating a new key, and must still assign recording ownership (#5114).
+        let join_url = format!("{}/join.fgb", slow.origin);
+        let join_params = json!({"url": join_url, "bbox": [2.0, 3.0, 4.0, 5.0]});
+        let first_join = app.run("layer.addUrl", join_params.clone()).unwrap();
+        assert_eq!(first_join["pending"], json!(true));
+        let keys_before_join = app.session.queued_url_keys();
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert!(app.recorded_window_read_name().is_none(), "unjoined pre-existing queued URL must not block Stop");
+        let second_join = app.run("layer.addUrl", join_params).unwrap();
+        assert_eq!(second_join["pending"], json!(true));
+        assert_eq!(app.session.queued_url_keys(), keys_before_join, "same request joined without a new key");
+        assert!(app.recorded_window_read_name().is_some(), "joining an existing queued request during recording must block Stop");
+        app.drain_url_requests();
+        assert_eq!(app.ui.table_reads.len(), 1);
+        let joined_id = app.ui.table_reads[0].id;
+        assert_eq!(app.ui.recorded_downloads.get(&joined_id), Some(&app.ws.recording_gen));
+        assert!(app.recorded_window_read_name().is_some());
+        app.cancel_download(joined_id);
+        let stopped = app.run("ui.taskRecord", json!({"name": "AfterJoinedDrain"})).unwrap();
+        assert_eq!(stopped["recording"], json!(false));
         slow.open.store(true, Ordering::Relaxed);
 
         // #5114 (2): A pre-existing or earlier-session bbox read neither blocks Stop Recording
