@@ -197,7 +197,10 @@ rather than a description of where they are. An edit to the layer's shapes after
 the row **Needs rechecking**: run Check Geometry again to update it. Undo of the edit makes it
 current again, unless a check of only some features ran in between. A listed feature whose shape
 changed, or that moved or was deleted, since the check says so and offers no **Zoom to** or
-**Select**: Check again lists it anew. Check results last for the session: after the project is
+**Select**: Check again lists a moved feature again if it is still flagged, and a repaired or
+deleted one drops out. A feature flagged as too complex to check, or one the check couldn't finish
+for lack of memory, wasn't shown to break a rule: run the check on it alone, or simplify it, before
+repairing it. Check results last for the session: after the project is
 opened again, nothing is listed until the check runs again. Scripts and agents list the features
 with `attention.features`.
 

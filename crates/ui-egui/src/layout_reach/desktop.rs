@@ -200,7 +200,7 @@ fn surfaces() -> Vec<Surface> {
         Surface::new("Messages, Needs attention tab with invalid geometry listed", vec![("ui.pane.diagnosticLog", Value::Null)], |a, _| {
             a.ui.right == Some(RightPane::DiagnosticLog)
                 && a.ui.messages_tab == Some(crate::diagnosticlog::Tab::NeedsAttention)
-                && rustgis_engine::attention::geometry::rows(&a.session.project, &a.session.geometry_checks).count() == 1
+                && rustgis_engine::attention::geometry::rows(&a.session.project, &a.session.geometry_checks, a.session.opened).count() == 1
         })
         .then(|app, _| {
             app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);

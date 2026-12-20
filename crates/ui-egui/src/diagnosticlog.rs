@@ -12,6 +12,7 @@ use rustgis_engine::data::diagnostics::{Filter, NetworkKind, Record, Severity};
 use rustgis_engine::data::error::ErrorCode;
 use rustgis_engine::data::loss::LossKind;
 use rustgis_engine::data::subject::Subject;
+use rustgis_engine::map::graphics::count as thousands;
 use rustgis_engine::render::rustgis_tiles::cache::LARGE_FILE_HINT;
 use serde_json::{Value, json};
 
@@ -52,7 +53,9 @@ struct ListedPage {
     /// The layer's rows as listed: any change to a row, its id or its geometry gives them another
     /// identity (saving to a database gives new features their ids without touching geometry).
     rows: std::sync::Weak<rustgis_engine::data::Table>,
-    page: attention::geometry::FeaturePage,
+    /// The page, or why its features can't be compared with the layer here (too large to hash on
+    /// the window's thread after an edit).
+    page: Result<attention::geometry::FeaturePage, String>,
 }
 
 /// The flagged features a geometry row lists at a time.
@@ -95,7 +98,7 @@ impl Resolved {
             }
         }
         // Geometry rows count whether open or needing a recheck (decision 18).
-        open + attention::geometry::rows(&session.project, &session.geometry_checks).count()
+        open + attention::geometry::rows(&session.project, &session.geometry_checks, session.opened).count()
     }
 }
 
@@ -195,7 +198,7 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
                 });
                 ui.separator();
             }
-            for row in attention::geometry::rows(project, &app.session.geometry_checks) {
+            for row in attention::geometry::rows(project, &app.session.geometry_checks, app.session.opened) {
                 ui.push_id(("geometry", row.map.instance_id(), row.layer.instance_id()), |ui| {
                     if let Some(clicked) = geometry_row(ui, t, project, &row, &mut app.ui.resolved_attention, &mut open_url) {
                         geometry_clicked = Some((row.map.instance_id(), row.map.name.clone(), row.layer.instance_id(), clicked));
@@ -209,7 +212,7 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize) 
                 .iter()
                 .flat_map(|map| &map.layers)
                 .filter_map(|layer| {
-                    if checks.fixed(layer) {
+                    if checks.fixed(layer, app.session.opened) {
                         return Some((&layer.name, tl!("Check Geometry found no invalid geometry this time.")));
                     }
                     let cause = match app.ui.resolved_attention.by_layer.get(&layer.instance_id())? {
@@ -405,6 +408,15 @@ fn geometry_row(
             state.geometry_pages.insert(instance, ListedPage { generation: row.generation(), offset, replacement, rows, page });
         }
         let Some(listed) = state.geometry_pages.get(&instance) else { return };
+        let page = match &listed.page {
+            Ok(page) => page,
+            Err(_) => {
+                ui.label(tl!(
+                    "The layer changed since the check and these features are too large to compare here. Run Check Geometry again."
+                ));
+                return;
+            }
+        };
         // A problem's name is said by its row only when the features have more than one kind.
         let kinds = row.problems().len();
         // The buttons go on the feature's row while they leave its text room for a few words.
@@ -418,9 +430,9 @@ fn geometry_row(
             })
             .sum();
         let narrow = ui.available_width() - buttons_width < 140.0;
-        for (i, feature) in listed.page.features.iter().enumerate() {
+        for (i, feature) in page.features.iter().enumerate() {
             // By its place in the list: feature ids needn't be unique.
-            ui.push_id(listed.page.offset + i, |ui| {
+            ui.push_id(page.offset + i, |ui| {
                 let text = feature_text(ui, t, feature, kinds > 1);
                 let mut buttons = |ui: &mut Ui| {
                     for action in row.feature_actions(feature) {
@@ -450,7 +462,7 @@ fn geometry_row(
                 }
             });
         }
-        let shown = listed.page.features.len();
+        let shown = page.features.len();
         if row.count() > shown {
             ui.horizontal_wrapped(|ui| {
                 let (from, to) = (thousands(offset + 1), thousands(offset + shown));
@@ -474,11 +486,6 @@ fn geometry_row(
     clicked
 }
 
-/// A count with its thousands set apart with commas (`22,447`).
-fn thousands(n: usize) -> String {
-    crate::ribbon::fmt_thousands(n as f64)
-}
-
 /// A listed feature's line: "Feature 11 · exterior ring of part 1 crosses itself", what is wrong
 /// with it as the check found it, and whether it changed since. Without that description, the
 /// names of its problems: for a feature as checked but too large to describe here, and for one
@@ -499,8 +506,8 @@ fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geomet
     }
     let now = match feature.now {
         Now::AsChecked => None,
-        Now::Changed => Some(tl!("changed since the check: Check again lists it anew")),
-        Now::NotFound => Some(tl!("moved or gone since the check: Check again lists it anew")),
+        Now::Changed => Some(tl!("changed since the check: Check again lists it if still flagged")),
+        Now::NotFound => Some(tl!("moved or gone since the check: Check again lists it if still flagged")),
     };
     if let Some(now) = now {
         add(RichText::new(format!(" · {now}")).italics().color(t.text_dim));

@@ -5898,7 +5898,13 @@ fn apply_with(
         }
     };
     if let Some(findings) = findings {
-        s.geometry_checks.land(findings, &s.project, s.opened);
+        let input = findings.input.clone();
+        if s.geometry_checks.land(findings, &s.project, s.opened).is_err() {
+            // Not a loss of the run's data (its output layer is whole): the row is older than it.
+            s.warn(format!(
+                "{input}: its Needs attention result wasn't updated by this check, for lack of memory to add it to the earlier result: run Check Geometry again"
+            ));
+        }
     }
     let messages: ToolMessages = result
         .messages

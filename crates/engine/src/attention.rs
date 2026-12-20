@@ -233,14 +233,14 @@ fn name_taken(project: &Project, i: usize, map: &Map) -> bool {
 /// How many rows need attention: what the status bar's badge counts, open and needs-rechecking
 /// rows alike. Visits only layer metadata and what the checks kept.
 pub fn count(session: &Session) -> usize {
-    sources(&session.project).count() + geometry::rows(&session.project, &session.geometry_checks).count()
+    sources(&session.project).count() + geometry::rows(&session.project, &session.geometry_checks, session.opened).count()
 }
 
 /// `project.needsAttention`'s rows: unreadable sources, then the layers' geometry problems.
 pub(crate) fn rows(session: &Session) -> Vec<Value> {
     sources(&session.project)
         .map(|source| source.row())
-        .chain(geometry::rows(&session.project, &session.geometry_checks).map(|row| row.row()))
+        .chain(geometry::rows(&session.project, &session.geometry_checks, session.opened).map(|row| row.row()))
         .collect()
 }
 

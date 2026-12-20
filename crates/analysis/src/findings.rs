@@ -94,7 +94,8 @@ pub struct GeometryFindings {
     /// or a definition query kept only some.
     pub checked: usize,
     pub of: usize,
-    /// The features with problems, in the order they were checked.
+    /// The features with problems, in the order they were checked. After a later partial check
+    /// was folded in, its features come first and those kept of the earlier result follow.
     pub flagged: Vec<Flagged>,
     /// The rows it checked, sorted, when it checked only some (`checked < of`): what a later
     /// partial check of the same layer leaves of this one is what it didn't cover, while the two
