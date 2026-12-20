@@ -474,14 +474,13 @@ impl Col {
         if len < DICT_MIN_ROWS {
             return Col::dense(values);
         }
-        let kind = chunk_kind(&values);
+        let kind = chunk_kind(&values).filter(|&(kind, nulls)| budget.is_none_or(|limit| Typed::scratch_for(len, kind, nulls) <= limit));
         let typed_bytes = kind.map(|(kind, nulls)| Typed::bytes_for(len, kind, nulls));
         let values = match Self::try_dict(values, budget, typed_bytes) {
             Ok(col) => return col,
             Err(values) => values,
         };
         if let Some((kind, nulls)) = kind
-            && budget.is_none_or(|limit| Typed::scratch_for(len, kind, nulls) <= limit)
             && let Some(typed) = Typed::of(&values, kind, nulls)
         {
             return Col { dense: Vec::new(), dict: None, typed: Some(typed) };
@@ -3149,5 +3148,34 @@ mod tests {
         assert!(parts[0].cols[0].is_typed() && parts[1].cols[0].is_typed());
         assert_eq!(parts[0].cols[0].value(3), Some(ValueRef::Null));
         assert_eq!(features.value(PART + 69, 0), ValueRef::Int((PART as i64 + 69) * 1_000_003));
+    }
+
+    /// Packed storage that doesn't fit `budget` must not beat an affordable dictionary and leave
+    /// the column dense.
+    #[test]
+    fn unaffordable_packed_text_does_not_reject_an_affordable_dictionary() {
+        let make = || -> Vec<Value> {
+            let mut values = Vec::with_capacity(PART);
+            let mut big = String::new();
+            big.reserve_exact(256 * 1024);
+            for _ in 0..256 * 1024 {
+                big.push('a');
+            }
+            values.push(Value::Text(big));
+            for i in 0..999 {
+                let mut s = String::new();
+                s.reserve_exact(4);
+                let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{i:04}"));
+                values.push(Value::Text(s));
+            }
+            values.resize_with(PART, || Value::Text(String::new()));
+            values
+        };
+        let tight = Col::try_from_values(make(), Some(200 * 1024));
+        assert!(tight.is_encoded() && !tight.is_typed(), "tight budget keeps the affordable dictionary");
+        assert_eq!(tight.to_vec(), make());
+        let packed = Col::try_from_values(make(), None);
+        assert!(packed.is_typed(), "unbounded budget still prefers smaller packed text");
+        assert_eq!(packed.to_vec(), make());
     }
 }
