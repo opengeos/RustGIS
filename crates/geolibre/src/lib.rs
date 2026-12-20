@@ -1073,8 +1073,13 @@ fn stage(
     if let Some(r) = inputs.raster(value) {
         // Every tool places what it makes on the ground; a scan's place is only where it was laid.
         r.raster.require_coordinates_coded().map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, value))?;
-        if let Some(p) = r.path.filter(|p| on_disk(p)) {
-            return Ok(FileRef::Path(p.to_string()));
+        if let Some(p) = r.path {
+            if rustgis_data::raster::is_mosaic_list(Path::new(p)) {
+                return Err(format!("{value}: {}", rustgis_data::raster::MOSAIC_TOOL_INPUT_REFUSAL));
+            }
+            if on_disk(p) {
+                return Ok(FileRef::Path(p.to_string()));
+            }
         }
         // A preview grid holds only header metadata, never real pixels: refuse a vanished source
         // instead of writing out its 1×1 NaN placeholder as a TIFF.
@@ -2868,7 +2873,7 @@ pub fn finish(job: &Job, files: &mut [(String, Vec<u8>)], lines: &[String], dir:
     if layers.is_empty() && messages.len() + losses.len() == usize::from(job.staging.is_some()) {
         messages.push(format!("{} finished without output", job.name));
     }
-    ToolResult { losses, output: Output::Layers(layers), messages }
+    ToolResult { findings: None, losses, output: Output::Layers(layers), messages }
 }
 
 /// Runs a tool to completion: natively through the `geolibre` program; in the browser the
