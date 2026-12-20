@@ -3469,14 +3469,27 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
 /// Runs a built-in tool from outside the Geoprocessing pane (a Needs attention row's Check again),
 /// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
 /// desktop. While another tool runs, its form opens with these values instead, to run from there.
+/// A shell's interface ([`RustGisApp::chrome`]) has no Tools pane: it says so, and why a run
+/// couldn't start, in a notice.
 pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if app.gp.tool_run.is_some() {
-            let _ = app.run("ui.gp.open", json!({"tool": tool, "values": params}));
+        if app.gp.tool_run.is_some() || app.gp.plugin_run.is_some() {
+            if app.chrome.is_some() {
+                app.session.notify(tl!("Another tool is running. Try again when it has finished."), true);
+            } else {
+                let _ = app.run("ui.gp.open", json!({"tool": tool, "values": params}));
+            }
             return;
         }
         start_tool_run(app, tool, &params, ctx);
+        if app.chrome.is_some()
+            && let Some((false, messages)) = &app.gp.last
+        {
+            let text = messages.join("\n");
+            app.gp.last = None;
+            app.session.notify(text, true);
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -3507,8 +3520,9 @@ pub fn poll_tool_run(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let (id, tool) = (job.id, job.tool);
     app.gp.tool_run = None;
+    let mark = app.session.notice_mark();
     let r = rustgis_engine::cmd::gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id));
-    finished(app, tool, r);
+    finished(app, tool, r, mark);
 }
 
 /// Starts a plugin tool on a thread of its own; [`poll_plugin_run`] applies what it returns.
@@ -3558,8 +3572,9 @@ pub fn poll_plugin_run(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let (id, tool) = (job.id, job.tool);
     app.gp.plugin_run = None;
+    let mark = app.session.notice_mark();
     let r = rustgis_engine::cmd::gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id));
-    finished(app, tool, r);
+    finished(app, tool, r, mark);
 }
 
 /// Says that a tool's run was dropped: its project closed while it ran.
@@ -3568,17 +3583,28 @@ fn dropped(app: &mut RustGisApp, tool: &'static str) {
     app.session.notify(crate::i18n::fmt("{tool} was stopped: its project was closed while it ran.", &[("tool", tl_raw!(name))]), false);
 }
 
-/// Shows how an asynchronous tool run went: under its form when it's open, else as a notice.
-fn finished(app: &mut RustGisApp, tool: &'static str, r: Result<Value, String>) {
+/// Says a background run's failure as an error notice, unless what it ran since `mark` already
+/// said it: `gp.finish`, as any command, says its own failure, under its command's name.
+pub(crate) fn notify_failure_once(app: &mut RustGisApp, mark: u64, error: &str) {
+    let text = Session::redacted(error);
+    if !app.session.notices_since(mark).iter().any(|notice| notice.error && notice.text == text.as_str()) {
+        app.session.notify_redacted(text, true);
+    }
+}
+
+/// Shows how an asynchronous tool run went: under its form when it's open and drawn (not hidden
+/// behind a shell's interface), else as a notice, said once (`mark`: before it was delivered, see
+/// [`notify_failure_once`]).
+fn finished(app: &mut RustGisApp, tool: &'static str, r: Result<Value, String>, mark: u64) {
     let last = match r {
         Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
         Err(e) => (false, vec![e]),
     };
-    // Under its own form only; with another tool open, a notification says how it went.
-    if app.gp.tool == Some(tool) {
+    // Under its own form only when the desktop draws it; otherwise a notification says how it went.
+    if app.chrome.is_none() && app.gp.tool == Some(tool) {
         app.gp.last = Some(last);
     } else if !last.0 {
-        app.session.notify(last.1.join("\n"), true);
+        notify_failure_once(app, mark, &last.1.join("\n"));
     } else {
         let name = rustgis_engine::analysis::tool(tool).map(|t| t.name).unwrap_or(tool);
         app.session.notify(crate::i18n::fmt("Finished: {tool}", &[("tool", tl_raw!(name))]), false);
@@ -3624,8 +3650,9 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     if let Some((id, tool, out)) = app.gp.web_run.as_ref().and_then(|(id, tool, slot)| take(slot).map(|o| (*id, *tool, o))) {
         app.gp.web_run = None;
+        let mark = app.session.notice_mark();
         let r = rustgis_engine::cmd::gp::external_complete(&mut app.session, id, out).and_then(|_| app.finish_gp(id));
-        finished(app, tool, r);
+        finished(app, tool, r, mark);
     }
     // A GeoLibre run a plugin command left to the app (#3890): its answer handed back, after which
     // the command runs again; then the next one started, one at a time and never beside the pane's.
@@ -9444,7 +9471,7 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
             error => {
                 ui.label(egui::RichText::new(tl!("The raster's data couldn't be read.")).color(t.red));
                 if let Some(e) = error {
-                    ui.label(egui::RichText::new(e).size(11.0));
+                    crate::diagnosticlog::error_line(ui, e, |text| text.size(11.0));
                 }
             }
         }
@@ -9791,6 +9818,7 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             adapt,
             // Set by the command (#4000); the panel has no row for it yet, and its edits leave it as it is.
             z_adjust: _,
+            tones: _,
         } => {
             use rustgis_engine::map::shadow::{SOFT_EDGE_MAX, SOFT_EDGE_MIN, soft_edge};
             let (az, alt, zf, sh, sk, fl) = (*azimuth, *altitude, *z_factor, *shadow, *sky, *fill);
@@ -9973,6 +10001,8 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
                     if tint {
                         p["ramp"] = json!("Terrain");
                         p["grey"] = json!(false);
+                        // A ramp colors the relief as tones do: it takes over.
+                        p["tones"] = Value::Null;
                     } else {
                         p["grey"] = json!(true);
                     }
@@ -10446,7 +10476,13 @@ fn coloured_light(
         .changed()
     {
         let (sun, shadow) = if on { (json!("#FFFBF3"), json!("#95A7BB")) } else { (Value::Null, Value::Null) };
-        send(app, &[("sunColor", sun), ("shadowColor", shadow)]);
+        // A light color colors the relief as tones do: turned on, it takes over.
+        let tones = Value::Null;
+        if on {
+            send(app, &[("sunColor", sun), ("shadowColor", shadow), ("tones", tones)]);
+        } else {
+            send(app, &[("sunColor", sun), ("shadowColor", shadow)]);
+        }
     }
     if !on {
         return;
@@ -11999,6 +12035,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// A background tool that fails once another tool's form is open is said once: `gp.finish`
+    /// says it as it lands, with its code, so the pane adds no second notice of the same failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tool_failing_under_another_form_is_said_once() {
+        let mut app = RustGisApp::with_sample();
+        let _ = app.run("ui.gp.open", json!({"tool": "buffer"}));
+        let ctx = egui::Context::default();
+        start_tool_run(&mut app, "buffer", &json!({"input": "Cities", "distance": "abc"}), &ctx);
+        assert!(app.gp.tool_run.is_some(), "{:?}", app.gp.last);
+        let _ = app.run("ui.gp.open", json!({"tool": "clip"}));
+        let mark = app.session.notice_mark();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.gp.tool_run.is_some() {
+            assert!(std::time::Instant::now() < end, "the run never landed");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the background tool lands
+            poll_tool_run(&mut app, &ctx);
+        }
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("[error.invalid-parameter] "), "{errors:?}");
+        assert!(app.gp.last.is_none(), "not under the other tool's form");
+    }
+
     /// The tool running stays in view, with its Cancel button, when the pane goes back to the
     /// list of tools.
     #[cfg(not(target_arch = "wasm32"))]
@@ -12027,6 +12087,77 @@ pub(crate) mod tests {
         h.get_by_label("Cancel").click();
         h.run_steps(2);
         assert!(control.is_cancelled());
+    }
+
+    /// A shell without the Tools pane (the phone) shows a running tool's name, progress and
+    /// Cancel in its busy strip.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tool_run_shows_in_the_shell_busy_strip_and_cancels() {
+        use egui_kittest::kittest::Queryable;
+        fn noop(_: &mut RustGisApp, _: &mut egui::Ui) {}
+        let mut app = RustGisApp::with_sample();
+        app.chrome = Some(noop);
+        let run = rustgis_engine::cmd::gp::tool_start(&mut app.session, "checkGeometry", &json!({"input": "Cities"})).unwrap();
+        let control = rustgis_engine::analysis::control::Control::stoppable();
+        app.gp.tool_run = Some(ToolJob { id: run.id, tool: run.tool, slot: crate::Slot::default(), control: control.clone() });
+        assert!(app.background_busy());
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(420.0, 120.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                ui.horizontal_centered(|ui| app.background_status(ui));
+            },
+            app,
+        );
+        // Its spinner keeps repainting: steps, not run.
+        h.run_steps(3);
+        assert!(h.query_by_label("Check Geometry").is_some());
+        h.get_by_label("Cancel").click();
+        h.run_steps(2);
+        assert!(control.is_cancelled());
+    }
+
+    /// Starting a tool from Needs attention while a plugin tool runs refuses the second run and
+    /// notifies in a shell interface.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn check_again_in_a_shell_warns_while_a_plugin_tool_runs() {
+        fn noop(_: &mut RustGisApp, _: &mut egui::Ui) {}
+        let mut app = RustGisApp::with_sample();
+        app.chrome = Some(noop);
+        app.gp.plugin_run = Some(PluginJob {
+            id: 1,
+            tool: "plugin.demo",
+            slot: crate::Slot::default(),
+            control: std::sync::Arc::new(rustgis_engine::plugins::tools::Control::default()),
+        });
+        let mark = app.session.notice_mark();
+        let ctx = egui::Context::default();
+        run_tool_now(&mut app, "checkGeometry", json!({"input": "Cities"}), &ctx);
+        assert!(app.gp.tool_run.is_none());
+        let errors: Vec<&str> = app.session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.as_str()).collect();
+        assert_eq!(errors, ["Another tool is running. Try again when it has finished."]);
+    }
+
+    /// A tool finishing while a shell interface hides the desktop Tools pane notifies instead of
+    /// writing into a hidden form's result slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tool_finishing_under_a_shell_notifies_even_with_its_desktop_form_open() {
+        fn noop(_: &mut RustGisApp, _: &mut egui::Ui) {}
+        let mut app = RustGisApp::with_sample();
+        app.chrome = Some(noop);
+        app.gp.tool = Some("checkGeometry");
+        let mark = app.session.notice_mark();
+        finished(&mut app, "checkGeometry", Err("layer missing".into()), mark);
+        assert!(app.gp.last.is_none());
+        let errors: Vec<&str> = app.session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.as_str()).collect();
+        assert_eq!(errors, ["layer missing"]);
     }
 
     #[test]

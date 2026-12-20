@@ -353,6 +353,12 @@ loss_codes! {
         "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
         "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
     ),
+    DroppedReliefColor => (
+        "dropped.relief-color",
+        Dropped,
+        "A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.",
+        "Set the one that was left out again, keeping only one of the tones and a color ramp on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`\"grey\": true` on `raster.symbology`) and apply the preset again.",
+    ),
     DroppedLegendSetting => (
         "dropped.legend-setting",
         Dropped,
@@ -376,6 +382,18 @@ loss_codes! {
         Dropped,
         "A label class's priority, which orders its labels where they compete, was removed: a field it reads was deleted, or a style or symbology with it was put on a layer that doesn't have its fields or where it gives no number; or it is kept but can give labels no number: its fields are gone or hold dates when a project is opened, labels are turned on or the layer's source gives other fields, or a refreshed service gives text in them. Labels it gives no number come after any it gives one.",
         "Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.",
+    ),
+    DroppedLockedLabel => (
+        "dropped.locked-label",
+        Dropped,
+        "Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.",
+        "Turn Lock off and on once the layer has loaded.",
+    ),
+    DroppedLockedTileLabel => (
+        "dropped.locked-tile-label",
+        Dropped,
+        "A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map that isn't tilted: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.",
+        "Turn Lock off to see them again, and Pause too if it is on.",
     ),
     DroppedHiddenFill => (
         "dropped.hidden-fill",

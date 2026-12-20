@@ -3529,6 +3529,7 @@ fn saved_in_a_folder(name: &str) -> (Session, std::path::PathBuf) {
     std::fs::write(outside.join("out.csv"), csv).unwrap();
     std::fs::write(project.join("refs.vrt"), "<VRTDataset/>").unwrap();
     std::fs::write(project.join("overlays.kml"), "<kml/>").unwrap();
+    std::fs::write(project.join("grid.ctl"), "DSET ^../outside/grid.dat\n").unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -3542,12 +3543,17 @@ fn saved_in_a_folder(name: &str) -> (Session, std::path::PathBuf) {
     }
     let mut s = world();
     s.run("project.saveAs", &json!({"path": project.join("atlas.rgis")})).unwrap();
+    // A Shapefile and a GeoTIFF with its world file, all parts plain files in the folder.
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": project.join("cities.shp")})).unwrap();
+    let data = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../map/testdata/qgis/generated/data");
+    std::fs::copy(data.join("dem.tif"), project.join("dem.tif")).unwrap();
+    std::fs::write(project.join("dem.tfw"), "1\n0\n0\n-1\n0\n0\n").unwrap();
     (s, root)
 }
 
 /// Project folder access adds data from the saved project's folder (a Shapefile with its parts,
-/// and a file with the QGIS style beside it) and exports to new files there without asking; the
-/// default still asks for each, and so does an unsaved project.
+/// a GeoTIFF with its world file, and a file with the QGIS style beside it) and exports to new
+/// files there without asking; the default still asks for each, and so does an unsaved project.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
@@ -3572,6 +3578,10 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
         Call::command("share.exportLayer", json!({"layer": "Cities", "path": "relative.geojson"})),
         // The style beside it is one of the files listed, whether or not one is there.
         Call::command("layer.addData", json!({"path": at("data.csv")})),
+        Call::command("layer.addData", json!({"path": at("cities.shp"), "name": "Folder cities"})),
+        Call::command("layer.addData", json!({"path": at("cities.shp"), "name": "Linked cities", "stream": true})),
+        Call::command("info.fileLayers", json!({"path": at("cities.shp")})),
+        Call::command("layer.addData", json!({"path": at("dem.tif"), "name": "Folder map"})),
     ];
     let agent = outside_agent(AssistantAccess::ProjectFolder);
     for call in &calls {
@@ -3582,6 +3592,9 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     }
     for made in ["sub/new.geojson", "map.png", "observations.csv", "second.geojson", "relative.geojson"] {
         assert!(at(made).is_file(), "{made}");
+    }
+    for added in ["Folder cities", "Linked cities", "Folder map"] {
+        assert!(s.map().layer_by_name(added).is_some(), "{added}");
     }
     // What was just made is there now: writing it again is overwriting.
     pending(&s, &folder, &calls[3]);
@@ -3604,7 +3617,6 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
     let at = |name: &str| project.join(name).display().to_string();
     let read = |path: String| Call::command("layer.addData", json!({ "path": path }));
     let write = |path: String| Call::command("share.exportLayer", json!({"layer": "Cities", "path": path}));
-    s.run("share.exportLayer", &json!({"layer": "Cities", "path": project.join("cities.shp")})).unwrap();
     #[cfg_attr(not(any(unix, windows)), expect(unused_mut, reason = "platform-specific hidden files and links"))]
     let mut calls = vec![
         // Relative paths are read from the project's folder (#3390): one leading out of it asks.
@@ -3613,9 +3625,8 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
         read(at("sub/../data.csv")),
         read(at("../outside/out.csv")),
         read(root.join("outside/out.csv").display().to_string()),
-        // A Shapefile asks even in the folder: its companion files aren't checked there.
-        read(at("cities.shp")),
-        Call::command("info.fileLayers", json!({"path": at("cities.shp")})),
+        // A GrADS descriptor names its data file in its text, which isn't read to check it.
+        read(at("grid.ctl")),
         read(at(".secret.csv")),
         read(at(".git/x.csv")),
         read(format!("{} ", at("data.csv"))),
@@ -3654,9 +3665,44 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
         read(root.join("project-alias/data.csv").display().to_string()),
         // Its .prj is a link out of the folder.
         read(at("parts.csv")),
+        // A Shapefile whose .dbf is a link out of the folder, or a hard link to a file there; a
+        // GeoTIFF whose world file is a link out of it.
+        read(at("linked-part.shp")),
+        Call::command("info.fileLayers", json!({"path": at("linked-part.shp")})),
+        read(at("hard-part.shp")),
+        read(at("linked-world.tif")),
         write(at("dangling.geojson")),
         write(at("elsewhere/new.geojson")),
     ]);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        for (stem, part) in [("linked-part", "dbf"), ("hard-part", "dbf"), ("linked-world", "tfw")] {
+            let ext = if part == "tfw" { "tif" } else { "shp" };
+            for from in std::fs::read_dir(&project).unwrap().map(|entry| entry.unwrap().path()) {
+                let name = from.file_name().unwrap().to_string_lossy().into_owned();
+                let original = if ext == "shp" { "cities." } else { "dem." };
+                if let Some(rest) = name.strip_prefix(original) {
+                    let to = project.join(format!("{stem}.{rest}"));
+                    if rest != part {
+                        std::fs::copy(&from, &to).unwrap();
+                    } else if stem == "hard-part" {
+                        std::fs::copy(&from, root.join("outside").join(format!("{stem}.{part}"))).unwrap();
+                        std::fs::hard_link(root.join("outside").join(format!("{stem}.{part}")), &to).unwrap();
+                    } else {
+                        let out = root.join("outside").join(format!("{stem}.{part}"));
+                        std::fs::copy(&from, &out).unwrap();
+                        symlink(&out, &to).unwrap();
+                    }
+                }
+            }
+        }
+        // A hidden Shapefile.
+        for part in ["shp", "shx", "dbf"] {
+            std::fs::copy(project.join(format!("cities.{part}")), project.join(format!(".hidden.{part}"))).unwrap();
+        }
+        calls.push(read(at(".hidden.shp")));
+    }
     #[cfg(windows)]
     {
         let hidden = project.join("hidden.csv");
@@ -3675,6 +3721,35 @@ fn permission_policy_assistant_project_folder_asks_about_the_rest() {
     assert_eq!(s.map().layers.len(), layers);
     assert!(!root.join("outside/new.geojson").exists());
     assert!(!project.join("copy.rgis").exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// A Shapefile Project folder access linked from its folder stays kept to it: a part swapped
+/// afterwards for a link out of the folder is refused as the layer reads it again, though the
+/// file it leads to is an ordinary one, and a hard link is too. Added by the user, it is read.
+#[cfg(unix)]
+#[test]
+fn permission_policy_assistant_project_folder_keeps_a_linked_shapefile_to_the_folder() {
+    let (mut s, root) = saved_in_a_folder("kept");
+    let (project, outside) = (root.join("project"), root.join("outside"));
+    let folder = assistant(35693).0.with_access(AssistantAccess::ProjectFolder);
+    let add = |name: &str| Call::command("layer.addData", json!({"path": project.join("cities.shp"), "name": name, "stream": true}));
+    for name in ["Linked", "Hard"] {
+        assert!(matches!(s.review(&folder, &add(name)), Outcome::Allowed));
+        s.run_scoped(folder.clone(), &add(name)).unwrap();
+        assert!(s.map().layer_by_name(name).is_some_and(rustgis_map::Layer::is_streamed), "{name}");
+    }
+    s.run("layer.addData", &json!({"path": project.join("cities.shp"), "name": "Own", "stream": true})).unwrap();
+    let dbf = project.join("cities.dbf");
+    std::fs::rename(&dbf, outside.join("cities.dbf")).unwrap();
+    std::os::unix::fs::symlink(outside.join("cities.dbf"), &dbf).unwrap();
+    let error = s.run("layer.loadAll", &json!({"layer": "Linked"})).unwrap_err();
+    assert!(error.contains(&format!("{} is no longer a plain file in the project folder", dbf.display())), "{error}");
+    s.run("layer.loadAll", &json!({"layer": "Own"})).unwrap();
+    std::fs::remove_file(&dbf).unwrap();
+    std::fs::hard_link(outside.join("cities.dbf"), &dbf).unwrap();
+    let error = s.run("layer.loadAll", &json!({"layer": "Hard"})).unwrap_err();
+    assert!(error.contains("no longer a plain file in the project folder"), "{error}");
     std::fs::remove_dir_all(root).unwrap();
 }
 
@@ -4269,6 +4344,61 @@ fn permission_policy_an_approved_unguarded_add_reads_no_picture_file_a_style_nam
     // The user's own add of the same file reads it.
     let users = s.run("layer.addData", &json!({"path": sites})).unwrap().to_string();
     assert!(users.contains("sites.qml") && !users.contains("isn't read for a call"), "{users}");
+}
+
+/// After a map rename, an exact plan refuses Identify WMS Layer only when it reads its tile
+/// layer's mask (#2530): a layer without one, or an answer given as text, is planned as before.
+#[test]
+fn identifying_a_wms_layer_after_a_map_rename_is_refused_only_when_it_reads_a_mask() {
+    let mut s = world();
+    let url = "https://maps.example.com/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=roads&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png";
+    s.map_mut().tiles.push(rustgis_map::tiles::TileLayer::new("Roads", rustgis_map::tiles::TileKind::Raster, url));
+    let (scope, _) = assistant(132);
+    let after_rename = |params: Value| Call::script(&format!("map.rename {}\nidentify.featureInfo {params}", json!({"name": "Renamed"})));
+    let at = json!({"layer": "Roads", "lon": 8.5, "lat": 47.4, "request": true});
+    let text = json!({"layer": "Roads", "text": "{}"});
+    assert!(!matches!(s.review(&scope, &after_rename(at.clone())), Outcome::Refused(_)), "no mask");
+    s.map_mut().tiles[0].mask = Some("Countries".into());
+    assert!(!matches!(s.review(&scope, &after_rename(text)), Outcome::Refused(_)), "an answer given");
+    let Outcome::Refused(why) = s.review(&scope, &after_rename(at.clone())) else { panic!("masked: not refused") };
+    let refusal = "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself";
+    assert_eq!(why, format!("line 2 (identify.featureInfo): {refusal}"));
+    // A mask naming no polygon layer reads none.
+    s.map_mut().tiles[0].mask = Some("Gone".into());
+    assert!(!matches!(s.review(&scope, &after_rename(at)), Outcome::Refused(_)), "no mask layer");
+}
+
+/// Unmasked Identify WMS Layer still freezes its `dataset` selector and default target in the plan,
+/// matching `service.add`, and adds the mask layer when masked (#2530).
+#[test]
+fn identifying_a_wms_layer_keeps_dataset_selector_and_default_target_in_plan() {
+    let mut s = world();
+    let url = "https://maps.example.com/wms?SERVICE=WMS&VERSION=1.3.0&REQUEST=GetMap&LAYERS=roads&STYLES=&CRS=EPSG:3857&BBOX={bbox-epsg-3857}&WIDTH=256&HEIGHT=256&FORMAT=image/png";
+    s.map_mut().tiles.push(rustgis_map::tiles::TileLayer::new("Roads", rustgis_map::tiles::TileKind::Raster, url));
+    s.map_mut().tiles.push(rustgis_map::tiles::TileLayer::new("Other", rustgis_map::tiles::TileKind::Raster, url));
+    let (scope, _) = assistant(133);
+    let roads = Call::command("identify.featureInfo", json!({"layer": "Roads", "lon": 8.5, "lat": 47.4, "request": true}));
+    let other = Call::command("identify.featureInfo", json!({"layer": "Other", "lon": 8.5, "lat": 47.4, "request": true}));
+    // An approval for Roads must not authorize Other (the dataset selector stays frozen).
+    let approval = pending(&s, &scope, &roads);
+    assert!(s.run_permitted(scope.clone(), approval.allow(), &other).unwrap_err().contains("changed"));
+    // Unmasked keeps the default target (the active layer), matching pre-PR and service.add.
+    let approval = pending(&s, &scope, &roads);
+    s.active_layer = s.map().layer_by_name("Cities").map(|l| l.id);
+    assert!(s.run_permitted(scope.clone(), approval.allow(), &roads).unwrap_err().contains("changed"));
+    // Unchanged state runs as approved.
+    let approval = pending(&s, &scope, &roads);
+    s.run_permitted(scope.clone(), approval.allow(), &roads).unwrap();
+    // Masked also binds the mask polygon layer in the plan.
+    s.map_mut().tiles[0].mask = Some("Countries".into());
+    let masked_script =
+        Call::script(&format!("identify.featureInfo {}", json!({"layer": "Roads", "lon": 8.5, "lat": 47.4, "request": true})));
+    let approval = pending(&s, &scope, &masked_script);
+    assert!(
+        approval.review().details.iter().any(|d| d.targets.iter().any(|t| t.contains("Countries"))),
+        "masked identify.featureInfo must bind mask layer Countries: {:?}",
+        approval.review().details
+    );
 }
 
 /// After a map rename, an exact plan refuses a later call that binds a layer by its name. Add Tile

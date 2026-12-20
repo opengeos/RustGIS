@@ -654,8 +654,9 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.spacing_mut().item_spacing.x = 6.0;
     ui.spacing_mut().button_padding.x = 3.0;
     sep(ui, t);
-    // Pointer coordinates.
-    let format = app.map.coord_format;
+    // Pointer coordinates: on a local engineering drawing's map, in its metres, as degrees, UTM
+    // and MGRS name no place there (#1971).
+    let format = crate::coordreadout::on_map(app.map.coord_format, app.session.map());
     let earth = app.session.map().body().is_earth();
     // Kept after the pointer leaves the map, so a click here still shows the position;
     // dimmed then, to tell it from a live one.
@@ -672,7 +673,11 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // Dimmed, not disabled: in its frame, disabled text would look like a button that is off.
     let color = if live { t.text } else { t.text_dim };
     let resp = ui.add(egui::Button::new(egui::RichText::new(text).monospace().size(11.5).color(color)).small());
-    if resp.on_hover_text(format.hover()).clicked() {
+    // A drawing's map reads in its metres whatever format is chosen: a click there would step
+    // through formats it doesn't show.
+    if app.session.map().projection == rustgis_engine::map::Projection::Engineering {
+        let _ = resp.on_hover_text(tl!("A local engineering drawing's map reads in its own metres"));
+    } else if resp.on_hover_text(format.hover()).clicked() {
         let _ = app.run("ui.coordinateFormat", Value::Null);
     }
     let projection = match &app.session.map().projection {
@@ -886,8 +891,9 @@ fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
 
-/// Whether work is running that the status bar shows with its progress and Cancel: an export, a
-/// file or a layer being read, a download, a plugin command's summary or GeoLibre run.
+/// Whether work is running that the status bar or a shell's busy strip shows with its progress and
+/// Cancel: an export, a tool run, a file or a layer being read, a download, a plugin command's
+/// summary or GeoLibre run.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
@@ -895,7 +901,13 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    if app.export_job.is_some() || crate::readjob::showing(app) || sources_opening(app) || overviews_opening(app).next().is_some() {
+    if app.export_job.is_some()
+        || app.gp.tool_run.is_some()
+        || app.gp.plugin_run.is_some()
+        || crate::readjob::showing(app)
+        || sources_opening(app)
+        || overviews_opening(app).next().is_some()
+    {
         return true;
     }
     if !app.session.plugin_summaries().is_empty() || app.gp.left_run.is_some() {
@@ -918,6 +930,8 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
         crate::exportjob::status(app, ui, &t);
     }
     #[cfg(not(target_arch = "wasm32"))]
+    tool_run_status(app, ui, &t);
+    #[cfg(not(target_arch = "wasm32"))]
     if crate::readjob::showing(app) {
         crate::readjob::status(app, ui, &t);
     }
@@ -930,6 +944,48 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     geolibre_run_status(app, ui, &t);
     if !app.ui.downloads.is_empty() || reads_under_way(app) {
         downloads_status(app, ui, &t);
+    }
+}
+
+/// A built-in or plugin tool running off the window's thread, with its progress and Cancel, for a
+/// shell without the Tools pane (the phone's busy strip).
+#[cfg(not(target_arch = "wasm32"))]
+fn tool_run_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
+    let size = StripSize::of(app);
+    if let Some(job) = &app.gp.tool_run {
+        if app.export_job.is_some() {
+            sep(ui, t);
+        }
+        let cancellable = !job.control.is_cancelled();
+        ui.spinner();
+        let mut cancel = size.cancel_first(ui, cancellable);
+        let name = rustgis_engine::analysis::tool(job.tool).map(|tool| tool.name).unwrap_or(job.tool);
+        // Two labels, not one sentence put together from translated pieces.
+        ui.label(egui::RichText::new(tl!("Running…")).size(size.text).color(t.text_dim));
+        ui.label(egui::RichText::new(tl!(name)).size(size.text).strong());
+        if let Some((done, total)) = job.control.progress() {
+            size.progress(ui, done as f32 / total.max(1) as f32);
+        }
+        cancel |= size.cancel_last(ui, cancellable);
+        if cancel {
+            job.control.cancel();
+        }
+    }
+    if let Some(job) = &app.gp.plugin_run {
+        if app.export_job.is_some() || app.gp.tool_run.is_some() {
+            sep(ui, t);
+        }
+        let cancellable = !job.control.is_cancelled();
+        ui.spinner();
+        let mut cancel = size.cancel_first(ui, cancellable);
+        let name = rustgis_engine::analysis::tool(job.tool).map(|tool| tool.name).unwrap_or(job.tool);
+        // Two labels, not one sentence put together from translated pieces.
+        ui.label(egui::RichText::new(tl!("Running…")).size(size.text).color(t.text_dim));
+        ui.label(egui::RichText::new(tl!(name)).size(size.text).strong());
+        cancel |= size.cancel_last(ui, cancellable);
+        if cancel {
+            job.control.cancel();
+        }
     }
 }
 
