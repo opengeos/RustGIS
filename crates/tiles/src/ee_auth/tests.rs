@@ -50,6 +50,17 @@ fn project_and_client_ids() {
     for bad in ["", "short", "My-Project", "my project", "my-project-", "1project", "projects/my-project", &"a".repeat(31)] {
         assert!(!valid_project(bad), "{bad}");
     }
+    // Refused before anything listens, without the value: a secret pasted there is not repeated.
+    #[cfg(not(target_arch = "wasm32"))]
+    for (project, client) in [("GOCSPX-pasted_3368", "1-a.apps.googleusercontent.com"), ("my-ee-project", "GOCSPX-pasted_3368")] {
+        let refused = start_sign_in(project, client, None, 0).unwrap_err();
+        assert!(!refused.contains("pasted_3368"), "{refused}");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    assert_eq!(
+        start_sign_in("GOCSPX-pasted_3368", "1-a.apps.googleusercontent.com", None, 0).unwrap_err(),
+        "the project isn't a Google Cloud project ID"
+    );
     assert!(valid_client_id("123456-abc0def.apps.googleusercontent.com"));
     for bad in
         ["", ".apps.googleusercontent.com", "123 456.apps.googleusercontent.com", "nD2lKYqFqsaddfuD", "a&b.apps.googleusercontent.com"]

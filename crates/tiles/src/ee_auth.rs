@@ -404,7 +404,7 @@ mod native {
     /// wait runs on its own thread.
     pub fn start_sign_in(project: &str, client_id: &str, client_secret: Option<&str>, port: u16) -> Result<String, String> {
         if !super::valid_project(project) {
-            return Err(format!("{project:?} isn't a Google Cloud project ID"));
+            return Err("the project isn't a Google Cloud project ID".into());
         }
         if !super::valid_client_id(client_id) {
             return Err("the client ID isn't a Google OAuth client ID".into());

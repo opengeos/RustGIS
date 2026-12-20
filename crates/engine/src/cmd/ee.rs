@@ -109,9 +109,10 @@ fn sign_in(_s: &mut Session, p: &Value) -> CmdResult {
         )
     })?;
     if !ee_auth::valid_project(project) {
-        return Err(ErrorCode::InvalidParameter.message(format!(
-            "project {project:?} isn't a Google Cloud project ID: 6 to 30 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen"
-        )));
+        // Not repeated: a secret pasted there reaches no result, notice or log.
+        return Err(ErrorCode::InvalidParameter.message(
+            "project isn't a Google Cloud project ID: 6 to 30 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen",
+        ));
     }
     let client_id = ps(p, "clientId").map(str::trim).filter(|v| !v.is_empty()).ok_or_else(|| {
         required_parameter(
@@ -188,10 +189,13 @@ mod tests {
         for junk in [json!(null), json!(false), json!(7), json!("  ")] {
             assert_eq!(refusal(json!({"project": junk})), format!("[error.invalid-parameter] {project}"), "{junk}");
         }
-        assert_eq!(
-            refusal(json!({"project": "my project"})),
-            "[error.invalid-parameter] project \"my project\" isn't a Google Cloud project ID: 6 to 30 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen"
-        );
+        // Not repeated: a client secret pasted there reaches no result, notice or log.
+        for bad in ["my project", "GOCSPX-pasted_3368"] {
+            assert_eq!(
+                refusal(json!({"project": bad})),
+                "[error.invalid-parameter] project isn't a Google Cloud project ID: 6 to 30 lowercase letters, digits and hyphens, starting with a letter and not ending with a hyphen"
+            );
+        }
         // Spaces around a project ID are trimmed: the client ID is what's missing.
         let client = "clientId is the client ID of a Desktop app OAuth client in your Google Cloud project (text, ending in .apps.googleusercontent.com)";
         assert_eq!(refusal(json!({"project": " my-ee-project "})), format!("[error.missing-parameter] {client}"));
