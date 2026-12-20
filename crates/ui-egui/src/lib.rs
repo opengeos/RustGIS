@@ -5622,7 +5622,7 @@ impl RustGisApp {
         }
         self.session.new_map_basemap = Some(self.theme_basemap());
         let before_url_keys: Option<std::collections::HashSet<u64>> =
-            (id == "layer.addUrl" && self.ws.recording.is_some()).then(|| self.session.queued_url_keys().into_iter().collect());
+            self.ws.recording.is_some().then(|| self.session.queued_url_keys().into_iter().collect());
         let mut r = match dispatch {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
@@ -5727,20 +5727,20 @@ impl RustGisApp {
         if r.is_ok() && id == "tool.set" {
             self.ui.dynamic_text = None;
         }
-        // A queued area import records its step when layer.addDownload adds the result.
-        let queued_area = id == "layer.addUrl"
+        // A queued window or vector-area import records its step when layer.addDownload adds the
+        // result (covering both vector `bbox` reads and deferred raster `bbox` reads in the
+        // browser or `leave_downloads`).
+        let queued_window = id == "layer.addUrl"
             && r.as_ref().is_ok_and(|answer| answer["pending"] == true)
-            && params["url"]
-                .as_str()
-                .is_some_and(|url| rustgis_engine::cmd::layer::vector_url_extent(&params, url.trim()).is_ok_and(|area| area.is_some()));
-        if queued_area && let (Some(before), Some(rec_gen)) = (before_url_keys, self.current_recording_gen()) {
+            && params.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+        if let (Some(before), Some(rec_gen)) = (before_url_keys, self.current_recording_gen()) {
             for key in self.session.queued_url_keys() {
                 if !before.contains(&key) {
                     self.ui.recorded_url_requests.insert(key, rec_gen);
                 }
             }
         }
-        if r.is_ok() && !queued_area {
+        if r.is_ok() && !queued_window {
             if resolved_lineage == Some(true) {
                 if self.ws.recording.is_some() {
                     self.session.notify(
@@ -6031,7 +6031,15 @@ impl RustGisApp {
         let table_pending =
             self.ui.table_reads.iter().any(|t| owns(t.id) && self.session.download_under_way(t.id) && records(&t.url, &t.params));
         let queued_pending = self.session.has_queued_url_request(|key, p| {
-            self.ui.recorded_url_requests.get(&key) == Some(&current_gen) && self.records_command("layer.addDownload", p)
+            if self.ui.recorded_url_requests.get(&key) != Some(&current_gen) {
+                return false;
+            }
+            if p.get("window").is_some_and(Value::is_object) {
+                self.records_command("layer.addDownload", p)
+            } else {
+                let has_bbox = p.get("bbox").is_some_and(|v| v.is_array() || v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("view")));
+                has_bbox && self.records_command("layer.addUrl", p)
+            }
         });
         (window_pending || table_pending || queued_pending)
             .then(|| self.session.registry.get("layer.addUrl").map_or(tl_raw!("Add Layer from URL"), |c| c.label))
@@ -9460,6 +9468,26 @@ impl RustGisApp {
         Ok(Value::Null)
     }
 
+    /// Drains queued `UrlRequest`s from the session into `add_url`, transferring each request's
+    /// recording ownership (`recorded_url_requests` -> `starting_recording_gen`) and pruning any
+    /// revoked keys (#5114).
+    fn drain_url_requests(&mut self) {
+        for request in self.session.take_url_requests() {
+            let notice_mark = self.session.notice_mark();
+            let recorded_gen = self.ui.recorded_url_requests.remove(&request.key());
+            let prev = self.ui.starting_recording_gen.replace(recorded_gen);
+            let r = self.add_url(request.params(), Some(&request), None);
+            self.ui.starting_recording_gen = prev;
+            if let Err(e) = r {
+                self.command_failed("layer.addUrl", &e, notice_mark);
+            }
+        }
+        if !self.ui.recorded_url_requests.is_empty() {
+            let live: std::collections::HashSet<u64> = self.session.queued_url_keys().into_iter().collect();
+            self.ui.recorded_url_requests.retain(|k, _| live.contains(k));
+        }
+    }
+
     /// Adds the tables and vector areas that landed. A Parquet table that cannot be read by range
     /// is handed to the normal download path. The vector reader applies its own bounded fallback.
     fn poll_table_reads(&mut self) {
@@ -10274,20 +10302,7 @@ impl RustGisApp {
         pluginstart::run_next(self, ctx);
         // Addresses commands asked for where they couldn't download themselves (the browser):
         // fetched off the frame and added when they land, as Home › Add › Add Data › From URL does.
-        for request in self.session.take_url_requests() {
-            let notice_mark = self.session.notice_mark();
-            let recorded_gen = self.ui.recorded_url_requests.remove(&request.key());
-            let prev = self.ui.starting_recording_gen.replace(recorded_gen);
-            let r = self.add_url(request.params(), Some(&request), None);
-            self.ui.starting_recording_gen = prev;
-            if let Err(e) = r {
-                self.command_failed("layer.addUrl", &e, notice_mark);
-            }
-        }
-        if !self.ui.recorded_url_requests.is_empty() {
-            let live: std::collections::HashSet<u64> = self.session.queued_url_keys().into_iter().collect();
-            self.ui.recorded_url_requests.retain(|k, _| live.contains(k));
-        }
+        self.drain_url_requests();
         // Plugin commands that waited for `host.fetch` answers (the browser) run again once
         // they are in; their errors are notices already.
         pluginstart::run_again(self, ctx);
@@ -12752,24 +12767,44 @@ mod record_tests {
 
         // #5114 (1): A bbox `layer.addUrl` queued earlier in the same UI pass (before `logic()`
         // drains `take_url_requests`) blocks Stop Recording when queued during this recording,
-        // whereas one queued before recording started does not.
-        let pre_queued = app.run("layer.addUrl", json!({"url": "https://example.invalid/pre.fgb", "bbox": [1.0, 2.0, 3.0, 4.0]})).unwrap();
+        // transfers recording ownership through `drain_url_requests()` into `table_reads`, and a
+        // pre-existing queued bbox request neither blocks Stop nor inherits recording ownership.
+        let pre_url = format!("{}/pre.fgb", slow.origin);
+        let active_url = format!("{}/active.fgb", slow.origin);
+        slow.open.store(false, Ordering::Relaxed);
+        let pre_queued = app.run("layer.addUrl", json!({"url": pre_url, "bbox": [1.0, 2.0, 3.0, 4.0]})).unwrap();
         assert_eq!(pre_queued["pending"], json!(true));
         app.run("ui.taskRecord", json!({})).unwrap();
         assert!(app.recorded_window_read_name().is_none(), "pre-existing queued bbox URL must not block Stop");
 
-        let active_queued =
-            app.run("layer.addUrl", json!({"url": "https://example.invalid/active.fgb", "bbox": [10.0, 45.0, 11.0, 46.0]})).unwrap();
+        let active_queued = app.run("layer.addUrl", json!({"url": active_url, "bbox": [10.0, 45.0, 11.0, 46.0]})).unwrap();
         assert_eq!(active_queued["pending"], json!(true));
         assert!(app.recorded_window_read_name().is_some());
         let err = app.run("ui.taskRecord", json!({"name": "EarlyQueued"})).unwrap_err();
         assert!(err.contains("still running"), "unexpected stop error for queued bbox layer.addUrl: {err}");
-        let drained = app.session.take_url_requests();
-        assert_eq!(drained.len(), 2);
-        app.ui.recorded_url_requests.clear();
-        assert!(app.recorded_window_read_name().is_none());
+
+        // Exercise the production `drain_url_requests()` path used by `logic()`.
+        app.drain_url_requests();
+        assert!(app.ui.recorded_url_requests.is_empty());
+        assert_eq!(app.ui.table_reads.len(), 2);
+        let pre_id = app.ui.table_reads.iter().find(|t| t.url == pre_url).expect("drained pre table read").id;
+        let active_id = app.ui.table_reads.iter().find(|t| t.url == active_url).expect("drained active table read").id;
+        assert_eq!(app.ui.recorded_downloads.get(&pre_id), None, "pre-existing drained read must not inherit recording owner");
+        assert_eq!(
+            app.ui.recorded_downloads.get(&active_id),
+            Some(&app.ws.recording_gen),
+            "active drained read must transfer recording owner"
+        );
+        assert!(app.recorded_window_read_name().is_some(), "Stop must remain blocked after draining active queued read");
+        assert!(app.run("ui.taskRecord", json!({"name": "StillRunning"})).is_err());
+
+        // Cancelling only the active read unblocks Stop even while the pre-existing read remains.
+        app.cancel_download(active_id);
+        assert!(app.recorded_window_read_name().is_none(), "pre-existing drained read must not block Stop");
         let stopped = app.run("ui.taskRecord", json!({"name": "AfterQueuedDrain"})).unwrap();
         assert_eq!(stopped["recording"], json!(false));
+        app.cancel_download(pre_id);
+        slow.open.store(true, Ordering::Relaxed);
 
         // #5114 (2): A pre-existing or earlier-session bbox read neither blocks Stop Recording
         // nor appends a step into an unrelated recording when it lands.
