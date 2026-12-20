@@ -5936,7 +5936,6 @@ impl RustGisApp {
 
     /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
     /// Keep aligned with the skip rules in [`Self::record_step`].
-    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn records_command(&self, id: &str, params: &Value) -> bool {
         let remapped;
         let (id, params) = if id == "layer.addDownload"
@@ -5981,7 +5980,6 @@ impl RustGisApp {
 
     /// Label of an in-flight window/bbox download (`ui.window_reads`) that will append a
     /// `layer.addUrl` step to an active recording when it lands (#5104).
-    #[cfg(not(target_arch = "wasm32"))]
     fn recorded_window_read_name(&self) -> Option<&'static str> {
         self.ui
             .window_reads
@@ -5996,7 +5994,7 @@ impl RustGisApp {
                 }
                 self.records_command("layer.addDownload", &params)
             })
-            .then(|| self.session.registry.get("layer.addUrl").map_or("Add Layer from URL", |c| c.label))
+            .then(|| self.session.registry.get("layer.addUrl").map_or(tl_raw!("Add Layer from URL"), |c| c.label))
     }
 
     /// Record Task: adds a command that changed the project or exported a table as a step. Not
@@ -7737,16 +7735,19 @@ impl RustGisApp {
             // Record Task: starts recording, or stops and makes the task (named `name`, else
             // "Recorded Task"). Says whether it is recording and how many steps it has.
             "ui.taskRecord" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.ws.recording.is_some()
-                    && let Some(tool) = crate::exportjob::recorded_running_name(self)
+                if self.ws.recording.is_some() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let running = crate::exportjob::recorded_running_name(self)
                         .or_else(|| crate::readjob::recorded_running_name(self))
-                        .or_else(|| self.recorded_window_read_name())
-                {
-                    return Err(crate::i18n::fmt(
-                        "{tool} is still running: wait for it, or cancel it, before stopping recording.",
-                        &[("tool", tl_raw!(tool))],
-                    ));
+                        .or_else(|| self.recorded_window_read_name());
+                    #[cfg(target_arch = "wasm32")]
+                    let running = self.recorded_window_read_name();
+                    if let Some(tool) = running {
+                        return Err(crate::i18n::fmt(
+                            "{tool} is still running: wait for it, or cancel it, before stopping recording.",
+                            &[("tool", tl_raw!(tool))],
+                        ));
+                    }
                 }
                 match self.ws.recording.take() {
                     None => {
@@ -12604,6 +12605,23 @@ mod record_tests {
         assert_eq!(task.steps[0].command, "layer.addUrl");
         assert_eq!(task.steps[0].params["url"], json!(url));
         assert_eq!(task.steps[0].params["bbox"], json!([10.25, 45.5, 10.5, 45.75]));
+
+        // Cancelling an in-flight window download immediately unblocks stopping Record Task.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let cancel_id = app.start_url_download();
+        app.ui.window_reads.push((
+            cancel_id,
+            url.clone(),
+            json!({"name": "CancelWindow", "window": {"bbox": [10.25, 45.5, 10.5, 45.75]}}),
+            Default::default(),
+            Default::default(),
+            None,
+        ));
+        assert!(app.run("ui.taskRecord", json!({"name": "Blocked"})).is_err());
+        app.cancel_download(cancel_id);
+        assert!(app.recorded_window_read_name().is_none());
+        let stopped = app.run("ui.taskRecord", json!({"name": "Empty"})).unwrap();
+        assert_eq!(stopped["recording"], json!(false));
     }
 
     #[test]
