@@ -58,7 +58,7 @@ pub fn jpeg_lacks_position(bytes: &[u8]) -> bool {
 /// that can't be read, isn't a regular file (a FIFO would block the open) or is one the run isn't admitted to
 /// ([`crate::provenance::open`] checks the guard) is not said to lack one either, so it fails as it always has, where the guarded read
 /// refuses it. It walks the segments as [`read_exif`] does and stops at the EXIF, so it reads a few KB wherever the EXIF
-/// lies, plus any fill bytes before the markers (up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
+/// lies, plus any fill bytes before the markers and the segments it passes (in all up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
 /// open are two steps, as in `world::places`.
 pub fn file_lacks_position(path: &str) -> bool {
     let path = std::path::Path::new(path);
@@ -105,14 +105,15 @@ fn exif_block_of<R: std::io::BufRead + std::io::Seek>(r: R) -> std::io::Result<W
     exif_block_within(r, MAX_BYTES)
 }
 
-/// [`exif_block_of`] with the budget of fill bytes given (a photo's size limit, [`MAX_BYTES`], but for the tests).
+/// [`exif_block_of`] with the budget of bytes given (a photo's size limit, [`MAX_BYTES`], but for the tests): the fill bytes and
+/// the segments passed over count against it, as the photo reader reads no file larger.
 fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usize) -> std::io::Result<Walk> {
     let mut one = [0u8; 1];
     let mut two = [0u8; 2];
     if r.read_exact(&mut two).is_err() || two != [0xFF, 0xD8] {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    // Fill bytes before the markers, in all: at most as many as a photo's bytes ([`MAX_BYTES`]), skipped a buffer at a time.
+    // Fill bytes (skipped a buffer at a time) and segments passed over, in all: the walk stops where the photo reader's limit would.
     let mut fills = 0usize;
     for _ in 0..MAX_SEGMENTS {
         r.read_exact(&mut one)?;
@@ -157,6 +158,10 @@ fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usiz
             }
         } else {
             r.seek(std::io::SeekFrom::Current(i64::from(len) - 2))?;
+        }
+        fills = fills.saturating_add(usize::from(len));
+        if fills > budget {
+            return Ok(Walk::GaveUp);
         }
     }
     Ok(Walk::GaveUp)
@@ -640,6 +645,21 @@ mod tests {
             exif_block_within(std::io::Cursor::new(jpeg), 60)
         };
         assert!(matches!(walk(2), Ok(Walk::NoExif)), "two runs fit the budget");
+        assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
+    }
+
+    /// #4857: the segments passed over count against the budget too: the EXIF past the photo's size limit is not read, as the
+    /// photo reader refuses a file that large.
+    #[test]
+    fn segments_passed_over_count_against_the_budget() {
+        let jpeg = example(true, (43.467_157, "N"), (11.885_126, "E"));
+        let after = |segments: usize| {
+            // An APP2 segment of 22 bytes (20 of payload) each, before the EXIF.
+            let lead = [&[0xFF, 0xE2, 0x00, 22][..], &[0u8; 20]].concat().repeat(segments);
+            [&jpeg[..2], &lead, &jpeg[2..]].concat()
+        };
+        let walk = |segments: usize| exif_block_within(std::io::Cursor::new(after(segments)), 60);
+        assert!(matches!(walk(2), Ok(Walk::Exif(_))), "two segments fit the budget");
         assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
     }
 
