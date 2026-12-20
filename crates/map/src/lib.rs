@@ -1203,8 +1203,22 @@ impl Layer {
     /// Replaces a streamed layer's features, keeping the selection (by feature id).
     fn install(&mut self, features: Vec<rustgis_data::Feature>) {
         let areas = self.source.as_ref().and_then(|source| source.ready_cache.as_ref()).map(|cache| cache.areas).unwrap_or_default();
-        let mut ids: std::collections::HashSet<u64> =
-            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect();
+        // Rows selected while a renumbered read was pending use the old synthetic numbering and
+        // must not bind onto renumbered features in the newly installed window (#5106).
+        let renumbering = self.source.as_ref().is_some_and(|s| s.renumber_pending);
+        if renumbering && !self.selection.is_empty() {
+            self.selection.clear();
+            if let Some(src) = &mut self.source {
+                src.say(rustgis_data::loss::Note::plain(
+                    "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew",
+                ));
+            }
+        }
+        let mut ids: std::collections::HashSet<u64> = if renumbering {
+            std::collections::HashSet::new()
+        } else {
+            self.selection.iter().filter_map(|r| self.dataset.features.row(*r)).map(|f| f.id()).collect()
+        };
         if let Some(src) = &mut self.source {
             ids.extend(std::mem::take(&mut src.saved_selection));
         }

@@ -918,6 +918,81 @@ mod tests {
         }
     }
 
+    /// Selecting a feature on the still-drawn old rows while a renumbering query read is pending
+    /// must not bind that old synthetic row id onto a different feature when the new window lands,
+    /// and must emit the selection-cleared notice (#5106).
+    #[test]
+    fn selection_made_while_renumbering_read_is_pending_is_dropped() {
+        use std::sync::{Arc, Condvar, Mutex};
+        struct Gated {
+            inner: Box<dyn FeatureSource>,
+            gate: Arc<(Mutex<(bool, bool)>, Condvar)>,
+        }
+        impl FeatureSource for Gated {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.inner.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                let (lock, cv) = &*self.gate;
+                let mut st = lock.lock().unwrap();
+                if st.0 {
+                    while !st.1 {
+                        st = cv.wait(st).unwrap();
+                    }
+                }
+                drop(st);
+                self.inner.read(req)
+            }
+            fn narrowed(&self, query: &Expr, fields: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+                self.inner.narrowed(query, fields)
+            }
+            fn numbers_rows(&self) -> bool {
+                self.inner.numbers_rows()
+            }
+        }
+        let extent = Extent::new(-10.0, -10.0, 10.0, 10.0);
+        for numbered in [true, false] {
+            let narrowing = Narrowing { whole: points(|_| true), applied: Applied::Exactly };
+            let inner: Box<dyn FeatureSource> = if numbered { Box::new(Numbered(narrowing)) } else { Box::new(narrowing) };
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let gated = Gated { inner, gate: gate.clone() };
+            let mut map = crate::Map::new("pending-select");
+            let id = map.add_streamed("weeks", super::super::SourceLayer::from_path("weeks.fgb", None, Box::new(gated)));
+            settle(&mut map, &extent);
+            // Arm the gate only after initial load settles, then change definition query with
+            // empty selection so `set_query` does not emit a notice immediately while the async
+            // read blocks in `Gated::read`.
+            gate.0.lock().unwrap().0 = true;
+            {
+                let layer = map.layer_mut(id).unwrap();
+                layer.selection.clear();
+                layer.definition_query = Some("week = 2".into());
+            }
+            assert!(map.sync_sources(&extent, 1.0, false), "renumbered read must still be pending");
+            // User selects a row from the old drawn window while the new read is still in flight.
+            {
+                let layer = map.layer_mut(id).unwrap();
+                let row = (0..layer.dataset.features.len()).find(|&r| layer.dataset.features.value(r, 0) == Value::Int(2)).unwrap();
+                layer.selection.push(row);
+            }
+            // Release the background read and let the new window install.
+            {
+                let (lock, cv) = &*gate;
+                lock.lock().unwrap().1 = true;
+                cv.notify_all();
+            }
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            let notes = layer.source.as_mut().unwrap().take_read_notes();
+            let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
+            assert_eq!(
+                (layer.selection.is_empty(), said),
+                (numbered, numbered),
+                "pending selection must clear with notice iff numbered={numbered}"
+            );
+        }
+    }
+
     /// Each streamed layer added or taken away changes the others' shares: a window they still
     /// hold whole, or one their own limit cut short, isn't read again.
     #[test]
