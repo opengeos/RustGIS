@@ -78,7 +78,7 @@ pub fn file_lacks_position(path: &str) -> bool {
 /// Whether the GPS position of the JPEG read from `source` can't be read, which a picture opened
 /// without coordinates says: its GPS block holds coordinates that give no position, or the walk to
 /// the EXIF gave up (too many segments, a run of fill bytes past [`MAX_BYTES`], a malformed
-/// segment, a file cut short). A source that isn't a JPEG, or can't be read, is not said to be.
+/// segment, a file cut short). A source that isn't a JPEG, or fails with an I/O error other than end of file, is not said to be.
 pub(crate) fn position_unreadable<R: std::io::BufRead + std::io::Seek>(source: R) -> bool {
     match exif_block_of(source) {
         // An EXIF block that doesn't parse may hold a position as well as not.
@@ -415,7 +415,10 @@ pub fn feature(file: &str, bytes: &[u8], id: u64) -> std::result::Result<Feature
         return Err(format!("{file}: larger than {} MB", MAX_BYTES >> 20));
     }
     let x = read_exif(bytes).ok_or_else(|| format!("{file}: no EXIF (not a camera's JPEG)"))?;
-    let (lon, lat) = x.position.ok_or_else(|| format!("{file}: no GPS position"))?;
+    let (lon, lat) = x.position.ok_or_else(|| {
+        let why = if x.gps_unreadable { "its GPS position could not be read" } else { "no GPS position" };
+        format!("{file}: {why}")
+    })?;
     let thumb = thumbnail(bytes, x.orientation).map_err(|e| format!("{file}: {e}"))?;
     let leaf = file.rsplit(['/', '\\']).next().unwrap_or(file);
     let stem = leaf.rsplit_once('.').map(|(s, _)| s).unwrap_or(leaf);
@@ -705,6 +708,14 @@ mod tests {
             said += usize::from(x.gps_unreadable);
         }
         assert!(said > 0, "some cut leaves a value past the end");
+    }
+
+    /// #4857: the reason a photo is left out tells a position that can't be read from one that isn't there.
+    #[test]
+    fn a_photo_left_out_says_if_its_position_was_unreadable() {
+        let said = |bytes: Vec<u8>| feature("a.jpg", &bytes, 0).err().unwrap_or_default();
+        assert!(said(example(true, (95.0, "N"), (11.885_126, "E"))).contains("could not be read"));
+        assert!(said(example(true, (0.0, "N"), (0.0, "E"))).contains("no GPS position"));
     }
 
     /// #4857: a GPS position that can't be read is told from one that isn't there.
