@@ -1,0 +1,218 @@
+//! A member of a zip at a web address picked with `"layer"` is fetched by range, not the whole
+//! archive (#5084); a server without ranges still gives it, from the whole archive.
+
+use super::*;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut c = u32::MAX;
+    for &b in data {
+        c ^= u32::from(b);
+        for _ in 0..8 {
+            c = if c & 1 != 0 { (c >> 1) ^ 0xEDB8_8320 } else { c >> 1 };
+        }
+    }
+    !c
+}
+
+/// A zip of `entries`, each stored (`false`) or deflated (`true`) as given.
+fn zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for &(name, data, deflate) in entries {
+        let body = if deflate { miniz_oxide::deflate::compress_to_vec(data, 6) } else { data.to_vec() };
+        let mut head = Vec::new();
+        head.extend_from_slice(&20u16.to_le_bytes());
+        head.extend_from_slice(&0u16.to_le_bytes());
+        head.extend_from_slice(&(if deflate { 8u16 } else { 0 }).to_le_bytes());
+        head.extend_from_slice(&[0, 0, 0, 0]);
+        head.extend_from_slice(&crc32(data).to_le_bytes());
+        head.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        head.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        head.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        head.extend_from_slice(&0u16.to_le_bytes());
+        let at = out.len() as u32;
+        out.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
+        out.extend_from_slice(&head);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&body);
+        central.extend_from_slice(&0x0201_4B50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&head);
+        // Comment length, disk, internal and external attributes.
+        central.extend_from_slice(&[0; 10]);
+        central.extend_from_slice(&at.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let (at, size, n) = (out.len() as u32, central.len() as u32, entries.len() as u16);
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4B50u32.to_le_bytes());
+    out.extend_from_slice(&[0; 4]);
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&n.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&at.to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out
+}
+
+fn tiff(fill: f32) -> Vec<u8> {
+    use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+    let gt = GeoTransform { origin_x: 10.0, origin_y: 45.04, pixel_width: 0.01, pixel_height: -0.01 };
+    let r = Raster::new("m", 5, 4, vec![vec![fill; 20]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+    geotiff::write(&r, 0).unwrap()
+}
+
+/// Octets no compression shrinks, so the archive is much larger than the members asked for.
+fn noise(n: usize) -> Vec<u8> {
+    let mut x = 0x2545_F491u32;
+    (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as u8
+        })
+        .collect()
+}
+
+const FILLER: usize = 1_000_000;
+
+/// A table (deflated), a GeoTIFF (stored) and a large file neither needs.
+fn archive() -> Vec<u8> {
+    let rows: String = (0..2_000).map(|i| format!("{},{},escola {}\n", -43.0 + f64::from(i) * 1e-4, -20.0, i % 7)).collect();
+    let csv = format!("lon,lat,nome\n{rows}");
+    let filler = noise(FILLER);
+    zip(&[("inep/escolas.csv", csv.as_bytes(), true), ("filler.bin", &filler, false), ("d/m.tif", &tiff(4.0), false)])
+}
+
+/// A server of `body` at any path that answers byte ranges when `ranges`, and 200 with all of it
+/// otherwise: each request's range (blank for none), and the body octets it sent.
+struct Served {
+    base: String,
+    ranges: Arc<Mutex<Vec<String>>>,
+    sent: Arc<AtomicUsize>,
+}
+
+fn serve(body: Vec<u8>, ranges: bool) -> Served {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let (log, sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
+    let (log2, sent2) = (log.clone(), sent.clone());
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { return };
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).is_ok_and(|n| n == 1) {
+                head.push(byte[0]);
+            }
+            let head = String::from_utf8_lossy(&head).to_ascii_lowercase();
+            let range = head.lines().find_map(|l| l.strip_prefix("range: bytes=")).map(|r| r.trim().to_string());
+            log2.lock().unwrap().push(range.clone().unwrap_or_default());
+            let len = body.len();
+            let span = range.filter(|_| ranges).and_then(|r| {
+                let (a, b) = r.split_once('-')?;
+                if a.is_empty() {
+                    let n: usize = b.parse().ok()?;
+                    Some((len.saturating_sub(n), len - 1))
+                } else {
+                    Some((a.parse().ok()?, b.parse::<usize>().ok()?.min(len - 1)))
+                }
+            });
+            let (status, part, extra) = match span {
+                Some((a, b)) => ("206 Partial Content", &body[a..=b], format!("Content-Range: bytes {a}-{b}/{len}\r\n")),
+                None => ("200 OK", &body[..], String::new()),
+            };
+            let accept = if ranges { "Accept-Ranges: bytes\r\n" } else { "" };
+            let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{accept}{extra}Connection: close\r\n\r\n", part.len());
+            for chunk in part.chunks(16 << 10) {
+                if stream.write_all(chunk).is_err() {
+                    break;
+                }
+                sent2.fetch_add(chunk.len(), Ordering::SeqCst);
+            }
+        }
+    });
+    Served { base, ranges: log, sent }
+}
+
+fn features(s: &Session, id: &Value) -> usize {
+    s.map().layer(id.as_u64().unwrap() as u32).unwrap().dataset.features.len()
+}
+
+/// The CD's compression method of each member, by name.
+fn methods(zip: &[u8]) -> Vec<(String, u16)> {
+    let end = zip.len() - 22;
+    let mut p = u32::from_le_bytes(zip[end + 16..end + 20].try_into().unwrap()) as usize;
+    let mut out = Vec::new();
+    while zip[p..p + 4] == 0x0201_4B50u32.to_le_bytes() {
+        let n = u16::from_le_bytes([zip[p + 28], zip[p + 29]]) as usize;
+        let x = u16::from_le_bytes([zip[p + 30], zip[p + 31]]) as usize;
+        let c = u16::from_le_bytes([zip[p + 32], zip[p + 33]]) as usize;
+        out.push((String::from_utf8_lossy(&zip[p + 46..p + 46 + n]).into_owned(), u16::from_le_bytes([zip[p + 10], zip[p + 11]])));
+        p += 46 + n + x + c;
+    }
+    out
+}
+
+/// The table (deflated) and the GeoTIFF (stored) each come by range alone, by the command and by
+/// the app's download, and read as from the whole archive: the large member is never sent. Before
+/// #5084 the whole archive was downloaded for either.
+#[test]
+fn a_zip_member_picked_by_layer_is_fetched_by_range_alone() {
+    let whole = archive();
+    assert_eq!(
+        methods(&whole),
+        [("inep/escolas.csv".to_string(), 8), ("filler.bin".to_string(), 0), ("d/m.tif".to_string(), 0)],
+        "one member of each kind"
+    );
+    let served = serve(whole.clone(), true);
+    let url = format!("{}/dados/t.zip", served.base);
+    let mut s = world();
+    let table = s.run("layer.addUrl", &json!({"url": url, "layer": "escolas"})).unwrap();
+    assert_eq!(features(&s, &table["layer"]), 2_000, "{table}");
+    let raster = s.run("layer.addUrl", &json!({"url": url, "layer": "d/m.tif"})).unwrap();
+    let id = raster["layer"].as_u64().unwrap() as u32;
+    assert_eq!(s.map().layer(id).unwrap().raster.as_ref().unwrap().data.as_ref().unwrap().bands[0].data[0], 4.0);
+    let sent = served.sent.load(Ordering::SeqCst);
+    assert!(sent < FILLER / 2, "{sent} octets sent of an archive of {}", whole.len());
+    assert!(served.ranges.lock().unwrap().iter().all(|r| !r.is_empty()), "{:?}", served.ranges.lock().unwrap());
+
+    // The app's download: a zip of the table's member alone, added as the command adds it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cmd::layer::download_data_picking(&url, false, Some("escolas"), 1 << 30, Box::new(move |r| drop(tx.send(r))));
+    let got = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+    assert_eq!(methods(&got), [("inep/escolas.csv".to_string(), 8)]);
+    let id = s.download_started();
+    assert!(s.download_landed(id, got));
+    let added = s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": "escolas", "name": "pela janela"})).unwrap();
+    assert_eq!(features(&s, &added["layer"]), 2_000, "{added}");
+    let sent = served.sent.load(Ordering::SeqCst);
+    assert!(sent < FILLER / 2, "{sent}: {:?}", served.ranges.lock().unwrap());
+}
+
+/// A server that doesn't answer ranges gives the whole archive, as before, read the same; so does
+/// a layer the members' names don't tell (the whole archive's read says which there are).
+#[test]
+fn a_server_without_ranges_still_gives_the_member_from_the_whole_archive() {
+    let whole = archive();
+    let served = serve(whole.clone(), false);
+    let url = format!("{}/t.zip", served.base);
+    let mut s = world();
+    let table = s.run("layer.addUrl", &json!({"url": url, "layer": "escolas"})).unwrap();
+    assert_eq!(features(&s, &table["layer"]), 2_000, "{table}");
+    let raster = s.run("layer.addUrl", &json!({"url": url, "layer": "m.tif"})).unwrap();
+    assert!(raster["layer"].is_u64(), "{raster}");
+    assert!(served.ranges.lock().unwrap().iter().any(String::is_empty), "{:?}", served.ranges.lock().unwrap());
+    let (tx, rx) = std::sync::mpsc::channel();
+    crate::cmd::layer::download_data_picking(&url, false, Some("escolas"), 1 << 30, Box::new(move |r| drop(tx.send(r))));
+    assert_eq!(rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap(), whole);
+
+    // With ranges, a layer no member's name gives: the whole archive's error, naming its layers.
+    let ranged = serve(whole, true);
+    let e = s.run("layer.addUrl", &json!({"url": format!("{}/t.zip", ranged.base), "layer": "nada"})).unwrap_err();
+    assert!(e.contains("no layer 'nada'") && e.contains("escolas"), "{e}");
+    assert!(ranged.ranges.lock().unwrap().iter().any(String::is_empty), "{:?}", ranged.ranges.lock().unwrap());
+}
