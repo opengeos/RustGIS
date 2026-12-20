@@ -5978,22 +5978,21 @@ impl RustGisApp {
         serde_json::to_vec(params).map_or(0, |b| b.len()) <= MAX_STEP_BYTES
     }
 
-    /// Label of an in-flight window/bbox download (`ui.window_reads`) that will append a
-    /// `layer.addUrl` step to an active recording when it lands (#5104).
+    /// Label of an in-flight window/bbox read (`ui.window_reads` or `ui.table_reads`) that will
+    /// append a `layer.addUrl` step to an active recording when it lands (#5104).
     fn recorded_window_read_name(&self) -> Option<&'static str> {
-        self.ui
-            .window_reads
-            .iter()
-            .any(|(id, url, p, _, left, _)| {
-                if left.load(std::sync::atomic::Ordering::Relaxed) || !self.session.download_under_way(*id) {
-                    return false;
-                }
-                let mut params = p.clone();
-                if params.is_object() {
-                    params["url"] = json!(url);
-                }
-                self.records_command("layer.addDownload", &params)
-            })
+        let records = |url: &str, p: &Value| {
+            let mut params = p.clone();
+            if params.is_object() {
+                params["url"] = json!(url);
+            }
+            self.records_command("layer.addDownload", &params)
+        };
+        let window_pending = self.ui.window_reads.iter().any(|(id, url, p, _, left, _)| {
+            !left.load(std::sync::atomic::Ordering::Relaxed) && self.session.download_under_way(*id) && records(url, p)
+        });
+        let table_pending = self.ui.table_reads.iter().any(|t| self.session.download_under_way(t.id) && records(&t.url, &t.params));
+        (window_pending || table_pending)
             .then(|| self.session.registry.get("layer.addUrl").map_or(tl_raw!("Add Layer from URL"), |c| c.label))
     }
 
@@ -12622,6 +12621,55 @@ mod record_tests {
         assert!(app.recorded_window_read_name().is_none());
         let stopped = app.run("ui.taskRecord", json!({"name": "Empty"})).unwrap();
         assert_eq!(stopped["recording"], json!(false));
+
+        // An in-flight vector bbox read (`ui.table_reads`) also blocks Stop Recording until it
+        // lands or is cancelled, while a non-bbox or secret-bearing table read does not.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let plain_table = app.start_url_download();
+        app.ui.table_reads.push(crate::TableRead {
+            id: plain_table,
+            url: "https://example.com/data.parquet".into(),
+            probe: serde_json::Value::Null,
+            params: json!({"name": "TableOnly"}),
+            slot: Default::default(),
+            rows: None,
+        });
+        assert!(app.recorded_window_read_name().is_none(), "non-bbox table read must not block Stop");
+        app.cancel_download(plain_table);
+
+        let bbox_table = app.start_url_download();
+        let bbox_slot: crate::Slot<crate::TableReadResult> = Default::default();
+        app.ui.table_reads.push(crate::TableRead {
+            id: bbox_table,
+            url: "https://example.com/roads.fgb".into(),
+            probe: serde_json::Value::Null,
+            params: json!({"name": "Roads", "bbox": [10.0, 45.0, 11.0, 46.0]}),
+            slot: bbox_slot.clone(),
+            rows: None,
+        });
+        assert!(app.recorded_window_read_name().is_some());
+        let err = app.run("ui.taskRecord", json!({"name": "EarlyBbox"})).unwrap_err();
+        assert!(err.contains("still running"), "unexpected stop error for table_reads bbox: {err}");
+        let mut ds = rustgis_engine::data::Dataset::new(
+            "Roads",
+            rustgis_engine::data::GeometryType::Point,
+            vec![rustgis_engine::data::Field::new("n", rustgis_engine::data::FieldType::Integer)],
+        );
+        ds.push(
+            Some(rustgis_engine::data::Geometry::Point(rustgis_engine::data::Coord::new(10.5, 45.5))),
+            vec![rustgis_engine::data::Value::Int(1)],
+        );
+        *bbox_slot.lock().unwrap() = Some(Ok(Some((ds, rustgis_engine::data::ReadReport::default()))));
+        app.poll_data_downloads();
+        assert!(app.ui.table_reads.is_empty());
+        assert!(app.recorded_window_read_name().is_none());
+        let done = app.run("ui.taskRecord", json!({"name": "Bbox Task"})).unwrap();
+        assert_eq!(done["recording"], json!(false));
+        assert_eq!(done["steps"], json!(1));
+        let task = app.session.project.tasks.last().expect("recorded bbox task");
+        assert_eq!(task.steps[0].command, "layer.addUrl");
+        assert_eq!(task.steps[0].params["url"], json!("https://example.com/roads.fgb"));
+        assert_eq!(task.steps[0].params["bbox"], json!([10.0, 45.0, 11.0, 46.0]));
     }
 
     #[test]
