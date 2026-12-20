@@ -771,11 +771,11 @@ Graduated Colors' first and last classes are written open, as RustGIS draws a va
 bound or above the last in those classes. Sizes are written in millimetres, which QGIS takes at 96
 pixels to the inch as RustGIS's points are, and scales divided by 0.945. What the style can't hold
 yet (labels, diagrams, sizes, colours and angles by field or expression, masks, points' hash marks,
-lines of markers and arrows), a style doesn't hold (definition queries and time windows, which
-QGIS keeps on the layer as its filter), QGIS has no setting for (bins, display filters, draw
+lines of markers and arrows), isn't in a style at all (definition queries, which QGIS keeps on the
+layer as its filter, and time windows), QGIS has no setting for (bins, display filters, draw
 priority, Merge features or Fill outside kept but not drawn, clusters or displacement kept under a
-heat map, an extrusion's base and walls facing away) or a 2.5D renderer can't draw (an extrusion of a layer with
-classes, or of a layer in degrees, written flat) is said with
+heat map, an extrusion's base and walls facing away) or a 2.5D renderer can't draw (an extrusion of
+a layer with classes, or of a layer in degrees, written flat) is said with
 [`dropped.qgis-export`](loss-codes.md#dropped.qgis-export), as are the point symbols kept under a
 heat map; proportional symbols, written as one symbol, classes by an expression, written as RustGIS
 has it, image markers, written as circles, gradient and shapeburst fills, written as their first
