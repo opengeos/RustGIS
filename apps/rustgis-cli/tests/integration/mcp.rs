@@ -383,6 +383,8 @@ fn mcp_save_refuses_attach() {
 fn mcp_folder_refuses_conflicts_and_unusable_folders() {
     let dir = TempDir::new("mcp-folder-refused");
     std::fs::create_dir_all(dir.0.join("data")).unwrap();
+    std::fs::create_dir_all(dir.0.join(".hidden")).unwrap();
+    std::fs::create_dir_all(dir.0.join(".config/sub")).unwrap();
     std::fs::write(dir.0.join("file.geojson"), "{}").unwrap();
     for (args, said) in [
         (&["mcp", "--folder", "data", "--yes"][..], "mcp: choose either --yes or --folder"),
@@ -396,6 +398,8 @@ fn mcp_folder_refuses_conflicts_and_unusable_folders() {
         (&["mcp", "--folder", "missing"], "mcp --folder missing: that folder doesn't exist"),
         (&["mcp", "--folder", "file.geojson"], "mcp --folder file.geojson: that is a file, not a folder"),
         (&["mcp", "--folder", "~"], "mcp --folder ~: that is the home folder, one above it or a filesystem's root"),
+        (&["mcp", "--folder", ".hidden"], "mcp --folder .hidden: that is a hidden folder, or inside one"),
+        (&["mcp", "--folder", ".config/sub"], "mcp --folder .config/sub: that is a hidden folder, or inside one"),
         (&["mcp", "--folder", "--sample"], "mcp --folder: expected a value, found the option --sample"),
     ] {
         let out = command(&dir, args).env("HOME", &dir.0).env("USERPROFILE", &dir.0).stdin(Stdio::null()).output().unwrap();

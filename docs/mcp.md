@@ -521,9 +521,9 @@ elsewhere and the internet. Give the agent full paths inside `DIR`; the server n
 its instructions.
 
 - `DIR` must be a folder that exists, inside your home folder or beside it: not the home folder
-  itself, one above it or a filesystem's root. `~` and relative paths are read as in your shell.
-  Links on the way to `DIR` are followed once, at the start; if one leads elsewhere later, files
-  ask again.
+  itself, one above it, a filesystem's root, or a hidden folder (or one inside one). `~` and
+  relative paths are read as in your shell. Links on the way to `DIR` are followed once, at the
+  start; if one leads elsewhere later, files ask again.
 - It sets the level, so it can't be combined with `--yes` or another `--access` (`--access project`
   is allowed), nor with `--attach`, where the desktop app's own setting holds.
 - `--sample`, `--project` and `--data` open what they name as before, from anywhere. With
