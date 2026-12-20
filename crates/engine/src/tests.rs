@@ -6916,6 +6916,8 @@ fn hostile_skips(id: &str) -> bool {
                     | "arcgis.signOut"
                     // Signs out of Earth Engine, which `cmd::ee`'s tests sign in to without sending.
                     | "ee.signOut"
+                    // Cancels the sign-in `cmd::ee`'s tests check a sign-out cancels.
+                    | "ee.cancelSignIn"
     )
 }
 

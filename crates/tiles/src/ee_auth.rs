@@ -71,13 +71,17 @@ pub fn valid_client_id(id: &str) -> bool {
             .is_some_and(|head| !head.is_empty() && head.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
-/// Google's sign-in page for a Desktop client, asking for [`SCOPE`] only.
+/// Google's sign-in page for a Desktop client, asking for [`SCOPE`] only. Offline access with the
+/// consent page shown each time, so Google gives a refresh token even to an account that
+/// consented before (Google says installed apps always get one; asking costs nothing).
 pub fn authorize_url(client_id: &str, redirect_uri: &str, challenge: &str, state: &str) -> String {
     let query = form(&[
         ("client_id", client_id),
         ("redirect_uri", redirect_uri),
         ("response_type", "code"),
         ("scope", SCOPE),
+        ("access_type", "offline"),
+        ("prompt", "consent"),
         ("code_challenge", challenge),
         ("code_challenge_method", "S256"),
         ("state", state),
@@ -301,7 +305,7 @@ mod native {
     use std::sync::{Arc, Mutex};
 
     use super::Info;
-    use crate::arcgis_auth::{Callback, Grant, Revocation, bind, post_form_to, random_token, revoke_all, serve_callback};
+    use crate::arcgis_auth::{Callback, Grant, Revocation, bind, post_form_to, random_token, serve_callback};
 
     /// The sign-in under way, or how the last one ended.
     #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -328,9 +332,6 @@ mod native {
     /// A cancelled sign-in's token left at Google, as a session with its client is kept.
     pub(super) const HELD: &str =
         "the sign-in was cancelled; its token wasn't revoked at Google, as that could end the sign-in kept with the same client too";
-    /// A cancelled sign-in's token Google couldn't be reached to revoke.
-    pub(super) const UNREACHED: &str =
-        "the sign-in was cancelled, but Google couldn't be reached to revoke its token: it may stay valid there until it expires";
 
     pub(super) struct Flow {
         progress: Progress,
@@ -397,7 +398,7 @@ mod native {
             return Err(format!("{project:?} isn't a Google Cloud project ID"));
         }
         if !super::valid_client_id(client_id) {
-            return Err(format!("{client_id:?} isn't a Google OAuth client ID"));
+            return Err("the client ID isn't a Google OAuth client ID".into());
         }
         if client_secret.is_some_and(|c| !super::valid_client_secret(c)) {
             return Err("the client secret isn't a Google OAuth client secret".into());
@@ -414,6 +415,7 @@ mod native {
             let mut f = flow();
             f.started += 1;
             f.progress = Progress::Pending { project: project.to_string() };
+            f.warning = None;
             f.cancel = Some(cancel.clone());
             f.started
         };
@@ -487,6 +489,7 @@ mod native {
         }
         let info = super::sign_in(project, client_id, client_secret, grant);
         f.progress = Progress::Done(info.clone());
+        f.warning = None;
         f.cancel = None;
         Ok(info)
     }
@@ -508,15 +511,18 @@ mod native {
         if super::holds_client(&p.client_id) {
             return Err(HELD.into());
         }
-        let revocation = super::revocation(&grant.access_token, grant.refresh_token.as_deref());
-        // No thread to send it on: sent here, on the sign-in's own thread, so the grant
-        // RustGIS doesn't keep isn't left live without a word.
-        if let Err(unsent) = revoke_all(vec![revocation])
-            && unsent.iter().any(|r| post_form_to("Google", &r.endpoint, &r.body).is_err())
-        {
-            return Err(UNREACHED.into());
+        // Sent here, on the sign-in's own thread: what Google answered is the sign-in's outcome.
+        Err(revoke_cancelled(&grant, |url, body| post_form_to("Google", url, body)))
+    }
+
+    /// Revokes a cancelled sign-in's grant with `post` (a test's endpoint) and gives what the
+    /// sign-in ends with: the cancel, or that its token stays valid at Google.
+    pub(super) fn revoke_cancelled(grant: &Grant, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> String {
+        let r = super::revocation(&grant.access_token, grant.refresh_token.as_deref());
+        match unconfirmed(post(&r.endpoint, &r.body)) {
+            None => CANCELLED.into(),
+            Some(why) => unrevoked("the sign-in was cancelled, but its token", &why),
         }
-        Err(CANCELLED.into())
     }
 
     /// Sends a sign-out's revocation off the caller's thread; [`revoked`] tells how it went. A
@@ -527,35 +533,47 @@ mod native {
             .name("rustgis-ee-revoke".into())
             .spawn(move || revoke_with(&r, |url, body| post_form_to("Google", url, body)));
         if let Err(e) = spawned {
-            flow().revoked = Some(Revoked::Failed(unrevoked(&format!("the system refused a thread to send it on: {e}"))));
+            flow().revoked =
+                Some(Revoked::Failed(unrevoked("the signed-out token", &format!("the system refused a thread to send it on: {e}"))));
         }
     }
 
-    /// Sends `r` with `post` (a test's endpoint) and tells how it went. Google answers a revocation
-    /// with HTTP 200 and no error; a refusal is `{"error": "…"}`, often with HTTP 400.
+    /// Sends `r` with `post` (a test's endpoint) and tells how it went.
     pub(super) fn revoke_with(r: &Revocation, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) {
-        let outcome = match post(&r.endpoint, &r.body) {
-            Ok(body) if body.iter().all(u8::is_ascii_whitespace) => Revoked::Done,
-            Ok(body) => match serde_json::from_slice::<serde_json::Value>(&body) {
-                Ok(v) if v.get("error").is_none() => Revoked::Done,
-                Ok(v) => {
-                    let code = v["error"].as_str().unwrap_or("error");
-                    let why = match v.get("error_description").and_then(serde_json::Value::as_str) {
-                        Some(d) => format!("Google refused it: {code} ({d})"),
-                        None => format!("Google refused it: {code}"),
-                    };
-                    Revoked::Failed(unrevoked(&why.chars().take(300).collect::<String>()))
-                }
-                Err(_) => Revoked::Failed(unrevoked("Google's answer isn't JSON")),
-            },
-            Err(e) => Revoked::Failed(unrevoked(&e)),
+        let outcome = match unconfirmed(post(&r.endpoint, &r.body)) {
+            None => Revoked::Done,
+            Some(why) => Revoked::Failed(unrevoked("the signed-out token", &why)),
         };
         flow().revoked = Some(outcome);
     }
 
-    fn unrevoked(why: &str) -> String {
+    /// Why Google's answer to a revocation doesn't confirm it, if it doesn't. Google answers a
+    /// revocation with HTTP 200 and no error; a refusal is `{"error": "…"}`, often with HTTP 400.
+    fn unconfirmed(answer: Result<Vec<u8>, String>) -> Option<String> {
+        let body = match answer {
+            Ok(body) => body,
+            Err(e) => return Some(e),
+        };
+        if body.iter().all(u8::is_ascii_whitespace) {
+            return None;
+        }
+        match serde_json::from_slice::<serde_json::Value>(&body) {
+            Ok(v) if v.get("error").is_none() => None,
+            Ok(v) => {
+                let code = v["error"].as_str().unwrap_or("error");
+                let why = match v.get("error_description").and_then(serde_json::Value::as_str) {
+                    Some(d) => format!("Google refused it: {code} ({d})"),
+                    None => format!("Google refused it: {code}"),
+                };
+                Some(why.chars().take(300).collect())
+            }
+            Err(_) => Some("Google's answer isn't JSON".into()),
+        }
+    }
+
+    fn unrevoked(what: &str, why: &str) -> String {
         format!(
-            "the signed-out token wasn't revoked at Google ({why}): it stays valid there until it expires or its access is removed in your Google Account"
+            "{what} wasn't revoked at Google ({why}): it stays valid there until it expires or its access is removed in your Google Account"
         )
     }
 

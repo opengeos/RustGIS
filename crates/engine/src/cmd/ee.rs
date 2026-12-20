@@ -121,8 +121,7 @@ fn sign_in(_s: &mut Session, p: &Value) -> CmdResult {
         )
     })?;
     if !ee_auth::valid_client_id(client_id) {
-        return Err(ErrorCode::InvalidParameter
-            .message(format!("clientId {client_id:?} isn't a Google OAuth client ID: it ends in .apps.googleusercontent.com")));
+        return Err(ErrorCode::InvalidParameter.message("clientId isn't a Google OAuth client ID: it ends in .apps.googleusercontent.com"));
     }
     // Never echoed: a refusal names the parameter, not its value.
     let client_secret = match p.get("clientSecret") {
@@ -203,9 +202,10 @@ mod tests {
                 "{junk}"
             );
         }
+        // Not repeated: a client secret pasted there reaches no result, notice or log.
         assert_eq!(
-            refusal(json!({"project": "my-ee-project", "clientId": "nD2lKYqFqsaddfuD"})),
-            "[error.invalid-parameter] clientId \"nD2lKYqFqsaddfuD\" isn't a Google OAuth client ID: it ends in .apps.googleusercontent.com"
+            refusal(json!({"project": "my-ee-project", "clientId": "GOCSPX-pasted_3368"})),
+            "[error.invalid-parameter] clientId isn't a Google OAuth client ID: it ends in .apps.googleusercontent.com"
         );
         let ok = |port: Value| json!({"project": "my-ee-project", "clientId": "1-a.apps.googleusercontent.com", "port": port});
         for junk in [json!(false), json!(80), json!(7291.5), json!("seven")] {

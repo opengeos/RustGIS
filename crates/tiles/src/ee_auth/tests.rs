@@ -19,7 +19,7 @@ fn the_sign_in_page_asks_for_read_only_earth_engine_with_pkce() {
         url,
         "https://accounts.google.com/o/oauth2/v2/auth?client_id=123-abc.apps.googleusercontent.com\
          &redirect_uri=http%3A%2F%2F127.0.0.1%3A7291%2F&response_type=code\
-         &scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fearthengine.readonly\
+         &scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fearthengine.readonly&access_type=offline&prompt=consent\
          &code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256&state=st%26te"
     );
     assert_eq!(redirect_uri(8123), "http://127.0.0.1:8123/");
@@ -186,12 +186,10 @@ fn cancels_and_sign_outs_tell_how_they_ended() {
     assert_eq!(progress(), Progress::Failed(held.to_string()));
     // Replaced by a newer sign-in: what it left is the warning; a plain cancel leaves nothing.
     flow().started += 1;
-    tell(started, Err(UNREACHED.into()));
+    let unreached = "the sign-in was cancelled, but its token wasn't revoked at Google (couldn't reach Google: offline): it stays valid there until it expires or its access is removed in your Google Account";
+    tell(started, Err(unreached.into()));
     tell(started, Err("the sign-in was cancelled".into()));
-    assert_eq!(
-        warning().as_deref(),
-        Some("the sign-in was cancelled, but Google couldn't be reached to revoke its token: it may stay valid there until it expires")
-    );
+    assert_eq!(warning().as_deref(), Some(unreached));
     assert_eq!(progress(), Progress::Failed(held.to_string()));
     let r = Revocation { endpoint: REVOKE.into(), body: "token=1%2F%2Fr".into() };
     revoke_with(&r, |url, body| {
@@ -212,4 +210,24 @@ fn cancels_and_sign_outs_tell_how_they_ended() {
         revoke_with(&r, |_, _| Ok(done.to_vec()));
         assert_eq!(revoked(), Some(Revoked::Done));
     }
+    // A cancelled sign-in's revocation: what Google answered is its outcome.
+    let grant = Grant { access_token: "a".into(), refresh_token: Some("1//r".into()), expires_at: 0, username: String::new() };
+    let said = revoke_cancelled(&grant, |url, body| {
+        assert_eq!((url, body), ("https://oauth2.googleapis.com/revoke", "token=1%2F%2Fr"));
+        Err("couldn't reach Google: offline".into())
+    });
+    assert_eq!(said, unreached);
+    assert_eq!(revoke_cancelled(&grant, |_, _| Ok(Vec::new())), "the sign-in was cancelled");
+    // The warning goes when a session is kept, and when a new sign-in starts.
+    tell(started, Err(unreached.into()));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    keep("my-ee-project", "42-x.apps.googleusercontent.com", None, grant.clone(), &cancel).unwrap();
+    assert_eq!(warning(), None);
+    let _ = sign_out();
+    tell(started, Err(unreached.into()));
+    start_sign_in("my-ee-project", "42-x.apps.googleusercontent.com", None, 0).unwrap();
+    assert_eq!(warning(), None);
+    cancel_sign_in();
+    // Its thread, cancelled, tells nothing once a newer sign-in is counted.
+    flow().started += 1;
 }
