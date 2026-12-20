@@ -490,12 +490,13 @@ fn heatmap(r: Node, layer: &str, style: &mut Style, report: &mut Report) {
         note(NoteKind::Approximated, "its heat map render quality, which RustGIS picks for itself".into());
     }
     note(NoteKind::Approximated, "its heat map legend's colour bar, shown as the layer's point symbol".into());
-    // How it is drawn otherwise than in QGIS: a loss of its look.
-    for (kind, text) in &notes {
-        report.lost(layer, *kind, LossCode::ApproximatedQgisImport, text.clone());
+    // How it is drawn otherwise than in QGIS: a loss of its look, of its code's kind (a part
+    // left out of the heat map is drawn otherwise all the same).
+    for (_, text) in &notes {
+        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, text.clone());
     }
     let mut notes: Vec<(NoteKind, Option<LossCode>, String)> =
-        notes.into_iter().map(|(k, t)| (k, Some(LossCode::ApproximatedQgisImport), t)).collect();
+        notes.into_iter().map(|(_, t)| (NoteKind::Approximated, Some(LossCode::ApproximatedQgisImport), t)).collect();
     if let Some(t) = may {
         report.note(layer, NoteKind::Approximated, t.clone());
         notes.push((NoteKind::Approximated, None, t));
@@ -622,11 +623,13 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
         }
         style.displacement = Some(d);
     }
-    // How they are drawn otherwise than in QGIS: a loss of the layer's look.
-    for (kind, text) in &notes {
-        report.lost(layer, *kind, LossCode::ApproximatedQgisImport, text.clone());
+    // How they are drawn otherwise than in QGIS: a loss of the layer's look, of its code's kind.
+    for (_, text) in &notes {
+        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, text.clone());
     }
-    style.grouping_notes.extend(notes.into_iter().map(|(k, t)| (k, Some(LossCode::ApproximatedQgisImport), t)).chain(coded));
+    style
+        .grouping_notes
+        .extend(notes.into_iter().map(|(_, t)| (NoteKind::Approximated, Some(LossCode::ApproximatedQgisImport), t)).chain(coded));
 }
 
 /// A point cluster or displacement renderer's distance (`tolerance` in its `toleranceUnit`) in

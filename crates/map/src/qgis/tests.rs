@@ -1942,6 +1942,11 @@ fn every_corpus_file_reads() {
         let dir = path.parent().unwrap().to_string_lossy().to_string();
         let mut report = Report::default();
         super::read_style(&text, "layer", &dir, &mut read, &mut report).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        // A note coded as drawn otherwise is of that kind, so the import's summary counts it as
+        // the log does.
+        for n in report.notes.iter().filter(|n| n.loss.is_some_and(|c| c.spec().kind == rustgis_data::loss::LossKind::Approximated)) {
+            assert_eq!(n.kind, NoteKind::Approximated, "{}: {n:?}", path.display());
+        }
         // By the file's name: the checkout's own folders may contain anything.
         let name = path.file_name().unwrap().to_string_lossy();
         if name.starts_with("symbol-raster-marker-") {
