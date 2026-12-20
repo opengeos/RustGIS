@@ -56,10 +56,10 @@ pub fn jpeg_lacks_position(bytes: &[u8]) -> bool {
 
 /// [`jpeg_lacks_position`] for the file at `path`; the name and a world file beside it are the caller's to check. A file
 /// that can't be read, isn't a regular file (a FIFO would block the open) or is one the run isn't admitted to
-/// ([`crate::provenance::open`] checks the guard) is not said to lack one either, so it fails as it always has, where the guarded read
-/// refuses it. It walks the segments as [`read_exif`] does and stops at the EXIF, so it reads a few KB wherever the EXIF
-/// lies, plus any fill bytes before the markers and the segments it passes (in all up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
-/// open are two steps, as in `world::places`.
+/// ([`crate::provenance::open`] checks the guard) is not said to lack one either, so it fails as it always has, where
+/// the guarded read refuses it. It walks the segments as [`read_exif`] does and stops at the EXIF. Fill bytes are
+/// skipped a buffer at a time and other segments are seeked over, but an APP1 segment is read whole (up to 64 KiB), and
+/// the walk gives up past [`MAX_BYTES`] in all. The regular-file test and the open are two steps, as in `world::places`.
 pub fn file_lacks_position(path: &str) -> bool {
     let path = std::path::Path::new(path);
     if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
@@ -113,7 +113,7 @@ fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usiz
     if r.read_exact(&mut two).is_err() || two != [0xFF, 0xD8] {
         return Err(std::io::ErrorKind::InvalidData.into());
     }
-    // Fill bytes (skipped a buffer at a time) and segments passed over, in all: the walk stops where the photo reader's limit would.
+    // Fill bytes and segments passed over, in all: the walk stops where the photo reader's limit would.
     let mut fills = 0usize;
     for _ in 0..MAX_SEGMENTS {
         r.read_exact(&mut one)?;
@@ -315,7 +315,7 @@ pub(crate) fn read_exif_block(block: &[u8]) -> Option<Exif> {
     if x.time.is_none() {
         x.time = find(&ifd0, 0x0132).and_then(|e| t.ascii(e)).and_then(tidy);
     }
-    // An IFD0 that can't be read in full, or a pointer to the GPS block that can't be followed, leaves a position that may be there unread.
+    // An IFD0 not readable in full, or a GPS pointer that can't be followed, leaves a position that may be there unread.
     x.gps_unreadable = !t.complete(ifd0_at, &[0x8825]) || (find(&ifd0, 0x8825).is_some() && t.pointer(&ifd0, 0x8825).is_none());
     if let Some(gps) = t.pointer(&ifd0, 0x8825) {
         let es = t.entries(gps);
@@ -706,7 +706,7 @@ mod tests {
         let tagged = example(true, (43.467_157, "N"), (11.885_126, "E"));
         let after = |lead: Vec<u8>| [&tagged[..2], &lead, &tagged[2..]].concat();
         let unreadable = |bytes: &[u8]| position_unreadable(std::io::Cursor::new(bytes));
-        // Said: coordinates out of range, and a walk that gave up before the EXIF (too many segments, fill past the photo limit, a segment with no length).
+        // Said: coordinates out of range, and a walk that gave up before the EXIF (too many segments, a segment with no length).
         assert!(unreadable(&example(true, (95.0, "N"), (11.885_126, "E"))));
         assert!(unreadable(&example(false, (43.467_157, "N"), (200.0, "W"))));
         assert!(unreadable(&after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(300))));
