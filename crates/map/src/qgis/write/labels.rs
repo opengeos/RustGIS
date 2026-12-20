@@ -258,8 +258,10 @@ fn placement(out: &mut String, pad: &str, c: &LabelClass, g: GeometryType, said:
     let (code, q) = match (g, c.placement) {
         (GeometryType::Polyline, P::Parallel) => (2, 4),
         (GeometryType::Polyline, P::Curved) => (3, 4),
-        // A line's label set off its middle: QGIS's line labels sit on the line.
+        // A line's label centred on its middle (Perpendicular, a point's placement, labels a line
+        // as Automatic).
         (GeometryType::Polyline, P::Auto | P::Center | P::Perpendicular) => (4, 4),
+        // A line's label set off its middle: QGIS's line labels sit on the line.
         (GeometryType::Polyline, p) => {
             said.approximated(format!("labels {} their lines' middles, written centred on them", beside(p)));
             (4, 4)
@@ -288,6 +290,8 @@ fn placement(out: &mut String, pad: &str, c: &LabelClass, g: GeometryType, said:
     let (x, y) = if offset { (x, y) } else { (0.0, 0.0) };
     // Its distance from its line, along it: above it as the text reads when positive (QGIS's
     // flags: 1 on the line, 2 above it, 4 below it, as the line runs), on it at 0.
+    // (RustGIS uses the distance, repeat and overrun only along a line: elsewhere they draw
+    // nothing, and are written as none.)
     let d = if along { f64::from(c.line_offset) } else { 0.0 };
     let flags = if d > 0.0 {
         2
