@@ -397,7 +397,9 @@ impl Session {
         self.last_url_requests.replace(Vec::new())
     }
     /// Stops the current tracking scope, restores `previous`, and returns the request numbers
-    /// created or joined since the matching [`Self::track_url_requests`] call.
+    /// created or joined since the matching [`Self::track_url_requests`] call. Numbers collected
+    /// inside a nested scope are returned only to the inner caller and are not merged into
+    /// `previous`.
     pub fn take_last_url_requests(&mut self, previous: Option<Vec<u64>>) -> Vec<u64> {
         std::mem::replace(&mut self.last_url_requests, previous).unwrap_or_default()
     }
@@ -625,9 +627,18 @@ mod tests {
         let mut s = crate::Session::new(crate::Project::default());
         let first = json!({"url": "https://example.invalid/a.fgb", "bbox": [1.0, 2.0, 3.0, 4.0]});
         let second = json!({"url": "https://example.invalid/b.fgb", "bbox": [5.0, 6.0, 7.0, 8.0]});
+        let nested_new = json!({"url": "https://example.invalid/nested.fgb", "bbox": [13.0, 14.0, 15.0, 16.0]});
+        let req_num = |s: &crate::Session, url: &str| {
+            s.url_requests
+                .iter()
+                .find(|r| r.params.get("url").and_then(serde_json::Value::as_str) == Some(url))
+                .and_then(|r| r.params.get("request").and_then(serde_json::Value::as_u64))
+                .expect("queued request number")
+        };
 
         // Untracked calls leave `last_url_requests` as `None`.
         s.request_url(&first).unwrap();
+        let first_num = req_num(&s, "https://example.invalid/a.fgb");
         assert!(s.last_url_requests.is_none());
         assert!(s.take_last_url_requests(None).is_empty());
 
@@ -636,13 +647,20 @@ mod tests {
         assert!(outer.is_none());
         s.request_url(&first).unwrap(); // joins existing `first`
         s.request_url(&second).unwrap(); // creates `second`
+        let second_num = req_num(&s, "https://example.invalid/b.fgb");
         s.request_url(&second).unwrap(); // joins `second` (deduped)
-        let inner = s.track_url_requests();
-        assert_eq!(inner.as_ref().map(Vec::len), Some(2));
+
+        // Nested tracking collects only the inner scope's requests (including newly created ones)
+        // without merging them into the saved outer buffer.
+        let outer_buffer = s.track_url_requests();
+        assert_eq!(outer_buffer, Some(vec![first_num, second_num]));
         s.request_url(&first).unwrap();
-        assert_eq!(s.take_last_url_requests(inner).len(), 1);
+        s.request_url(&nested_new).unwrap();
+        let nested_num = req_num(&s, "https://example.invalid/nested.fgb");
+        assert_eq!(s.take_last_url_requests(outer_buffer), vec![first_num, nested_num]);
+
         let tracked = s.take_last_url_requests(outer);
-        assert_eq!(tracked.len(), 2);
+        assert_eq!(tracked, vec![first_num, second_num]);
         assert!(s.last_url_requests.is_none());
 
         // Subsequent untracked calls retain nothing.
