@@ -8722,7 +8722,8 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             super::raster::ByteRead { asked, encoding: encoding.as_deref(), fetched: is_grads_address(url), ..Default::default() },
         )
         .map_err(named)?;
-        for note in [left_out, cut, unfetched].into_iter().flatten() {
+        super::zip_range::say_left_out(s, unfetched);
+        for note in [left_out, cut].into_iter().flatten() {
             s.notify(note, false);
         }
         if let Some(note) = unread {
@@ -11208,7 +11209,8 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         b(p, "zoom"),
         super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref(), fetched: is_grads_address(&url) },
     )?;
-    for note in [left_out, cut, unfetched].into_iter().flatten() {
+    super::zip_range::say_left_out(s, unfetched);
+    for note in [left_out, cut].into_iter().flatten() {
         s.notify(note, false);
     }
     if let Some(note) = unread {

@@ -249,23 +249,51 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     }
     stems.sort();
     stems.dedup();
-    // The members named `stem` or `stem.<anything>`, by each such `stem`, found once for all.
-    let mut beside: std::collections::HashMap<&str, Vec<usize>> = std::collections::HashMap::new();
-    for (i, n) in names.iter().enumerate().filter(|(_, n)| member(n)) {
-        let dots = n.match_indices('.').map(|(at, _)| at).chain([n.len()]);
-        for at in dots {
-            beside.entry(n.get(..at).unwrap_or(n)).or_default().push(i);
-        }
+    // Past MAX_PARTS stems, past MAX_PARTS members: the whole archive.
+    if stems.len() > MAX_PARTS {
+        return None;
     }
-    // Past MAX_PARTS, the whole archive: no more are looked for.
+    // The members named `stem` or `stem.<anything>`: each name against the few stems.
     let mut chosen = std::collections::BTreeSet::new();
-    for i in stems.iter().filter_map(|s| beside.get(s.as_str())).flatten() {
-        chosen.insert(*i);
-        if chosen.len() > MAX_PARTS {
-            return None;
+    for (i, n) in names.iter().enumerate().filter(|(_, n)| member(n)) {
+        if stems.iter().any(|stem| n.strip_prefix(stem.as_str()).is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))) {
+            chosen.insert(i);
+            if chosen.len() > MAX_PARTS {
+                return None;
+            }
         }
     }
     (!chosen.is_empty()).then(|| chosen.into_iter().collect())
+}
+
+/// Whether a member's stored data `body` (stored, method 0, or Deflate, 8) expands to `expanded`
+/// octets whose CRC-32 is `crc`: inflated a piece at a time, never held, and no further than
+/// `expanded` and one more octet. Another method, or data that doesn't inflate, isn't.
+fn holds(method: u16, body: &[u8], crc: u32, expanded: u64) -> bool {
+    match method {
+        0 => body.len() as u64 == expanded && crate::zip::crc32(body) == crc,
+        8 => {
+            use std::io::Read;
+            let mut inflate = flate2::read::DeflateDecoder::new(body);
+            let mut piece = vec![0u8; 64 << 10];
+            let (mut c, mut n) = (u32::MAX, 0u64);
+            loop {
+                match inflate.read(&mut piece) {
+                    Ok(0) => return n == expanded && !c == crc,
+                    Ok(k) => {
+                        let Some(got) = piece.get(..k) else { return false };
+                        c = crate::zip::crc32_update(c, got);
+                        n += k as u64;
+                        if n > expanded {
+                            return false;
+                        }
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+        _ => false,
+    }
 }
 
 /// The records fetched, put together as a zip of their own: each as it came, its directory record
@@ -305,6 +333,14 @@ impl Assembly {
         }
         if 30 + u64::from(local_name) + u64::from(local_extra) + e.compressed > record.len() as u64 {
             return Err(wrong);
+        }
+        // Its data is what the directory says, or the archive changed between the answers.
+        let start = 30 + usize::from(local_name) + usize::from(local_extra);
+        let body = usize::try_from(e.compressed).ok().and_then(|n| record.get(start..start.checked_add(n)?)).ok_or(wrong)?;
+        let field = |at: usize| u32_at(central, at).ok_or(wrong);
+        let (method, flags) = (u16_at(central, 10).ok_or(wrong)?, u16_at(central, 8).ok_or(wrong)?);
+        if flags & 1 != 0 || !holds(method, body, field(16)?, u64::from(field(24)?)) {
+            return Err("a member's data isn't what the directory says");
         }
         let at = u32::try_from(self.out.len()).map_err(|_| "too large for a zip")?;
         let mut central = central.to_vec();
@@ -370,6 +406,10 @@ mod tests {
         // every name for each.
         let many: Vec<String> = (0..20_000).map(|i| format!("d{i:05}/x.csv")).collect();
         assert_eq!(choose(many.iter().map(String::as_str), "x"), None);
+        // Names of thousands of dots each: looked at against the stems found, and nothing else.
+        let mut dotted: Vec<String> = (0..300).map(|i| format!("{}{i}.aux.xml", "a.".repeat(8_192))).collect();
+        dotted.extend(["x.csv".to_string(), "x.prj".into()]);
+        assert_eq!(choose(dotted.iter().map(String::as_str), "x"), Some(vec![300, 301]));
         let few: Vec<String> = (0..3).map(|i| format!("d{i}/x.csv")).chain(["d0/x.prj".to_string(), "d0/x.csv.cst".into()]).collect();
         assert_eq!(choose(few.iter().map(String::as_str), "x"), Some(vec![0, 1, 2, 3, 4]));
     }

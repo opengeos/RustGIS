@@ -32,7 +32,7 @@ pub(crate) fn crc32(data: &[u8]) -> u32 {
     !crc32_update(u32::MAX, data)
 }
 
-fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
+pub(crate) fn crc32_update(mut c: u32, data: &[u8]) -> u32 {
     for b in data {
         c = CRC_TABLE.get(((c ^ *b as u32) & 0xFF) as usize).copied().unwrap_or(0) ^ (c >> 8);
     }

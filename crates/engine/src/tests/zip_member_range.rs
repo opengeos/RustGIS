@@ -101,8 +101,14 @@ fn serve(body: Vec<u8>, ranges: bool) -> Served {
 
 /// [`serve`], with an ETag that changes after the first `after` answers (none when `None`): a file
 /// replaced between requests.
-#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
 fn serve_changing(body: Vec<u8>, ranges: bool, after: Option<usize>) -> Served {
+    serve_versions(body, None, ranges, after)
+}
+
+/// [`serve_changing`], `body` replaced by `then.0` after the first `then.1` answers, with no
+/// validator to tell (when `after` is `None`).
+#[expect(clippy::disallowed_methods, reason = "a thread the system refuses fails the test, as it should")]
+fn serve_versions(body: Vec<u8>, then: Option<(Vec<u8>, usize)>, ranges: bool, after: Option<usize>) -> Served {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let (log, sent) = (Arc::new(Mutex::new(Vec::new())), Arc::new(AtomicUsize::new(0)));
@@ -123,6 +129,10 @@ fn serve_changing(body: Vec<u8>, ranges: bool, after: Option<usize>) -> Served {
                 log.len()
             };
             let etag = after.map(|n| format!("ETag: \"v{}\"\r\n", usize::from(asked > n))).unwrap_or_default();
+            let body: &[u8] = match &then {
+                Some((later, n)) if asked > *n => later,
+                _ => &body,
+            };
             let len = body.len();
             let span = range.filter(|_| ranges).and_then(|r| {
                 let (a, b) = r.split_once('-')?;
@@ -135,7 +145,7 @@ fn serve_changing(body: Vec<u8>, ranges: bool, after: Option<usize>) -> Served {
             });
             let (status, part, extra) = match span {
                 Some((a, b)) => ("206 Partial Content", &body[a..=b], format!("Content-Range: bytes {a}-{b}/{len}\r\n")),
-                None => ("200 OK", &body[..], String::new()),
+                None => ("200 OK", body, String::new()),
             };
             let accept = if ranges { "Accept-Ranges: bytes\r\n" } else { "" };
             let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\n{accept}{etag}{extra}Connection: close\r\n\r\n", part.len());
@@ -266,6 +276,12 @@ fn many_members_or_a_changed_file_are_read_from_one_whole_download() {
 
 /// The notices since `mark` that say what a read by range left out.
 fn left_out(s: &Session, mark: u64) -> Vec<String> {
+    let said = s.notices_since(mark).iter().any(|n| n.text.contains("not read: only the files of layer"));
+    assert!(
+        !said || s.losses_given().iter().any(|(code, _)| *code == rustgis_data::loss::LossCode::DroppedFeature),
+        "{:?}",
+        s.losses_given()
+    );
     s.notices_since(mark).iter().filter(|n| n.text.contains("not read: only the files of layer")).map(|n| n.text.clone()).collect()
 }
 
@@ -299,4 +315,27 @@ fn a_read_by_range_says_once_what_it_left_out() {
     assert_eq!(features(&s, &r["layer"]), 6_000, "{r}");
     assert!(left_out(&s, mark).is_empty(), "{:?}", left_out(&s, mark));
     assert!(alone.ranges.lock().unwrap().iter().all(|r| !r.is_empty()), "{:?}", alone.ranges.lock().unwrap());
+}
+
+/// A table of one row whose `nome` is `nome`, stored, beside a large file: the same length and
+/// places whatever `nome` (one letter).
+fn stored_table(nome: &str) -> Vec<u8> {
+    let csv = format!("lon,lat,nome\n-43,-20,{nome}\n");
+    zip(&[("escolas.csv", csv.as_bytes(), false), ("filler.bin", &noise(100_000), false)])
+}
+
+/// An archive replaced between its directory and its member, of the same length and with no
+/// validator to tell: the member's checksum isn't the directory's, so the whole new archive is read.
+#[test]
+fn a_member_that_is_not_what_the_directory_says_is_read_from_the_whole_archive() {
+    let (old, new) = (stored_table("a"), stored_table("b"));
+    assert_eq!(old.len(), new.len());
+    let served = serve_versions(old, Some((new, 1)), true, None);
+    let mut s = world();
+    let r = s.run("layer.addUrl", &json!({"url": format!("{}/t.zip", served.base), "layer": "escolas"})).unwrap();
+    let l = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
+    let field = l.dataset.fields.iter().position(|f| f.name == "nome").unwrap();
+    assert_eq!(l.dataset.value(0, field).to_string(), "b");
+    let asked = served.ranges.lock().unwrap().clone();
+    assert_eq!(asked.iter().filter(|r| r.is_empty()).count(), 1, "{asked:?}");
 }

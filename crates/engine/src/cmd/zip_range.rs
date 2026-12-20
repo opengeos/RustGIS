@@ -61,6 +61,14 @@ fn left_out_note(url: &str, want: &str, members: usize, fetched: usize) -> Optio
     (n > 0).then(|| format!("{n} {what} of {} not read: only the files of layer '{}' were fetched", archive_name(url), want.trim()))
 }
 
+/// Says what a read by range left out, as the whole archive's read says the members it doesn't
+/// read: a loss of items (`dropped.feature`), which `--strict`, Python and MCP see.
+pub(crate) fn say_left_out(s: &mut crate::Session, note: Option<String>) {
+    if let Some(note) = note {
+        s.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedFeature, note));
+    }
+}
+
 /// What the app's reads by range left out, by address and layer, until the download is added
 /// (`layer.addDownload` takes it): at most this many kept.
 const LEFT_OUT_KEPT: usize = 64;
