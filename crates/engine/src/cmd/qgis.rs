@@ -621,7 +621,12 @@ fn add_layer(
     if !(this && grouped(s, s.active_layer)) {
         layer.style.not_grouped(&layer.name, report);
         if let Some(what) = layer.style.grouping_renderer().filter(|_| tile.is_some()) {
-            report.skipped(&layer.name, format!("its {what} renderer: the layer is drawn as tiles, which take none"));
+            report.lost(
+                &layer.name,
+                NoteKind::Skipped,
+                LossCode::ApproximatedQgisImport,
+                format!("its {what} renderer: the layer is drawn as tiles, which take none"),
+            );
         }
     }
     added
@@ -1083,10 +1088,15 @@ fn add_styled_layer(
             report.skipped(name, why);
         }
         if layer.style.heat.is_some() {
-            report.skipped(name, "its heat map renderer, which draws only points");
+            report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
         }
         if let Some(what) = layer.style.grouping_renderer() {
-            report.skipped(name, format!("its {what} renderer, which groups only points"));
+            report.lost(
+                name,
+                NoteKind::Skipped,
+                LossCode::ApproximatedQgisImport,
+                format!("its {what} renderer, which groups only points"),
+            );
         }
         // A raster draws as it did: a wrapper (or the two nested) is said as its twins above,
         // as `apply_style_to` says a feature style on a raster.
@@ -4002,7 +4012,8 @@ mod tests {
         add_layer(&mut s, &layer, false, None, &mut tile, &mut connections, &mut report).unwrap();
         assert!(tile.is_some());
         assert!(
-            report.notes.iter().any(|n| n.text == "its heat map renderer: the layer is drawn as tiles, which take none"),
+            report.notes.iter().any(|n| n.text == "its heat map renderer: the layer is drawn as tiles, which take none"
+                && n.loss == Some(LossCode::ApproximatedQgisImport)),
             "{:?}",
             report.notes
         );
