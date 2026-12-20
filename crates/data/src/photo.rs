@@ -56,16 +56,17 @@ pub fn jpeg_lacks_position(bytes: &[u8]) -> bool {
 
 /// [`jpeg_lacks_position`] for the file at `path`; the name and a world file beside it are the caller's to check. A file
 /// that can't be read, isn't a regular file (a FIFO would block the open) or is one the run isn't admitted to
-/// ([`crate::open_guard::check`]) is not said to lack one either, so it fails as it always has, where the guarded read
+/// ([`crate::provenance::open`] checks the guard) is not said to lack one either, so it fails as it always has, where the guarded read
 /// refuses it. It walks the segments as [`read_exif`] does and stops at the EXIF, so it reads a few KB wherever the EXIF
 /// lies, plus any fill bytes before the markers (up to [`MAX_BYTES`], a buffer at a time). The regular-file test and the
 /// open are two steps, as in `world::places`.
 pub fn file_lacks_position(path: &str) -> bool {
     let path = std::path::Path::new(path);
-    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) || crate::open_guard::check(path).is_err() {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file()) {
         return false;
     }
-    let Ok(file) = std::fs::File::open(path) else { return false };
+    // The guard's check and the run's record of its inputs are `provenance::open`'s: the file that decides the route is one.
+    let Ok(file) = crate::provenance::open(path) else { return false };
     match exif_block_of(std::io::BufReader::with_capacity(8 << 10, file)) {
         Ok(Walk::Exif(b)) => !read_exif_block(&b).is_some_and(|x| x.position.is_some()),
         Ok(_) => true,
