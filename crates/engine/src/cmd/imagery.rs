@@ -275,7 +275,9 @@ fn copied(r: &Raster) -> Result<Vec<Vec<f32>>, String> {
 }
 
 /// Rebuild a north-up placement. An extent stretches the visible image, but
-/// control points place the file grid. Copy directly into the result in either order.
+/// control points place the file grid. Undo and the current layer share the
+/// source. Write directly into the result (two band sets in total), without
+/// an intermediate raster for the turn.
 fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, points: bool) -> Result<Raster, String> {
     let stored = points && r.scan_exif();
     let grid = r.file_grid();
@@ -320,12 +322,52 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         }
         return warp_to_fit(s, p, &layer, &r);
     }
+    let (placement, warning) = placement_plan(s, p, &r)?;
+    if let Some(note) = warning {
+        s.say_warning(note);
+    }
+    let ready = match super::reads::take::<PreparedPlacement>(s, &warp_key(p)) {
+        Some(job) if !Arc::ptr_eq(&job.source, &r) => return Err(format!("{layer}: the layer changed during placement; try again")),
+        Some(job) if job.placement != placement => return Err("the map view changed during placement; fit the raster again".into()),
+        Some(job) => job.done?,
+        None => placement.run(&r, p)?,
+    };
+    let e = ready.data.as_ref().ok_or("the placed raster has no pixels")?.extent();
+    let v = replace_layer(s, &layer, ready)?;
+    Ok(json!({"layer": v["layer"], "extent": [e.min_x, e.min_y, e.max_x, e.max_y]}))
+}
+
+/// A pan or zoom during Fit To Map View can change the placement even
+/// when the raster is unchanged.
+#[derive(Clone, Copy, PartialEq)]
+enum Placement {
+    Extent(GeoTransform, Crs),
+    Points,
+}
+
+impl Placement {
+    fn run(self, r: &Raster, p: &Value) -> Result<rustgis_map::RasterLayer, String> {
+        match self {
+            Self::Extent(gt, crs) => placed_layer(r, gt, crs, false),
+            Self::Points => shift_layer(r, p),
+        }
+    }
+}
+
+struct PreparedPlacement {
+    source: Arc<Raster>,
+    placement: Placement,
+    done: Result<rustgis_map::RasterLayer, String>,
+}
+
+fn placement_plan(s: &Session, p: &Value, r: &Raster) -> Result<(Placement, Option<rustgis_data::loss::Note>), String> {
     // An extent is placed in crs (or the map's system for "view"): pointsCrs, the control
     // points' system, would be passed over.
     if p.get("extent").is_some_and(|e| !e.is_null()) && crs_param_read(p, "pointsCrs")?.0.is_some() {
         return Err("pointsCrs goes with control points and a transform, not with an extent (one of four numbers takes crs)".into());
     }
     let mut crs = Crs::LonLat;
+    let mut warning = None;
     let extent = match p.get("extent") {
         None | Some(Value::Null) => None,
         Some(Value::String(v)) if v == "view" => {
@@ -339,7 +381,8 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::Array(e)) => {
             // Exactly four numbers: an entry that isn't one is refused, not passed over.
             let n: Vec<f64> = e.iter().map_while(|v| v.as_f64().filter(|v| v.is_finite())).collect();
-            let given = crs_param(s, p, "crs")?;
+            let (given, note) = crs_param_read(p, "crs")?;
+            warning = note;
             let ([x0, y0, x1, y1], 4) = (n.as_slice(), e.len()) else {
                 return Err("extent is [minX, minY, maxX, maxY] (degrees, or in crs)".into());
             };
@@ -358,7 +401,7 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
     if let Some(key) = ["name", "path", "cellSize", "resampling"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
         return Err(format!("{key} goes with a transform, which warps the raster into a new grid; without one the layer itself is placed"));
     }
-    let ready = if let Some([x0, y0, x1, y1]) = extent {
+    if let Some([x0, y0, x1, y1]) = extent {
         if !(x0 < x1 && y0 < y1) {
             return Err("extent is [minX, minY, maxX, maxY]: each min below its max".into());
         }
@@ -368,25 +411,17 @@ fn georeference(s: &mut Session, p: &Value) -> CmdResult {
             pixel_width: (x1 - x0) / r.width as f64,
             pixel_height: -(y1 - y0) / r.height as f64,
         };
-        placed_layer(&r, gt, crs, false)?
-    } else {
-        match super::reads::take::<(Arc<Raster>, Result<rustgis_map::RasterLayer, String>)>(s, &warp_key(p)) {
-            Some((source, done)) if Arc::ptr_eq(&source, &r) => done?,
-            Some(_) => return Err(format!("{layer}: the layer changed during placement; apply the control points again")),
-            None => shift_layer(&r, p)?,
-        }
-    };
-    let e = ready.data.as_ref().ok_or("the placed raster has no pixels")?.extent();
-    let v = replace_layer(s, &layer, ready)?;
-    Ok(json!({"layer": v["layer"], "extent": [e.min_x, e.min_y, e.max_x, e.max_y]}))
-}
-
-/// Shift and scale the file grid. On a turned scan this also reorders the pixels.
-fn shift_layer(r: &Raster, p: &Value) -> Result<rustgis_map::RasterLayer, String> {
+        return Ok((Placement::Extent(gt, crs), warning));
+    }
     // Without a transform the points are degrees, placed as such.
     if crs_param_read(p, "crs")?.0.is_some() || crs_param_read(p, "pointsCrs")?.0.is_some() {
         return Err("control points without a transform are longitude and latitude: give transform to use pointsCrs and crs".into());
     }
+    Ok((Placement::Points, None))
+}
+
+/// Shift and scale the file grid. On a turned scan this also reorders the pixels.
+fn shift_layer(r: &Raster, p: &Value) -> Result<rustgis_map::RasterLayer, String> {
     if p.get("points").is_none_or(Value::is_null) {
         return Err("give control points or an extent".into());
     }
@@ -626,7 +661,7 @@ fn warp_plan(
     Ok((WarpPlan { source: r.clone(), kind, points, options }, path, new_layer, notes))
 }
 
-/// On desktop, prepare a warp or a shift from control points on a
+/// On desktop, prepare a warp, a shift or an extent placement on a
 /// worker with Cancel. The command accepts the result only while the source is
 /// current. The browser has no worker, and a request with `path` writes through
 /// `write_and_report`, which isn't ready to run off the window (#4735).
@@ -634,21 +669,19 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
     #[cfg(not(target_arch = "wasm32"))]
     {
         let asked = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-        // An extent beside a transform is the command's own error to give.
-        if asked("extent") || asked("path") {
+        if asked("path") || (asked("extent") && asked("transform")) {
             return Ok(None);
         }
         if !asked("transform") {
-            if !asked("points") || asked("name") || asked("cellSize") || asked("resampling") {
+            if !asked("points") && !asked("extent") {
                 return Ok(None);
             }
-            // Bind every shift to the pixels the user picked on. A reload
-            // queued ahead of it can replace them without changing the layer id.
             let source = raster(s, p)?;
+            let (placement, _) = placement_plan(s, p, &source)?;
             let p = p.clone();
             return Ok(Some(super::reads::ahead("Georeference", warp_key(&p), move || {
-                let done = shift_layer(&source, &p);
-                (source, done)
+                let done = placement.run(&source, &p);
+                PreparedPlacement { source, placement, done }
             })));
         }
         let r = raster(s, p)?;
@@ -3653,7 +3686,8 @@ fn edit_pixels(s: &mut Session, p: &Value) -> CmdResult {
     }
     let nodata = if f(p, "value").is_none() && r.nodata.is_none() { Some(NODATA as f64) } else { r.nodata };
     let mut out = Raster::new(r.name.clone(), r.width, r.height, bands, r.transform, r.crs, nodata, r.color.clone(), r.data_type.clone())
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?
+        .with_file_grid_of(&r);
     out.bands.iter_mut().zip(&r.bands).for_each(|(o, i)| {
         o.copy_identity_from(i);
     });

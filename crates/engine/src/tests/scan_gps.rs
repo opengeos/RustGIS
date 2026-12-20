@@ -55,6 +55,70 @@ fn portrait(tag: u8) -> Session {
 }
 
 #[test]
+fn scan_task_requires_exif_for_jpeg_imports() {
+    let data = base64::engine::general_purpose::STANDARD.encode(jpeg_scan(6));
+    let mut step = crate::project::TaskStep {
+        title: "Import".into(),
+        instructions: String::new(),
+        command: "layer.addDataBytes".into(),
+        params: json!({"fileName":"portrait.JPG","data":data,"as":"scan"}),
+    };
+    let needs_exif = |step: &crate::project::TaskStep| {
+        crate::project::capabilities::task_capabilities(std::slice::from_ref(step)).contains(&"scan-exif")
+    };
+    assert!(needs_exif(&step));
+    step.params["fileName"] = json!("portrait.png");
+    assert!(needs_exif(&step));
+    step.params["data"] = json!("iVBORw0KGgo=");
+    assert!(!needs_exif(&step));
+    step.command = "layer.addData".into();
+    step.params = json!({"path":"example.jpeg"});
+    assert!(needs_exif(&step));
+    step.params = json!({"path":"example.tif","as":"scan"});
+    assert!(!needs_exif(&step));
+}
+
+#[test]
+fn scan_file_points_survive_pixel_edits_and_reopening() {
+    let dir = Dir::new("scan-edited");
+    let project = dir.0.join("edited.rgis");
+    let mut s = portrait(6);
+    s.run("raster.georeference", &json!({"layer":"portrait","extent":[10,0,12,4]})).unwrap();
+    let args = json!({"layer":"portrait","points":[[0,0,10,2],[40,20,14,0]]});
+    let before = crate::cmd::imagery::raster(&s, &args).unwrap();
+    s.run("raster.editPixels", &json!({"layer":"portrait","polygon":[[10,4],[10.2,4],[10.2,3.8],[10,3.8]],"value":199})).unwrap();
+    let edited = crate::cmd::imagery::raster(&s, &args).unwrap();
+    assert_eq!(edited.file_grid(), before.file_grid());
+    s.run("project.save", &json!({"path":project})).unwrap();
+    let mut again = Session::new(Project::default());
+    again.run("project.open", &json!({"path":project})).unwrap();
+    let reopened = crate::cmd::imagery::raster(&again, &args).unwrap();
+    assert_eq!(reopened.file_grid(), before.file_grid());
+    let landed = again.run("raster.georeference", &args).unwrap();
+    let placed = out_raster(&again, &landed);
+    assert_eq!((placed.width, placed.height), (40, 20));
+    assert_eq!(placed.bands[0].data[19 * 40], 199.);
+}
+
+#[test]
+fn scan_linked_placement_refuses_a_changed_exif_tag() {
+    let dir = Dir::new("scan-changed");
+    let path = dir.0.join("portrait.jpg");
+    let project = dir.0.join("linked.rgis");
+    std::fs::write(&path, jpeg_scan(6)).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path":path,"as":"scan"})).unwrap();
+    s.run("project.save", &json!({"path":project})).unwrap();
+    // A half turn relative to the saved tag leaves both dimensions unchanged.
+    std::fs::write(&path, jpeg_scan(8)).unwrap();
+    let mut again = Session::new(Project::default());
+    again.run("project.open", &json!({"path":project})).unwrap();
+    let layer = again.map().layers[0].raster.as_ref().unwrap();
+    assert!(layer.data.is_none());
+    assert!(layer.error.as_deref().unwrap().contains("orientation"));
+}
+
+#[test]
 fn scan_file_points_survive_placing_by_extent_and_reopening() {
     let dir = Dir::new("scan-placed");
     let project = dir.0.join("placed.rgis");
@@ -84,6 +148,72 @@ fn scan_file_points_survive_placing_by_extent_and_reopening() {
         let mut shifted = Session::new(Project::default());
         shifted.run("project.open", &json!({"path":project})).unwrap();
         assert_eq!(layer(&shifted).file_position(1., 1.), (f64::from(step), f64::from(step)));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scan_extent_made_ahead_reports_the_same_datum_approximation() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    use rustgis_data::loss::LossCode::ApproximatedTransformation;
+    let args = json!({"layer":"portrait","extent":[-80.,39.,-79.,40.],"crs":4267});
+    for ahead in [false, true] {
+        let mut s = portrait(6);
+        let mark = s.notice_mark();
+        if ahead {
+            let job = read_ahead(&mut s, "raster.georeference", &args).unwrap();
+            let read = std::thread::Builder::new().spawn(move || job.run(&Control::new())).unwrap().join().unwrap().unwrap();
+            read_land(&mut s, read).unwrap();
+        } else {
+            s.run("raster.georeference", &args).unwrap();
+        }
+        let notices = s.notices_since(mark).iter().filter(|n| n.loss() == Some(ApproximatedTransformation)).count();
+        assert_eq!(notices, 1, "ahead={ahead}");
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scan_extent_runs_ahead_and_refuses_a_changed_view_or_source() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let mut s = portrait(6);
+    s.view_size = (800., 600.);
+    let view = json!({"layer":"portrait","extent":"view"});
+    let bbox = json!({"layer":"portrait","extent":[10,0,12,4]});
+    let start = |s: &mut Session, args: &Value| {
+        let job = read_ahead(s, "raster.georeference", args).unwrap();
+        assert!(job.reads(), "{args}");
+        job
+    };
+    let cancelled = Control::new();
+    cancelled.cancel();
+    assert!(start(&mut s, &bbox).run(&cancelled).is_err());
+    let pending = start(&mut s, &view).run(&Control::new()).unwrap();
+    s.view_size = (640., 480.);
+    assert!(read_land(&mut s, pending).unwrap_err().contains("view changed"));
+    let pending = start(&mut s, &bbox).run(&Control::new()).unwrap();
+    let fit = start(&mut s, &view).run(&Control::new()).unwrap();
+    read_land(&mut s, fit).unwrap();
+    assert!(read_land(&mut s, pending).unwrap_err().contains("layer changed"));
+    let read = start(&mut s, &bbox).run(&Control::new()).unwrap();
+    let landed = read_land(&mut s, read).unwrap();
+    let r = out_raster(&s, &landed);
+    assert_eq!((r.width, r.height), (20, 40));
+    assert_eq!(landed["extent"], json!([10.0, 0.0, 12.0, 4.0]));
+    assert_eq!(r.file_grid().size(), (40, 20));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn scan_file_shift_refuses_crs_before_starting_work() {
+    let mut s = portrait(6);
+    for key in ["crs", "pointsCrs"] {
+        let mut args = json!({"layer":"portrait","points":[[0,0,10,2],[40,20,14,0]]});
+        args[key] = json!(3857);
+        let error = s.run("raster.georeference", &args).unwrap_err();
+        assert_eq!(crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &args).err(), Some(error));
     }
 }
 

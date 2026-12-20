@@ -949,6 +949,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-resampling", command_resamples_tiles),
     ("tile-mask", command_masks_tiles),
     ("raster-scaled", command_scales_tiles),
+    ("scan-exif", command_imports_jpeg),
     ("tile-style-file", command_adds_style_file),
     ("layout-page-color", command_colours_the_page),
     ("layout-day-first-date", command_dates_day_first),
@@ -1016,6 +1017,40 @@ fn command_uses_ascii_crs(id: &str, params: &Value) -> bool {
         crate::cmd::layer::url_may_be_ascii(name)
     } else {
         rustgis_data::raster::is_ascii_name(name)
+    }
+}
+
+/// An older reader would replay a JPEG scan or a ground overlay in file
+/// order. Check names without opening linked files or decoding task payloads.
+fn command_imports_jpeg(id: &str, params: &Value) -> bool {
+    use crate::cmd::ps;
+    let picture = |name: &str| {
+        if rustgis_data::photo::is_photo_name(name) {
+            return true;
+        }
+        let lower = name.to_ascii_lowercase();
+        // A JPEG under a PNG name also reaches the scan decoder. Its
+        // first three bytes (FF D8 FF) are /9j/ in the base64 upload.
+        if lower.ends_with(".png") {
+            return ps(params, "data").is_some_and(|d| d.trim_start().starts_with("/9j/"));
+        }
+        // A selected vector layer excludes ground overlays. Plain KML
+        // text cannot provide a picture beside the document or in a KMZ.
+        if ps(params, "layer").is_some_and(|l| !l.trim().is_empty()) {
+            return false;
+        }
+        lower.ends_with(".kmz")
+            || (lower.ends_with(".kml")
+                && (id == "layer.addData" || ps(params, "data").is_some_and(|d| d.trim_start().starts_with("UEsD"))))
+    };
+    match id {
+        "script.run" => ps(params, "script").is_some_and(|s| script_uses(s, command_imports_jpeg)),
+        "layer.addData" => ps(params, "path").is_some_and(picture),
+        "layer.addDataBytes" => ps(params, "fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(picture),
+        "layer.addUrl" | "layer.addDownload" => {
+            ps(params, "url").and_then(|url| crate::cmd::layer::url_file_name(url.trim(), &[]).ok()).is_some_and(|name| picture(&name))
+        }
+        _ => false,
     }
 }
 
@@ -5703,6 +5738,10 @@ mod tests {
         let samples: Vec<(&[&str], &str, Value)> = vec![
             (&["ascii-grid-crs"], "layer.addData", json!({"path": "grid.asc", "crs": "EPSG:32630"})),
             (&["geotiff-crs"], "layer.addData", json!({"path": "local.tif", "crs": "EPSG:31255"})),
+            (&["scan-exif"], "layer.addData", json!({"path": "photo.jpg", "as": "scan"})),
+            (&["scan-exif"], "layer.addUrl", json!({"url": "https://x.org/overlay.kmz "})),
+            (&[], "layer.addData", json!({"path": "roads.kml", "layer": "roads"})),
+            (&[], "layer.addDataText", json!({"fileName": "points.kml", "text": "<kml><Placemark/></kml>"})),
             (&["slope-percent"], "raster.function", json!({"function": "slope", "units": "percent"})),
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
             (&["terrain-method"], "raster.function", json!({"function": "slope", "method": "ground"})),

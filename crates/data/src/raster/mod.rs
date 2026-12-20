@@ -1749,7 +1749,7 @@ impl Raster {
         Ok(self)
     }
 
-    /// The in-memory samples in file order, for the file-pixel control point contract.
+    /// Maps control points in file order to the samples held in display order.
     pub fn file_grid(&self) -> SampleGrid {
         SampleGrid { width: self.width, height: self.height, orientation: self.scan_orientation.unwrap_or(Orientation::NoTransforms) }
     }
@@ -1799,9 +1799,17 @@ impl Raster {
 
     /// Reopen in the pixel order the saved box was chosen for. Even the aspect ratio
     /// of a scan cannot tell us about a mirror or a half turn.
-    pub fn into_saved_scan(self, bbox: [f64; 4], exif: bool) -> Result<Raster> {
+    pub fn into_saved_scan(self, bbox: [f64; 4], exif: Option<ScanExif>) -> Result<Raster> {
         let mut scan = self.into_scan()?;
-        if !exif {
+        if let Some(saved) = exif {
+            // A linked JPEG can change its tag without changing dimensions.
+            // Its step, unlike its orientation, follows the current memory budget.
+            if scan.scan_orientation.map(|o| o.to_exif()) != Some(saved.orientation) {
+                return Err(DataError::Format(
+                    "the JPEG orientation changed since placement: restore the original file or add it again".into(),
+                ));
+            }
+        } else {
             scan.restore_stored_pixels()?;
         }
         scan.place(bbox)?;
@@ -1830,15 +1838,30 @@ impl Raster {
             let (x, y) = to_stored(orientation, w - 1, h - 1, i % w, i / w);
             y * sw as usize + x
         };
-        let mut swap = |a, b| {
+        let outside = || DataError::Format("the scan's orientation maps a pixel outside the image".into());
+        // Visit each pixel once on the way out and, if cancelled, once on the way back.
+        let mut mark = |i: usize, visited: bool| -> Result<bool> {
+            let byte = seen.get_mut(i / 8).ok_or_else(outside)?;
+            let mask = 1 << (i % 8);
+            if (*byte & mask != 0) == visited {
+                return Ok(false);
+            }
+            *byte ^= mask;
+            Ok(true)
+        };
+        let mut swap = |a, b| -> Result<()> {
+            if a >= len || b >= len {
+                return Err(outside());
+            }
             for band in &mut self.bands {
                 band.data.swap(a, b);
             }
+            Ok(())
         };
         // A rectangular turn can have a single very long cycle. Check both
         // inside a cycle and across already visited positions.
         const BATCH: usize = 8192;
-        crate::progress::begin(len);
+        // The enclosing read owns the progress count. Only check for cancellation here.
         let mut pending = 0;
         let mut started = 0;
         let moved = (|| {
@@ -1848,31 +1871,29 @@ impl Raster {
                 }
                 started = start + 1;
                 let mut i = start;
-                while seen[i / 8] & (1 << (i % 8)) == 0 {
-                    seen[i / 8] |= 1 << (i % 8);
+                while mark(i, true)? {
                     i = next(i);
                     if i != start {
-                        swap(start, i);
+                        swap(start, i)?;
                     }
                     pending += 1;
                     if pending == BATCH {
-                        crate::progress::step(pending)?;
+                        crate::progress::check()?;
                         pending = 0;
                     }
                 }
             }
-            crate::progress::step(pending)
+            crate::progress::check()
         })();
         if let Err(e) = moved {
             // Each visited position sent its sample to next(i). Pull it back
             // along the same edges, including a partially completed cycle.
             for start in 0..started {
                 let mut i = start;
-                while seen[i / 8] & (1 << (i % 8)) != 0 {
-                    seen[i / 8] &= !(1 << (i % 8));
+                while mark(i, false)? {
                     let dest = next(i);
                     if dest != start {
-                        swap(i, dest);
+                        swap(i, dest)?;
                     }
                     i = dest;
                 }
@@ -3006,6 +3027,7 @@ fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u3
     let (ow, oh) = (ow as usize, oh as usize);
     let mut bands: Vec<Vec<f32>> = (0..ch).map(|_| grid(ow, oh)).collect::<Result<_>>()?;
     for row in 0..oh {
+        crate::progress::check()?;
         for col in 0..ow {
             let (x, y) = to_stored(orientation, ow - 1, oh - 1, col, row);
             let at = (y * w as usize + x) * k as usize * ch;
@@ -3015,6 +3037,30 @@ fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u3
         }
     }
     Ok(bands)
+}
+
+struct Picture<D> {
+    decoder: D,
+    jpeg_orientation: Option<Orientation>,
+    exif: Option<Vec<u8>>,
+}
+
+/// Scans and ground overlays both orient a JPEG before placing it in a box.
+/// Read the headers from the bounded decoder, regardless of the file name.
+fn picture_decoder<'a, R: std::io::BufRead + std::io::Seek + 'a>(
+    mut reader: image::ImageReader<R>,
+    mut limits: image::Limits,
+) -> image::ImageResult<Picture<impl image::ImageDecoder + 'a>> {
+    use image::ImageDecoder as _;
+    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
+    reader.limits(limits.clone());
+    let mut decoder = reader.into_decoder()?;
+    // Charge the picture's own buffer as ImageReader::decode does.
+    limits.reserve(decoder.total_bytes())?;
+    decoder.set_limits(limits)?;
+    let exif = if jpeg { decoder.exif_metadata()? } else { None };
+    let jpeg_orientation = if jpeg { Some(decoder.orientation()?) } else { None };
+    Ok(Picture { decoder, jpeg_orientation, exif })
 }
 
 /// Reads a PNG or JPEG as a raster with no coordinates (`georeferenced` is false): its bands as
@@ -3028,7 +3074,7 @@ pub fn read_scan<R: std::io::BufRead + std::io::Seek>(name: &str, source: R) -> 
 
 /// [`read_scan`], holding at most `max` samples (the tests' small limit exercises the reduction).
 fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source: R, max: usize) -> Result<Raster> {
-    use image::{DynamicImage as D, ImageDecoder as _};
+    use image::DynamicImage as D;
     use std::io::SeekFrom;
     let fail = |e: &dyn std::fmt::Display| DataError::Format(format!("{name}: {e}"));
     let too_large = || fail(&"the picture is too large to open: save it as a TIFF, which is read at a reduced size");
@@ -3045,24 +3091,16 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     // A JPEG's GPS position that can't be read is said, as one that wasn't used is: walked on its own, which stops at the EXIF.
     let unreadable = crate::photo::position_unreadable(&mut source);
     source.seek(SeekFrom::Start(0)).map_err(|e| fail(&e))?;
-    let mut reader = image::ImageReader::new(source).with_guessed_format().map_err(|e| fail(&e))?;
+    let reader = image::ImageReader::new(source).with_guessed_format().map_err(|e| fail(&e))?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(allowance);
-    reader.limits(limits.clone());
     let refused = |e: image::ImageError| match e {
         image::ImageError::Limits(_) => too_large(),
         e => fail(&e),
     };
-    let jpeg = reader.format() == Some(image::ImageFormat::Jpeg);
-    let mut decoder = reader.into_decoder().map_err(refused)?;
-    // The picture's own buffer is charged to the allowance, as `ImageReader::decode` does.
-    limits.reserve(decoder.total_bytes()).map_err(refused)?;
-    decoder.set_limits(limits).map_err(refused)?;
-    // The EXIF a JPEG's headers hold, whatever its name says. This parses again the headers that
-    // building the decoder accepted, with the same options, so it refuses no picture of its own.
-    let exif = if jpeg { decoder.exif_metadata().map_err(refused)? } else { None };
-    let orientation = if jpeg { decoder.orientation().map_err(refused)? } else { Orientation::NoTransforms };
+    let Picture { decoder, jpeg_orientation, exif } = picture_decoder(reader, limits).map_err(refused)?;
     let img = D::from_decoder(decoder).map_err(refused)?;
+    let orientation = jpeg_orientation.unwrap_or(Orientation::NoTransforms);
     let img = if matches!(
         img,
         D::ImageLuma8(_)
@@ -3102,43 +3140,65 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     r.overview = (k > 1).then_some((w, h));
     r.step = k;
     r.lost.extend(exif.as_deref().and_then(unused_gps).or_else(|| unreadable.then(unreadable_gps)));
-    r.scan_orientation = jpeg.then_some(orientation);
+    r.scan_orientation = jpeg_orientation;
     Ok(r)
 }
 
-/// A picture (PNG or JPEG) laid over a longitude/latitude box (west, south, east, north) and
+/// A picture (PNG or JPEG) oriented by JPEG EXIF, laid over a longitude/latitude box (west, south, east, north) and
 /// turned `rotation` degrees counter-clockwise about its centre: an RGBA raster, as a KML ground
-/// overlay is. Pictures are at most 4096 pixels a side, turned ones at most 32 million pixels.
+/// overlay is. Pictures are at most 4096 pixels a side. After rotation the limits
+/// are 16,384 pixels a side and 32 million pixels in all.
 pub fn from_image(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64) -> Result<Raster> {
-    let r = from_image_unrotated(name, bytes, bbox)?;
-    if !rotation.is_finite() || rotation.abs() < 1e-9 {
-        return Ok(r);
+    use image::ImageDecoder as _;
+    let [w, s, e, n] = bbox;
+    if !(w < e && s < n) {
+        return Err(DataError::Format(format!("{name}: an empty box")));
     }
-    rotate(&r, rotation)
-}
-
-/// A raster turned about its centre (in its own coordinates): the turned rectangle's bounding box,
-/// at the same pixel size, its corners transparent (nearest pixel).
-fn rotate(r: &Raster, degrees: f64) -> Result<Raster> {
-    let (w, h) = (f64::from(r.width), f64::from(r.height));
-    let (sin, cos) = degrees.to_radians().sin_cos();
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| DataError::Format(format!("{name}: {e}")))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    limits.max_alloc = Some(128 << 20);
+    let fail = |e: image::ImageError| DataError::Format(format!("{name}: {e}"));
+    let Picture { decoder, jpeg_orientation, .. } = picture_decoder(reader, limits).map_err(fail)?;
+    let orientation = jpeg_orientation.unwrap_or(Orientation::NoTransforms);
+    let (w0, h0) = decoder.dimensions();
+    let (width, height) = oriented_size(orientation, w0, h0);
+    let transform =
+        GeoTransform { origin_x: w, origin_y: n, pixel_width: (e - w) / f64::from(width), pixel_height: -(n - s) / f64::from(height) };
+    let decode = || image::DynamicImage::from_decoder(decoder).map(|img| img.into_rgba8()).map_err(fail);
+    let color = ColorHint::Rgb { alpha: true };
+    if !rotation.is_finite() || rotation.abs() < 1e-9 {
+        let img = decode()?;
+        let bands = deinterleave(img.as_raw(), w0, h0, 4, 1, orientation)?;
+        drop(img);
+        return Raster::new(name, width, height, bands, transform, Crs::LonLat, None, color, "UInt8");
+    }
+    // Check the turned box before decoding. Sample the original RGBA pixels
+    // directly so a rotated overlay never holds two sets of float bands.
+    let (w, h) = (f64::from(width), f64::from(height));
+    let (sin, cos) = rotation.to_radians().sin_cos();
     // The pixel grid is square in the picture; a turn in coordinates is a turn of the pixels
     // scaled by the cell's aspect.
-    let (px, py) = (r.transform.pixel_width, -r.transform.pixel_height);
-    let (cx, cy) = (r.transform.origin_x + w * px / 2.0, r.transform.origin_y - h * py / 2.0);
+    let (px, py) = (transform.pixel_width, -transform.pixel_height);
+    let (cx, cy) = (transform.origin_x + w * px / 2.0, transform.origin_y - h * py / 2.0);
     let corners =
         [(-w / 2.0 * px, -h / 2.0 * py), (w / 2.0 * px, -h / 2.0 * py), (w / 2.0 * px, h / 2.0 * py), (-w / 2.0 * px, h / 2.0 * py)];
     let turned: Vec<(f64, f64)> = corners.iter().map(|(x, y)| (x * cos - y * sin, x * sin + y * cos)).collect();
     let (min_x, max_x) = turned.iter().fold((f64::MAX, f64::MIN), |(a, b), (x, _)| (a.min(*x), b.max(*x)));
     let (min_y, max_y) = turned.iter().fold((f64::MAX, f64::MIN), |(a, b), (_, y)| (a.min(*y), b.max(*y)));
-    let ow = ((max_x - min_x) / px).ceil().clamp(1.0, 16384.0) as u32;
-    let oh = ((max_y - min_y) / py).ceil().clamp(1.0, 16384.0) as u32;
-    let n = ow as usize * oh as usize;
-    if n > 32 << 20 {
-        return Err(DataError::Format(format!("{}: the turned picture is too large ({ow} × {oh} pixels)", r.name)));
+    let ow = ((max_x - min_x) / px).ceil().max(1.0) as u32;
+    let oh = ((max_y - min_y) / py).ceil().max(1.0) as u32;
+    // Capping a side at the original pixel size would cut off the rest of the overlay.
+    if ow > 16384 || oh > 16384 || u64::from(ow) * u64::from(oh) > 32 << 20 {
+        return Err(DataError::Format(format!("{name}: the turned picture is too large ({ow} × {oh} pixels)")));
     }
-    let mut bands = (0..r.bands.len()).map(|_| filled(ow as usize, oh as usize, 0.0f32)).collect::<Result<Vec<_>>>()?;
+    let img = decode()?;
+    let mut bands = (0..4).map(|_| filled(ow as usize, oh as usize, 0.0f32)).collect::<Result<Vec<_>>>()?;
     for row in 0..oh {
+        crate::progress::check()?;
         for col in 0..ow {
             // The output pixel's centre, turned back into the picture.
             let x = min_x + (f64::from(col) + 0.5) * px;
@@ -3148,17 +3208,19 @@ fn rotate(r: &Raster, degrees: f64) -> Result<Raster> {
             if c < 0.0 || rr < 0.0 || c >= w || rr >= h {
                 continue;
             }
-            let src = rr as usize * r.width as usize + c as usize;
+            let (x, y) = to_stored(orientation, width - 1, height - 1, c as u32, rr as u32);
+            let pixel = img.get_pixel_checked(x, y).ok_or_else(|| DataError::Format(format!("{name}: pixel outside the picture")))?;
             let dst = row as usize * ow as usize + col as usize;
-            for (out, b) in bands.iter_mut().zip(&r.bands) {
-                if let (Some(o), Some(v)) = (out.get_mut(dst), b.data.get(src)) {
-                    *o = *v;
+            for (out, v) in bands.iter_mut().zip(pixel.0) {
+                if let Some(o) = out.get_mut(dst) {
+                    *o = f32::from(v);
                 }
             }
         }
     }
+    drop(img);
     let transform = GeoTransform { origin_x: cx + min_x, origin_y: cy + max_y, pixel_width: px, pixel_height: -py };
-    Raster::new(r.name.clone(), ow, oh, bands, transform, r.crs, None, r.color.clone(), r.data_type.clone())
+    Raster::new(name, ow, oh, bands, transform, Crs::LonLat, None, color, "UInt8")
 }
 
 /// The size, in cells of a pixel's area, of the north-up box around `w`×`h` pixels placed by
@@ -3239,33 +3301,6 @@ fn north_up_from<B: AsRef<[f32]>>(
         }
     }
     Ok((out, ow, oh, GeoTransform { origin_x: min_x, origin_y: max_y, pixel_width: cell, pixel_height: -cell }))
-}
-
-/// Decodes a bounded image and reserves each output band fallibly before converting its pixels.
-fn from_image_unrotated(name: &str, bytes: &[u8], bbox: [f64; 4]) -> Result<Raster> {
-    let [w, s, e, n] = bbox;
-    if !(w < e && s < n) {
-        return Err(DataError::Format(format!("{name}: an empty box")));
-    }
-    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .map_err(|e| DataError::Format(format!("{name}: {e}")))?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    limits.max_alloc = Some(128 << 20);
-    reader.limits(limits);
-    let img = reader.decode().map_err(|e| DataError::Format(format!("{name}: {e}")))?.into_rgba8();
-    let (width, height) = img.dimensions();
-    let mut bands = (0..4).map(|_| grid::<f32>(width as usize, height as usize)).collect::<Result<Vec<_>>>()?;
-    for px in img.pixels() {
-        for (b, v) in bands.iter_mut().zip(px.0) {
-            b.push(f32::from(v));
-        }
-    }
-    let transform =
-        GeoTransform { origin_x: w, origin_y: n, pixel_width: (e - w) / f64::from(width), pixel_height: -(n - s) / f64::from(height) };
-    Raster::new(name, width, height, bands, transform, Crs::LonLat, None, ColorHint::Rgb { alpha: true }, "UInt8")
 }
 
 /// [`read_bytes`], and for a PDF its page `page` (its number; the first when `None`), placed by
@@ -4996,6 +5031,61 @@ mod scan_tests {
         bytes
     }
 
+    #[test]
+    fn jpeg_overlay_follows_exif_before_the_kml_rotation() {
+        let bbox = [10., 0., 12., 1.];
+        for tag in 1..=8 {
+            let bytes = oriented_jpeg(tag);
+            let mut upright = image::load_from_memory(&bytes).unwrap();
+            upright.apply_orientation(Orientation::from_exif(tag).unwrap());
+            let png = encode(upright, image::ImageFormat::Png);
+            for rotation in [0., 30.] {
+                let expected = from_image("upright", &png, bbox, rotation).unwrap();
+                let actual = from_image("overlay", &bytes, bbox, rotation).unwrap();
+                assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+                assert_eq!(actual.transform, expected.transform);
+                assert_eq!(actual.bands.len(), 4);
+                for (a, b) in actual.bands.iter().zip(expected.bands) {
+                    assert!(a.data == b.data, "EXIF {tag}, KML rotation {rotation}");
+                }
+            }
+        }
+        let wide = encode(picture(4097, 1, false), image::ImageFormat::Jpeg);
+        assert!(from_image("wide", &wide, bbox, 0.).is_err());
+    }
+
+    #[test]
+    fn jpeg_overlay_refuses_a_turn_that_would_clip_the_picture() {
+        // EXIF 6 makes this 41 by 30 picture 41 rows high. A quarter turn
+        // needs 20,500 rows at the box's pixel height, past the side limit.
+        let bytes = oriented_jpeg(6);
+        assert!(from_image("overlay", &bytes, [0., 0., 5., 0.01], 90.).is_err());
+    }
+
+    #[test]
+    fn scan_box_uses_the_step_of_the_jpeg_read_on_reopen() {
+        let bytes = oriented_jpeg(1);
+        for (limit, step) in [(1000, 2.), (4000, 1.)] {
+            let scan = read_scan_limited("scan", Cursor::new(&bytes), limit).unwrap();
+            let placed = scan.into_saved_scan([10., 0., 12., 1.], None).unwrap();
+            assert_eq!(placed.file_position(8. / step, 6. / step), (8., 6.));
+        }
+    }
+
+    #[test]
+    fn scan_file_order_preserves_outer_read_progress() {
+        use crate::progress::{self, tests::Counted};
+        use std::sync::{Arc, atomic::Ordering};
+        let original = read_bytes("portrait.jpg", &oriented_jpeg(6)).unwrap();
+        let probe = Arc::new(Counted::default());
+        let _guard = progress::install(Some(probe.clone()));
+        progress::begin(4);
+        progress::step(1).unwrap();
+        original.into_saved_scan([10., 0., 12., 1.], None).unwrap();
+        assert_eq!(probe.total.load(Ordering::Relaxed), 4);
+        assert_eq!(probe.done.load(Ordering::Relaxed), 1);
+    }
+
     /// #5100: compare every band with the decoded JPEG turned after taking the
     /// same samples as the file grid, including its partial last row or column.
     #[test]
@@ -5114,6 +5204,8 @@ mod scan_tests {
     #[test]
     fn scan_file_order_can_be_cancelled_without_returning_a_partial_permutation() {
         use crate::progress::{self, tests::Counted};
+        // Allow the initial check, then stop at the first batch of 8192 pixels.
+        let stop = || std::sync::Arc::new(Counted { after_checks: Some(1), ..Default::default() });
         let wf = world::WorldFile::parse("0.001\n0\n0\n-0.001\n11.8\n43.5\n").unwrap();
         let mut original = read_bytes("portrait.jpg", &oriented_jpeg(6)).unwrap();
         // Long rectangular cycles and many short ones must both observe cancellation.
@@ -5124,18 +5216,24 @@ mod scan_tests {
         }
         for orientation in [Orientation::Rotate90, Orientation::FlipHorizontal] {
             original.scan_orientation = Some(orientation);
-            let probe = Counted::cancelling_after(8192);
+            let probe = stop();
             let guard = progress::install(Some(probe.clone()));
             let (returned, _) = original.clone().placed_by_world_file(&wf, Crs::LonLat).unwrap_err();
             assert_eq!((returned.width, returned.height), (original.width, original.height));
             for (a, b) in returned.bands.iter().zip(&original.bands) {
                 assert!(a.data == b.data);
             }
-            assert_eq!(probe.done.load(std::sync::atomic::Ordering::Relaxed), 8192);
+            assert_eq!(probe.checks.load(std::sync::atomic::Ordering::Relaxed), 2);
             drop(guard);
+            let count = std::sync::Arc::new(Counted::default());
+            let guard = progress::install(Some(count.clone()));
             assert!(returned.placed_by_world_file(&wf, Crs::LonLat).is_ok());
-            let _guard = progress::install(Some(Counted::cancelling_after(8192)));
-            assert!(matches!(original.clone().into_saved_scan([10., 0., 12., 1.], false), Err(DataError::Cancelled)));
+            // Check each batch both within cycles and while scanning visited positions.
+            let batches = u64::from(original.width * original.height) / 8192;
+            assert!(count.checks.load(std::sync::atomic::Ordering::Relaxed) >= 2 * batches);
+            drop(guard);
+            let _guard = progress::install(Some(stop()));
+            assert!(matches!(original.clone().into_saved_scan([10., 0., 12., 1.], None), Err(DataError::Cancelled)));
         }
     }
 

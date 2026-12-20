@@ -2380,12 +2380,12 @@ impl RasterLayer {
 #[derive(Clone, Copy)]
 struct ScanPlacement {
     bbox: [f64; 4],
-    exif: bool,
+    exif: Option<rustgis_data::raster::ScanExif>,
 }
 
 impl RasterLayer {
     fn scan_placement(&self) -> Option<ScanPlacement> {
-        self.placement.map(|bbox| ScanPlacement { bbox, exif: self.scan_exif.is_some() })
+        self.placement.map(|bbox| ScanPlacement { bbox, exif: self.scan_exif })
     }
 }
 
