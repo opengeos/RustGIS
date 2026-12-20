@@ -682,11 +682,7 @@ impl Col {
         let len = values.len();
         // Upper bound on transient encoder scratch (raw_idx + first_at + hash table + idx). The hash
         // table counts twice: while it grows, the old table and the new one are both alive.
-        let scratch = allocation_block(len.saturating_mul(size_of::<u16>()))
-            .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<usize>())))
-            .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<Value>())))
-            .saturating_add(allocation_block(len.saturating_mul(size_of::<u16>())))
-            .saturating_add(allocation_block(DICT16_MAX.saturating_mul(64)).saturating_mul(2));
+        let scratch = dict_scratch(len);
         if let Some(limit) = budget
             && scratch > limit
         {
@@ -1472,12 +1468,35 @@ pub(crate) struct ReadBuilder {
     held: usize,
     /// The bytes left on the last `push`, the scratch the tail part may use when it is encoded.
     last_headroom: usize,
+    /// The heap payload (text, geometry) of the rows in the last part.
+    tail_payload: usize,
 }
+
+/// What a [`ReadBuilder::push`] grows.
+struct Growth {
+    /// The rows the last part's buffers will be reserved for, and were.
+    rows: usize,
+    old_rows: usize,
+    /// Whether the row starts a part.
+    new_part: bool,
+    /// The bytes it adds, besides the row's own.
+    added: usize,
+    /// The old buffers alive while one grows.
+    resizing: usize,
+    /// The rows in the part it goes in, before it.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
+    part_len: usize,
+}
+
+/// Rows a reader built into columns on a thread of its own, for the whole read to take in order
+/// ([`crate::source::FeatureSource::visit_whole_rows_in_parts`]).
+#[doc(hidden)]
+pub struct BuiltRows(pub(crate) ReadBuilder);
 
 impl ReadBuilder {
     pub(crate) fn new(fields: &[crate::Field]) -> Self {
         let table = Table { ncols: fields.len(), ..Table::default() };
-        Self { table, held: Self::empty_bytes(), last_headroom: 0 }
+        Self { table, held: Self::empty_bytes(), last_headroom: 0, tail_payload: 0 }
     }
 
     pub(crate) fn empty_bytes() -> usize {
@@ -1522,21 +1541,37 @@ impl ReadBuilder {
         self.push(id, geometry, attrs, left, too_large)
     }
 
-    /// Appends one row within the bytes left after the reader's other live buffers.
-    /// A caller discards the builder after an allocation failure.
-    pub(crate) fn push(
-        &mut self,
-        id: u64,
-        geometry: Option<Geometry>,
-        attrs: Vec<Value>,
-        left: usize,
-        too_large: impl FnOnce() -> crate::DataError,
-    ) -> crate::Result<()> {
-        let table = &mut self.table;
+    /// What [`ReadBuilder::push`] needs `left` to be for this row, and whether the row fills its
+    /// part, which is then encoded within what is left beside it.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
+    pub(crate) fn push_cost(&self, geometry: &Option<Geometry>, attrs: &Vec<Value>) -> (usize, bool) {
+        let growth = self.growth();
+        (self.needed(&growth, geometry, attrs).0, growth.part_len.saturating_add(1) == PART)
+    }
+
+    /// What `left` must be for a push growing `growth`, and the row's payload.
+    fn needed(&self, growth: &Growth, geometry: &Option<Geometry>, attrs: &Vec<Value>) -> (usize, usize) {
+        let geometry_bytes = geometry.heap_bytes(&allocation_block);
+        let payload = attrs.iter().fold(geometry_bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
+        let row = allocation_block(attrs.capacity().saturating_mul(size_of::<Value>()));
+        let needed = self.held.saturating_add(growth.added).saturating_add(payload).saturating_add(row).saturating_add(growth.resizing);
+        (needed, payload)
+    }
+
+    /// At most what encoding the last part, once full, takes beside the builder: a column is
+    /// encoded at a time, as a dictionary or typed (numbers, packed text, yes/no, dates), and its
+    /// text is at most the part's ([`Col::try_from_values`]).
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
+    pub(crate) fn encode_bound(&self) -> usize {
+        [Kind::Text(self.tail_payload), Kind::Int, Kind::Float, Kind::Bool, Kind::Date, Kind::DateTime(None)]
+            .into_iter()
+            .fold(dict_scratch(PART), |most, kind| most.max(Typed::scratch_for(PART, kind, true)))
+    }
+
+    /// What the next push grows: the buffers added and those alive while they grow.
+    fn growth(&self) -> Growth {
+        let table = &self.table;
         let width = table.ncols;
-        if attrs.len() > width {
-            return Err(crate::DataError::Format("a row has more values than the reader's declared fields".into()));
-        }
         let tail = table.parts.last().filter(|p| p.len() < PART);
         // The builder reserves all buffers in a part to the same row count.
         let old_rows = tail.map_or(0, |p| p.ids.capacity());
@@ -1551,13 +1586,12 @@ impl ReadBuilder {
             let slot = size_of::<Option<Geometry>>().max(size_of::<Value>()).max(size_of::<u64>());
             resizing = allocation_block(old_rows.saturating_mul(slot));
         }
-        let part_capacity = table.parts.capacity();
-        let index_capacity = table.starts.capacity();
         if new_part {
             added = added.saturating_add(Self::part_metadata(width));
-            for (len, capacity, slot) in
-                [(table.parts.len(), part_capacity, size_of::<Part>()), (table.starts.len(), index_capacity, size_of::<usize>())]
-            {
+            for (len, capacity, slot) in [
+                (table.parts.len(), table.parts.capacity(), size_of::<Part>()),
+                (table.starts.len(), table.starts.capacity(), size_of::<usize>()),
+            ] {
                 if len == capacity {
                     let old = allocation_block(capacity.saturating_mul(slot));
                     let new = allocation_block(next_index_capacity(capacity).saturating_mul(slot));
@@ -1566,13 +1600,33 @@ impl ReadBuilder {
                 }
             }
         }
-        let geometry_bytes = geometry.heap_bytes(&allocation_block);
-        let payload = attrs.iter().fold(geometry_bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block)));
+        Growth { rows, old_rows, new_part, added, resizing, part_len: tail.map_or(0, Part::len) }
+    }
+
+    /// Appends one row within the bytes left after the reader's other live buffers.
+    /// A caller discards the builder after an allocation failure.
+    pub(crate) fn push(
+        &mut self,
+        id: u64,
+        geometry: Option<Geometry>,
+        attrs: Vec<Value>,
+        left: usize,
+        too_large: impl FnOnce() -> crate::DataError,
+    ) -> crate::Result<()> {
+        if attrs.len() > self.table.ncols {
+            return Err(crate::DataError::Format("a row has more values than the reader's declared fields".into()));
+        }
+        let growth = self.growth();
+        let (needed, payload) = self.needed(&growth, &geometry, &attrs);
+        let Growth { rows, old_rows, new_part, added, .. } = growth;
         let held = self.held.saturating_add(added).saturating_add(payload);
-        let row = allocation_block(attrs.capacity().saturating_mul(size_of::<Value>()));
-        if held.saturating_add(row).saturating_add(resizing) > left {
+        if needed > left {
             return Err(too_large());
         }
+        let table = &mut self.table;
+        let width = table.ncols;
+        let part_capacity = table.parts.capacity();
+        let index_capacity = table.starts.capacity();
 
         let no_memory = |_| crate::DataError::Format("not enough memory to store the layer's rows".into());
         if new_part {
@@ -1595,6 +1649,7 @@ impl ReadBuilder {
                 Arc::make_mut(col).make_dense().push(attrs.next().unwrap_or(Value::Null));
             }
             drop(attrs);
+            self.tail_payload = if new_part { payload } else { self.tail_payload.saturating_add(payload) };
             let headroom = left.saturating_sub(held);
             self.last_headroom = headroom;
             if part.len() == PART {
@@ -1607,6 +1662,59 @@ impl ReadBuilder {
             *end += 1;
         }
         self.held = held;
+        Ok(())
+    }
+
+    /// Takes the rows `other` built after this builder's, its parts as they are, within `left`
+    /// bytes; an unfinished last part here is encoded first, within what is left. The index grows
+    /// as pushing the rows would grow it, so the builder holds and counts what it would had they
+    /// been pushed here, part for part.
+    pub(crate) fn append(&mut self, other: ReadBuilder, left: usize, too_large: impl FnOnce() -> crate::DataError) -> crate::Result<()> {
+        let ReadBuilder { table: from, held: from_held, tail_payload, .. } = other;
+        if from.parts.is_empty() {
+            return Ok(());
+        }
+        if from.ncols != self.table.ncols {
+            return Err(crate::DataError::Format("rows built with other fields than the reader's".into()));
+        }
+        let index = |parts: usize, starts: usize| {
+            allocation_block(parts.saturating_mul(size_of::<Part>()))
+                .saturating_add(allocation_block(starts.saturating_mul(size_of::<usize>())))
+        };
+        // What `other` holds in its parts, without its own table and index.
+        let empty =
+            ReadBuilder::empty_bytes().saturating_add(index(from.parts.capacity(), from.starts.capacity())).saturating_sub(index(0, 1));
+        let rows = from_held.saturating_sub(empty);
+        let table = &mut self.table;
+        let (mut parts, mut starts) = (table.parts.capacity(), table.starts.capacity());
+        let mut resizing = 0;
+        for k in 0..from.parts.len() {
+            for (len, capacity) in [(table.parts.len() + k, &mut parts), (table.starts.len() + k, &mut starts)] {
+                if len == *capacity {
+                    resizing = resizing.max(*capacity);
+                    *capacity = next_index_capacity(*capacity);
+                }
+            }
+        }
+        let grown = index(parts, starts).saturating_sub(index(table.parts.capacity(), table.starts.capacity()));
+        let held = self.held.saturating_add(rows).saturating_add(grown);
+        let resizing = allocation_block(resizing.saturating_mul(size_of::<Part>().max(size_of::<usize>())));
+        if held.saturating_add(resizing) > left {
+            return Err(too_large());
+        }
+        let no_memory = |_| crate::DataError::Format("not enough memory to store the layer's rows".into());
+        table.parts.try_reserve_exact(parts - table.parts.len()).map_err(no_memory)?;
+        table.starts.try_reserve_exact(starts - table.starts.len()).map_err(no_memory)?;
+        // A last part left short (rows the source couldn't read) is finished as a full one is.
+        if let Some(tail) = table.parts.last_mut().filter(|p| p.len() < PART) {
+            tail.encode_cols(Some(left.saturating_sub(self.held)));
+        }
+        for part in from.parts {
+            table.start_part(part);
+        }
+        self.held = held;
+        self.last_headroom = left.saturating_sub(held);
+        self.tail_payload = tail_payload;
         Ok(())
     }
 
@@ -1624,6 +1732,15 @@ impl ReadBuilder {
             id_floor: 0,
         }
     }
+}
+
+/// The scratch dictionary-encoding `len` values takes at most ([`Col::try_dict`]).
+fn dict_scratch(len: usize) -> usize {
+    allocation_block(len.saturating_mul(size_of::<u16>()))
+        .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<usize>())))
+        .saturating_add(allocation_block(DICT16_MAX.saturating_mul(size_of::<Value>())))
+        .saturating_add(allocation_block(len.saturating_mul(size_of::<u16>())))
+        .saturating_add(allocation_block(DICT16_MAX.saturating_mul(64)).saturating_mul(2))
 }
 
 fn next_index_capacity(capacity: usize) -> usize {
@@ -1697,6 +1814,12 @@ impl Table {
 
     pub(crate) fn parts(&self) -> &[Part] {
         &self.parts
+    }
+
+    /// Whether every part but the last holds [`PART`] rows.
+    #[cfg(test)]
+    pub(crate) fn is_uniform(&self) -> bool {
+        self.uniform
     }
 
     /// What the encoded (typed or packed) columns of an unfinished last part hold: a read that
@@ -3056,6 +3179,88 @@ mod tests {
         assert_eq!(full.get(PART - 1), Some(&Value::Text(long.clone())));
         // The one-row tail is below the encoding threshold and stays dense.
         assert!(!features.table.parts()[1].cols[0].is_encoded());
+    }
+
+    /// Rows built in pieces of whole parts, each by a builder of its own, then joined, are held
+    /// and counted as when they are pushed into one builder; a piece left short (rows a reader
+    /// couldn't read) is finished as a full part is, and the rows after it start a part.
+    #[test]
+    fn rows_built_in_pieces_and_joined_are_held_as_pushed() {
+        let fields = [crate::Field::new("kind", crate::FieldType::Text), crate::Field::new("n", crate::FieldType::Integer)];
+        let text = |i: usize| Value::Text(format!("cat_{i}"));
+        let row = |i: usize| (Some(Geometry::Point(crate::Coord::new(i as f64, 0.0))), vec![text(i % 50), Value::Int(i as i64)]);
+        let too_large = || crate::DataError::Format("too large".into());
+        let rows = PART * 5 + 17;
+        let mut one = ReadBuilder::new(&fields);
+        for i in 0..rows {
+            let (g, attrs) = row(i);
+            one.push(i as u64 + 1, g, attrs, usize::MAX, too_large).unwrap();
+        }
+        let mut joined = ReadBuilder::new(&fields);
+        for piece in (0..rows).collect::<Vec<_>>().chunks(PART * 2) {
+            let mut built = ReadBuilder::new(&fields);
+            for &i in piece {
+                let (g, attrs) = row(i);
+                let (cost, fills) = built.push_cost(&g, &attrs);
+                assert!(built.clone_cost_refused(i as u64 + 1, g.clone(), attrs.clone(), cost - 1), "a push past its cost is refused");
+                // As a reader on a thread of its own, with room to encode a part it fills.
+                let encode = if fills { built.encode_bound() } else { 0 };
+                built.push(i as u64 + 1, g, attrs, cost + encode, too_large).unwrap();
+            }
+            joined.append(built, usize::MAX, too_large).unwrap();
+        }
+        assert_eq!(joined.held_bytes(), one.held_bytes());
+        let (one, joined) = (one.finish(), joined.finish());
+        assert!(joined.table.uniform);
+        assert_eq!(
+            joined.table.parts().iter().map(Part::len).collect::<Vec<_>>(),
+            one.table.parts().iter().map(Part::len).collect::<Vec<_>>()
+        );
+        assert!(joined == one);
+        for (a, b) in joined.table.parts().iter().zip(one.table.parts()) {
+            assert_eq!(
+                a.cols.iter().map(|c| c.is_encoded()).collect::<Vec<_>>(),
+                b.cols.iter().map(|c| c.is_encoded()).collect::<Vec<_>>()
+            );
+        }
+
+        // A short piece: the rows after it start a part, and it is encoded.
+        let mut joined = ReadBuilder::new(&fields);
+        for piece in [0..PART - 100, PART..PART * 2] {
+            let mut built = ReadBuilder::new(&fields);
+            for i in piece {
+                let (g, attrs) = row(i);
+                built.push(i as u64 + 1, g, attrs, usize::MAX, too_large).unwrap();
+            }
+            joined.append(built, usize::MAX, too_large).unwrap();
+        }
+        let joined = joined.finish();
+        assert_eq!(joined.table.parts().iter().map(Part::len).collect::<Vec<_>>(), [PART - 100, PART]);
+        assert!(!joined.table.uniform);
+        assert!(joined.table.parts()[0].cols[0].is_encoded());
+        assert_eq!(joined.rows().nth(PART - 100).map(|r| r.id()), Some(PART as u64 + 1));
+
+        // Past what is left, joining refuses and changes nothing.
+        let mut built = ReadBuilder::new(&fields);
+        let (g, attrs) = row(0);
+        built.push(1, g, attrs, usize::MAX, too_large).unwrap();
+        let mut into = ReadBuilder::new(&fields);
+        let held = into.held_bytes();
+        assert!(into.append(built, held, too_large).is_err());
+        assert_eq!(into.held_bytes(), held);
+    }
+
+    impl ReadBuilder {
+        /// Whether pushing the row into a copy of this builder within `left` is refused.
+        fn clone_cost_refused(&self, id: u64, geometry: Option<Geometry>, attrs: Vec<Value>, left: usize) -> bool {
+            let mut copy = ReadBuilder {
+                table: self.table.clone(),
+                held: self.held,
+                last_headroom: self.last_headroom,
+                tail_payload: self.tail_payload,
+            };
+            copy.push(id, geometry, attrs, left, || crate::DataError::Format("too large".into())).is_err()
+        }
     }
 
     /// A part of `n` rows whose one column holds `value(i)` in row `i`.
