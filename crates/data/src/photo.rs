@@ -100,7 +100,12 @@ enum Walk {
 
 /// Walks a JPEG's segments as they are read, to its EXIF. A file that doesn't start as a JPEG is
 /// `InvalidData`; one cut short is `UnexpectedEof`.
-fn exif_block_of<R: std::io::BufRead + std::io::Seek>(mut r: R) -> std::io::Result<Walk> {
+fn exif_block_of<R: std::io::BufRead + std::io::Seek>(r: R) -> std::io::Result<Walk> {
+    exif_block_within(r, MAX_BYTES)
+}
+
+/// [`exif_block_of`] with the budget of fill bytes given (a photo's size limit, [`MAX_BYTES`], but for the tests).
+fn exif_block_within<R: std::io::BufRead + std::io::Seek>(mut r: R, budget: usize) -> std::io::Result<Walk> {
     let mut one = [0u8; 1];
     let mut two = [0u8; 2];
     if r.read_exact(&mut two).is_err() || two != [0xFF, 0xD8] {
@@ -122,7 +127,7 @@ fn exif_block_of<R: std::io::BufRead + std::io::Seek>(mut r: R) -> std::io::Resu
             let more = run == buffered.len();
             r.consume(run);
             fills = fills.saturating_add(run);
-            if fills > MAX_BYTES {
+            if fills > budget {
                 return Ok(Walk::GaveUp);
             }
             if !more {
@@ -620,18 +625,18 @@ mod tests {
         assert!(lat < 0.0 && lon < 0.0);
     }
 
-    /// #4857: the budget of fill bytes is the walk's, not each marker's: three runs of 22 MiB before the picture add up
-    /// past [`MAX_BYTES`], so the walk gives up where each run alone would have passed.
+    /// #4857: the budget of fill bytes is the walk's, not each marker's: three runs of 22 bytes before the picture add up
+    /// past a budget of 60, so the walk gives up where each run alone would have passed.
     #[test]
     fn the_fill_budget_is_the_walks_in_all() {
         let walk = |runs: usize| {
             let mut jpeg = vec![0xFF, 0xD8];
             for _ in 0..runs {
-                jpeg.extend(std::iter::repeat_n(0xFF, 22 << 20));
+                jpeg.extend(std::iter::repeat_n(0xFF, 22));
                 jpeg.extend([0xE2, 0x00, 0x02]);
             }
             jpeg.extend([0xFF, 0xDA]);
-            exif_block_of(std::io::Cursor::new(jpeg))
+            exif_block_within(std::io::Cursor::new(jpeg), 60)
         };
         assert!(matches!(walk(2), Ok(Walk::NoExif)), "two runs fit the budget");
         assert!(matches!(walk(3), Ok(Walk::GaveUp)), "three don't");
@@ -684,7 +689,9 @@ mod tests {
         assert!(unreadable(&example(true, (95.0, "N"), (11.885_126, "E"))));
         assert!(unreadable(&example(false, (43.467_157, "N"), (200.0, "W"))));
         assert!(unreadable(&after([0xFF, 0xE2, 0x00, 0x04, 0, 0].repeat(300))));
-        assert!(unreadable(&after(vec![0xFF; MAX_BYTES + 16])));
+        let fill = |n: usize, budget: usize| exif_block_within(std::io::Cursor::new(after(vec![0xFF; n])), budget);
+        assert!(matches!(fill(80, 60), Ok(Walk::GaveUp)), "fill past the budget");
+        assert!(matches!(fill(50, 60), Ok(Walk::Exif(_))), "fill within it");
         assert!(unreadable(&after(vec![0xFF, 0xE2, 0x00, 0x00])));
         // Not said: a position, a camera's 0, 0 with no fix, a JPEG with no EXIF, and what isn't a JPEG.
         for (name, bytes) in [
