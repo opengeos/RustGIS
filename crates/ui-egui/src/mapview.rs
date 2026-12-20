@@ -2178,7 +2178,16 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if globe_view {
         app.map.drape.paint_space(ui.ctx(), &painter, rect, app.session.map(), ppp);
     } else if tilt_draped || fade.is_some() {
+        #[cfg(not(target_arch = "wasm32"))]
+        app.map.tilt_drape.set_gpu(app.map.render_state.as_ref());
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
+        // The 3D layers placed from the last view's mesh while the next is built: marked in the
+        // top-right corner, below the navigation buttons where there are some.
+        if app.map.tilt_drape.standing_in() {
+            let down = if app.chrome.is_none() { NAVIGATION_BOTTOM + 15.0 } else { 28.0 };
+            let at = pos2(rect.max.x - 28.0, (rect.min.y + down).min(rect.max.y - 40.0));
+            crate::layoutview::busy_mark(ui, at, tl!("3D layers still being drawn"));
+        }
     } else {
         painter.rect_filled(rect, 0.0, c32(background));
     }
@@ -5137,6 +5146,9 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
         navigation(app, ui, p, rect, t);
     }
 }
+
+/// How far below the map's top the navigation buttons reach: three 32-point buttons 38 apart, from 12 down.
+const NAVIGATION_BOTTOM: f32 = 12.0 + 2.0 * 38.0 + 32.0;
 
 /// The map's Zoom In, Zoom Out and Full Extent buttons, in the top-right corner of `rect`.
 fn navigation(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t: &Tokens) {
