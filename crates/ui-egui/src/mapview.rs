@@ -6525,7 +6525,7 @@ fn say_locked_tile_labels(app: &mut RustGisApp) {
     }
     let names = new.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
     let text = crate::i18n::fmt(
-        "While Lock is on, a flat Web Mercator map draws no labels from these tile layers ({count}): {layers}. Turn Lock off to see them again.",
+        "While Lock is on, a flat Web Mercator map draws no labels from these tile layers ({count}): {layers}. Turn Lock off to see them again, and Pause too if it is on.",
         &[("count", &new.len().to_string()), ("layers", &names)],
     );
     app.session.say(Note::loss(LossCode::DroppedLockedTileLabel, text));
