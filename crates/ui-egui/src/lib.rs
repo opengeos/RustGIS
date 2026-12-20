@@ -1575,9 +1575,9 @@ pub struct UiState {
     pub(crate) shortcut_preferences_retry: bool,
     /// Earliest time to retry a busy checked shortcut save.
     pub(crate) shortcut_preferences_retry_at: Option<web_time::Instant>,
-    /// An explicit Reset All saw a busy lock and still needs to replace any unreadable/newer saved
-    /// shortcuts under the lock before ordinary refusal rules apply again.
-    pub(crate) shortcut_preferences_reset_pending: bool,
+    /// Stored value seen when an explicit Reset All hit a busy lock, scoping pending replacement
+    /// authority strictly to that value so a newer setting written afterward is never overwritten.
+    pub(crate) shortcut_preferences_reset_target: Option<Option<String>>,
     /// Last `shortcut_changes` preference payload this window loaded or persisted, so a concurrent
     /// readable write by another window is not silently overwritten (#5025).
     pub(crate) shortcut_preferences_base: Option<String>,
@@ -1929,7 +1929,7 @@ impl Default for UiState {
             shortcut_preferences_full: false,
             shortcut_preferences_retry: false,
             shortcut_preferences_retry_at: None,
-            shortcut_preferences_reset_pending: false,
+            shortcut_preferences_reset_target: None,
             shortcut_preferences_base: None,
             tab_strip_rect: None,
             pane_rects: [None; 2],
