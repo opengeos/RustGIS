@@ -427,8 +427,9 @@ lists its version in the MCP Registry (**MCP Registry** workflow, from `server.j
 release's MCP bundles, which it waits for; not for pre-releases). Nothing needs doing for that; if
 the listing fails, rerun the failed job, or run
 `gh workflow run mcp-registry.yml -R opengeos/RustGIS --ref main -f version=<version>`, which
-publishes the `server.json` of that release's tag. To try the
-packaging locally:
+publishes the `server.json` of that release's tag. The listing records each bundle's checksum, so
+don't replace a `.mcpb` on a release once it's listed: clients would refuse the new file. Fix it in
+a new release instead. To try the packaging locally:
 
 ```sh
 cargo build --release --locked -p rustgis -p rustgis-cli

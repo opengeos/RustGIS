@@ -63,6 +63,7 @@ mcpb_bundle() {
   sed -e "s/@VERSION@/$version/g" -e "s/@PLATFORM@/$platform/g" -e "s/@EXE@/$exe/g" \
     "$root/packaging/mcpb/manifest.json" > "$m/manifest.json"
   local out="$dist/rustgis-mcp-$version-$os-$arch.mcpb"
+  rm -f "$out"
   if [ "$os" = windows ]; then
     (cd "$m" && 7z a -tzip -bso0 "$out" *)
   else
