@@ -3469,14 +3469,27 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
 /// Runs a built-in tool from outside the Geoprocessing pane (a Needs attention row's Check again),
 /// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
 /// desktop. While another tool runs, its form opens with these values instead, to run from there.
+/// A shell's interface ([`RustGisApp::chrome`]) has no Tools pane: it says so, and why a run
+/// couldn't start, in a notice.
 pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         if app.gp.tool_run.is_some() {
-            let _ = app.run("ui.gp.open", json!({"tool": tool, "values": params}));
+            if app.chrome.is_some() {
+                app.session.notify(tl!("Another tool is running. Try again when it has finished."), true);
+            } else {
+                let _ = app.run("ui.gp.open", json!({"tool": tool, "values": params}));
+            }
             return;
         }
         start_tool_run(app, tool, &params, ctx);
+        if app.chrome.is_some()
+            && let Some((false, messages)) = &app.gp.last
+        {
+            let text = messages.join("\n");
+            app.gp.last = None;
+            app.session.notify(text, true);
+        }
     }
     #[cfg(target_arch = "wasm32")]
     {
