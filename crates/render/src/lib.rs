@@ -2770,7 +2770,7 @@ fn render_pass(
                 std::iter::once(l.id).chain(mask)
             })
             // A drawn tile layer's mask layer too (#2530).
-            .chain(map.tiles.iter().filter(|t| t.draws()).filter_map(|t| {
+            .chain(map.tiles.iter().filter(|t| t.draws() && t.opacity > 0.0).filter_map(|t| {
                 let name = t.mask.as_deref()?;
                 map.layers.iter().find(|m| m.name.eq_ignore_ascii_case(name) && m.geometry_type() == GeometryType::Polygon).map(|m| m.id)
             }))
@@ -6556,48 +6556,59 @@ fn render_frame_attempt(
                 if which.iter().any(|i| mask_of(i).is_some()) || (recording && which.iter().any(blended)) {
                     // A recording's pixels hold nothing of the vectors under them, so a blended
                     // tile layer is drawn alone (over nothing its blend leaves it as it is) and
-                    // placed with its blend; the others go on the pixels, each in its turn. A
-                    // masked one (#2530) is drawn alone too, on the CPU, cut by its mask, as a
-                    // masked layer is.
-                    for i in which.iter().rev() {
-                        let one = std::slice::from_ref(i);
-                        let mask = mask_of(i);
-                        if mask.is_some() || (recording && blended(i)) {
-                            let Some(mut own) = Pixmap::new(w, h) else {
-                                // Drawn uncut, a masked layer would show outside its mask.
-                                if mask.is_some() {
-                                    return None;
-                                }
-                                continue;
-                            };
-                            let mut drawn = tiles::draw(&mut own, map, one, view, tile_place, tile_labels, None);
-                            if let Some(m) = mask {
-                                own.apply_mask(m);
-                                // And its labels whose anchor the mask hides.
-                                drawn.labels.retain(|(l, _)| mask_shows(m, l.x, l.y, 0.0, view.pixels_per_point).0);
-                            }
-                            tile_out.add(drawn);
-                            let blend = map.tiles.get(*i).map_or(tiny_skia::BlendMode::SourceOver, |t| blend_mode(t.blend));
-                            pm.draw_pixmap(
-                                0,
-                                0,
-                                own.as_ref(),
-                                &PixmapPaint { blend_mode: blend, ..PixmapPaint::default() },
-                                Transform::identity(),
-                                None,
-                            );
-                            if gpu {
-                                cpu_dirty = true;
-                            }
-                        } else {
-                            let gpu_one = (gpu && shown).then_some(tiles::Gpu {
+                    // placed with its blend; the others go on the pixels in their turn. A masked
+                    // one (#2530) is drawn alone too, on the CPU, cut by its mask, as a masked
+                    // layer is.
+                    // Bottom first: the layers between them drawn together, as without them, so they
+                    // blend with each other as they did (on the globe, in one mosaic).
+                    let alone = |i: &usize| mask_of(i).is_some() || (recording && blended(i));
+                    let mut run: Vec<usize> = Vec::new();
+                    for next in which.iter().rev().map(Some).chain([None]) {
+                        if next.is_none_or(&alone) && !run.is_empty() {
+                            // Top first, as `tiles::draw` takes them.
+                            run.reverse();
+                            let gpu_run = (gpu && shown).then_some(tiles::Gpu {
                                 cmds: &mut cmds,
                                 dirty: &mut cpu_dirty,
                                 runs: &mut runs,
                                 meshes,
                                 live,
                             });
-                            tile_out.add(tiles::draw(pm.pixels(), map, one, view, tile_place, tile_labels, gpu_one));
+                            tile_out.add(tiles::draw(pm.pixels(), map, &run, view, tile_place, tile_labels, gpu_run));
+                            run.clear();
+                        }
+                        let Some(i) = next else { break };
+                        if !alone(i) {
+                            run.push(*i);
+                            continue;
+                        }
+                        let one = std::slice::from_ref(i);
+                        let mask = mask_of(i);
+                        let Some(mut own) = Pixmap::new(w, h) else {
+                            // Drawn uncut, a masked layer would show outside its mask.
+                            if mask.is_some() {
+                                return None;
+                            }
+                            continue;
+                        };
+                        let mut drawn = tiles::draw(&mut own, map, one, view, tile_place, tile_labels, None);
+                        if let Some(m) = mask {
+                            own.apply_mask(m);
+                            // And its labels whose anchor the mask hides.
+                            drawn.labels.retain(|(l, _)| mask_shows(m, l.x, l.y, 0.0, view.pixels_per_point).0);
+                        }
+                        tile_out.add(drawn);
+                        let blend = map.tiles.get(*i).map_or(tiny_skia::BlendMode::SourceOver, |t| blend_mode(t.blend));
+                        pm.draw_pixmap(
+                            0,
+                            0,
+                            own.as_ref(),
+                            &PixmapPaint { blend_mode: blend, ..PixmapPaint::default() },
+                            Transform::identity(),
+                            None,
+                        );
+                        if gpu {
+                            cpu_dirty = true;
                         }
                     }
                 } else {

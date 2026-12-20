@@ -1796,6 +1796,33 @@ pub(crate) mod tests {
         assert_eq!(at(&mut m), ([220, 20, 20, 255], [220, 20, 20, 255]), "no such polygon layer: whole");
     }
 
+    /// A masked tile layer (#2530) leaves the other tile layers drawn together as without it: on
+    /// the globe, one blended over another (Multiply) keeps its blend in their mosaic.
+    #[test]
+    fn a_masked_tile_layer_leaves_the_others_blending_together() {
+        use rustgis_data::{Dataset, Geometry, GeometryType};
+        serve();
+        let mut m = Map::new("Map");
+        m.graticule = false;
+        m.projection = Projection::Globe;
+        // A mask far from the view, so the masked layer draws nothing there.
+        let mut d = Dataset::new("Far", GeometryType::Polygon, vec![]);
+        let ring = vec![Coord::new(-100.0, 0.0), Coord::new(-90.0, 0.0), Coord::new(-90.0, 10.0), Coord::new(-100.0, 0.0)];
+        d.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        let far = m.add_dataset(d);
+        m.layer_mut(far).unwrap().visible = false;
+        let mut green = TileLayer::new("Green", TileKind::Raster, "https://wmts.test/green/{z}/{x}/{y}.png");
+        green.blend = rustgis_map::effects::Blend::Multiply;
+        m.tiles.push(green);
+        m.tiles.push(TileLayer::new("Red", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png"));
+        let together = pixel(&mut m);
+        assert!(together[0] < 60 && together[1] < 60, "green multiplied with red: {together:?}");
+        let mut masked = TileLayer::new("Masked", TileKind::Raster, "https://tiles.test/red/{z}/{x}/{y}.png");
+        masked.mask = Some("Far".into());
+        m.tiles.insert(0, masked);
+        assert_eq!(pixel(&mut m), together);
+    }
+
     #[test]
     fn draws_raster_tiles_and_styles() {
         serve();

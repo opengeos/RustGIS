@@ -12046,7 +12046,7 @@ fn tiles_follow_removal(s: &mut Session, names: &[String]) {
         "{count} tile layer(s) were masked by the removed layers {names}: their mask is taken off, so they draw whole",
     ];
     if let Some(notice) = removed_notice(keys, count, &named) {
-        s.notify_text(notice, false);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, notice);
     }
 }
 

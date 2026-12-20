@@ -13757,13 +13757,16 @@ fn removing_a_tile_layers_mask_layer_takes_its_mask_off_and_says_so() {
     let said = |s: &mut Session, command: &str, params: Value| {
         let mark = s.notice_mark();
         s.run(command, &params).unwrap();
-        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("tile layer(s)")).collect::<Vec<_>>()
+        s.notices_since(mark).iter().filter(|n| n.text.contains("tile layer(s)")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
     };
-    assert_eq!(said(&mut s, "layer.remove", json!({"layer": "Cities"})), Vec::<String>::new(), "no tile layer masked by it");
+    assert_eq!(said(&mut s, "layer.remove", json!({"layer": "Cities"})), [], "no tile layer masked by it");
     s.run("map.setTiles", &json!({"name": "Drought", "mask": "Countries"})).unwrap();
     assert_eq!(
         said(&mut s, "layer.remove", json!({"layer": "Countries"})),
-        ["1 tile layer(s) were masked by the removed layer 'Countries': their mask is taken off, so they draw whole"]
+        [(
+            "1 tile layer(s) were masked by the removed layer 'Countries': their mask is taken off, so they draw whole".to_string(),
+            Some(rustgis_data::loss::LossCode::DroppedMask)
+        )]
     );
     assert_eq!(s.map().tiles[0].mask, None);
     assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
