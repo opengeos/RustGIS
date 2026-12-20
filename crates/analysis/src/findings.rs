@@ -96,10 +96,14 @@ pub struct GeometryFindings {
     pub of: usize,
     /// The features with problems, in the order they were checked.
     pub flagged: Vec<Flagged>,
-    /// The ids of the features it checked, sorted, when it checked only some (`checked < of`):
-    /// what a later partial check of the same layer leaves of this one is what it didn't cover.
-    /// `None` when it checked them all.
+    /// The rows it checked, sorted, when it checked only some (`checked < of`): what a later
+    /// partial check of the same layer leaves of this one is what it didn't cover, while the two
+    /// read the same rows (feature ids needn't be unique, so rows, not ids). `None` when it
+    /// checked them all.
     pub covered: Option<Vec<u64>>,
+    /// The run was told to read every feature its input's definition query keeps, whatever is
+    /// selected (`selectedOnly: false`).
+    pub ignored_selection: bool,
     /// The layer it ran on, as it was then: set by whoever gave the run its inputs.
     pub layer: Option<LayerStamp>,
 }
@@ -136,23 +140,40 @@ impl GeometryFindings {
         std::mem::size_of::<Self>()
             + self.input.capacity()
             + self.flagged.capacity() * std::mem::size_of::<Flagged>()
-            + self.covered.as_ref().map_or(0, |ids| ids.capacity() * std::mem::size_of::<u64>())
+            + self.covered.as_ref().map_or(0, |rows| rows.capacity() * std::mem::size_of::<u64>())
     }
 }
 
-/// The most vertices a flagged feature may have for [`describe`] to be asked of it when it is
-/// listed. Listing runs on the window's thread, and describing checks the geometry again: a ring
+/// The most work ([`describing_cost`]: vertices, and one for each ring and part) a flagged feature
+/// may cost for [`describe`] to be asked of it when it is listed. Listing runs on the window's thread, and describing checks the geometry again: a ring
 /// of 2,000 vertices that crosses itself took 0.8 ms (a page of 20, 16 ms: a whole frame), so the
 /// cap is 500, a page of them a few milliseconds. Most parcels and blocks are far below it. Larger
 /// features (a coastline, a county boundary, up to 50 million units of work each) are listed with
 /// their problems' names from the codes kept instead.
 pub const DESCRIBED_VERTICES: usize = 500;
 
+/// The most work ([`describing_cost`]) one request describes over all the features it lists
+/// ([`describe`]): a request may list up to 500 features, and each described one is checked again
+/// on the window's thread. Past it, a feature is listed with its problems' names, as a large one is.
+pub const DESCRIBED_PER_PAGE: usize = 25_000;
+
+/// What describing a geometry costs, for [`DESCRIBED_VERTICES`] and [`DESCRIBED_PER_PAGE`]: its
+/// vertices, and one for each ring and part, so a polygon of many empty holes isn't free.
+pub fn describing_cost(geometry: &Geometry) -> usize {
+    let structure = match geometry {
+        Geometry::Point(_) => 0,
+        Geometry::MultiPoint(points) => points.len(),
+        Geometry::Line(parts) => parts.len(),
+        Geometry::Polygon(polys) => polys.iter().fold(polys.len(), |n, rings| n.saturating_add(rings.len())),
+    };
+    geometry.coord_count().saturating_add(structure)
+}
+
 /// Whether a listed feature's problems are described ([`describe`]): not one too complex to
-/// check fully, which costs the check's whole work limit by definition, nor one past
-/// [`DESCRIBED_VERTICES`].
+/// check fully, which costs the check's whole work limit by definition, nor one costing more than
+/// [`DESCRIBED_VERTICES`] ([`describing_cost`]).
 pub fn describable(geometry: Option<&Geometry>, problems: Problems) -> bool {
-    !problems.contains(Code::TooComplex) && geometry.is_none_or(|g| g.coord_count() <= DESCRIBED_VERTICES)
+    !problems.contains(Code::TooComplex) && geometry.is_none_or(|g| describing_cost(g) <= DESCRIBED_VERTICES)
 }
 
 /// What is wrong with a geometry, described as Check Geometry's `detail` field says it: made again

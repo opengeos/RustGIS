@@ -233,6 +233,12 @@ pub trait Inputs {
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// The rows of a layer a tool told to read every feature whatever is selected reads (Check
+    /// Geometry's `selectedOnly: false`): those its definition query keeps. Empty means every row,
+    /// as where there is no definition query.
+    fn query_rows(&self, _layer: &str) -> &[usize] {
+        &[]
+    }
     /// A layer read a piece at a time rather than whole, for a tool that keeps none of its
     /// features once it is done with them (Clip's input): each piece in turn, every row of it, in
     /// the layer's order and the system the run works in, to `visit`; [`Inputs::dataset`] then

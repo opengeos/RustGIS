@@ -1574,7 +1574,7 @@ impl MapInputs<'_> {
         let Some(findings) = result.findings.as_deref_mut() else { return };
         let layer = self.snap.map.layer_by_name(&findings.input).filter(|layer| !layer.is_raster());
         let converted = layer.is_some_and(|layer| !layer.is_streamed() && self.loaded.contains_key(&findings.input.to_ascii_lowercase()));
-        crate::attention::geometry::stamp(findings, layer, converted);
+        crate::attention::geometry::stamp(findings, layer, converted, self.snap.env.extent.is_some());
     }
 
     /// What reading the inputs said, as messages and losses, what the layer read a piece at a
@@ -1924,11 +1924,18 @@ fn gather_inputs(snap: &Snapshot<'_>, spec: Option<&rustgis_analysis::ToolSpec>,
     Ok(Gathered { stale_area, full, messages, losses, left_out_whole, work, unread, pieced, engineering })
 }
 
-/// Check Geometry with `"selectedOnly": false` (Needs attention's Check again): its input's
-/// selection set aside in the run's copy of the map, so the run reads every feature the layer's
-/// definition query keeps, as with nothing selected. The layer's own selection stays as it is.
+/// A tool given `"selectedOnly": false` (Check Geometry's, as Needs attention's Check again runs
+/// it): its input's selection set aside in the run's copy of the map, so the rows the run gives it
+/// ([`Inputs::query_rows`](rustgis_analysis::Inputs::query_rows)) are those the layer's definition
+/// query keeps, never the selection's, which the engine reads into one list with the query. The
+/// tool reads `selectedOnly` itself. The value is read as the tool reads it (`"false"` is false);
+/// one that isn't true or false leaves the selection, and the tool refuses it. The layer's own
+/// selection stays as it is.
 fn without_selection<'a>(mut snap: Snapshot<'a>, spec: Option<&rustgis_analysis::ToolSpec>, params: &Value) -> Snapshot<'a> {
-    let whole = spec.is_some_and(|t| t.id == "checkGeometry") && params.get("selectedOnly").and_then(Value::as_bool) == Some(false);
+    let takes = |t: &&rustgis_analysis::ToolSpec| t.params.iter().any(|p| p.name == "selectedOnly");
+    let whole =
+        spec.filter(takes).and_then(|t| rustgis_analysis::resolve_params(t, params).ok()).and_then(|p| p.get("selectedOnly")?.as_bool())
+            == Some(false);
     let Some(name) = params.get("input").and_then(Value::as_str).filter(|_| whole) else { return snap };
     let Some(id) = snap.map.layer_by_name(name).filter(|l| !l.selection.is_empty()).map(|l| l.id) else { return snap };
     if let Some(layer) = snap.map.to_mut().layer_mut(id) {
@@ -3916,6 +3923,13 @@ impl Inputs for MapInputs<'_> {
         // above. An extent containing none is refused before the run by `env_inputs`.
         self.rows.get(&l.name.to_ascii_lowercase()).map(Vec::as_slice).unwrap_or(&l.selection)
     }
+    /// The rows the run read for the layer, never its selection: a run given `selectedOnly: false`
+    /// had the selection set aside before its rows were read ([`without_selection`]), so these are
+    /// what the definition query (and an environment extent) keeps.
+    fn query_rows(&self, layer: &str) -> &[usize] {
+        let Some(l) = self.snap.map.layer_by_name(layer) else { return &[] };
+        self.rows.get(&l.name.to_ascii_lowercase()).map_or(&[], Vec::as_slice)
+    }
     fn projection_name(&self) -> Option<String> {
         self.flat().map(|(name, _, _)| name.clone())
     }
@@ -5884,7 +5898,7 @@ fn apply_with(
         }
     };
     if let Some(findings) = findings {
-        s.geometry_checks.land(findings, &s.project);
+        s.geometry_checks.land(findings, &s.project, s.opened);
     }
     let messages: ToolMessages = result
         .messages

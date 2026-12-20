@@ -49,7 +49,9 @@ struct ListedPage {
     generation: u64,
     offset: usize,
     replacement: u64,
-    geometry: std::sync::Weak<()>,
+    /// The layer's rows as listed: any change to a row, its id or its geometry gives them another
+    /// identity (saving to a database gives new features their ids without touching geometry).
+    rows: std::sync::Weak<rustgis_engine::data::Table>,
     page: attention::geometry::FeaturePage,
 }
 
@@ -326,17 +328,30 @@ fn geometry_row(
         Some((checked, of)) => {
             let (checked, of) = (thousands(checked), thousands(of));
             let args = [("count", count.as_str()), ("checked", checked.as_str()), ("of", of.as_str())];
-            match row.scope() {
-                Scope::Selection => fmt(
+            // The same words as the engine's cause (`GeometryAttention::cause`), for scripts.
+            let one = row.count() == 1;
+            match (row.scope(), one) {
+                (Scope::Selection, false) => fmt(
                     "Checked only the {checked} selected of its {of} features: {count} have invalid geometry. The rest weren't checked.",
                     &args,
                 ),
-                Scope::Query => fmt(
+                (Scope::Selection, true) => fmt(
+                    "Checked only the {checked} selected of its {of} features: 1 has invalid geometry. The rest weren't checked.",
+                    &args,
+                ),
+                (Scope::Query, false) => fmt(
                     "Checked only the {checked} of its {of} features its definition query keeps: {count} have invalid geometry. The rest weren't checked.",
                     &args,
                 ),
-                Scope::Several => {
+                (Scope::Query, true) => fmt(
+                    "Checked only the {checked} of its {of} features its definition query keeps: 1 has invalid geometry. The rest weren't checked.",
+                    &args,
+                ),
+                (Scope::Several, false) => {
                     fmt("Checked only {checked} of its {of} features: {count} have invalid geometry. The rest weren't checked.", &args)
+                }
+                (Scope::Several, true) => {
+                    fmt("Checked only {checked} of its {of} features: 1 has invalid geometry. The rest weren't checked.", &args)
                 }
             }
         }
@@ -378,16 +393,16 @@ fn geometry_row(
     let open = state.geometry_open.contains(&instance);
     let shown = egui::CollapsingHeader::new(header).id_salt("features").open(Some(open)).show(ui, |ui| {
         let offset = state.geometry_offset.get(&instance).copied().unwrap_or(0).min(row.count().saturating_sub(1));
-        let (replacement, geometry) = (row.layer.replacement_revision(), row.layer.dataset.features.geometry_key());
+        let (replacement, rows) = (row.layer.replacement_revision(), row.layer.dataset.features.allocation_key());
         let fresh = state.geometry_pages.get(&instance).is_some_and(|listed| {
             listed.generation == row.generation()
                 && listed.offset == offset
                 && listed.replacement == replacement
-                && listed.geometry.ptr_eq(&geometry)
+                && listed.rows.ptr_eq(&rows)
         });
         if !fresh {
             let page = row.features(offset, GEOMETRY_PAGE);
-            state.geometry_pages.insert(instance, ListedPage { generation: row.generation(), offset, replacement, geometry, page });
+            state.geometry_pages.insert(instance, ListedPage { generation: row.generation(), offset, replacement, rows, page });
         }
         let Some(listed) = state.geometry_pages.get(&instance) else { return };
         // A problem's name is said by its row only when the features have more than one kind.
@@ -477,14 +492,15 @@ fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geomet
     let words: Vec<&str> = feature.flagged.problems.words().map(crate::i18n::t).collect();
     match &feature.detail {
         Some(detail) => add(RichText::new(format!(" · {}", crate::i18n::shaped(detail)))),
-        // As checked but not described (too large to check again here): its problems' names.
+        // As checked but not described (too large to check again here, or past the page's
+        // budget): its problems' names.
         None if kinds || feature.now == Now::AsChecked => add(RichText::new(format!(" · {}", words.join("; ")))),
         None => {}
     }
     let now = match feature.now {
         Now::AsChecked => None,
-        Now::Changed => Some(tl!("changed since the check")),
-        Now::NotFound => Some(tl!("no longer in the layer")),
+        Now::Changed => Some(tl!("changed since the check: Check again lists it anew")),
+        Now::NotFound => Some(tl!("moved or gone since the check: Check again lists it anew")),
     };
     if let Some(now) = now {
         add(RichText::new(format!(" · {now}")).italics().color(t.text_dim));
@@ -494,7 +510,7 @@ fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geomet
 
 /// Adds a layer "Parcels" of `n` polygons whose rings cross themselves and one valid square, and
 /// runs Check Geometry on it, for tests of geometry rows. Its live identity.
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 pub(crate) fn flag_invalid_parcels(app: &mut RustGisApp, n: usize) -> u64 {
     use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
     use rustgis_engine::geom::Coord;

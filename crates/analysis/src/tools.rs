@@ -117,7 +117,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Bool,
                 required: false,
                 default: "true",
-                help: "Check only the selected features when the layer has a selection. Off: every feature its definition query keeps, whatever is selected.",
+                help: "Check only the selected features when the layer has a selection. Off: every feature its definition query keeps, whatever is selected (a processing extent still applies).",
             },
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],

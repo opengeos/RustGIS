@@ -27,8 +27,8 @@ impl Fingerprint {
     pub const VERSION: u8 = 1;
 
     /// A geometry's fingerprint ([`crate::wkb::fingerprint`]).
-    pub fn of_geometry(geometry: Option<&crate::Geometry>, scratch: &mut Vec<u8>) -> Self {
-        Self(crate::wkb::fingerprint(geometry, scratch))
+    pub fn of_geometry(geometry: Option<&crate::Geometry>) -> Self {
+        Self(crate::wkb::fingerprint(geometry))
     }
 }
 
@@ -71,13 +71,12 @@ mod tests {
     /// Equal shapes hash alike whatever zero or NaN they were written with; another shape doesn't.
     #[test]
     fn fingerprints_follow_the_shape_not_its_zeros_or_nans() {
-        let mut scratch = Vec::new();
-        let mut of = |x: f64, y: f64| Fingerprint::of_geometry(Some(&Geometry::Point(Coord::new(x, y))), &mut scratch);
+        let of = |x: f64, y: f64| Fingerprint::of_geometry(Some(&Geometry::Point(Coord::new(x, y))));
         assert_eq!(of(0.0, 1.0), of(-0.0, 1.0));
         assert_eq!(of(f64::NAN, 1.0), of(-f64::NAN, 1.0));
         assert_ne!(of(0.0, 1.0), of(1.0, 0.0));
-        let none = Fingerprint::of_geometry(None, &mut scratch);
-        assert_ne!(none, Fingerprint::of_geometry(Some(&Geometry::Point(Coord::new(0.0, 0.0))), &mut scratch));
+        let none = Fingerprint::of_geometry(None);
+        assert_ne!(none, Fingerprint::of_geometry(Some(&Geometry::Point(Coord::new(0.0, 0.0)))));
     }
 
     #[test]

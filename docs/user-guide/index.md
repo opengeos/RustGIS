@@ -179,19 +179,27 @@ results for them or leave them out.
 Geometry again to confirm they're fixed.
 
 The row appears when you run **Check Geometry** on a layer, never on its own: one row for the
-layer, with how many features it flagged and of what kinds. **Select flagged** selects them,
-**Repair Geometry** runs that tool on the layer, and **Check again** runs the check again on
-the whole layer, whatever is selected.
+layer, with how many features it flagged and of what kinds. **Select flagged** selects them.
+**Repair Geometry…** opens that tool's form with the layer filled in: choose its settings and run
+it there. It writes a new layer and leaves the flagged one as it is, so run Check Geometry on the
+repaired layer, or edit the original features and then use **Check again**. **Check again** runs
+the check on the layer whatever is selected; its definition query and the processing extent, if
+set, still limit which features it reads.
 **Show features** lists them a page at a time, each with what is wrong in plain words and
-**Zoom to** and **Select** for that feature. When the check ran on a selection, the row says how
-many of the layer's features it covered; the others weren't checked. A later check of only some
-features updates the row for those features alone: the others keep what the earlier check found.
-A very large feature (more than 500 vertices) is listed with the names of its problems rather
-than a description of where they are. An edit to the layer's
-shapes after the check marks the row **Needs rechecking**: run Check Geometry again to update
-it (Undo of the edit makes it current again). Check results last for the session: after the
-project is opened again, nothing is listed until the check runs again. Scripts and agents list
-the features with `attention.features`.
+**Zoom to** and **Select** for that feature. When the check read only some of the layer's
+features (a selection, its definition query or the processing extent), the row says how many it
+covered; the others weren't checked. A later check of only some features updates the row for
+those features alone: the others keep what the earlier check found. After an edit to the layer's
+shapes, such a check removes nothing the earlier one found, as features may have moved; check the
+whole layer to clear them.
+A very large feature (more than about 500 vertices) is listed with the names of its problems
+rather than a description of where they are. An edit to the layer's shapes after the check marks
+the row **Needs rechecking**: run Check Geometry again to update it. Undo of the edit makes it
+current again, unless a check of only some features ran in between. A listed feature whose shape
+changed, or that moved or was deleted, since the check says so and offers no **Zoom to** or
+**Select**: Check again lists it anew. Check results last for the session: after the project is
+opened again, nothing is listed until the check runs again. Scripts and agents list the features
+with `attention.features`.
 
 #### History
 
