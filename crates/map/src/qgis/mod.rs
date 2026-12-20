@@ -805,7 +805,7 @@ impl Style {
             return;
         }
         if layer.geometry_type() != rustgis_data::GeometryType::Point {
-            report.skipped(name, "its heat map renderer, which draws only points");
+            report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
             return;
         }
         // The system its rows are held in, as for an extrusion's height.
@@ -1017,7 +1017,9 @@ impl Style {
                 );
             } else if let Some((f, i)) = x.field.as_deref().and_then(|f| Some((f, layer.dataset.field_index(f)?))) {
                 let rows = layer.dataset.features.len();
+                // (A feature without a geometry draws nothing, so it isn't counted.)
                 let level = (0..rows)
+                    .filter(|&r| layer.dataset.features.geometry(r).is_some())
                     .filter(|&r| match layer.dataset.value(r, i).as_f64().filter(|v| v.is_finite()) {
                         Some(v) => v <= 0.0,
                         None => !fallback,

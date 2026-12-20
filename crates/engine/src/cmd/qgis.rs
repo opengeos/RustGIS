@@ -589,7 +589,12 @@ fn add_layer(
         layer.style.not_heated(&layer.name, report);
         // A layer drawn as tiles takes no heat map: said, as its notes on one are taken back.
         if tile.is_some() && layer.style.heat.is_some() {
-            report.skipped(&layer.name, "its heat map renderer: the layer is drawn as tiles, which take none");
+            report.lost(
+                &layer.name,
+                NoteKind::Skipped,
+                LossCode::ApproximatedQgisImport,
+                "its heat map renderer: the layer is drawn as tiles, which take none",
+            );
         }
     } else {
         heat_hides_diagram(s, s.active_layer, &layer.name, report);
@@ -3791,9 +3796,14 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
                 );
             }
             if style.heat.is_some() {
-                report.skipped(name, "its heat map renderer, which draws only points");
+                report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
             } else if let Some(what) = style.grouping_renderer() {
-                report.skipped(name, format!("its {what} renderer, which groups only points"));
+                report.lost(
+                    name,
+                    NoteKind::Skipped,
+                    LossCode::ApproximatedQgisImport,
+                    format!("its {what} renderer, which groups only points"),
+                );
             } else if style.raster.is_none() && style.renderer.is_some() {
                 report.skipped(
                     name,
