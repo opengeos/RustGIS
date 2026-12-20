@@ -1427,6 +1427,8 @@ pub struct Session {
     undo_memory: undo_memory::Budget,
     /// Whole reads of layers read in place, kept for the tools that follow ([`cmd::kept_read`]).
     pub(crate) kept_read: cmd::kept_read::KeptRead,
+    /// What the latest Check Geometry of each layer found this session ([`attention::geometry`]).
+    pub geometry_checks: attention::geometry::GeometryChecks,
     /// History set aside for edits running in the background, and the project's state then
     /// ([`Session::remember_room`]).
     rooms: Vec<(undo_memory::AsideSlot, (u64, usize), usize, String)>,
@@ -1438,6 +1440,10 @@ pub struct Session {
     /// the command fails ([`PutAside`]); and how deep commands run within commands now.
     put_aside: Option<Box<PutAside>>,
     pub(crate) depth: u32,
+    /// The maps there when the outermost mutating transaction started, or when it replaced the
+    /// project: only one of them follows the first layer's coordinate system, not one a step inside
+    /// the transaction made ([`cmd::project::first_layer_watch`]).
+    pub(crate) first_layer_maps: Option<std::collections::HashSet<u64>>,
     /// Only the command's registered id, never its parameters. Nested commands restore this.
     pub(crate) diagnostic_source: Option<&'static str>,
     /// The top-level command running, as the messages it says remember it, and how many have run.
@@ -1485,6 +1491,10 @@ pub struct Session {
     /// A smaller limit than [`cmd::exports::MAX_DOWNLOAD_BYTES`] for a test to reach.
     #[cfg(test)]
     pub(crate) download_cap: Option<usize>,
+    /// Exercises the web app's GeoLibre runs left to the app by plugin commands
+    /// ([`cmd::plugins::geolibre_runs`]) in native engine tests.
+    #[cfg(test)]
+    pub(crate) geolibre_runs_left: bool,
     /// Asynchronous runs started and not yet complete: (id, job, resolved params, start time).
     #[cfg(feature = "geolibre")]
     pub(crate) started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
@@ -1565,6 +1575,12 @@ pub struct Session {
     /// The data cube summaries the plugin call running now left to read off the frame (#3183),
     /// until the call is kept to run again.
     pub(crate) call_summaries: Vec<cmd::plugins::summary::Left>,
+    /// The GeoLibre runs the plugin call running now left to the app in the web app (#3890), by
+    /// request number, with their tools' names, until the call is kept to run again.
+    pub(crate) call_geolibre_runs: Vec<(u64, cmd::gp::ExternalRun, String)>,
+    /// The map, layers and tables that existed when the plugin call running now started, so a
+    /// deferred GeoLibre run refuses inputs created in the same call before staging.
+    pub(crate) call_geolibre_baseline: Option<cmd::plugins::geolibre_runs::CallBaseline>,
     /// While a plugin command runs again for its downloads: what each one asked for, and what
     /// adding it answered, for its `layer.addUrl` to answer once.
     pub(crate) rerun_landed: Vec<(serde_json::Value, CmdResult, cmd::plugins::fetch::Added)>,
@@ -2105,11 +2121,13 @@ impl Session {
             redo: Vec::new(),
             undo_memory: undo_memory::Budget::default(),
             kept_read: cmd::kept_read::KeptRead::default(),
+            geometry_checks: attention::geometry::GeometryChecks::default(),
             rooms: Vec::new(),
             merge: None,
             merged: None,
             put_aside: None,
             depth: 0,
+            first_layer_maps: None,
             diagnostic_source: None,
             run: None,
             runs: 0,
@@ -2155,6 +2173,8 @@ impl Session {
             queue_gp_files: false,
             #[cfg(test)]
             download_cap: None,
+            #[cfg(test)]
+            geolibre_runs_left: false,
             request_only: false,
             attempt: Default::default(),
             shared_steps: StepTally::default(),
@@ -2169,6 +2189,8 @@ impl Session {
             last_url_requests: None,
             call_requests: None,
             call_summaries: Vec::new(),
+            call_geolibre_runs: Vec::new(),
+            call_geolibre_baseline: None,
             rerun_landed: Vec::new(),
             rerun_told: Vec::new(),
             rerun_said: Vec::new(),
@@ -2742,6 +2764,8 @@ impl Session {
             }
             // Reads kept of layers since removed, replaced or loaded go before what is held is counted.
             self.kept_read.retain_layers(&self.project);
+            // Check results are of the project they were made in: another one opened lets them go.
+            self.geometry_checks.follow(self.opened);
             // What the session holds now, for the limits that plan for what is left (#2431).
             self.undo_memory.publish(&self.project, &self.undo, &self.redo, self.state);
             // Then the reads kept that would lower what the next job plans for, against what is held now.
@@ -3460,6 +3484,20 @@ impl Session {
         // The layer chosen before the command comes back with the project when it fails.
         let open_layer = self.active_layer;
         let files = mutates.then(|| self.project_files());
+        // The outermost mutating transaction records the maps present when it started so maps made
+        // inside it (by an import, script or plugin) keep their projection when a later step sets
+        // the project's coordinate system; nested mutating guards save it in case they roll back a
+        // project replacement.
+        let outer_first_layer_maps = if mutates {
+            if self.depth == 0 {
+                self.first_layer_maps = Some(crate::cmd::project::map_ids(&self.project));
+                None
+            } else {
+                self.first_layer_maps.clone()
+            }
+        } else {
+            None
+        };
         self.depth += 1;
         self.restorable += u32::from(mutates);
         // Edit counts roll back with the project when a command fails part way.
@@ -3489,6 +3527,9 @@ impl Session {
         });
         self.shared_steps = outer_steps;
         self.depth = self.depth.saturating_sub(1);
+        if self.depth == 0 {
+            self.first_layer_maps = None;
+        }
         let said_now = std::mem::replace(&mut self.reliefs_said_now, outer_said);
         if self.depth > 0 {
             self.reliefs_said_now.extend(said_now.iter().copied());
@@ -3600,6 +3641,9 @@ impl Session {
                 // What a project opened meanwhile left to land goes with it.
                 self.forget_open_reads_after(opened);
                 self.opened = opened;
+                if self.depth > 0 {
+                    self.first_layer_maps = outer_first_layer_maps;
+                }
                 self.constructions = construction_snapshot;
                 self.sync_policy_generation();
                 self.state = state;
@@ -3669,6 +3713,8 @@ impl Session {
             self.restore_url_request_checkpoint(requests);
             // The summaries it started stop: those before it are kept, and nothing waits for the others.
             let stopped = self.url_waits.stop_summaries_beside(&mut retry_state.1);
+            // So do the GeoLibre runs it left to the app: their staged files go.
+            self.drop_geolibre_runs_beside(&retry_state.1);
             (self.plugin_retries, self.url_waits) = retry_state;
             // Those asked for directly answered pending: their status rows go, and this says why.
             match stopped {
@@ -4092,14 +4138,31 @@ impl Session {
         let mut still_draws = false;
         // What the reads of a project's open observed as they landed, for its log entry.
         let mut landed_inputs = Vec::new();
+        // Rasters whose file is read as the other kind than their map's (#1971).
+        let mut misplaced = Vec::new();
         for m in &mut self.project.maps {
+            let drawing = m.projection == rustgis_map::Projection::Engineering;
             for l in &mut m.layers {
                 let Some(rl) = &mut l.raster else { continue };
                 rl.poll_preview_hold();
+                // A read of the project's open that landed goes in its log, its pixels kept or not.
                 if let Some((read_id, landed)) = rl.take_landed_inputs()
                     && let Some(path) = rl.path.clone()
                 {
                     landed_inputs.push(project_log::LandedOpenInput::new(self.opened, read_id, path, landed));
+                }
+                // A file read again, however it landed (a project opened, a map imported, a read in
+                // the background, a reload), that is a local engineering drawing on a map with a
+                // place on the globe, or the other way round, isn't shown there: said, and left out
+                // of the map until it is added to one of its own. The project keeps it as saved.
+                if let Some(why) = cmd::navigate::raster_kind_refused(drawing, &l.name, rl) {
+                    rl.error = Some(why.clone());
+                    rl.kind_refused = true;
+                    // Said here, with its code, not again as a read that failed.
+                    let _ = rl.error_unsaid();
+                    rl.data = None;
+                    misplaced.push((l.name.clone(), why));
+                    continue;
                 }
                 if let Some(e) = rl.error_unsaid() {
                     whole_failed |= !rl.reads_in_place();
@@ -4125,6 +4188,23 @@ impl Session {
                 if let Some(what) = in_place.then(|| in_place_overview(&d, tiled)).flatten() {
                     held.push((l.name.clone(), what));
                 }
+            }
+        }
+        match &misplaced[..] {
+            [] => {}
+            [(_, one)] => {
+                self.say(rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedUnreadableLayer, one.clone()));
+            }
+            many => {
+                let names: Vec<String> = many.iter().map(|(n, _)| n.clone()).collect();
+                self.say(rustgis_data::loss::Note::loss(
+                    rustgis_data::loss::LossCode::DroppedUnreadableLayer,
+                    format!(
+                        "{} raster layers aren't shown because their files are the other kind than their map's: {}: add each to a map of its own",
+                        many.len(),
+                        names_said(&names)
+                    ),
+                ));
             }
         }
         // A cloud-optimised GeoTIFF drawn as a tile layer (a dated series, a data cube's file,

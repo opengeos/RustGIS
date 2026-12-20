@@ -24,12 +24,12 @@ pub fn commands() -> Vec<C> {
         C::new("project.importQgis", "Import QGIS Project", "Project › Import", import_project).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files).with(crate::policy::Effect::Network))
             .read_ahead("Import QGIS Project", true, prepare_import)
             .params(
-            r#"{"path"?: "*.qgs|*.qgz", "text"?: "a .qgs file's text", "data"?: "a .qgs or .qgz file, base64", "dir"?: "the folder its relative paths start from (default: the file's)"} → the map, the layers added, the print layouts added (`layouts`, when any) and notes on what wasn't carried over"#,
+            r#"{"path"?: "*.qgs|*.qgz", "text"?: "a .qgs file's text", "data"?: "a .qgs or .qgz file, base64", "dir"?: "the folder its relative paths start from (default: the file's)"} → the map, the layers added, the print layouts added (`layouts`, when any) and notes on what wasn't carried over; for Assistant, MCP and plugin calls, marker pictures named by file aren't read"#,
         ),
         C::new("style.importQgis", "Import QGIS Style", "Style › Styles", import_style).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_layer)
             .read_ahead("Import QGIS Style", false, |s, p, _| Ok(style_ahead(s, p).into()))
             .params(
-            r#"{"layer"?, "path"?: "*.qml", "text"?: "a .qml file's text", "data"?: "a .qml file, base64"} → notes on what wasn't carried over"#,
+            r#"{"layer"?, "path"?: "*.qml", "text"?: "a .qml file's text", "data"?: "a .qml file, base64"} → notes on what wasn't carried over; for Assistant, MCP and plugin calls, only marker pictures embedded in the style are read"#,
         ),
         C::new("style.exportQgis", "Export QGIS Style", "Style › Styles", export_style).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).when(need_layer)
             .view()
@@ -77,12 +77,18 @@ struct Parsed {
 }
 
 /// Reads and parses the project `p` names: one read of its file (at most [`MAX_FILE`] bytes, a
-/// `.qgz` unzipped) and one parse of its XML (within [`MAX_XML`]), its markers' images read.
-fn parse(p: &Value) -> Result<Parsed, String> {
+/// `.qgz` unzipped) and one parse of its XML (within [`MAX_XML`]), its markers' images read; only
+/// images embedded in their styles when `embedded_only`, with named files noted as not read.
+fn parse(p: &Value, embedded_only: bool) -> Result<Parsed, String> {
     let text = qgis_text(p)?;
     let dir = project_dir(p);
     let mut report = Report::default();
-    let project = qgis::read_project(&text, dir.as_deref().unwrap_or_default(), &mut marker_images(), &mut report)?;
+    let project = qgis::read_project(
+        &text,
+        dir.as_deref().unwrap_or_default(),
+        &mut marker_images(embedded_only.then_some(qgis::IMAGE_NOT_LISTED)),
+        &mut report,
+    )?;
     Ok(Parsed { project, report })
 }
 
@@ -101,13 +107,19 @@ fn file_dir(p: &Value) -> Option<String> {
 const MARKER_READ_BYTES: usize = if cfg!(test) { 1 << 10 } else { rustgis_map::symbology::MAX_PICTURES_BYTES };
 
 /// The importer's reader of raster image and SVG markers' images ([`qgis::ReadImage`]): [`marker_image`]
-/// within [`MARKER_READ_BYTES`] for the import. On the import's thread, as the rest of it is
+/// within [`MARKER_READ_BYTES`] for the import. With `embedded_only`, a picture named by file is
+/// not read and gives that reason. On the import's thread, as the rest of it is
 /// (`import_project` says why; `import_style` reads on a thread of its own in the desktop app,
 /// [`style_ahead`]): each read is one file of at most 1.5 MiB, only a regular file is opened (a
 /// pipe or a device would wait for a writer), and the bound caps them all. Each looks at Cancel.
-fn marker_images() -> impl FnMut(&str, Option<&qgis::SvgColours>) -> Result<(String, f32, bool), (&'static str, bool)> {
+fn marker_images(
+    embedded_only: Option<&'static str>,
+) -> impl FnMut(&str, Option<&qgis::SvgColours>) -> Result<(String, f32, bool), (&'static str, bool)> {
     let mut read = 0;
     move |source, colours| {
+        if let Some(reason) = embedded_only.filter(|_| !source.starts_with("base64:")) {
+            return Err((reason, false));
+        }
         // Under a Cancel (a style read on a thread of its own, a project imported by a script or model)
         // a Cancel stops the images here; the import notes each as skipped, so its caller looks at
         // Cancel again once the parse is done and gives the cancelled error. With none, nothing is asked.
@@ -202,7 +214,9 @@ fn read_file(path: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Imports a QGIS project as a new map. It adds layers one after another, each through the command
-/// that adds its kind, and later layers, groups and relations read those added before. In the
+/// that adds its kind, and later layers, groups and relations read those added before. For every
+/// caller but the user's own, only marker pictures embedded in its styles are read
+/// ([`style_pictures_embedded_only`]). In the
 /// desktop app its file is first read and parsed on a thread of its own, with Cancel ([`scan`]),
 /// the logins its services need are opened, and it then runs on a copy of the session, on a
 /// thread of its own, with progress (layers done of the project's) and Cancel ([`import_ahead`]),
@@ -235,9 +249,10 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     let parsed: Option<Parsed> = None;
     // On the copy, its layouts keep their names: they are numbered where they land.
     let on_copy = parsed.is_some();
+    let embedded_only = style_pictures_embedded_only(s);
     let Parsed { mut project, mut report } = match parsed {
         Some(parsed) => parsed,
-        None => parse(p)?,
+        None => parse(p, embedded_only)?,
     };
     // A script or model runs this under its Cancel: one that came during the images was noted as a
     // skipped image, and no layer is added for a cancelled run.
@@ -580,6 +595,9 @@ fn add_layer(
     // (not a raster, tiles, a layer left out or one lying flat). Tiles leave the active layer as
     // it was, perhaps a layer raised before: only one this added counts.
     let this = matches!(added, Ok(Some(_))) && s.active_layer != before;
+    if !(this && feature_layer(s, s.active_layer)) {
+        layer.style.not_pictured(&layer.name, report);
+    }
     if !(this && raised(s, s.active_layer)) {
         let features = this && feature_layer(s, s.active_layer);
         layer.style.left_flat(&layer.name, features, report);
@@ -1301,6 +1319,7 @@ fn add_annotations(
     report: &mut Report,
 ) -> Result<(String, Drawn), String> {
     let name = layer.name.as_str();
+    layer.style.not_pictured(name, report);
     let crs = match layer.crs.as_deref() {
         Some(c) => Some(c),
         // Its own system can't be read: the annotations aren't placed in the project's, and the
@@ -3119,21 +3138,14 @@ fn notify_report(s: &mut Session, report: &Report) {
 type StyleRead = Result<(qgis::Style, Report), String>;
 
 /// Reads and parses the style file `p` names (or gives) for the layer called `layer`: its raster
-/// and SVG image markers' relative files start from the style file's folder.
-fn read_style_file(p: &Value, layer: &str) -> StyleRead {
-    read_style_file_with(p, layer, false)
-}
-
-/// [`read_style_file`], reading only the images embedded in the style when `embedded_only`; one it
-/// names by its file is noted, not read ([`NOT_LISTED`]).
+/// and SVG image markers' relative files start from the style file's folder. Only images embedded
+/// in the style are read when `embedded_only`; one it names by file is noted, not read
+/// ([`qgis::IMAGE_NOT_LISTED`]).
 fn read_style_file_with(p: &Value, layer: &str, embedded_only: bool) -> StyleRead {
     let text = qgis_text(p)?;
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
     let mut report = Report::default();
-    let mut images = marker_images();
-    let mut read = |source: &str, colours: Option<&qgis::SvgColours>| {
-        if embedded_only && !source.starts_with("base64:") { Err((NOT_LISTED, false)) } else { images(source, colours) }
-    };
+    let mut read = marker_images(embedded_only.then_some(qgis::IMAGE_NOT_LISTED));
     let style = qgis::read_style(&text, layer, &file_dir(p).unwrap_or_default(), &mut read, &mut report)?;
     // A Cancel that came during the images was noted as a skipped image: the read is cancelled.
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -3188,21 +3200,18 @@ pub(crate) fn takes_style_beside(path: &std::path::Path) -> bool {
 }
 
 /// Why a picture a style given with a file's contents names by its file isn't read: that style
-/// has no folder, and Add Data from contents reads no files.
+/// has no folder, and Add Data from contents reads no files. The picture is reported with
+/// [`LossCode::DroppedMarkerPicture`], for the user's own call and every other caller.
 const NOT_EMBEDDED: &str = "whose image is a file (a style given with a file's contents reads only images embedded in it)";
 
-/// Whether the style beside a file Add Data reads for the call running in `s` reads only the
-/// images embedded in it: for every caller but the user's own (an Assistant, an agent, a plugin),
-/// whatever it was allowed or approved, since a picture the style names by file may be anywhere
-/// and isn't among the files its call lists. Also in a run under an open guard, which only such
-/// callers get, so a read on a thread of its own keeps the rule.
+/// Whether a QGIS style read for the call running in `s` reads only the images embedded in it:
+/// for every caller but the user's own (an Assistant, an agent, a plugin), whatever it was allowed
+/// or approved, since a picture the style names by file may be anywhere and isn't among the files
+/// its call lists. This covers the import commands and Add Data's style beside a file. Also true
+/// under an open guard, which only such callers get, so a read on a thread of its own keeps the rule.
 pub(crate) fn style_pictures_embedded_only(s: &Session) -> bool {
     !s.policy_caller_is_user() || rustgis_data::open_guard::current().is_some()
 }
-
-/// Why a picture a style beside a file names by its file isn't read for a caller other than the
-/// user ([`style_pictures_embedded_only`]): it isn't one of the files its call lists.
-const NOT_LISTED: &str = qgis::IMAGE_NOT_LISTED;
 
 /// Reads a style given as text with a file's contents (`"qgisStyleText"`, [`with_style_text`]) for
 /// the layer called `layer`: only images embedded in it (`base64:`) are read, within
@@ -3212,10 +3221,7 @@ fn read_style_text(text: &str, layer: &str) -> StyleRead {
         return Err("text is too large for a QGIS project or style".into());
     }
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
-    let mut images = marker_images();
-    let mut embedded_only = |source: &str, colours: Option<&qgis::SvgColours>| {
-        if source.starts_with("base64:") { images(source, colours) } else { Err((NOT_EMBEDDED, false)) }
-    };
+    let mut embedded_only = marker_images(Some(NOT_EMBEDDED));
     let mut report = Report::default();
     let style = qgis::read_style(text, layer, "", &mut embedded_only, &mut report)?;
     rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -3305,11 +3311,7 @@ pub(crate) fn apply_style_beside(s: &mut Session, beside: StyleBeside, layers: &
         let Some(name) = s.map().layer(id).map(|l| l.name.clone()) else { continue };
         // The notes made as it was read name the file's base name: each layer's own name here.
         let mut own = read_report.clone();
-        for note in &mut own.notes {
-            if note.layer == stem {
-                note.layer.clone_from(&name);
-            }
-        }
+        own.rename_layer(&stem, &name);
         // A raster the style doesn't fit is left as it was: its note says so, the notice doesn't
         // name it as styled.
         match apply_style(s, id, &name, &style, &mut own) {
@@ -3419,12 +3421,13 @@ impl ImportScan {
 
 /// Reads and parses the project an import of `p` imports, and finds the web addresses its layers
 /// name: the import's first part, which the desktop app runs on a thread of its own, with Cancel,
-/// before it opens their logins and starts the import ([`super::reads::scan_import`]). One read of
-/// the file and one parse, its markers' images read between them looking at Cancel; the import
-/// then reads its layers from the project as parsed here, without parsing it again.
+/// before it opens their logins and starts the import ([`super::reads::scan_import`]). Only the
+/// native UI calls this scan, so its project belongs to the user's own dispatch. One read of the
+/// file and one parse, its markers' images read between them looking at Cancel; the import then
+/// reads its layers from the project as parsed here, without parsing it again.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn scan(p: &Value) -> Result<ImportScan, String> {
-    let parsed = parse(p)?;
+    let parsed = parse(p, false)?;
     let addresses = parsed.project.layers.iter().filter_map(|l| web_address(&l.source)).map(str::to_string).collect();
     Ok(ImportScan { params: p.clone(), parsed, addresses, inputs: Vec::new() })
 }
@@ -3685,12 +3688,17 @@ fn land_import(s: &mut Session, ahead: ImportAhead) -> CmdResult {
 /// The read `style.importQgis` makes before it runs in the desktop app: on a thread of its own, with
 /// Cancel. A request that is wrong gives nothing, or its error: the command says why. It holds a
 /// copy of the command's own `text` or `data` (at most [`MAX_XML`] bytes or their base64) while it
-/// reads, none of the layer's.
+/// reads, none of the layer's. The caller's embedded-only rule is captured before the work moves
+/// to its thread.
 pub(crate) fn style_ahead(s: &Session, p: &Value) -> Option<super::reads::ReadWork> {
     let id = s.layer_id(p).ok()?;
     let layer = s.map().layer(id)?.name.clone();
     let p = p.clone();
-    Some(super::reads::ahead("Import QGIS Style", ahead_key(id), move || StyleAhead { read: read_style_file(&p, &layer), layer }))
+    let embedded_only = style_pictures_embedded_only(s);
+    Some(super::reads::ahead("Import QGIS Style", ahead_key(id), move || StyleAhead {
+        read: read_style_file_with(&p, &layer, embedded_only),
+        layer,
+    }))
 }
 
 /// `style.exportQgis`: a feature layer's look written as a QGIS layer style (`.qml`), saying
@@ -3728,8 +3736,9 @@ pub(crate) fn style_file(
     Ok((layer.name.clone(), written.text.into_bytes(), notes))
 }
 
-/// Imports a QGIS style onto a layer. Its reads are made before it runs where the app can make
-/// them on a thread of its own ([`super::reads`]: the desktop app, with Cancel, no progress count;
+/// Imports a QGIS style onto a layer. For every caller but the user's own, only marker pictures
+/// embedded in the style are read ([`style_pictures_embedded_only`]). Its reads are made before it
+/// runs where the app can make them on a thread of its own ([`super::reads`]: the desktop app, with Cancel, no progress count;
 /// the style is applied only when they are done, so a cancelled import leaves the layer as it was);
 /// run anywhere else (the command line, a script, the browser) it reads here, on the thread that
 /// runs it. Its work is bounded by the style: one file of at most [`MAX_FILE`] bytes, its XML
@@ -3740,10 +3749,11 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let name = s.map().layer(id).map(|l| l.name.clone()).ok_or("no such layer")?;
     // The name is the only layer input `read_style` uses, so a style read for another name is read again by the user.
+    let embedded_only = style_pictures_embedded_only(s);
     let (style, mut report) = match super::reads::take::<StyleAhead>(s, &ahead_key(id)) {
         Some(a) if a.layer == name => a.read?,
         Some(_) => return Err("the layer was renamed while its style was read: import it again".into()),
-        None => read_style_file(p, &name)?,
+        None => read_style_file_with(p, &name, embedded_only)?,
     };
     apply_style(s, id, &name, &style, &mut report)?;
     notify_report(s, &report);
@@ -3755,6 +3765,13 @@ fn import_style(s: &mut Session, p: &Value) -> CmdResult {
 /// the rest onto a feature layer, each layer's opacity and scale range onto either.
 fn apply_style(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let applied = apply_style_to(s, id, name, style, report);
+    // Marker-picture losses are provisional until the destination is known. A raster never takes
+    // feature symbols, a graphics layer keeps each graphic's own and a failed apply takes nothing,
+    // so none of them lost the parsed pictures.
+    let graphics = s.map().layer(id).is_some_and(|l| l.graphics);
+    if !matches!(applied, Ok(true)) || graphics || !feature_layer(s, Some(id)) {
+        style.not_pictured(name, report);
+    }
     // A 2.5D renderer's notes on how the layer is raised stand only for a layer that was raised.
     if !raised(s, Some(id)) {
         style.left_flat(name, feature_layer(s, Some(id)), report);
@@ -3858,6 +3875,37 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Picture losses parsed for a project layer belong only to that layer, even when another
+    /// layer has its name. A feature layer uses its circle approximation; layers that use no
+    /// feature symbols take their provisional losses back.
+    #[test]
+    fn a_projects_picture_losses_stay_with_the_same_named_layer_that_uses_them() {
+        let marker = r#"<renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0"><layer class="SvgMarker"><Option type="Map"><Option name="name" value="/no/such/marker.svg"/></Option></layer></symbol></symbols></renderer-v2>"#;
+        let qgs = format!(
+            r#"<qgis><projectCrs><spatialrefsys><authid>EPSG:4326</authid></spatialrefsys></projectCrs>
+            <layer-tree-group><layer-tree-group checked="Qt::Checked" groupLayer="places-group" name="Places"/></layer-tree-group>
+            <projectlayers>
+            <maplayer type="vector" geometry="Point"><id>shown</id><layername>Places</layername><datasource>Point</datasource><provider>memory</provider>{marker}</maplayer>
+            <maplayer type="vector"><id>left-out</id><layername>Places</layername><datasource>anything</datasource><provider>not-supported</provider>{marker}</maplayer>
+            <maplayer type="raster"><id>tiles</id><layername>Places</layername><datasource>type=xyz&amp;url=https://tiles.example/%7Bz%7D/%7Bx%7D/%7By%7D.png</datasource><provider>wms</provider>{marker}</maplayer>
+            <maplayer type="annotation"><id>notes</id><layername>Places</layername>{marker}<items><item type="pointtext" text="note" x="1" y="2"/></items></maplayer>
+            <maplayer type="group"><id>places-group</id><layername>Places</layername>{marker}</maplayer>
+            </projectlayers>
+            <main-annotation-layer>{marker}<items><item type="pointtext" text="main note" x="3" y="4"/></items></main-annotation-layer>
+            </qgis>"#
+        );
+        let mut s = Session::new(crate::Project::default());
+        let answer = import_project(&mut s, &json!({"text": qgs})).unwrap();
+        let code = LossCode::DroppedMarkerPicture.spec().id;
+        let picture: Vec<_> = answer["notes"].as_array().unwrap().iter().filter(|note| note["loss"] == code).collect();
+        assert_eq!(picture.len(), 1, "{answer}");
+        assert_eq!(picture[0]["count"], 1, "{answer}");
+        assert_eq!(answer["layers"], json!(["Places", "Places", "Places (2)", "Annotations"]));
+        assert_eq!(s.map().layers.iter().filter(|l| l.graphics).count(), 2, "both annotation layers come in");
+        assert!(s.map().groups.iter().any(|g| g.name == "Places"), "the group comes in");
+        assert_eq!(s.losses_given().iter().filter(|(loss, _)| *loss == LossCode::DroppedMarkerPicture).count(), 1);
+    }
 
     /// A style beside a file of many tables names the first few layers in its notice and counts
     /// the rest.
