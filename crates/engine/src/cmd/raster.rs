@@ -2574,6 +2574,10 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
             dropped = class_labels.len() + class_colors.len();
         }
         let cur_ramp = rl.style.renderer.ramp();
+        // Another Symbology type takes the relief's tones with it: said (#3997).
+        if !symbology_is_relief(p) && matches!(rl.style.renderer, RasterRenderer::ShadedRelief { tones: Some(_), .. }) {
+            tones_removed = true;
+        }
         rl.style.renderer = match kind.as_str() {
             "stretch" => {
                 let ramp = ramp.or(cur_ramp.filter(|r| !r.is_qualitative())).unwrap_or_else(Ramp::gray);
@@ -2842,7 +2846,7 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     if tones_removed {
         s.notify_loss(
             rustgis_data::loss::LossCode::DroppedReliefColor,
-            format!("{layer}: its Shaded Relief's tones were removed, as a color ramp or a light color colors the relief").into(),
+            format!("{layer}: its Shaded Relief's tones were removed, as another way of coloring the relief replaced them").into(),
         );
     }
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.

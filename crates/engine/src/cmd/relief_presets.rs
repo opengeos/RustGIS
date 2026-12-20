@@ -148,9 +148,11 @@ fn foreign_keys(settings: Option<&Value>) -> Vec<String> {
                 .filter(|(ik, iv)| match d.iter().find(|(dk, _)| dk == ik) {
                     // A known key holding a value of another kind than its default's (a number,
                     // or a colour's text) is one this version can't read either.
-                    // The tones' defaults are null, and a tone's color is text: anything else is a
-                    // value this version can't read.
-                    Some(_) if k == "tones" => !iv.is_null() && !iv.is_string(),
+                    // The tones' defaults are null, and a tone is an opaque #RRGGBB: anything else is a
+                    // value this version can't read, as `raster.symbology` would refuse it.
+                    Some(_) if k == "tones" => {
+                        !iv.is_null() && super::raster::relief_tones(&json!({"tones": {ik.as_str(): iv}}), None).is_err()
+                    }
                     Some((_, dv)) => !iv.is_null() && (dv.is_number() != iv.is_number() || dv.is_string() != iv.is_string()),
                     None => true,
                 })

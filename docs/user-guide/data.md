@@ -2420,7 +2420,10 @@ given back as sRGB, so a black shadow and a white flat tone meet in the middle a
 record. Rock is blended into the toned color by its share, after the light, so a slope that is fully rock is the rock color whatever its shading (on a ramp, rock is tinted before the light), and haze and the layer's brightness, contrast
 and gamma apply after, as they do to a grey relief. Tones make the relief grey, so they are refused beside
 a `"ramp"`, a `"sunColor"` or a `"shadowColor"`, which color it too, naming the one to clear: give
-`"tones": null` (or `false`) to go back to a ramp. A color is an opaque `#RRGGBB`, black included; a
+`"tones": null` (or `false`) to go back to a ramp. A ramp or a light color given alone leaves the tones in place and
+is refused as well, so give `"tones": null` with it for it to take over; `layer.ramp`, a color scheme, takes the tones off
+itself, and so does another Symbology type. To put tones back on a relief with a light color, set `"sunColor": null` and
+`"shadowColor": null` in the same request. A color is an opaque `#RRGGBB`, black included; a
 color left out or `null` is its default, and a new object replaces the whole. Left out, the layer's tones
 are kept. A relief preset keeps them, and applied to a layer with a color ramp, which a preset leaves as
 it is, the tones are left out and that is said (`dropped.relief-color`). A file that sets tones beside a ramp or a light color is

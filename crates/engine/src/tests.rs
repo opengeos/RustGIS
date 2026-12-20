@@ -52733,3 +52733,28 @@ fn a_relief_color_taken_by_another_is_a_loss_with_its_code() {
     s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
     assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
 }
+
+/// Another Symbology type takes a relief's tones with it, and says so with `dropped.relief-color`;
+/// a saved preset holding a tone color this version can't read (not an opaque `#RRGGBB`) isn't
+/// saved over (#3997).
+#[test]
+fn leaving_a_toned_relief_says_its_tones_go_and_a_preset_keeps_a_color_it_cant_read() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert_eq!(s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count(), 1, "{:?}", &s.notices[mark..]);
+    // A relief without tones says nothing on leaving.
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert_eq!(s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count(), 0, "{:?}", &s.notices[mark..]);
+    // A preset is saved from a relief.
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    for bad in ["blue", "#E8E0D080"] {
+        s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": bad}}));
+        let e = s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap_err();
+        assert!(e.contains("tones.flat"), "{bad}: {e}");
+    }
+}
