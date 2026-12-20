@@ -52683,3 +52683,53 @@ fn measuring_the_view_notes_no_conversion() {
     assert!(crate::cmd::navigate::link_of(s.map()).is_some());
     assert_eq!(take_converted(), Vec::<String>::new());
 }
+
+/// A relief's colours taken by another way of coloring it are a loss with its code, so `--strict`,
+/// Python and MCP see it (#3997): tones over a ramp, a ramp or a light color over tones, a color
+/// scheme over tones, and a preset's tones left out on a ramped layer. A ramp that `"grey": true`
+/// discards takes nothing, so it says nothing.
+#[test]
+fn a_relief_color_taken_by_another_is_a_loss_with_its_code() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    let relief = |s: &mut Session, extra: serde_json::Value| {
+        let mut p = json!({"type": "shadedRelief"});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        s.run("raster.symbology", &p)
+    };
+    let coded = |s: &Session, mark: usize| s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    let tones = json!({"tones": {"flat": "#CCCCCC"}});
+    // Tones over the layer's ramp.
+    relief(&mut s, json!({})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, tones.clone()).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A ramp, or a light color, given with `"tones": null`.
+    let mark = s.notices.len();
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    relief(&mut s, tones.clone()).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"sunColor": "#FFFBF3", "tones": null})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null})).unwrap();
+    // A ramp that `grey` discards takes no tones, so nothing is lost, and nothing said.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": null, "ramp": "Terrain", "grey": true})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+    // A color scheme over tones.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("layer.ramp", &json!({"ramp": "Terrain"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A preset's tones left out on a layer with a ramp.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+}

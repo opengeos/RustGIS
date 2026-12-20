@@ -379,9 +379,9 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         );
     }
     if tones_left_out {
-        s.notify(
-            format!("relief preset \"{label}\": its tones were left out, as the layer has a color ramp that colors the relief"),
-            false,
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("relief preset \"{label}\": its tones were left out, as the layer has a color ramp that colors the relief").into(),
         );
     }
     if let Some(said) = &greyed {

@@ -2413,8 +2413,9 @@ sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for 
 **Tones**, on a grey Shaded Relief layer (`raster.symbology` `"tones": {"shadow", "flat", "highlight"}`),
 choose the three greys of the relief as colors: the **flat** tone is flat ground (default white), the
 **shadow** tone is a slope turned from the sun (default the flat tone at a quarter of its light) and the
-**highlight** tone is the sun's brightest light (default white). Flat ground draws the flat tone at any
-sun altitude, as the light on it is taken from the full sky, and the tones are mixed in linear light and
+**highlight** tone is the sun's brightest light (default white). In the open, flat ground draws the flat tone at any
+sun altitude, as the light on it is taken from the full sky; flat ground in a cast shadow, under a
+texture or with flat-area detail (`flats`) is drawn off it, as those move its light. The tones are mixed in linear light and
 given back as sRGB, so a black shadow and a white flat tone meet in the middle at the grey a camera would
 record. Rock is blended into the toned color by its share, after the light, so a slope that is fully rock is the rock color whatever its shading (on a ramp, rock is tinted before the light), and haze and the layer's brightness, contrast
 and gamma apply after, as they do to a grey relief. Tones make the relief grey, so they are refused beside
@@ -2422,8 +2423,8 @@ a `"ramp"`, a `"sunColor"` or a `"shadowColor"`, which color it too, naming the 
 `"tones": null` (or `false`) to go back to a ramp. A color is an opaque `#RRGGBB`, black included; a
 color left out or `null` is its default, and a new object replaces the whole. Left out, the layer's tones
 are kept. A relief preset keeps them, and applied to a layer with a color ramp, which a preset leaves as
-it is, the tones are left out and that is said. A file that sets tones beside a ramp or a light color is
-repaired as it opens (the tones are taken off, said as `changed.repaired`). A project that sets tones needs
+it is, the tones are left out and that is said (`dropped.relief-color`). A file that sets tones beside a ramp or a light color is
+repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given to a toned relief takes the tones off, and tones given to a relief with a ramp take the ramp off; both are said as `dropped.relief-color`. A project that sets tones needs
 `shaded-relief-tones`. The Shaded Relief panel has no buttons for them yet.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,

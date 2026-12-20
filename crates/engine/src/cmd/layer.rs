@@ -220,7 +220,10 @@ pub fn commands() -> Vec<C> {
             notify_dropped(s, dropped);
             super::raster::say_dropped_class_style(s, &name, class_colors);
             if let Some(layer) = tones_off {
-                s.notify(format!("{layer}: its Shaded Relief's tones were removed, as the color scheme colors the relief"), false);
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedReliefColor,
+                    format!("{layer}: its Shaded Relief's tones were removed, as the color scheme colors the relief").into(),
+                );
             }
             Ok(out)
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?, "ramp": colour ramp name}"#)

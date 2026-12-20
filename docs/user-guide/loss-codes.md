@@ -492,6 +492,14 @@ A relief preset held settings this version doesn't apply from a preset (a newer 
 
 **What to do:** Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.
 
+### `dropped.relief-color` { #dropped.relief-color }
+
+A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, and a color ramp or a light color replaces the tones, as a relief takes one of them.
+
+**Where you see it:** giving a toned relief a color ramp or a light color (`raster.symbology`, or a color scheme with `layer.ramp`), giving tones to a relief that has a ramp (`raster.symbology`), or applying a relief preset that holds tones to a layer with a color ramp (`raster.reliefPreset`), which leaves the tones out.
+
+**What to do:** Set the tones or the color ramp again to bring the one that was left out back (Undo brings it back too), keeping only one of them on the layer.
+
 ### `dropped.legend-setting` { #dropped.legend-setting }
 
 A legend dropped what it held for a layer, such as its label, its class labels or the classes it

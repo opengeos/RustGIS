@@ -2739,7 +2739,9 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
                     ramp_replaced = true;
                 }
                 // A ramp or a light color given with `"tones": null` takes the layer's tones: said.
-                if tones.is_none() && cur_tones.is_some() && (ramp.is_some() || sun.is_some() || shade.is_some()) {
+                // (`"grey": true` discards a ramp given beside it, so it takes nothing.)
+                let ramp_applies = ramp.is_some() && !b(p, "grey").unwrap_or(false);
+                if tones.is_none() && cur_tones.is_some() && (ramp_applies || sun.is_some() || shade.is_some()) {
                     tones_removed = true;
                 }
                 if tones.is_some() {
@@ -2832,10 +2834,16 @@ fn symbology_applied(s: &mut Session, p: &Value) -> CmdResult {
     let layer = s.map().layer(id).map(|l| l.name.clone()).unwrap_or_default();
     say_dropped_class_style(s, &layer, dropped);
     if ramp_replaced {
-        s.notify(format!("{layer}: its Shaded Relief's color ramp was replaced by tones"), false);
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("{layer}: its Shaded Relief's color ramp was replaced by tones").into(),
+        );
     }
     if tones_removed {
-        s.notify(format!("{layer}: its Shaded Relief's tones were removed, as a color ramp or a light color colors the relief"), false);
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("{layer}: its Shaded Relief's tones were removed, as a color ramp or a light color colors the relief").into(),
+        );
     }
     // Manual bounds set the classes: a number of classes asked for that they don't make is said.
     if method == ClassMethod::Manual

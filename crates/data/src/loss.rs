@@ -347,6 +347,12 @@ loss_codes! {
         "A relief preset held settings this version doesn't apply from a preset (a newer RustGIS saved them, or a key a preset doesn't take): the light was applied without them, the preset itself keeping them, or the preset was removed with them.",
         "Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.",
     ),
+    DroppedReliefColor => (
+        "dropped.relief-color",
+        Dropped,
+        "A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, and a color ramp or a light color replaces the tones, as a relief takes one of them.",
+        "Set the tones or the color ramp again to bring the one that was left out back (Undo brings it back too), keeping only one of them on the layer.",
+    ),
     DroppedLegendSetting => (
         "dropped.legend-setting",
         Dropped,
