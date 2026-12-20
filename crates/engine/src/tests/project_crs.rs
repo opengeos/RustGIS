@@ -973,3 +973,23 @@ fn a_pending_geographic_raster_map_stays_in_web_mercator_when_an_engineering_dra
     assert_eq!(s.map().projection, rustgis_map::Projection::Engineering);
     assert_eq!(s.project.maps[geo_map].projection, rustgis_map::Projection::WebMercator);
 }
+
+/// An imported project's layers come in through steps that add data, so the first gives a new
+/// project its system; the map the import made keeps the projection the imported project gave it,
+/// Web Mercator here, rather than following the layer's.
+#[test]
+fn an_imported_project_gives_its_first_layers_system_and_its_map_keeps_its_projection() {
+    let (dir, path) = lv95_file("qgis");
+    let qgs = format!(
+        r#"<qgis version="3.42.0"><projectCrs><spatialrefsys><authid>EPSG:3857</authid></spatialrefsys></projectCrs>
+        <projectlayers><maplayer type="vector"><id>b</id><datasource>{}</datasource><layername>Bern</layername><provider>ogr</provider></maplayer></projectlayers></qgis>"#,
+        path.display()
+    );
+    let mut s = Session::new(Project::default());
+    s.run("project.importQgis", &json!({"text": qgs})).unwrap();
+    assert!(s.map().layer_by_name("Bern").is_some());
+    assert_eq!((s.project.coordinate_system, s.map().projection.code()), (Some(LV95), "mercator".to_string()));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project.coordinate_system, None);
+    std::fs::remove_dir_all(&dir).ok();
+}

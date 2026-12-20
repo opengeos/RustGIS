@@ -1679,23 +1679,34 @@ pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Optio
         p.maps.iter().flat_map(|m| m.layers.iter()).map(rustgis_map::Layer::instance_id).filter(|id| !waiting.contains(id)).collect();
     // Only maps already in Web Mercator before the step may follow the system, and not the active
     // map when `map.projection` is explicitly choosing its projection.
+    // Of those, only maps there when the command run by itself started: one a step inside it made
+    // (an imported project's map, a script's new map) keeps the projection it was given.
     let explicit_projection = if spec.id == "map.projection" { p.maps.get(p.active_map).map(rustgis_map::Map::instance_id) } else { None };
     let maps = p
         .maps
         .iter()
         .filter(|m| m.projection == rustgis_map::Projection::WebMercator && Some(m.instance_id()) != explicit_projection)
         .map(rustgis_map::Map::instance_id)
+        .filter(|id| s.first_layer_maps.as_ref().is_none_or(|outer| outer.contains(id)))
         .collect();
     Some(FirstLayerWatch { opened: s.opened, before, maps, adds_data })
+}
+
+/// The project's maps, kept as a command run by itself starts ([`Session::first_layer_maps`]),
+/// while the project waits to take its system from its first layer; else `None`.
+pub(crate) fn maps_waiting(s: &Session) -> Option<std::collections::HashSet<u64>> {
+    let p = &s.project;
+    (p.crs_from_first_layer && p.coordinate_system.is_none()).then(|| p.maps.iter().map(rustgis_map::Map::instance_id).collect())
 }
 
 /// What [`first_layer_watch`] saw before a step, for [`take_first_layer_system`] after it.
 pub(crate) struct FirstLayerWatch {
     opened: u64,
     before: std::collections::HashSet<u64>,
-    /// The maps already in Web Mercator before the step (excluding an active map whose projection
-    /// `map.projection` is choosing): one the step made (Import Map) or explicitly projected keeps
-    /// the projection it was given.
+    /// The maps already in Web Mercator before the step and before the command it is a step of
+    /// (excluding an active map whose projection `map.projection` is choosing): one the step or
+    /// command made (Import Map, an imported project's) or explicitly projected keeps the projection
+    /// it was given.
     maps: std::collections::HashSet<u64>,
     /// The step adds data: the layers it added are looked at, besides the rasters waiting.
     adds_data: bool,
@@ -1727,7 +1738,7 @@ pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs>
 /// for the first time now (it was empty: the map of a new project) is drawn in the system too, so
 /// the layer is drawn as it is stored rather than through a Web Mercator copy of it. A map whose
 /// projection was changed keeps it, as does one already holding a layer that gave no system (in
-/// longitude/latitude), whose view was made in Web Mercator.
+/// longitude/latitude), whose view was made in Web Mercator, and one a step of the same command made.
 pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened, before, maps, adds_data }: &FirstLayerWatch) {
     if s.opened != *opened || !s.project.crs_from_first_layer || s.project.coordinate_system.is_some() {
         return;

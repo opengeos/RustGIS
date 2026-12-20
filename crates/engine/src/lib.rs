@@ -1438,6 +1438,10 @@ pub struct Session {
     /// the command fails ([`PutAside`]); and how deep commands run within commands now.
     put_aside: Option<Box<PutAside>>,
     pub(crate) depth: u32,
+    /// The maps there when the command run by itself started, while the project waits to take its
+    /// coordinate system from its first layer: only one of them follows that system, not one a step
+    /// inside the command made ([`cmd::project::first_layer_watch`]).
+    pub(crate) first_layer_maps: Option<std::collections::HashSet<u64>>,
     /// Only the command's registered id, never its parameters. Nested commands restore this.
     pub(crate) diagnostic_source: Option<&'static str>,
     /// The top-level command running, as the messages it says remember it, and how many have run.
@@ -2120,6 +2124,7 @@ impl Session {
             merged: None,
             put_aside: None,
             depth: 0,
+            first_layer_maps: None,
             diagnostic_source: None,
             run: None,
             runs: 0,
