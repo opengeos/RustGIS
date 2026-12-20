@@ -206,3 +206,33 @@ fn a_jpeg_read_ahead_as_a_scan_lands_as_one_when_the_file_is_gone() {
     assert!(s.map().layers.last().is_some_and(|l| l.raster.is_some()), "a scan, not a photo that fails on the missing file");
     assert!(s.map().layer_by_name("Photos").is_none());
 }
+
+/// #4857: several JPEGs added one after another, as a drop of many files does, each take their own route: a photo with a position
+/// joins the photo layer, each one without a position is a raster layer of its own, and no notice counts photos left out.
+#[test]
+fn several_jpegs_added_together_each_take_their_own_route() {
+    let dir = Dir::new("jpeg-several");
+    let tagged = rustgis_data::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
+    let nofix = rustgis_data::photo::example(true, (0.0, "N"), (0.0, "E"));
+    let files: Vec<(String, &Vec<u8>)> = [("a.jpg", &nofix), ("b.jpg", &tagged), ("c.jpg", &nofix), ("d.jpg", &nofix)]
+        .into_iter()
+        .map(|(name, bytes)| {
+            let path = dir.0.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            (path.display().to_string(), bytes)
+        })
+        .collect();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    for (path, _) in &files {
+        s.run("layer.addData", &json!({"path": path})).unwrap();
+    }
+    let rasters = s.map().layers.iter().filter(|l| l.raster.is_some()).count();
+    assert_eq!(rasters, 3, "one raster layer for each JPEG with no position");
+    assert!(
+        s.map().layer_by_name("Photos").is_some_and(|l| rustgis_data::photo::is_photo_layer(&l.dataset)),
+        "the photo joins the photo layer"
+    );
+    let counted = s.notices_since(mark).iter().filter(|n| n.text.contains("left out")).count();
+    assert_eq!(counted, 0, "{:?}", s.notices_since(mark));
+}
