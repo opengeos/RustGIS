@@ -1022,8 +1022,21 @@ fn a_heat_map_reads_back_as_written() {
     l.aggregation = heat(HeatMap { radius: 30.0, metres: false, weight: Some("value".into()), max: Some(5.0), ramp: crate::Ramp::Inferno });
     let written = write_style(&l).unwrap();
     let said = codes(&written);
-    assert!(said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("its heat map weight")), "{said:?}");
+    // No point weighs below 0: nothing said of it.
+    assert!(!said.iter().any(|(_, t)| t.starts_with("its heat map weight below 0")), "{said:?}");
     assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.starts_with("its symbols, kept under")), "{said:?}");
+    // One that does: counted, said.
+    let mut weighed = l.clone();
+    for v in [-1.0, 2.0] {
+        weighed.dataset.push(None, vec![rustgis_data::Value::Float(v)]);
+    }
+    let written = write_style(&weighed).unwrap();
+    let said = codes(&written);
+    assert!(
+        said.iter()
+            .any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("its heat map weight below 0 at 1 of 2 points")),
+        "{said:?}"
+    );
     assert!(written.text.contains("weight_expression=\"value\""), "{}", written.text);
     let (back, report) = round_trip(&l);
     let h = back.aggregation.and_then(|a| a.heat).expect("a heat map");
@@ -1165,6 +1178,7 @@ fn merged_and_inverted_read_back_as_written() {
 fn an_extrusion_reads_back_as_written() {
     use crate::effects::Extrusion;
     let mut ds = rustgis_data::Dataset::new("l", GeometryType::Polygon, vec![]);
+    ds.fields.push(rustgis_data::Field::new("floors", rustgis_data::FieldType::Integer));
     ds.hold_in(rustgis_data::raster::Crs::Epsg(32632)).unwrap();
     let mut l = crate::Layer::new(1, ds);
     let roof = Symbol { fill: Rgba::rgb(200, 80, 60), ..Symbol::default_for(GeometryType::Polygon, 0) };
@@ -1227,8 +1241,52 @@ fn an_extrusion_reads_back_as_written() {
     l.inverted = false;
     l.extrusion = Some(Extrusion { field: None, height: 0.0, ..Extrusion::default() });
     let written = write_style(&l).unwrap();
-    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("of no height above 0")));
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("can't take")));
     assert!(!written.text.contains("25dRenderer") && !written.text.contains("CustomProperties"));
+    // A fixed height and factor both below 0 raise it by their product, as RustGIS draws it.
+    l.extrusion = Some(Extrusion { field: None, height: -5.0, factor: -2.0, ..Extrusion::default() });
+    let (back, _) = round_trip(&l);
+    let b = back.extrusion.expect("an extrusion");
+    assert!(near(b.height * b.factor, 10.0), "{b:?}");
+    // A field the layer hasn't (deleted since): its fixed height, as RustGIS draws every feature.
+    l.extrusion = Some(Extrusion { field: Some("gone".into()), height: 4.0, factor: 2.0, ..Extrusion::default() });
+    let (back, _) = round_trip(&l);
+    let b = back.extrusion.expect("an extrusion");
+    assert!(b.field.is_none() && near(b.height * b.factor, 8.0), "{b:?}");
+    // A field whose name holds a quote reads back.
+    let mut q = l.clone();
+    q.dataset.fields.push(rustgis_data::Field::new("roof\"height", rustgis_data::FieldType::Double));
+    q.extrusion = Some(Extrusion { field: Some("roof\"height".into()), height: 4.0, factor: 1.0, ..Extrusion::default() });
+    let written = write_style(&q).unwrap();
+    let mut report = Report::default();
+    let style = super::read_style(&written.text, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+    let mut back = q.clone();
+    back.extrusion = None;
+    style.apply(&mut back);
+    assert_eq!(back.extrusion.and_then(|b| b.field).as_deref(), Some("roof\"height"), "{}", written.text);
+    // One with a character XML can't hold: written without it, said.
+    q.dataset.fields.push(rustgis_data::Field::new("h\u{1}", rustgis_data::FieldType::Double));
+    q.extrusion = Some(Extrusion { field: Some("h\u{1}".into()), height: 4.0, factor: 1.0, ..Extrusion::default() });
+    let written = write_style(&q).unwrap();
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("XML can't hold")));
+    // On a layer that isn't of polygons: kept but not drawn, said.
+    let mut line = layer(GeometryType::Polyline);
+    line.extrusion = Some(Extrusion { height: 10.0, ..Extrusion::default() });
+    let written = write_style(&line).unwrap();
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("RustGIS raises only polygons")));
+    assert!(!written.text.contains("25dRenderer"));
+    // Also under a heat map, which takes the renderer's place.
+    let mut points = layer(GeometryType::Point);
+    points.extrusion = Some(Extrusion { height: 10.0, ..Extrusion::default() });
+    points.aggregation = Some(crate::effects::Aggregation {
+        hexagons: false,
+        size: 12.0,
+        heat: Some(crate::effects::HeatMap::default()),
+        cluster: None,
+        displacement: None,
+    });
+    let written = write_style(&points).unwrap();
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("RustGIS raises only polygons")));
     // On a layer in degrees: written flat, said.
     let mut d = layer(GeometryType::Polygon);
     d.extrusion = Some(Extrusion { height: 10.0, ..Extrusion::default() });

@@ -33,6 +33,14 @@ pub(super) fn renderers(out: &mut String, layer: &Layer, g: GeometryType, said: 
     let effect = effects(layer, "    ");
     let points = g == GeometryType::Point;
     let aggregation = layer.aggregation.as_ref().filter(|_| points);
+    // An extrusion on a layer that isn't of polygons, said before a heat map takes the place of
+    // its renderer.
+    if layer.extrusion.is_some()
+        && g != GeometryType::Polygon
+        && let Err(why) = extruded(layer, g)
+    {
+        said.dropped(why);
+    }
     // A heat map hides the points, as QGIS's heat map renderer takes the place of the layer's.
     if let Some(h) = aggregation.and_then(|a| a.heat.as_ref()) {
         heat_map(out, layer, h, &effect, said);
@@ -332,7 +340,7 @@ fn heat_map(out: &mut String, layer: &Layer, h: &HeatMap, effect: &str, said: &m
             // (At a stop placed twice, a jump, the ramp gives the first colour: its second just past.)
             let (below, there) = (drawn(t - 1e-9), drawn(t + 1e-9));
             // One on a sample (as a ramp read back holds them) adds nothing but a jump.
-            if below == there && places.iter().any(|(p, _)| (p - t).abs() < 1e-6) {
+            if below == there && places.iter().any(|(p, c)| (p - t).abs() < 1e-6 && *c == there) {
                 continue;
             }
             // Placed as Import QGIS Style reads a stop's place back (single precision), so it
@@ -388,17 +396,46 @@ fn field_weight(layer: &Layer, name: &str) -> String {
 /// it wraps.
 fn heat_weight(layer: &Layer, w: &str, said: &mut Said) -> String {
     let w = w.trim();
-    // A weight below 0 adds nothing in RustGIS; QGIS takes it off.
-    said.approximated("its heat map weight, where a weight below 0 takes heat off in QGIS (RustGIS adds nothing), if there is one");
-    let field = layer.dataset.field_index(w).and_then(|i| layer.dataset.fields.get(i));
-    if let Some(f) = field {
-        use rustgis_data::FieldType;
-        if !matches!(f.ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) {
+    let ds = &layer.dataset;
+    let rows = ds.features.len();
+    // A weight below 0 adds nothing in RustGIS; QGIS takes it off. Counted over the points the
+    // layer holds; a layer read in place holds only some, so it is said without a count.
+    if let Ok(e) = rustgis_data::query::parse_fields(w, ds) {
+        let env = rustgis_data::query::Env::default();
+        let below = (0..rows).filter(|&r| rustgis_data::query::value(&e, ds, r, &env).as_f64().is_some_and(|v| v < 0.0)).count();
+        if layer.is_streamed() {
             said.approximated(
-                "its heat map weight from a field of text, whose values that aren't numbers QGIS counts as 1 (RustGIS: none)",
+                "its heat map weight below 0, which takes heat off in QGIS (RustGIS adds nothing), at points of the layer read in place, if there are any (not counted)",
             );
+        } else if below > 0 {
+            said.approximated(format!(
+                "its heat map weight below 0 at {below} of {rows} points, which takes heat off in QGIS (RustGIS adds nothing)"
+            ));
         }
-        return field_weight(layer, &f.name);
+    }
+    let field = ds.field_index(w).and_then(|i| ds.fields.get(i).map(|f| (i, f)));
+    if let Some((i, f)) = field {
+        use rustgis_data::FieldType;
+        let bare = field_weight(layer, &f.name);
+        // Read bare, a text that isn't a number counts 1 in QGIS (none in RustGIS).
+        if !matches!(f.ty, FieldType::Integer | FieldType::Double | FieldType::Boolean) && bare == f.name {
+            let words = (0..rows)
+                .filter(|&r| {
+                    let v = ds.value(r, i);
+                    !v.is_null() && v.as_f64().is_none() && !v.to_string().trim().is_empty()
+                })
+                .count();
+            if layer.is_streamed() {
+                said.approximated(
+                    "its heat map weight from a field of text, whose values that aren't numbers QGIS counts as 1 (RustGIS: none), at points of the layer read in place, if there are any (not counted)",
+                );
+            } else if words > 0 {
+                said.approximated(format!(
+                    "its heat map weight from a field of text, whose values that aren't numbers ({words} of {rows} points) QGIS counts as 1 (RustGIS: none)"
+                ));
+            }
+        }
+        return bare;
     }
     // QGIS's counting, as Import QGIS Style writes it: QGIS counts the weight inside so.
     if let Some(inner) = counted(w, "1") {
@@ -447,23 +484,37 @@ fn counted<'w>(w: &'w str, or: &str) -> Option<&'w str> {
 /// 0 or less), or is in degrees, whose height QGIS would read in degrees.
 pub(super) fn extruded(layer: &Layer, g: GeometryType) -> Result<(&Extrusion, &crate::Symbol), &'static str> {
     let Some(x) = layer.extrusion.as_ref().filter(|_| g == GeometryType::Polygon) else {
-        return Err("its extrusion, which raises only polygons");
+        return Err("its extrusion, kept but not drawn (RustGIS raises only polygons), which a QGIS style can't keep undrawn");
     };
     let Renderer::Single(roof) = &layer.renderer else {
         return Err(
             "its extrusion, whose symbols differ by feature (classes or proportional sizes), where QGIS's 2.5D renderer draws one symbol: written flat",
         );
     };
-    // (A height or factor of 0 or less raises nothing in RustGIS; Import QGIS Style takes none.)
-    // (Not above 0 includes a NaN.)
+    // A fixed height (or none read from a field) raises by its product with the factor; a field
+    // by its values times a factor above 0, as Import QGIS Style takes one. (Not above 0 includes
+    // a NaN.)
     let above_zero = |v: f64| v > 0.0;
-    if !above_zero(x.factor) || (x.field.is_none() && !above_zero(x.height)) {
-        return Err("its extrusion, of no height above 0 (drawn flat), which QGIS's 2.5D renderer has no place for: written flat");
+    let raised = match height_field(layer, x) {
+        Some(_) => above_zero(x.factor),
+        None => above_zero(x.height * x.factor),
+    };
+    if !raised {
+        return Err(
+            "its extrusion, whose height QGIS's 2.5D renderer can't take (a field by a factor of 0 or less, or no fixed height above 0): written flat",
+        );
     }
     if layer_units(layer).is_some_and(|c| c.is_geographic()) {
         return Err("its extrusion, on a layer in degrees, whose height QGIS's 2.5D renderer would read in degrees: written flat");
     }
     Ok((x, roof))
+}
+
+/// The field an extrusion's height is read from: its own where the layer has it, or where its rows
+/// are read in place (their fields known once read). A field the layer hasn't (deleted since)
+/// gives every feature the fixed height, as RustGIS draws it.
+fn height_field<'x>(layer: &Layer, x: &'x Extrusion) -> Option<&'x str> {
+    x.field.as_deref().filter(|f| layer.is_streamed() || layer.dataset.field_index(f).is_some())
 }
 
 /// The coordinate system the layer's rows are held in, as Import QGIS Style reads a 2.5D height
@@ -508,7 +559,7 @@ fn two_and_a_half_d(
         }
     };
     let factor = x.factor / per_unit;
-    let height = match &x.field {
+    let height = match height_field(layer, x) {
         Some(f) => {
             let name = format!("\"{}\"", f.replace('"', "\"\""));
             // A row whose field holds no number stands at the fixed height, as RustGIS draws it.
@@ -517,6 +568,8 @@ fn two_and_a_half_d(
         }
         None => num(x.height * factor),
     };
+    // A field's name with characters XML can't hold names another: said.
+    super::say_control(&height, said);
     said.approximated(
         "its extrusion, written as QGIS's 2.5D renderer: roofs shifted up the map by their height in map units, as RustGIS's oblique view raises them",
     );

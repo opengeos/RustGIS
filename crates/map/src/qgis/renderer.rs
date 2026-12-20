@@ -289,12 +289,17 @@ fn symbol_effects(all: &[super::effects::Effects], layer: &str, style: &mut Styl
     }
 }
 
-/// A renderer's classifying attribute as a field: `name` or `"name"`; `None` for an expression.
+/// A renderer's classifying attribute as a field: `name` or `"name"` (a quote in it doubled, as
+/// QGIS writes one: `"roof""height"`); `None` for an expression.
 pub(super) fn field_name(attr: &str) -> Option<String> {
     let a = attr.trim();
-    let unquoted = a.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(a);
-    (!unquoted.is_empty() && !unquoted.contains('"') && (a.starts_with('"') || unquoted.chars().all(|c| c.is_alphanumeric() || c == '_')))
-        .then(|| unquoted.to_string())
+    if let Some(quoted) = a.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        // Each quote inside doubled; a lone one ends the name, so this is more than a name.
+        let name = quoted.replace("\"\"", "\"");
+        return (!name.is_empty() && !name.replace('"', "").is_empty() && quoted.matches('"').count() == 2 * name.matches('"').count())
+            .then_some(name);
+    }
+    (!a.is_empty() && a.chars().all(|c| c.is_alphanumeric() || c == '_')).then(|| a.to_string())
 }
 
 /// QGIS's 2.5D renderer as RustGIS's extrusion: polygons raised by the height its layer variable
@@ -1086,8 +1091,8 @@ fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> (Vec<(f64, crate::Rgba)>, bool
             *c = c.with_alpha(a.round().min(255.0) as u8);
         }
     }
-    // (Only from a stop the fade was taken off: a ramp with no room for the added positions
-    // keeps the stop at 0 as it is.)
+    // (Only from a stop the fade was taken off: a ramp with none below the fade, as one with no
+    // room for the added positions may be, keeps the stop at 0 as it is.)
     if let Some(a) = stops.iter().find(|(at, _)| *at > 0.0 && *at < HEAT_FADE).map(|(_, c)| c.a()) {
         for (_, c) in stops.iter_mut().filter(|(at, _)| *at <= 0.0) {
             *c = c.with_alpha(a);
