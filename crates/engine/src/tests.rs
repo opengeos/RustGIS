@@ -3319,6 +3319,38 @@ fn a_project_read_in_passes_opens_as_its_text_does() {
     std::fs::write(&list, " [] ").unwrap();
     let e = crate::project::with_stream_from(0, || Project::load(&list)).unwrap_err();
     assert!(e.starts_with("not a RustGIS project"), "{e}");
+    // Non-UTF-8 bytes in an ignored top-level string value are refused alike both ways.
+    let bad_utf8 = dir.join("bad-utf8.rgis");
+    let mut bad_bytes = br#"{"ignored":""#.to_vec();
+    bad_bytes.push(0xFF);
+    bad_bytes.extend_from_slice(br#"","#);
+    bad_bytes.extend_from_slice(&text.as_bytes()[1..]);
+    std::fs::write(&bad_utf8, &bad_bytes).unwrap();
+    let whole_err = Project::load(&bad_utf8).unwrap_err();
+    let passes_err = crate::project::with_stream_from(0, || Project::load(&bad_utf8)).unwrap_err();
+    assert_eq!(passes_err, whole_err);
+    assert!(passes_err.contains("isn't a RustGIS project"), "{passes_err}");
+    // A multi-byte UTF-8 character split across the 64 KiB read buffer boundary opens alike.
+    let split_utf8 = dir.join("split-utf8.rgis");
+    let prefix = r#"{"ignored":""#;
+    let pad = (64 << 10) - prefix.len() - 2;
+    let mut split_text = String::with_capacity(text.len() + pad + 32);
+    split_text.push_str(prefix);
+    split_text.extend(std::iter::repeat_n('a', pad));
+    split_text.push('🌍');
+    split_text.push_str(r#"","#);
+    split_text.push_str(&text[1..]);
+    std::fs::write(&split_utf8, &split_text).unwrap();
+    let whole = Project::load(&split_utf8).unwrap();
+    let passes = crate::project::with_stream_from(0, || Project::load(&split_utf8)).unwrap();
+    assert_eq!(serde_json::to_value(&passes).unwrap(), serde_json::to_value(&whole).unwrap());
+    // Unsupported `requires` is refused alike both ways.
+    let requires = dir.join("requires.rgis");
+    std::fs::write(&requires, text.replacen('{', r#"{"requires":["future-cap"],"#, 1)).unwrap();
+    let whole_err = Project::load(&requires).unwrap_err();
+    let passes_err = crate::project::with_stream_from(0, || Project::load(&requires)).unwrap_err();
+    assert_eq!(passes_err, whole_err);
+    assert!(passes_err.contains("future-cap"), "{passes_err}");
     std::fs::remove_dir_all(&dir).ok();
     // Every project the schema's fixtures hold opens, or is refused, alike both ways.
     let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures");

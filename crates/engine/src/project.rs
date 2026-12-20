@@ -1585,18 +1585,21 @@ pub(crate) fn kept_as_written(text: &str, reads_format_2: bool) -> bool {
 /// unless the document requires a capability this RustGIS doesn't know: that refusal names them.
 /// A change an older reader would lose names a capability in `requires` (see [`CAPABILITIES`]).
 pub(crate) fn check_format(text: &str, kind: &str) -> Result<(), String> {
-    let header = (!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text));
-    check_header(text.len() as u64, header, kind)
+    check_header(text.len() as u64, kind, || Ok((!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text))))
 }
 
-/// [`check_format`] for a document of `len` bytes with the `header` read from it (`None` for a
-/// list, a legacy style file).
-fn check_header(len: u64, header: Option<Result<FileFormat, serde_json::Error>>, kind: &str) -> Result<(), String> {
+/// [`check_format`] for a document of `len` bytes, checking the size limit before calling
+/// `read_header` to read its header (`None` for a list, a legacy style file).
+fn check_header(
+    len: u64,
+    kind: &str,
+    read_header: impl FnOnce() -> Result<Option<Result<FileFormat, serde_json::Error>>, String>,
+) -> Result<(), String> {
     let max = max_bytes();
     if len > max {
         return Err(format!("the {kind} file is too large (maximum {})", limit_said(max)));
     }
-    let Some(header) = header else {
+    let Some(header) = read_header()? else {
         return Ok(());
     };
     let header = header.map_err(|e| format!("not a RustGIS {kind}: {e}"))?;
@@ -2626,6 +2629,11 @@ impl Project {
             p.maps.truncate(limit);
         }
         let named = held.map(|reach| crate::received::hold(p.addresses_mut(), reach)).unwrap_or_default();
+        // Finish reading the document (and checking its revision if the label audit needs its own
+        // pass) before normalization opens linked layers. Text has no check inside it, so Cancel
+        // is looked at before it starts (a file read in passes looks at it as it reads).
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let label_file = doc.labels()?;
         // Maps imported from a project are read as it opens, and said as imported.
         let repair_notices = match (normalize, map_limit) {
             (false, _) => Vec::new(),
@@ -2633,10 +2641,7 @@ impl Project {
             // A map import defers only its database layers and excludes offline snapshots.
             (true, Some(_)) => p.repair(true, "while importing the maps", false, defer_point_clouds, false),
         };
-        // The label audit reads the document again: text with no check inside it, so Cancel is
-        // looked at before it starts (a file read in passes looks at it as it reads).
-        rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        p.read_notices = label_losses::notices_for_file(doc.labels()?, &p, map_limit.is_some(), styles_only);
+        p.read_notices = label_losses::notices_for_file(label_file, &p, map_limit.is_some(), styles_only);
         // Drop shadows and outer glows not drawn as saved (#3734), each a loss: the maps' and, as the label audit
         // reads them, the offline snapshots' (not when only the maps or styles are imported).
         let snapshots = p.offline_areas.iter().filter(|_| map_limit.is_none() && !styles_only).map(|a| &a.data);
@@ -2902,11 +2907,14 @@ impl Doc<'_, '_> {
     fn check_format(&mut self, kind: &str) -> Result<(), String> {
         match self {
             Doc::Text(text) => check_format(text, kind),
-            Doc::File(file) => {
-                let list = file.starts_list()?;
-                let header = if list { None } else { Some(file.parse(false, |de| FileFormat::deserialize(de))?) };
-                check_header(file.size, header, kind)
-            }
+            Doc::File(file) => check_header(file.size, kind, || {
+                // Only an unread first pass can be a legacy list: a decoded Project is always an
+                // object, so its header must come from the identity-checked pass.
+                if file.identity.is_none() && file.starts_list()? {
+                    return Ok(None);
+                }
+                Ok(Some(file.parse(false, |de| FileFormat::deserialize(de))?))
+            }),
         }
     }
 
@@ -2939,7 +2947,7 @@ impl Doc<'_, '_> {
         let worded = |e: serde_json::Error| format!("could not read project label settings: {e}");
         match self {
             Doc::Text(text) => serde_json::from_str(text).map_err(worded),
-            Doc::File(file) => match file.labels.take().map(std::thread::JoinHandle::join) {
+            Doc::File(file) => match file.labels.take().map(|(_, handle)| handle.join()) {
                 Some(Ok(read)) => read.map_err(worded),
                 // Read on no thread of its own, or on one that stopped: the file is read again.
                 _ => file.parse(false, |de| label_losses::File::deserialize(de))?.map_err(worded),
@@ -2970,8 +2978,18 @@ struct FileDoc<'a> {
     tee: Option<&'a mut dyn std::io::Write>,
     /// The identity of the bytes the first pass read ([`crate::durable::Identifying`]).
     identity: Option<(usize, u64)>,
-    /// The label audit's reading of the project's pass's bytes ([`Self::labels_beside`]).
-    labels: Option<std::thread::JoinHandle<Result<label_losses::File, serde_json::Error>>>,
+    /// The label audit's reading of the project's pass's bytes ([`Self::labels_beside`]), paired
+    /// with a stop signal used on early exit so the worker is joined rather than detached.
+    labels: Option<(std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<Result<label_losses::File, serde_json::Error>>)>,
+}
+
+impl Drop for FileDoc<'_> {
+    fn drop(&mut self) {
+        if let Some((stop, handle)) = self.labels.take() {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = handle.join();
+        }
+    }
 }
 
 impl FileDoc<'_> {
@@ -2990,12 +3008,13 @@ impl FileDoc<'_> {
         }
         // At most a megabyte waits for the audit.
         let (sent, received) = std::sync::mpsc::sync_channel(16);
-        let reader = Received { received, chunk: Vec::new(), at: 0 };
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader = Received { received, stop: std::sync::Arc::clone(&stop), chunk: Vec::new(), at: 0 };
         let audit = std::thread::Builder::new().name("project labels".into()).spawn(move || {
             let mut de = serde_json::Deserializer::from_reader(std::io::BufReader::with_capacity(64 << 10, reader));
             label_losses::File::deserialize(&mut de).and_then(|file| de.end().map(|()| file))
         });
-        self.labels = Some(audit.ok()?);
+        self.labels = Some((stop, audit.ok()?));
         Some(sent)
     }
 
@@ -3006,6 +3025,7 @@ impl FileDoc<'_> {
         file.seek(std::io::SeekFrom::Start(0)).map_err(|e| self.io_error(e))?;
         let mut reader = std::io::BufReader::new(std::io::Read::take(file, self.max));
         loop {
+            rustgis_data::progress::check().map_err(|e| e.to_string())?;
             let buf = reader.fill_buf().map_err(|e| self.io_error(e))?;
             match buf.iter().find(|b| !b.is_ascii_whitespace()) {
                 Some(b) => return Ok(*b == b'['),
@@ -3041,6 +3061,8 @@ impl FileDoc<'_> {
         let mut pass = Pass {
             file: std::io::Read::take(file, self.max.saturating_add(1)),
             id: crate::durable::Identifying::new(),
+            utf8: Utf8Check::default(),
+            utf8_invalid: false,
             counted,
             tee,
             beside,
@@ -3050,12 +3072,25 @@ impl FileDoc<'_> {
             parse(&mut de).and_then(|t| de.end().map(|()| t))
         };
         let id = pass.id.finish();
+        let utf8_invalid = pass.utf8_invalid || (parsed.is_ok() && pass.utf8.finish().is_err());
         let parsed = match parsed {
-            Err(e) if e.is_io() => return Err(read_error(path, e.into())),
+            Err(e) if e.is_io() => {
+                let io: std::io::Error = e.into();
+                if io.get_ref().is_some_and(|inner| inner.is::<InvalidUtf8>()) {
+                    if id.0 as u64 > self.max {
+                        return Err(too_large_file(self.path, self.max));
+                    }
+                    return Err(format!("{} isn't a RustGIS project", self.path.display()));
+                }
+                return Err(read_error(path, io));
+            }
             parsed => parsed,
         };
         if id.0 as u64 > self.max {
             return Err(too_large_file(self.path, self.max));
+        }
+        if utf8_invalid {
+            return Err(format!("{} isn't a RustGIS project", self.path.display()));
         }
         // Only a pass that read the file to its end has its identity: one the parser stopped
         // early, refusing the file, has none to compare.
@@ -3073,24 +3108,104 @@ impl FileDoc<'_> {
 }
 
 /// What the label audit reads on its thread ([`FileDoc::labels_beside`]): the pieces the project's
-/// pass sends, in order, ending where it stops sending.
+/// pass sends, in order, ending where it stops sending or is told to stop early.
 struct Received {
     received: std::sync::mpsc::Receiver<Vec<u8>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     chunk: Vec<u8>,
     at: usize,
 }
 
 impl std::io::Read for Received {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return Ok(0);
+        }
         while self.at >= self.chunk.len() {
             match self.received.recv() {
-                Ok(chunk) => (self.chunk, self.at) = (chunk, 0),
+                Ok(chunk) => {
+                    if self.stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Ok(0);
+                    }
+                    (self.chunk, self.at) = (chunk, 0);
+                }
                 Err(_) => return Ok(0),
             }
         }
         let n = std::io::Read::read(&mut self.chunk.get(self.at..).unwrap_or_default(), buf)?;
         self.at += n;
         Ok(n)
+    }
+}
+
+/// What stops [`Pass`] on bytes that aren't valid UTF-8.
+#[derive(Debug)]
+struct InvalidUtf8;
+
+impl std::fmt::Display for InvalidUtf8 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid UTF-8")
+    }
+}
+
+impl std::error::Error for InvalidUtf8 {}
+
+/// Validates UTF-8 across chunk boundaries without retaining the text.
+#[derive(Default)]
+struct Utf8Check {
+    tail: [u8; 4],
+    tail_len: usize,
+}
+
+impl Utf8Check {
+    fn update(&mut self, mut bytes: &[u8]) -> Result<(), ()> {
+        if self.tail_len > 0 {
+            let need = (4 - self.tail_len).min(bytes.len());
+            if let Some(dst) = self.tail.get_mut(self.tail_len..self.tail_len + need)
+                && let Some(src) = bytes.get(..need)
+            {
+                dst.copy_from_slice(src);
+            }
+            let combined_len = self.tail_len + need;
+            let combined = self.tail.get(..combined_len).unwrap_or_default();
+            match std::str::from_utf8(combined) {
+                Ok(_) => {
+                    self.tail_len = 0;
+                    bytes = bytes.get(need..).unwrap_or_default();
+                }
+                Err(e) => {
+                    let valid = e.valid_up_to();
+                    if valid > 0 {
+                        let consumed = valid.saturating_sub(self.tail_len);
+                        self.tail_len = 0;
+                        bytes = bytes.get(consumed..).unwrap_or_default();
+                    } else if e.error_len().is_some() {
+                        return Err(());
+                    } else {
+                        self.tail_len = combined_len;
+                        return Ok(());
+                    }
+                }
+            }
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(_) => Ok(()),
+            Err(e) if e.error_len().is_none() => {
+                let rem = bytes.get(e.valid_up_to()..).unwrap_or_default();
+                if let Some(dst) = self.tail.get_mut(..rem.len()) {
+                    dst.copy_from_slice(rem);
+                    self.tail_len = rem.len();
+                    Ok(())
+                } else {
+                    Err(())
+                }
+            }
+            Err(_) => Err(()),
+        }
+    }
+
+    fn finish(&self) -> Result<(), ()> {
+        if self.tail_len == 0 { Ok(()) } else { Err(()) }
     }
 }
 
@@ -3103,6 +3218,8 @@ fn read_error(path: &Path, e: std::io::Error) -> String {
 struct Pass<'a> {
     file: std::io::Take<&'a std::fs::File>,
     id: crate::durable::Identifying,
+    utf8: Utf8Check,
+    utf8_invalid: bool,
     counted: bool,
     tee: Option<&'a mut dyn std::io::Write>,
     /// Sent a copy of each piece read, for the label audit ([`FileDoc::labels_beside`]); dropped,
@@ -3115,6 +3232,11 @@ impl std::io::Read for Pass<'_> {
         let n = std::io::Read::read(&mut self.file, buf)?;
         let part = buf.get(..n).unwrap_or_default();
         self.id.update(part);
+        let utf8_ok = if n == 0 { self.utf8.finish() } else { self.utf8.update(part) };
+        if utf8_ok.is_err() {
+            self.utf8_invalid = true;
+            return Err(std::io::Error::other(InvalidUtf8));
+        }
         if let Some(tee) = self.tee.as_deref_mut() {
             std::io::Write::write_all(tee, part)?;
         }
@@ -4807,4 +4929,46 @@ fn opening_a_ragged_table_bounds_dense_padding() {
     expanded["tables"][0]["features"] = serde_json::Value::Array(rows);
     let error = Project::from_json(&expanded.to_string()).unwrap_err();
     assert!(error.contains("too much attribute padding"), "{error}");
+}
+
+#[cfg(test)]
+#[test]
+fn utf8_check_matches_str_from_utf8_across_chunk_splits() {
+    let valid = "plain café 日本語 🌍 tail".as_bytes();
+    for chunk_size in 1..=7 {
+        let mut check = Utf8Check::default();
+        for chunk in valid.chunks(chunk_size) {
+            assert!(check.update(chunk).is_ok(), "chunk_size={chunk_size}");
+        }
+        assert!(check.finish().is_ok(), "chunk_size={chunk_size}");
+    }
+
+    // Invalid continuation across a chunk boundary.
+    let mut bad_cont = Utf8Check::default();
+    assert!(bad_cont.update(&[0xC3]).is_ok());
+    assert!(bad_cont.update(&[0x20]).is_err());
+
+    // Valid completion followed by an invalid byte in the same chunk.
+    let mut bad_after = Utf8Check::default();
+    assert!(bad_after.update(&[0xC3]).is_ok());
+    assert!(bad_after.update(&[0xA9, 0xFF]).is_err());
+
+    // Truncated sequence at EOF.
+    let mut truncated = Utf8Check::default();
+    assert!(truncated.update(&[0xF0, 0x9F]).is_ok());
+    assert!(truncated.finish().is_err());
+}
+
+#[cfg(test)]
+#[test]
+fn decoded_file_doc_never_skips_header_check_when_replaced_with_list() {
+    let dir = std::env::temp_dir().join(format!("rustgis-header-list-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("replaced.rgis");
+    std::fs::write(&path, " [] ").unwrap();
+    let file = std::fs::File::open(&path).unwrap();
+    let mut doc = FileDoc { file: &file, path: &path, size: 4, max: 1 << 20, tee: None, identity: Some((100, 7)), labels: None };
+    let err = Doc::File(&mut doc).check_format("project").unwrap_err();
+    assert!(err.contains("changed while it was read"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
 }
