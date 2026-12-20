@@ -1377,10 +1377,6 @@ impl Session {
                 // earlier whose pixels have landed: taken then, so the steps after it (a new map)
                 // start in it, and inside the transaction that made it, so Undo and a failure take
                 // it back and the project is unsaved ([`crate::cmd::project::first_layer_watch`]).
-                let outermost = self.depth == 0;
-                if outermost {
-                    self.first_layer_maps = crate::cmd::project::maps_waiting(self);
-                }
                 let first_layer = crate::cmd::project::first_layer_watch(self, &spec);
                 // A command that doesn't mutate leaves the layers alone, unless it says it moves the
                 // history (Undo, Redo) or replaces the project: what it did on the way (a nested
@@ -1399,9 +1395,6 @@ impl Session {
                 };
                 if let (Ok(_), Some(before)) = (&result, first_layer) {
                     crate::cmd::project::take_first_layer_system(self, &before);
-                }
-                if outermost {
-                    self.first_layer_maps = None;
                 }
                 #[cfg(any(test, feature = "declaration-check"))]
                 if let Some(before) = declared

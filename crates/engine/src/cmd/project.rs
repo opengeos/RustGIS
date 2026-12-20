@@ -519,6 +519,11 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.put_aside();
     s.defer_abandoned_open_reads(outgoing_opened, outgoing_open_reads);
     s.project = p;
+    // A project replaced inside a running transaction brings its own starting maps (e.g. a new
+    // project's empty map), independent of the outgoing project's maps or coordinate system.
+    if s.first_layer_maps.is_some() {
+        s.first_layer_maps = Some(map_ids(&s.project));
+    }
     // Its database layers open once its saved logins are in (`connections::resolve_project`).
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -1679,8 +1684,9 @@ pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Optio
         p.maps.iter().flat_map(|m| m.layers.iter()).map(rustgis_map::Layer::instance_id).filter(|id| !waiting.contains(id)).collect();
     // Only maps already in Web Mercator before the step may follow the system, and not the active
     // map when `map.projection` is explicitly choosing its projection.
-    // Of those, only maps there when the command run by itself started: one a step inside it made
-    // (an imported project's map, a script's new map) keeps the projection it was given.
+    // Of those, only maps there when the outermost mutating transaction started (or when it
+    // replaced the project): one a step inside it made (an imported project's map, a script's or
+    // plugin's new map) keeps the projection it was given.
     let explicit_projection = if spec.id == "map.projection" { p.maps.get(p.active_map).map(rustgis_map::Map::instance_id) } else { None };
     let maps = p
         .maps
@@ -1692,11 +1698,10 @@ pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Optio
     Some(FirstLayerWatch { opened: s.opened, before, maps, adds_data })
 }
 
-/// The project's maps, kept as a command run by itself starts ([`Session::first_layer_maps`]),
-/// while the project waits to take its system from its first layer; else `None`.
-pub(crate) fn maps_waiting(s: &Session) -> Option<std::collections::HashSet<u64>> {
-    let p = &s.project;
-    (p.crs_from_first_layer && p.coordinate_system.is_none()).then(|| p.maps.iter().map(rustgis_map::Map::instance_id).collect())
+/// The instance ids of the project's maps, captured when an outermost mutating transaction starts
+/// or replaces the project ([`Session::first_layer_maps`]).
+pub(crate) fn map_ids(project: &crate::project::Project) -> std::collections::HashSet<u64> {
+    project.maps.iter().map(rustgis_map::Map::instance_id).collect()
 }
 
 /// What [`first_layer_watch`] saw before a step, for [`take_first_layer_system`] after it.
