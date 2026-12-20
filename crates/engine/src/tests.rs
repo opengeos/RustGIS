@@ -52758,3 +52758,25 @@ fn leaving_a_toned_relief_says_its_tones_go_and_a_preset_keeps_a_color_it_cant_r
         assert!(e.contains("tones.flat"), "{bad}: {e}");
     }
 }
+
+/// A relief preset that holds no tones takes the toned layer's, and says so with its code; one with
+/// tones of its own replaces them, and a layer without tones is told nothing (#3997).
+#[test]
+fn a_relief_preset_says_it_took_the_tones_it_holds_none_of() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    let coded = |s: &Session, mark: usize| s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "no tones, nothing to say: {:?}", &s.notices[mark..]);
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A preset with tones of its own replaces them without a word.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"tones": {"flat": "#112233"}}})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+}

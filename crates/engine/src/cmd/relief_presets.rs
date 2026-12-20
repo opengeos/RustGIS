@@ -295,6 +295,8 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     // find another or none if the catalogue changed). A qualitative ramp (a Unique Values layer's)
     // or none (RGB, a colour table) gives a grey relief.
     let was_relief = matches!(renderer, Some(RasterRenderer::ShadedRelief { .. }));
+    // The layer's own tones, which a preset without tones takes (#3997): said when it does.
+    let had_tones = matches!(renderer, Some(RasterRenderer::ShadedRelief { tones: Some(_), .. }));
     let own = renderer.as_ref().and_then(RasterRenderer::ramp);
     let ramp = own.clone().filter(|r| !r.is_qualitative());
     // A qualitative ramp left for grey is said, and named in the answer.
@@ -378,6 +380,17 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
                 unknown.join(", ")
             )
             .into(),
+        );
+    }
+    let has_tones = s
+        .map()
+        .layer(id)
+        .and_then(|l| l.raster.as_ref())
+        .is_some_and(|rl| matches!(rl.style.renderer, RasterRenderer::ShadedRelief { tones: Some(_), .. }));
+    if had_tones && !has_tones {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedReliefColor,
+            format!("relief preset \"{label}\": the layer's tones were removed, as the preset holds none").into(),
         );
     }
     if tones_left_out {
