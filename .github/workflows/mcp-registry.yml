@@ -143,10 +143,10 @@ jobs:
           deadline="$WAIT_UNTIL"
           sums="$RUNNER_TEMP/SHA256SUMS"
           while :; do
-            if gh release download "$tag" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -O "$sums" --clobber 2> /dev/null; then
+            if timeout 60 gh release download "$tag" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -O "$sums" --clobber 2> /dev/null; then
               mapfile -t bundles < <(awk '$2 ~ /^\*?rustgis-mcp-.*\.mcpb$/ { sub(/^\*/, "", $2); print $2 }' "$sums")
               [ "${#bundles[@]}" -eq 0 ] && break
-              if assets="$(gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' 2> /dev/null)"; then
+              if assets="$(timeout 60 gh release view "$tag" -R "$GITHUB_REPOSITORY" --json assets --jq '.assets[] | select(.state == "uploaded") | .name' 2> /dev/null)"; then
                 missing=0
                 for b in "${bundles[@]}"; do grep -qxF "$b" <<< "$assets" || missing=$((missing + 1)); done
                 [ "$missing" -eq 0 ] && break
