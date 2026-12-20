@@ -48385,7 +48385,7 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
         style("renderer-mergedFeatureRenderer.qml").replacen("<symbols>", "<symbols-gone>", 1).replacen("</symbols>", "</symbols-gone>", 1);
     let r = s.run("style.importQgis", &json!({"layer": "dem", "text": empty})).unwrap();
     let notes = r["notes"].to_string();
-    assert!(notes.contains("has nothing to draw with") && !notes.contains("which merges only lines and polygons"), "{r}");
+    assert!(notes.matches("has nothing to draw with").count() == 1 && !notes.contains("which merges only lines and polygons"), "{r}");
 }
 
 /// QGIS's 2.5D renderer comes in as an extrusion where the layer is in metres or feet, and lies

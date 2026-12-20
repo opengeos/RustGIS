@@ -609,7 +609,7 @@ fn add_layer(
         if tile.is_some() && layer.style.heat.is_some() {
             report.lost(
                 &layer.name,
-                NoteKind::Skipped,
+                NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
                 "its heat map renderer: the layer is drawn as tiles, which take none",
             );
@@ -623,7 +623,7 @@ fn add_layer(
         if let Some(what) = layer.style.grouping_renderer().filter(|_| tile.is_some()) {
             report.lost(
                 &layer.name,
-                NoteKind::Skipped,
+                NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
                 format!("its {what} renderer: the layer is drawn as tiles, which take none"),
             );
@@ -1088,12 +1088,12 @@ fn add_styled_layer(
             report.skipped(name, why);
         }
         if layer.style.heat.is_some() {
-            report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
+            report.lost(name, NoteKind::Approximated, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
         }
         if let Some(what) = layer.style.grouping_renderer() {
             report.lost(
                 name,
-                NoteKind::Skipped,
+                NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
                 format!("its {what} renderer, which groups only points"),
             );
@@ -3808,7 +3808,7 @@ fn raster_wrappers(style: &qgis::Style, name: &str, report: &mut Report) {
     if (style.inverted && around) || style.inverted_around_merged {
         report.lost(
             name,
-            NoteKind::Skipped,
+            NoteKind::Approximated,
             LossCode::ApproximatedPolygonsInverted,
             "its inverted polygon renderer, which fills only around polygons",
         );
@@ -3816,7 +3816,7 @@ fn raster_wrappers(style: &qgis::Style, name: &str, report: &mut Report) {
     if style.merged && around {
         report.lost(
             name,
-            NoteKind::Skipped,
+            NoteKind::Approximated,
             LossCode::ApproximatedMergedFeatures,
             "its merged feature renderer, which merges only lines and polygons",
         );
@@ -3841,11 +3841,16 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
                 );
             }
             if style.heat.is_some() {
-                report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
+                report.lost(
+                    name,
+                    NoteKind::Approximated,
+                    LossCode::ApproximatedQgisImport,
+                    "its heat map renderer, which draws only points",
+                );
             } else if let Some(what) = style.grouping_renderer() {
                 report.lost(
                     name,
-                    NoteKind::Skipped,
+                    NoteKind::Approximated,
                     LossCode::ApproximatedQgisImport,
                     format!("its {what} renderer, which groups only points"),
                 );

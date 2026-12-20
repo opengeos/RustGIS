@@ -320,14 +320,14 @@ fn two_and_a_half_d<'a, 'i>(
     // is taken off.
     style.extrusion = Some(None);
     let Some(symbol) = child(r, "symbol") else {
-        report.lost(layer, NoteKind::Skipped, LossCode::ApproximatedQgisImport, unread);
+        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, unread);
         return;
     };
     let layers: Vec<Node> = symbol.children().filter(|c| c.has_tag_name("layer")).collect();
     let sub = |i: usize| layers.get(i).and_then(|l| child(*l, "symbol"));
     let fill_of = |n: Node| child(n, "layer").and_then(|l| super::prop(&super::props(l), "color").and_then(super::color));
     let Some(roof) = sub(2) else {
-        report.lost(layer, NoteKind::Skipped, LossCode::ApproximatedQgisImport, unread);
+        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, unread);
         return;
     };
     // Read as the renderer's other symbols are, so the roof's data-defined colours and outline
@@ -352,7 +352,7 @@ fn two_and_a_half_d<'a, 'i>(
     let Some(height) = var("qgis_25d_height").filter(|h| !h.is_empty()) else {
         report.lost(
             layer,
-            NoteKind::Skipped,
+            NoteKind::Approximated,
             LossCode::ApproximatedQgisImport,
             "its 2.5D height, which isn't set (QGIS draws such a layer flat): drawn flat",
         );
@@ -361,7 +361,7 @@ fn two_and_a_half_d<'a, 'i>(
     let Some((field, height, factor)) = extrusion_height(height) else {
         report.lost(
             layer,
-            NoteKind::Skipped,
+            NoteKind::Approximated,
             LossCode::ApproximatedQgisImport,
             format!(
                 "its 2.5D height `{}`, which RustGIS's extrusion doesn't take (a number above 0, a field, or a field times a number above 0): drawn flat",
@@ -519,7 +519,7 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     if style.heat.is_some() {
         report.lost(
             layer,
-            NoteKind::Skipped,
+            NoteKind::Approximated,
             LossCode::ApproximatedQgisImport,
             format!("its {what} renderer around a heat map, which is drawn alone"),
         );

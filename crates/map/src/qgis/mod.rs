@@ -859,7 +859,7 @@ impl Style {
             return;
         }
         if layer.geometry_type() != rustgis_data::GeometryType::Point {
-            report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
+            report.lost(name, NoteKind::Approximated, LossCode::ApproximatedQgisImport, "its heat map renderer, which draws only points");
             return;
         }
         // The system its rows are held in, as for an extrusion's height.
@@ -1082,7 +1082,7 @@ impl Style {
                 if level > 0 {
                     report.lost(
                         name,
-                        NoteKind::Skipped,
+                        NoteKind::Approximated,
                         LossCode::ApproximatedQgisImport,
                         format!("the 2.5D height of {level} of {rows} features, whose `{f}` is {what}: drawn flat"),
                     );
@@ -1103,7 +1103,7 @@ impl Style {
         if layer.geometry_type() == rustgis_data::GeometryType::Polygon {
             layer.extrusion = None;
         }
-        report.lost(name, NoteKind::Skipped, LossCode::ApproximatedQgisImport, flat);
+        report.lost(name, NoteKind::Approximated, LossCode::ApproximatedQgisImport, flat);
     }
 
     /// For a layer a 2.5D style didn't raise: takes back the notes on how it is raised (once per
@@ -1150,7 +1150,7 @@ impl Style {
         if let Some(what) = self.grouping_renderer().filter(|_| layer.geometry_type() != rustgis_data::GeometryType::Point) {
             report.lost(
                 name,
-                NoteKind::Skipped,
+                NoteKind::Approximated,
                 LossCode::ApproximatedQgisImport,
                 format!("its {what} renderer, which groups only points: its features drawn ungrouped"),
             );
