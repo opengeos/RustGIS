@@ -1100,12 +1100,7 @@ fn add_styled_layer(
         }
         // A raster draws as it did: a wrapper (or the two nested) is said as its twins above,
         // as `apply_style_to` says a feature style on a raster.
-        if layer.style.inverted || layer.style.inverted_around_merged {
-            report.skipped(name, "its inverted polygon renderer, which fills only around polygons");
-        }
-        if layer.style.merged {
-            report.skipped(name, "its merged feature renderer, which merges only lines and polygons");
-        }
+        raster_wrappers(&layer.style, name, report);
         layer.style.apply(l);
         return Ok(Some(added_name));
     }
@@ -3805,6 +3800,27 @@ fn heat_hides_diagram(s: &Session, id: Option<u32>, name: &str, report: &mut Rep
     }
 }
 
+/// A raster draws as it did: an inverted polygon or merged feature renderer (or the two nested)
+/// in its style is said, as on a layer of points.
+fn raster_wrappers(style: &qgis::Style, name: &str, report: &mut Report) {
+    if style.inverted || style.inverted_around_merged {
+        report.lost(
+            name,
+            NoteKind::Skipped,
+            LossCode::ApproximatedPolygonsInverted,
+            "its inverted polygon renderer, which fills only around polygons",
+        );
+    }
+    if style.merged {
+        report.lost(
+            name,
+            NoteKind::Skipped,
+            LossCode::ApproximatedMergedFeatures,
+            "its merged feature renderer, which merges only lines and polygons",
+        );
+    }
+}
+
 /// [`apply_style`], before the 2.5D notes are settled.
 fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, report: &mut Report) -> Result<bool, String> {
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;
@@ -3837,6 +3853,7 @@ fn apply_style_to(s: &mut Session, id: u32, name: &str, style: &qgis::Style, rep
                     "a feature layer's symbols and labels, which a raster hasn't (only its opacity and scale range are taken)",
                 );
             }
+            raster_wrappers(style, name, report);
             style.apply(l);
         }
     } else {

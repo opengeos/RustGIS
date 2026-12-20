@@ -48365,7 +48365,21 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
     let r = s.run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
     assert!(r["notes"].to_string().contains("its heat map renderer, which draws only points"), "{r}");
+    assert!(r["notes"].to_string().contains("approximated.qgis-import"), "{r}");
     assert!(!r["notes"].to_string().contains("colour bar"), "{r}");
+    // Fill outside and Merge features on a raster: said, each with its code.
+    let r = s
+        .run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-mergedFeatureRenderer-invertedPolygonRenderer.qml")}))
+        .unwrap();
+    let notes = r["notes"].to_string();
+    for said in [
+        "which fills only around polygons",
+        "which merges only lines and polygons",
+        "approximated.polygons-inverted",
+        "approximated.merged-features",
+    ] {
+        assert!(notes.contains(said), "{said}: {r}");
+    }
 }
 
 /// QGIS's 2.5D renderer comes in as an extrusion where the layer is in metres or feet, and lies
