@@ -7344,7 +7344,7 @@ pub fn zip_shapefile_parts(file_name: &str, shp: Vec<u8>, parts: Vec<(&str, Vec<
 }
 
 /// Whether a zip entry is a macOS resource fork (`__MACOSX/`, `._*`), which isn't read.
-fn is_resource_fork(name: &str) -> bool {
+pub(crate) fn is_resource_fork(name: &str) -> bool {
     name.split('/').any(|part| part == "__MACOSX" || part.starts_with("._"))
 }
 

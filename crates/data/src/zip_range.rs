@@ -148,7 +148,7 @@ impl Directory {
 
     /// How many members (not folders, not macOS resource forks) the archive holds.
     pub fn members(&self) -> usize {
-        self.entries.iter().filter(|e| !e.name.ends_with('/') && !fork(&e.name)).count()
+        self.entries.iter().filter(|e| !e.name.ends_with('/') && !crate::io::is_resource_fork(&e.name)).count()
     }
 
     /// The records `want` (Add Data's `"layer"`) needs, in the directory's order, or `None` when
@@ -187,10 +187,11 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     if want.is_empty() {
         return None;
     }
-    let names: Vec<String> = names.map(str::to_ascii_lowercase).collect();
+    // A macOS resource fork, which the whole archive's reader skips, is kept as a folder: no member.
+    let names: Vec<String> = names.map(|n| if crate::io::is_resource_fork(n) { "/".to_string() } else { n.to_ascii_lowercase() }).collect();
     let leaf = |n: &str| n.rsplit('/').next().unwrap_or(n).to_string();
     let folder = |n: &str| n.rsplit_once('/').map(|(f, _)| f.to_string());
-    let member = |n: &str| !n.ends_with('/') && !fork(n);
+    let member = |n: &str| !n.ends_with('/');
     if crate::io::is_zip_geotiff_layer(&want) {
         let named = leaf(&want);
         let stem = named.rsplit_once('.').map_or(named.as_str(), |(s, _)| s).to_string();
@@ -265,12 +266,6 @@ pub fn choose<'a>(names: impl Iterator<Item = &'a str>, want: &str) -> Option<Ve
     (!chosen.is_empty()).then(|| chosen.into_iter().collect())
 }
 
-/// Whether `name` is a macOS resource fork (in `__MACOSX/`, or `._` before its name), which no
-/// reader reads.
-fn fork(name: &str) -> bool {
-    name.split('/').any(|part| part.eq_ignore_ascii_case("__macosx") || part.starts_with("._"))
-}
-
 /// The most a member is inflated to: the whole archive's reader's limit for one member.
 const MOST_EXPANDED: u64 =
     (if crate::zip::MAX_ENTRY < crate::zip::MAX_TOTAL { crate::zip::MAX_ENTRY } else { crate::zip::MAX_TOTAL }) as u64;
@@ -317,6 +312,10 @@ pub struct Assembly {
     out: Vec<u8>,
     central: Vec<u8>,
     count: u16,
+    /// What the members checked expand to, together, and the most they may: the whole archive's
+    /// reader's limit for all its members.
+    inflated: u64,
+    budget: u64,
 }
 
 impl Assembly {
@@ -328,12 +327,15 @@ impl Assembly {
             out: Vec::with_capacity(records.saturating_add(central).saturating_add(22)),
             central: Vec::with_capacity(central),
             count: 0,
+            inflated: 0,
+            budget: crate::zip::MAX_TOTAL as u64,
         }
     }
 
     /// Adds `record`, the octets fetched for `part` of `directory`, once it is the record the
     /// directory says (its local header, its name, its data's size and CRC-32, a member that
-    /// expands within the whole reader's limit for one). Inflating one member can't be interrupted.
+    /// expands within the whole reader's limits, for one and for all together). Inflating one
+    /// member can't be interrupted.
     pub fn add(&mut self, directory: &Directory, part: &Part, record: Vec<u8>) -> Result<(), &'static str> {
         let wrong = "a member's record isn't where the directory says";
         let e = directory.entries.get(part.entry).ok_or(wrong)?;
@@ -354,9 +356,12 @@ impl Assembly {
         let body = usize::try_from(e.compressed).ok().and_then(|n| record.get(start..start.checked_add(n)?)).ok_or(wrong)?;
         let field = |at: usize| u32_at(central, at).ok_or(wrong);
         let (method, flags) = (u16_at(central, 10).ok_or(wrong)?, u16_at(central, 8).ok_or(wrong)?);
-        if flags & 1 != 0 || !holds(method, body, field(16)?, u64::from(field(24)?), MOST_EXPANDED) {
+        let expanded = u64::from(field(24)?);
+        let inflated = self.inflated.saturating_add(expanded);
+        if inflated > self.budget || flags & 1 != 0 || !holds(method, body, field(16)?, expanded, MOST_EXPANDED) {
             return Err("a member's data isn't what the directory says");
         }
+        self.inflated = inflated;
         let at = u32::try_from(self.out.len()).map_err(|_| "too large for a zip")?;
         let mut central = central.to_vec();
         central.get_mut(42..46).ok_or(wrong)?.copy_from_slice(&at.to_le_bytes());
@@ -499,14 +504,18 @@ mod tests {
     }
 
     /// What `want` reads of `archive` by range, as the parts asked for would come, read back.
-    fn by_range(archive: &[u8], want: &str) -> Option<Vec<(String, Vec<u8>)>> {
-        let directory = match after_tail(&archive[archive.len() - TAIL as usize..], TAIL) {
+    fn directory_of(archive: &[u8]) -> Directory {
+        match after_tail(&archive[archive.len() - TAIL as usize..], TAIL) {
             AfterTail::Directory(d) => d,
             AfterTail::Fetch { first, last, entries } => {
                 Directory::parse(archive[first as usize..=last as usize].to_vec(), first, entries).unwrap()
             }
             other => panic!("{other:?}"),
-        };
+        }
+    }
+
+    fn by_range(archive: &[u8], want: &str) -> Option<Vec<(String, Vec<u8>)>> {
+        let directory = directory_of(archive);
         let parts = directory.pick(want)?;
         let mut built = Assembly::new(&directory, &parts);
         for p in &parts {
@@ -517,6 +526,24 @@ mod tests {
 
     fn filler() -> Member {
         member("filler.bin", vec![7; 70_000])
+    }
+
+    /// Members are checked only within the most inflated for all together: past it, the next one
+    /// isn't inflated, and the whole archive is read.
+    #[test]
+    fn members_past_the_most_inflated_together_are_not_inflated() {
+        let archive = build(&[member("a.csv", b"lon,lat\n1,2\n".repeat(10)), member("a.prj", vec![b'x'; 100]), filler()]);
+        let directory = directory_of(&archive);
+        let parts = directory.pick("a").unwrap();
+        assert_eq!(parts.len(), 2);
+        let added = |budget: u64| {
+            let mut built = Assembly::new(&directory, &parts);
+            built.budget = budget;
+            parts.iter().map(|p| built.add(&directory, p, archive[p.first as usize..=p.last as usize].to_vec()).is_ok()).collect::<Vec<_>>()
+        };
+        // 120 and 100 octets.
+        assert_eq!(added(220), [true, true]);
+        assert_eq!(added(219), [true, false]);
     }
 
     /// A member is checked against its directory record only within the most inflated for one:

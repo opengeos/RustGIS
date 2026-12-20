@@ -299,6 +299,10 @@ fn a_read_by_range_says_once_what_it_left_out() {
     let (tx, rx) = std::sync::mpsc::channel();
     crate::cmd::layer::download_data_picking(&url, false, Some("Escolas"), 1 << 30, Box::new(move |r| drop(tx.send(r))));
     let got = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap();
+    // An add that fails leaves what was left out to the add that succeeds.
+    let bad = s.download_started();
+    assert!(s.download_landed(bad, b"not a zip".to_vec()));
+    assert!(s.run("layer.addDownload", &json!({"id": bad, "url": url, "layer": "Escolas"})).is_err());
     let id = s.download_started();
     assert!(s.download_landed(id, got));
     s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": "Escolas"})).unwrap();
@@ -321,6 +325,12 @@ fn a_read_by_range_says_once_what_it_left_out() {
     assert_eq!(features(&s, &r["layer"]), 6_000, "{r}");
     assert!(left_out(&s, mark).is_empty(), "{:?}", left_out(&s, mark));
     assert!(forked.ranges.lock().unwrap().iter().all(|r| !r.is_empty()), "{:?}", forked.ranges.lock().unwrap());
+
+    // A folder named so in another case is no fork: the whole archive's reader reads it.
+    let folder = serve(zip(&[("escolas.csv", csv.as_bytes(), false), ("__macosx/y.csv", b"lon,lat\n1,2\n", false)]), true);
+    let mark = s.notice_mark();
+    s.run("layer.addUrl", &json!({"url": format!("{}/t.zip", folder.base), "layer": "escolas"})).unwrap();
+    assert_eq!(left_out(&s, mark), ["1 member of t.zip not read: only the files of layer 'escolas' were fetched"]);
 }
 
 /// A Cancel asked for while the ranged read fails stops before the whole archive is downloaded.

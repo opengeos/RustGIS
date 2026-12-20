@@ -11223,8 +11223,6 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
     let asked = if coverage { super::raster::coverage_system(s, p, &url) } else { None };
     // A service's answer said so already ([`features_answer`](super::service::features_answer)).
     let unread = if service || coverage { None } else { unread_pages_note(p, &url, &bytes) };
-    // The members of a zip the app's read by range left out (#5084), said once it is added.
-    let unfetched = super::zip_range::take_left_out(&url, ps(p, "layer"));
     let r = super::raster::add_named_bytes_read(
         s,
         p,
@@ -11233,6 +11231,9 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         b(p, "zoom"),
         super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref(), fetched: is_grads_address(&url) },
     )?;
+    // The members of a zip the app's read by range left out (#5084), said once it is added: an add
+    // that failed leaves them to the next.
+    let unfetched = super::zip_range::take_left_out(&url, ps(p, "layer"));
     super::zip_range::say_left_out(s, unfetched);
     for note in [left_out, cut].into_iter().flatten() {
         s.notify(note, false);
