@@ -215,8 +215,11 @@ pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
 /// Not raster tiles, a GeoTIFF, a raster archive, vector tiles drawn in shapes alone (the named
 /// layers' colours, own style layers without a symbol layer), a style of pictures alone (a
 /// satellite basemap's), or one that can't be read (it draws nothing). The style is asked for,
-/// which starts loading it.
+/// which starts loading it, as the layer's tiles are drawn: under the open guard the layer kept
+/// (#4005). A symbol layer is counted by its kind and visibility alone: one whose source the style
+/// lacks draws nothing, though it counts (the style says what it left out).
 pub fn draws_labels(t: &TileLayer) -> bool {
+    let _guard = t.open_guard.enter();
     match t.kind {
         TileKind::Raster | TileKind::Cog => return false,
         TileKind::PmTiles | TileKind::MbTiles => match draws_pictures(t) {
