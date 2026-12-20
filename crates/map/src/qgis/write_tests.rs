@@ -1270,6 +1270,8 @@ fn an_extrusion_reads_back_as_written() {
         assert_eq!(said.iter().any(|(_, t)| t.starts_with("its extrusion's cast shadow")), x.shadows, "{said:?}");
         // QGIS reads the height and angle, the layer's variables, only with its custom properties.
         assert!(written.text.contains("styleCategories=\"Symbology|Rendering|CustomProperties\""), "{}", written.text);
+        // Drawn in the order QGIS's 2.5D renderer sorts its features by (farthest first).
+        assert!(written.text.contains("type=\"25dRenderer\"") && written.text.contains("enableorderby=\"1\""), "{}", written.text);
         let (back, _) = round_trip(&l);
         let b = back.extrusion.clone().expect("an extrusion");
         assert_eq!((&b.field, b.lighting, b.shadows), (&x.field, x.lighting, x.shadows), "{}", written.text);
