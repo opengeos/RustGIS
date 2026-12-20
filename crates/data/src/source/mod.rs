@@ -661,6 +661,12 @@ pub trait FeatureSource: Send + Sync {
     fn numbers_rows(&self) -> bool {
         false
     }
+    /// Cached PostGIS server-side cluster + database identity (`<system_identifier>:<datname>`),
+    /// non-blocking (never opens a connection or runs a query); `None` for non-PostGIS sources or
+    /// when unavailable.
+    fn postgis_server_id(&self) -> Option<String> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -1908,7 +1914,11 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
             n.saturating_add(chunk_memory::feature_bytes(f) as u64).saturating_add(pad)
         });
         let needed = features.len().saturating_add(chunk.len());
-        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes));
+        // An unfinished last part's typed columns stay held while it is decoded to take the
+        // chunk's first rows. `held` already counts that part's rows as values, so they count
+        // twice: on the safe side, as is the tail the decode briefly holds both ways.
+        let tail = features.encoded_tail_bytes() as u64;
+        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes)).saturating_add(tail);
         if estimate > budget {
             return Err(too_large());
         }
@@ -2330,8 +2340,17 @@ pub(crate) fn gpkg_reproject(srs_id: i64, row: Option<GpkgSrs>, notes: &mut crat
     if let Some(reproject) = declared_reproject(declared, notes) {
         return reproject;
     }
+    // The spec's "undefined cartesian" id -1 is a flat local plane, of no stated unit: read as a
+    // local engineering system in metres (#1971), and said.
+    if srs_id == -1 {
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::AssumedEngineeringCrs,
+            format!("{what} is the GeoPackage's undefined Cartesian system; read as a local engineering system in metres"),
+        ));
+        return Ok(Reproject::from_crs(Crs::Engineering, notes));
+    }
     // Longitude/latitude is what WGS 84 and the spec's "undefined geographic" id 0 mean; any other
-    // id, the "undefined cartesian" -1 too, is assumed to be it.
+    // id is assumed to be it.
     if srs_id != 0 && srs_id != 4326 {
         notes.push(crate::loss::Note::loss(
             crate::loss::LossCode::AssumedCrs,

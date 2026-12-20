@@ -2047,6 +2047,21 @@ fn tile_row(app: &mut RustGisApp, ui: &mut Ui, i: usize, moves: [bool; 2], reord
             }
         })
         .on_hover_text(tl!("How the layer's colours combine with the tile layers and basemap beneath."));
+        // Shown only inside a polygon layer's shapes (#2530), as a layer's Masking menu offers.
+        crate::widgets::submenu(ui, tl!("Masking"), |ui| {
+            if ui.radio(tile.mask.is_none(), tl!("No mask")).clicked() {
+                action = Some(("map.setTiles", json!({"index": i, "mask": null})));
+                ui.close();
+            }
+            let polygons = app.session.map().layers.iter().filter(|l| l.geometry_type() == GeometryType::Polygon);
+            for name in polygons.map(|l| l.name.clone()).collect::<Vec<_>>() {
+                let on = tile.mask.as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&name));
+                if ui.radio(on, crate::i18n::shaped(&name)).clicked() {
+                    action = Some(("map.setTiles", json!({"index": i, "mask": name})));
+                    ui.close();
+                }
+            }
+        });
         // Picture tiles drawn larger or smaller than their own pixels: blended, or each a block (#2804).
         // Only for pictures: not vector tiles, a style, or an archive holding vector tiles or not
         // read yet.
@@ -2815,6 +2830,12 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
             ui.close();
         }
     }
+    if l.is_raster() && crate::analysispane::section_shown(&app.session, "georeference") && ui.button(tl!("Georeference…")).clicked() {
+        if let Err(e) = app.run("ui.georeference", json!({"layer": l.id})) {
+            app.session.notify(e, true);
+        }
+        ui.close();
+    }
     if !l.is_raster() && ui.button(tl!(if l.labels.enabled { "Turn Labels Off" } else { "Label" })).clicked() {
         let _ = app.run("labels.enable", json!({"layer": l.id}));
         ui.close();
@@ -3361,6 +3382,11 @@ pub struct GpForm {
     pub web_load: Option<crate::Slot<Result<String, String>>>,
     /// A tool running in the browser's GeoLibre runner: its run id, and where the result lands.
     pub web_run: Option<(u64, &'static str, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>)>,
+    /// A GeoLibre run a plugin command left to the app (the browser's, #3890), running in the
+    /// browser's runner: what is kept of it, where its answer lands, and whether it was cancelled
+    /// (its answer is then dropped; it holds the runner until it comes).
+    pub left_run:
+        Option<(rustgis_engine::cmd::plugins::geolibre_runs::Running, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>, bool)>,
     /// A plugin tool running on a thread of its own, so the window stays responsive.
     pub plugin_run: Option<PluginJob>,
     /// A built-in tool running on a thread of its own, likewise (the browser runs them at once).
@@ -3440,6 +3466,29 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
     }
 }
 
+/// Runs a built-in tool from outside the Geoprocessing pane (a Needs attention row's Check again),
+/// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
+/// desktop. While another tool runs, its form opens with these values instead, to run from there.
+pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if app.gp.tool_run.is_some() {
+            let _ = app.run("ui.gp.open", json!({"tool": tool, "values": params}));
+            return;
+        }
+        start_tool_run(app, tool, &params, ctx);
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = ctx;
+        let r = app.run("gp.run", json!({"tool": tool, "params": params}));
+        app.gp.last = Some(match r {
+            Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
+            Err(e) => (false, vec![e]),
+        });
+    }
+}
+
 /// Applies a built-in tool run that finished on its thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn poll_tool_run(app: &mut RustGisApp, ctx: &egui::Context) {
@@ -3458,8 +3507,9 @@ pub fn poll_tool_run(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let (id, tool) = (job.id, job.tool);
     app.gp.tool_run = None;
+    let mark = app.session.notice_mark();
     let r = rustgis_engine::cmd::gp::tool_complete(&mut app.session, id, done).and_then(|_| app.finish_gp(id));
-    finished(app, tool, r);
+    finished(app, tool, r, mark);
 }
 
 /// Starts a plugin tool on a thread of its own; [`poll_plugin_run`] applies what it returns.
@@ -3509,8 +3559,9 @@ pub fn poll_plugin_run(app: &mut RustGisApp, ctx: &egui::Context) {
     };
     let (id, tool) = (job.id, job.tool);
     app.gp.plugin_run = None;
+    let mark = app.session.notice_mark();
     let r = rustgis_engine::cmd::gp::plugin_complete(&mut app.session, id, result).and_then(|_| app.finish_gp(id));
-    finished(app, tool, r);
+    finished(app, tool, r, mark);
 }
 
 /// Says that a tool's run was dropped: its project closed while it ran.
@@ -3519,8 +3570,18 @@ fn dropped(app: &mut RustGisApp, tool: &'static str) {
     app.session.notify(crate::i18n::fmt("{tool} was stopped: its project was closed while it ran.", &[("tool", tl_raw!(name))]), false);
 }
 
-/// Shows how an asynchronous tool run went: under its form when it's open, else as a notice.
-fn finished(app: &mut RustGisApp, tool: &'static str, r: Result<Value, String>) {
+/// Says a background run's failure as an error notice, unless what it ran since `mark` already
+/// said it: `gp.finish`, as any command, says its own failure, under its command's name.
+pub(crate) fn notify_failure_once(app: &mut RustGisApp, mark: u64, error: &str) {
+    let text = Session::redacted(error);
+    if !app.session.notices_since(mark).iter().any(|notice| notice.error && notice.text == text.as_str()) {
+        app.session.notify_redacted(text, true);
+    }
+}
+
+/// Shows how an asynchronous tool run went: under its form when it's open, else as a notice,
+/// said once (`mark`: before it was delivered, see [`notify_failure_once`]).
+fn finished(app: &mut RustGisApp, tool: &'static str, r: Result<Value, String>, mark: u64) {
     let last = match r {
         Ok(_) => (true, app.session.project.gp_history.last().map(|h| h.messages.clone()).unwrap_or_default()),
         Err(e) => (false, vec![e]),
@@ -3529,7 +3590,7 @@ fn finished(app: &mut RustGisApp, tool: &'static str, r: Result<Value, String>) 
     if app.gp.tool == Some(tool) {
         app.gp.last = Some(last);
     } else if !last.0 {
-        app.session.notify(last.1.join("\n"), true);
+        notify_failure_once(app, mark, &last.1.join("\n"));
     } else {
         let name = rustgis_engine::analysis::tool(tool).map(|t| t.name).unwrap_or(tool);
         app.session.notify(crate::i18n::fmt("Finished: {tool}", &[("tool", tl_raw!(name))]), false);
@@ -3575,10 +3636,33 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
     }
     if let Some((id, tool, out)) = app.gp.web_run.as_ref().and_then(|(id, tool, slot)| take(slot).map(|o| (*id, *tool, o))) {
         app.gp.web_run = None;
+        let mark = app.session.notice_mark();
         let r = rustgis_engine::cmd::gp::external_complete(&mut app.session, id, out).and_then(|_| app.finish_gp(id));
-        finished(app, tool, r);
+        finished(app, tool, r, mark);
     }
-    if app.gp.web_load.is_some() || app.gp.web_run.is_some() {
+    // A GeoLibre run a plugin command left to the app (#3890): its answer handed back, after which
+    // the command runs again; then the next one started, one at a time and never beside the pane's.
+    if let Some((running, out, cancelled)) = app.gp.left_run.as_ref().and_then(|(r, slot, c)| take(slot).map(|o| (r.clone(), o, *c))) {
+        app.gp.left_run = None;
+        // A cancelled run's answer is dropped: its command was answered when it was cancelled.
+        if !cancelled {
+            // Landing mid-drag, as a Tools pane run does: the drag's preview is taken out first (#4604).
+            without_drag_previews(app, true, |app| app.session.geolibre_run_landed(&running, out));
+            app.map.invalidate();
+        }
+    }
+    if app.gp.left_run.is_none()
+        && app.gp.web_run.is_none()
+        && app.services.geolibre_run.is_some()
+        && let Some(left) = app.session.next_geolibre_run()
+        && let Some(start) = &app.services.geolibre_run
+    {
+        let (run, running) = left.start();
+        let slot = crate::Slot::default();
+        start(run, slot.clone());
+        app.gp.left_run = Some((running, slot, false));
+    }
+    if app.gp.web_load.is_some() || app.gp.web_run.is_some() || app.gp.left_run.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
@@ -3896,7 +3980,7 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             geolibre_uninstall(app, ui, t);
         });
         if let Some(e) = &app.gp.uninstall_error {
-            ui.label(egui::RichText::new(e).size(11.0).color(t.red));
+            ui.push_id("uninstall_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.size(11.0).color(t.red)));
         }
     }
     // The pinned release's page, as `gp::geolibre_status` gives it; none, no link (never the latest
@@ -3944,7 +4028,7 @@ fn geolibre_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 }
             }
             if let Some(error) = &app.gp.install_error {
-                ui.label(egui::RichText::new(error).size(11.0).color(t.red));
+                ui.push_id("install_error", |ui| crate::diagnosticlog::error_line(ui, error, |text| text.size(11.0).color(t.red)));
             }
         },
     );
@@ -4186,7 +4270,7 @@ fn geolibre_web_card(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 start_geolibre_load(app);
             }
             if let Some(error) = &app.gp.install_error {
-                ui.label(egui::RichText::new(error).size(11.0).color(t.red));
+                ui.push_id("install_error", |ui| crate::diagnosticlog::error_line(ui, error, |text| text.size(11.0).color(t.red)));
             }
         });
 }
@@ -4620,16 +4704,18 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     });
                 });
                 if let Some(e) = &app.gp.uninstall_error {
-                    ui.label(egui::RichText::new(e).size(11.0).color(t.red));
+                    ui.push_id("uninstall_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.size(11.0).color(t.red)));
                 }
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Some(e) = &app.gp.language_error {
-                    ui.label(egui::RichText::new(e).size(11.0).color(t.red));
+                    ui.push_id("language_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.size(11.0).color(t.red)));
                 } else if let Some(e) =
                     rustgis_engine::cmd::gp::geolibre_language_error(crate::i18n::current().code()).filter(|_| !crate::i18n::pseudo_on())
                 {
-                    let e = crate::i18n::fmt("The kept tool translations can't be read: {error}", &[("error", &e)]);
-                    ui.label(egui::RichText::new(e).size(11.0).color(t.red));
+                    let e = crate::diagnosticlog::lead_code(&e, |e| {
+                        crate::i18n::fmt_raw("The kept tool translations can't be read: {error}", &[("error", e)])
+                    });
+                    ui.push_id("language_error", |ui| crate::diagnosticlog::error_line(ui, &e, |text| text.size(11.0).color(t.red)));
                 }
                 geolibre_passed_over(app, ui, t, false);
                 #[cfg(not(target_arch = "wasm32"))]
@@ -5030,7 +5116,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.add_space(8.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         // One browser run at a time, and one background run.
-        let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none();
+        let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none() && app.gp.left_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
         let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
@@ -5724,6 +5810,13 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.add_space(6.0);
     if ui.button(tl!("Import QGIS Style…")).on_hover_text(tl!("Style this layer as a QGIS layer style file (.qml) does")).clicked() {
         let _ = app.run("ui.openItem", json!({"kind": "qgisStyle"}));
+    }
+    if !l.graphics
+        && l.raster.is_none()
+        && l.geometry_type() != GeometryType::None
+        && ui.button(tl!("Export QGIS Style…")).on_hover_text(tl!("Save this layer's look as a QGIS layer style file (.qml)")).clicked()
+    {
+        let _ = app.run("ui.saveItem", json!({"kind": "qgisStyle"}));
     }
 }
 
@@ -8181,21 +8274,102 @@ impl SizeByDraft {
     }
 }
 
-fn scan_numeric_range(column: &rustgis_engine::data::ColumnSnapshot, cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<(f64, f64)> {
+#[cfg(not(target_arch = "wasm32"))]
+const SIZE_BY_PARALLEL_MIN_ROWS: usize = 65_536;
+
+fn scan_numeric_chunk(column: &rustgis_engine::data::ColumnSnapshot, chunk: usize) -> (f64, f64) {
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-    let mut cancelled = false;
-    column.for_each_while(|i, v| {
-        if i.is_multiple_of(4096) && cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
-            cancelled = true;
-            return false;
-        }
+    column.for_each_in_chunk(chunk, |_, v| {
         if let Some(v) = v.as_f64().filter(|v| v.is_finite()) {
+            // Normalize -0.0 to +0.0 so min/max reduction across parallel chunks matches serial
+            // output bit for bit regardless of chunk completion order.
+            let v = if v == 0.0 { 0.0 } else { v };
             lo = lo.min(v);
             hi = hi.max(v);
         }
         true
     });
-    (!cancelled && lo.is_finite() && hi.is_finite() && hi > lo).then_some((lo, hi))
+    (lo, hi)
+}
+
+fn scan_numeric_range_with_threads(
+    column: &rustgis_engine::data::ColumnSnapshot,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    threads: usize,
+) -> Option<(f64, f64)> {
+    use std::sync::atomic::Ordering;
+    let chunks = column.chunk_count();
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut cancelled = false;
+    #[cfg(not(target_arch = "wasm32"))]
+    let worker_count = if column.len() >= SIZE_BY_PARALLEL_MIN_ROWS && chunks > 1 { threads.min(chunks).max(1) } else { 1 };
+    #[cfg(target_arch = "wasm32")]
+    let worker_count = {
+        let _ = threads;
+        1usize
+    };
+    if worker_count <= 1 {
+        for chunk in 0..chunks {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                cancelled = true;
+                break;
+            }
+            let (c_lo, c_hi) = scan_numeric_chunk(column, chunk);
+            lo = lo.min(c_lo);
+            hi = hi.max(c_hi);
+        }
+    } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::atomic::{AtomicBool, AtomicUsize};
+            let next = AtomicUsize::new(0);
+            let stopped = AtomicBool::new(false);
+            let run_worker = || -> (f64, f64) {
+                let (mut w_lo, mut w_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+                loop {
+                    if stopped.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                        stopped.store(true, Ordering::Relaxed);
+                        break;
+                    }
+                    let chunk = next.fetch_add(1, Ordering::Relaxed);
+                    if chunk >= chunks {
+                        break;
+                    }
+                    let (c_lo, c_hi) = scan_numeric_chunk(column, chunk);
+                    w_lo = w_lo.min(c_lo);
+                    w_hi = w_hi.max(c_hi);
+                }
+                (w_lo, w_hi)
+            };
+            let mut partials = Vec::with_capacity(worker_count);
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (1..worker_count)
+                    .filter_map(|_| std::thread::Builder::new().name("size-by-chunk".into()).spawn_scoped(scope, run_worker).ok())
+                    .collect();
+                partials.push(run_worker());
+                for h in handles {
+                    match h.join() {
+                        Ok(part) => partials.push(part),
+                        // A panicked worker took its chunks' range with it: end the scan as
+                        // incomplete rather than returning a silently too-narrow range.
+                        Err(_) => stopped.store(true, Ordering::Relaxed),
+                    }
+                }
+            });
+            cancelled = stopped.load(Ordering::Relaxed) || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+            for (c_lo, c_hi) in partials {
+                lo = lo.min(c_lo);
+                hi = hi.max(c_hi);
+            }
+        }
+    }
+    // Reject spans where `hi - lo` overflows to infinity (e.g. -1e308..1e308) so Size-by keeps
+    // usable 0..100 defaults rather than populating bounds `layer.sizeBy` rejects on Apply (#5064).
+    (!cancelled && lo.is_finite() && hi.is_finite() && hi > lo && (hi - lo).is_finite()).then_some((lo, hi))
+}
+
+fn scan_numeric_range(column: &rustgis_engine::data::ColumnSnapshot, cancel: Option<&std::sync::atomic::AtomicBool>) -> Option<(f64, f64)> {
+    scan_numeric_range_with_threads(column, cancel, rustgis_engine::data::threads::max())
 }
 
 type SizeByScan = (std::sync::Arc<std::sync::Mutex<Option<Option<(f64, f64)>>>>, Option<std::sync::Arc<std::sync::atomic::AtomicBool>>);
@@ -9283,7 +9457,7 @@ fn raster_details(ui: &mut Ui, rl: &rustgis_engine::map::RasterLayer, t: &Tokens
             error => {
                 ui.label(egui::RichText::new(tl!("The raster's data couldn't be read.")).color(t.red));
                 if let Some(e) = error {
-                    ui.label(egui::RichText::new(e).size(11.0));
+                    crate::diagnosticlog::error_line(ui, e, |text| text.size(11.0));
                 }
             }
         }
@@ -11836,6 +12010,30 @@ pub(crate) mod tests {
             assert!(h.query_by_label_contains("[error.").is_none(), "{message}");
             assert_eq!(h.query_by_label("Technical details").is_some(), details, "{message}");
         }
+    }
+
+    /// A background tool that fails once another tool's form is open is said once: `gp.finish`
+    /// says it as it lands, with its code, so the pane adds no second notice of the same failure.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tool_failing_under_another_form_is_said_once() {
+        let mut app = RustGisApp::with_sample();
+        let _ = app.run("ui.gp.open", json!({"tool": "buffer"}));
+        let ctx = egui::Context::default();
+        start_tool_run(&mut app, "buffer", &json!({"input": "Cities", "distance": "abc"}), &ctx);
+        assert!(app.gp.tool_run.is_some(), "{:?}", app.gp.last);
+        let _ = app.run("ui.gp.open", json!({"tool": "clip"}));
+        let mark = app.session.notice_mark();
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while app.gp.tool_run.is_some() {
+            assert!(std::time::Instant::now() < end, "the run never landed");
+            std::thread::sleep(std::time::Duration::from_millis(10)); // test-wait: the background tool lands
+            poll_tool_run(&mut app, &ctx);
+        }
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).map(|n| n.text.clone()).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].starts_with("[error.invalid-parameter] "), "{errors:?}");
+        assert!(app.gp.last.is_none(), "not under the other tool's form");
     }
 
     /// The tool running stays in view, with its Cancel button, when the pane goes back to the
@@ -15884,6 +16082,40 @@ mod install_completion_tests {
         // Cancelled scan returns None cleanly.
         let cancel = std::sync::atomic::AtomicBool::new(true);
         assert!(scan_numeric_range(&snap, Some(&cancel)).is_none());
+        // Overflowing numeric span (e.g. -1e308..1e308 where `hi - lo` is infinite) is rejected
+        // so Size-by keeps usable 0..100 defaults (#5064).
+        let mut extreme = rustgis_engine::data::Dataset::new(
+            "Extreme",
+            rustgis_engine::data::GeometryType::Point,
+            vec![rustgis_engine::data::Field::new("v", rustgis_engine::data::FieldType::Double)],
+        );
+        extreme.push(None, vec![rustgis_engine::data::Value::Float(-1e308)]);
+        extreme.push(None, vec![rustgis_engine::data::Value::Float(1e308)]);
+        assert!(scan_numeric_range(&extreme.features.column_snapshot(0), None).is_none());
+        // Parallel chunk scan over >= SIZE_BY_PARALLEL_MIN_ROWS matches 1-thread output bit for
+        // bit, including signed-zero normalization when -0.0 and +0.0 appear in different chunks.
+        let mut big = rustgis_engine::data::Dataset::new(
+            "Big",
+            rustgis_engine::data::GeometryType::Point,
+            vec![rustgis_engine::data::Field::new("v", rustgis_engine::data::FieldType::Double)],
+        );
+        for i in 0..(SIZE_BY_PARALLEL_MIN_ROWS + 500) {
+            let v = match i {
+                0 => -0.0,
+                5000 => 0.0,
+                _ => (i as f64) * 0.5,
+            };
+            big.push(None, vec![rustgis_engine::data::Value::Float(v)]);
+        }
+        let big_snap = big.features.column_snapshot(0);
+        let serial = scan_numeric_range_with_threads(&big_snap, None, 1);
+        let parallel = scan_numeric_range_with_threads(&big_snap, None, 4);
+        assert_eq!(serial.map(|(a, b)| (a.to_bits(), b.to_bits())), parallel.map(|(a, b)| (a.to_bits(), b.to_bits())));
+        assert_eq!(
+            serial.map(|(a, b)| (a.to_bits(), b.to_bits())),
+            Some((0.0_f64.to_bits(), (((SIZE_BY_PARALLEL_MIN_ROWS + 499) as f64) * 0.5).to_bits()))
+        );
+        assert!(scan_numeric_range_with_threads(&big_snap, Some(&cancel), 4).is_none());
         // A pending SizeByDraft drops a stale scan result if the layer's features changed.
         let stale_rows = app.session.map().layer(cities_id).unwrap().dataset.features.allocation_key();
         let stale_slot = std::sync::Arc::new(std::sync::Mutex::new(Some(Some((1.0, 2.0)))));

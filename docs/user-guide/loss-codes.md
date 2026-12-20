@@ -245,11 +245,11 @@ A TIFF's internal transparency mask was left out, so masked pixels show their st
 
 ### `dropped.photo-position` { #dropped.photo-position }
 
-A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.
+A picture's EXIF held a GPS position that was not used, or one that could not be read: the picture was read as a raster without coordinates.
 
-**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, and opening a project that holds it.
+**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, adding a JPEG whose GPS position can't be read (out of range, or past what the photo reader accepts) so that it opens as a picture without coordinates, and opening a project that holds it.
 
-**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.
+**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer (not when its position could not be read); to place the picture itself, georeference it.
 
 ### `dropped.over-limit` { #dropped.over-limit }
 
@@ -358,9 +358,9 @@ An ArcGIS package held data outside the folders RustGIS opens (its commondata fo
 
 A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.
 
-**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read as they are read with it, or whose tile layers' files are missing, one notice per kind naming the layers, and a layer linked to a local file whose read fails. A raster read after the project shows (in the background or in place) that fails says so with a notice of its own, without this code, and a tile archive that is there but damaged isn't checked as the project opens. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
+**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read as they are read with it, or whose tile layers' files are missing, one notice per kind naming the layers, and a layer linked to a local file whose read fails. A raster read after the project shows (in the background or in place) that fails says so with a notice of its own, without this code, and a tile archive that is there but damaged isn't checked as the project opens. A raster whose file is read, however it lands, as the other kind than its map (a local engineering drawing on a map with a place on the globe, or the other way round) isn't shown there, said with this code. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
 
-**What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source.
+**What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source. A raster read as the other kind than its map: add it to a map of its own.
 
 ### `dropped.package-item` { #dropped.package-item }
 
@@ -475,6 +475,14 @@ Draw effects of an imported style were left out: the drop shadows and outer glow
 **Where you see it:** importing a QGIS project or style with draw effects (`.qgs`, `.qgz`, `.qml`).
 
 **What to do:** To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.
+
+### `dropped.qgis-export` { #dropped.qgis-export }
+
+A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (labels, drop shadows and glows, classes of an empty value, heat maps, point clusters and displacement, extrusion, merged features and inverted polygons, diagrams, sizes, colours and angles from fields or expressions, reference scales, masks, definition queries and time windows, points' hash marks, lines of markers and arrow lines), or that QGIS has no setting for (hexagon and square bins, display filters, draw priority).
+
+**Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
+
+**What to do:** Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.
 
 ### `dropped.arrow-line` { #dropped.arrow-line }
 
@@ -592,6 +600,35 @@ arrows drawn as the built-in arrow. `layout.update` refuses such an SVG when it 
 is a saved layout that holds one: a file written by another version, or edited by hand.
 
 **What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.
+
+### `dropped.style-picture` { #dropped.style-picture }
+
+A marker a QGIS style or project draws with a picture it names by file was drawn as a circle: for a call by the Assistant, an agent or a plugin, RustGIS reads only the pictures embedded in the style or project, since one it names by file may be anywhere and isn't among the files the call lists.
+
+**Where you see it:** Add Data's answer (its `qgisStyle` notes), or Import QGIS Style's or Import
+QGIS Project's answer, and the notice it gives, for a call by the Assistant, an MCP agent or a
+plugin, counting the markers drawn as circles. Your own call reads the pictures.
+
+**What to do:** Run Add Data, Import QGIS Style or Import QGIS Project yourself in RustGIS to read the pictures; or embed the pictures in the style or project.
+
+### `dropped.marker-picture` { #dropped.marker-picture }
+
+A marker of a QGIS style or project was drawn as a circle because the picture it names couldn't be read. For any caller, this can happen when RustGIS doesn't read its address, its file is missing or unreadable, the import has no folder for its relative name, it isn't a PNG, JPEG or SVG RustGIS reads, or it is past an import, image, pixel or memory limit.
+
+**Where you see it:** Add Data's answer (its `qgisStyle` notes), or Import QGIS Style's or Import
+QGIS Project's answer, and the notice it gives, whenever a named raster or SVG marker picture
+cannot be read. This includes pictures at web addresses or network shares, pictures inside a
+`.qgz`, relative names when the import has no folder, missing or unreadable files, images RustGIS
+does not read, and pictures past an import or image limit. A style supplied as `qgisStyleText`
+has no folder and reads only its embedded pictures, for every caller. Markers with no picture and
+markers whose picture comes from a field or expression are plain notes instead, because they do
+not name an unread picture. An empty `base64:` value also names no picture. Print layout shapes and
+lines take only a symbol's fill, stroke, width and dash (they do not draw marker layers or look up
+marker pictures), so a picture named inside a layout symbol gets a plain note instead. A raster
+layer does not use a vector style's symbols, so pictures named only by those symbols do not give
+this loss; the skipped note says that the symbols were left out.
+
+**What to do:** Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.
 
 ### `dropped.element` { #dropped.element }
 
@@ -879,6 +916,14 @@ Arrow lines of an imported style were drawn otherwise than QGIS draws them: widt
 
 **What to do:** Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.
 
+### `approximated.mark-offset` { #approximated.mark-offset }
+
+Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number, or offsets infinite both ways whose sum isn't a number, drawn at none.
+
+**Where you see it:** importing a QGIS project or style with marker offsets (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.
+
 ### `approximated.terrain-tiles` { #approximated.terrain-tiles }
 
 A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.
@@ -966,6 +1011,14 @@ A web style draws part of a layer's symbology differently from the map, such as 
 **Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values; or one whose label classes have a priority field, which the style doesn't hold.
 
 **What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
+
+### `approximated.qgis-export` { #approximated.qgis-export }
+
+An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression written as RustGIS has it, which QGIS may read otherwise, classes by a field whose name QGIS can't read, image markers written as circles, gradient and shapeburst fills written as their first colour, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
+
+**Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
+
+**What to do:** Check the layer in QGIS after loading the style, and set the part the notice names by hand there.
 
 ### `approximated.service-style` { #approximated.service-style }
 
@@ -1069,7 +1122,7 @@ The output of a GeoLibre tool is taken to be in the coordinate system of the too
 
 The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.
 
-**Where you see it:** reading a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
+**Where you see it:** reading a GeoPackage table in the undefined Cartesian system (srs_id -1), or a GeoTIFF or a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
 
 **What to do:** If the coordinates are in another unit, or have a place on the globe, give the coordinate system ("crs" when adding the data, or Define Projection).
 

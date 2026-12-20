@@ -598,6 +598,17 @@ Any command can answer the panel's new state, beside the rest of its answer:
   `nodes` outside a tree, `options` outside a dropdown or a tab row, and `fields` outside a form. Unknown item
   ids and field names are also ignored and reported. Unknown panel-answer keys are reported too;
   echoed `changed` request metadata is accepted.
+- `"open": true` asks for the panel to be shown, as its ribbon button shows it, when the user ran
+  the command from the ribbon, the menu bar, a shortcut, Command Search, a dialog's Run or a panel
+  button, it succeeded, and it answered at once. The rest of the answer is taken first; then the
+  panel's state command, if it declares one, runs as on opening, and what it answers for the same
+  widgets wins. A panel already in view stays as it is, and `"open": false` closes nothing. Runs by
+  scripts, the Assistant, MCP, tasks and the command line that answer at once don't open it. A
+  command that waited for the web before answering opens nothing, whoever ran it, and a notice
+  says so unless the panel is in view: a `host.fetch` whose answer isn't kept yet (in the browser;
+  on the desktop, one asking for more than 2 MiB with `maxBytes`), a download it left to the app, a
+  service or cube read. A value other than `true`, `false` or `null` is reported. `open` is new
+  after RustGIS 0.11.0, which reports it as an unknown panel-answer key.
 - A tree's `nodes` are `[{"id": "env", "label": "Environment", "count": 67, "children": [...]}]`:
   `id` is the value the node gives when chosen, unique in the tree; `label` defaults to the id;
   `count` (a whole number) shows at the right of the row. The nodes come before the values in an
@@ -729,8 +740,8 @@ Inside a request, `host::call(op, params)` sends one of these to RustGIS:
 | any command id (`layer.zoomTo`, `select.byAttributes`, `layer.symbology`…) | what the command returns, within the plugin's permissions |
 
 In the apps a plugin's command (from the ribbon, command search or a panel's widget; not its
-panel's state command) doesn't wait for a download, so where `layer.addUrl` has to
-download a file whole it answers `{"pending": true, "url": …}`: RustGIS downloads the data off the
+panel's state command) doesn't wait for a download, so where `layer.addUrl` has to download a file
+whole it answers `{"pending": true, "url": …}`: RustGIS downloads the data off the
 frame, saying so in the status bar, and adds the layer when it lands (its own undo step), as
 **Home › Add › Add Data › From URL** does. On the desktop that goes for reading a GeoTIFF's,
 FlatGeobuf's or GeoParquet's header too; in the web app a PMTiles archive, a cloud-optimised
@@ -811,6 +822,30 @@ plugin commands waiting for their summaries first, which adds their layers and l
 Search, a script, the assistant) answers `{"pending": true, "summary": n}` instead and its layers
 are added once read ([In the web app](user-guide/analysis.md#trend-analysis)); those reads take
 their turns with the plugins' and count toward the same limits of 4 and 512 MB.
+
+`gp.run` of a GeoLibre tool is left to the app the same way in the web app, including its phone
+layout, where the tools run in the page and answer on a later turn (#3890). The call checks the
+tool's parameters and stages its inputs as the Tools pane does, then answers `{"pending": true}`
+(and the command's answer names the tool in `"running"`). Once the call is kept the tool runs, the
+status bar naming it and the command, with a Cancel, and its result is added when it ends, with its
+own undo step and history entry, as a Tools pane run's is. The command then runs again, and the
+same call, with the same parameters, answers what that run answered (`{"layers"}`), or its error.
+A cancelled run is that call's error; a run the page has already started still finishes, its
+result isn't added, and the next run starts after it. Several in one call run one after another:
+the first is started, and a later one answers `{"pending": true}` and starts when the command runs
+again. Until the user has loaded the GeoLibre tools in the Tools pane (the web app loads them again
+on later visits once they have), no GeoLibre tool is listed and a call naming one by its `geolibre:`
+id fails at once, saying to load them first (display names can only be resolved once the tool list
+is loaded): the call never loads the tool list itself. Once the list is loaded, the runner's
+code is fetched on the first run, which may be the plugin's. Inputs created earlier in the same
+plugin command are refused before staging because suspending the command rolls them back; add
+them in a separate command first. Up to 8 GeoLibre runs wait at a time, the Tools pane's included:
+past that a plugin's call fails, while a Tools pane run drops the oldest waiting run, whose command
+then fails saying so. A run whose copied inputs would go past 512 MB together with the copied inputs
+that count toward the limit is refused. A replaced queued run's copied inputs do not count, and when
+no other run's copied inputs count, the new run starts at any size: a smaller input may fit, and when
+counted inputs already hold 512 MB or more only their end helps. On the desktop the call runs the tool
+while it waits, as before.
 
 While a command waits the window answers, so the user can work and the project can change. The
 status bar says the command is running, and asking for it again with the same parameters does

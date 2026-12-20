@@ -924,6 +924,9 @@ pub(crate) struct UrlWaits {
     reading: Vec<(u64, String, Arc<Mutex<Option<Result<Vec<u8>, String>>>>)>,
     /// Data cubes' summaries being read off the frame ([`super::summary`]).
     pub(super) summaries: Vec<super::summary::Reading>,
+    /// GeoLibre runs plugin commands left to the app in the web app, not yet taken by it
+    /// ([`super::geolibre_runs`]).
+    pub(crate) runs: Vec<super::geolibre_runs::LeftRun>,
     /// Summaries run with callbacks no command waits for any more, whose read under way hasn't
     /// answered yet: they keep their turn until it does, and land nothing.
     pub(super) draining: Vec<super::summary::Reading>,
@@ -1053,8 +1056,8 @@ const MAX_EXPIRED: usize = 1024;
 /// the address the front end downloads, with the range marked in it
 /// ([`crate::cmd::layer::ranged_address`]), and its rows of a box (`"bbox"`) with the box too.
 fn asked_by(asked: &Value, params: &Value) -> bool {
-    // A summary read off the frame has no address: no front end's download is it.
-    if super::summary::is_summary(asked) {
+    // A summary read off the frame, or a GeoLibre run, has no address: no front end's download is it.
+    if super::summary::is_summary(asked) || super::geolibre_runs::is_run(asked) {
         return false;
     }
     let Some(o) = asked.as_object() else { return false };
@@ -1159,6 +1162,11 @@ impl UrlWaits {
         self.added.iter().any(|(m, q)| *m == n && asked_by(q, params))
     }
 
+    /// Whether request `n` is being made: waited for, and not landed.
+    pub(super) fn waits_for(&self, n: u64) -> bool {
+        self.in_flight.iter().any(|(m, ..)| *m == n)
+    }
+
     /// Waits for request `n`, which asked for `asked`.
     pub(super) fn wait(&mut self, n: u64, asked: Value) {
         if !self.has(n) {
@@ -1173,8 +1181,10 @@ impl UrlWaits {
         let late: Vec<(u64, Value)> = self
             .in_flight
             .iter()
-            // A summary still being read has its own end, and its Cancel.
-            .filter(|(n, _, at)| now.saturating_duration_since(*at) >= REQUEST_WAIT && !self.summarising(*n))
+            // A summary still being read, or a GeoLibre run, has its own end, and its Cancel.
+            .filter(|(n, q, at)| {
+                now.saturating_duration_since(*at) >= REQUEST_WAIT && !self.summarising(*n) && !super::geolibre_runs::is_run(q)
+            })
             .map(|(n, q, _)| (*n, q.clone()))
             .collect();
         let mut addresses = Vec::new();
@@ -1499,14 +1509,20 @@ impl Session {
         if !fetching.is_empty() {
             answer["fetching"] = json!(fetching);
         }
+        let (runs, requested): (Vec<&(u64, Value)>, Vec<&(u64, Value)>) =
+            requests.iter().partition(|(_, q)| super::geolibre_runs::is_run(q));
         let (summaries, downloads): (Vec<&(u64, Value)>, Vec<&(u64, Value)>) =
-            requests.iter().partition(|(_, q)| super::summary::is_summary(q));
+            requested.into_iter().partition(|(_, q)| super::summary::is_summary(q));
         if !downloads.is_empty() {
             answer["downloading"] = json!(downloads.iter().map(|(_, q)| q["url"].as_str().map(crate::sources::redact)).collect::<Vec<_>>());
         }
         // A summary read off the frame, by its command's name.
         if !summaries.is_empty() {
             answer["reading"] = json!(summaries.iter().map(|(_, q)| q["summary"].clone()).collect::<Vec<_>>());
+        }
+        // A GeoLibre run left to the app, by its tool's id.
+        if !runs.is_empty() {
+            answer["running"] = json!(runs.iter().map(|(_, q)| super::geolibre_runs::tool_of(q)).collect::<Vec<_>>());
         }
         let numbers = requests.iter().map(|(n, _)| *n).collect();
         for (n, asked) in requests {
@@ -1533,13 +1549,28 @@ impl Session {
         Ok(answer)
     }
 
+    /// Whether request `n` is still kept by `keeps`, a rerun, or one of `retries`.
+    fn request_is_kept<'a>(&self, n: u64, keeps: &[u64], mut retries: impl Iterator<Item = &'a Retry>) -> bool {
+        keeps.contains(&n) || self.rerun_requests.contains(&n) || retries.any(|r| r.requests.contains(&n))
+    }
+
+    /// Whether replacing `command`'s waiting run would give up request `n`: that run waits for it,
+    /// whichever command asked first, and neither the new call nor another waiting run keeps it.
+    #[cfg(feature = "geolibre")]
+    pub(crate) fn replacement_gives_up_request(&self, command: &str, continuation: &crate::policy::Continuation, n: u64) -> bool {
+        let keeps: Vec<u64> = self.call_requests.as_deref().unwrap_or_default().iter().map(|(kept, _)| *kept).collect();
+        let own = |r: &&Retry| r.id == command && self.same_url_caller(&r.continuation, continuation);
+        self.plugin_retries.iter().any(|r| own(&r) && r.requests.contains(&n))
+            && !self.request_is_kept(n, &keeps, self.plugin_retries.iter().filter(|r| !own(r)))
+    }
+
     /// Gives up the downloads `gone` waited for that neither `keeps` (the run replacing it) nor
     /// another waiting run still waits for: the addresses of those not started, which are never
     /// downloaded now. (One under way is refused, and said, when it lands.)
     fn give_up_requests(&mut self, gone: &Retry, keeps: &[u64]) -> Vec<String> {
         let mut cancelled = Vec::new();
         for n in &gone.requests {
-            if !keeps.contains(n) && !self.rerun_requests.contains(n) && !self.plugin_retries.iter().any(|r| r.requests.contains(n)) {
+            if !self.request_is_kept(*n, keeps, self.plugin_retries.iter()) {
                 // Not yet taken by the front end: not downloaded at all, so nothing will land it.
                 let queued: Vec<String> = self
                     .url_requests
@@ -1547,7 +1578,9 @@ impl Session {
                     .filter(|q| q.params()["request"].as_u64() == Some(*n))
                     .filter_map(|q| q.params()["url"].as_str().map(String::from))
                     .collect();
-                self.url_waits.give_up(*n, queued.is_empty());
+                // A GeoLibre run the app hasn't taken isn't run.
+                let run_queued = self.drop_queued_geolibre_run(*n);
+                self.url_waits.give_up(*n, queued.is_empty() && !run_queued);
                 self.url_requests.retain(|q| q.params()["request"].as_u64() != Some(*n));
                 self.retire_abandoned_requests();
                 cancelled.extend(queued);

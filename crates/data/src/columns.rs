@@ -103,51 +103,211 @@ impl Dict {
     }
 }
 
-/// The numbers of a column chunk whose every value is a number of one type (#3902): plain
-/// `i64`s or `f64`s, 8 bytes a row where a [`Value`] takes 24.
+/// The values of a column chunk whose every value has one type (#3902), where a [`Value`] takes
+/// 24 bytes a row: plain `i64`s or `f64`s (8 bytes a row); text packed into one buffer, each
+/// row's end at 4 bytes a row (and no allocation of its own); yes/no as a bit a row; dates as the
+/// `i32` days [`crate::Date`] keeps (4 bytes a row); date-times as the `i64` microseconds
+/// [`crate::DateTime`] keeps (8 bytes a row) and their offset from UTC, once for the chunk when
+/// every row has the same one and 2 bytes a row otherwise. Each hands back exactly the value it
+/// was given, zone and microseconds included.
 #[derive(Clone, Debug)]
 enum Nums {
     Int(Vec<i64>),
     Float(Vec<f64>),
+    /// Boxed, so a column of another kind is no larger for it.
+    Text(Box<Packed>),
+    /// Boxed, as text is.
+    Bool(Box<Bits>),
+    /// Days since 1970-01-01.
+    Date(Vec<i32>),
+    /// Boxed, as text is.
+    DateTime(Box<Moments>),
 }
 
-/// A column chunk kept as numbers ([`Nums`]), with a bit per row saying which rows are set; no
-/// bits when every row is (512 bytes for a full part when some aren't). An empty row holds 0.
+/// A chunk's yes/no values: bit `i % 64` of word `i / 64` is row `i`'s (clear for an empty row).
+#[derive(Clone, Debug)]
+struct Bits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl Bits {
+    fn get(&self, i: usize) -> Option<bool> {
+        (i < self.len).then(|| self.words.get(i / 64).is_some_and(|w| (w >> (i % 64)) & 1 == 1))
+    }
+
+    fn put(&mut self, i: usize, on: bool) {
+        if let Some(word) = self.words.get_mut(i / 64) {
+            if on {
+                *word |= 1 << (i % 64);
+            } else {
+                *word &= !(1 << (i % 64));
+            }
+        }
+    }
+}
+
+/// A chunk's date-times: each row's microseconds as [`crate::DateTime::micros`] gives them (0 for
+/// an empty row), and their offsets from UTC.
+#[derive(Clone, Debug)]
+struct Moments {
+    micros: Vec<i64>,
+    zones: Zones,
+}
+
+/// Where a chunk of date-times keeps their offsets: once, when every row that is set has the same
+/// one (or none), else a row at a time, [`NO_ZONE`] for a row without one.
+#[derive(Clone, Debug)]
+enum Zones {
+    Same(Option<i16>),
+    Each(Vec<i16>),
+}
+
+/// The offset a row of [`Zones::Each`] has when it has no zone: outside what any offset can be
+/// (±18 hours in minutes).
+const NO_ZONE: i16 = i16::MIN;
+
+impl Moments {
+    fn get(&self, i: usize) -> Option<crate::DateTime> {
+        let micros = *self.micros.get(i)?;
+        let zone = match &self.zones {
+            Zones::Same(zone) => *zone,
+            Zones::Each(each) => Some(*each.get(i)?).filter(|&z| z != NO_ZONE),
+        };
+        Some(crate::DateTime::from_stored(micros, zone))
+    }
+
+    /// Writes `at` into row `i`: false, writing nothing, when the chunk keeps one offset for all
+    /// its rows and `at` has another.
+    fn put(&mut self, i: usize, at: crate::DateTime) -> bool {
+        match &mut self.zones {
+            Zones::Same(zone) if *zone != at.offset() => return false,
+            Zones::Same(_) => {}
+            Zones::Each(each) => {
+                if let Some(slot) = each.get_mut(i) {
+                    *slot = at.offset().unwrap_or(NO_ZONE);
+                }
+            }
+        }
+        if let Some(slot) = self.micros.get_mut(i) {
+            *slot = at.micros();
+        }
+        true
+    }
+}
+
+/// Every row's text one after another, and where each row's text ends in it: row `i` is
+/// `text[ends[i - 1]..ends[i]]` (from 0 for the first). An empty row's text is empty.
+#[derive(Clone, Debug)]
+struct Packed {
+    text: String,
+    ends: Vec<u32>,
+}
+
+impl Packed {
+    /// Row `i`'s text, whether or not its bit is set: a Null written over a row leaves it here.
+    fn row(&self, i: usize) -> Option<&str> {
+        let end = *self.ends.get(i)? as usize;
+        let start = i.checked_sub(1).and_then(|j| self.ends.get(j)).map_or(0, |&s| s as usize);
+        Some(self.text.get(start..end).unwrap_or_default())
+    }
+}
+
+/// What type a chunk's values all have, if they have one ([`chunk_kind`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Int,
+    Float,
+    /// Text, with how many bytes all of it takes.
+    Text(usize),
+    Bool,
+    Date,
+    /// Date-times, with the offset every one has (`Some`) or `None` when they differ.
+    DateTime(Option<Option<i16>>),
+}
+
+/// A column chunk kept typed ([`Nums`]), with a bit per row saying which rows are set; no bits
+/// when every row is (512 bytes for a full part when some aren't). An empty row holds 0, no, or no
+/// text.
 #[derive(Clone, Debug)]
 struct Typed {
     nums: Nums,
-    /// Bit `i % 64` of word `i / 64` is set when row `i` holds a number; empty when all do.
+    /// Bit `i % 64` of word `i / 64` is set when row `i` holds a value; empty when all do.
     set: Vec<u64>,
 }
 
-/// Which number type a chunk's values all have, if every value that isn't Null has the same one
-/// (and one does), and whether any is Null.
-fn number_kind(values: &[Value]) -> Option<(bool, bool)> {
-    let (mut ints, mut floats, mut nulls) = (false, false, false);
+/// Which type a chunk's values all have, if every value that isn't Null has the same one (and one
+/// does): integers, floats, text, yes/no, dates or date-times (a date among date-times is another
+/// type), the text no more than the `u32` ends can place (4 GiB, past which the chunk keeps its
+/// values); and whether any is Null.
+fn chunk_kind(values: &[Value]) -> Option<(Kind, bool)> {
+    let (mut kind, mut nulls) = (None, false);
     for v in values {
-        match v {
-            Value::Int(_) => ints = true,
-            Value::Float(_) => floats = true,
-            Value::Null => nulls = true,
+        let this = match v {
+            Value::Int(_) => Kind::Int,
+            Value::Float(_) => Kind::Float,
+            Value::Text(s) => Kind::Text(s.len()),
+            Value::Bool(_) => Kind::Bool,
+            Value::Date(_) => Kind::Date,
+            Value::DateTime(at) => Kind::DateTime(Some(at.offset())),
+            Value::Null => {
+                nulls = true;
+                continue;
+            }
+        };
+        kind = Some(match (kind, this) {
+            (None, k) => k,
+            (Some(Kind::Text(a)), Kind::Text(b)) => {
+                let all = a.saturating_add(b);
+                if u32::try_from(all).is_err() {
+                    return None;
+                }
+                Kind::Text(all)
+            }
+            (Some(Kind::DateTime(a)), Kind::DateTime(b)) => Kind::DateTime(if a == b { a } else { None }),
+            (Some(k), t) if k == t => k,
             _ => return None,
-        }
-        if ints && floats {
-            return None;
-        }
+        });
     }
-    (ints || floats).then_some((ints, nulls))
+    if let Some(Kind::Text(all)) = kind
+        && u32::try_from(all).is_err()
+    {
+        return None;
+    }
+    kind.map(|k| (k, nulls))
 }
 
 impl Typed {
-    /// What a chunk of `len` rows keeps typed: its numbers and, with an empty row, its bits.
-    fn bytes_for(len: usize, nulls: bool) -> usize {
-        len.saturating_mul(size_of::<i64>()).saturating_add(if nulls { len.div_ceil(64).saturating_mul(size_of::<u64>()) } else { 0 })
+    /// What a chunk of `len` rows keeps typed: its numbers, or its text and ends, and, with an
+    /// empty row, its bits.
+    fn bytes_for(len: usize, kind: Kind, nulls: bool) -> usize {
+        let values = match kind {
+            Kind::Int | Kind::Float => len.saturating_mul(size_of::<i64>()),
+            Kind::Text(text) => size_of::<Packed>().saturating_add(text).saturating_add(len.saturating_mul(size_of::<u32>())),
+            Kind::Bool => size_of::<Bits>().saturating_add(len.div_ceil(64).saturating_mul(size_of::<u64>())),
+            Kind::Date => len.saturating_mul(size_of::<i32>()),
+            Kind::DateTime(zone) => size_of::<Moments>()
+                .saturating_add(len.saturating_mul(size_of::<i64>()))
+                .saturating_add(if zone.is_some() { 0 } else { len.saturating_mul(size_of::<i16>()) }),
+        };
+        values.saturating_add(if nulls { len.div_ceil(64).saturating_mul(size_of::<u64>()) } else { 0 })
     }
 
-    /// What typing a chunk of `len` rows allocates while its values are still held: the numbers
-    /// and, with an empty row, the bits, each its own allocation.
-    fn scratch_for(len: usize, nulls: bool) -> usize {
-        allocation_block(len.saturating_mul(size_of::<i64>())).saturating_add(if nulls { Self::bits_scratch(len) } else { 0 })
+    /// What typing a chunk of `len` rows allocates while its values are still held: the numbers,
+    /// or the text and its ends, and, with an empty row, the bits, each its own allocation.
+    fn scratch_for(len: usize, kind: Kind, nulls: bool) -> usize {
+        let values = match kind {
+            Kind::Int | Kind::Float => allocation_block(len.saturating_mul(size_of::<i64>())),
+            Kind::Text(text) => allocation_block(size_of::<Packed>())
+                .saturating_add(allocation_block(text))
+                .saturating_add(allocation_block(len.saturating_mul(size_of::<u32>()))),
+            Kind::Bool => allocation_block(size_of::<Bits>()).saturating_add(Self::bits_scratch(len)),
+            Kind::Date => allocation_block(len.saturating_mul(size_of::<i32>())),
+            Kind::DateTime(zone) => allocation_block(size_of::<Moments>())
+                .saturating_add(allocation_block(len.saturating_mul(size_of::<i64>())))
+                .saturating_add(if zone.is_some() { 0 } else { allocation_block(len.saturating_mul(size_of::<i16>())) }),
+        };
+        values.saturating_add(if nulls { Self::bits_scratch(len) } else { 0 })
     }
 
     /// The bits of a chunk of `len` rows, as allocated.
@@ -155,9 +315,9 @@ impl Typed {
         allocation_block(len.div_ceil(64).saturating_mul(size_of::<u64>()))
     }
 
-    /// `values` as numbers, if [`number_kind`] found them all of one type: `None` when the
+    /// `values` typed ([`Nums`]), if [`chunk_kind`] found them all of one type: `None` when the
     /// buffers can't be had, and the caller keeps the values.
-    fn of(values: &[Value], ints: bool, nulls: bool) -> Option<Typed> {
+    fn of(values: &[Value], kind: Kind, nulls: bool) -> Option<Typed> {
         let len = values.len();
         let mut set = Vec::new();
         if nulls {
@@ -171,14 +331,61 @@ impl Typed {
                 }
             }
         }
-        let nums = if ints {
-            let mut out = reserved::<i64>(len).ok()?;
-            out.extend(values.iter().map(|v| if let Value::Int(n) = v { *n } else { 0 }));
-            Nums::Int(out)
-        } else {
-            let mut out = reserved::<f64>(len).ok()?;
-            out.extend(values.iter().map(|v| if let Value::Float(f) = v { *f } else { 0.0 }));
-            Nums::Float(out)
+        let nums = match kind {
+            Kind::Int => {
+                let mut out = reserved::<i64>(len).ok()?;
+                out.extend(values.iter().map(|v| if let Value::Int(n) = v { *n } else { 0 }));
+                Nums::Int(out)
+            }
+            Kind::Float => {
+                let mut out = reserved::<f64>(len).ok()?;
+                out.extend(values.iter().map(|v| if let Value::Float(f) = v { *f } else { 0.0 }));
+                Nums::Float(out)
+            }
+            Kind::Text(bytes) => {
+                let mut text = String::new();
+                text.try_reserve_exact(bytes).ok()?;
+                let mut ends = reserved::<u32>(len).ok()?;
+                for v in values {
+                    if let Value::Text(s) = v {
+                        text.push_str(s);
+                    }
+                    ends.push(u32::try_from(text.len()).ok()?);
+                }
+                Nums::Text(Box::new(Packed { text, ends }))
+            }
+            Kind::Bool => {
+                let mut words = reserved::<u64>(len.div_ceil(64)).ok()?;
+                words.resize(len.div_ceil(64), 0);
+                let mut bits = Bits { words, len };
+                for (i, v) in values.iter().enumerate() {
+                    if let Value::Bool(true) = v {
+                        bits.put(i, true);
+                    }
+                }
+                Nums::Bool(Box::new(bits))
+            }
+            Kind::Date => {
+                let mut out = reserved::<i32>(len).ok()?;
+                out.extend(values.iter().map(|v| if let Value::Date(d) = v { d.days() } else { 0 }));
+                Nums::Date(out)
+            }
+            Kind::DateTime(zone) => {
+                let mut micros = reserved::<i64>(len).ok()?;
+                micros.extend(values.iter().map(|v| if let Value::DateTime(at) = v { at.micros() } else { 0 }));
+                let zones = match zone {
+                    Some(zone) => Zones::Same(zone),
+                    None => {
+                        let mut each = reserved::<i16>(len).ok()?;
+                        each.extend(values.iter().map(|v| match v {
+                            Value::DateTime(at) => at.offset().unwrap_or(NO_ZONE),
+                            _ => NO_ZONE,
+                        }));
+                        Zones::Each(each)
+                    }
+                };
+                Nums::DateTime(Box::new(Moments { micros, zones }))
+            }
         };
         Some(Typed { nums, set })
     }
@@ -188,6 +395,10 @@ impl Typed {
         match &self.nums {
             Nums::Int(v) => v.len(),
             Nums::Float(v) => v.len(),
+            Nums::Text(p) => p.ends.len(),
+            Nums::Bool(b) => b.len,
+            Nums::Date(v) => v.len(),
+            Nums::DateTime(m) => m.micros.len(),
         }
     }
 
@@ -197,10 +408,14 @@ impl Typed {
     }
 
     #[inline]
-    fn value(&self, i: usize) -> Option<ValueRef<'static>> {
+    fn value(&self, i: usize) -> Option<ValueRef<'_>> {
         let v = match &self.nums {
             Nums::Int(v) => ValueRef::Int(*v.get(i)?),
             Nums::Float(v) => ValueRef::Float(*v.get(i)?),
+            Nums::Text(p) => ValueRef::Text(p.row(i)?),
+            Nums::Bool(b) => ValueRef::Bool(b.get(i)?),
+            Nums::Date(v) => ValueRef::Date(crate::Date::from_stored(*v.get(i)?)),
+            Nums::DateTime(m) => ValueRef::DateTime(m.get(i)?),
         };
         Some(if self.is_set(i) { v } else { ValueRef::Null })
     }
@@ -209,10 +424,47 @@ impl Typed {
         self.value(i).map(ValueRef::to_value)
     }
 
-    /// Sets row `i` to `value` when it is Null or a number of this chunk's type, returning the
-    /// value it replaced; gives `value` back when it is another type, for the caller to promote
-    /// the chunk to values.
+    /// What row `i` keeps: its number, date or date-time (and offset, kept a row at a time), or
+    /// its text and end, and on the first row the box that holds a boxed kind; yes/no values and
+    /// the chunk's bits (when it has an empty row) a word at a time on every 64th row. A Null
+    /// row's text counts: it stays in the buffer until the chunk is next packed.
+    fn kept_bytes(&self, i: usize) -> usize {
+        let word = if i.is_multiple_of(64) { size_of::<u64>() } else { 0 };
+        let bits = if self.set.is_empty() { 0 } else { word };
+        let value = match &self.nums {
+            Nums::Int(_) | Nums::Float(_) => size_of::<i64>(),
+            Nums::Text(p) => size_of::<u32>().saturating_add(p.row(i).map_or(0, str::len)),
+            Nums::Bool(_) => word,
+            Nums::Date(_) => size_of::<i32>(),
+            Nums::DateTime(m) => size_of::<i64>().saturating_add(if let Zones::Each(_) = m.zones { size_of::<i16>() } else { 0 }),
+        };
+        let boxed = match &self.nums {
+            _ if i != 0 => 0,
+            Nums::Text(_) => size_of::<Packed>(),
+            Nums::Bool(_) => size_of::<Bits>(),
+            Nums::DateTime(_) => size_of::<Moments>(),
+            Nums::Int(_) | Nums::Float(_) | Nums::Date(_) => 0,
+        };
+        value.saturating_add(bits).saturating_add(boxed)
+    }
+
+    /// Sets row `i` to `value` when it is Null or a value of this chunk's type (in packed text,
+    /// the text the row already holds; in date-times with one offset for the chunk, a date-time
+    /// with that offset), returning the value it replaced; gives `value` back when it is anything
+    /// else, for the caller to promote the chunk to values. Packed text is never rewritten: a
+    /// write of other text would move every row after it, so the chunk is kept as values instead,
+    /// and a Null only clears the row's bit, leaving its old text unread until the chunk is next
+    /// packed.
     fn set(&mut self, i: usize, value: Value) -> Result<Option<Value>, Value> {
+        match (&self.nums, &value) {
+            (Nums::Text(_), Value::Null) => {}
+            (Nums::Text(_), Value::Text(s)) if self.value(i) == Some(ValueRef::Text(s)) => return Ok(Some(value)),
+            (Nums::Text(_), _) => return Err(value),
+            (Nums::DateTime(m), Value::DateTime(at)) if matches!(m.zones, Zones::Same(zone) if zone != at.offset()) => {
+                return Err(value);
+            }
+            _ => {}
+        }
         let Some(old) = self.get(i) else { return Ok(None) };
         match (&mut self.nums, &value) {
             (Nums::Int(v), Value::Int(n)) => {
@@ -233,6 +485,29 @@ impl Typed {
             (Nums::Float(v), Value::Null) => {
                 if let Some(slot) = v.get_mut(i) {
                     *slot = 0.0;
+                }
+            }
+            (Nums::Text(_), Value::Null) => {}
+            (Nums::Bool(b), Value::Bool(on)) => b.put(i, *on),
+            (Nums::Bool(b), Value::Null) => b.put(i, false),
+            (Nums::Date(v), Value::Date(d)) => {
+                if let Some(slot) = v.get_mut(i) {
+                    *slot = d.days();
+                }
+            }
+            (Nums::Date(v), Value::Null) => {
+                if let Some(slot) = v.get_mut(i) {
+                    *slot = 0;
+                }
+            }
+            // The offset was checked above, so the write can't be refused.
+            (Nums::DateTime(m), Value::DateTime(at)) => {
+                m.put(i, *at);
+            }
+            // The row's offset stays: an empty row's isn't read.
+            (Nums::DateTime(m), Value::Null) => {
+                if let Some(slot) = m.micros.get_mut(i) {
+                    *slot = 0;
                 }
             }
             _ => return Err(value),
@@ -258,7 +533,7 @@ impl Typed {
         Ok(Some(old))
     }
 
-    /// Puts `old` back in row `i`'s number slot.
+    /// Puts `old` back in row `i`'s slot.
     fn restore(&mut self, i: usize, old: &Value) {
         match (&mut self.nums, old) {
             (Nums::Int(v), Value::Int(n)) => {
@@ -271,6 +546,15 @@ impl Typed {
                     *slot = *f;
                 }
             }
+            (Nums::Bool(b), Value::Bool(on)) => b.put(i, *on),
+            (Nums::Date(v), Value::Date(d)) => {
+                if let Some(slot) = v.get_mut(i) {
+                    *slot = d.days();
+                }
+            }
+            (Nums::DateTime(m), Value::DateTime(at)) => {
+                m.put(i, *at);
+            }
             _ => {}
         }
     }
@@ -279,7 +563,17 @@ impl Typed {
     fn try_to_vec(&self, additional: usize) -> Result<Vec<Value>, TryReserveError> {
         let len = self.len();
         let mut out = reserved(len.saturating_add(additional))?;
-        out.extend((0..len).map(|i| self.get(i).unwrap_or(Value::Null)));
+        for i in 0..len {
+            out.push(match self.value(i) {
+                Some(ValueRef::Text(s)) => {
+                    let mut copy = String::new();
+                    copy.try_reserve_exact(s.len())?;
+                    copy.push_str(s);
+                    Value::Text(copy)
+                }
+                v => v.map_or(Value::Null, ValueRef::to_value),
+            });
+        }
         Ok(out)
     }
 
@@ -287,26 +581,41 @@ impl Typed {
         (0..self.len()).map(|i| self.get(i).unwrap_or(Value::Null)).collect()
     }
 
+    /// What decoding the chunk allocates for its text, besides the buffer of values: a copy of
+    /// each set row's text; nothing for numbers.
+    fn heap_payload_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
+        if !matches!(self.nums, Nums::Text(_)) {
+            return 0;
+        }
+        (0..self.len()).fold(0usize, |n, i| match self.value(i) {
+            Some(ValueRef::Text(s)) => n.saturating_add(block(s.len())),
+            _ => n,
+        })
+    }
+
     fn bytes(&self) -> usize {
-        let nums = match &self.nums {
-            Nums::Int(v) => vec_bytes(v),
-            Nums::Float(v) => vec_bytes(v),
-        };
-        nums.saturating_add(vec_bytes(&self.set))
+        self.measured(&|bytes| bytes)
     }
 
     fn measured(&self, block: &impl Fn(usize) -> usize) -> usize {
-        let nums = match &self.nums {
-            Nums::Int(v) => vec_bytes(v),
-            Nums::Float(v) => vec_bytes(v),
+        let values = match &self.nums {
+            Nums::Int(v) => block(vec_bytes(v)),
+            Nums::Float(v) => block(vec_bytes(v)),
+            Nums::Text(p) => block(size_of::<Packed>()).saturating_add(block(p.text.capacity())).saturating_add(block(vec_bytes(&p.ends))),
+            Nums::Bool(b) => block(size_of::<Bits>()).saturating_add(block(vec_bytes(&b.words))),
+            Nums::Date(v) => block(vec_bytes(v)),
+            Nums::DateTime(m) => block(size_of::<Moments>()).saturating_add(block(vec_bytes(&m.micros))).saturating_add(match &m.zones {
+                Zones::Same(_) => 0,
+                Zones::Each(each) => block(vec_bytes(each)),
+            }),
         };
-        block(nums).saturating_add(block(vec_bytes(&self.set)))
+        values.saturating_add(block(vec_bytes(&self.set)))
     }
 }
 
 /// One column of a [`Part`]: either a dense `Vec<Value>`, or dictionary-encoded against a small
 /// table of distinct values (`u8` for ≤256 distinct values, `u16` for ≤1024) when that saves
-/// memory, or numbers of one type ([`Typed`]) when every value is a number of that type or Null.
+/// memory, or typed ([`Typed`]) when every value has one type or is Null.
 /// Read by index as a [`ValueRef`] ([`Col::value`]), so callers outside `columns` see no API
 /// change. A column is encoded only where a part is built or read whole, and keeps its encoding
 /// through `Col::set` (a typed chunk until a value of another type is written to it, which
@@ -326,14 +635,14 @@ impl Col {
         Col { dense: values, dict: None, typed: None }
     }
 
-    /// `values` as numbers when they are all numbers of one type or Null and their buffers fit in
+    /// `values` typed ([`Typed`]) when they all have one type or are Null and their buffers fit in
     /// `scratch` bytes (if given), else as they are: what a part built from a batch keeps, with no
-    /// encoder scratch beyond the numbers.
+    /// encoder scratch beyond the typed buffers.
     pub(crate) fn typed_or_dense(values: Vec<Value>, scratch: Option<usize>) -> Col {
         if values.len() >= DICT_MIN_ROWS
-            && let Some((ints, nulls)) = number_kind(&values)
-            && scratch.is_none_or(|limit| Typed::scratch_for(values.len(), nulls) <= limit)
-            && let Some(typed) = Typed::of(&values, ints, nulls)
+            && let Some((kind, nulls)) = chunk_kind(&values)
+            && scratch.is_none_or(|limit| Typed::scratch_for(values.len(), kind, nulls) <= limit)
+            && let Some(typed) = Typed::of(&values, kind, nulls)
         {
             return Col { dense: Vec::new(), dict: None, typed: Some(typed) };
         }
@@ -345,23 +654,22 @@ impl Col {
     }
 
     /// Stores `values` in the smallest of three ways that fits `budget` scratch bytes (if given):
-    /// dictionary-encoded, as numbers ([`Typed`]) when they are all numbers of one type or Null,
-    /// or as they are. Falls back cleanly to the values on high cardinality, allocation failure,
-    /// or a tight budget.
+    /// dictionary-encoded, typed ([`Typed`]) when they all have one type or are Null, or as they
+    /// are. Falls back cleanly to the values on high cardinality,
+    /// allocation failure, or a tight budget.
     pub(crate) fn try_from_values(values: Vec<Value>, budget: Option<usize>) -> Col {
         let len = values.len();
         if len < DICT_MIN_ROWS {
             return Col::dense(values);
         }
-        let kind = number_kind(&values);
-        let typed_bytes = kind.map(|(_, nulls)| Typed::bytes_for(len, nulls));
+        let kind = chunk_kind(&values).filter(|&(kind, nulls)| budget.is_none_or(|limit| Typed::scratch_for(len, kind, nulls) <= limit));
+        let typed_bytes = kind.map(|(kind, nulls)| Typed::bytes_for(len, kind, nulls));
         let values = match Self::try_dict(values, budget, typed_bytes) {
             Ok(col) => return col,
             Err(values) => values,
         };
-        if let Some((ints, nulls)) = kind
-            && budget.is_none_or(|limit| Typed::scratch_for(len, nulls) <= limit)
-            && let Some(typed) = Typed::of(&values, ints, nulls)
+        if let Some((kind, nulls)) = kind
+            && let Some(typed) = Typed::of(&values, kind, nulls)
         {
             return Col { dense: Vec::new(), dict: None, typed: Some(typed) };
         }
@@ -403,7 +711,7 @@ impl Col {
                 let Ok(code16) = u16::try_from(code) else {
                     return Err(values);
                 };
-                // Numbers kept typed take 8 bytes a row: past this many distinct values a
+                // Kept typed, the values take `typed` bytes: past this many distinct values a
                 // dictionary can't take less, whatever the rest of the column holds.
                 if let Some(typed) = typed {
                     let idx = if code < DICT8_MAX { len } else { len.saturating_mul(size_of::<u16>()) };
@@ -474,8 +782,8 @@ impl Col {
         Ok(Col::dense(reserved(n)?))
     }
 
-    /// Whether the column is kept other than as values (dictionary-encoded or typed), so an edit
-    /// that adds, removes or moves rows decodes it first.
+    /// Whether the column is kept other than as values (dictionary-encoded, typed or packed), so an
+    /// edit that adds, removes or moves rows decodes it first.
     pub(crate) fn is_encoded(&self) -> bool {
         self.dict.is_some() || self.typed.is_some()
     }
@@ -516,7 +824,7 @@ impl Col {
     }
 
     /// Row `i`'s value as a [`Value`]: borrowed where the column keeps values, made for a typed
-    /// chunk (a number or Null, so nothing is allocated).
+    /// chunk (nothing allocated for a number or Null, a copy of packed text).
     #[inline]
     pub(crate) fn stored(&self, i: usize) -> Option<Cow<'_, Value>> {
         if let Some(t) = &self.typed {
@@ -529,13 +837,12 @@ impl Col {
         }
     }
 
-    /// What row `i` keeps: its number in a typed chunk, and the chunk's bits a word at a time on
-    /// every 64th row when it has an empty row; else its [`Value`] and the value's text (counted
-    /// whole where a dictionary shares it).
+    /// What row `i` keeps: its number, or its packed text and end, in a typed chunk, and the
+    /// chunk's bits a word at a time on every 64th row when it has an empty row; else its
+    /// [`Value`] and the value's text (counted whole where a dictionary shares it).
     pub(crate) fn kept_bytes(&self, i: usize) -> usize {
         if let Some(t) = &self.typed {
-            let bits = if !t.set.is_empty() && i.is_multiple_of(64) { size_of::<u64>() } else { 0 };
-            return size_of::<i64>() + bits;
+            return t.kept_bytes(i);
         }
         self.stored(i).map_or(0, |v| {
             size_of::<Value>().saturating_add(match &*v {
@@ -543,6 +850,14 @@ impl Col {
                 _ => 0,
             })
         })
+    }
+
+    /// What a copy of row `i`'s value allocates for its text, measured where it is kept.
+    pub(crate) fn heap_bytes_at(&self, i: usize, block: &impl Fn(usize) -> usize) -> usize {
+        match self.value(i) {
+            Some(ValueRef::Text(s)) if self.typed.is_some() => block(s.len()),
+            _ => self.stored(i).map_or(0, |v| v.heap_bytes(block)),
+        }
     }
 
     /// A copy of row `i`'s value.
@@ -571,6 +886,10 @@ impl Col {
             return match &t.nums {
                 Nums::Int(v) => v.as_ptr().cast(),
                 Nums::Float(v) => v.as_ptr().cast(),
+                Nums::Text(p) => p.text.as_ptr().cast(),
+                Nums::Bool(b) => b.words.as_ptr().cast(),
+                Nums::Date(v) => v.as_ptr().cast(),
+                Nums::DateTime(m) => m.micros.as_ptr().cast(),
             };
         }
         match self.dict.as_deref() {
@@ -816,15 +1135,15 @@ impl Col {
     }
 
     /// What an edit that adds, removes or moves rows allocates rebuilding a typed chunk as values
-    /// ([`make_dense_mut`], three times its numbers), while the numbers stay for Undo; 0 for a
-    /// chunk kept otherwise.
+    /// ([`make_dense_mut`]: three times its numbers, or a value and a copy of each text for packed
+    /// text), while the typed chunk stays for Undo; 0 for a chunk kept otherwise.
     pub(crate) fn rebuilt_bytes(&self) -> usize {
         if self.typed.is_some() { self.decoded_bytes() } else { 0 }
     }
 
     pub(crate) fn heap_payload_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
-        if self.typed.is_some() {
-            return 0;
+        if let Some(t) = &self.typed {
+            return t.heap_payload_bytes(block);
         }
         match self.dict.as_deref() {
             None => self.dense.iter().fold(0usize, |n, cell| n.saturating_add(cell.heap_bytes(block))),
@@ -1108,6 +1427,22 @@ impl ColumnSnapshot {
         self.len() == 0
     }
 
+    /// Number of column chunks in this snapshot (each up to 4,096 rows).
+    pub fn chunk_count(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Visits each value in chunk `chunk` in row order until `visit` returns `false`.
+    pub fn for_each_in_chunk(&self, chunk: usize, mut visit: impl FnMut(usize, ValueRef<'_>) -> bool) {
+        let Some(part) = self.0.get(chunk) else { return };
+        for i in 0..part.len() {
+            let v = part.value(i).unwrap_or(ValueRef::Null);
+            if !visit(i, v) {
+                return;
+            }
+        }
+    }
+
     /// Visits each value in the column in row order until `visit` returns `false`.
     pub fn for_each_while(&self, mut visit: impl FnMut(usize, ValueRef<'_>) -> bool) {
         let mut row = 0;
@@ -1362,6 +1697,15 @@ impl Table {
 
     pub(crate) fn parts(&self) -> &[Part] {
         &self.parts
+    }
+
+    /// What the encoded (typed or packed) columns of an unfinished last part hold: a read that
+    /// appends to that part decodes them while they are still held ([`Table::try_extend_read`]).
+    pub(crate) fn encoded_tail_bytes(&self) -> usize {
+        self.parts
+            .last()
+            .filter(|p| p.len() < PART)
+            .map_or(0, |p| p.cols.iter().filter(|c| c.is_encoded()).fold(0usize, |n, c| n.saturating_add(c.bytes())))
     }
 
     /// The part row `row` is in and where in it, if there is a row `row`.
@@ -2172,11 +2516,12 @@ fn kept_col(col: Arc<Col>, keep: &[bool], count: usize, copy: &mut dyn FnMut(usi
         }
         Err(shared) => {
             let is_kept = |i: usize| keep.get(i).copied().unwrap_or(true);
-            let kept = || (0..shared.len()).filter(|&i| is_kept(i)).filter_map(|i| shared.stored(i));
+            let kept = || (0..shared.len()).filter(|&i| is_kept(i));
             let bytes = allocation_block(count.saturating_mul(size_of::<Value>()));
-            copy(kept().fold(bytes, |n, v| n.saturating_add(v.heap_bytes(&allocation_block))));
+            // Measured where the text is kept: packed text is copied only for the output.
+            copy(kept().fold(bytes, |n, i| n.saturating_add(shared.heap_bytes_at(i, &allocation_block))));
             let mut out = Vec::with_capacity(count);
-            out.extend(kept().map(Cow::into_owned));
+            out.extend(kept().filter_map(|i| shared.cloned(i)));
             out
         }
     }
@@ -2405,7 +2750,13 @@ mod tests {
 
     #[test]
     fn changed_parts_move_owned_values_into_the_packed_output() {
-        let mut t = Table::from_rows(rows(PART * 3));
+        // A flag in each part's first row, which the edit removes, keeps the text column as
+        // values (not packed), whose text the kept rows move.
+        let mut rows = rows(PART * 3);
+        for f in rows.iter_mut().step_by(PART) {
+            f.attrs[1] = Value::Bool(true);
+        }
+        let mut t = Table::from_rows(rows);
         let pointers: Vec<_> = t
             .parts()
             .iter()
@@ -2858,6 +3209,123 @@ mod tests {
         assert_eq!(column_values(&t), (0..PART).map(|i| Value::Int(i as i64)).collect::<Vec<_>>());
     }
 
+    /// Row `i` of the text tests: empty every 5th, Null every 7th, non-ASCII on the others.
+    fn text_at(i: usize) -> Value {
+        if i.is_multiple_of(7) {
+            Value::Null
+        } else if i.is_multiple_of(5) {
+            Value::Text(String::new())
+        } else {
+            Value::Text(format!("Ŝtraße {i} 東"))
+        }
+    }
+
+    #[test]
+    fn text_chunks_are_packed_and_read_back() {
+        let t = column_of(PART * 2, text_at);
+        let first_text: usize = (0..PART).map(|i| if let Value::Text(s) = text_at(i) { s.len() } else { 0 }).sum();
+        for (p, part) in t.parts().iter().enumerate() {
+            let col = &part.cols[0];
+            assert!(col.is_typed(), "part {p} is packed");
+            // The text, an end a row and a bit a row in one box: no `Value` and no allocation a row.
+            let text: usize = (0..PART).map(|i| if let Value::Text(s) = text_at(p * PART + i) { s.len() } else { 0 }).sum();
+            assert_eq!(col.bytes(), size_of::<Packed>() + text + PART * 4 + PART / 8);
+            assert_eq!((0..PART).map(|i| col.kept_bytes(i)).sum::<usize>(), col.bytes(), "each row's share adds up");
+        }
+        // Empty text and Null stay apart, through the bits.
+        let col = &t.parts()[0].cols[0];
+        assert_eq!(col.value(0), Some(ValueRef::Null));
+        assert_eq!(col.value(5), Some(ValueRef::Text("")));
+        assert_eq!(col.value(1), Some(ValueRef::Text("Ŝtraße 1 東")));
+        assert_eq!(col.value(PART), None);
+        assert_eq!(column_values(&t), (0..PART * 2).map(text_at).collect::<Vec<_>>());
+        // Decoding it allocates a value a row and a copy of each text: what a structural edit
+        // charges as its rebuild.
+        let copies: usize =
+            (0..PART).filter_map(|i| if let Value::Text(s) = text_at(i) { Some(allocation_block(s.len())) } else { None }).sum();
+        assert_eq!(col.decoded_bytes(), column_buffer_bytes(PART) + copies);
+        assert_eq!(col.rebuilt_bytes(), col.decoded_bytes());
+        assert!(col.bytes() < first_text + PART * 8, "a third of the 24-byte values, whatever the text");
+
+        // A chunk with every row set holds no bits; one of few distinct texts keeps a dictionary.
+        let full = column_of(PART, |i| Value::Text(format!("{i:05}")));
+        assert_eq!(full.parts()[0].cols[0].bytes(), size_of::<Packed>() + PART * 5 + PART * 4);
+        let few = column_of(PART, |i| Value::Text(["MINNEAPOLIS", "ST PAUL"][i % 2].into()));
+        assert!(few.parts()[0].cols[0].is_encoded() && !few.parts()[0].cols[0].is_typed());
+    }
+
+    #[test]
+    fn a_text_chunk_with_a_value_of_another_type_keeps_its_values() {
+        let t = column_of(PART * 2, |i| if i == 10 { Value::Int(10) } else { text_at(i) });
+        assert!(!t.parts()[0].cols[0].is_typed() && t.parts()[1].cols[0].is_typed());
+        assert_eq!(t.parts()[0].cols[0].get(10), Some(&Value::Int(10)));
+        assert_eq!(t.parts()[0].cols[0].get(11), Some(&text_at(11)));
+        let flags = column_of(PART, |i| if i == 3 { Value::Bool(true) } else { text_at(i) });
+        assert!(!flags.parts()[0].cols[0].is_typed());
+    }
+
+    #[test]
+    fn a_write_into_packed_text_promotes_its_chunk_alone() {
+        let mut t = column_of(PART * 3, text_at);
+        let snapshot = t.clone();
+        // The text a row already holds, and a Null, are written in place: the chunk stays packed.
+        assert_eq!(t.set_value(PART + 1, 0, text_at(PART + 1), &mut |_| {}), Some(text_at(PART + 1)));
+        assert_eq!(t.set_value(PART + 2, 0, Value::Null, &mut |_| {}), Some(text_at(PART + 2)));
+        assert!(t.parts()[1].cols[0].is_typed());
+        assert_eq!(t.parts()[1].cols[0].value(2), Some(ValueRef::Null));
+        // The Null row's text is still held, and still counted in the row's share.
+        let col = &t.parts()[1].cols[0];
+        assert_eq!((0..PART).map(|i| col.kept_bytes(i)).sum::<usize>(), col.bytes());
+        // Other text keeps that chunk as values from then on, its rows unmoved.
+        let mut copied = 0;
+        assert_eq!(t.set_value(PART + 3, 0, Value::Text("ünïcode".into()), &mut |n| copied += n), Some(text_at(PART + 3)));
+        assert_eq!(copied, 0, "the Null write made the chunk this table's own, so it is decoded in place");
+        let typed: Vec<bool> = t.parts().iter().map(|p| p.cols[0].is_typed()).collect();
+        assert_eq!(typed, [true, false, true]);
+        assert!(Arc::ptr_eq(&t.parts()[0].cols[0], &snapshot.parts()[0].cols[0]), "the other chunks stay shared");
+        assert!(Arc::ptr_eq(&t.parts()[2].cols[0], &snapshot.parts()[2].cols[0]));
+        let mut expected: Vec<Value> = (0..PART * 3).map(text_at).collect();
+        expected[PART + 2] = Value::Null;
+        expected[PART + 3] = Value::Text("ünïcode".into());
+        assert_eq!(column_values(&t), expected);
+        // The snapshot an Undo step holds is unchanged and still packed.
+        assert!(snapshot.parts().iter().all(|p| p.cols[0].is_typed()));
+        assert_eq!(column_values(&snapshot), (0..PART * 3).map(text_at).collect::<Vec<_>>());
+        // A write of other text into a shared packed chunk copies it once, then decodes it.
+        let mut other = snapshot.clone();
+        let mut copied = 0;
+        assert_eq!(other.set_value(4, 0, Value::Text(String::new()), &mut |n| copied += n), Some(text_at(4)));
+        assert_eq!(copied, snapshot.parts()[0].cols[0].measured(&allocation_block));
+        assert_eq!(other.parts()[0].cols[0].cloned(4), Some(Value::Text(String::new())));
+        // What a write to the column is charged covers that decode.
+        let charged = snapshot.column_write_bytes(0, |p| p.measure(allocation_block));
+        assert!(charged >= (0..3).map(|p| snapshot.parts()[p].cols[0].decoded_bytes()).sum::<usize>());
+    }
+
+    #[test]
+    fn structural_edits_and_appends_keep_packed_text() {
+        let mut t = column_of(PART * 2, text_at);
+        t.remove_row(1, &mut |_| {});
+        let left: Vec<usize> = (0..PART * 2).filter(|&i| i != 1).collect();
+        assert_eq!(column_values(&t), left.iter().map(|&i| text_at(i)).collect::<Vec<_>>());
+        let keep: Vec<bool> = (0..t.len()).map(|i| i.is_multiple_of(2)).collect();
+        t.retain(&keep, &mut |_| {});
+        assert_eq!(column_values(&t), left.iter().step_by(2).map(|&i| text_at(i)).collect::<Vec<_>>());
+        // Read batches pack their parts, and the part a later batch completes is packed again.
+        let texts =
+            |range: std::ops::Range<usize>| -> Vec<Feature> { range.map(|i| Feature::new(i as u64 + 1, None, vec![text_at(i)])).collect() };
+        let mut read = Table::default();
+        read.try_extend_read(texts(0..PART + 100), 1, None).unwrap();
+        assert!(read.parts().iter().all(|p| p.cols[0].is_typed()));
+        read.try_extend_read(texts(PART + 100..PART * 2), 1, None).unwrap();
+        assert!(read.parts()[1].cols[0].is_typed());
+        assert_eq!(column_values(&read), (0..PART * 2).map(text_at).collect::<Vec<_>>());
+        // A bounded read packs only what fits in what it has left.
+        let mut tight = Table::default();
+        tight.try_extend_read(texts(0..PART), 1, Some(PART * 4)).unwrap();
+        assert!(!tight.parts()[0].cols[0].is_typed());
+    }
+
     #[test]
     fn a_reader_types_its_number_parts() {
         let fields = [crate::Field::new("n", crate::FieldType::Integer)];
@@ -2871,5 +3339,235 @@ mod tests {
         assert!(parts[0].cols[0].is_typed() && parts[1].cols[0].is_typed());
         assert_eq!(parts[0].cols[0].value(3), Some(ValueRef::Null));
         assert_eq!(features.value(PART + 69, 0), ValueRef::Int((PART as i64 + 69) * 1_000_003));
+    }
+
+    /// Packed storage that doesn't fit `budget` must not beat an affordable dictionary and leave
+    /// the column dense.
+    #[test]
+    fn unaffordable_packed_text_does_not_reject_an_affordable_dictionary() {
+        let make = || -> Vec<Value> {
+            let mut values = Vec::with_capacity(PART);
+            let mut big = String::new();
+            big.reserve_exact(256 * 1024);
+            for _ in 0..256 * 1024 {
+                big.push('a');
+            }
+            values.push(Value::Text(big));
+            for i in 0..999 {
+                values.push(Value::Text(format!("{i:04}")));
+            }
+            values.resize_with(PART, || Value::Text(String::new()));
+            values
+        };
+        let tight = Col::try_from_values(make(), Some(200 * 1024));
+        assert!(tight.is_encoded() && !tight.is_typed(), "tight budget keeps the affordable dictionary");
+        assert_eq!(tight.to_vec(), make());
+        let packed = Col::try_from_values(make(), None);
+        assert!(packed.is_typed(), "unbounded budget still prefers smaller packed text");
+        assert_eq!(packed.to_vec(), make());
+    }
+
+    /// Row `i` of the yes/no tests: Null every 7th, yes every 3rd, no on the others.
+    fn flag_at(i: usize) -> Value {
+        if i.is_multiple_of(7) { Value::Null } else { Value::Bool(i.is_multiple_of(3)) }
+    }
+
+    /// The first and last instants a date-time can hold, in microseconds since 1970.
+    fn first_and_last_micros() -> (i64, i64) {
+        let day = 86_400_000_000;
+        let first = i64::from(crate::Date::from_ymd(1, 1, 1).unwrap().days()) * day;
+        let last = (i64::from(crate::Date::from_ymd(9999, 12, 31).unwrap().days()) + 1) * day - 1;
+        (first, last)
+    }
+
+    /// Row `i` of the date tests: Null every 7th, the first and last days, and distinct days.
+    fn day_at(i: usize) -> Value {
+        match i {
+            1 => Value::Date(crate::Date::from_ymd(1, 1, 1).unwrap()),
+            2 => Value::Date(crate::Date::from_ymd(9999, 12, 31).unwrap()),
+            _ if i.is_multiple_of(7) => Value::Null,
+            _ => Value::Date(crate::Date::from_days(i as i64 * 3 - 6_000).unwrap()),
+        }
+    }
+
+    /// Row `i` of the date-time tests: Null every 7th, the first and last instants, distinct
+    /// instants to the microsecond; `zone(i)` gives each row's offset.
+    fn moment_at(i: usize, zone: impl Fn(usize) -> Option<i16>) -> Value {
+        let (first, last) = first_and_last_micros();
+        let micros = match i {
+            1 => first + 18 * 3_600_000_000,
+            2 => last - 18 * 3_600_000_000,
+            _ => 1_700_000_000_000_000 + i as i64 * 1_000_003,
+        };
+        if i.is_multiple_of(7) {
+            return Value::Null;
+        }
+        let at = match zone(i) {
+            Some(offset) => crate::DateTime::with_offset(micros, offset),
+            None => crate::DateTime::local(micros),
+        };
+        Value::DateTime(at.unwrap())
+    }
+
+    fn table_rows(t: &Table) -> Vec<Feature> {
+        (0..t.len()).filter_map(|i| t.part_of(i).and_then(|(p, j)| p.feature(j))).collect()
+    }
+
+    fn mixed_zone(i: usize) -> Option<i16> {
+        [None, Some(0), Some(-1080), Some(1080), Some(345)][i % 5]
+    }
+
+    #[test]
+    fn yes_no_chunks_keep_a_bit_a_row_and_null_apart_from_no() {
+        let mut t = column_of(PART * 2, flag_at);
+        for part in t.parts() {
+            let col = &part.cols[0];
+            assert!(col.is_typed());
+            // A bit a row for the values and one for which rows are set, in one box.
+            assert_eq!(col.bytes(), size_of::<Bits>() + PART / 8 + PART / 8);
+            assert_eq!((0..PART).map(|i| col.kept_bytes(i)).sum::<usize>(), col.bytes(), "each row's share adds up");
+            assert_eq!(col.rebuilt_bytes(), column_buffer_bytes(PART), "decoding allocates only the values");
+        }
+        assert_eq!(column_values(&t), (0..PART * 2).map(flag_at).collect::<Vec<_>>());
+        let col = &t.parts()[0].cols[0];
+        assert_eq!(
+            (col.value(0), col.value(1), col.value(3)),
+            (Some(ValueRef::Null), Some(ValueRef::Bool(false)), Some(ValueRef::Bool(true)))
+        );
+        assert_eq!(col.value(PART), None);
+        // Null and no stay apart through the bits, both ways, and the chunk stays typed.
+        assert_eq!(t.set_value(1, 0, Value::Null, &mut |_| {}), Some(Value::Bool(false)));
+        assert_eq!(t.set_value(7, 0, Value::Bool(false), &mut |_| {}), Some(Value::Null));
+        assert_eq!(t.set_value(8, 0, Value::Bool(true), &mut |_| {}), Some(Value::Bool(false)));
+        let col = &t.parts()[0].cols[0];
+        assert!(col.is_typed());
+        assert_eq!(
+            (col.value(1), col.value(7), col.value(8)),
+            (Some(ValueRef::Null), Some(ValueRef::Bool(false)), Some(ValueRef::Bool(true)))
+        );
+        // Every row set: no bits until a row is emptied.
+        let full = column_of(PART, |i| Value::Bool(i.is_multiple_of(2)));
+        assert_eq!(full.parts()[0].cols[0].bytes(), size_of::<Bits>() + PART / 8);
+        assert!(full.parts()[0].cols[0].bytes() * 100 < values_bytes(&full.parts()[0].cols[0].to_vec()));
+        // A flag among numbers, or a number among flags, keeps that chunk's values.
+        let other = column_of(PART * 2, |i| if i == 9 { Value::Int(9) } else { flag_at(i) });
+        assert!(!other.parts()[0].cols[0].is_typed() && other.parts()[1].cols[0].is_typed());
+        assert_eq!(other.parts()[0].cols[0].get(9), Some(&Value::Int(9)));
+    }
+
+    #[test]
+    fn date_chunks_keep_their_days_and_date_times_their_zones() {
+        let days = column_of(PART * 2, day_at);
+        for part in days.parts() {
+            let col = &part.cols[0];
+            assert!(col.is_typed());
+            assert_eq!(col.bytes(), PART * 4 + PART / 8, "4 bytes a row and a bit a row");
+            assert_eq!((0..PART).map(|i| col.kept_bytes(i)).sum::<usize>(), col.bytes());
+        }
+        assert_eq!(column_values(&days), (0..PART * 2).map(day_at).collect::<Vec<_>>());
+        let col = &days.parts()[0].cols[0];
+        assert_eq!(col.value(1), Some(ValueRef::Date(crate::Date::from_ymd(1, 1, 1).unwrap())));
+        assert_eq!(col.value(2), Some(ValueRef::Date(crate::Date::from_ymd(9999, 12, 31).unwrap())));
+        assert_eq!(col.value(7), Some(ValueRef::Null));
+
+        // One offset for the chunk: kept once, with the microseconds and the first and last instants.
+        for zone in [None, Some(0), Some(-1080), Some(1080), Some(345)] {
+            let same = column_of(PART, |i| moment_at(i, |_| zone));
+            let col = &same.parts()[0].cols[0];
+            assert!(col.is_typed());
+            assert_eq!(col.bytes(), size_of::<Moments>() + PART * 8 + PART / 8);
+            assert_eq!((0..PART).map(|i| col.kept_bytes(i)).sum::<usize>(), col.bytes());
+            assert_eq!(column_values(&same), (0..PART).map(|i| moment_at(i, |_| zone)).collect::<Vec<_>>());
+        }
+        // Offsets that differ (and rows without one): 2 bytes a row more, each row's kept.
+        let mixed = column_of(PART * 2, |i| moment_at(i, mixed_zone));
+        let col = &mixed.parts()[0].cols[0];
+        assert!(col.is_typed());
+        assert_eq!(col.bytes(), size_of::<Moments>() + PART * 10 + PART / 8);
+        assert_eq!((0..PART).map(|i| col.kept_bytes(i)).sum::<usize>(), col.bytes());
+        assert_eq!(column_values(&mixed), (0..PART * 2).map(|i| moment_at(i, mixed_zone)).collect::<Vec<_>>());
+        let (first, last) = first_and_last_micros();
+        let Some(ValueRef::DateTime(at)) = col.value(1) else { panic!("row 1 is a date-time") };
+        assert_eq!((at.micros(), at.offset()), (first + 18 * 3_600_000_000, Some(0)));
+        let Some(ValueRef::DateTime(at)) = col.value(2) else { panic!("row 2 is a date-time") };
+        assert_eq!((at.micros(), at.offset()), (last - 18 * 3_600_000_000, Some(-1080)));
+        assert_eq!(col.rebuilt_bytes(), column_buffer_bytes(PART));
+
+        // A date among date-times is another type: that chunk keeps its values.
+        let other = column_of(PART * 2, |i| if i == 4 { day_at(4) } else { moment_at(i, mixed_zone) });
+        assert!(!other.parts()[0].cols[0].is_typed() && other.parts()[1].cols[0].is_typed());
+        assert_eq!(other.parts()[0].cols[0].get(4), Some(&day_at(4)));
+    }
+
+    #[test]
+    fn writes_into_yes_no_and_date_chunks_stay_typed_or_promote_their_chunk_alone() {
+        let zone = |_| Some(60);
+        for (value, other, wrong) in [
+            (&flag_at as &dyn Fn(usize) -> Value, Value::Bool(true), Value::Text("yes".into())),
+            (&day_at, day_at(PART * 3 - 1), Value::DateTime(crate::DateTime::local(0).unwrap())),
+            (&|i| moment_at(i, zone), moment_at(PART * 3 - 1, zone), moment_at(5, |_| Some(120))),
+            (&|i| moment_at(i, mixed_zone), moment_at(5, |_| Some(-600)), day_at(5)),
+        ] {
+            let mut t = column_of(PART * 3, value);
+            let snapshot = t.clone();
+            // A value of the chunk's type, and a Null, are written in place.
+            assert_eq!(t.set_value(PART + 5, 0, other.clone(), &mut |_| {}), Some(value(PART + 5)));
+            assert_eq!(t.set_value(PART + 6, 0, Value::Null, &mut |_| {}), Some(value(PART + 6)));
+            assert!(t.parts().iter().all(|p| p.cols[0].is_typed()));
+            // Another type, or a date-time at another offset than the chunk keeps for all its rows,
+            // keeps that chunk alone as values, copied once from the snapshot.
+            let mut copied = 0;
+            assert_eq!(t.set_value(2 * PART + 8, 0, wrong.clone(), &mut |n| copied += n), Some(value(2 * PART + 8)));
+            assert_eq!(copied, snapshot.parts()[2].cols[0].measured(&allocation_block));
+            let typed: Vec<bool> = t.parts().iter().map(|p| p.cols[0].is_typed()).collect();
+            assert_eq!(typed, [true, true, false]);
+            assert!(Arc::ptr_eq(&t.parts()[0].cols[0], &snapshot.parts()[0].cols[0]), "the other chunks stay shared");
+            let mut expected: Vec<Value> = (0..PART * 3).map(value).collect();
+            expected[PART + 5] = other;
+            expected[PART + 6] = Value::Null;
+            expected[2 * PART + 8] = wrong;
+            assert_eq!(column_values(&t), expected);
+            // The snapshot an Undo step holds is unchanged and still typed.
+            assert!(snapshot.parts().iter().all(|p| p.cols[0].is_typed()));
+            assert_eq!(column_values(&snapshot), (0..PART * 3).map(value).collect::<Vec<_>>());
+            // What a write to the column is charged covers decoding each chunk.
+            let charged = snapshot.column_write_bytes(0, |p| p.measure(allocation_block));
+            assert!(charged >= (0..3).map(|p| snapshot.parts()[p].cols[0].decoded_bytes()).sum::<usize>());
+        }
+        // A Null into a chunk with every row set adds its bits, and the row reads Null.
+        let mut full = column_of(PART, |i| Value::Date(crate::Date::from_days(i as i64).unwrap()));
+        assert_eq!(full.set_value(9, 0, Value::Null, &mut |_| {}), Some(Value::Date(crate::Date::from_days(9).unwrap())));
+        let col = &full.parts()[0].cols[0];
+        assert!(col.is_typed() && col.bytes() == PART * 4 + PART / 8);
+        assert_eq!((col.value(9), col.value(10)), (Some(ValueRef::Null), Some(ValueRef::Date(crate::Date::from_days(10).unwrap()))));
+    }
+
+    #[test]
+    fn structural_edits_and_reads_keep_yes_no_and_date_rows() {
+        let value = |i: usize| match i % 3 {
+            0 => flag_at(i),
+            1 => day_at(i),
+            _ => moment_at(i, mixed_zone),
+        };
+        let row = |i: usize| Feature::new(i as u64 + 1, None, vec![flag_at(i), day_at(i), moment_at(i, mixed_zone), value(i)]);
+        let mut t = Table::from_rows((0..PART * 2).map(row).collect());
+        assert!(t.parts().iter().all(|p| p.cols[..3].iter().all(|c| c.is_typed()) && !p.cols[3].is_typed()));
+        t.remove_row(1, &mut |_| {});
+        let keep: Vec<bool> = (0..t.len()).map(|i| i.is_multiple_of(2)).collect();
+        t.retain(&keep, &mut |_| {});
+        let left: Vec<usize> = (0..PART * 2).filter(|&i| i != 1).step_by(2).collect();
+        assert_eq!(table_rows(&t), left.iter().map(|&i| row(i)).collect::<Vec<_>>());
+        // Read batches type their parts, and the part a later batch completes is typed again.
+        let rows = |range: std::ops::Range<usize>| -> Vec<Feature> { range.map(row).collect() };
+        let mut read = Table::default();
+        read.try_extend_read(rows(0..PART + 100), 4, None).unwrap();
+        assert!(read.parts().iter().all(|p| p.cols[..3].iter().all(|c| c.is_typed())));
+        read.try_extend_read(rows(PART + 100..PART * 2), 4, None).unwrap();
+        assert!(read.parts()[1].cols[..3].iter().all(|c| c.is_typed()));
+        assert_eq!(table_rows(&read), rows(0..PART * 2));
+        // With no room to type them, a batch's values are kept as they are.
+        let mut tight = Table::default();
+        tight.try_extend_read(rows(0..PART), 4, Some(0)).unwrap();
+        assert!(tight.parts()[0].cols.iter().all(|c| !c.is_typed()));
     }
 }

@@ -250,10 +250,70 @@ fn a_scan_on_an_engineering_map_is_not_placed_on_the_globe() {
     let scan = s.map().layer_by_name("scan").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert!(!scan.georeferenced);
     assert_eq!(s.map().projection, Projection::Engineering);
-    // Fitted to the view, it is placed in the drawing's metres, which no raster file holds yet.
+    // Fitted to the view, it is placed in the drawing's metres, on the drawing's map.
     s.view_size = (800.0, 600.0);
-    let e = s.run("raster.georeference", &json!({"layer": "scan", "extent": "view"})).unwrap_err();
-    assert!(e.contains("local engineering system can't be written to a GeoTIFF"), "{e}");
+    s.run("raster.georeference", &json!({"layer": "scan", "extent": "view"})).unwrap();
+    let layer = s.map().layer_by_name("scan").unwrap();
+    let scan = layer.raster.as_ref().unwrap().data.clone().unwrap();
+    assert!(scan.georeferenced);
+    assert_eq!(scan.crs, Crs::Engineering);
+    assert_eq!(crate::cmd::navigate::placed_system(layer), Some(Crs::Engineering));
+    assert_eq!(s.map().projection, Projection::Engineering);
+}
+
+/// A GeoPackage table in the undefined Cartesian system (srs_id -1) is read as a drawing now: one
+/// an older version linked in place, as longitude/latitude, isn't reopened in place, where it would
+/// be drawn on the globe, but says to add it again (#1971).
+#[test]
+fn a_linked_table_now_read_as_a_drawing_is_not_reopened_in_place() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engineering-linked-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pts.gpkg");
+    let mut pts = rustgis_data::Dataset::new("pts", GeometryType::Point, vec![]);
+    pts.features.push_row(rustgis_data::Feature {
+        id: 1,
+        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(7.4, 47.0))),
+        attrs: vec![],
+    });
+    rustgis_data::source::gpkg::write_in(&pts, &path, Crs::LonLat).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path, "stream": true})).unwrap();
+    let mut linked = s.map().layers.iter().find(|l| l.is_streamed()).expect("a linked layer").source.clone().unwrap();
+    linked.open().unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE gpkg_geometry_columns SET srs_id = -1; UPDATE gpkg_contents SET srs_id = -1;").unwrap();
+    drop(db);
+    let e = linked.reopen(&[]).unwrap_err();
+    assert!(e.contains("local engineering drawing") && e.contains("Add Data"), "{e}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An editable GeoPackage table an older version held as longitude/latitude that now reads as a
+/// drawing (srs_id -1, #1971) isn't put on its map by Discard Edits or Reload Data: refused, the
+/// layer as it was.
+#[test]
+fn an_editable_table_now_read_as_a_drawing_is_not_reloaded_onto_its_map() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engineering-editable-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("pts.gpkg");
+    let mut pts = rustgis_data::Dataset::new("pts", GeometryType::Point, vec![]);
+    pts.features.push_row(rustgis_data::Feature {
+        id: 1,
+        geometry: Some(Geometry::Point(rustgis_geom::Coord::new(7.4, 47.0))),
+        attrs: vec![],
+    });
+    rustgis_data::source::gpkg::write_in(&pts, &path, Crs::LonLat).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("gpkg.addLayer", &json!({"path": path, "table": "pts", "name": "P"})).unwrap();
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute_batch("UPDATE gpkg_geometry_columns SET srs_id = -1; UPDATE gpkg_contents SET srs_id = -1;").unwrap();
+    drop(db);
+    for (command, p) in [("gpkg.discardEdits", json!({"layer": "P"})), ("layer.reloadData", json!({"layer": "P"}))] {
+        let e = s.run(command, &p).unwrap_err();
+        assert!(e.contains("local engineering system") && e.contains("Add Data"), "{command}: {e}");
+        assert_eq!(s.map().layer_by_name("P").unwrap().dataset.coord_crs(), Crs::LonLat, "{command}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
 }
 
 /// Commands that take a place as longitude/latitude on the globe are refused on a drawing's map:
@@ -279,6 +339,48 @@ fn tiles_added_on_an_engineering_map_go_to_a_map_of_their_own() {
     assert_eq!(s.map().projection, Projection::WebMercator);
     assert_eq!(s.map().tiles.len(), 1);
     assert!(s.project.maps[drawing].tiles.is_empty());
+}
+
+/// A tile layer's mask (#2530) names a polygon layer of the map the tiles go to, which a drawing's
+/// map isn't: the call is refused, adding neither the tiles nor a map.
+#[test]
+fn tiles_added_on_an_engineering_map_take_no_mask_from_the_drawing() {
+    let mut s = Session::new(Project::default());
+    add(&mut s, "Section", SECTION);
+    let (drawing, maps) = (s.project.active_map, s.project.maps.len());
+    let masked = json!({"url": "https://tile.example/{z}/{x}/{y}.png", "name": "Streets", "mask": "Section"});
+    assert_eq!(
+        s.run("map.addTiles", &masked).unwrap_err().to_string(),
+        "no polygon layer 'Section' on the map the tile layer goes to: web tiles don't share a map with a local engineering drawing"
+    );
+    assert_eq!((s.project.active_map, s.project.maps.len()), (drawing, maps));
+    assert!(s.map().tiles.is_empty());
+}
+
+/// On a drawing's map, a service layer's mask (#2530) is refused for what is true of it: a feature
+/// layer is no map tiles, and map tiles go to a map of their own.
+#[test]
+fn a_service_layer_on_an_engineering_map_is_refused_its_mask_for_what_it_is() {
+    const WMS: &str = r#"<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink">
+<Service><Title>Test WMS</Title></Service>
+<Capability><Request><GetMap><Format>image/png</Format><DCPType><HTTP><Get><OnlineResource xlink:href="https://maps.example.com/wms?"/></Get></HTTP></DCPType></GetMap></Request>
+<Layer><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
+    const WFS: &str = r#"<WFS_Capabilities version="2.0.0"><OperationsMetadata><Operation name="GetFeature"><DCP><HTTP><Get href="https://maps.example.com/wfs?"/></HTTP></DCP></Operation></OperationsMetadata><FeatureTypeList><FeatureType><Name>roads</Name><Title>Roads</Title></FeatureType></FeatureTypeList></WFS_Capabilities>"#;
+    let mut s = Session::new(Project::default());
+    add(&mut s, "Section", SECTION);
+    let (drawing, maps, layers) = (s.project.active_map, s.project.maps.len(), s.map().layers.len());
+    let wfs = json!({"url": "https://maps.example.com/wfs", "layer": "roads", "text": WFS, "mask": "Section"});
+    assert_eq!(
+        s.run("service.add", &wfs).unwrap_err().to_string(),
+        "mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer"
+    );
+    let wms = json!({"url": "https://maps.example.com/wms", "layer": "roads", "text": WMS, "mask": "Section"});
+    assert_eq!(
+        s.run("service.add", &wms).unwrap_err().to_string(),
+        "no polygon layer 'Section' on the map the tile layer goes to: web tiles don't share a map with a local engineering drawing"
+    );
+    assert_eq!((s.project.active_map, s.project.maps.len(), s.map().layers.len()), (drawing, maps, layers));
+    assert!(s.map().tiles.is_empty());
 }
 
 /// Profiles and Line Of Sight read the ground along lines of longitude/latitude, measured on the
