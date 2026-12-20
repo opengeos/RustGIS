@@ -88,6 +88,12 @@ pub(crate) fn take_left_out(url: &str, layer: Option<&str>) -> Option<String> {
     Some(kept.remove(at).2)
 }
 
+/// Forgets what reads by range of the archive at `url` left out, of every layer: its whole
+/// download leaves nothing out.
+pub(crate) fn forget_left_out(url: &str) {
+    left_out_kept().retain(|(u, _, _)| u != url);
+}
+
 /// Keeps `note` for the read of `want` of the archive at `url` (none: forgets an older one).
 fn keep_left_out(url: &str, want: &str, note: Option<String>) {
     let want = want.trim().to_ascii_lowercase();
@@ -116,6 +122,7 @@ impl Read {
     /// The whole archive, as before: where only it tells, a range isn't answered, or the file
     /// changed between answers. It says why if it fails.
     fn whole(self) {
+        forget_left_out(&self.url);
         (self.whole)(self.done)
     }
 

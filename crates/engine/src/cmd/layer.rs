@@ -9451,6 +9451,8 @@ pub fn download_data_picking(url: &str, public: bool, layer: Option<&str>, max: 
         });
         return super::zip_range::fetch(url.to_string(), want.to_string(), max, get, whole, done);
     }
+    // Downloaded whole: what a read by range of it left out is no longer so.
+    super::zip_range::forget_left_out(url);
     if is_grads_address(url) {
         return download_grads(url, public, max, done);
     }

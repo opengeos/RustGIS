@@ -363,6 +363,39 @@ fn a_cancel_during_the_ranged_read_downloads_nothing_whole() {
     assert_eq!(asked.load(Ordering::SeqCst), 1);
 }
 
+/// A read by range whose add failed leaves its note, but a whole download of the same address
+/// after it leaves nothing out: its add says only what the whole archive's read says.
+#[test]
+fn a_whole_download_after_a_ranged_one_says_nothing_left_out() {
+    let served = serve(archive(), true);
+    let url = format!("{}/t.zip", served.base);
+    let mut s = world();
+    let fetch = |layer: Option<&str>| {
+        let (tx, rx) = std::sync::mpsc::channel();
+        crate::cmd::layer::download_data_picking(&url, false, layer, 1 << 30, Box::new(move |r| drop(tx.send(r))));
+        rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap().unwrap()
+    };
+    drop(fetch(Some("Escolas")));
+    let bad = s.download_started();
+    assert!(s.download_landed(bad, b"not a zip".to_vec()));
+    assert!(s.run("layer.addDownload", &json!({"id": bad, "url": url, "layer": "Escolas"})).is_err());
+
+    let whole = fetch(None);
+    assert_eq!(whole, archive());
+    let mark = s.notice_mark();
+    let id = s.download_started();
+    assert!(s.download_landed(id, whole));
+    s.run("layer.addDownload", &json!({"id": id, "url": url, "layer": "Escolas"})).unwrap();
+    // The whole archive's own read says what it doesn't add, and nothing more.
+    let losses: Vec<_> = s
+        .notices_since(mark)
+        .iter()
+        .filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature))
+        .map(|n| n.text.clone())
+        .collect();
+    assert_eq!(losses, ["t.zip: 1 GeoTIFF member not added (d/m.tif): name one with \"layer\", such as d/m.tif"]);
+}
+
 /// A table of one row whose `nome` is `nome`, stored, beside a large file: the same length and
 /// places whatever `nome` (one letter).
 fn stored_table(nome: &str) -> Vec<u8> {
