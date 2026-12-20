@@ -537,7 +537,10 @@ fn grouping(r: Node, kind: &str, layer: &str, style: &mut Style, report: &mut Re
     if cluster {
         let mut c = Cluster { distance, ..Cluster::default() };
         match centre {
-            Some(sym) => cluster_symbol(sym, &mut c, style.renderer.as_ref(), &mut note),
+            Some(sym) => {
+                let fill_by = style.symbol_by.as_ref().is_some_and(|b| b.fill.is_some());
+                cluster_symbol(sym, &mut c, style.renderer.as_ref(), fill_by, &mut note);
+            }
             // Its symbol left out: QGIS's own, a 4 mm circle in its red with the number in white.
             None => c.fill = Some(crate::Rgba::rgb(245, 75, 80)),
         }
@@ -746,7 +749,14 @@ fn faded(c: crate::Rgba, alpha: f32) -> crate::Rgba {
 /// outline colour, none of its own where it is filled by its points' colour, [`CLUSTER_COLOUR`])
 /// and a font marker writing `@cluster_size` as the number's colour; another layer, another
 /// shape, a number of another size or by another expression (RustGIS writes the count), noted.
-fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, renderer: Option<&Renderer>, note: &mut impl FnMut(NoteKind, String)) {
+/// `renderer` draws the points, `fill_by` whether their fill is set by an expression.
+fn cluster_symbol(
+    sym: Node,
+    c: &mut crate::effects::Cluster,
+    renderer: Option<&Renderer>,
+    fill_by: bool,
+    note: &mut impl FnMut(NoteKind, String),
+) {
     let (layers, alpha) = marker_layers(sym);
     let mut circle = None;
     let mut count = None;
@@ -794,7 +804,7 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, renderer: Option<&
             if *by_points {
                 // Where they differ, QGIS fills it with its own colour, RustGIS with the first
                 // point's symbol's: alike where every point is drawn with one symbol.
-                if !matches!(renderer, Some(Renderer::Single(_)) | None) {
+                if fill_by || !matches!(renderer, Some(Renderer::Single(_)) | None) {
                     note(
                         NoteKind::Approximated,
                         "its cluster symbol's colour where its points' colours differ, drawn as the first point's".into(),
@@ -802,7 +812,8 @@ fn cluster_symbol(sym: Node, c: &mut crate::effects::Cluster, renderer: Option<&
                 }
                 c.fill = match renderer {
                     // A symbol faded: its points' one colour, as faded (QGIS fades it so).
-                    Some(Renderer::Single(s)) if alpha < 1.0 => Some(faded(s.fill, alpha)),
+                    // (Not one whose fill an expression sets: its colours differ.)
+                    Some(Renderer::Single(s)) if alpha < 1.0 && !fill_by => Some(faded(s.fill, alpha)),
                     _ if alpha < 1.0 => {
                         note(
                             NoteKind::Approximated,
@@ -1007,7 +1018,19 @@ fn heat_ramp(c: Node, note: &mut impl FnMut(NoteKind, String)) -> Option<(Ramp, 
         _ => return None,
     };
     let first = stops.first()?.1;
-    let stops = unfaded(stops.into_iter().map(|(at, c)| (at.unwrap_or(0.0), c)).collect());
+    let (stops, faint, coarse) = unfaded(stops.into_iter().map(|(at, c)| (at.unwrap_or(0.0), c)).collect());
+    if faint {
+        note(
+            NoteKind::Approximated,
+            "its heat map colour ramp below a fifth of the densities, drawn fainter than QGIS draws it where RustGIS's fade from clear can't reach its opacity".into(),
+        );
+    }
+    if coarse {
+        note(
+            NoteKind::Approximated,
+            "its heat map colour ramp below a fifth of the densities, faded between its own stops (too many to add more), so drawn otherwise than QGIS draws it there".into(),
+        );
+    }
     let ramp = CustomRamp::new("QGIS heat map", RampKind::Sequential, stops.into_iter().map(|(at, c)| (Some(at), c)).collect()).ok()?;
     Some((Ramp::Custom(Box::new(ramp)), first))
 }
@@ -1022,10 +1045,22 @@ pub(super) const UNFADED_STEPS: usize = 8;
 /// would pass opaque stays opaque: a ramp opaque at its start keeps RustGIS's fade, noted by the
 /// caller). Positions are added there, where the ramp has room for them. The one at 0 takes the
 /// opacity the ramp reaches just past it, so RustGIS's fade from there gives QGIS's colours
-/// rising from it (no density at all is drawn by neither).
-fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> Vec<(f64, crate::Rgba)> {
+/// rising from it (no density at all is drawn by neither). It also says whether RustGIS draws a
+/// colour there fainter than QGIS does, being more opaque than RustGIS's fade reaches; and
+/// whether the fade runs between the ramp's own stops there, with no room to add the positions,
+/// where a colour changes between them.
+fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> (Vec<(f64, crate::Rgba)>, bool, bool) {
     use crate::effects::HEAT_FADE;
-    if stops.len() + UNFADED_STEPS <= crate::color::MAX_RAMP_STOPS {
+    let room = stops.len() + UNFADED_STEPS <= crate::color::MAX_RAMP_STOPS;
+    // Without room, the fade runs between the ramp's own stops below it: drawn otherwise than
+    // QGIS between two of them (the next past it among them) unless both are clear.
+    let coarse = !room && {
+        let last_low = stops.iter().rposition(|(at, _)| *at < HEAT_FADE);
+        let upto = last_low.map_or(0, |i| (i + 2).min(stops.len()));
+        stops.get(..upto).unwrap_or_default().windows(2).any(|w| w[0].1.a() > 0 || w[1].1.a() > 0)
+    };
+    let mut faint = false;
+    if room {
         let colour_at = |stops: &[(f64, crate::Rgba)], t: f64| {
             let i = stops.partition_point(|(at, _)| *at <= t);
             match (i.checked_sub(1).and_then(|i| stops.get(i)), stops.get(i)) {
@@ -1044,7 +1079,11 @@ fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> Vec<(f64, crate::Rgba)> {
     }
     for (at, c) in &mut stops {
         if *at > 0.0 && *at < HEAT_FADE {
-            *c = c.with_alpha((f64::from(c.a()) * HEAT_FADE / *at).round().min(255.0) as u8);
+            let a = f64::from(c.a()) * HEAT_FADE / *at;
+            // Past opaque by more than a written alpha's rounding (half a step, made as much
+            // larger): QGIS's colour there is more opaque than RustGIS's fade can draw.
+            faint |= a > 255.0 + 0.5 * HEAT_FADE / *at + 1e-9;
+            *c = c.with_alpha(a.round().min(255.0) as u8);
         }
     }
     // (Only from a stop the fade was taken off: a ramp with no room for the added positions
@@ -1054,7 +1093,7 @@ fn unfaded(mut stops: Vec<(f64, crate::Rgba)>) -> Vec<(f64, crate::Rgba)> {
             *c = c.with_alpha(a);
         }
     }
-    stops
+    (stops, faint, coarse)
 }
 
 /// A 2.5D height expression as an extrusion's field, height and factor: a number (`25`), a field

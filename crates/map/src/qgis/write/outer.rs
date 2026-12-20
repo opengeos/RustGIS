@@ -46,13 +46,8 @@ pub(super) fn renderers(out: &mut String, layer: &Layer, g: GeometryType, said: 
     merged_notes(layer, said);
     if layer.extrusion.is_some() && g == GeometryType::Polygon {
         match extruded(layer, g) {
-            Some((x, roof)) => return two_and_a_half_d(out, layer, x, roof, &effect, said, most),
-            None if !matches!(layer.renderer, Renderer::Single(_)) => {
-                said.dropped("its extrusion, whose symbols differ by feature (classes or proportional sizes), where QGIS's 2.5D renderer draws one symbol: written flat");
-            }
-            None => {
-                said.dropped("its extrusion, on a layer in degrees, whose height QGIS's 2.5D renderer would read in degrees: written flat")
-            }
+            Ok((x, roof)) => return two_and_a_half_d(out, layer, x, roof, &effect, said, most),
+            Err(why) => said.dropped(why),
         }
     }
     if let Some(c) = aggregation.and_then(|a| a.cluster.as_ref()) {
@@ -447,15 +442,28 @@ fn counted<'w>(w: &'w str, or: &str) -> Option<&'w str> {
 }
 
 /// A polygon layer's (`g`) extrusion written as QGIS's 2.5D renderer, with its roof: QGIS's
-/// 2.5D renderer draws one symbol over every feature, the layer's single symbol. `None` where it
-/// has none, has classes, or is in degrees, whose height QGIS would read in degrees (written flat).
-pub(super) fn extruded(layer: &Layer, g: GeometryType) -> Option<(&Extrusion, &crate::Symbol)> {
-    let x = layer.extrusion.as_ref().filter(|_| g == GeometryType::Polygon)?;
-    let Renderer::Single(roof) = &layer.renderer else { return None };
-    if layer_units(layer).is_some_and(|c| c.is_geographic()) {
-        return None;
+/// 2.5D renderer draws one symbol over every feature, the layer's single symbol. Else why not, the
+/// note it is written flat with: it has none, has classes, raises nothing (a height or factor of
+/// 0 or less), or is in degrees, whose height QGIS would read in degrees.
+pub(super) fn extruded(layer: &Layer, g: GeometryType) -> Result<(&Extrusion, &crate::Symbol), &'static str> {
+    let Some(x) = layer.extrusion.as_ref().filter(|_| g == GeometryType::Polygon) else {
+        return Err("its extrusion, which raises only polygons");
+    };
+    let Renderer::Single(roof) = &layer.renderer else {
+        return Err(
+            "its extrusion, whose symbols differ by feature (classes or proportional sizes), where QGIS's 2.5D renderer draws one symbol: written flat",
+        );
+    };
+    // (A height or factor of 0 or less raises nothing in RustGIS; Import QGIS Style takes none.)
+    // (Not above 0 includes a NaN.)
+    let above_zero = |v: f64| v > 0.0;
+    if !above_zero(x.factor) || (x.field.is_none() && !above_zero(x.height)) {
+        return Err("its extrusion, of no height above 0 (drawn flat), which QGIS's 2.5D renderer has no place for: written flat");
     }
-    Some((x, roof))
+    if layer_units(layer).is_some_and(|c| c.is_geographic()) {
+        return Err("its extrusion, on a layer in degrees, whose height QGIS's 2.5D renderer would read in degrees: written flat");
+    }
+    Ok((x, roof))
 }
 
 /// The coordinate system the layer's rows are held in, as Import QGIS Style reads a 2.5D height
@@ -504,7 +512,7 @@ fn two_and_a_half_d(
         Some(f) => {
             let name = format!("\"{}\"", f.replace('"', "\"\""));
             // A row whose field holds no number stands at the fixed height, as RustGIS draws it.
-            let name = if x.height != 0.0 { format!("coalesce(to_real({name}), {})", num(x.height)) } else { name };
+            let name = if x.height > 0.0 { format!("coalesce(to_real({name}), {})", num(x.height)) } else { name };
             if factor == 1.0 { name } else { format!("{name} * {}", num(factor)) }
         }
         None => num(x.height * factor),

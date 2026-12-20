@@ -88,7 +88,7 @@ pub fn write_style_within(layer: &Layer, most: usize) -> Result<Option<Written>,
         "<qgis version=\"{VERSION}\" styleCategories=\"Symbology|Rendering{}\" hasScaleBasedVisibilityFlag=\"{}\" minScale=\"{}\" maxScale=\"{}\">",
         // A 2.5D renderer's height and angle are the layer's variables, which QGIS reads from a
         // style only with its custom properties.
-        if outer::extruded(layer, g).is_some() { "|CustomProperties" } else { "" },
+        if outer::extruded(layer, g).is_ok() { "|CustomProperties" } else { "" },
         u8::from(scaled),
         qgis_scale(layer.min_scale),
         qgis_scale(layer.max_scale),

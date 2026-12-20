@@ -910,9 +910,18 @@ fn a_faded_cluster_symbol_in_its_points_colour_keeps_its_opacity() {
     l.renderer = Renderer::Single(Symbol { fill: Rgba::rgb(10, 120, 200), ..Symbol::default_for(GeometryType::Point, 0) });
     let c = Cluster { distance: 15.0, size: 20.0, fill: None, outline: Rgba::rgb(0, 0, 0), count: None };
     l.aggregation = Some(Aggregation { hexagons: false, size: 24.0, heat: None, cluster: Some(c), displacement: None });
-    let read = |l: &crate::Layer, alpha: &str| {
-        let text =
+    // Faded by `alpha`, and with the points' fill set by an expression where `fill_by`.
+    let read_by = |l: &crate::Layer, alpha: &str, fill_by: bool| {
+        let mut text =
             write_style(l).unwrap().text.replace("name=\"centerSymbol\" alpha=\"1\"", &format!("name=\"centerSymbol\" alpha=\"{alpha}\""));
+        if fill_by {
+            // The cluster symbol's own (`@cluster_color`) as the points' symbol's, by another expression.
+            let from = text.find("<data_defined_properties>").expect("the cluster symbol's");
+            let to = text.find("</data_defined_properties>").expect("its end") + "</data_defined_properties>".len();
+            let by = text[from..to].replace("@cluster_color", "case when $id = 1 then '#ff0000' else '#0000ff' end");
+            let inner = text.find("</layer>").expect("the points' symbol");
+            text.insert_str(inner, &by);
+        }
         let mut report = Report::default();
         let style = super::read_style(&text, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
         let mut back = layer(GeometryType::Point);
@@ -920,6 +929,7 @@ fn a_faded_cluster_symbol_in_its_points_colour_keeps_its_opacity() {
         let notes: Vec<String> = report.notes.iter().map(|n| n.text.clone()).collect();
         (back.aggregation.and_then(|a| a.cluster).expect("clusters").fill, notes)
     };
+    let read = |l: &crate::Layer, alpha: &str| read_by(l, alpha, false);
     let opacity = |n: &Vec<String>| n.iter().any(|t| t.starts_with("its cluster symbol's opacity"));
     // Opaque: its points' colour, nothing said.
     let (fill, notes) = read(&l, "1");
@@ -928,6 +938,10 @@ fn a_faded_cluster_symbol_in_its_points_colour_keeps_its_opacity() {
     let (fill, notes) = read(&l, "0.5");
     assert_eq!(fill, Some(Rgba::new(10, 120, 200, 128)));
     assert!(!opacity(&notes), "{notes:?}");
+    // One symbol whose fill an expression sets: its points' colours, which differ, each said.
+    let (fill, notes) = read_by(&l, "0.5", true);
+    assert!(fill.is_none() && opacity(&notes), "{fill:?} {notes:?}");
+    assert!(notes.iter().any(|t| t.contains("where its points' colours differ")), "{notes:?}");
     // Faded over classes: its points' colours as they are, said.
     l.renderer = Renderer::Unique {
         field: "v".into(),
@@ -1016,6 +1030,17 @@ fn a_heat_map_reads_back_as_written() {
     assert!(near(h.radius, 30.0) && !h.metres && h.max == Some(5.0), "{h:?}");
     // The first colour is clear: QGIS paints nothing where no point reaches.
     assert!(!report.notes.iter().any(|n| n.text.contains("lowest density")), "{:?}", report.notes);
+    // As written, nothing below a fifth is more opaque than RustGIS's fade draws.
+    assert!(!report.notes.iter().any(|n| n.text.contains("fainter")), "{:?}", report.notes);
+    // One more opaque there (as a QGIS ramp may be): drawn fainter, said.
+    let text = write_style(&l).unwrap().text;
+    let at = text.find("value=\"0.025;").expect("a stop at a fortieth") + "value=\"0.025;".len();
+    let end = at + text[at..].find(";rgb").expect("its colour");
+    let rgb: Vec<&str> = text[at..end].split(',').take(3).collect();
+    let text = format!("{}{},255{}", &text[..at], rgb.join(","), &text[end..]);
+    let mut report = Report::default();
+    super::read_style(&text, "l", "", &mut |_, _| Err((super::IMAGE_UNOPENED, false)), &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.contains("drawn fainter than QGIS")), "{:?}", report.notes);
     // (Opaque from the start: the fade takes it down to clear at 0, as written.)
     assert_eq!(crate::effects::heat_colour(&h.ramp, 0.0).a(), 0);
     let low = |r: &crate::Ramp| crate::effects::heat_colour(r, 0.0125).a();
@@ -1197,6 +1222,13 @@ fn an_extrusion_reads_back_as_written() {
     for start in ["its Merge features, kept but not drawn", "its Fill outside polygons, kept but not drawn"] {
         assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.starts_with(start)), "{start}: {said:?}");
     }
+    // Of no height above 0 (drawn flat): written flat, said.
+    l.merged = false;
+    l.inverted = false;
+    l.extrusion = Some(Extrusion { field: None, height: 0.0, ..Extrusion::default() });
+    let written = write_style(&l).unwrap();
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("of no height above 0")));
+    assert!(!written.text.contains("25dRenderer") && !written.text.contains("CustomProperties"));
     // On a layer in degrees: written flat, said.
     let mut d = layer(GeometryType::Polygon);
     d.extrusion = Some(Extrusion { height: 10.0, ..Extrusion::default() });

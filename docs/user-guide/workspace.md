@@ -465,8 +465,10 @@ Each layer keeps its look:
   its fixed maximum, or none for the densest place in the view; and its colour ramp, a gradient
   with its stops or a preset ramp's colours, each over an equal share of the densities as in
   QGIS. RustGIS fades the lowest fifth of the densities in from transparent, so the ramp's
-  colours there are made as much more opaque, and a ramp that starts clear draws as in QGIS.
-  Where QGIS paints its ramp's first colour over the whole view, RustGIS still fades it. RustGIS
+  colours there are made as much more opaque, and a ramp that starts clear draws as in QGIS
+  where it grows opaque no faster than that fade; where it does (or has too many stops for the
+  positions this adds), RustGIS draws it fainter there, or otherwise between its own stops, noted. Where QGIS paints its ramp's
+  first colour over the whole view, RustGIS still fades it. RustGIS
   picks its own render quality (noted where QGIS's isn't its default), draws no diagram over a
   heat map and
   shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
