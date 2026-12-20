@@ -53,9 +53,7 @@ struct ListedPage {
     /// The layer's rows as listed: any change to a row, its id or its geometry gives them another
     /// identity (saving to a database gives new features their ids without touching geometry).
     rows: std::sync::Weak<rustgis_engine::data::Table>,
-    /// The page, or why its features can't be compared with the layer here (too large to hash on
-    /// the window's thread after an edit).
-    page: Result<attention::geometry::FeaturePage, String>,
+    page: attention::geometry::FeaturePage,
 }
 
 /// The flagged features a geometry row lists at a time.
@@ -408,15 +406,7 @@ fn geometry_row(
             state.geometry_pages.insert(instance, ListedPage { generation: row.generation(), offset, replacement, rows, page });
         }
         let Some(listed) = state.geometry_pages.get(&instance) else { return };
-        let page = match &listed.page {
-            Ok(page) => page,
-            Err(_) => {
-                ui.label(tl!(
-                    "The layer changed since the check and these features are too large to compare here. Run Check Geometry again."
-                ));
-                return;
-            }
-        };
+        let page = &listed.page;
         // A problem's name is said by its row only when the features have more than one kind.
         let kinds = row.problems().len();
         // The buttons go on the feature's row while they leave its text room for a few words.
@@ -487,10 +477,10 @@ fn geometry_row(
 }
 
 /// A listed feature's line: "Feature 11 · exterior ring of part 1 crosses itself", what is wrong
-/// with it as the check found it, and whether it changed since. Without that description, the
-/// names of its problems: for a feature as checked but too large to describe here, and for one
-/// that changed or is gone when `kinds` (the row's features have more than one kind, so the
-/// row's summary doesn't say which this one has).
+/// with it as the check found it, and, after an edit, that it wasn't compared since. Without that
+/// description, the names of its problems: for a feature too large to describe here or not
+/// compared, and for one outside the view of a layer read in place when `kinds` (the row's
+/// features have more than one kind, so the row's summary doesn't say which this one has).
 fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geometry::FeatureRow, kinds: bool) -> egui::text::LayoutJob {
     use crate::i18n::fmt;
     let mut job = egui::text::LayoutJob::default();
@@ -501,13 +491,13 @@ fn feature_text(ui: &Ui, t: &Tokens, feature: &rustgis_engine::attention::geomet
         Some(detail) => add(RichText::new(format!(" · {}", crate::i18n::shaped(detail)))),
         // As checked but not described (too large to check again here, or past the page's
         // budget): its problems' names.
-        None if kinds || feature.now == Now::AsChecked => add(RichText::new(format!(" · {}", words.join("; ")))),
+        None if kinds || feature.now != Now::NotFound => add(RichText::new(format!(" · {}", words.join("; ")))),
         None => {}
     }
     let now = match feature.now {
         Now::AsChecked => None,
-        Now::Changed => Some(tl!("changed since the check: Check again lists it if still flagged")),
-        Now::NotFound => Some(tl!("moved or gone since the check: Check again lists it if still flagged")),
+        Now::NotCompared => Some(tl!("not compared since the edit")),
+        Now::NotFound => Some(tl!("outside the part read for the view")),
     };
     if let Some(now) = now {
         add(RichText::new(format!(" · {now}")).italics().color(t.text_dim));

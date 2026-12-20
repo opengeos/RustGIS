@@ -3442,7 +3442,7 @@ fn start_tool_run(app: &mut RustGisApp, tool: &'static str, params: &Value, ctx:
 
 /// Runs a built-in tool from outside the Geoprocessing pane (a Needs attention row's Check again),
 /// as the pane's Run does: on a thread of its own, with progress and Cancel in the pane, on the
-/// desktop. While another tool runs, its form opens with these values instead, to run after it.
+/// desktop. While another tool runs, its form opens with these values instead, to run from there.
 pub(crate) fn run_tool_now(app: &mut RustGisApp, tool: &'static str, params: Value, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {

@@ -50,7 +50,7 @@ impl AttentionKind {
             },
             Self::GeometryInvalid => AttentionSpec {
                 id: "geometry-invalid",
-                meaning: "Check Geometry found features in this layer whose shapes break the rules for valid geometry, such as a ring that crosses itself or isn't closed. Tools that read their shapes may give wrong results for them or leave them out.",
+                meaning: "Check Geometry found features in this layer whose shapes break the rules for valid geometry, such as a ring that crosses itself or isn't closed, or that it couldn't finish checking. Tools that read their shapes may give wrong results for them or leave them out.",
                 action: "Use Repair Geometry on the layer, or edit the features listed, then run Check Geometry again to confirm they're fixed.",
                 connection_action: "",
                 kept_action: "",
@@ -230,8 +230,8 @@ fn name_taken(project: &Project, i: usize, map: &Map) -> bool {
     project.maps.iter().take(i).any(|earlier| earlier.name.eq_ignore_ascii_case(&map.name))
 }
 
-/// How many rows need attention: what the status bar's badge counts, open and needs-rechecking
-/// rows alike. Visits only layer metadata and what the checks kept.
+/// How many rows need attention, open and needs-rechecking rows alike: the count the Needs
+/// attention tab shows. Visits only layer metadata and what the checks kept.
 pub fn count(session: &Session) -> usize {
     sources(&session.project).count() + geometry::rows(&session.project, &session.geometry_checks, session.opened).count()
 }

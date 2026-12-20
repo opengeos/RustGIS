@@ -172,8 +172,12 @@ In the browser, which can't reach a file by its path, add the file again with **
 ##### Features with invalid geometry { #geometry-invalid }
 
 Check Geometry found features in this layer whose shapes break the rules for valid geometry,
-such as a ring that crosses itself or isn't closed. Tools that read their shapes may give wrong
-results for them or leave them out.
+such as a ring that crosses itself or isn't closed, or that it couldn't finish checking. Tools
+that read their shapes may give wrong results for them or leave them out.
+
+A feature flagged only as too complex to check wasn't shown to break a rule, though other problems
+listed with it were. If the check ran out of memory, run it on that feature alone; if it reached
+the work limit, which applies to each feature, simplify the feature instead.
 
 **What to do:** Use Repair Geometry on the layer, or edit the features listed, then run Check
 Geometry again to confirm they're fixed.
@@ -189,20 +193,15 @@ set, still limit which features it reads.
 **Zoom to** and **Select** for that feature. When the check read only some of the layer's
 features (a selection, its definition query or the processing extent), the row says how many it
 covered; the others weren't checked. A later check of only some features updates the row for
-those features alone: the others keep what the earlier check found. After an edit to the layer's
-shapes, such a check removes nothing the earlier one found, as features may have moved; check the
-whole layer to clear them.
+those features alone: the others keep what the earlier check found.
 A very large feature (more than about 500 vertices) is listed with the names of its problems
 rather than a description of where they are. An edit to the layer's shapes after the check marks
-the row **Needs rechecking**: run Check Geometry again to update it. Undo of the edit makes it
-current again, unless a check of only some features ran in between. A listed feature whose shape
-changed, or that moved or was deleted, since the check says so and offers no **Zoom to** or
-**Select**: Check again lists a moved feature again if it is still flagged, and a repaired or
-deleted one drops out. A feature flagged as too complex to check, or one the check couldn't finish
-for lack of memory, wasn't shown to break a rule: run the check on it alone, or simplify it, before
-repairing it. Check results last for the session: after the project is
-opened again, nothing is listed until the check runs again. Scripts and agents list the features
-with `attention.features`.
+the row **Needs rechecking**, and Undo of the edit makes it current again. Until you use **Check
+again**, the list shows what the check found, without comparing it with the features now, and
+**Select flagged**, **Zoom to** and **Select** wait for the check. A check of only some features
+then leaves the row as it was and says so: check the whole layer. Check results last for the
+session: after the project is opened again, nothing is listed until the check runs again. Scripts
+and agents list the features with `attention.features`.
 
 #### History
 

@@ -22,11 +22,6 @@ use std::collections::HashMap;
 pub const MAX_LISTED: usize = 500;
 /// The features a request lists when it doesn't say how many.
 pub const LISTED: usize = 50;
-/// The most vertices one request fingerprints again to tell whether flagged features changed
-/// since the check (after an edit, on the window's thread): about 26 ms of hashing (1 million
-/// vertices took about 13 ms in a release build). Past it the request is refused.
-pub const FINGERPRINTED_PER_REQUEST: usize = 2_000_000;
-
 /// The latest Check Geometry result of each layer this session, by the layer's live identity
 /// ([`Layer::instance_id`]): a layer that takes a removed one's id never shows its result, and
 /// Undo of a removal brings the layer back with it. Each is of the project it was made in
@@ -68,14 +63,9 @@ impl GeometryChecks {
     /// script that opens a project, checks it and then fails, rolled back to the earlier project,
     /// shows that project's results again.
     ///
-    /// Fails when the memory to fold a partial check into the earlier result can't be had: the
-    /// earlier result is kept as it was, and the caller says the row wasn't updated.
-    pub(crate) fn land(
-        &mut self,
-        mut findings: Box<GeometryFindings>,
-        project: &Project,
-        opened: u64,
-    ) -> Result<(), std::collections::TryReserveError> {
+    /// Keeps nothing of the check, leaving the earlier result as it was, when the two can't be
+    /// combined ([`NotLanded`]): the caller says the row wasn't updated.
+    pub(crate) fn land(&mut self, mut findings: Box<GeometryFindings>, project: &Project, opened: u64) -> Result<(), NotLanded> {
         let Some(stamp) = findings.layer.as_ref() else { return Ok(()) };
         let instance = stamp.instance;
         if !project.maps.iter().flat_map(|map| &map.layers).any(|layer| layer.instance_id() == instance) {
@@ -89,19 +79,25 @@ impl GeometryChecks {
         if let Some(earlier) = self.by_layer.remove(&instance).filter(|earlier| earlier.opened == opened) {
             earlier_flagged = earlier.earlier_flagged || !earlier.findings.flagged.is_empty();
             let aligned = rows_align(findings.layer.as_ref(), earlier.findings.layer.as_ref());
+            let same_data =
+                matches!((&findings.layer, &earlier.findings.layer), (Some(now), Some(then)) if now.replacement == then.replacement);
+            if findings.covered.is_some() && same_data && !aligned {
+                // A partial check whose rows may not line up with the earlier result's.
+                let streamed = earlier.findings.layer.as_ref().is_some_and(|then| then.geometry.is_none());
+                self.by_layer.insert(instance, earlier);
+                return Err(if streamed { NotLanded::ReadInPlace } else { NotLanded::Changed });
+            }
             covers_earlier = match (&findings.covered, &earlier.findings.covered) {
                 (None, _) => true,
                 (Some(_), None) => false,
-                (Some(now), Some(before)) => aligned && before.iter().all(|row| now.binary_search(row).is_ok()),
+                (Some(now), Some(before)) => aligned && includes_sorted(now, before),
             };
             match merge(&mut findings, &earlier.findings) {
-                Ok(Merged::Aligned) => stale = earlier.stale,
-                Ok(Merged::Crossed) => stale = true,
-                Ok(Merged::Nothing) => {}
-                Err(e) => {
+                Ok(merged) => stale = merged && earlier.stale,
+                Err(_) => {
                     // No memory to fold the two together: the earlier result stays as it was.
                     self.by_layer.insert(instance, earlier);
-                    return Err(e);
+                    return Err(NotLanded::Memory);
                 }
             }
         }
@@ -159,97 +155,107 @@ fn rows_align(now: Option<&LayerStamp>, then: Option<&LayerStamp>) -> bool {
     }
 }
 
-/// Folds an earlier result of the same layer into a partial check's (`new.covered` set). While the
-/// two read the same rows ([`rows_align`]), the rows the check read are as it found them (those now
-/// clean drop out, new ones are added), the earlier result's flagged features at rows it didn't
-/// read keep their earlier state, and what the two cover together is what the result covers. When
-/// the layer's geometry changed between them, rows may not line up, so nothing earlier is dropped
-/// for its row: every earlier flagged feature stays but one the check flagged again (same id and
-/// fingerprint), the result covers the rows the check read, and it needs rechecking until a check
-/// of the whole layer. A check of the whole layer, or of data that replaced what the earlier one
-/// read, keeps nothing of it. Fails, changing nothing, when the memory to fold them can't be had.
-fn merge(new: &mut GeometryFindings, earlier: &GeometryFindings) -> Result<Merged, std::collections::TryReserveError> {
+/// Why a check's result wasn't kept, leaving the layer's earlier result as it was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotLanded {
+    /// No memory to fold a partial check into the earlier result.
+    Memory,
+    /// A partial check after the layer's geometry changed: its rows may not line up with the
+    /// earlier result's, so the two aren't combined.
+    Changed,
+    /// A partial check of a layer read in place, whose rows follow the view.
+    ReadInPlace,
+}
+
+impl NotLanded {
+    /// What the run says of it, naming the layer.
+    pub(crate) fn say(self, layer: &str) -> String {
+        match self {
+            Self::Memory => format!(
+                "{layer}: its Needs attention result wasn't updated by this check, for lack of memory to add it to the earlier result: run Check Geometry again"
+            ),
+            Self::Changed => format!(
+                "Needs attention wasn't updated: {layer} changed since its last check, so a check of only some features can't be combined with it. Run Check again to check the whole layer."
+            ),
+            Self::ReadInPlace => format!(
+                "Needs attention wasn't updated: {layer} is read in place, so a check of only some features can't be combined with its last check. Run Check again to check the whole layer."
+            ),
+        }
+    }
+}
+
+/// Folds an earlier result of the same layer into a partial check's (`new.covered` set), which read
+/// the same rows ([`rows_align`], which [`GeometryChecks::land`] makes sure of): the rows the check
+/// read are as it found them (those now clean drop out, new ones are added), the earlier result's
+/// flagged features at rows it didn't read keep their earlier state, and what the two cover
+/// together is what the result covers. A check of the whole layer, or of data that replaced what
+/// the earlier one read, keeps nothing of it (`false`). Fails, changing nothing, when the memory to
+/// fold them can't be had.
+fn merge(new: &mut GeometryFindings, earlier: &GeometryFindings) -> Result<bool, std::collections::TryReserveError> {
     #[cfg(test)]
     if tests::MERGE_FAILS.with(std::cell::Cell::get) {
         // As when the memory can't be had: an impossible reservation's error.
         Vec::<u8>::new().try_reserve(usize::MAX)?;
     }
-    let (Some(covered), Some(then)) = (new.covered.as_ref(), earlier.layer.as_ref()) else { return Ok(Merged::Nothing) };
+    let (Some(covered), Some(then)) = (new.covered.as_ref(), earlier.layer.as_ref()) else { return Ok(false) };
     if new.layer.as_ref().is_none_or(|now| then.replacement != now.replacement) {
-        return Ok(Merged::Nothing);
+        return Ok(false);
     }
-    if rows_align(new.layer.as_ref(), Some(then)) {
-        let kept: Vec<&Flagged> =
-            earlier.flagged.iter().filter(|f| f.row == u32::MAX || covered.binary_search(&u64::from(f.row)).is_err()).collect();
-        let mut rows = Vec::new();
-        if let Some(before) = &earlier.covered {
-            rows.try_reserve_exact(before.len().saturating_add(covered.len()))?;
-            rows.extend_from_slice(before);
-            rows.extend_from_slice(covered);
-        }
-        new.flagged.try_reserve_exact(kept.len())?;
-        new.flagged.extend(kept);
-        new.flagged.shrink_to_fit();
-        let scope = then.scope;
-        match &earlier.covered {
-            // The earlier check read them all: together, they still have.
-            None => {
-                new.covered = None;
-                new.checked = new.of;
-            }
-            Some(_) => {
-                if let Some(now) = new.layer.as_mut()
-                    && scope != now.scope
-                {
-                    now.scope = Scope::Several;
-                }
-                rows.sort_unstable();
-                rows.dedup();
-                rows.shrink_to_fit();
-                new.checked = rows.len().min(new.of);
-                new.covered = (new.checked < new.of).then_some(rows);
-            }
-        }
-    } else {
-        // One for one: each feature the check flagged again stands for at most one earlier entry
-        // with its id and fingerprint, so identical duplicates both stay when one is flagged again.
-        let mut again: Vec<(u64, Fingerprint)> = Vec::new();
-        again.try_reserve_exact(new.flagged.len())?;
-        again.extend(new.flagged.iter().map(|f| (f.id, f.fingerprint)));
-        again.sort_unstable();
-        let mut matched: Vec<bool> = Vec::new();
-        matched.try_reserve_exact(again.len())?;
-        matched.resize(again.len(), false);
-        let mut kept: Vec<&Flagged> = Vec::new();
-        kept.try_reserve_exact(earlier.flagged.len())?;
-        for f in &earlier.flagged {
-            let key = (f.id, f.fingerprint);
-            let first = again.partition_point(|k| *k < key);
-            let free = (first..again.len()).take_while(|i| again.get(*i) == Some(&key)).find(|i| matched.get(*i) == Some(&false));
-            match free.and_then(|i| matched.get_mut(i)) {
-                Some(slot) => *slot = true,
-                None => kept.push(f),
-            }
-        }
-        new.flagged.try_reserve_exact(kept.len())?;
-        new.flagged.extend(kept);
-        new.flagged.shrink_to_fit();
-        // The result keeps the new check's own geometry stamp, so rows of the two frames are never
-        // joined later; what it kept of the earlier one may be out of date, so `land` marks it
-        // stale until a check of the whole layer.
-        return Ok(Merged::Crossed);
+    let mut kept: Vec<&Flagged> = Vec::new();
+    kept.try_reserve_exact(earlier.flagged.len())?;
+    kept.extend(earlier.flagged.iter().filter(|f| f.row == u32::MAX || covered.binary_search(&u64::from(f.row)).is_err()));
+    let mut rows = Vec::new();
+    if let Some(before) = &earlier.covered {
+        rows.try_reserve_exact(before.len().saturating_add(covered.len()))?;
+        union_sorted(before, covered, &mut rows);
     }
-    Ok(Merged::Aligned)
+    new.flagged.try_reserve_exact(kept.len())?;
+    new.flagged.extend(kept);
+    new.flagged.shrink_to_fit();
+    let scope = then.scope;
+    match &earlier.covered {
+        // The earlier check read them all: together, they still have.
+        None => {
+            new.covered = None;
+            new.checked = new.of;
+        }
+        Some(_) => {
+            if let Some(now) = new.layer.as_mut()
+                && scope != now.scope
+            {
+                now.scope = Scope::Several;
+            }
+            rows.shrink_to_fit();
+            new.checked = rows.len().min(new.of);
+            new.covered = (new.checked < new.of).then_some(rows);
+        }
+    }
+    Ok(true)
 }
 
-/// What [`merge`] kept of the earlier result.
-enum Merged {
-    /// Nothing: the check read the whole layer, or another data than the earlier one did.
-    Nothing,
-    /// Its features at rows the check didn't read: the two read the same rows.
-    Aligned,
-    /// Every feature but those the check flagged again: the geometry changed between the two.
-    Crossed,
+/// The union of two sorted lists without duplicates, into `out`, in one pass: both are a check's
+/// covered rows, which can run to tens of millions, and this runs on the window's thread when a
+/// finished check lands.
+fn union_sorted(a: &[u64], b: &[u64], out: &mut Vec<u64>) {
+    let (mut i, mut j) = (0, 0);
+    while let (Some(&x), Some(&y)) = (a.get(i), b.get(j)) {
+        if x <= y {
+            out.push(x);
+            i += 1;
+            j += usize::from(x == y);
+        } else {
+            out.push(y);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(a.get(i..).unwrap_or_default());
+    out.extend_from_slice(b.get(j..).unwrap_or_default());
+}
+
+/// Whether sorted `all` holds every row of sorted `part`, in one pass over both.
+fn includes_sorted(all: &[u64], part: &[u64]) -> bool {
+    let mut rest = all.iter();
+    part.iter().all(|row| rest.by_ref().find(|r| *r >= row) == Some(row))
 }
 
 /// Whether a result still describes what the layer holds.
@@ -337,14 +343,12 @@ pub struct GeometryAttention<'a> {
     pub status: Status,
     /// An earlier map has the same name, so `map.activate` can't reach this one.
     map_name_taken: bool,
-    /// Its data was replaced after the check: the ids it kept are another data's.
-    replaced: bool,
 }
 
 /// A command a geometry row offers, bound to its layer.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GeometryAction {
-    /// Select the flagged features still as checked at their rows (`attention.select`).
+    /// Select the flagged features (`attention.select`), while the layer is as checked.
     Select { layer: u32 },
     /// Repair Geometry on the layer, by its name (`gp.run`).
     Repair { name: String },
@@ -414,14 +418,14 @@ impl GeometryAttention<'_> {
 
     /// The row's actions: none while its map can't be told from an earlier one of the same name;
     /// the tools only while no other layer of its map has its name (they find their input by
-    /// name); selecting only while the ids it kept are the layer's own.
+    /// name); selecting only while the layer is as checked.
     pub fn actions(&self) -> Vec<GeometryAction> {
         if self.map_name_taken {
             return Vec::new();
         }
         let named = self.map.layers.iter().filter(|other| other.name.eq_ignore_ascii_case(&self.layer.name)).count() == 1;
         let mut actions = Vec::new();
-        if !self.replaced {
+        if self.status == Status::Open {
             actions.push(GeometryAction::Select { layer: self.layer.id });
         }
         if named {
@@ -467,60 +471,27 @@ impl GeometryAttention<'_> {
         })
     }
 
-    /// Where each flagged feature `wanted` keeps is in the layer now, and whether its geometry is
-    /// still what was checked, looking only at the row it had when checked: the cost is the
-    /// features asked for, whatever the layer's size, so it can run on the window's thread. While
-    /// the layer is as checked ([`Status::Open`]) each is at its row then. After an edit, the row
-    /// holding its id has it as checked when its geometry has its fingerprint (feature ids needn't
-    /// be unique: a shared id is told apart by its shape there), else changed. A feature no longer
-    /// at its row (moved by a delete or an insert, or deleted) isn't found: Check Geometry run again
-    /// lists it again if it is still flagged, and a repaired or deleted one drops out. A layer read in place holds its rows for the view, perhaps in another system
-    /// than the check read: at its row with its id is all that can be told of it.
-    ///
-    /// Telling whether a geometry changed hashes it whole, so the vertices to hash are summed
-    /// first, and past [`FINGERPRINTED_PER_REQUEST`] the request is refused before any is hashed.
-    fn locate<'b>(&self, wanted: impl Iterator<Item = &'b Flagged>) -> Result<Vec<(&'b Flagged, Option<usize>, Now)>, String> {
-        if self.replaced {
-            return Ok(wanted.map(|f| (f, None, Now::NotFound)).collect());
+    /// Where each flagged feature `wanted` is in the layer now, looking only at the row it had when
+    /// checked: the cost is the features asked for, whatever the layer's size, so it can run on the
+    /// window's thread. While the layer is as checked ([`Status::Open`]) each is at its row then; a
+    /// layer read in place holds its rows for the view, so one whose row there doesn't hold its id
+    /// isn't found. After an edit (or its data replaced) nothing is compared: an identical copy can
+    /// move into a deleted feature's row, so no row can be taken for the feature until a check.
+    fn locate<'b>(&self, wanted: impl Iterator<Item = &'b Flagged>) -> Vec<(&'b Flagged, Option<usize>, Now)> {
+        if self.status == Status::NeedsRechecking {
+            return wanted.map(|f| (f, None, Now::NotCompared)).collect();
         }
         let features = &self.layer.dataset.features;
-        let (open, streamed) = (self.status == Status::Open, self.layer.is_streamed());
-        let hinted: Vec<(&Flagged, Option<usize>)> = wanted
-            .map(|f| (f, usize::try_from(f.row).ok().filter(|row| features.row(*row).is_some_and(|feature| feature.id() == f.id))))
-            .collect();
-        if !open && !streamed {
-            let vertices = hinted
-                .iter()
-                .filter_map(|(_, row)| features.geometry((*row)?))
-                .map(rustgis_data::Geometry::coord_count)
-                .fold(0usize, usize::saturating_add);
-            #[cfg(not(test))]
-            let cap = FINGERPRINTED_PER_REQUEST;
-            #[cfg(test)]
-            let cap = tests::FINGERPRINT_CAP.with(std::cell::Cell::get).unwrap_or(FINGERPRINTED_PER_REQUEST);
-            if vertices > cap {
-                return Err(format!(
-                    "{} changed since the check and its flagged features are too large to compare here ({} vertices): run Check Geometry again",
-                    self.layer.name,
-                    thousands(vertices)
-                ));
-            }
-        }
-        Ok(hinted
-            .into_iter()
-            .map(|(f, hint)| match hint {
-                Some(row) if open || streamed || Fingerprint::of_geometry(features.geometry(row)) == f.fingerprint => {
-                    (f, Some(row), Now::AsChecked)
-                }
-                Some(row) => (f, Some(row), Now::Changed),
+        wanted
+            .map(|f| match usize::try_from(f.row).ok().filter(|row| features.row(*row).is_some_and(|feature| feature.id() == f.id)) {
+                Some(row) => (f, Some(row), Now::AsChecked),
                 None => (f, None, Now::NotFound),
             })
-            .collect())
+            .collect()
     }
 
-    /// The flagged features from `offset`, at most `limit` of them (see [`FeaturePage`]), or why
-    /// they can't be compared with the layer here ([`FINGERPRINTED_PER_REQUEST`]).
-    pub fn features(&self, offset: usize, limit: usize) -> Result<FeaturePage, String> {
+    /// The flagged features from `offset`, at most `limit` of them (see [`FeaturePage`]).
+    pub fn features(&self, offset: usize, limit: usize) -> FeaturePage {
         let flagged = &self.findings.flagged;
         let page = flagged.iter().skip(offset).take(limit.min(MAX_LISTED));
         // Describing checks each geometry again: at most [`findings::DESCRIBED_PER_PAGE`] of work
@@ -528,7 +499,7 @@ impl GeometryAttention<'_> {
         // large ones.
         let mut budget = findings::DESCRIBED_PER_PAGE;
         let features: Vec<FeatureRow> = self
-            .locate(page)?
+            .locate(page)
             .into_iter()
             .map(|(flagged, row, now)| {
                 let geometry = row.and_then(|row| self.layer.dataset.features.geometry(row));
@@ -543,23 +514,22 @@ impl GeometryAttention<'_> {
             .collect();
         let offset = offset.min(flagged.len());
         let after = flagged.len().saturating_sub(offset + features.len());
-        Ok(FeaturePage { offset, features, before: offset, after })
+        FeaturePage { offset, features, before: offset, after }
     }
 
     /// The commands a listed feature offers: zoom to it and select it, bound to its row as checked,
     /// id and fingerprint, so another flagged feature of the same shape (even with its id) isn't
-    /// taken with it. None for one changed since the check: its row may hold another feature with
-    /// its id, which a delete moved there.
+    /// taken with it. None for one not as checked at its row, nor after an edit.
     pub fn feature_actions(&self, feature: &FeatureRow) -> Vec<FeatureAction> {
-        if self.map_name_taken || self.replaced || feature.now != Now::AsChecked {
+        if self.map_name_taken || feature.now != Now::AsChecked {
             return Vec::new();
         }
         let (layer, row, id, fingerprint) = (self.layer.id, feature.flagged.row, feature.flagged.id, feature.flagged.fingerprint);
         vec![FeatureAction::ZoomTo { layer, row, id, fingerprint }, FeatureAction::Select { layer, row, id, fingerprint }]
     }
 
-    pub(crate) fn page(&self, offset: usize, limit: usize) -> Result<Value, String> {
-        let page = self.features(offset, limit)?;
+    pub(crate) fn page(&self, offset: usize, limit: usize) -> Value {
+        let page = self.features(offset, limit);
         let features: Vec<Value> = page
             .features
             .iter()
@@ -580,7 +550,7 @@ impl GeometryAttention<'_> {
                 })
             })
             .collect();
-        Ok(json!({
+        json!({
             "kind": self.kind().spec().id,
             "map": self.map.name,
             "subject": Subject::Layer { id: self.layer.id },
@@ -589,7 +559,7 @@ impl GeometryAttention<'_> {
             "offset": page.offset,
             "features": features,
             "omitted": page.before + page.after,
-        }))
+        })
     }
 }
 
@@ -618,22 +588,21 @@ pub struct FeatureRow {
 /// What became of a flagged feature since the check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Now {
-    /// Its geometry is what was checked.
+    /// At its row as checked, which holds what was checked.
     AsChecked,
-    /// Its geometry changed after the check.
-    Changed,
-    /// Not at its row as checked: moved (rows before it deleted or added) or deleted, its layer's
-    /// data replaced, or for a layer read in place, outside the part read for the view. Check
-    /// Geometry run again lists it again if it is still flagged.
+    /// A layer read in place: its row in the part read for the view doesn't hold it.
     NotFound,
+    /// The layer changed since the check ([`Status::NeedsRechecking`]): not compared, so what the
+    /// check found is all that is said of it until Check Geometry runs again.
+    NotCompared,
 }
 
 impl Now {
     pub fn id(self) -> &'static str {
         match self {
             Self::AsChecked => "asChecked",
-            Self::Changed => "changed",
             Self::NotFound => "notFound",
+            Self::NotCompared => "notCompared",
         }
     }
 }
@@ -680,7 +649,6 @@ pub fn rows<'a>(project: &'a Project, checks: &'a GeometryChecks, opened: u64) -
                 generation: held.generation,
                 status,
                 map_name_taken: name_taken(project, i, map),
-                replaced: layer.replacement_revision() != stamp.replacement,
             })
         })
     })
@@ -702,6 +670,8 @@ fn row_of<'a>(s: &'a Session, p: &Value) -> Result<GeometryAttention<'a>, String
 }
 
 /// `attention.features`: a page of a row's flagged features.
+/// Runs on the window's thread: it looks only at the flagged features' rows (no feature is
+/// fingerprinted), so its work is bounded by the page or the flagged features.
 pub(crate) fn listed(s: &mut Session, p: &Value) -> crate::CmdResult {
     let count = |key: &str, default: usize| -> Result<usize, String> {
         match p.get(key) {
@@ -716,16 +686,17 @@ pub(crate) fn listed(s: &mut Session, p: &Value) -> crate::CmdResult {
     if limit == 0 || limit > MAX_LISTED {
         return Err(ErrorCode::InvalidParameter.message(format!("limit must be 1 to {MAX_LISTED}")));
     }
-    row_of(s, p)?.page(offset, limit)
+    Ok(row_of(s, p)?.page(offset, limit))
 }
 
 /// The rows of the layer that hold the flagged features `p` names: all of them, or those with its
-/// `fingerprint` (and its feature `id`, when given). Also how many of them no row holds.
+/// `fingerprint` (and its feature `id` and `row`, when given). Also how many of them no row holds
+/// (a layer read in place). Refused after an edit: no row can be taken for a flagged feature then.
 fn flagged_rows(s: &Session, p: &Value) -> Result<(u32, Vec<usize>, usize), String> {
     let row = row_of(s, p)?;
-    if row.replaced {
+    if row.status == Status::NeedsRechecking {
         return Err(format!(
-            "{}'s data was replaced after Check Geometry ran, so the features it flagged aren't these: run Check Geometry again",
+            "{} changed since Check Geometry ran, so its flagged features can't be told apart from what it holds now. Run Check again.",
             row.layer.name
         ));
     }
@@ -757,19 +728,10 @@ fn flagged_rows(s: &Session, p: &Value) -> Result<(u32, Vec<usize>, usize), Stri
         row.findings.flagged.iter().filter(|f| {
             fingerprint.is_none_or(|fp| f.fingerprint == fp) && id.is_none_or(|id| f.id == id) && at.is_none_or(|at| f.row == at)
         });
-    let found = row.locate(wanted)?;
+    let found = row.locate(wanted);
     if found.is_empty() {
         return Err(format!("Check Geometry flagged no feature of {} with that fingerprint", row.layer.name));
     }
-    // One feature by its row: taken only while that row still holds it as checked.
-    if at.is_some() && found.iter().any(|(_, _, now)| *now != Now::AsChecked) {
-        return Err(format!(
-            "{} no longer holds that feature at its row as checked (changed, moved or deleted since the check): run Check Geometry again; it is listed again if it is still flagged",
-            row.layer.name
-        ));
-    }
-    // Only features as checked at their rows: a changed one's row may now hold another feature
-    // with its id (a delete moved it there), so it is counted, not taken.
     let missing = found.iter().filter(|(_, _, now)| *now != Now::AsChecked).count();
     let mut rows: Vec<usize> = found.into_iter().filter(|(_, _, now)| *now == Now::AsChecked).filter_map(|(_, at, _)| at).collect();
     rows.sort_unstable();
@@ -777,29 +739,25 @@ fn flagged_rows(s: &Session, p: &Value) -> Result<(u32, Vec<usize>, usize), Stri
     Ok((row.layer.id, rows, missing))
 }
 
-/// What a selection or zoom left out: features no longer as checked at their rows (changed, moved
-/// or deleted), or outside what a layer read in place holds for the view.
+/// What a selection or zoom left out: features outside what a layer read in place holds for the
+/// view.
 fn say_missing(s: &mut Session, layer: u32, missing: usize) {
     if missing == 0 {
         return;
     }
-    let (name, streamed) = s.map().layer(layer).map_or((String::new(), false), |l| (l.name.clone(), l.is_streamed()));
-    let text = match (missing == 1, streamed) {
-        (true, true) => "1 of the flagged features is outside the part of it read for the view".to_string(),
-        (false, true) => format!("{} of the flagged features are outside the part of it read for the view", thousands(missing)),
-        (true, false) => {
-            "1 of the flagged features is no longer as checked at its row (changed, moved or deleted since the check): run Check Geometry again: it is listed again if it is still flagged".to_string()
-        }
-        (false, false) => format!(
-            "{} of the flagged features are no longer as checked at their rows (changed, moved or deleted since the check): run Check Geometry again: those still flagged are listed again",
-            thousands(missing)
-        ),
+    let name = s.map().layer(layer).map_or(String::new(), |l| l.name.clone());
+    let text = if missing == 1 {
+        "1 of the flagged features is outside the part of it read for the view".to_string()
+    } else {
+        format!("{} of the flagged features are outside the part of it read for the view", thousands(missing))
     };
     s.notify(format!("{text}: {name}"), false);
 }
 
-/// `attention.select`: selects the flagged features still as checked at their rows, or those with
-/// a fingerprint, and says how many weren't.
+/// `attention.select`: selects the flagged features, or those with a fingerprint, while the layer
+/// is as checked, and says how many it couldn't (outside the view of a layer read in place).
+/// Runs on the window's thread: it looks only at the flagged features' rows (no feature is
+/// fingerprinted), so its work is bounded by the page or the flagged features.
 pub(crate) fn select(s: &mut Session, p: &Value) -> crate::CmdResult {
     let (layer, rows, missing) = flagged_rows(s, p)?;
     let n = rows.len();
@@ -810,6 +768,8 @@ pub(crate) fn select(s: &mut Session, p: &Value) -> crate::CmdResult {
 }
 
 /// `attention.zoomTo`: zooms to the flagged feature with a fingerprint, as the layer holds it now.
+/// Runs on the window's thread: it looks only at the flagged features' rows (no feature is
+/// fingerprinted), so its work is bounded by the page or the flagged features.
 pub(crate) fn zoom_to(s: &mut Session, p: &Value) -> crate::CmdResult {
     if p.get("fingerprint").is_none_or(Value::is_null) {
         return Err(ErrorCode::InvalidParameter.message("fingerprint is required: the feature's, from its subject"));
@@ -819,7 +779,7 @@ pub(crate) fn zoom_to(s: &mut Session, p: &Value) -> crate::CmdResult {
     if extent.is_empty() {
         say_missing(s, layer, missing);
         return Err(if rows.is_empty() {
-            "the feature is no longer as checked at its row (changed, moved or deleted), or not in the part of the layer read for the view: run Check Geometry again: it is listed again if it is still flagged".to_string()
+            "the feature is not in the part of the layer read for the view".to_string()
         } else {
             "the feature has no shape to zoom to".to_string()
         });
@@ -839,11 +799,25 @@ mod tests {
     thread_local! {
         /// Makes the next merges fail as when their memory can't be had.
         pub(super) static MERGE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-        /// A smaller [`super::FINGERPRINTED_PER_REQUEST`], so small features can pass it.
-        pub(super) static FINGERPRINT_CAP: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
     }
     use rustgis_data::{Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value as V};
     use rustgis_geom::Coord;
+
+    /// Covered rows fold in one pass: the union of two sorted lists keeps each row once, in order,
+    /// and inclusion holds only when every row of the part is there.
+    #[test]
+    fn covered_rows_fold_in_one_pass() {
+        let mut out = Vec::new();
+        super::union_sorted(&[1, 3, 5, 9], &[2, 3, 9, 12], &mut out);
+        assert_eq!(out, [1, 2, 3, 5, 9, 12]);
+        out.clear();
+        super::union_sorted(&[], &[4, 7], &mut out);
+        assert_eq!(out, [4, 7]);
+        assert!(super::includes_sorted(&[1, 2, 3, 5, 9], &[2, 5, 9]));
+        assert!(!super::includes_sorted(&[1, 2, 3, 5, 9], &[2, 4]));
+        assert!(!super::includes_sorted(&[1, 2], &[2, 3]));
+        assert!(super::includes_sorted(&[1, 2], &[]));
+    }
     use serde_json::{Value, json};
 
     fn ring(points: &[(f64, f64)]) -> Geometry {
@@ -976,13 +950,20 @@ mod tests {
         assert_eq!(rows_now[0]["count"], 1, "its rows are kept, not dropped");
         s.run("edit.undo", &Value::Null).unwrap();
         assert_eq!(rows(&mut s)[0]["status"], "open");
-        // The flagged feature itself, fixed: it says so when listed.
+        // The flagged feature itself, fixed: listed as the check found it, not compared, with no
+        // actions, and neither Select nor Zoom to takes it until Check again.
         let fixed = json!({"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]});
         s.run("edit.setGeometry", &json!({"layer": "Parcels", "row": 0, "geometry": fixed})).unwrap();
         let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
         assert_eq!(page["status"], "needs-rechecking");
-        assert_eq!(page["features"][0]["now"], "changed");
-        assert_eq!(page["features"][0]["detail"], Value::Null);
+        let feature = &page["features"][0];
+        assert_eq!((feature["now"].clone(), feature["detail"].clone()), (json!("notCompared"), Value::Null));
+        assert_eq!(feature["actions"], json!([]));
+        assert!(rows(&mut s)[0]["actions"].as_array().unwrap().iter().all(|a| a["cmd"] != "attention.select"));
+        let refused = s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap_err();
+        assert!(refused.contains("Parcels changed since Check Geometry ran"), "{refused}");
+        let zoom = json!({"layer": "Parcels", "kind": "geometry-invalid", "fingerprint": feature["subject"]["fingerprint"]});
+        assert!(s.run("attention.zoomTo", &zoom).unwrap_err().contains("changed since Check Geometry ran"));
         check(&mut s, "Parcels");
         assert!(rows(&mut s).is_empty());
         assert!(s.geometry_checks.fixed(s.map().layer_by_name("Parcels").unwrap(), s.opened));
@@ -1020,7 +1001,7 @@ mod tests {
         assert_eq!(row["status"], "needs-rechecking");
         assert!(row["actions"].as_array().unwrap().iter().all(|a| a["cmd"] != "attention.select"), "{row}");
         let refused = s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"}));
-        assert!(refused.unwrap_err().contains("replaced"));
+        assert!(refused.unwrap_err().contains("changed since Check Geometry ran"));
     }
 
     #[test]
@@ -1098,34 +1079,11 @@ mod tests {
         assert_eq!(row["status"], "open");
         assert_eq!(row["cause"], "2 features have invalid geometry.", "together the two checks covered every feature");
         assert!(!fixed(&s));
-        // The first bowtie fixed and a square made a bowtie, those two checked: the new bowtie is
-        // added, and since the geometry changed between the checks, rows may not line up, so
-        // nothing found earlier is dropped for its row.
+        // Both bowties fixed: a whole check after the edit finds nothing, so they were fixed.
         s.run("select.clear", &json!({})).unwrap();
         s.run("edit.enable", &json!({"on": true})).unwrap();
         set_geometry(&mut s, 0, &square(0.0));
-        set_geometry(&mut s, 3, &bowtie(6.0));
-        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0, 3]})).unwrap();
-        check(&mut s, "Parcels");
-        let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
-        let listed: Vec<(u64, &str)> =
-            page["features"].as_array().unwrap().iter().map(|f| (f["id"].as_u64().unwrap(), f["now"].as_str().unwrap())).collect();
-        let id = |row: usize| s.map().layer_by_name("Parcels").unwrap().dataset.features.row(row).unwrap().id();
-        assert_eq!(listed, [(id(3), "asChecked"), (id(0), "changed"), (id(1), "asChecked")]);
-        // What is kept of the earlier check may be out of date, and the row says it read only
-        // the two.
-        assert_eq!(page["status"], "needs-rechecking");
-        assert_eq!(rows(&mut s)[0]["details"]["checked"], 2);
-        // Both bowties fixed, checked by a selection: still listed, and not fixed, since the check
-        // read only two of the four features after an edit.
         set_geometry(&mut s, 1, &square(2.0));
-        set_geometry(&mut s, 3, &square(6.0));
-        s.run("select.rows", &json!({"layer": "Parcels", "rows": [1, 3]})).unwrap();
-        check(&mut s, "Parcels");
-        assert_eq!(rows(&mut s)[0]["count"], 3);
-        assert!(!fixed(&s));
-        // A check of the whole layer that finds nothing: fixed.
-        s.run("select.clear", &json!({})).unwrap();
         check(&mut s, "Parcels");
         assert!(fixed(&s), "{}", parcels(&s));
     }
@@ -1152,37 +1110,6 @@ mod tests {
         s
     }
 
-    /// Feature ids needn't be unique: a flagged feature is looked for at its row as checked, and
-    /// its fingerprint tells it from another with its id. One that moved isn't found there.
-    #[test]
-    fn a_flagged_feature_sharing_its_id_is_told_apart_by_its_shape() {
-        let mut s = session_of(vec![(5, square(0.0)), (7, square(2.0)), (7, bowtie(4.0))]);
-        let ids: Vec<u64> = s.map().layer_by_name("Parcels").unwrap().dataset.features.rows().map(|f| f.id()).collect();
-        assert_eq!(ids, [5, 7, 7]);
-        check(&mut s, "Parcels");
-        let listed = |s: &mut Session| {
-            let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
-            page["features"][0]["now"].as_str().unwrap().to_string()
-        };
-        // The other feature with id 7 edited: the bowtie at its row is still as checked.
-        s.run("edit.enable", &json!({"on": true})).unwrap();
-        set_geometry(&mut s, 1, &square(2.5));
-        assert_eq!(listed(&mut s), "asChecked");
-        s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
-        assert_eq!(s.map().layer_by_name("Parcels").unwrap().selection, vec![2], "the bowtie, not the square with its id");
-        // The bowtie itself edited: changed.
-        set_geometry(&mut s, 2, &square(4.0));
-        assert_eq!(listed(&mut s), "changed");
-        s.run("edit.undo", &Value::Null).unwrap();
-        // The first row deleted: the bowtie moved off its row, so it isn't found, and Select says so.
-        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0]})).unwrap();
-        s.run("edit.delete", &Value::Null).unwrap();
-        assert_eq!(listed(&mut s), "notFound");
-        let selected = s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
-        assert_eq!(selected, json!({"selected": 0, "missing": 1}));
-        assert!(s.map().layer_by_name("Parcels").unwrap().selection.is_empty());
-    }
-
     /// The review's case: two rows share an id, a check of the whole layer flags one, and a check
     /// of only the other leaves it flagged, as rows, not ids, say what a check read.
     #[test]
@@ -1200,55 +1127,46 @@ mod tests {
         assert_eq!(page["features"][0]["now"], "asChecked");
     }
 
-    /// A deleted flagged feature whose row now holds another feature with its id: changed, not
-    /// taken for it. It offers no actions, and the row's Select leaves it out and counts it.
+    /// A deleted flagged feature whose row now holds another feature with its id is never taken for
+    /// it: after the delete nothing is compared, so it offers no actions and Select and Zoom to wait
+    /// for a check.
     #[test]
     fn a_deleted_feature_is_not_taken_for_a_sibling_with_its_id() {
-        let mut s = session_of(vec![(7, bowtie(0.0)), (7, square(2.0))]);
+        let mut s = session_of(vec![(7, bowtie(0.0)), (7, bowtie(0.0)), (7, square(2.0))]);
         check(&mut s, "Parcels");
+        let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        let saved = page["features"][0]["actions"][1]["params"].clone();
         s.run("edit.enable", &json!({"on": true})).unwrap();
         s.run("select.rows", &json!({"layer": "Parcels", "rows": [0]})).unwrap();
         s.run("edit.delete", &Value::Null).unwrap();
         let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
-        assert_eq!(page["features"][0]["now"], "changed");
+        assert_eq!(page["features"][0]["now"], "notCompared");
         assert_eq!(page["features"][0]["actions"], json!([]));
-        let selected = s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
-        assert_eq!(selected, json!({"selected": 0, "missing": 1}));
-        assert!(s.map().layer_by_name("Parcels").unwrap().selection.is_empty(), "not the square");
-        let fingerprint = page["features"][0]["subject"]["fingerprint"].clone();
-        let zoom = s.run("attention.zoomTo", &json!({"layer": "Parcels", "kind": "geometry-invalid", "fingerprint": fingerprint}));
-        assert!(zoom.is_err());
+        assert!(s.run("attention.select", &saved).is_err(), "the identical copy now at row 0 isn't taken");
+        assert!(s.run("attention.select", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).is_err());
     }
 
-    /// A partial check folded in across an edit keeps the row needing rechecking, even after Undo
-    /// brings back the geometry the earlier check read; a check of the whole layer clears it.
+    /// A partial check after an edit isn't combined with the earlier result: that stays as it was,
+    /// needing rechecking, and the run says so, naming the layer. A whole check replaces it.
     #[test]
-    fn a_partial_check_across_an_edit_needs_rechecking_after_undo() {
+    fn a_partial_check_after_an_edit_leaves_the_earlier_result_and_says_so() {
         let mut s = session_with("Parcels", vec![bowtie(0.0), square(2.0), bowtie(4.0)]);
         check(&mut s, "Parcels");
+        let before = rows(&mut s)[0].clone();
         s.run("edit.enable", &json!({"on": true})).unwrap();
         set_geometry(&mut s, 0, &square(0.0));
         s.run("select.rows", &json!({"layer": "Parcels", "rows": [0]})).unwrap();
+        let mark = s.notice_mark();
         check(&mut s, "Parcels");
-        assert_eq!(rows(&mut s)[0]["status"], "needs-rechecking");
+        let row = rows(&mut s)[0].clone();
+        assert_eq!(row["status"], "needs-rechecking");
+        assert_eq!((&row["count"], &row["details"], &row["cause"]), (&before["count"], &before["details"], &before["cause"]));
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|t| t.starts_with("Needs attention wasn't updated: Parcels changed since its last check")), "{said:?}");
         s.run("select.clear", &json!({})).unwrap();
-        let first = |s: &Session| {
-            let layer = s.map().layer_by_name("Parcels").unwrap();
-            rustgis_data::subject::Fingerprint::of_geometry(layer.dataset.features.geometry(0))
-        };
-        let bowtie_print = rustgis_data::subject::Fingerprint::of_geometry(Some(&bowtie(0.0)));
-        // Undo the check's output, then the edit.
-        for _ in 0..4 {
-            if first(&s) == bowtie_print {
-                break;
-            }
-            s.run("edit.undo", &Value::Null).unwrap();
-        }
-        assert_eq!(first(&s), bowtie_print, "the edit undone");
-        assert_eq!(rows(&mut s)[0]["status"], "needs-rechecking");
         check(&mut s, "Parcels");
         let row = &rows(&mut s)[0];
-        assert_eq!((row["status"].clone(), row["count"].clone()), (json!("open"), json!(2)));
+        assert_eq!((row["status"].clone(), row["count"].clone()), (json!("open"), json!(1)));
     }
 
     /// A processing extent narrows a check without a selection or a definition query: the row
@@ -1305,30 +1223,6 @@ mod tests {
         );
     }
 
-    /// After an edit, telling whether flagged features changed hashes them whole: past the
-    /// request's vertex cap, Select flagged and a page are refused with a way out.
-    #[test]
-    fn comparing_too_many_vertices_after_an_edit_is_refused() {
-        let mut s = session_with("Parcels", vec![bowtie(0.0), bowtie(2.0), square(4.0)]);
-        check(&mut s, "Parcels");
-        s.run("edit.enable", &json!({"on": true})).unwrap();
-        set_geometry(&mut s, 2, &square(4.5));
-        let select = json!({"layer": "Parcels", "kind": "geometry-invalid"});
-        // Two bowties of 5 vertices each: 10 to compare.
-        FINGERPRINT_CAP.with(|cap| cap.set(Some(9)));
-        let refused = s.run("attention.select", &select);
-        let page = s.run("attention.features", &select);
-        FINGERPRINT_CAP.with(|cap| cap.set(Some(10)));
-        let allowed = s.run("attention.select", &select);
-        FINGERPRINT_CAP.with(|cap| cap.set(None));
-        let refused = refused.unwrap_err();
-        assert!(refused.contains("changed since the check") && refused.contains("run Check Geometry again"), "{refused}");
-        assert!(page.unwrap_err().contains("too large to compare here"));
-        assert_eq!(allowed.unwrap()["selected"], 2);
-    }
-
-    /// `selectedOnly` reads `"false"` as false, as the tool does, and refuses what isn't true or
-    /// false rather than reading it as the default.
     #[test]
     fn selected_only_is_read_as_the_tool_reads_it() {
         let mut s = session_with("Parcels", vec![bowtie(0.0), bowtie(2.0), square(4.0)]);
@@ -1387,7 +1281,7 @@ mod tests {
     }
 
     /// A listed feature's actions name its row: of two features with the same id and shape, each
-    /// selects only itself, and a row that no longer holds it as checked is refused.
+    /// selects only itself; without a row, both.
     #[test]
     fn a_listed_features_row_tells_identical_features_with_its_id_apart() {
         let mut s = session_of(vec![(7, bowtie(0.0)), (7, bowtie(0.0)), (5, square(4.0))]);
@@ -1406,15 +1300,6 @@ mod tests {
         both.as_object_mut().unwrap().remove("row");
         s.run("attention.select", &both).unwrap();
         assert_eq!(s.map().layer_by_name("Parcels").unwrap().selection, vec![0, 1]);
-        // Row 0 changed: its action is refused, not given the other copy.
-        s.run("edit.enable", &json!({"on": true})).unwrap();
-        set_geometry(&mut s, 0, &bowtie(1.0));
-        let refused = s.run("attention.select", &features[0]["actions"][1]["params"]).unwrap_err();
-        assert!(refused.contains("no longer holds that feature at its row"), "{refused}");
-        let refused = s.run("attention.zoomTo", &features[0]["actions"][0]["params"]).unwrap_err();
-        assert!(refused.contains("no longer holds that feature at its row"), "{refused}");
-        s.run("attention.select", &features[1]["actions"][1]["params"]).unwrap();
-        assert_eq!(s.map().layer_by_name("Parcels").unwrap().selection, vec![1]);
     }
 
     /// Resolved holds only while the layer still has the geometry the clean check read: an edit
@@ -1445,52 +1330,6 @@ mod tests {
         }
         assert_eq!(first(&s), bowtie_print, "back before the repair");
         assert!(!fixed(&s), "Undo back before the repair clears it");
-    }
-
-    /// A partial check across an edit keeps its own geometry stamp: after Undo brings the earlier
-    /// geometry back, a later partial check isn't taken to read the same rows as the first one.
-    #[test]
-    fn a_partial_check_after_one_across_an_edit_and_undo_joins_no_rows() {
-        let mut s = session_with("Parcels", vec![bowtie(0.0), square(2.0), bowtie(4.0)]);
-        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0]})).unwrap();
-        check(&mut s, "Parcels");
-        s.run("edit.enable", &json!({"on": true})).unwrap();
-        set_geometry(&mut s, 1, &square(2.5));
-        s.run("select.rows", &json!({"layer": "Parcels", "rows": [2]})).unwrap();
-        check(&mut s, "Parcels");
-        assert_eq!(rows(&mut s)[0]["details"]["checked"], 1);
-        let second = |s: &Session| {
-            let layer = s.map().layer_by_name("Parcels").unwrap();
-            rustgis_data::subject::Fingerprint::of_geometry(layer.dataset.features.geometry(1))
-        };
-        let square_print = rustgis_data::subject::Fingerprint::of_geometry(Some(&square(2.0)));
-        for _ in 0..6 {
-            if second(&s) == square_print {
-                break;
-            }
-            s.run("edit.undo", &Value::Null).unwrap();
-        }
-        assert_eq!(second(&s), square_print, "the edit undone");
-        s.run("select.rows", &json!({"layer": "Parcels", "rows": [1]})).unwrap();
-        check(&mut s, "Parcels");
-        let row = &rows(&mut s)[0];
-        assert_eq!(row["details"]["checked"], 1, "only the rows the check read: {row}");
-        assert_eq!(row["status"], "needs-rechecking");
-    }
-
-    /// Across an edit, each feature flagged again stands for one earlier entry: of two identical
-    /// flagged duplicates, both stay when a partial check flags one again.
-    #[test]
-    fn a_partial_check_across_an_edit_keeps_both_identical_duplicates() {
-        let mut s = session_of(vec![(7, bowtie(0.0)), (7, bowtie(0.0)), (5, square(4.0))]);
-        check(&mut s, "Parcels");
-        s.run("edit.enable", &json!({"on": true})).unwrap();
-        set_geometry(&mut s, 2, &square(6.0));
-        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0]})).unwrap();
-        check(&mut s, "Parcels");
-        let row = &rows(&mut s)[0];
-        assert_eq!(row["count"], 2, "{row}");
-        assert_eq!(row["status"], "needs-rechecking");
     }
 
     /// A script that opens a project, checks it and then fails is rolled back to the project
