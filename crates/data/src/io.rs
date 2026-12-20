@@ -597,8 +597,10 @@ pub(crate) struct Placing<'a> {
     converted: rustgis_geom::Extent,
 }
 
-/// The feature memory, about, of a run of rows converted for [`Placing::visit`].
-const PLACED_RUN_BYTES: usize = 32 << 20;
+/// About how much memory a run of rows converted for [`Placing::visit`] may hold as features. A
+/// run of rows of a usual width is still long enough to convert on several threads
+/// ([`PARALLEL_FEATURES`]); a run of wide rows is shorter, down to one row.
+const PLACED_RUN_BYTES: usize = 64 << 20;
 
 impl<'a> Placing<'a> {
     /// The rows as they are held.
@@ -623,12 +625,17 @@ impl<'a> Placing<'a> {
     /// converted, runs of enough rows to convert on several threads, within about
     /// [`PLACED_RUN_BYTES`].
     pub(crate) fn visit(&mut self, ds: &Dataset, add: &mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()> {
+        self.visit_within(ds, PLACED_RUN_BYTES, add)
+    }
+
+    /// [`Placing::visit`], a converted run holding about `budget` bytes of features at most.
+    fn visit_within(&mut self, ds: &Dataset, budget: usize, add: &mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()> {
         let features = &ds.features;
         let Some(to) = self.to else { return features.visit_row_chunks(add) };
         (self.unplaced, self.converted) = (0, rustgis_geom::Extent::EMPTY);
         let row =
             (features.held_bytes() / features.len().max(1)).saturating_add(ds.fields.len().saturating_mul(std::mem::size_of::<Value>()));
-        let n = (PLACED_RUN_BYTES / row.max(1)).clamp(PARALLEL_FEATURES, 1 << 16);
+        let n = (budget / row.max(1)).clamp(1, 1 << 16);
         let mut rows = features.rows();
         let mut run = Vec::with_capacity(n.min(features.len()));
         loop {
@@ -643,11 +650,14 @@ impl<'a> Placing<'a> {
     }
 
     /// Gives `add` `ds`'s rows `n` at a time (the last run can be shorter), in order, read where
-    /// the layer keeps them: only their geometry is converted, when it is to be.
+    /// the layer keeps them: only their geometry is converted, when it is to be. Without
+    /// `geometry` (a pass that reads only the values), the rows come without geometry and nothing
+    /// is converted.
     pub(crate) fn visit_groups(
         &mut self,
         ds: &Dataset,
         n: usize,
+        geometry: bool,
         add: &mut dyn FnMut(&dyn crate::source::parquet::GroupRows) -> Result<()>,
     ) -> Result<()> {
         (self.unplaced, self.converted) = (0, rustgis_geom::Extent::EMPTY);
@@ -660,7 +670,8 @@ impl<'a> Placing<'a> {
             if group.is_empty() {
                 return Ok(());
             }
-            let geometry = match self.to {
+            let converted = match self.to {
+                _ if !geometry => Some(Vec::new()),
                 Some(to) => {
                     // Each row's geometry alone, as a feature without values, converted as the
                     // rows would be.
@@ -671,7 +682,7 @@ impl<'a> Placing<'a> {
                 }
                 None => None,
             };
-            add(&LayerRows { rows: &group, geometry })?;
+            add(&LayerRows { rows: &group, geometry: converted })?;
         }
     }
 
@@ -689,7 +700,8 @@ impl<'a> Placing<'a> {
 }
 
 /// Rows of a layer in memory as a GeoParquet row group is encoded from them: read where the layer
-/// keeps them, with their geometry converted for the file when it is (`geometry`, one a row).
+/// keeps them, with their geometry converted for the file when it is (`geometry`, one a row; none
+/// at all for a pass without geometry).
 pub(crate) struct LayerRows<'a> {
     rows: &'a [crate::RowRef<'a>],
     geometry: Option<Vec<Option<Geometry>>>,
@@ -1478,7 +1490,7 @@ fn write_path_as(
         Some(ByteWriter::Fed(write)) => Some(write),
         _ => None,
     };
-    let mut placing = Placing::held();
+    let mut placing = None;
     // From the system the dataset holds its coordinates in ([`project_leaving_out`]): as they are
     // when that is `crs`, and when `crs` is one the format can't hold, which is refused below. A
     // feature with a place `crs` can't hold is written without its geometry, and said.
@@ -1490,7 +1502,7 @@ fn write_path_as(
         // A local engineering drawing is written only in its own metres (#1971).
         ds.engineering_line(crs).map_err(DataError::Format)?;
         to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
-        placing = Placing::converting(&to, leaving_out);
+        placing = Some(Placing::converting(&to, leaving_out));
         ds
     } else {
         (projected, unplaced, placed) = if leaving_out { project_leaving_out_placed(ds, crs)? } else { (project(ds, crs)?, 0, None) };
@@ -1515,6 +1527,7 @@ fn write_path_as(
         }
         (_, _, Some(write)) => {
             crate::progress::begin(ds.features.len());
+            let mut placing = placing.unwrap_or_else(Placing::held);
             let left_out = write_atomic_with(path, |file| write(ds, crs, &mut placing, file))?;
             (unplaced, placed) = (placing.unplaced, placing.placed());
             PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
@@ -17438,6 +17451,35 @@ mod tests {
             "geographic inference must list every complete planar alias pair: {:?}",
             alias_report.messages
         );
+    }
+
+    /// A converted run of wide rows holds no more than its budget: it is shorter, down to one row,
+    /// and the rows all come, in order.
+    #[test]
+    fn a_converted_run_of_wide_rows_stays_within_its_budget() {
+        let utm = Crs::from_epsg(32631).unwrap();
+        let mut ds = Dataset::new("wide", GeometryType::Point, vec![Field::new("TEXT", FieldType::Text)]);
+        for i in 0..64i32 {
+            ds.push(Some(Geometry::Point(Coord::new(451_000.0, 5_411_000.0 + f64::from(i)))), vec![Value::Text("x".repeat(64 << 10))]);
+        }
+        ds.held_in = utm;
+        ds.crs = Some(utm);
+        let to = utm.to(Crs::LonLat).unwrap();
+        let row = ds.features.held_bytes() / ds.features.len();
+        for budget in [1 << 20, 1] {
+            let (mut runs, mut seen) = (Vec::new(), 0);
+            Placing::converting(&to, false)
+                .visit_within(&ds, budget, &mut |run| {
+                    runs.push(run.len());
+                    assert!(run.iter().all(|f| f.geometry.as_ref().is_some_and(|g| g.extent().max_y < 90.0)));
+                    seen += run.len();
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(seen, 64);
+            let longest = runs.iter().copied().max().unwrap_or(0);
+            assert!(longest == 1 || longest * row <= budget, "{budget}: a run of {longest} rows of {row} bytes");
+        }
     }
 
     /// GeoParquet and FlatGeobuf written from a layer in memory go to the file as they are made, a

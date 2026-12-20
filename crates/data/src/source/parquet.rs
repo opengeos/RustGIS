@@ -3707,7 +3707,7 @@ fn write_features_on<W: std::io::Write + Send>(
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
-    write_groups_on(threads, geometry_type, fields, crs, out, &mut |add| {
+    write_groups_on(threads, geometry_type, fields, crs, out, &mut |_, add| {
         feed(&mut |features| features.chunks(WRITE_GROUP_ROWS).try_for_each(|rows| add(&rows)))
     })
 }
@@ -3721,8 +3721,8 @@ pub(crate) fn write_layer<W: std::io::Write + Send>(
     placing: &mut crate::io::Placing<'_>,
     out: W,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
-    write_groups_on(crate::threads::max(), ds.geometry_type, &ds.fields, crs, out, &mut |add| {
-        placing.visit_groups(ds, WRITE_GROUP_ROWS, add)
+    write_groups_on(crate::threads::max(), ds.geometry_type, &ds.fields, crs, out, &mut |geometry, add| {
+        placing.visit_groups(ds, WRITE_GROUP_ROWS, geometry, add)
     })
 }
 
@@ -3750,14 +3750,15 @@ impl GroupRows for &[Feature] {
 }
 
 /// [`write_features_on`], the rows given a row group at a time, each of at most
-/// [`WRITE_GROUP_ROWS`] rows.
+/// [`WRITE_GROUP_ROWS`] rows. `feed` is told whether the pass reads the rows' geometry: the pass
+/// that only lays out the date-time columns doesn't, so a feed that converts it needn't.
 fn write_groups_on<W: std::io::Write + Send>(
     threads: usize,
     geometry_type: GeometryType,
     fields: &[Field],
     crs: Crs,
     out: W,
-    feed: &mut dyn FnMut(&mut dyn FnMut(&dyn GroupRows) -> Result<()>) -> Result<()>,
+    feed: &mut dyn FnMut(bool, &mut dyn FnMut(&dyn GroupRows) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
     use parquet::basic::{Compression, Encoding, Repetition, ZstdLevel};
     use parquet::file::metadata::KeyValue;
@@ -3767,7 +3768,7 @@ fn write_groups_on<W: std::io::Write + Send>(
 
     let mut layout = DateLayout::default();
     if fields.iter().any(|f| f.ty == FieldType::DateTime) {
-        feed(&mut |rows| {
+        feed(false, &mut |rows| {
             for start in (0..rows.len()).step_by(BATCH) {
                 layout.add(fields, (start..rows.len().min(start.saturating_add(BATCH))).filter_map(|i| rows.row(i)))?;
             }
@@ -3836,7 +3837,7 @@ fn write_groups_on<W: std::io::Write + Send>(
     let mut extent = Extent::EMPTY;
     // Per field, the values written as null because its type couldn't hold them.
     let mut unfit_counts = vec![0usize; fields.len()];
-    feed(&mut |rows| {
+    feed(true, &mut |rows| {
         crate::progress::step(rows.len())?;
         for g in (0..rows.len()).filter_map(|i| rows.geometry(i)) {
             let t = wkb_type_name(g);
@@ -4199,7 +4200,8 @@ mod tests {
             .collect();
         let write =
             |threads| write_features_on(threads, GeometryType::Point, &fields, Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap();
-        assert!(encode_threads(&&rows[..WRITE_GROUP_ROWS], 2 + fields.len(), 4) > 1, "the first group is encoded on several threads");
+        let first: &[Feature] = &rows[..WRITE_GROUP_ROWS];
+        assert!(encode_threads(&first, 2 + fields.len(), 4) > 1, "the first group is encoded on several threads");
         let (one, one_unfit, _) = write(1);
         let expected_unfit: Vec<usize> = [6_322, 0, 0, 4_091, 0, 0].into();
         assert_eq!(one_unfit, expected_unfit);
