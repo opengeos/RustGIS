@@ -778,6 +778,19 @@ fn the_rest_switched_off_is_written_when_it_draws() {
     assert!(!o.draws(GeometryType::Point), "{o:?}");
 }
 
+/// A transparency that isn't a number is written opaque, and said; one that is, unsaid.
+#[test]
+fn a_transparency_not_a_number_is_written_opaque() {
+    let mut l = layer(GeometryType::Polygon);
+    l.transparency = f32::NAN;
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("<layerOpacity>1</layerOpacity>"), "{}", written.text);
+    assert!(codes(&written).iter().any(|(_, t)| t.starts_with("a transparency that isn't a number")), "{:?}", codes(&written));
+    l.transparency = 40.0;
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("<layerOpacity>0.6") && written.notes.is_empty(), "{}", written.text);
+}
+
 /// A line class switched off is written switched off where its strokes show nothing: they take
 /// its symbol's stroke's place.
 #[test]

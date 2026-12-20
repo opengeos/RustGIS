@@ -91,7 +91,12 @@ pub fn write_style_within(layer: &Layer, most: usize) -> Result<Option<Written>,
     }
     let _ = writeln!(out, "  <blendMode>{}</blendMode>", blend_mode(layer.blend));
     out.push_str("  <featureBlendMode>0</featureBlendMode>\n");
-    let _ = writeln!(out, "  <layerOpacity>{}</layerOpacity>", num(f64::from(1.0 - layer.transparency.clamp(0.0, 100.0) / 100.0)));
+    // (A transparency that isn't a number, which no command sets, is written opaque, and said.)
+    let opacity = layer.opacity();
+    if opacity.is_nan() {
+        said.approximated("a transparency that isn't a number, written opaque");
+    }
+    let _ = writeln!(out, "  <layerOpacity>{}</layerOpacity>", num(if opacity.is_nan() { 1.0 } else { f64::from(opacity) }));
     let _ = writeln!(out, "  <layerGeometryType>{}</layerGeometryType>", geometry_code(g));
     out.push_str("</qgis>\n");
     Ok((out.len() <= most).then_some(Written { text: out, notes: said.notes }))
@@ -447,8 +452,8 @@ const SMALLEST: &str = "markers smaller than a point, written at a point, as Rus
 
 /// A point's marker, or its stacked marks (`marks`, a point layer's strokes of markers), bottom
 /// first, each a marker layer of its own as Import QGIS Style reads them back: drawn in place of
-/// the marker, as RustGIS draws them. Marks with no marker draw nothing (written as a marker of no
-/// ink, as RustGIS draws such a point); hash marks are said.
+/// the marker, as RustGIS draws them. Strokes with no marker draw nothing and are left out (when
+/// none is written, a marker of no ink stands for them); hash marks are said.
 fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said) -> Vec<SymbolLayer> {
     // RustGIS draws a marker no smaller than a point (one of no size too).
     if marks.is_empty() {
