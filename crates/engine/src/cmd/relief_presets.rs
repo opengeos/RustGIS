@@ -362,6 +362,8 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
     if tones_left_out {
         params.insert("tones".into(), Value::Null);
     }
+    // A preset's light color takes the tones too, which `raster.symbology` says itself.
+    let light_color = ["sunColor", "shadowColor"].iter().any(|k| params.get(*k).is_some_and(|v| !v.is_null()));
     super::raster::symbology(s, &Value::Object(params))?;
     if let Some(rl) = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()) {
         if let RasterRenderer::ShadedRelief { ramp: kept, .. } = &mut rl.style.renderer {
@@ -387,7 +389,7 @@ fn apply(s: &mut Session, p: &Value) -> CmdResult {
         .layer(id)
         .and_then(|l| l.raster.as_ref())
         .is_some_and(|rl| matches!(rl.style.renderer, RasterRenderer::ShadedRelief { tones: Some(_), .. }));
-    if had_tones && !has_tones {
+    if had_tones && !has_tones && !light_color {
         s.notify_loss(
             rustgis_data::loss::LossCode::DroppedReliefColor,
             format!("relief preset \"{label}\": the layer's tones were removed, as the preset holds none").into(),

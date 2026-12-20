@@ -52780,3 +52780,16 @@ fn a_relief_preset_says_it_took_the_tones_it_holds_none_of() {
     s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"tones": {"flat": "#112233"}}})).unwrap();
     assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
 }
+
+/// A preset with a light color and no tones takes a toned relief's tones, and that is said once,
+/// by the command that applies the light color, not again by the preset (#3997).
+#[test]
+fn a_preset_with_a_light_color_says_the_tones_went_once() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "warm", "settings": {"sunColor": "#FFFBF3"}})).unwrap();
+    let said = s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    assert_eq!(said, 1, "{:?}", &s.notices[mark..]);
+}
