@@ -253,7 +253,8 @@ fn placement(out: &mut String, pad: &str, c: &LabelClass, g: GeometryType, said:
         _ => 4,
     };
     let along = c.placement.along_line() && g == GeometryType::Polyline;
-    // (QGIS's: 0 round the point, 1 offset from it, 2 along a line, 3 curved, 4 horizontal.)
+    // (QGIS's: 1 offset from the point, 2 along a line, 3 curved, 4 horizontal, 6 at the first of
+    // its positions round the point that has room.)
     let (code, q) = match (g, c.placement) {
         (GeometryType::Polyline, P::Parallel) => (2, 4),
         (GeometryType::Polyline, P::Curved) => (3, 4),
@@ -263,8 +264,10 @@ fn placement(out: &mut String, pad: &str, c: &LabelClass, g: GeometryType, said:
             said.approximated(format!("labels {} their lines' middles, written centred on them", beside(p)));
             (4, 4)
         }
-        // A point's labels along a line or turned to one are placed as Automatic.
-        (GeometryType::Point, P::Auto | P::Parallel | P::Curved | P::Perpendicular) => (0, 4),
+        // A point's labels, Automatic (along a line or turned to one too): centred above it, as
+        // QGIS's cartographic placement with its top as the only position (its "round the point"
+        // puts them above and right).
+        (GeometryType::Point, P::Auto | P::Parallel | P::Curved | P::Perpendicular) => (6, 4),
         // A polygon's labels along a line are centred, as Automatic.
         (_, P::Auto | P::Center | P::Parallel) => (1, 4),
         (_, P::Curved) => {
@@ -297,7 +300,9 @@ fn placement(out: &mut String, pad: &str, c: &LabelClass, g: GeometryType, said:
     let overrun = c.overrun.filter(|_| along).map_or(0.0, f64::from);
     let _ = writeln!(
         out,
-        "{pad}  <placement placement=\"{code}\" quadOffset=\"{q}\" offsetType=\"0\" xOffset=\"{}\" yOffset=\"{}\" offsetUnits=\"Point\" dist=\"{}\" distUnits=\"Point\" placementFlags=\"{flags}\" repeatDistance=\"{}\" repeatDistanceUnits=\"Point\" overrunDistance=\"{}\" overrunDistanceUnit=\"Point\" priority=\"{}\" overlapHandling=\"PreventOverlap\"/>",
+        "{pad}  <placement placement=\"{code}\" quadOffset=\"{q}\" offsetType=\"{}\" xOffset=\"{}\" yOffset=\"{}\" offsetUnits=\"Point\" dist=\"{}\" distUnits=\"Point\" placementFlags=\"{flags}\" repeatDistance=\"{}\" repeatDistanceUnits=\"Point\" overrunDistance=\"{}\" overrunDistanceUnit=\"Point\" priority=\"{}\" predefinedPositionOrder=\"T\" overlapHandling=\"PreventOverlap\"/>",
+        // Round the point, from its symbol's edge, as RustGIS sets a label above its marker.
+        u8::from(code == 6),
         num(x),
         num(y),
         num(d.abs()),

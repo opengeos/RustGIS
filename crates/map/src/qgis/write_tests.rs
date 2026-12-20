@@ -872,7 +872,7 @@ fn corpus_styles_write_back_the_same() {
         assert_eq!(once.text, twice.text, "{name}");
         checked += 1;
     }
-    assert!(checked >= 96, "{checked} corpus styles checked, {} said something left out: {skipped:?}", skipped.len());
+    assert!(checked >= 120, "{checked} corpus styles checked, {} said something left out: {skipped:?}", skipped.len());
 }
 
 fn near(a: f64, b: f64) -> bool {
@@ -1608,6 +1608,14 @@ fn label_settings_left_out_are_said() {
     c.by.text = Some("upper(\"name\") || ' ' || to_string(@map_scale)".into());
     c.offset = [0.0, -4.0];
     let written = write_style(&l).unwrap();
+    // Automatic: centred above the point, from its symbol's edge (QGIS's cartographic placement
+    // with only its top).
+    assert!(
+        written.text.contains("placement=\"6\" quadOffset=\"4\" offsetType=\"1\"")
+            && written.text.contains("predefinedPositionOrder=\"T\""),
+        "{}",
+        written.text
+    );
     let said = codes(&written);
     let has = |code: LossCode, start: &str| said.iter().any(|(c, t)| *c == Some(code) && t.starts_with(start));
     assert!(has(LossCode::DroppedQgisExport, "its label settings QGIS has no setting for (viewing distances, two lines"), "{said:?}");
