@@ -1382,9 +1382,10 @@ impl GpkgSource {
         // `check` accepts, up to `upper` (`usize::MAX` for all of it).
         let room_for_row = |state: &SqliteRowBudget, upper: usize| -> Result<usize> {
             if let Some(left) = workspace_left {
-                let available = left();
+                let mut available = left();
                 if available < fixed {
                     preflight(0)?;
+                    available = left();
                 }
                 Ok(available.saturating_sub(fixed))
             } else {

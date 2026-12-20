@@ -84,6 +84,7 @@ pub(super) struct Split {
     /// The rows in a range, a whole number of column parts.
     pub(super) range_rows: u64,
     /// A key at which a worker stops as one that can't go on does (for tests).
+    #[cfg(test)]
     pub(super) stop_at: Option<i64>,
 }
 
@@ -104,7 +105,12 @@ impl Split {
             return split;
         }
         let threads = if rows.unwrap_or(0) < SPLIT_ROWS { 1 } else { crate::threads::max() };
-        Split { threads, range_rows: (RANGE_PARTS * crate::columns::PART) as u64, stop_at: None }
+        Split {
+            threads,
+            range_rows: (RANGE_PARTS * crate::columns::PART) as u64,
+            #[cfg(test)]
+            stop_at: None,
+        }
     }
 }
 
@@ -167,7 +173,7 @@ impl GpkgSource {
         let key = self.split_key();
         let range_rows = split.range_rows.max(1).next_multiple_of(crate::columns::PART as u64);
         let mut planned = None;
-        if threads >= 2 && !cfg!(target_arch = "wasm32") && key.is_some() {
+        if threads >= 2 && key.is_some() {
             planned = self.plan(range_rows, check_workspace)?;
         }
         let Some((snapshot, ranges, fixed)) = planned.filter(|(_, ranges, _)| ranges.len() >= 2) else {
@@ -193,7 +199,17 @@ impl GpkgSource {
                 let (ranges, room, stop, probe) = (&ranges, &room, stop.clone(), probe.clone());
                 // A thread the system refuses drops its sender: its first range ends the split.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    self.work(ranges, first, threads, room, stop, probe, split.stop_at, &tx);
+                    self.work(
+                        ranges,
+                        first,
+                        threads,
+                        room,
+                        stop,
+                        probe,
+                        #[cfg(test)]
+                        split.stop_at,
+                        &tx,
+                    );
                 });
             }
             let ended = self.join(&taken, &ranges, &room, fixed, workspace_left, parts, &mut out, &mut part_kept);
@@ -227,18 +243,21 @@ impl GpkgSource {
     fn plan(&self, range_rows: u64, check_workspace: &dyn Fn(usize) -> Result<()>) -> Result<Option<(Snapshot, Vec<(i64, i64)>, usize)>> {
         let Some(key) = self.split_key() else { return Ok(None) };
         let conn = self.traversal_connection()?;
-        let wal = conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).map_or(true, |m| m.eq_ignore_ascii_case("wal"));
-        if wal || !super::statement_memory_holds(&conn, &self.table)? {
-            return Ok(None);
-        }
         conn.pragma_update(None, "cache_size", -(SMALL_CACHE_KIB as i64)).map_err(err)?;
         let fixed = (SMALL_CACHE_KIB << 11).saturating_add(64 << 10);
         if check_workspace(fixed).is_err() {
             return Ok(None);
         }
-        // Held until the read ends; the keys are read in it.
+        // Held until the read ends; take the read lock before checking journal_mode so another
+        // connection cannot switch to WAL before the keys and workers read.
         conn.execute_batch("BEGIN").map_err(err)?;
         let conn = Snapshot(conn);
+        let _ = conn.0.prepare("SELECT 1 FROM sqlite_master LIMIT 1").map_err(err)?.exists([]).map_err(err)?;
+        let wal =
+            conn.0.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0)).map_or(true, |m| m.eq_ignore_ascii_case("wal"));
+        if wal || !super::statement_memory_holds(&conn.0, &self.table)? {
+            return Ok(None);
+        }
         let mut st = conn.0.prepare(&format!("SELECT {key} FROM {} ORDER BY {key}", quote(&self.table))).map_err(err)?;
         let mut rows = st.query([]).map_err(err)?;
         let mut ranges = Vec::new();
@@ -284,18 +303,35 @@ impl GpkgSource {
         part_kept: &mut usize,
     ) -> Result<Option<Keys>> {
         let mut after = Keys::All;
+        let mut joined_parts = 0usize;
+        let mut prev_encode = 0usize;
         for (i, &(_, last)) in ranges.iter().enumerate() {
             let Some(Ok(done)) = taken.get(i % taken.len().max(1)).map(mpsc::Receiver::recv) else { return Ok(Some(after)) };
             let before = workspace_left();
+            let done_parts = done.builder.part_count();
+            let next_encode = done.builder.tail_encode_bound();
+            let slack = done.allowance.saturating_sub(done.builder.held_bytes());
+            let want = prev_encode.saturating_add(ReadBuilder::append_index_bound(joined_parts, done_parts)).saturating_sub(slack);
+            let extra = take_up_to(room, want);
+            let reserved = done.allowance.saturating_add(extra);
+            let beside = before.saturating_sub(reserved).max(fixed);
             // Parts the layer can't take are read again on one connection, which refuses them
             // as it would have.
-            if parts(BuiltRows(done.builder), fixed).is_err() {
+            if parts(BuiltRows(done.builder), beside).is_err() {
+                room.fetch_add(reserved, Relaxed);
                 return Ok(Some(after));
             }
             let grew = before.saturating_sub(workspace_left());
-            // What the worker took goes back, less what the layer holds now.
-            room.fetch_add(done.allowance, Relaxed);
-            let _ = room.try_update(Relaxed, Relaxed, |r| Some(r.saturating_sub(grew)));
+            // Publish the net allowance change atomically so retained bytes are never exposed as free.
+            if reserved >= grew {
+                room.fetch_add(reserved - grew, Relaxed);
+            } else {
+                let _ = take_up_to(room, grew - reserved);
+            }
+            if done_parts > 0 {
+                joined_parts = joined_parts.saturating_add(done_parts);
+                prev_encode = next_encode;
+            }
             #[cfg(test)]
             JOINED.with(|n| n.set(n.get() + done.rows));
             add(out, done.batch);
@@ -317,7 +353,7 @@ impl GpkgSource {
         room: &AtomicUsize,
         stop: Arc<AtomicBool>,
         probe: Option<Arc<dyn crate::progress::Probe>>,
-        stop_at: Option<i64>,
+        #[cfg(test)] stop_at: Option<i64>,
         tx: &mpsc::SyncSender<Done>,
     ) {
         let counting = Arc::new(Counting { probe, stop: stop.clone(), rows: AtomicU64::new(0) });
@@ -326,8 +362,20 @@ impl GpkgSource {
             if stop.load(Relaxed) {
                 return;
             }
-            let Some(done) = self.read_range(a, b, room, stop_at, &counting) else { return };
-            if tx.send(done).is_err() {
+            let Some(done) = self.read_range(
+                a,
+                b,
+                room,
+                #[cfg(test)]
+                stop_at,
+                &counting,
+            ) else {
+                return;
+            };
+            if let Err(mpsc::SendError(done)) = tx.send(done) {
+                let returned = done.allowance;
+                drop(done);
+                room.fetch_add(returned, Relaxed);
                 return;
             }
         }
@@ -335,7 +383,7 @@ impl GpkgSource {
 
     /// Range `a..=b` built into columns, taking from `room` what it holds; `None` when it can't be
     /// read whole.
-    fn read_range(&self, a: i64, b: i64, room: &AtomicUsize, stop_at: Option<i64>, counting: &Counting) -> Option<Done> {
+    fn read_range(&self, a: i64, b: i64, room: &AtomicUsize, #[cfg(test)] stop_at: Option<i64>, counting: &Counting) -> Option<Done> {
         let fields = &self.info.fields;
         let builder = RefCell::new(ReadBuilder::new(fields));
         let held = Cell::new(ReadBuilder::empty_bytes());
@@ -356,17 +404,24 @@ impl GpkgSource {
             false
         };
         // Any error stops the worker; the read on one connection then meets it, or not.
-        let stopped = || DataError::Cancelled;
+        let stopped = || DataError::Format("GeoPackage: parallel worker stopped".into());
         let check = |bytes: usize| if take(held.get().saturating_add(bytes)) { Ok(()) } else { Err(stopped()) };
-        let left = || allowance.get().saturating_sub(held.get()).saturating_add(room.load(Relaxed));
+        // Expose only bytes already reserved for this worker, never unclaimed global room.
+        let left = || {
+            let have = allowance.get().saturating_sub(held.get());
+            if have < RESERVE_STEP / 2 {
+                let extra = take_up_to(room, RESERVE_STEP);
+                allowance.set(allowance.get().saturating_add(extra));
+            }
+            allowance.get().saturating_sub(held.get())
+        };
         let mut push = |row: Feature, decoder: usize| -> Result<()> {
+            #[cfg(test)]
             if stop_at.is_some_and(|k| row.id == k as u64) {
                 return Err(stopped());
             }
             let mut builder = builder.borrow_mut();
-            let (cost, fills) = builder.push_cost(&row.geometry, &row.attrs);
-            // A part filled is encoded within what is left beside it, which takes at most this.
-            let encode = if fills { builder.encode_bound() } else { 0 };
+            let (cost, encode) = builder.push_cost(&row.geometry, &row.attrs);
             if !take(cost.saturating_add(decoder).saturating_add(encode)) {
                 return Err(stopped());
             }
@@ -379,9 +434,32 @@ impl GpkgSource {
         counting.rows.store(0, Relaxed);
         let read = self.visit_rows_in(None, &mut sink, Some(&left), None, scope);
         drop(sink);
-        let (batch, part_kept) = read.ok()?;
-        Some(Done { builder: builder.into_inner(), batch, part_kept, allowance: allowance.get(), rows: counting.rows.load(Relaxed) })
+        let Ok((batch, part_kept)) = read else {
+            drop(builder);
+            room.fetch_add(allowance.get(), Relaxed);
+            return None;
+        };
+        let builder = builder.into_inner();
+        let kept = builder.held_bytes().min(allowance.get());
+        let excess = allowance.get() - kept;
+        if excess > 0 {
+            room.fetch_add(excess, Relaxed);
+        }
+        Some(Done { builder, batch, part_kept, allowance: kept, rows: counting.rows.load(Relaxed) })
     }
+}
+
+/// Takes up to `want` bytes from `room`, returning how many it took.
+fn take_up_to(room: &AtomicUsize, want: usize) -> usize {
+    if want == 0 {
+        return 0;
+    }
+    let mut taken = 0;
+    let _ = room.try_update(Relaxed, Relaxed, |r| {
+        taken = r.min(want);
+        (taken > 0).then(|| r - taken)
+    });
+    taken
 }
 
 /// A connection in a read transaction, ended when dropped.
@@ -543,15 +621,32 @@ mod tests {
     }
 
     /// A database in WAL mode lets a writer commit between connections' reads, so it is read on
-    /// one connection.
+    /// one connection. And while `plan` holds its non-WAL snapshot lock, another connection cannot
+    /// switch the database to WAL.
     #[test]
     fn a_wal_database_is_read_on_one_connection() {
         let dir = tempfile::tempdir().unwrap();
         let path = fixture(dir.path(), true);
-        let one = read(&path, threads(1), 1 << 40).unwrap();
+        let source = super::GpkgSource::open(&path, None).unwrap();
+        let planned = source.plan(crate::columns::PART as u64, &|_| Ok(())).unwrap();
+        assert!(planned.is_some());
         let writer = rusqlite::Connection::open(&path).unwrap();
+        // While the snapshot read lock is held, switching to WAL must be refused.
+        let switch = writer.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0));
+        assert!(switch.is_err() || switch.as_deref().is_ok_and(|m| !m.eq_ignore_ascii_case("wal")));
+        drop(planned);
+
+        // Once the snapshot ends, switching to WAL between BEGIN and the first read is detected
+        // once the read lock is taken, and subsequent reads stay on one connection.
+        let one = read(&path, threads(1), 1 << 40).unwrap();
+        let reader = rusqlite::Connection::open(&path).unwrap();
+        reader.execute_batch("BEGIN").unwrap();
         let mode: String = writer.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0)).unwrap();
         assert_eq!(mode, "wal");
+        let _ = reader.prepare("SELECT 1 FROM sqlite_master LIMIT 1").unwrap().exists([]).unwrap();
+        let seen: String = reader.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
+        assert!(seen.eq_ignore_ascii_case("wal"), "journal_mode after read lock should see WAL, got {seen}");
+        drop(reader);
         let split = read(&path, threads(4), 1 << 40).unwrap();
         drop(writer);
         assert_eq!(split.joined, 0);

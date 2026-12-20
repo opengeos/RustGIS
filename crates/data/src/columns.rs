@@ -1541,12 +1541,14 @@ impl ReadBuilder {
         self.push(id, geometry, attrs, left, too_large)
     }
 
-    /// What [`ReadBuilder::push`] needs `left` to be for this row, and whether the row fills its
-    /// part, which is then encoded within what is left beside it.
+    /// What [`ReadBuilder::push`] needs `left` to be for this row, and the scratch encoding the
+    /// part it fills takes at most (0 when it does not fill a part).
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
-    pub(crate) fn push_cost(&self, geometry: &Option<Geometry>, attrs: &Vec<Value>) -> (usize, bool) {
+    pub(crate) fn push_cost(&self, geometry: &Option<Geometry>, attrs: &Vec<Value>) -> (usize, usize) {
         let growth = self.growth();
-        (self.needed(&growth, geometry, attrs).0, growth.part_len.saturating_add(1) == PART)
+        let (needed, payload) = self.needed(&growth, geometry, attrs);
+        let encode = if growth.part_len.saturating_add(1) == PART { self.encode_bound(payload) } else { 0 };
+        (needed, encode)
     }
 
     /// What `left` must be for a push growing `growth`, and the row's payload.
@@ -1560,12 +1562,41 @@ impl ReadBuilder {
 
     /// At most what encoding the last part, once full, takes beside the builder: a column is
     /// encoded at a time, as a dictionary or typed (numbers, packed text, yes/no, dates), and its
-    /// text is at most the part's ([`Col::try_from_values`]).
+    /// text is at most the part's, including `extra_payload` from a filling row
+    /// ([`Col::try_from_values`]).
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
-    pub(crate) fn encode_bound(&self) -> usize {
-        [Kind::Text(self.tail_payload), Kind::Int, Kind::Float, Kind::Bool, Kind::Date, Kind::DateTime(None)]
+    pub(crate) fn encode_bound(&self, extra_payload: usize) -> usize {
+        let payload = self.tail_payload.saturating_add(extra_payload);
+        [Kind::Text(payload), Kind::Int, Kind::Float, Kind::Bool, Kind::Date, Kind::DateTime(None)]
             .into_iter()
             .fold(dict_scratch(PART), |most, kind| most.max(Typed::scratch_for(PART, kind, true)))
+    }
+
+    /// At most what encoding an unfinished last part takes beside the builder (0 when the last
+    /// part is full or there is none).
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
+    pub(crate) fn tail_encode_bound(&self) -> usize {
+        if self.table.parts.last().is_some_and(|p| p.len() < PART) { self.encode_bound(0) } else { 0 }
+    }
+
+    /// Number of parts currently held in this builder.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
+    pub(crate) fn part_count(&self) -> usize {
+        self.table.parts.len()
+    }
+
+    /// Upper bound on index growth and resize scratch when appending `adding` parts to a builder
+    /// holding `current` parts.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop's GeoPackage reader builds parts on threads"))]
+    pub(crate) fn append_index_bound(current: usize, adding: usize) -> usize {
+        if adding == 0 {
+            return 0;
+        }
+        let next_cap = current.saturating_add(adding).saturating_add(1).next_power_of_two().max(4).saturating_mul(2);
+        let slot = size_of::<Part>().max(size_of::<usize>());
+        allocation_block(next_cap.saturating_mul(size_of::<Part>()))
+            .saturating_add(allocation_block(next_cap.saturating_mul(size_of::<usize>())))
+            .saturating_add(allocation_block(next_cap.saturating_mul(slot)))
     }
 
     /// What the next push grows: the buffers added and those alive while they grow.
@@ -1696,7 +1727,9 @@ impl ReadBuilder {
                 }
             }
         }
-        let grown = index(parts, starts).saturating_sub(index(table.parts.capacity(), table.starts.capacity()));
+        let old_parts_cap = table.parts.capacity();
+        let old_starts_cap = table.starts.capacity();
+        let grown = index(parts, starts).saturating_sub(index(old_parts_cap, old_starts_cap));
         let held = self.held.saturating_add(rows).saturating_add(grown);
         let resizing = allocation_block(resizing.saturating_mul(size_of::<Part>().max(size_of::<usize>())));
         if held.saturating_add(resizing) > left {
@@ -1704,10 +1737,15 @@ impl ReadBuilder {
         }
         let no_memory = |_| crate::DataError::Format("not enough memory to store the layer's rows".into());
         table.parts.try_reserve_exact(parts - table.parts.len()).map_err(no_memory)?;
-        table.starts.try_reserve_exact(starts - table.starts.len()).map_err(no_memory)?;
-        // A last part left short (rows the source couldn't read) is finished as a full one is.
+        if let Err(error) = table.starts.try_reserve_exact(starts - table.starts.len()) {
+            let parts_grown = index(table.parts.capacity(), old_starts_cap).saturating_sub(index(old_parts_cap, old_starts_cap));
+            self.held = self.held.saturating_add(parts_grown);
+            return Err(no_memory(error));
+        }
+        // A last part left short (rows the source couldn't read) is finished as a full one is,
+        // within what remains beside the incoming parts and grown index already live.
         if let Some(tail) = table.parts.last_mut().filter(|p| p.len() < PART) {
-            tail.encode_cols(Some(left.saturating_sub(self.held)));
+            tail.encode_cols(Some(left.saturating_sub(held)));
         }
         for part in from.parts {
             table.start_part(part);
@@ -3213,10 +3251,9 @@ mod tests {
             let mut built = ReadBuilder::new(&fields);
             for &i in piece {
                 let (g, attrs) = row(i);
-                let (cost, fills) = built.push_cost(&g, &attrs);
+                let (cost, encode) = built.push_cost(&g, &attrs);
                 assert!(built.clone_cost_refused(i as u64 + 1, g.clone(), attrs.clone(), cost - 1), "a push past its cost is refused");
                 // As a reader on a thread of its own, with room to encode a part it fills.
-                let encode = if fills { built.encode_bound() } else { 0 };
                 built.push(i as u64 + 1, g, attrs, cost + encode, too_large).unwrap();
             }
             joined.append(built, usize::MAX, too_large).unwrap();
@@ -3260,6 +3297,39 @@ mod tests {
         let held = into.held_bytes();
         assert!(into.append(built, held, too_large).is_err());
         assert_eq!(into.held_bytes(), held);
+
+        // A short dense text tail stays dense when `left` leaves room for the incoming parts but
+        // not for encoding the tail beside them.
+        let text_fields = [crate::Field::new("kind", crate::FieldType::Text)];
+        let mut first = ReadBuilder::new(&text_fields);
+        for i in 0..PART - 100 {
+            let s = format!("unique_value_{i:06}_{}", "x".repeat(120));
+            first.push(i as u64 + 1, None, vec![Value::Text(s)], usize::MAX, too_large).unwrap();
+        }
+        let mut second = ReadBuilder::new(&text_fields);
+        for i in 0..PART {
+            let s = format!("next_value_{i:06}_{}", "y".repeat(120));
+            second.push((PART + i) as u64 + 1, None, vec![Value::Text(s)], usize::MAX, too_large).unwrap();
+        }
+        let tight = first.held_bytes() + second.held_bytes() + ReadBuilder::append_index_bound(1, 1);
+        first.append(second, tight, too_large).unwrap();
+        assert!(
+            !first.table.parts()[0].cols[0].is_encoded(),
+            "short tail must stay dense when encoding does not fit beside incoming parts"
+        );
+
+        // A filling row's own text payload is included in `push_cost`'s encode bound so encoding
+        // still fits when the last row carries large distinct text.
+        let mut big_last = ReadBuilder::new(&text_fields);
+        for i in 0..PART - 1 {
+            let s = format!("row_{i:05}");
+            big_last.push(i as u64 + 1, None, vec![Value::Text(s)], usize::MAX, too_large).unwrap();
+        }
+        let last_attrs = vec![Value::Text("z".repeat(128 << 10))];
+        let (cost, encode) = big_last.push_cost(&None, &last_attrs);
+        assert!(encode > big_last.encode_bound(0));
+        big_last.push(PART as u64, None, last_attrs, cost + encode, too_large).unwrap();
+        assert!(big_last.table.parts()[0].cols[0].is_encoded());
     }
 
     impl ReadBuilder {
