@@ -365,6 +365,26 @@ impl Session {
         }
         live
     }
+    fn is_live_queued_url_request(&self, request: &UrlRequest) -> bool {
+        self.check_delivery_owner(&request.authority).is_ok()
+            && self
+                .policy
+                .work
+                .queued
+                .get(&request.key)
+                .and_then(|q| q.c.upgrade())
+                .is_some_and(|c| self.check_continuation_origin(&c).is_ok())
+    }
+    /// Keys of live, deliverable queued URL requests waiting for [`Self::take_url_requests`].
+    pub fn queued_url_keys(&self) -> Vec<u64> {
+        self.url_requests.iter().filter(|r| self.is_live_queued_url_request(r)).map(|r| r.key).collect()
+    }
+    /// Whether any live, deliverable queued URL request satisfies `predicate` (for example, a
+    /// recordable bbox `layer.addUrl` queued earlier in the same UI frame before the frame loop
+    /// drains [`Self::take_url_requests`]).
+    pub fn has_queued_url_request(&self, mut predicate: impl FnMut(u64, &Value) -> bool) -> bool {
+        self.url_requests.iter().any(|r| self.is_live_queued_url_request(r) && predicate(r.key, &r.params))
+    }
     /// Claims one engine-issued request immediately before its first I/O.
     pub fn download_started_for(&mut self, request: &UrlRequest) -> Result<u64, String> {
         let q = self.policy.work.queued.get(&request.key).ok_or("this URL request was already claimed or dropped")?;

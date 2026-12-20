@@ -82,6 +82,9 @@ pub struct UrlRequest {
     view: Option<[f64; 4]>,
 }
 impl UrlRequest {
+    pub fn key(&self) -> u64 {
+        self.key
+    }
     pub fn params(&self) -> &Value {
         &self.params
     }
