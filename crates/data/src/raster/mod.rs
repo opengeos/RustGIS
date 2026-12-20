@@ -1762,6 +1762,8 @@ impl Raster {
     /// A click on the displayed image in the original file's pixel coordinates.
     /// The upper-left corner is (0, 0) and pixel centres are at half integers.
     pub fn file_position(&self, col: f64, row: f64) -> (f64, f64) {
+        // Sampling precedes the turn. Undo it on the same grid, including the
+        // last partial cell, before scaling back to the file as the fit does.
         let (x, y) = to_stored(self.file_grid().orientation, f64::from(self.width), f64::from(self.height), col, row);
         let (sx, sy) = self.file_pixels();
         let (ox, oy) = self.file_origin();
@@ -5199,6 +5201,15 @@ mod scan_tests {
         }
         let scan = read_scan_limited("portrait", Cursor::new(oriented_jpeg(6)), 1000).unwrap();
         assert_eq!(scan.file_position(1.25, 2.5), (5., 27.5));
+
+        // At step 2 the 41st column occupies the last of 21 cells. Its centre
+        // must give the same control point with or without a mirror or turn.
+        // Reflecting about the full width would put it on a cell boundary.
+        for (tag, col, row) in [(1, 20, 2), (2, 0, 2), (8, 2, 0)] {
+            let r = read_scan_limited("scan", Cursor::new(oriented_jpeg(tag)), 1000).unwrap();
+            assert_eq!(r.file_grid().index(20, 2), Some(row * r.width as usize + col));
+            assert_eq!(r.file_position(col as f64 + 0.5, row as f64 + 0.5), (41., 5.), "EXIF {tag}");
+        }
     }
 
     #[test]

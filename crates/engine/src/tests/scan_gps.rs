@@ -78,6 +78,21 @@ fn scan_task_requires_exif_for_jpeg_imports() {
     assert!(needs_exif(&step), "a linked .png can contain a JPEG");
     step.params = json!({"path":"example.tif","as":"scan"});
     assert!(!needs_exif(&step));
+
+    // Without a recognised extension, URL imports sniff the bytes. The
+    // sniffer cannot select a JPEG scan and calls a KMZ a generic ZIP,
+    // whose reader skips ground overlays. Revisit this if either changes.
+    let url = "https://x.org/download?name=map.jpg";
+    let named = crate::cmd::layer::url_file_name;
+    assert!(named(url, &jpeg_scan(6)).is_err());
+    assert_eq!(named(url, b"PK\x03\x04").unwrap(), "download.zip");
+    for command in ["layer.addUrl", "layer.addDownload"] {
+        step.command = command.into();
+        step.params = json!({"url":url});
+        assert!(!needs_exif(&step));
+        step.params["url"] = json!("https://x.org/site.kml");
+        assert!(needs_exif(&step), "a KML address can serve a KMZ");
+    }
 }
 
 #[test]
