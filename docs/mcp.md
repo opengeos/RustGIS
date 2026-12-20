@@ -73,8 +73,24 @@ VS Code (`.vscode/mcp.json`):
 
 If the agent can't find `rustgis-cli`, give its full path (see [Installation](installation.md)).
 
-Claude Desktop and other clients that install MCP bundles can add RustGIS without installing it
-first. Download the `.mcpb` file for your computer from the
+### Without installing RustGIS
+
+The `rustgis` Python package carries the same server as `rustgis-mcp`, with the same options, so an
+agent can start it with [uv](https://docs.astral.sh/uv/) and nothing else installed. `uvx` fetches
+the package the first time and reuses it afterwards; it has wheels for Linux, macOS and Windows on
+x86-64 and ARM64.
+
+```sh
+claude mcp add rustgis -- uvx --from rustgis rustgis-mcp --sample
+codex mcp add rustgis -- uvx --from rustgis rustgis-mcp --sample
+```
+
+In an `mcpServers` or `servers` configuration, the command is `uvx` and the arguments are
+`["--from", "rustgis", "rustgis-mcp", "--sample"]`. After `pip install rustgis`, `rustgis-mcp` runs
+without `uvx`. Its notes on standard error still begin `rustgis-cli:`.
+
+Claude Desktop and other clients that install MCP bundles can also add RustGIS without installing
+it first. Download the `.mcpb` file for your computer from the
 [latest release](https://github.com/opengeos/RustGIS/releases/latest)
 (`rustgis-mcp-<version>-macos-aarch64.mcpb` for a Mac with Apple silicon, `-windows-x86_64` for
 most Windows PCs) and open it in Claude Desktop. The bundle holds `rustgis-cli` and starts
