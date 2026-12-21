@@ -300,8 +300,17 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
             let cells = split_cells(line, separator);
             let named: Vec<Column> = cells.iter().map(|c| column_of(c)).collect();
             // A header is a first line of names, some of which are columns; a line with a number in it, or one that names none, is
-            // a data line (`x,2,3,4` is a row to skip and count, not a header with no columns).
-            if cells.iter().all(|c| number(c).is_none()) && named.iter().any(|k| *k != Column::Other) {
+            // a data line (`x,2,3,4` is a row to skip and count, not a header with no columns). One that names all four columns
+            // of a point is a header whatever its other names are (a year may head an unused column).
+            let complete = [Column::Col, Column::Row, Column::X, Column::Y].iter().all(|k| named.contains(k));
+            if complete || (cells.iter().all(|c| number(c).is_none()) && named.iter().any(|k| *k != Column::Other)) {
+                // A header cut at the cells a line is cut into would lose the names past it (a switch column, say): refused.
+                if cells.len() >= MAX_CELLS {
+                    return Err(format!(
+                        "line {n}: the header names {MAX_CELLS} columns or more: a file may name at most {}",
+                        MAX_CELLS - 1
+                    ));
+                }
                 // A header: columns by name. A `.points` header must name the four that matter, and starts with mapX: one that
                 // doesn't is a CSV saved under another name, whose `sourceY` isn't a row with its sign changed.
                 if format == Format::Points && named.first() != Some(&Column::X) {
@@ -1203,6 +1212,22 @@ mod tests {
         assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
         let l = read("sourceX,sourceY,mapX,mapY,residual\n1,2,3,4,0.5\n", None).unwrap();
         assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("residual") && n.text.contains("aren't read")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn a_header_is_whole_or_refused() {
+        // A numeric name on an unused column doesn't make the header a data row: the four columns are named.
+        let l = read("mapX,mapY,sourceX,sourceY,2026\n10,20,1,2,0\n", None).unwrap();
+        assert_eq!((l.points[0].col, l.points[0].row, l.points[0].x, l.points[0].y), (1.0, 2.0, 10.0, 20.0));
+        // A line that names none of them stays a data line to skip.
+        let l = read("sourceX,sourceY,mapX,mapY\nx,2,3,4\n1,2,3,4\n", None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        // A header the cell cap would cut loses the names past it, a switch column among them: refused, either separator.
+        for sep in [",", " "] {
+            let header = format!("sourceX{sep}sourceY{sep}mapX{sep}mapY{}{sep}enable", format!("{sep}u").repeat(1020));
+            let e = read(&format!("{header}\n1{sep}2{sep}3{sep}4\n"), None).unwrap_err();
+            assert!(e.contains("columns or more"), "{e}");
+        }
     }
 
     #[test]
