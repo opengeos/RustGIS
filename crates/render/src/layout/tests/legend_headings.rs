@@ -22,7 +22,7 @@ fn rows_of(map: &Map, o: &LegendOptions, headings: &[LegendHeading]) -> (Vec<Str
         .map(|r| match r {
             LegendRow::Heading(h) => format!("# {h}"),
             LegendRow::Head(name) => format!("head {name}"),
-            LegendRow::Class(_, e) => e.label.clone(),
+            LegendRow::Class(_, e, _) => e.label.clone(),
             _ => "other".into(),
         })
         .collect();
@@ -73,8 +73,11 @@ fn a_legend_without_headings_draws_as_before() {
     let at = |t: &str, x: f32, y: f32, px: f32| (t.to_string(), x, y, px);
     let drawn: Vec<_> =
         LINES_AT.take().unwrap_or_default().into_iter().map(|(t, x, y, px)| at(&t, round(x), round(y), round(px))).collect();
+    // The second column starts past the first's texts, as wide as this computer's font draws them.
+    let second = drawn.iter().find(|(t, ..)| t == "c2").unwrap().1;
+    assert!(second > FIRST_LABELS_AT + 11.31, "{drawn:?}");
     let expected = EXPECTED_AS_BEFORE;
-    assert_eq!(drawn, expected.map(|(t, x, y, px)| at(t, x, y, px)), "{drawn:?}");
+    assert_eq!(drawn, expected.map(|(t, x, y, px)| at(t, x.unwrap_or(second), y, px)), "{drawn:?}");
 }
 
 /// `v` to two decimals, so a drawing's places compare exactly.
@@ -82,15 +85,20 @@ fn round(v: f32) -> f32 {
     (v * 100.0).round() / 100.0
 }
 
-/// What [`a_legend_without_headings_draws_as_before`] drew before headings were added.
-const EXPECTED_AS_BEFORE: [(&str, f32, f32, f32); 7] = [
-    ("Legend", 0.0, 7.5, 15.96),
-    ("pts", 0.0, 27.0, 11.97),
-    ("c0", 28.0, 42.0, 11.31),
-    ("c1", 28.0, 57.0, 11.31),
-    ("c2", 79.41, 27.0, 11.31),
-    ("c3", 79.41, 42.0, 11.31),
-    ("c99", 79.41, 57.0, 11.31),
+/// Where the first column's labels start in [`EXPECTED_AS_BEFORE`].
+const FIRST_LABELS_AT: f32 = 28.0;
+
+/// What [`a_legend_without_headings_draws_as_before`] drew before headings were added: each line's
+/// text, its place across (`None` in the second column, which the font's widths move), its place
+/// down and its size.
+const EXPECTED_AS_BEFORE: [(&str, Option<f32>, f32, f32); 7] = [
+    ("Legend", Some(0.0), 7.5, 15.96),
+    ("pts", Some(0.0), 27.0, 11.97),
+    ("c0", Some(FIRST_LABELS_AT), 42.0, 11.31),
+    ("c1", Some(FIRST_LABELS_AT), 57.0, 11.31),
+    ("c2", None, 27.0, 11.31),
+    ("c3", None, 42.0, 11.31),
+    ("c99", None, 57.0, 11.31),
 ];
 
 /// What no heading names keeps its place before the first; a class named goes under its heading
@@ -304,6 +312,7 @@ fn a_block_split_in_the_room_is_measured_as_drawn() {
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
         headings: &headings,
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),

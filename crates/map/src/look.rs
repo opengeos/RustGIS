@@ -114,6 +114,7 @@ fn bare(layer: &Layer) -> Layer {
         extent_cache: _,
         areas_cache: _,
         row_boxes: _,
+        hit_index: _,
         drawn: _,
         view_memory: _,
         geometry_kinds: _,
@@ -211,6 +212,7 @@ fn bare(layer: &Layer) -> Layer {
         extent_cache: Default::default(),
         areas_cache: Default::default(),
         row_boxes: Default::default(),
+        hit_index: Default::default(),
         drawn: Default::default(),
         view_memory: Default::default(),
         geometry_kinds: Default::default(),
@@ -331,6 +333,7 @@ impl LayerLook {
             extent_cache: _,
             areas_cache: _,
             row_boxes: _,
+            hit_index: _,
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
@@ -427,6 +430,8 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
         // Recorded, not applied: nothing drawn depends on it.
         crs_block: _,
         shown_in,
+        // Read by the tools and the measures, not by drawing: the map draws the ring as it is.
+        polygon_on_left: _,
     } = a;
     *name == b.name
         && *geometry_type == b.geometry_type

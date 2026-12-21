@@ -27,7 +27,7 @@ mod render_lod;
 mod render_projection;
 pub use render_projection::{ProjectionFrame, ProjectionPause};
 mod render_view;
-pub use drawn_index::{DrawnBoxes, PACKING_BYTES};
+pub use drawn_index::{DrawnBoxes, PACKING_BYTES, f32_box};
 pub use render_view::KEPT_VIEW_BYTES;
 mod window;
 pub(crate) use window::Query;
@@ -1972,6 +1972,12 @@ impl SourceLayer {
     /// file read in place; longitude/latitude until it is open.
     pub fn coord_crs(&self) -> rustgis_data::raster::Crs {
         self.handle.as_ref().map_or(rustgis_data::raster::Crs::LonLat, |h| h.coord_crs())
+    }
+
+    /// Whether the source says each polygon lies on the left of its rings
+    /// ([`rustgis_data::source::FeatureSource::polygon_on_left`]); `None` while it isn't open.
+    pub fn polygon_on_left(&self) -> Option<bool> {
+        self.handle.as_ref().map(|h| h.polygon_on_left())
     }
 
     /// A numeric field's range across the whole source, when it states one ([`FeatureSource::field_range`]);

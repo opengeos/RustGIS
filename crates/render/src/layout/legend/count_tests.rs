@@ -127,6 +127,7 @@ const VALUES: [&str; 6] = ["a", "b", "a", "zz", "b", "a"];
 
 static NO_CLASS_LABELS: ClassLabels = ClassLabels::NONE;
 static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
+static NO_PATCHES: rustgis_map::layout::LegendPatches = rustgis_map::layout::LegendPatches::NONE;
 
 fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAsked<'static> {
     static LABELS: BTreeMap<String, String> = BTreeMap::new();
@@ -144,6 +145,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
         headings: &[],
+        patches: &NO_PATCHES,
         show_counts,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -160,8 +162,8 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
         rows.iter()
             .map(|r| match r {
                 LegendRow::Head(n) => n.to_string(),
-                LegendRow::Plain(_, n) => n.to_string(),
-                LegendRow::Class(_, e) => e.label.clone(),
+                LegendRow::Plain(_, n, _) => n.to_string(),
+                LegendRow::Class(_, e, _) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
@@ -445,6 +447,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            patches: Default::default(),
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
             subtitle: Default::default(),
             sizes: Default::default(),

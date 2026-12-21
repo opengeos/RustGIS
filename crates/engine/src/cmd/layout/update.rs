@@ -451,8 +451,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     };
     // What its form doesn't read of what it is given (#2860), kept for its bars.
     let chart_unread = new_chart.as_ref().and_then(|o| unread_by_form(p, o));
-    // A colorbar's new layer must be a raster in its frame's map; empty follows the top visible
-    // raster with a colour scale, not drawn by classes.
+    // A colorbar's new layer must be a raster, or a vector layer drawn by Graduated Colors, in its
+    // frame's map; empty follows the top visible raster with a colour scale, not drawn by classes.
     let colorbar = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         match l.element(id).map(|e| &e.kind) {
@@ -463,7 +463,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                     None => None,
                     Some(Value::String(n)) if n.trim().is_empty() => Some(None),
                     Some(_) => {
-                        let named = given_layer_in(frame_map(s, l, *frame)?, p, "a raster layer's name")?;
+                        let named = given_layer_in(frame_map(s, l, *frame)?, p, COLORBAR_LAYER_NAMES)?;
                         Some(colorbar_layer(s, l, *frame, named)?)
                     }
                 };
@@ -474,6 +474,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     };
     // Set back to no layer: it follows the map's default, which may have nothing to show (#1679).
     let emptied_colorbar = matches!(&colorbar, Some((Some(None), ..)));
+    // Given a layer, it says which classes switched off it leaves out (#5197).
+    let named_colorbar = matches!(&colorbar, Some((Some(Some(_)), ..)));
     // A north arrow's or scale bar's new look, and a map frame's grid: `"grid": false` removes it,
     // `true` adds the default one, an object changes the options it names, and null (not set)
     // leaves it as it is.
@@ -653,10 +655,14 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Legend { font, font_name, .. }) if gives_font(p) => Some(text_font(p, (*font, font_name.clone()))?),
         _ => None,
     };
+    // Only a text is justified (#5198); another kind's alignment is read nowhere.
+    if gives_justify(p) && !matches!(kind_now, Some(ElementKind::Text { .. })) {
+        return Err(ONLY_TEXT_JUSTIFY.into());
+    }
     // A text element's italic, alignment and spacing, checked before anything changes.
     let new_text_style = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
-        Some(ElementKind::Text { italic, align, letter_spacing, font, font_name, .. }) => {
-            Some((text_style(p, *italic, *align, *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
+        Some(ElementKind::Text { italic, align, justify, letter_spacing, font, font_name, .. }) => {
+            Some((text_style(p, *italic, (*align, Some(*justify)), *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
         }
         // A north arrow's and a scale bar's are read with their look, by `restyle`, a legend's below.
         Some(ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }) => None,
@@ -807,6 +813,18 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // And its own patches (#3735), each layer's in place of its own, a class's class by class.
+    let new_patches = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, patches, .. }) => match legend_patches(s, (l, *frame), patches, p)? {
+                Some(given) => Some(with_patches(patches, given)?),
+                None => None,
+            },
+            _ if p.get("patches").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_PATCHES.into()),
+            _ => None,
+        }
+    };
     // Its background (#2257): the keys given over those it has, or none with null.
     let new_background = {
         let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
@@ -817,14 +835,20 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             BackgroundParam::Absent => None,
         }
     };
-    // Its soft shadow (#3458): the keys given over those it has, or none with null.
-    let new_shadow = {
+    // Its soft shadow (#3458): the keys given over those it has, or none with null. A text casts
+    // one only with a background, the one it has or the one the same call gives it; a text whose
+    // background is taken away loses its shadow with it, and is told.
+    let (new_shadow, shadow_taken) = {
         let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
+        // Whether it casts one after this call (not cloned: a picture's image may be large).
+        let background = new_background.unwrap_or(e.background);
+        let casts = e.kind.casts_shadow() || (matches!(e.kind, ElementKind::Text { .. }) && background.is_some());
         match element_shadow(p, e.shadow)? {
-            ShadowParam::Set(_) if !e.kind.casts_shadow() => return Err(NO_SHADOW.into()),
-            ShadowParam::Set(sh) => Some(Some(sh)),
-            ShadowParam::Remove => Some(None),
-            ShadowParam::Absent => None,
+            ShadowParam::Set(_) if !casts => return Err(no_shadow(&e.kind).into()),
+            ShadowParam::Set(sh) => (Some(Some(sh)), false),
+            ShadowParam::Remove => (Some(None), false),
+            ShadowParam::Absent if e.shadow.is_some() && e.casts_shadow() && !casts => (Some(None), true),
+            ShadowParam::Absent => (None, false),
         }
     };
     // Where it follows its frame's map (#3925): the keys given over those it has, or none with null.
@@ -1070,6 +1094,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             bold,
             italic,
             align,
+            justify,
             letter_spacing,
             font,
             font_name,
@@ -1088,8 +1113,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             if let Some((o, f)) = new_outline_fill {
                 (*outline, *fill) = (o, f);
             }
-            if let Some(((i, a, l), (f, n))) = new_text_style {
-                (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);
+            if let Some(((i, (a, j), l), (f, n))) = new_text_style {
+                (*italic, *align, *justify, *letter_spacing, *font, *font_name) = (i, a, j, l, f, n);
             }
             if let Some(w) = new_wrap {
                 *wrap = w;
@@ -1127,6 +1152,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             class_labels,
             hidden_classes,
             headings,
+            patches,
             show_counts,
             subtitle,
             sizes,
@@ -1176,6 +1202,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(list) = new_headings {
                 headings.list = list;
+            }
+            if let Some(given) = new_patches {
+                *patches = given;
             }
             if let Some(names) = new_exclude {
                 *exclude = names;
@@ -1382,6 +1411,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             s.warn(said);
         }
     }
+    if shadow_taken {
+        s.notify(SHADOW_TAKEN_WITH_BACKGROUND, false);
+    }
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -1420,6 +1452,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         // Resized, retitled (`null` too, its given title back), turned or given values, it says
         // only whether its bars still have room.
         say_chart_crowded(s, li, id);
+    }
+    if named_colorbar {
+        say_colorbar_classes_off(s, li, id);
     }
     if emptied_colorbar {
         let frame = s.project.layouts.get(li).and_then(|l| match l.element(id).map(|e| &e.kind) {
@@ -1481,6 +1516,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         // outline reaches further past its letters (#3459).
         say_text_fit(s, li, id, false);
     }
+    super::text::say_justify_unwrapped(s, li, id, p);
     say_fit_unread(s, li, id, p);
     if p.get("text").is_some_and(Value::is_string) {
         say_text_statistics(s, li, id);
