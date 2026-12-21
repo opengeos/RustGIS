@@ -567,7 +567,7 @@ const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
 /// dropping them without a word.
 fn table_takes_no_parquet_keys(p: &Value, table: bool) -> Result<(), String> {
     if table && PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
-        return Err(format!("{} are for a layer's GeoParquet export: a table is written as plain Parquet", PARQUET_KEYS.join(" and ")));
+        return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
     }
     Ok(())
 }
