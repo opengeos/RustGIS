@@ -760,7 +760,8 @@ class's symbol and label, its markers (shapes and font characters) and points' s
 lines' stacked strokes with their dashes, offsets, caps and joins, markers and hash marks along
 them (as QGIS's marker and hashed lines) and arrows (as its arrow lines), its polygons' fills
 (colours, hatch lines, dots, and gradient and shapeburst fills with their colour stops) and outline,
-its symbol levels, opacity, blending and visibility range, and its reference scale. Around the renderer it writes the layer's drop shadow and outer glow as the
+sizes, colours and angles from fields or expressions (and a point's angle from a field) on a plain
+marker, line or fill, its symbol levels, opacity, blending and visibility range, and its reference scale. Around the renderer it writes the layer's drop shadow and outer glow as the
 renderer's effects; Merge features and Fill outside polygons as QGIS's merged feature and inverted
 polygon renderers (both: "Merge polygons before rendering"); point clusters and point displacement
 as QGIS's renderers of them, with the cluster's circle and number, filled with the points' own

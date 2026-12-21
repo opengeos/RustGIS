@@ -1898,7 +1898,12 @@ fn by_expression(
     let sized = |key: &str, text: String, report: &mut Report| {
         let unit = p.and_then(|p| prop(p, &format!("{key}_unit")).or(prop(p, SYMBOL_UNIT)));
         let k = super::in_points(1.0, unit, reference, layer, report);
-        if (k - 1.0).abs() < 1e-9 || !k.is_finite() { text } else { format!("({text}) * {}", (k * 1e6).round() / 1e6) }
+        if (k - 1.0).abs() < 1e-9 || !k.is_finite() {
+            text
+        } else {
+            // One a style written by RustGIS turned into millimetres: read as it was.
+            unscaled(&text, k).unwrap_or_else(|| format!("({text}) * {}", (k * 1e6).round() / 1e6))
+        }
     };
     let Some(text) = property_text(property) else { return false };
     let (slot, text) = match name {
@@ -1918,6 +1923,26 @@ fn by_expression(
         None => *slot = Some(text),
     }
     true
+}
+
+/// `text` without the factor RustGIS writes a size expression into another unit with: `inner`
+/// of `(inner) * f` where `f` undoes `k`, the unit's points; `None` for any other.
+fn unscaled(text: &str, k: f64) -> Option<String> {
+    let (inner, f) = text.strip_prefix('(')?.rsplit_once(") * ")?;
+    let f: f64 = f.trim().parse().ok()?;
+    // The brackets round `inner` must be its own: open nowhere below 0 inside it.
+    let mut depth = 0i32;
+    for c in inner.chars() {
+        depth += match c {
+            '(' => 1,
+            ')' => -1,
+            _ => 0,
+        };
+        if depth < 0 {
+            return None;
+        }
+    }
+    ((f * k - 1.0).abs() < 1e-9 && depth == 0 && !inner.trim().is_empty()).then(|| inner.to_string())
 }
 
 /// A data-defined angle that is a field's value (a field property, or the expression `"field"`,
