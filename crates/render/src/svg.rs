@@ -117,7 +117,7 @@ fn elements(
         let _ = writeln!(s, r#"<g id="element-{}" inkscape:label="{}" inkscape:groupmode="layer">"#, e.id, esc(&e.name));
         // Its soft shadow first (#3458), under its background and itself: a picture, worked out
         // at the page's resolution up to 300 dpi, as a PDF page keeps it.
-        shadow(&mut s, layout, e, dpi, defs)?;
+        shadow(&mut s, (layout, &*maps), e, dpi, defs)?;
         // Its background next, as a shape of its own (#2257): the content drawn as a picture
         // below leaves it out (`draw_page` draws backgrounds only on the whole page).
         background(&mut s, (layout, &*maps), e, ppp * PT_PER_MM);
@@ -136,6 +136,7 @@ fn elements(
                 bold,
                 italic,
                 align,
+                justify,
                 letter_spacing,
                 font,
                 font_name,
@@ -156,10 +157,11 @@ fn elements(
                     _ => None,
                 });
                 let style = crate::layout::text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
-                    .with_block(*valign, *line_spacing);
+                    .with_block(*valign, *line_spacing)
+                    .justified(*justify);
                 // Its tokens filled in, then its case, then, wrapped, the lines the page breaks it
-                // into (#2346), each its own line ([`crate::layout::drawn_text`]).
-                let text = crate::layout::drawn_text(expand(t, layout, info, first), *case, *wrap, w, *size, style);
+                // into (#2346), each its own line, and those it spreads ([`crate::layout::drawn_lines`]).
+                let (text, spread) = crate::layout::drawn_lines(expand(t, layout, info, first), *case, *wrap, w, *size, style);
                 // As the page draws it: the size in points, the block at the top, middle or bottom
                 // of the box (from the top when taller than it), lines 1.25 em times the line
                 // spacing apart, the first baseline 0.6 of the size below the block's top, lines
@@ -167,17 +169,23 @@ fn elements(
                 let em = size.clamp(2.0, 400.0) * 1.33 / PT_PER_MM;
                 let ls = f64::from(style.line_spacing);
                 let top = y + crate::layout::text_shift(style.valign, h, em, &text, ls);
-                let (anchor, tx) = match align {
+                let (anchor, tx) = match style.align {
                     TextAlign::Left => ("start", x),
                     TextAlign::Center => ("middle", x + w / 2.0),
                     TextAlign::Right => ("end", x + w),
                 };
-                let lines: Vec<(f64, &str)> = text
+                // A spread line (#5198) a word at a time, each where the page draws it, so it stays
+                // text with its spaces: `None` for a line drawn whole.
+                let lines: Vec<(f64, &str, Option<Vec<(&str, f64)>>)> = text
                     .lines()
                     .take(200)
                     .enumerate()
-                    .map(|(i, l)| (top + em * (0.6 + 1.25 * ls * i as f64), l))
-                    .take_while(|(ly, _)| *ly <= y + h + em)
+                    .map(|(i, l)| (i, top + em * (0.6 + 1.25 * ls * i as f64), l))
+                    .take_while(|(_, ly, _)| *ly <= y + h + em)
+                    .map(|(i, ly, l)| {
+                        let pieces = spread.get(i).filter(|s| **s).and_then(|_| crate::layout::spread_pieces_mm(l, w, *size, style));
+                        (ly, l, pieces)
+                    })
                     .collect();
                 // A named family first (#762), quoted as CSS has it (its own backslashes and
                 // quotes escaped), then the generic one, for a viewer without it.
@@ -206,10 +214,20 @@ fn elements(
                     }
                     s.push('>');
                     match lines.as_slice() {
-                        [(_, only)] => s.push_str(&esc(only)),
+                        [(_, only, None)] => s.push_str(&esc(only)),
                         many => {
-                            for (ly, l) in many {
-                                let _ = write!(s, r#"<tspan x="{}" y="{}">{}</tspan>"#, num(tx), num(*ly), esc(l));
+                            for (ly, l, pieces) in many {
+                                match pieces {
+                                    Some(pieces) => {
+                                        for (k, (piece, pen)) in pieces.iter().enumerate() {
+                                            let down = if k == 0 { format!(r#" y="{}""#, num(*ly)) } else { String::new() };
+                                            let _ = write!(s, r#"<tspan x="{}"{down}>{}</tspan>"#, num(x + pen), esc(piece));
+                                        }
+                                    }
+                                    None => {
+                                        let _ = write!(s, r#"<tspan x="{}" y="{}">{}</tspan>"#, num(tx), num(*ly), esc(l));
+                                    }
+                                }
                             }
                         }
                     }
@@ -453,14 +471,20 @@ fn stroke(color: rustgis_map::Rgba, width: f64, dash: Option<&rustgis_map::symbo
 /// [`crate::layout::element_shadow`] casts, turned with a turned element, worked out at the page's
 /// resolution at `dpi`, up to [`crate::layout::SHADOW_RECORDED_K`]. Nothing when it has none; past
 /// what memory allows it is left out, and that is said. `None` once the document passes its limit.
-fn shadow(s: &mut String, layout: &Layout, e: &rustgis_map::layout::Element, dpi: f64, defs: &vectors::Defs) -> Option<()> {
-    if !e.shadow.is_some_and(|_| e.kind.casts_shadow()) {
+fn shadow(
+    s: &mut String,
+    (layout, maps): (&Layout, &[Map]),
+    e: &rustgis_map::layout::Element,
+    dpi: f64,
+    defs: &vectors::Defs,
+) -> Option<()> {
+    if !e.shadow.is_some_and(|_| e.casts_shadow()) {
         return Some(());
     }
     let (w, h, k) = page_geometry(layout, dpi);
     let sk = k.min(crate::layout::SHADOW_RECORDED_K);
     let page = tiny_skia::IntRect::from_xywh(0, 0, w, h)?;
-    match crate::layout::element_shadow(e, sk, (page, k)) {
+    match crate::layout::element_shadow((layout, maps), e, sk, (page, k)) {
         crate::shadow::Cast::Shadow { pixmap, x, y } => {
             let png = defs.picture_base64(&pixmap, s.len())?;
             let _ = writeln!(
@@ -685,6 +709,7 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 hidden_classes: Default::default(),
+                patches: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
@@ -745,6 +770,7 @@ mod tests {
                 show_layer_names: rustgis_map::layout::LayerNames::Shown,
                 class_labels: Default::default(),
                 hidden_classes: Default::default(),
+                patches: Default::default(),
                 show_counts: Default::default(),
                 subtitle: Default::default(),
                 sizes: Default::default(),
@@ -1129,6 +1155,7 @@ mod tests {
             spacing: 0.0,
             valign: rustgis_map::layout::TextVAlign::Top,
             line_spacing: 1.0,
+            justify: false,
         };
         let lines = crate::layout::wrapped(note, 40.0, 12.0, style);
         let wrapped = svg(true);
