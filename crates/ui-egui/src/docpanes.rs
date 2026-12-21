@@ -662,6 +662,34 @@ mod tests {
         bytes
     }
 
+    /// The buttons of a page's rows end where its text fields do at the width the pane opens at:
+    /// Delete was cut off there (#5310).
+    #[test]
+    fn a_pages_buttons_fit_the_presentation_pane() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("presentation.new", Value::Null).unwrap();
+        app.run("ui.pane.presentation", Value::Null).unwrap();
+        // The page's text field has no name for screen readers yet, which the check would fail.
+        let builder = egui_kittest::Harness::builder().with_accessibility_check(false);
+        let mut h = builder.with_size(vec2(1440.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        let right = h.get_by_role_and_label(egui::accesskit::Role::TextInput, "Title").rect().right();
+        // The first Delete is the presentation's own.
+        for label in ["Delete", "Video"] {
+            for button in h.get_all_by_role_and_label(egui::accesskit::Role::Button, label) {
+                let end = button.rect().right();
+                assert!(end <= right + 0.5, "{label} ends at {end}, past the fields' {right}");
+            }
+        }
+    }
+
     #[test]
     fn notebook_images_decode_within_limits() {
         use base64::Engine;
