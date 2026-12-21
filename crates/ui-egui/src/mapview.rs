@@ -2184,10 +2184,15 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         app.map.tilt_drape.set_gpu(app.map.render_state.as_ref().filter(|_| app.map.gpu_enabled));
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
         // The 3D layers placed from the last view's mesh while the next is built: marked in the
-        // top-right corner, below the navigation buttons where there are some.
+        // top-right corner, below the navigation buttons where there are some, or beside them in
+        // a map too short for that (a docked table above or below it).
         if app.map.tilt_drape.standing_in() && !app.map.hide_overlays {
             let down = if app.chrome.is_none() { NAVIGATION_BOTTOM + 15.0 } else { 28.0 };
-            let at = pos2(rect.max.x - 28.0, (rect.min.y + down).min(rect.max.y - 40.0));
+            let at = if rect.min.y + down <= rect.max.y - 40.0 {
+                pos2(rect.max.x - 28.0, rect.min.y + down)
+            } else {
+                pos2(rect.max.x - 68.0, rect.min.y + 28.0)
+            };
             crate::layoutview::busy_mark(ui, at, tl!("3D layers still being drawn"));
         }
     } else {
