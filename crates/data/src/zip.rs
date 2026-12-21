@@ -727,7 +727,7 @@ pub(crate) fn check(src: impl std::io::Read + Seek, entry: &Entry, budget: &mut 
 
 /// Takes what `entry` says it expands to from `budget`, refused as [`inflate`] refuses it: for a
 /// [`Member`] read as a stream, which checks once read that it expanded to just that.
-fn expands_within(entry: &Entry, budget: &mut usize) -> Result<(), String> {
+pub(crate) fn expands_within(entry: &Entry, budget: &mut usize) -> Result<(), String> {
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
     check_expands(entry, size, *budget)?;
     *budget -= size;
@@ -752,9 +752,9 @@ fn check_expands(entry: &Entry, size: usize, budget: usize) -> Result<(), String
 /// The most a [`Member`] keeps inflated at once, and takes from the archive at a time.
 const WINDOW: usize = 64 << 10;
 
-/// The most a [`Member`] read in order holds: its window, the compressed bytes it took, and the
-/// inflater's state, less than another window.
-pub(crate) const STREAM_BYTES: usize = 3 * WINDOW;
+/// The most a [`Member`] read in order holds: its window, the compressed bytes it took and the
+/// next ones while they replace them, and the inflater's state, less than another window.
+pub(crate) const STREAM_BYTES: usize = 4 * WINDOW;
 
 /// The most `entry`'s compressed bytes could expand to: deflate's best is about 1032:1 (a window
 /// to spare); a stored member is its bytes (`Member::new` refuses one whose sizes differ).

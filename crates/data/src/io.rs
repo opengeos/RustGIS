@@ -7895,8 +7895,9 @@ impl ZipRows {
 
 /// The layers of the zip `archive` ([`read_zip_layers_budget`]). A Shapefile's `.shp` and `.dbf`
 /// are read as they inflate ([`read_zip_shapefile`]), never whole, and its rows are held to
-/// `rows`, with what it holds to read them, as a Shapefile read whole is to its file's size. The
-/// other members are inflated whole, together within [`crate::zip::MAX_TOTAL`].
+/// `rows`, with what it holds to read them. The other members are inflated whole. What every
+/// member expands to stays within [`crate::zip::MAX_TOTAL`] together, as when they were all
+/// inflated whole, which bounds how much the read inflates.
 fn read_zip_source<S: crate::zip::Source + ?Sized>(
     file_name: &str,
     archive: &S,
@@ -8075,9 +8076,18 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             skipped.push(format!("{n} (no .shp beside it)"));
             continue;
         };
-        let shx = take_whole(&mut entries, &base, "shx")?;
+        let shx = take(&mut entries, &base, "shx");
         let prj = take_whole(&mut entries, &base, "prj")?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let cpg = take_whole(&mut entries, &base, "cpg")?;
+        // What the read holds besides its rows, refused for the budget before it is inflated: the
+        // `.shx`, and the two members' windows. A read refused for the budget leaves its members
+        // unchecked, as [`read_zip_shapefile`] does.
+        let fixed = shx.as_ref().map_or(0, |e| e.size).saturating_add(2 * crate::zip::STREAM_BYTES as u64);
+        if fixed > rows.left as u64 {
+            skipped.push(format!("{n} ({})", rows.refusal(&name)));
+            continue;
+        }
+        let shx = shx.map(|e| inflate(&e)).transpose()?;
         let mut advisory = crate::loss::Notes::new();
         let advise = |ldid| {
             if encoding.is_none() {
@@ -8089,11 +8099,19 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         // that is counted; it is never held whole otherwise.
         let out_of_order = shx.as_deref().is_some_and(|shx| !shx_in_file_order(shx));
         let held = if out_of_order { shp.size } else { 0 };
+        let Some(left) = (rows.left as u64).checked_sub(fixed.saturating_add(held)) else {
+            skipped.push(format!("{n} ({})", rows.refusal(&name)));
+            continue;
+        };
+        let left = usize::try_from(left).unwrap_or(usize::MAX);
+        // Within what the archive may expand to, as when its members were inflated whole: the
+        // budget bounds what the read holds, this how much it inflates.
         let member = |entry: crate::zip::Entry, most: u64| {
+            let mut room = inflated.get();
+            crate::zip::expands_within(&entry, &mut room).map_err(archive_error)?;
+            inflated.set(room);
             crate::zip::Member::new(archive.reader(), entry).map(|m| m.held_whole_up_to(most)).map_err(archive_error)
         };
-        let fixed = shx.as_ref().map_or(0, Vec::capacity).saturating_add(2 * crate::zip::STREAM_BYTES);
-        let left = rows.left.saturating_sub(fixed).saturating_sub(usize::try_from(held).unwrap_or(usize::MAX));
         let parts = ZipShapefile { shp: member(shp, held)?, shx, dbf: member(dbf, 0)?, prj, cpg: cpg.clone() };
         let too_large = || rows.refusal(&name);
         let read = read_zip_shapefile(parts, &name, crs, encoding, advise, left, &too_large).map_err(archive_error)?;
@@ -16948,6 +16966,37 @@ mod tests {
         assert!(note.contains("m51.mif") && !note.contains("m52.mif") && note.ends_with("; and 5 more"), "{note:?}");
     }
 
+    /// A zipped Shapefile's `.shp` and `.dbf`, though read as streams, stay within what the archive may
+    /// expand to ([`crate::zip::MAX_TOTAL`]) and a member may ([`crate::zip::MAX_ENTRY`]), as when they
+    /// were inflated whole: sizes the central directory claims are refused before anything is read.
+    #[test]
+    fn a_zipped_shapefile_stays_within_what_the_archive_may_expand_to() {
+        let mut ds = Dataset::new("p", GeometryType::Point, vec![Field::new("owner", FieldType::Text)]);
+        for i in 0..200 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![Value::Text(format!("owner {i}"))]);
+        }
+        let (zip, _) = write_bytes(&ds, "zip").unwrap();
+        assert_eq!(read_zip("p.zip", &zip).unwrap()[0].0.features.len(), 200);
+        // The zip with the central directory saying `member` expands to `size`.
+        let claiming = |sizes: &[(&str, u32)]| {
+            let mut zip = zip.clone();
+            let mut at = 0;
+            while let Some(i) = zip.get(at..).and_then(|z| z.windows(4).position(|w| w == b"PK\x01\x02")).map(|i| at + i) {
+                let len = usize::from(u16::from_le_bytes([zip[i + 28], zip[i + 29]]));
+                let name = String::from_utf8_lossy(&zip[i + 46..i + 46 + len]).into_owned();
+                if let Some((_, size)) = sizes.iter().find(|(n, _)| *n == name) {
+                    zip[i + 24..i + 28].copy_from_slice(&size.to_le_bytes());
+                }
+                at = i + 46;
+            }
+            zip
+        };
+        let e = read_zip("p.zip", &claiming(&[("p.shp", 0x6000_0000)])).unwrap_err().to_string();
+        assert!(e.contains("p.shp is too large: it expands to 1536 MiB"), "{e}");
+        let e = read_zip("p.zip", &claiming(&[("p.shp", 0x2000_0000), ("p.dbf", 0x3000_0000)])).unwrap_err().to_string();
+        assert!(e.contains("p.dbf is too large: it expands to") && e.contains("left to expand from this archive"), "{e}");
+    }
+
     /// A zipped Shapefile's rows are held to the whole-read budget at what its layer keeps: a wide
     /// table that the count of 24 bytes a cell refused is read, and one past the budget is refused as
     /// a whole read is. The sizes the central directory claims aren't trusted: a `.shp` that inflates
@@ -17004,11 +17053,11 @@ mod tests {
         let backwards = read(&edited(true, &[]), old_count / 2).unwrap();
         assert_eq!(backwards[0].features.geometry(0), Some(&Geometry::Point(Coord::new((rows - 1) as f64, 1.0))));
         assert!(read(&edited(true, &[]), kept + shp_size).is_err());
-        // A `.shp` claiming 1.5 GiB: refused for the budget when it would be held whole, and as
-        // damaged when read in order.
-        let e = read(&edited(true, &[("p.shp", 0x6000_0000)]), old_count / 2).unwrap_err();
+        // A `.shp` claiming 768 MiB, within what the archive may expand to: refused for the budget
+        // when it would be held whole, and as damaged when read in order.
+        let e = read(&edited(true, &[("p.shp", 0x3000_0000)]), old_count / 2).unwrap_err();
         assert!(e.contains("p: the whole-read budget is"), "{e}");
-        let e = read(&edited(false, &[("p.shp", 0x6000_0000)]), old_count / 2).unwrap_err();
+        let e = read(&edited(false, &[("p.shp", 0x3000_0000)]), old_count / 2).unwrap_err();
         assert!(e.contains("p.shp is damaged"), "{e}");
     }
 
