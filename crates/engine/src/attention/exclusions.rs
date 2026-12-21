@@ -17,9 +17,11 @@ use rustgis_map::graphics::count as thousands;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
-/// The most fingerprints one command takes: the pane's "exclude these" is one Undo step for every
-/// feature a row lists.
-pub const MAX_FINGERPRINTS: usize = 1_000_000;
+/// The most fingerprints one command takes: the pane's "exclude these" is one Undo step for up to
+/// this many of the features a row lists. Kept where the command stays near 100 ms on the window's
+/// thread: a million took 380 ms into an empty table and 420 ms into one of a million (release
+/// build, 2026-12-21); this many, 96–105 ms and 106–116 ms.
+pub const MAX_FINGERPRINTS: usize = 250_000;
 
 fn kind(p: &Value) -> Result<Kind, String> {
     let id = p
@@ -150,7 +152,8 @@ pub(crate) fn include(s: &mut Session, p: &Value) -> CmdResult {
     let fingerprints = fingerprints(p)?;
     let reason = match p.get("reason") {
         None | Some(Value::Null) => None,
-        Some(Value::String(r)) => Some(r.trim().to_string()),
+        // Blank, as a form sends it empty: no reason to filter by.
+        Some(Value::String(r)) => Some(r.trim().to_string()).filter(|r| !r.is_empty()),
         Some(_) => return Err(ErrorCode::InvalidParameter.message("reason must be text")),
     };
     let id = vector_layer(s, p)?;
@@ -446,6 +449,16 @@ mod tests {
         let p = json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "feature"});
         assert!(s.run("attention.include", &p).unwrap_err().contains("fingerprints or reason is required"));
         assert!(s.map().layer_by_name("Parcels").unwrap().exclusions.is_empty());
+
+        // A blank reason filters nothing: the fingerprints alone say which.
+        exclude(&mut s, &all[..1], "again");
+        for blank in ["", "   "] {
+            let p = json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "feature", "fingerprints": [all[0]], "reason": blank});
+            assert_eq!(s.run("attention.include", &p).unwrap(), json!({"included": 1}), "{blank:?}");
+            exclude(&mut s, &all[..1], "again");
+        }
+        let p = json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer", "reason": " "});
+        assert!(s.run("attention.include", &p).unwrap_err().contains("nothing to include"), "a blank reason is none for the layer too");
     }
 
     #[test]
@@ -487,6 +500,35 @@ mod tests {
         let other = rustgis_data::subject::Fingerprint::of_geometry(Some(&square(50.0)));
         let done = exclude(&mut s, &[json!(other)], "for a later check");
         assert_eq!((done["flagged"].clone(), done["notFlagged"].clone()), (json!(0), json!(1)));
+    }
+
+    /// Every flagged feature excluded, then an edit: the row stays, as needing rechecking with
+    /// nothing counted but what is excluded, counted by the badge, and Check again tells.
+    #[test]
+    fn a_changed_layer_with_every_flagged_feature_excluded_still_needs_rechecking() {
+        let mut s = checked(2);
+        let all = fingerprints(&mut s, false);
+        exclude(&mut s, &all, "surveyed");
+        assert!(rows(&mut s).is_empty());
+        s.run("edit.enable", &json!({"on": true})).unwrap();
+        // The square, made to cross itself.
+        let crossed = json!({"type": "Polygon", "coordinates": [[[-4.0, 0.0], [-3.0, 1.0], [-3.0, 0.0], [-4.0, 1.0], [-4.0, 0.0]]]});
+        s.run("edit.setGeometry", &json!({"layer": "Parcels", "row": 2, "geometry": crossed})).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["status"].clone(), row["count"].clone(), row["excluded"].clone()), (json!("needs-rechecking"), json!(0), json!(2)));
+        assert!(row["cause"].as_str().unwrap().starts_with("The 2 features the check flagged are excluded"), "{}", row["cause"]);
+        let tools: Vec<_> = row["actions"].as_array().unwrap().iter().map(|a| a["params"]["tool"].clone()).collect();
+        assert_eq!(tools, vec![json!("checkGeometry")], "Check again alone");
+        assert_eq!(crate::attention::count(&s), 1, "counted as a row needing rechecking");
+        s.run(row["actions"][0]["cmd"].as_str().unwrap(), &row["actions"][0]["params"]).unwrap();
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["status"].clone(), row["count"].clone(), row["excluded"].clone()), (json!("open"), json!(1), json!(2)));
+        // Excluded whole, a change brings no row back.
+        s.run("attention.exclude", &json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer", "reason": "a sketch"}))
+            .unwrap();
+        let moved = json!({"type": "Polygon", "coordinates": [[[-5.0, 0.0], [-4.0, 1.0], [-4.0, 0.0], [-5.0, 1.0], [-5.0, 0.0]]]});
+        s.run("edit.setGeometry", &json!({"layer": "Parcels", "row": 2, "geometry": moved})).unwrap();
+        assert!(rows(&mut s).is_empty());
     }
 
     #[test]

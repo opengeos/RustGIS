@@ -635,6 +635,15 @@ fn geometry_row(
     chip(ui, t, heading, (row.status == Status::NeedsRechecking).then(|| (tl!("Needs rechecking"), t.amber)));
     let count = thousands(row.count());
     let cause = match row.partial() {
+        // Changed since a check whose flagged features are all excluded: the same words as the
+        // engine's cause (`GeometryAttention::cause`).
+        _ if row.count() == 0 && row.excluded() == 1 => {
+            tl!("The 1 feature the check flagged is excluded, but the layer changed since. Check again to see whether any feature needs attention.").to_string()
+        }
+        _ if row.count() == 0 => fmt(
+            "The {count} features the check flagged are excluded, but the layer changed since. Check again to see whether any feature needs attention.",
+            &[("count", &thousands(row.excluded()))],
+        ),
         None if row.count() == 1 => tl!("1 feature has invalid geometry.").to_string(),
         None => fmt("{count} features have invalid geometry.", &[("count", &count)]),
         Some((checked, of)) => {
@@ -675,7 +684,7 @@ fn geometry_row(
         .map(|(_, words, n)| fmt("{problem}: {count}", &[("problem", crate::i18n::t(words)), ("count", &thousands(n))]))
         .collect();
     ui.label(RichText::new(problems.join(" · ")).color(t.text_dim));
-    if row.excluded() > 0 {
+    if row.excluded() > 0 && row.count() > 0 {
         let excluded = if row.excluded() == 1 {
             tl!("1 more is excluded: see Show excluded.").to_string()
         } else {
@@ -713,6 +722,7 @@ fn geometry_row(
         // finger: typing a reason in the phone's sheet is left for later.
         if finger.is_none()
             && row.acts()
+            && row.count() > 0
             && ui
                 .add_enabled(asking != Some(ExcludeTarget::Row), egui::Button::new(tl!("Exclude…")))
                 .on_hover_text(tl!("Say these need no attention, with why"))
@@ -721,7 +731,7 @@ fn geometry_row(
             state.excluding = Some(Excluding::for_row(row, ExcludeTarget::Row));
         }
     });
-    if finger.is_none() && asking == Some(ExcludeTarget::Row) {
+    if finger.is_none() && row.count() > 0 && asking == Some(ExcludeTarget::Row) {
         let limit = attention::exclusions::MAX_FINGERPRINTS;
         let these = if row.count() == 1 {
             tl!("Exclude this one").to_string()
@@ -742,6 +752,10 @@ fn geometry_row(
             };
             clicked = Some(GeometryClick::Exclude(params));
         }
+    }
+    // Nothing listed while every flagged feature is excluded: Show excluded has them.
+    if row.count() == 0 {
+        return clicked;
     }
     let header = fmt("Show features ({count})", &[("count", &count)]);
     let open = state.geometry_open.contains(&instance);

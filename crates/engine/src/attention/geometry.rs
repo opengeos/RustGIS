@@ -455,9 +455,11 @@ impl<'a> GeometryAttention<'a> {
         self.excluded
     }
 
-    /// Whether the row needs attention: some flagged feature isn't excluded.
+    /// Whether the row needs attention: some flagged feature isn't excluded, or the layer changed
+    /// since the check ([`Status::NeedsRechecking`]) and isn't excluded whole: an edit may have
+    /// made a feature invalid that the excluded ones don't cover, which only Check again tells.
     pub fn needs_attention(&self) -> bool {
-        self.count() > 0
+        self.count() > 0 || (self.status == Status::NeedsRechecking && self.layer_reason.is_none())
     }
 
     /// Why a flagged feature is excluded, if it is: the whole layer's reason, else its own.
@@ -558,7 +560,10 @@ impl<'a> GeometryAttention<'a> {
             actions.push(GeometryAction::Select { layer: self.layer.id });
         }
         if named {
-            actions.push(GeometryAction::Repair { name: self.layer.name.clone() });
+            // With every flagged feature excluded, nothing is known to need repair.
+            if self.count() > 0 {
+                actions.push(GeometryAction::Repair { name: self.layer.name.clone() });
+            }
             actions.push(GeometryAction::CheckAgain { name: self.layer.name.clone() });
         }
         actions
@@ -569,6 +574,15 @@ impl<'a> GeometryAttention<'a> {
     pub fn cause(&self) -> String {
         let n = self.count();
         let count = thousands(n);
+        if n == 0 {
+            return match self.excluded {
+                1 => "The 1 feature the check flagged is excluded, but the layer changed since. Check again to see whether any feature needs attention.".to_string(),
+                excluded => format!(
+                    "The {} features the check flagged are excluded, but the layer changed since. Check again to see whether any feature needs attention.",
+                    thousands(excluded)
+                ),
+            };
+        }
         let Some((checked, of)) = self.partial() else {
             return if n == 1 { "1 feature has invalid geometry.".to_string() } else { format!("{count} features have invalid geometry.") };
         };
@@ -790,7 +804,8 @@ impl FeatureAction {
 }
 
 /// The geometry rows of the project: one per layer whose latest check flagged features that
-/// aren't all excluded. Visits only what the checks kept, each layer's identity and its exclusions
+/// aren't all excluded, or that changed since the check unless excluded whole
+/// ([`GeometryAttention::needs_attention`]). Visits only what the checks kept, each layer's identity and its exclusions
 /// (a lookup per flagged feature): no feature is read.
 pub fn rows<'a>(project: &'a Project, checks: &'a GeometryChecks, opened: u64) -> impl Iterator<Item = GeometryAttention<'a>> + 'a {
     checked(project, checks, opened).filter(GeometryAttention::needs_attention)

@@ -414,9 +414,11 @@ fn value_bytes(root: &Value) -> usize {
     total
 }
 
-/// Whether `entry` was marked inactive by [`disarm_unshadowed_duplicates`] after an Include.
+/// Whether `entry` was marked inactive by [`disarm_unshadowed_duplicates`] after an Include: the
+/// marker on an entry this version could otherwise read. One it can't (another kind, a newer
+/// fingerprint version) is still unread, marker or not.
 fn is_disarmed_duplicate(entry: &Value) -> bool {
-    entry.as_object().is_some_and(|obj| obj.get("ignored").and_then(Value::as_str) == Some("duplicate"))
+    entry.as_object().is_some_and(|obj| obj.get("ignored").and_then(Value::as_str) == Some("duplicate") && read_object(obj, true).is_some())
 }
 
 /// Marks any preserved entry that was only rejected as a duplicate and is no longer shadowed by
@@ -646,8 +648,13 @@ enum Read<'a> {
 /// An entry this version can use, or `None` to keep it as it was: another kind, scope or
 /// fingerprint version, a key it doesn't know, or one it can't read.
 fn read_entry(entry: &Value) -> Option<Read<'_>> {
-    let object = entry.as_object()?;
-    if object.keys().any(|k| !matches!(k.as_str(), "kind" | "scope" | "reason" | "fp_version" | "fingerprints")) {
+    read_object(entry.as_object()?, false)
+}
+
+/// [`read_entry`] of an entry's object, with `ignored` taken as one of its keys when `ignored_ok`.
+fn read_object(object: &serde_json::Map<String, Value>, ignored_ok: bool) -> Option<Read<'_>> {
+    let known = |k: &str| matches!(k, "kind" | "scope" | "reason" | "fp_version" | "fingerprints") || (ignored_ok && k == "ignored");
+    if object.keys().any(|k| !known(k)) {
         return None;
     }
     let kind = Kind::from_id(object.get("kind")?.as_str()?)?;
@@ -807,6 +814,23 @@ mod tests {
         assert_eq!(reopened.unused().len(), 2);
         assert_eq!(reopened.unused()[0]["reason"], "layer second");
         assert_eq!(reopened.unused()[1]["reason"], "second");
+    }
+
+    /// The marker says nothing of an entry this version can't read: another kind or a newer
+    /// fingerprint version carrying it is still unread, and said.
+    #[test]
+    fn the_duplicate_marker_on_an_entry_it_cant_read_is_still_unread() {
+        let one = base64::engine::general_purpose::STANDARD.encode(1u128.to_be_bytes());
+        let saved = json!([
+            {"kind": "attribute-rule", "scope": "layer", "reason": "fine", "ignored": "duplicate"},
+            {"kind": "geometry-invalid", "scope": "feature", "reason": "fine", "fp_version": 2, "fingerprints": one, "ignored": "duplicate"},
+            {"kind": "geometry-invalid", "scope": "layer", "reason": "a sketch", "ignored": "duplicate"},
+        ]);
+        let read: Exclusions = serde_json::from_value(saved.clone()).unwrap();
+        assert_eq!(read.unused().len(), 3);
+        assert_eq!(read.unread(), 2, "only the readable one is a disarmed duplicate");
+        assert_eq!(read.layer_reason(Kind::GeometryInvalid), None, "never applied");
+        assert_eq!(serde_json::to_value(&read).unwrap(), saved);
     }
 
     #[test]
