@@ -3830,6 +3830,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.glow.is_some(), "layer-glow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
+        // Exclusions from Needs attention: an older reader would drop them on saving.
+        (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
         (scan_exif(layer), "scan-exif"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
@@ -3886,6 +3888,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
     let mut oriented = false;
+    let mut exclusions = false;
     let mut snap_modes = false;
     let mut classes_off = false;
     let mut fill_levels = false;
@@ -4018,6 +4021,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
+        exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         oriented |= map.layers.iter().any(scan_exif);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
@@ -4070,6 +4074,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
         (credit, "layer-credit"),
+        (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
         (oriented, "scan-exif"),
         (class_order, UNIQUE_KEEP_ORDER),

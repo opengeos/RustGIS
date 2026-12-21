@@ -2447,6 +2447,44 @@ mod tests {
         assert_eq!(sheet(&held.ctx), Sheet::None);
     }
 
+    /// Excluding asks for a reason typed in, which the sheet leaves for later: it offers no
+    /// Exclude, but lists what is excluded with Include, which takes it back.
+    #[test]
+    fn the_sheet_lists_exclusions_and_takes_them_back() {
+        let mut held = Held::new();
+        held.screen = Vec2::new(411.0, 1600.0);
+        needing_attention(&mut held.app);
+        let page = held.app.session.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid"})).unwrap();
+        let fingerprint = page["features"][0]["subject"]["fingerprint"].clone();
+        let p = json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "feature", "fingerprints": [fingerprint], "reason": "Surveyed"});
+        held.app.session.run("attention.exclude", &p).unwrap();
+        let badge = held.find("2 need attention").expect("the badge: one feature is still flagged");
+        held.touch(&[badge.center()]);
+        let words: Vec<String> = held.frame(Vec::new()).into_iter().map(|(text, _)| text).collect();
+        assert!(!words.iter().any(|w| w == "Exclude…"), "{words:?}");
+        // The check's and the open's toasts lie over the sheet's foot, where this is.
+        held.app.map.toasts.clear();
+        // It is at the sheet's foot: a finger scrolls it up first.
+        let row = held.find("Invalid geometry in Parcels.").expect("the row");
+        held.touch(&[row.center(), row.center() - Vec2::new(0.0, 200.0), row.center() - Vec2::new(0.0, 400.0)]);
+        let header = held.find("Show excluded (1)").expect("what is excluded");
+        held.touch(&[header.center()]);
+        // Scrolled up until Include, at the foot, is in reach.
+        let mut include = None;
+        for _ in 0..8 {
+            include = held.find("Include");
+            if include.is_some() {
+                break;
+            }
+            let at = held.find("Needs attention").expect("the sheet's heading").center() + Vec2::new(0.0, 300.0);
+            held.touch(&[at, at - Vec2::new(0.0, 150.0), at - Vec2::new(0.0, 300.0)]);
+        }
+        let shown: Vec<String> = held.frame(Vec::new()).into_iter().map(|(text, _)| text).collect();
+        let include = include.unwrap_or_else(|| panic!("Include, once shown: {shown:?}"));
+        held.touch(&[include.center()]);
+        assert!(held.app.session.map().layer_by_name("Parcels").unwrap().exclusions.is_empty());
+    }
+
     /// Draws a frame of the interface for a phone's window with `shown` up.
     fn frame(app: &mut RustGisApp, ctx: &egui::Context, shown: Sheet) {
         set_sheet(ctx, shown);

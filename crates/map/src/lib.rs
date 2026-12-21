@@ -11,6 +11,7 @@ pub mod curve;
 pub mod design;
 pub mod diagram;
 pub mod effects;
+pub mod exclusions;
 pub mod fills;
 pub mod generalize;
 pub mod geolibre;
@@ -384,6 +385,10 @@ pub struct Layer {
     /// replaces it. At most [`MAX_CREDIT`] characters (`layer.credit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credit: Option<String>,
+    /// What the user said is fine in it for Needs attention, with why ([`exclusions`]): shared by
+    /// the layer's copies, as the features are, until a command changes it.
+    #[serde(default, skip_serializing_if = "exclusions::Exclusions::is_empty")]
+    pub exclusions: exclusions::Exclusions,
     /// Process-local identity, preserved by snapshots but never stored in a project.
     #[serde(skip, default = "next_layer_instance")]
     instance_id: u64,
@@ -626,6 +631,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            exclusions: _,
             instance_id: _,
             replacement_rev: _,
             projected: _,
@@ -938,6 +944,7 @@ impl Layer {
             connection: String::new(),
             anonymous: false,
             credit: None,
+            exclusions: Default::default(),
             projected: Default::default(),
             projected_own: false,
             display: None,
@@ -6454,6 +6461,7 @@ impl Layer {
             connection: _,
             anonymous: _,
             credit: _,
+            exclusions: _,
             instance_id: _,
             projected: _,
             projected_own: _,
