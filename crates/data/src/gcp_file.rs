@@ -256,9 +256,14 @@ fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
 /// The separator of a table's lines: tab, semicolon, comma, else whitespace.
 fn separator_of(line: &str) -> Option<char> {
     const CANDIDATES: [char; 3] = ['\t', ';', ','];
-    let mut seen = Vec::new();
-    scan(line, &CANDIDATES, |ch, _| seen.push(ch));
-    CANDIDATES.into_iter().find(|c| seen.contains(c))
+    // A flag for each candidate: the separators found aren't kept, so a line of millions costs three bools.
+    let mut seen = [false; 3];
+    scan(line, &CANDIDATES, |ch, _| {
+        if let Some(i) = CANDIDATES.iter().position(|c| *c == ch) {
+            seen[i] = true;
+        }
+    });
+    CANDIDATES.into_iter().zip(seen).find(|(_, s)| *s).map(|(c, _)| c)
 }
 
 fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
@@ -1187,6 +1192,16 @@ mod tests {
         assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
         let l = read("sourceX,sourceY,mapX,mapY,residual\n1,2,3,4,0.5\n", None).unwrap();
         assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("residual") && n.text.contains("aren't read")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn the_separator_is_picked_the_same_for_a_line_of_millions() {
+        assert_eq!(separator_of(&",".repeat(1 << 20)), Some(','));
+        assert_eq!(separator_of("a,b;c\td"), Some('\t'));
+        assert_eq!(separator_of("a,b;c"), Some(';'));
+        assert_eq!(separator_of("a,b"), Some(','));
+        assert_eq!(separator_of("a b c"), None);
+        assert_eq!(separator_of("\"a,b\" c"), None, "a separator inside quotes is not one");
     }
 
     #[test]
