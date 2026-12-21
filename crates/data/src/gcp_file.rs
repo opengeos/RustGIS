@@ -147,8 +147,9 @@ fn too_many() -> String {
 /// A cell as an error says it: cut, so a file of one huge cell doesn't put it whole in every message.
 fn shown(cell: &str) -> String {
     // The cells keep a quoted cell's doubled quotes (they are slices of the line): shown, two are the one quote they stand for.
-    let cut: String = cell.replace("\"\"", "\"").chars().take(32).collect();
-    if cut.len() < cell.len() { format!("{cut}…") } else { cut }
+    let text = cell.replace("\"\"", "\"");
+    let cut: String = text.chars().take(32).collect();
+    if cut.chars().count() < text.chars().count() { format!("{cut}…") } else { cut }
 }
 
 fn number(cell: &str) -> Option<f64> {
@@ -1192,6 +1193,13 @@ mod tests {
         assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
         let l = read("sourceX,sourceY,mapX,mapY,residual\n1,2,3,4,0.5\n", None).unwrap();
         assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("residual") && n.text.contains("aren't read")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn a_shown_cell_is_cut_only_when_its_text_is_long() {
+        assert_eq!(shown("a\"\"b"), "a\"b", "two quotes are one, and that is no cut");
+        assert_eq!(shown(&"é".repeat(32)), "é".repeat(32));
+        assert_eq!(shown(&"é".repeat(33)), format!("{}…", "é".repeat(32)));
     }
 
     #[test]
