@@ -907,6 +907,55 @@ fn a_tiled_file_whose_in_place_read_fails_is_read_whole_after_its_project_shows(
     panic!("the in-place reader was never asked for the tiled file as its project opened");
 }
 
+/// A tiled file's read after its project shows that is cancelled stays unread when a later command
+/// repairs the project around what it adds (a layer file): it isn't read again, waited for, past
+/// the user's Cancel (CodeRabbit on #5226). Its in-place read fails here, so the whole read that
+/// follows is the one held and cancelled; the reader is set as in the test above.
+#[test]
+fn a_cancelled_tiled_read_is_not_read_again_by_a_layer_file_added_later() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = dir("tiled-cancel-then-add");
+    let tif = super::tiled_files::checkerboard(&dir.0);
+    let _held = super::tiled_files::HeldWhole::at(1_000_000);
+    let path = dir.0.join("project.rgis");
+    let mut saver = Session::new(Project::default());
+    saver.run("layer.addData", &json!({"path": tif})).unwrap();
+    saver.run("project.save", &json!({"path": path})).unwrap();
+    let own = dir.0.to_string_lossy().into_owned();
+    for _ in 0..100 {
+        let mut s = window();
+        let asked = Arc::new(AtomicBool::new(false));
+        let (seen, own) = (asked.clone(), own.clone());
+        rustgis_map::raster::set_in_place_reader(move |address, done| {
+            if address.contains(&own) {
+                seen.store(true, Ordering::Relaxed);
+                done(Err("the in-place reader failed".to_string()));
+            } else {
+                crate::render::rustgis_tiles::cog::raster::overview(address, done);
+            }
+        });
+        let release = open_held(&mut s, &path);
+        if !asked.load(Ordering::Relaxed) {
+            let _ = release.send(());
+            continue;
+        }
+        let id = s.map().layers[0].id;
+        raster(&s).cancel_overview();
+        release.send(()).unwrap();
+        frames_until_landed(&mut s);
+        assert!(raster(&s).tiled && raster(&s).error.is_some(), "{:?}", raster(&s).error);
+        let mut copy = s.map().layers[0].clone();
+        copy.name = "checks copy".into();
+        let file = String::from_utf8(crate::project::layer_file_bytes(&copy).unwrap()).unwrap();
+        s.run("layer.addLayerFile", &json!({"text": file})).unwrap();
+        let rl = s.map().layer(id).and_then(|l| l.raster.as_ref()).unwrap();
+        assert!(rl.data.is_none() && !rl.is_reading(), "the cancelled tiled read was read again by a layer file added later");
+        assert!(rl.error.as_deref().is_some_and(|e| e.contains("cancelled")), "{:?}", rl.error);
+        return;
+    }
+    panic!("the in-place reader was never asked for the tiled file as its project opened");
+}
+
 /// A project whose saved terrain block stands on `terrain.tif`, a DEM written again over Alaska
 /// since it was saved, so the block's box misses it entirely. Gives the project's path.
 fn saved_block_off_its_changed_dem(dir: &Dir) -> std::path::PathBuf {

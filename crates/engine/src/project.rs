@@ -3340,7 +3340,8 @@ pub(crate) fn read_in_place(m: &mut Map) {
 /// which wait for reads of their own. Nor one whose read off the window failed or was cancelled
 /// (#4383): Reload Data reads it again, not a later repair, waited for on the window.
 pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
-    let unread_off_window = rl.reads_off_window() && !rl.reads_in_place() && rl.error.is_some();
+    // A large tiled GeoTIFF's read off the window too (#4383), which keeps its flag for drawing.
+    let unread_off_window = rl.reads_off_window() && !rl.in_place && rl.error.is_some();
     rl.data.is_none()
         && !rl.is_reading()
         && !rl.in_place
