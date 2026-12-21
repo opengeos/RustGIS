@@ -7048,8 +7048,8 @@ mod tests {
                 h.run_steps(2);
                 h.get_by_label_contains(menu).click();
                 h.run_steps(3);
-                // Off the rows: the pointer fills the row it is on.
-                h.hover_at(pos2(2390.0, 890.0));
+                // The pointer fills the row it is on, so that one shows that the check sees a fill.
+                h.hover_at(h.get_by_label(other).rect().center());
                 h.run_steps(3);
                 let (on, off) = (h.get_by_label(current), h.get_by_label(other));
                 let (row, off_row) = (on.rect(), off.rect());
@@ -7059,9 +7059,10 @@ mod tests {
                         wrong.push(format!("{menu} ({theme}): {what}"));
                     }
                 };
-                let filled =
-                    shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == tokens.selection && r.rect.intersects(row)));
-                check(!filled, format!("\"{current}\" is filled"));
+                // Any fill counts: `shapes` starts after the menu's own frame.
+                let filled = |row| shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.intersects(row)));
+                check(!filled(row), format!("\"{current}\" is filled"));
+                check(filled(off_row), format!("\"{other}\", under the pointer, isn't filled"));
                 let label_x = shapes.iter().find_map(|s| match s {
                     egui::Shape::Text(t) if t.galley.text() == *current && row.contains(t.pos) => Some(t.pos.x),
                     _ => None,
