@@ -852,6 +852,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("slope-percent", command_uses_percent_slope),
     ("terrain-method", command_uses_terrain_method),
     ("layer-credit", command_sets_layer_credit),
+    (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
     ("layout-element-background", command_uses_element_background),
@@ -1100,6 +1101,18 @@ fn command_colours_light(id: &str, params: &Value) -> bool {
             ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(settings, k).is_ok_and(|c| c.is_some()))
         }),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_light)),
+        _ => false,
+    }
+}
+
+/// A saved `attention.exclude`, `attention.include`, `attention.exclusions`, or
+/// `attention.features` with `"excluded": true`: an older reader has no such command or ignores
+/// `"excluded"`, so tasks or scripts holding them require `attention-exclusions`.
+fn command_uses_attention_exclusions(id: &str, params: &Value) -> bool {
+    match id {
+        "attention.exclude" | "attention.include" | "attention.exclusions" => true,
+        "attention.features" => params.get("excluded").and_then(Value::as_bool) == Some(true),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_attention_exclusions)),
         _ => false,
     }
 }
@@ -6119,6 +6132,17 @@ mod tests {
             (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
             (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
             (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
+            // Needs attention exclusions: commands and `"excluded": true` on `attention.features`.
+            (
+                &["attention-exclusions"],
+                "attention.exclude",
+                json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer", "reason": "ok"}),
+            ),
+            (&["attention-exclusions"], "attention.include", json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer"})),
+            (&["attention-exclusions"], "attention.exclusions", json!({})),
+            (&["attention-exclusions"], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": true})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": false})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {

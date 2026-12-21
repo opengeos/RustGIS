@@ -55,6 +55,10 @@ pub(crate) struct Excluding {
     pub(crate) layer: u64,
     pub(crate) target: ExcludeTarget,
     pub(crate) reason: String,
+    /// The check generation and exclusions table the draft was opened against, so a new check
+    /// or exclusion change invalidates a stale draft instead of applying its reason to new findings.
+    generation: Option<u64>,
+    exclusions: Option<rustgis_engine::map::exclusions::TableKey>,
     /// The reason's field takes the keyboard when it first shows.
     focused: bool,
 }
@@ -69,8 +73,24 @@ pub(crate) enum ExcludeTarget {
 }
 
 impl Excluding {
+    #[cfg(test)]
     pub(crate) fn new(layer: u64, target: ExcludeTarget) -> Self {
-        Self { layer, target, reason: String::new(), focused: false }
+        Self { layer, target, reason: String::new(), generation: None, exclusions: None, focused: false }
+    }
+
+    fn for_row(row: &GeometryAttention, target: ExcludeTarget) -> Self {
+        Self {
+            layer: row.layer.instance_id(),
+            target,
+            reason: String::new(),
+            generation: Some(row.generation()),
+            exclusions: Some(row.layer.exclusions.table_key()),
+            focused: false,
+        }
+    }
+
+    fn matches(&self, row: &GeometryAttention) -> bool {
+        self.generation.is_none_or(|g| g == row.generation()) && self.exclusions.as_ref().is_none_or(|k| k.matches(&row.layer.exclusions))
     }
 }
 
@@ -82,8 +102,9 @@ struct ListedPage {
     /// The layer's rows as listed: any change to a row, its id or its geometry gives them another
     /// identity (saving to a database gives new features their ids without touching geometry).
     rows: std::sync::Weak<rustgis_engine::data::Table>,
-    /// The layer's exclusions as listed: the page leaves out those excluded then.
-    exclusions: rustgis_engine::map::exclusions::Exclusions,
+    /// Non-owning identity of the layer's exclusions as listed, so collapsed pages never retain
+    /// obsolete exclusion tables after Undo evicts them.
+    exclusions: rustgis_engine::map::exclusions::TableKey,
     page: attention::geometry::FeaturePage,
 }
 
@@ -501,7 +522,10 @@ fn excluded_groups(ui: &mut Ui, t: &Tokens, session: &Session, finger: Option<f3
             let text = |ui: &mut Ui| {
                 ui.add(egui::Label::new(RichText::new(name.as_str()).strong()).wrap());
                 ui.add(egui::Label::new(crate::i18n::shaped(group.reason)).wrap());
-                ui.add(egui::Label::new(RichText::new(format!("{what} · {flagged}")).color(t.text_dim)).wrap());
+                ui.add(
+                    egui::Label::new(RichText::new(fmt("{what} · {flagged}", &[("what", &what), ("flagged", &flagged)])).color(t.text_dim))
+                        .wrap(),
+                );
             };
             let mut include = |ui: &mut Ui| {
                 if let Some((_, mut params)) = group.include()
@@ -665,6 +689,9 @@ fn geometry_row(
     let guide = row.kind().doc_url();
     advice(ui, t, row.kind().spec().action, &guide, finger, open_url);
     let instance = row.layer.instance_id();
+    if state.excluding.as_ref().is_some_and(|e| e.layer == instance && !e.matches(row)) {
+        state.excluding = None;
+    }
     let asking = state.excluding.as_ref().filter(|e| e.layer == instance).map(|e| e.target);
     ui.horizontal_wrapped(|ui| {
         for action in row.actions() {
@@ -691,16 +718,25 @@ fn geometry_row(
                 .on_hover_text(tl!("Say these need no attention, with why"))
                 .clicked()
         {
-            state.excluding = Some(Excluding::new(instance, ExcludeTarget::Row));
+            state.excluding = Some(Excluding::for_row(row, ExcludeTarget::Row));
         }
     });
     if asking == Some(ExcludeTarget::Row) {
-        let these = if row.count() == 1 { tl!("Exclude this one").to_string() } else { fmt("Exclude these {count}", &[("count", &count)]) };
+        let limit = attention::exclusions::MAX_FINGERPRINTS;
+        let these = if row.count() == 1 {
+            tl!("Exclude this one").to_string()
+        } else if row.count() > limit {
+            fmt("Exclude up to {limit}", &[("limit", &thousands(limit))])
+        } else {
+            fmt("Exclude these {count}", &[("count", &count)])
+        };
         let go = [(these, ExcludeScope::Features), (tl!("Exclude the whole layer").to_string(), ExcludeScope::Layer)];
         if let Some((scope, reason)) = reason_form(ui, state, &go) {
             let params = match scope {
                 ExcludeScope::Features => {
-                    json!({"kind": row.kind().spec().id, "scope": "feature", "fingerprints": row.open_fingerprints(), "reason": reason})
+                    let mut fingerprints = row.open_fingerprints();
+                    fingerprints.truncate(limit);
+                    json!({"kind": row.kind().spec().id, "scope": "feature", "fingerprints": fingerprints, "reason": reason})
                 }
                 ExcludeScope::Layer => json!({"kind": row.kind().spec().id, "scope": "layer", "reason": reason}),
             };
@@ -717,11 +753,11 @@ fn geometry_row(
                 && listed.offset == offset
                 && listed.replacement == replacement
                 && listed.rows.ptr_eq(&rows)
-                && listed.exclusions.shares(&row.layer.exclusions)
+                && listed.exclusions.matches(&row.layer.exclusions)
         });
         if !fresh {
             let page = row.features(offset, GEOMETRY_PAGE, false);
-            let exclusions = row.layer.exclusions.clone();
+            let exclusions = row.layer.exclusions.table_key();
             state.geometry_pages.insert(instance, ListedPage { generation: row.generation(), offset, replacement, rows, exclusions, page });
         }
         // Taken out while it is drawn, as its buttons change the state it is kept in.
@@ -766,7 +802,7 @@ fn geometry_row(
                             .on_hover_text(tl!("Say this feature needs no attention, with why"))
                             .clicked()
                     {
-                        state.excluding = Some(Excluding::new(instance, target));
+                        state.excluding = Some(Excluding::for_row(row, target));
                     }
                 };
                 if narrow {

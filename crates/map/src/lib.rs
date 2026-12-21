@@ -578,6 +578,7 @@ impl Layer {
         if let Some(block) = self.dataset.crs_block.as_mut() {
             block.clear_unread();
         }
+        self.exclusions.clear_unread();
     }
 
     /// Whether saving this layer serializes a [`rustgis_data::raster::Crs`] for which `pred` holds

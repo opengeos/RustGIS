@@ -97,12 +97,26 @@ struct Table {
     layer: Vec<(Kind, u32)>,
     /// Entries this version can't use, as they were read.
     kept: Vec<Value>,
+    /// Whether `kept` holds entries from a read that haven't been reported yet.
+    unread: bool,
 }
 
 /// A layer's exclusions ([module docs](self)).
 #[derive(Clone, Debug, Default)]
 pub struct Exclusions {
     table: Arc<Table>,
+}
+
+/// A non-owning identity for an exclusions table: matches another table only while both share the
+/// same live allocation, without retaining an obsolete table after the layer and Undo drop it.
+#[derive(Clone, Debug, Default)]
+pub struct TableKey(std::sync::Weak<Table>);
+
+impl TableKey {
+    /// Whether `exclusions` still holds the same live table allocation.
+    pub fn matches(&self, exclusions: &Exclusions) -> bool {
+        self.0.upgrade().is_some_and(|live| Arc::ptr_eq(&live, &exclusions.table))
+    }
 }
 
 /// What a change did: how many exclusions it added, changed the reason of, or removed.
@@ -124,15 +138,20 @@ pub struct Group<'a> {
 }
 
 impl Exclusions {
-    /// Whether the two are the same table: a copy not changed since.
     /// What tells this table apart from others in memory, for counting a table its copies share
     /// once: the same for every copy until one changes.
     pub fn allocation(&self) -> usize {
         Arc::as_ptr(&self.table) as usize
     }
 
+    /// Whether the two are the same table: a copy not changed since.
     pub fn shares(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.table, &other.table)
+    }
+
+    /// A non-owning identity for derived caches so obsolete tables are not kept alive.
+    pub fn table_key(&self) -> TableKey {
+        TableKey(Arc::downgrade(&self.table))
     }
 
     /// Nothing excluded and nothing kept: not saved.
@@ -144,10 +163,12 @@ impl Exclusions {
     pub fn held_bytes(&self) -> usize {
         let t = &*self.table;
         std::mem::size_of::<Table>()
-            + t.features.capacity() * std::mem::size_of::<Excluded>()
-            + t.layer.capacity() * std::mem::size_of::<(Kind, u32)>()
-            + t.reasons.iter().map(|r| r.capacity() + std::mem::size_of::<String>()).sum::<usize>()
-            + t.kept.len() * std::mem::size_of::<Value>()
+            .saturating_add(t.features.capacity().saturating_mul(std::mem::size_of::<Excluded>()))
+            .saturating_add(t.layer.capacity().saturating_mul(std::mem::size_of::<(Kind, u32)>()))
+            .saturating_add(t.reasons.capacity().saturating_mul(std::mem::size_of::<String>()))
+            .saturating_add(t.reasons.iter().fold(0usize, |acc, r| acc.saturating_add(r.capacity())))
+            .saturating_add(t.kept.capacity().saturating_mul(std::mem::size_of::<Value>()))
+            .saturating_add(t.kept.iter().fold(0usize, |acc, v| acc.saturating_add(value_bytes(v))))
     }
 
     /// The reason a feature with `fingerprint` is excluded from `kind`, if it is (by itself; see
@@ -236,6 +257,19 @@ impl Exclusions {
     /// as they were, saved again unchanged and never matched.
     pub fn unused(&self) -> &[Value] {
         &self.table.kept
+    }
+
+    /// How many unusable entries came from a read and haven't been reported yet
+    /// ([`Exclusions::clear_unread`]).
+    pub fn unread(&self) -> usize {
+        if self.table.unread { self.table.kept.len() } else { 0 }
+    }
+
+    /// Marks the unread unusable entries reported while keeping them for saving.
+    pub fn clear_unread(&mut self) {
+        if self.table.unread {
+            Arc::make_mut(&mut self.table).unread = false;
+        }
     }
 
     /// Excludes the features with `fingerprints` from `kind` for `reason` (trimmed, not empty, at
@@ -330,6 +364,9 @@ impl Exclusions {
             t.features.retain(|e| !goes(e));
             t.features.shrink_to_fit();
             compact(t);
+            if !t.kept.is_empty() {
+                disarm_unshadowed_duplicates(t);
+            }
         }
         Changed { removed, ..Changed::default() }
     }
@@ -342,7 +379,70 @@ impl Exclusions {
         let t = Arc::make_mut(&mut self.table);
         t.layer.retain(|(k, _)| *k != kind);
         compact(t);
+        if !t.kept.is_empty() {
+            disarm_unshadowed_duplicates(t);
+        }
         Changed { removed: 1, ..Changed::default() }
+    }
+}
+
+/// Heap storage owned by a preserved JSON value, counted iteratively so deep nesting never
+/// overflows the stack.
+fn value_bytes(root: &Value) -> usize {
+    let mut total = 0usize;
+    let mut stack = vec![root];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            Value::String(s) => total = total.saturating_add(s.capacity()),
+            Value::Array(items) => {
+                total = total.saturating_add(items.capacity().saturating_mul(std::mem::size_of::<Value>()));
+                stack.extend(items);
+            }
+            Value::Object(map) => {
+                for (k, val) in map {
+                    total = total
+                        .saturating_add(k.capacity())
+                        .saturating_add(std::mem::size_of::<String>())
+                        .saturating_add(std::mem::size_of::<Value>());
+                    stack.push(val);
+                }
+            }
+        }
+    }
+    total
+}
+
+/// Marks any preserved entry that was only rejected as a duplicate and is no longer shadowed by
+/// active exclusions, so saving after an Include never reactivates it on reopen. Original fields
+/// stay intact; entries from newer versions or with unknown keys (`read_entry` is `None`) are
+/// untouched.
+fn disarm_unshadowed_duplicates(t: &mut Table) {
+    for entry in &mut t.kept {
+        let unshadowed = match read_entry(entry) {
+            Some(Read::Layer(kind, _)) => !t.layer.iter().any(|(k, _)| *k == kind),
+            Some(Read::Features(kind, _, bytes)) => {
+                let mut read: Vec<(u64, u64)> = bytes
+                    .as_chunks::<16>()
+                    .0
+                    .iter()
+                    .map(|digest| {
+                        let (hi, lo) = digest.split_at(8);
+                        let half = |b: &[u8]| <[u8; 8]>::try_from(b).map_or(0, u64::from_be_bytes);
+                        (half(hi), half(lo))
+                    })
+                    .collect();
+                read.sort_unstable();
+                let before = read.len();
+                read.dedup();
+                read.len() == before
+                    && !read.iter().any(|&(hi, lo)| t.features.binary_search_by_key(&(kind, hi, lo), Excluded::key).is_ok())
+            }
+            None => false,
+        };
+        if unshadowed && let Some(obj) = entry.as_object_mut() {
+            obj.insert("ignored".to_string(), Value::String("duplicate".to_string()));
+        }
     }
 }
 
@@ -526,6 +626,7 @@ impl<'de> Deserialize<'de> for Exclusions {
         }
         features.sort_unstable_by_key(Excluded::key);
         t.features = features;
+        t.unread = !t.kept.is_empty();
         compact(&mut t);
         Ok(Self { table: Arc::new(t) })
     }
@@ -670,7 +771,75 @@ mod tests {
         ]);
         let read: Exclusions = serde_json::from_value(saved.clone()).unwrap();
         assert_eq!(read.unused().len(), 1);
+        assert_eq!(read.unread(), 1);
         assert_eq!(read.reason(Kind::GeometryInvalid, fp(1)), Some("first"));
         assert_eq!(serde_json::to_value(&read).unwrap(), saved);
+    }
+
+    #[test]
+    fn rejected_duplicates_stay_inactive_after_include_save_and_reopen() {
+        let one = base64::engine::general_purpose::STANDARD.encode(1u128.to_be_bytes());
+        let saved = json!([
+            {"kind": "geometry-invalid", "scope": "layer", "reason": "layer first"},
+            {"kind": "geometry-invalid", "scope": "layer", "reason": "layer second"},
+            {"kind": "geometry-invalid", "scope": "feature", "reason": "first", "fp_version": 1, "fingerprints": one},
+            {"kind": "geometry-invalid", "scope": "feature", "reason": "second", "fp_version": 1, "fingerprints": one},
+        ]);
+        let mut read: Exclusions = serde_json::from_value(saved).unwrap();
+        assert_eq!(read.layer_reason(Kind::GeometryInvalid), Some("layer first"));
+        assert_eq!(read.reason(Kind::GeometryInvalid, fp(1)), Some("first"));
+        assert_eq!(read.unused().len(), 2);
+
+        assert_eq!(read.include_layer(Kind::GeometryInvalid).removed, 1);
+        assert_eq!(read.include_features(Kind::GeometryInvalid, Some(&[fp(1)]), None).removed, 1);
+
+        let resaved = serde_json::to_value(&read).unwrap();
+        let reopened: Exclusions = serde_json::from_value(resaved).unwrap();
+        assert_eq!(reopened.layer_reason(Kind::GeometryInvalid), None);
+        assert_eq!(reopened.reason(Kind::GeometryInvalid, fp(1)), None);
+        assert_eq!(reopened.unused().len(), 2);
+        assert_eq!(reopened.unused()[0]["reason"], "layer second");
+        assert_eq!(reopened.unused()[1]["reason"], "second");
+    }
+
+    #[test]
+    fn table_key_tracks_identity_without_retaining_dropped_tables() {
+        let mut ex = Exclusions::default();
+        ex.exclude_features(Kind::GeometryInvalid, &[fp(1)], "fine").unwrap();
+        let key = ex.table_key();
+        assert!(key.matches(&ex));
+        // Mutating while a weak TableKey exists detaches via Arc::make_mut and drops the old table.
+        ex.exclude_features(Kind::GeometryInvalid, &[fp(2)], "fine").unwrap();
+        assert!(!key.matches(&ex));
+        assert_eq!(key.0.strong_count(), 0);
+        let copy = ex.clone();
+        let key_copy = copy.table_key();
+        assert!(key_copy.matches(&ex));
+        ex.exclude_features(Kind::GeometryInvalid, &[fp(3)], "fine").unwrap();
+        assert!(!key_copy.matches(&ex));
+        assert!(key_copy.matches(&copy));
+        drop(copy);
+        assert_eq!(key_copy.0.strong_count(), 0);
+    }
+
+    #[test]
+    fn held_bytes_counts_preserved_json_payloads() {
+        let big = "A".repeat(64 * 1024);
+        let newer = json!([
+            {"kind": "geometry-invalid", "scope": "feature", "reason": "fine", "fp_version": 2, "fingerprints": big},
+        ]);
+        let read: Exclusions = serde_json::from_value(newer).unwrap();
+        assert!(read.held_bytes() >= 64 * 1024, "held_bytes should account for preserved JSON strings: {}", read.held_bytes());
+    }
+
+    #[test]
+    fn clear_unread_stops_repeat_reporting_while_keeping_unused() {
+        let newer = json!([{"kind": "attribute-rule", "scope": "layer", "reason": "fine"}]);
+        let mut read: Exclusions = serde_json::from_value(newer.clone()).unwrap();
+        assert_eq!(read.unread(), 1);
+        read.clear_unread();
+        assert_eq!(read.unread(), 0);
+        assert_eq!(read.unused().len(), 1);
+        assert_eq!(serde_json::to_value(&read).unwrap(), newer);
     }
 }

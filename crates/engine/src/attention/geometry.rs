@@ -13,7 +13,7 @@ use crate::{Project, Session};
 use rustgis_analysis::findings::{self, Flagged, GeometryFindings, LayerStamp, PROBLEMS, Scope};
 use rustgis_data::error::ErrorCode;
 use rustgis_data::subject::{Fingerprint, Subject};
-use rustgis_map::exclusions::{Exclusions, Kind as Excludable};
+use rustgis_map::exclusions::{Exclusions, Kind as Excludable, TableKey};
 use rustgis_map::graphics::count as thousands;
 use rustgis_map::{Layer, Map};
 use serde_json::{Value, json};
@@ -58,9 +58,10 @@ struct Held {
 }
 
 /// The problem counts of the features an exclusions table leaves, and how many it excludes. It
-/// shares the table with the layer rather than copying it.
+/// holds a weak table identity rather than owning a strong clone, so obsolete tables are freed
+/// as soon as the layer and Undo drop them.
 struct Left {
-    exclusions: Exclusions,
+    exclusions: TableKey,
     counts: [u32; PROBLEMS.len()],
     excluded: usize,
 }
@@ -72,7 +73,7 @@ impl Held {
     fn left(&self, exclusions: &Exclusions, kind: Excludable) -> ([u32; PROBLEMS.len()], usize) {
         if let Ok(memo) = self.left.lock()
             && let Some(left) = memo.as_ref()
-            && left.exclusions.shares(exclusions)
+            && left.exclusions.matches(exclusions)
         {
             return (left.counts, left.excluded);
         }
@@ -90,7 +91,7 @@ impl Held {
             }
         }
         if let Ok(mut memo) = self.left.lock() {
-            *memo = Some(Left { exclusions: exclusions.clone(), counts, excluded });
+            *memo = Some(Left { exclusions: exclusions.table_key(), counts, excluded });
         }
         (counts, excluded)
     }
@@ -672,8 +673,8 @@ impl<'a> GeometryAttention<'a> {
                     .map(|action| json!({"cmd": action.command(), "params": action.params()}))
                     .collect();
                 let reason = self.exclusion(&feature.flagged);
-                if let Some(include) = reason.and_then(|_| self.include_action(&feature.flagged)) {
-                    actions.push(include);
+                if reason.is_some() {
+                    actions.extend(self.include_actions(&feature.flagged));
                 }
                 json!({
                     "subject": Subject::Feature { layer: self.layer.id, fingerprint: feature.flagged.fingerprint },
@@ -700,18 +701,25 @@ impl<'a> GeometryAttention<'a> {
         })
     }
 
-    /// The command that takes back a listed feature's exclusion: by its fingerprint, or the whole
-    /// layer's when that is what excludes it. None while its map can't be told from another.
-    fn include_action(&self, flagged: &Flagged) -> Option<Value> {
+    /// The commands that take back a listed feature's exclusions: the whole layer's when the layer
+    /// is excluded, and the feature's own by fingerprint when it also has one (so clearing the
+    /// layer doesn't leave the feature's own exclusion unreachable). None while its map can't be
+    /// told from another.
+    fn include_actions(&self, flagged: &Flagged) -> Vec<Value> {
         if self.map_name_taken {
-            return None;
+            return Vec::new();
         }
-        let params = if self.layer_reason.is_some() {
-            json!({"layer": self.layer.id, "kind": KIND_ID, "scope": "layer"})
-        } else {
-            json!({"layer": self.layer.id, "kind": KIND_ID, "scope": "feature", "fingerprints": [flagged.fingerprint]})
-        };
-        Some(json!({"cmd": "attention.include", "params": params}))
+        let mut out = Vec::new();
+        if self.layer_reason.is_some() {
+            out.push(json!({"cmd": "attention.include", "params": {"layer": self.layer.id, "kind": KIND_ID, "scope": "layer"}}));
+        }
+        if self.layer.exclusions.reason(Excludable::GeometryInvalid, flagged.fingerprint).is_some() {
+            out.push(json!({
+                "cmd": "attention.include",
+                "params": {"layer": self.layer.id, "kind": KIND_ID, "scope": "feature", "fingerprints": [flagged.fingerprint]}
+            }));
+        }
+        out
     }
 }
 

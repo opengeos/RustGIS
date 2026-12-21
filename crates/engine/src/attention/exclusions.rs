@@ -84,9 +84,10 @@ fn vector_layer(s: &Session, p: &Value) -> Result<u32, String> {
 /// `attention.exclude`: excludes features of a layer by their fingerprints, or the whole layer,
 /// from a kind, with a reason. One Undo step. Fingerprints the latest check didn't flag are kept
 /// too (an earlier check, or one to come, may), and the result says how many matched.
-/// Runs on the window's thread: its work is a sort of the fingerprints given (at most
-/// [`MAX_FINGERPRINTS`]) and of the layer's exclusions, and a lookup per flagged feature; no
-/// feature is read.
+/// Runs on the window's thread: it mutates the live layer's exclusion table in place as one atomic
+/// Undo step (no background command registry handles layer-metadata edits) and reads no feature
+/// geometries, attributes, or files. Its work is bounded by [`MAX_FINGERPRINTS`] (parsing, sorting,
+/// and merging the fingerprints given, plus a lookup per flagged feature).
 pub(crate) fn exclude(s: &mut Session, p: &Value) -> CmdResult {
     let kind = kind(p)?;
     let scope = scope(p)?;
@@ -140,7 +141,9 @@ pub(crate) fn exclude(s: &mut Session, p: &Value) -> CmdResult {
 
 /// `attention.include`: takes back exclusions: features by their fingerprints or reason, or the
 /// whole layer's. One Undo step. Refused when it would take back none.
-/// Runs on the window's thread: its work is a pass over the layer's exclusions.
+/// Runs on the window's thread: it mutates the live layer's exclusion table in place as one atomic
+/// Undo step (no background command registry handles layer-metadata edits), reads no features or
+/// files, and takes one pass over the layer's exclusions.
 pub(crate) fn include(s: &mut Session, p: &Value) -> CmdResult {
     let kind = kind(p)?;
     let scope = scope(p)?;
@@ -287,28 +290,32 @@ pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     Ok(Value::Array(rows))
 }
 
-/// What reading a project's layers says of their exclusions: entries kept but not used (from a
-/// newer RustGIS, or damaged), once, with a count and the first few layers.
-pub(crate) fn read_notices<'a>(layers: impl Iterator<Item = &'a Layer>) -> Vec<String> {
+/// What reading a project's, map's, layer's, or group's layers says of their exclusions: entries
+/// kept but not used (from a newer RustGIS, or damaged), once (until [`Layer::clear_read_counts`]),
+/// with a `dropped.exclusion` loss code, count, and the first few layers.
+pub(crate) fn read_notices<'a>(
+    layers: impl IntoIterator<Item = &'a Layer>,
+) -> Option<(rustgis_data::loss::LossCode, crate::notice_text::NoticeText)> {
     let (mut n, mut names) = (0usize, Vec::new());
     for layer in layers {
-        let unused = layer.exclusions.unused().len();
+        let unused = layer.exclusions.unread();
         if unused > 0 {
             n += unused;
             names.push(layer.name.as_str());
         }
     }
     if n == 0 {
-        return Vec::new();
+        return None;
     }
     let mut layers = names.iter().take(3).copied().collect::<Vec<_>>().join(", ");
     if names.len() > 3 {
         layers.push_str(&format!(" and {} more", names.len() - 3));
     }
     let exclusions = if n == 1 { "1 exclusion".to_string() } else { format!("{n} exclusions") };
-    vec![format!(
+    let text = format!(
         "{exclusions} from Needs attention this version can't use (from a newer RustGIS, or damaged): not applied, and kept unchanged when the project is saved: {layers}"
-    )]
+    );
+    Some((rustgis_data::loss::LossCode::DroppedExclusion, text.into()))
 }
 
 #[cfg(test)]
@@ -549,9 +556,12 @@ mod tests {
         list.extend(newer.as_array().unwrap().iter().cloned());
         let mut s = Session::new(Project::default());
         s.run("project.openText", &json!({"text": saved.to_string()})).unwrap();
-        let said: Vec<_> = s.notices.iter().filter(|n| n.text.contains("can't use")).collect();
+        let said: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedExclusion)).collect();
         assert_eq!(said.len(), 1, "{:?}", s.notices);
         assert!(said[0].text.starts_with("2 exclusions from Needs attention this version can't use"), "{}", said[0].text);
+        // Taking read notices a second time (as recovery does) doesn't repeat the notice,
+        // while unused entries stay intact for saving.
+        assert!(s.project.take_read_notices(&[crate::project::ReadPart::Maps]).is_empty());
         let listed = s.run("attention.exclusions", &Value::Null).unwrap();
         assert_eq!(listed.as_array().unwrap().iter().filter(|g| g["status"] == "unused").count(), 2);
         // Saved again unchanged.
@@ -559,6 +569,87 @@ mod tests {
         assert_eq!(parcels(&mut again)["exclusions"], parcels(&mut saved)["exclusions"]);
         // Only the usable one is applied, so the layer's row is still not checked with one excluded.
         assert_eq!(rows(&mut s)[0]["excluded"], 1);
+        // Clean exclusions emit no loss notice.
+        let mut clean = checked(2);
+        let all = fingerprints(&mut clean, false);
+        exclude(&mut clean, &all[..1], "surveyed");
+        let clean_text = serde_json::to_string(&clean.project).unwrap();
+        let mut reopened = Session::new(Project::default());
+        reopened.run("project.openText", &json!({"text": clean_text})).unwrap();
+        assert!(!reopened.notices.iter().any(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedExclusion)));
+    }
+
+    /// A feature excluded both by itself and by the whole layer offers both Include actions so
+    /// taking back the layer's exclusion doesn't leave the feature's own unreachable.
+    #[test]
+    fn feature_excluded_by_both_layer_and_itself_offers_both_include_actions() {
+        let mut s = checked(2);
+        let all = fingerprints(&mut s, false);
+        exclude(&mut s, &all[..1], "feature reason");
+        s.run("attention.exclude", &json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer", "reason": "layer reason"}))
+            .unwrap();
+        let page = s.run("attention.features", &json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": true})).unwrap();
+        let actions = page["features"][0]["actions"].as_array().unwrap();
+        let includes: Vec<_> = actions.iter().filter(|a| a["cmd"] == "attention.include").cloned().collect();
+        assert_eq!(includes.len(), 2, "{actions:?}");
+        assert_eq!(includes[0]["params"]["scope"], "layer");
+        assert_eq!(includes[1]["params"]["scope"], "feature");
+        assert_eq!(includes[1]["params"]["fingerprints"], json!([all[0]]));
+        // Taking back the layer leaves the feature still excluded by its own reason; taking back
+        // the feature action then brings it back into the open list.
+        s.run("attention.include", &includes[0]["params"]).unwrap();
+        assert_eq!(rows(&mut s)[0]["count"], 1);
+        s.run("attention.include", &includes[1]["params"]).unwrap();
+        assert_eq!(rows(&mut s)[0]["count"], 2);
+    }
+
+    /// Twin read routes (layer file, map file, and group file) report unusable exclusions with
+    /// `dropped.exclusion` rather than staying silent, and keep clean imports silent.
+    #[test]
+    fn layer_map_and_group_files_report_unusable_exclusions() {
+        let dir = std::env::temp_dir().join(format!("rustgis-excl-routes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let newer = json!({"kind": "geometry-invalid", "scope": "feature", "reason": "newer", "fp_version": 2, "fingerprints": "AAAAAAAAAAAAAAAAAAAAAA=="});
+        let has_loss = |s: &Session, mark: u64| {
+            s.notices_since(mark).iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedExclusion)).count()
+        };
+
+        // 1. Layer file (`layer.addLayerFile`).
+        let mut s = checked(1);
+        let lyr_path = dir.join("parcels.rgislyr");
+        s.run("layer.save", &json!({"layer": "Parcels", "path": lyr_path.to_str().unwrap()})).unwrap();
+        let mut lyr_json: Value = serde_json::from_str(&std::fs::read_to_string(&lyr_path).unwrap()).unwrap();
+        lyr_json["exclusions"] = json!([newer]);
+        std::fs::write(&lyr_path, serde_json::to_string(&lyr_json).unwrap()).unwrap();
+        let mark = s.notice_mark();
+        s.run("layer.addLayerFile", &json!({"path": lyr_path.to_str().unwrap()})).unwrap();
+        assert_eq!(has_loss(&s, mark), 1, "layer file should emit dropped.exclusion");
+
+        // 2. Group file (`layer.addLayerFile` with a group).
+        let mut s = checked(1);
+        s.run("group.add", &json!({"name": "G", "layers": ["Parcels"]})).unwrap();
+        let grp_path = dir.join("group.rgislyr");
+        s.run("layer.save", &json!({"group": "G", "path": grp_path.to_str().unwrap()})).unwrap();
+        let mut grp_json: Value = serde_json::from_str(&std::fs::read_to_string(&grp_path).unwrap()).unwrap();
+        grp_json["layers"][0]["exclusions"] = json!([newer]);
+        std::fs::write(&grp_path, serde_json::to_string(&grp_json).unwrap()).unwrap();
+        let mark = s.notice_mark();
+        s.run("layer.addLayerFile", &json!({"path": grp_path.to_str().unwrap()})).unwrap();
+        assert_eq!(has_loss(&s, mark), 1, "group file should emit dropped.exclusion");
+
+        // 3. Map file (`map.import`).
+        let mut s = checked(1);
+        let map_path = dir.join("map.rgismap");
+        s.run("map.save", &json!({"path": map_path.to_str().unwrap()})).unwrap();
+        let mut map_json: Value = serde_json::from_str(&std::fs::read_to_string(&map_path).unwrap()).unwrap();
+        map_json["layers"][0]["exclusions"] = json!([newer]);
+        std::fs::write(&map_path, serde_json::to_string(&map_json).unwrap()).unwrap();
+        let mark = s.notice_mark();
+        s.run("map.import", &json!({"path": map_path.to_str().unwrap()})).unwrap();
+        assert_eq!(has_loss(&s, mark), 1, "map file should emit dropped.exclusion");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The schema fixture opens with its exclusions: two features excluded, and one group of a

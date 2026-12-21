@@ -1882,7 +1882,9 @@ impl Project {
             if let Some((code, text)) = crate::vertical_unread_notice(layers.clone().map(|l| (l.name.as_str(), &l.dataset))) {
                 notices.push(ReadNotice::loss(code, text));
             }
-            notices.extend(crate::attention::exclusions::read_notices(layers).into_iter().map(ReadNotice::from));
+            if let Some((code, text)) = crate::attention::exclusions::read_notices(layers) {
+                notices.push(ReadNotice::loss(code, text));
+            }
             // Said once.
             let layers =
                 self.maps.iter_mut().chain(self.offline_areas.iter_mut().map(|a| &mut a.data)).flat_map(|map| map.layers.iter_mut());
