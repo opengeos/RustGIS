@@ -11064,13 +11064,15 @@ mod clip_read_tests {
     }
 
     /// What the run checks in a layer's rows before and after a tool is checked in the pieces Clip
-    /// reads too: a latitude past 90° is refused, and a ring around a pole is said, in the words
-    /// for the layer read whole.
+    /// reads too: a latitude past 90° is refused, a ring around a pole with no side to read (one
+    /// along 0.3° N) is said, in the words for the layer read whole, and one that is read (along
+    /// 80° N, #1354) is read alike, saying nothing.
     #[test]
     fn clip_in_pieces_checks_the_rows_a_run_checks() {
         let line = |c: &[(f64, f64)]| c.iter().map(|&(x, y)| Coord::new(x, y)).collect::<Vec<_>>();
         let mut mask = Dataset::new("Mask", GeometryType::Polygon, vec![]);
         mask.push(Some(Geometry::Polygon(vec![vec![line(&[(0.0, 75.0), (20.0, 75.0), (20.0, 85.0), (0.0, 85.0), (0.0, 75.0)])]])), vec![]);
+        mask.push(Some(Geometry::Polygon(vec![vec![line(&[(0.0, -5.0), (20.0, -5.0), (20.0, 5.0), (0.0, 5.0), (0.0, -5.0)])]])), vec![]);
         let mut past = Dataset::new("Roads", GeometryType::Polyline, vec![]);
         past.push_next(Some(Geometry::Line(vec![line(&[(0.5, 79.5), (0.5, 80.5)])])), vec![]);
         past.push_next(Some(Geometry::Line(vec![line(&[(0.5, 79.5), (0.5, 90.25)])])), vec![]);
@@ -11079,13 +11081,20 @@ mod clip_read_tests {
             Some(Geometry::Polygon(vec![vec![line(&[(1.0, 79.0), (2.0, 79.0), (2.0, 80.0), (1.0, 80.0), (1.0, 79.0)])]])),
             vec![],
         );
+        let mut read = around.clone();
         around.push_next(
+            Some(Geometry::Polygon(vec![vec![line(&[(0.0, 0.3), (90.0, 0.3), (180.0, 0.3), (-90.0, 0.3), (0.0, 0.3)])]])),
+            vec![],
+        );
+        read.push_next(
             Some(Geometry::Polygon(vec![vec![line(&[(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)])]])),
             vec![],
         );
-        for (roads, refused, said) in
-            [(past, true, "1 feature(s) with a latitude past ±90°"), (around, false, "'Roads': 1 ring in 1 feature goes around a pole")]
-        {
+        for (roads, refused, said) in [
+            (past, true, Some("1 feature(s) with a latitude past ±90°")),
+            (around, false, Some("'Roads': 1 ring in 1 feature goes around a pole")),
+            (read, false, None),
+        ] {
             let bytes = source::parquet::write_in(&roads, roads.coord_crs()).unwrap();
             let mut pieced = session(mask.clone(), source::open_bytes("roads.parquet", bytes, None).unwrap());
             let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "clip");
@@ -11101,7 +11110,11 @@ mod clip_read_tests {
             let (a, b) = (run(&mut pieced), run(&mut whole));
             assert_eq!(a, b);
             assert_eq!(a.0.is_some(), refused, "{a:?}");
-            assert!(a.0.iter().chain(a.1.iter().map(|(text, _)| text)).any(|text| text.contains(said)), "{a:?}");
+            let mut texts = a.0.iter().chain(a.1.iter().map(|(text, _)| text));
+            match said {
+                Some(said) => assert!(texts.any(|text| text.contains(said)), "{a:?}"),
+                None => assert!(!texts.any(|text| text.contains("around a pole")), "{a:?}"),
+            }
         }
     }
 

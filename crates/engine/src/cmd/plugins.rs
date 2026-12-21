@@ -678,6 +678,7 @@ impl<'a> Bridge<'a> {
             held_in: if own { l.dataset.coord_crs() } else { rustgis_data::raster::Crs::LonLat },
             crs_block: None,
             shown_in: None,
+            polygon_on_left: l.dataset.polygon_on_left,
         };
         let mut member = None;
         if let Some(crs) = target {

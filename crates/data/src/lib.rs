@@ -84,7 +84,7 @@ pub mod zip;
 pub mod zip_range;
 
 pub use date::{Date, DateTime};
-pub use geometry::{Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
+pub use geometry::{AMBIGUOUS_WHY, Geometry, GeometryType, Measure, VertexId, ambiguous_area_message, pole_loop_count, pole_loop_message};
 pub use row_access::{RowRef, RowsIter, SavedValues, Values};
 pub use rustgis_geom::{Coord, Extent};
 pub use value::{Field, FieldType, Value, ValueRef};
@@ -936,6 +936,14 @@ pub struct Dataset {
     /// on no such map.
     #[serde(skip)]
     pub shown_in: Option<raster::Crs>,
+    /// The source says each polygon lies on the left of its rings as they run (GeoParquet's
+    /// `orientation: counterclockwise`, SQL Server's `geography` left-hand rule): a ring that loops
+    /// around a pole without being cut at ±180° encloses the side on its left, a hole the side on
+    /// its right, where otherwise the smaller side is inside ([`rustgis_geom::LoopSide`], #1354).
+    /// The rings themselves are kept as read. Saved as `polygon_on_left` when set, which requires
+    /// `polygon-on-left`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub polygon_on_left: bool,
 }
 
 /// What a dataset saved without a system of its own holds its coordinates in
@@ -964,6 +972,7 @@ impl Dataset {
             held_in,
             crs_block: _,
             shown_in: _,
+            polygon_on_left: _,
         } = self;
         crs.is_some_and(pred) || (!*windowed && pred(*held_in))
     }
@@ -1224,7 +1233,7 @@ impl Serialize for Dataset {
     /// Saves CRS recovery and dropped Z/M state with the dataset, but omits disposable streamed rows.
     fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
-        let mut st = s.serialize_struct("Dataset", 11)?;
+        let mut st = s.serialize_struct("Dataset", 12)?;
         st.serialize_field("name", &self.name)?;
         st.serialize_field("geometry_type", &self.geometry_type)?;
         st.serialize_field("fields", &self.fields)?;
@@ -1266,6 +1275,12 @@ impl Serialize for Dataset {
             // A window onto a source keeps it too: no reader gives it again.
             Some(block) => st.serialize_field("crs_block", block)?,
             None => st.skip_field("crs_block")?,
+        }
+        // Kept for a window onto a source too: it says how its rings are read, wherever they are.
+        if self.polygon_on_left {
+            st.serialize_field("polygon_on_left", &true)?;
+        } else {
+            st.skip_field("polygon_on_left")?;
         }
         st.end()
     }
@@ -1810,6 +1825,7 @@ impl Dataset {
             held_in: raster::Crs::LonLat,
             crs_block: None,
             shown_in: None,
+            polygon_on_left: false,
         }
     }
 
@@ -1979,7 +1995,7 @@ impl Dataset {
         if self.coord_crs() == raster::Crs::Engineering {
             return Ok(g.planar_measure(m));
         }
-        Ok(Self::geometry_to_lonlat_by(&self.lonlat_conversion()?, g)?.wgs84_measure(m))
+        Ok(Self::geometry_to_lonlat_by(&self.lonlat_conversion()?, g)?.wgs84_measure_sided(m, self.polygon_on_left))
     }
 
     /// [`ambiguous_area_message`] for these of its geometries, read in longitude/latitude, where a

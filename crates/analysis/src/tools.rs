@@ -10049,11 +10049,30 @@ fn lonlat_line(coords: &[Coord]) -> geo::LineString<f64> {
 /// lon/lat polygon geometry on the WGS 84 ellipsoid, as Calculate Geometry Attributes gives them;
 /// zero for any other geometry.
 fn ground_area_perimeter(g: &Geometry) -> (f64, f64) {
+    ground_area_perimeter_sided(g, false)
+}
+
+/// [`ground_area_perimeter`] of a geometry whose source says each polygon lies on the left of its
+/// rings ([`Dataset::polygon_on_left`]): a ring that loops around a pole encloses the side on its
+/// left, a hole the side on its right ([`rustgis_geom::LoopSide`]). A ring that loops around a pole
+/// is measured as [`rustgis_geom::wgs84_ring_perimeter_area_sided_m2`] reads it either way (#1354).
+fn ground_area_perimeter_sided(g: &Geometry, polygon_on_left: bool) -> (f64, f64) {
     use geo::{BoundingRect, GeodesicArea};
     let (mut a, mut per) = (0.0, 0.0);
     let Geometry::Polygon(polys) = g else { return (a, per) };
     for rings in polys {
         for (i, r) in rings.iter().enumerate() {
+            if rustgis_geom::ring_pole_turns(r) != 0 {
+                let side = match (polygon_on_left, i) {
+                    (false, _) => rustgis_geom::LoopSide::Smaller,
+                    (true, 0) => rustgis_geom::LoopSide::Left,
+                    (true, _) => rustgis_geom::LoopSide::Right,
+                };
+                let (rp, ra) = rustgis_geom::wgs84_ring_perimeter_area_sided_m2(r, side);
+                a += if i == 0 { ra } else { -ra };
+                per += rp;
+                continue;
+            }
             let mut ring = lonlat_line(r);
             ring.close();
             // Orient in continuous longitude space, including small dateline crossings.
@@ -10322,7 +10341,7 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                     let Some(g) = ds.features.geometry(row) else { return Ok::<_, String>((Some((0.0, 0.0)), 0)) };
                     let Some(g) = counted(&to, g, &unplaced) else { return Ok((None, 0)) };
                     let rings = g.ambiguous_area_rings();
-                    let measures = if rings == 0 { ground_area_perimeter(&g) } else { (f64::NAN, 0.0) };
+                    let measures = if rings == 0 { ground_area_perimeter_sided(&g, ds.polygon_on_left) } else { (f64::NAN, 0.0) };
                     Ok((Some(measures), rings))
                 },
             )?;
@@ -10331,8 +10350,9 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
             });
             if rings > 0 {
                 return Err(format!(
-                    "Calculate Geometry Attributes: {}: area is ambiguous for {rings} ring(s) in {features} feature(s): a ring through both poles winds beyond one whole surface",
-                    ds.name
+                    "Calculate Geometry Attributes: {}: area is ambiguous for {rings} ring(s) in {features} feature(s): {}",
+                    ds.name,
+                    rustgis_data::AMBIGUOUS_WHY
                 ));
             }
             // (A feature that can't be given in longitude/latitude has no measures: empty.)
@@ -13335,14 +13355,15 @@ mod tests {
         }
     }
 
-    /// A polygon looping around a pole without being cut at ±180° (#1354): the tools that read
-    /// areas in the analysis plane don't see the area it goes around, and now say so, once per
-    /// layer with a count, instead of dropping it without a word. Cut at ±180° and closed along
-    /// the pole, the same cap says nothing; tools that don't read areas in the plane say nothing.
+    /// A polygon looping around a pole without being cut at ±180° (#1354) whose sides are each
+    /// within 1% of half the Earth (a loop along 0.3° N): the tools that read areas in the analysis
+    /// plane can't tell which side is inside, and say so, once per layer with a count, instead of
+    /// dropping it without a word. Cut at ±180° and closed along the pole, a cap says nothing;
+    /// tools that don't read areas in the plane say nothing.
     #[test]
     fn a_polygon_looping_around_a_pole_is_said_not_dropped() {
         let ring = |pts: &[(f64, f64)]| Geometry::Polygon(vec![vec![pts.iter().map(|&(x, y)| Coord::new(x, y)).collect()]]);
-        let lp: Vec<(f64, f64)> = (0..=12).map(|i| (f64::from(i % 12) * 30.0, 80.0)).collect();
+        let lp: Vec<(f64, f64)> = (0..=12).map(|i| (f64::from(i % 12) * 30.0, 0.3)).collect();
         let cut = [(-180.0, 80.0), (0.0, 80.0), (180.0, 80.0), (180.0, 90.0), (-180.0, 90.0), (-180.0, 80.0)];
         let about = |t: &str| t.contains("around a pole without reaching it");
         let run_with_cap = |cap: Geometry| {
@@ -13369,7 +13390,7 @@ mod tests {
             let buffer = crate::run("buffer", &m, &serde_json::json!({"input": "loop", "distance": 10})).unwrap();
             [said(&sj), clip, said(&ftp), said(&dissolve), said(&buffer)]
         };
-        let note = "'loop': 1 ring in 1 feature goes around a pole without reaching it, each step in longitude taken the short way; the analysis reads longitude and latitude as x and y, so it doesn't see the area it encloses (along one parallel, none at all); if it goes around the pole on purpose, cut it at ±180° and close it along the pole";
+        let note = "'loop': 1 ring in 1 feature goes around a pole without reaching it, and isn't read as an area: its two sides are each within 1% of half the Earth, or it winds around more than 16 times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where it encloses no area (along one parallel, none at all); cut it at ±180° and close it along the pole on the side meant";
         for said in run_with_cap(ring(&lp)) {
             assert_eq!(said, [note]);
         }
@@ -13398,7 +13419,7 @@ mod tests {
         assert_eq!(
             said,
             [
-                "'loop': 2 rings in 2 features go around a pole without reaching it, each step in longitude taken the short way; the analysis reads longitude and latitude as x and y, so it doesn't see the area they enclose (along one parallel, none at all); if they go around the pole on purpose, cut them at ±180° and close them along the pole"
+                "'loop': 2 rings in 2 features go around a pole without reaching it, and aren't read as areas: their two sides are each within 1% of half the Earth, or they wind around more than 16 times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where they enclose no area (along one parallel, none at all); cut them at ±180° and close them along the pole on the side meant"
             ]
         );
         // Two layers with loops: one notice naming both, with their counts together.
@@ -13455,6 +13476,123 @@ mod tests {
         let both = ByName(HashMap::from([("loop".to_string(), caps.clone())]));
         let r = crate::run("spatialJoin", &both, &serde_json::json!({"target": "Loop", "join": "loop"})).unwrap();
         assert!(r.messages.iter().any(|t| about(t) && t.contains("1 ring in 1 feature")), "{:?}", r.messages);
+    }
+
+    /// A polygon looping around a pole without being cut at ±180° (#1354) is read as the area it
+    /// encloses: its smaller side, with edges straight in longitude and latitude, the same polygon
+    /// as cut at ±180° and closed along the pole. Around either pole, wound either way, from 0° or
+    /// -180°, with a hole, as a part of a multipolygon, wound twice over and with a coordinate
+    /// missing, Clip, Spatial Join, Feature To Point and Tabulate Intersection give what they give
+    /// for the cut polygon, and say nothing of a loop. The layer the tool reads keeps its loop.
+    #[test]
+    fn a_polygon_looping_around_a_pole_reads_as_the_polygon_cut_at_the_antimeridian() {
+        let c = Coord::new;
+        let pts = |v: &[(f64, f64)]| -> Vec<Coord> { v.iter().map(|&(x, y)| c(x, y)).collect() };
+        // A parallel written all the way round: `n` vertices `step` apart from `from`, closed.
+        let parallel = |lat: f64, from: f64, step: f64, n: usize| -> Vec<Coord> {
+            let mut r: Vec<Coord> = (0..n).map(|i| c(from + step * i as f64, lat)).collect();
+            r.push(c(from, lat));
+            r
+        };
+        let north_cap = |lat: f64| pts(&[(-180.0, lat), (180.0, lat), (180.0, 90.0), (-180.0, 90.0), (-180.0, lat)]);
+        let south_cap = |lat: f64| pts(&[(-180.0, lat), (-180.0, -90.0), (180.0, -90.0), (180.0, lat), (-180.0, lat)]);
+        let square = |x: f64, y: f64, d: f64| pts(&[(x, y), (x + d, y), (x + d, y + d), (x, y + d), (x, y)]);
+        let hole = |x: f64, y: f64, d: f64| pts(&[(x, y), (x, y + d), (x + d, y + d), (x + d, y), (x, y)]);
+        let mut missing = parallel(80.0, 0.0, 30.0, 12);
+        let mut missing_cut = north_cap(80.0);
+        for r in [&mut missing, &mut missing_cut] {
+            if let Some(v) = r.get_mut(1) {
+                v.y = f64::NAN;
+            }
+        }
+        let cases: Vec<(&str, Vec<Vec<Vec<Coord>>>, Vec<Vec<Vec<Coord>>>)> = vec![
+            ("the issue's loop", vec![vec![parallel(80.0, 0.0, 30.0, 12)]], vec![vec![north_cap(80.0)]]),
+            ("wound west", vec![vec![parallel(80.0, 0.0, -30.0, 12)]], vec![vec![north_cap(80.0)]]),
+            ("from -180°", vec![vec![parallel(80.0, -180.0, 30.0, 12)]], vec![vec![north_cap(80.0)]]),
+            ("around the South Pole", vec![vec![parallel(-75.0, 0.0, 45.0, 8)]], vec![vec![south_cap(-75.0)]]),
+            ("the South Pole, west", vec![vec![parallel(-75.0, -180.0, -45.0, 8)]], vec![vec![south_cap(-75.0)]]),
+            (
+                "with a hole",
+                vec![vec![parallel(70.0, 0.0, 30.0, 12), hole(10.0, 76.0, 12.0)]],
+                vec![vec![north_cap(70.0), hole(10.0, 76.0, 12.0)]],
+            ),
+            (
+                "with a loop for a hole",
+                vec![vec![parallel(70.0, 0.0, 30.0, 12), parallel(85.0, 0.0, -30.0, 12)]],
+                vec![vec![pts(&[(-180.0, 70.0), (180.0, 70.0), (180.0, 85.0), (-180.0, 85.0), (-180.0, 70.0)])]],
+            ),
+            (
+                "in a multipolygon",
+                vec![vec![square(0.0, 0.0, 10.0)], vec![parallel(80.0, 0.0, 30.0, 12)]],
+                vec![vec![square(0.0, 0.0, 10.0)], vec![north_cap(80.0)]],
+            ),
+            ("wound twice", vec![vec![parallel(80.0, 0.0, 30.0, 24)]], vec![vec![north_cap(80.0)]]),
+            ("a coordinate missing", vec![vec![missing]], vec![vec![missing_cut]]),
+        ];
+        let about = |t: &str| t.contains("around a pole without reaching it");
+        // Points inside the cap, in the hole, in the square, and outside everything.
+        let points = [(45.0, 85.0), (-120.0, 87.0), (20.0, 82.0), (5.0, 5.0), (60.0, 72.0), (0.0, -80.0), (100.0, 40.0)];
+        let run = |polys: Vec<Vec<Vec<Coord>>>| {
+            let mut caps = Dataset::new("caps", GeometryType::Polygon, vec![Field::new("v", FieldType::Double)]);
+            caps.push(Some(Geometry::Polygon(polys.clone())), vec![Value::Float(1.0)]);
+            let mut classes = Dataset::new("classes", GeometryType::Polygon, vec![]);
+            classes.push(Some(Geometry::Polygon(vec![vec![square(-30.0, 60.0, 60.0)]])), vec![]);
+            classes.push(Some(Geometry::Polygon(vec![vec![square(-10.0, -88.0, 30.0)]])), vec![]);
+            let mut pt = Dataset::new("pts", GeometryType::Point, vec![Field::new("p", FieldType::Integer)]);
+            for (i, &(x, y)) in points.iter().enumerate() {
+                pt.push(Some(Geometry::Point(c(x, y))), vec![Value::Int(i as i64)]);
+            }
+            let m = Map([caps, classes, pt].into_iter().map(|d| (d.name.clone(), d)).collect());
+            let mut said = Vec::new();
+            let mut out = Vec::new();
+            for (tool, params) in [
+                ("spatialJoin", serde_json::json!({"target": "pts", "join": "caps"})),
+                ("clip", serde_json::json!({"input": "pts", "clip": "caps"})),
+                ("featureToPoint", serde_json::json!({"input": "caps"})),
+                ("tabulateIntersection", serde_json::json!({"zones": "caps", "classes": "classes"})),
+            ] {
+                match crate::run(tool, &m, &params) {
+                    Ok(r) => {
+                        said.extend(r.messages.iter().chain(r.losses.iter().map(|l| &l.text)).filter(|t| about(t)).cloned());
+                        let d = layer(r);
+                        let rows: Vec<String> = (0..d.features.len())
+                            .map(|i| {
+                                let g = match d.features.geometry(i) {
+                                    Some(Geometry::Point(p)) => format!("{:.6} {:.6}", p.x, p.y),
+                                    Some(_) => "shape".into(),
+                                    None => "none".into(),
+                                };
+                                let values: Vec<String> = (0..d.fields.len())
+                                    .map(|f| match d.features.value(i, f) {
+                                        // Areas to a part in a million: the cut and the loop are
+                                        // the same polygon, its vertices put through an overlay.
+                                        rustgis_data::ValueRef::Float(v) => format!("{:.5e}", v),
+                                        v => format!("{v:?}"),
+                                    })
+                                    .collect();
+                                format!("{g} {values:?}")
+                            })
+                            .collect();
+                        out.push(format!("{tool}: {rows:?}"));
+                    }
+                    Err(e) => {
+                        assert!(!about(&e), "{e}");
+                        out.push(format!("{tool}: {e}"));
+                    }
+                }
+            }
+            // The layer read keeps its rings as they were (compared as text, a NaN being no
+            // number equal to itself).
+            let kept = m.dataset("caps").and_then(|d| d.features.geometry(0)).cloned();
+            assert_eq!(format!("{kept:?}"), format!("{:?}", Some(Geometry::Polygon(polys))));
+            (out, said)
+        };
+        for (case, looped, cut) in cases {
+            let (read, said) = run(looped);
+            assert!(said.is_empty(), "{case}: {said:?}");
+            let (expected, _) = run(cut);
+            assert_eq!(read, expected, "{case}");
+        }
     }
 
     #[test]

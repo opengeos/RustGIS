@@ -1,0 +1,103 @@
+{
+  "format": 2,
+  "requires": [
+    "polygon-on-left"
+  ],
+  "name": "Polygons on the left of their rings: a loop west along 80° N read as everything south of it",
+  "maps": [
+    {
+      "name": "Map",
+      "layers": [
+        {
+          "id": 1,
+          "name": "Caps",
+          "visible": true,
+          "dataset": {
+            "name": "Caps",
+            "geometry_type": "Polygon",
+            "fields": [
+              {
+                "name": "name",
+                "ty": "Text"
+              }
+            ],
+            "features": [
+              {
+                "id": 1,
+                "geometry": {
+                  "Polygon": [
+                    [
+                      [
+                        {
+                          "x": 0.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -30.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -60.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -90.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -120.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -150.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -180.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -210.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -240.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -270.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -300.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": -330.0,
+                          "y": 80.0
+                        },
+                        {
+                          "x": 0.0,
+                          "y": 80.0
+                        }
+                      ]
+                    ]
+                  ]
+                },
+                "attrs": [
+                  {
+                    "Text": "west along 80° N"
+                  }
+                ]
+              }
+            ],
+            "source": "caps.parquet",
+            "polygon_on_left": true
+          }
+        }
+      ]
+    }
+  ],
+  "active_map": 0,
+  "tables": []
+}

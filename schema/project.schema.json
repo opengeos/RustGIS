@@ -965,6 +965,11 @@
         "name": {
           "type": "string"
         },
+        "polygon_on_left": {
+          "default": false,
+          "description": "Its source says each polygon lies on the left of its rings (`Dataset::polygon_on_left`).",
+          "type": "boolean"
+        },
         "source": {
           "default": null,
           "type": [
@@ -1386,6 +1391,7 @@
           "layout-profile",
           "native-coordinates",
           "crs-block",
+          "polygon-on-left",
           "engineering-crs",
           "layout-text-size",
           "layout-legend-fit",
@@ -1619,6 +1625,7 @@
     "layout-profile",
     "native-coordinates",
     "crs-block",
+    "polygon-on-left",
     "engineering-crs",
     "layout-text-size",
     "layout-legend-fit",
