@@ -16,14 +16,18 @@ On the desktop, RustGIS plans its limits from the computer's memory (a quarter o
 and from what is free at the time, so the same job can pass now and be refused a minute later when
 another program has taken memory. The web app and the phone apps have fixed, lower floors.
 
-- A raster read holds at most 120 million samples (cells times bands) at the floor, 32 million in the
-  web app, and at most 1 billion on a large desktop. A tool's output raster, a Kernel Density grid,
-  Buffer's output, Undo history, the project file and a file read into memory whole each have a limit
-  of their own. The table in [Analysis workflows](analysis.md#analysis-workflows) lists every limit with
-  its floor and ceiling, and `gp.env` returns the ones in force on this computer.
-- RustGIS keeps up to 200 Undo and Redo steps, within a memory budget, and drops the oldest first. A
-  message says so the first time in a project. An edit that would not fit even with no Undo history is
-  refused before anything changes.
+- A raster read is planned from 120 million samples (cells times bands) on a small computer, up to
+  1 billion on a large desktop, and 32 million in the web app. A tool's output raster, a Kernel Density
+  grid, Buffer's output, Undo history, the project file and a file read into memory whole each have a
+  limit of their own. The table in [Analysis workflows](analysis.md#analysis-workflows) lists every
+  limit with its floor and ceiling, and `gp.env` returns the ones in force on this computer.
+- RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget, dropping
+  the oldest Undo steps first and then the farthest Redo steps (keeping the newest Undo step even if
+  that step alone exceeds the budget). A message says so the first time each limit drops steps in a
+  project. For edits whose memory RustGIS checks before copying (not in the web app, on systems that
+  do not report memory, or in scripts, models, tasks and plugins; see
+  [Analysis workflows](analysis.md#analysis-workflows) for the full list of exceptions), an edit that
+  would not fit even with no Undo history is refused before anything changes.
 - A phone plans from what its system allows, so a raster that opens whole on a computer can open at a
   lower resolution there. See [Field Work](field-work.md#memory).
 
