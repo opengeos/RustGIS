@@ -2689,13 +2689,30 @@ fn number_stat(s: &Statistics, scale: Option<i32>, max: bool) -> Option<f64> {
 /// A byte-stored decimal's bound, moved out by one step past 2^53 (or past 16 bytes) where
 /// rounding could have moved it in.
 fn decimal_bound(b: &[u8], scale: i32, max: bool) -> Option<f64> {
+    if let Some(v) = decimal_i128(b) {
+        let y = scale_i128(v, scale)?;
+        return Some(if v.unsigned_abs() <= (1u128 << 53) { y } else { step_out(y, max) });
+    }
+    // Values over 256 significant bytes with a non-zero scale use approximate pow5 scaling, so
+    // leave their range unknown rather than risk a bound inside the true extreme.
+    let negative = b.first()? & 0x80 != 0;
+    let sign = if negative { 0xff } else { 0x00 };
+    let sig_len = b.len().saturating_sub(b.iter().position(|&x| x != sign).unwrap_or(b.len()));
+    if sig_len > 256 && scale != 0 {
+        return None;
+    }
     let y = decimal_bytes_scaled(b, scale)?;
-    let exact_int = decimal_i128(b).is_some_and(|v| v.unsigned_abs() <= (1u128 << 53));
-    Some(if exact_int { y } else { step_out(y, max) })
+    Some(step_out(y, max))
 }
 
 fn step_out(v: f64, max: bool) -> f64 {
-    if max { v.next_up() } else { v.next_down() }
+    if max {
+        if v == f64::MAX { f64::MAX } else { v.next_up() }
+    } else if v == f64::MIN {
+        f64::MIN
+    } else {
+        v.next_down()
+    }
 }
 
 fn column_nulls(md: &ParquetMetaData, group: usize, col: usize) -> Option<u64> {
@@ -2755,6 +2772,9 @@ fn scale_i128(n: i128, scale: i32) -> Option<f64> {
     if n == 0 {
         return Some(0.0);
     }
+    if scale == 0 {
+        return Some(n as f64);
+    }
     if n.unsigned_abs() <= (1u128 << 53) {
         if let Ok(s) = usize::try_from(scale)
             && let Some(&p) = POW10.get(s)
@@ -2770,6 +2790,40 @@ fn scale_i128(n: i128, scale: i32) -> Option<f64> {
     }
     let exp = -i64::from(scale);
     let v: f64 = format!("{n}e{exp}").parse().ok()?;
+    v.is_finite().then_some(if v == 0.0 { 0.0 } else { v })
+}
+
+/// Converts an unsigned big-endian integer (`mag`, at most 257 bytes) scaled by `10^-scale`
+/// (with sign `negative`) to the exact nearest finite `f64`.
+fn exact_bytes_scaled(mag: &[u8], negative: bool, scale: i32) -> Option<f64> {
+    use std::fmt::Write;
+    const BASE: u64 = 1_000_000_000;
+    let mut limbs: Vec<u32> = Vec::with_capacity(mag.len() / 3 + 2);
+    for &byte in mag {
+        let mut carry = u64::from(byte);
+        for limb in &mut limbs {
+            let v = (u64::from(*limb) << 8) | carry;
+            *limb = (v % BASE) as u32;
+            carry = v / BASE;
+        }
+        if carry > 0 {
+            limbs.push(carry as u32);
+        }
+    }
+    let Some((&most, rest)) = limbs.split_last() else {
+        return Some(0.0);
+    };
+    let mut text = String::with_capacity(limbs.len().saturating_mul(9).saturating_add(16));
+    if negative {
+        text.push('-');
+    }
+    let _ = write!(text, "{most}");
+    for &limb in rest.iter().rev() {
+        let _ = write!(text, "{limb:09}");
+    }
+    let exp = -i64::from(scale);
+    let _ = write!(text, "e{exp}");
+    let v: f64 = text.parse().ok()?;
     v.is_finite().then_some(if v == 0.0 { 0.0 } else { v })
 }
 
@@ -2819,11 +2873,11 @@ fn scale_pow2(mut m: f64, mut e: i64) -> Option<f64> {
     v.is_finite().then_some(v)
 }
 
-/// A big-endian two's complement decimal scaled by `10^-scale` as a finite double. Values fitting
-/// 16 bytes (precision up to 38) are converted to the exact nearest double via [`scale_i128`].
-/// Longer values keep the top 16 significant bytes with a sticky bit (nearest double at scale 0,
-/// and within a few rounding steps for large scales). `None` for no bytes, or past the largest
-/// double.
+/// A big-endian two's complement decimal scaled by `10^-scale` as a finite double. Values up to
+/// 256 significant bytes (over 600 decimal digits, covering Decimal128, Decimal256, and extreme
+/// scales near `f64::MAX`) are converted to the exact nearest double. Wider values keep the top
+/// 16 significant bytes with a sticky bit (nearest double at scale 0, within a few rounding steps
+/// for large scales). `None` for no bytes, or past the largest double.
 fn decimal_bytes_scaled(b: &[u8], scale: i32) -> Option<f64> {
     if let Some(v) = decimal_i128(b) {
         return scale_i128(v, scale);
@@ -2834,6 +2888,25 @@ fn decimal_bytes_scaled(b: &[u8], scale: i32) -> Option<f64> {
     let sig = b.get(start..)?;
     if sig.is_empty() {
         return None;
+    }
+    if sig.len() <= 256 {
+        if !negative {
+            return exact_bytes_scaled(sig, false, scale);
+        }
+        let mut mag: Vec<u8> = sig.iter().map(|&x| !x).collect();
+        let mut carry = 1u16;
+        for byte in mag.iter_mut().rev() {
+            let sum = u16::from(*byte) + carry;
+            *byte = sum as u8;
+            carry = sum >> 8;
+            if carry == 0 {
+                break;
+            }
+        }
+        if carry > 0 {
+            mag.insert(0, 1);
+        }
+        return exact_bytes_scaled(&mag, true, scale);
     }
     let (head, tail) = sig.split_at(sig.len().min(16));
     let exp2 = i64::try_from(tail.len()).unwrap_or(i64::MAX).saturating_mul(8);
@@ -3295,7 +3368,7 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
                             .map(|v| number(v.as_ref().map(|b| b.data())))
                             .collect()
                     }
-                    _ => Vec::new(),
+                    _ => return Err(DataError::Format(format!("GeoParquet: column '{name}' can't be read as decimal bytes"))),
                 }
             }
         };

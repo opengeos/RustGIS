@@ -1244,6 +1244,71 @@ mod tests {
         let (lo, hi) = tiny_src.field_range("d").unwrap();
         assert!(lo <= 1e-286 && hi >= 1e-286 && lo > 0.0, "{lo:?} {hi:?}");
 
+        // Exact f64::MAX stored as BYTE_ARRAY DECIMAL(332, 23): integer(f64::MAX) * 10^23 stays
+        // finite (f64::MAX) in both read_values and field_range, while a value past f64::MAX reads
+        // as empty with DroppedValue.
+        let mut fmax_be = vec![0u8; 128];
+        // f64::MAX = (2^53 - 1) * 2^971 = (2^53 - 1) << 971 = 0x1f_ffff_ffff_ffff << 971.
+        // Byte 0 (bits 1023..1016) = 0xff, ..., byte 6 (bits 975..968) = 0xf8, rest 0.
+        let top56: u64 = ((1u64 << 53) - 1) << 3;
+        fmax_be[..7].copy_from_slice(&top56.to_be_bytes()[1..8]);
+        // Multiply big-endian unsigned bytes by 10^23 (in 23 steps of *10).
+        let mul10 = |buf: &mut Vec<u8>| {
+            let mut carry = 0u16;
+            for b in buf.iter_mut().rev() {
+                let v = u16::from(*b) * 10 + carry;
+                *b = v as u8;
+                carry = v >> 8;
+            }
+            if carry > 0 {
+                buf.insert(0, carry as u8);
+            }
+        };
+        for _ in 0..23 {
+            mul10(&mut fmax_be);
+        }
+        // Ensure positive two's complement sign bit.
+        if fmax_be[0] & 0x80 != 0 {
+            fmax_be.insert(0, 0);
+        }
+        let mut past_max = fmax_be.clone();
+        mul10(&mut past_max);
+        if past_max[0] & 0x80 != 0 {
+            past_max.insert(0, 0);
+        }
+        let max_schema = Arc::new(
+            ::parquet::schema::parser::parse_message_type("message m { REQUIRED BINARY geometry; REQUIRED BINARY d (DECIMAL(332,23)); }")
+                .unwrap(),
+        );
+        let max_props = ::parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![::parquet::file::metadata::KeyValue::new("geo".to_string(), geo.to_string())]))
+            .build();
+        let make_max = |vals: &[Vec<u8>]| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut w = SerializedFileWriter::new(&mut out, max_schema.clone(), Arc::new(max_props.clone())).unwrap();
+            let mut rg = w.next_row_group().unwrap();
+            let geom = ByteArray::from(wkb::encode(&Geometry::Point(Coord { x: 0.0, y: 0.0 })));
+            let mut col = rg.next_column().unwrap().unwrap();
+            col.typed::<ByteArrayType>().write_batch(&vec![geom; vals.len()], None, None).unwrap();
+            col.close().unwrap();
+            let mut col = rg.next_column().unwrap().unwrap();
+            let ba: Vec<ByteArray> = vals.iter().cloned().map(ByteArray::from).collect();
+            col.typed::<ByteArrayType>().write_batch(&ba, None, None).unwrap();
+            col.close().unwrap();
+            rg.close().unwrap();
+            w.close().unwrap();
+            out
+        };
+        let max_src = ParquetSource::open_bytes(make_max(&[fmax_be.clone()]), "t").unwrap();
+        let max_fields = max_src.info().fields.clone();
+        assert_eq!(column(&max_fields, &max_src.read(&ALL).unwrap().features, "d"), [Value::Float(f64::MAX)]);
+        assert_eq!(max_src.field_range("d"), Some((f64::MAX.next_down(), f64::MAX)));
+        let over_src = ParquetSource::open_bytes(make_max(&[past_max]), "t").unwrap();
+        let over_fields = over_src.info().fields.clone();
+        let over_batch = over_src.read(&ALL).unwrap();
+        assert_eq!(column(&over_fields, &over_batch.features, "d"), [Value::Null]);
+        assert_eq!(over_src.field_range("d"), None);
+
         // Nested BYTE_ARRAY decimal, 32-byte sign-extended decimal, empty bytes, and >16-byte overflow.
         let nested_file = |var_bytes: Vec<u8>, fixed32: Vec<u8>| -> Vec<u8> {
             let schema = Arc::new(
