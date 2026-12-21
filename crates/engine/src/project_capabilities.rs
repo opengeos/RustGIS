@@ -142,6 +142,10 @@ impl Project {
                 required.push(name);
             }
         }
+        // A colorbar of a vector layer's classes (#5197), which an older reader draws empty.
+        if !required.contains(&COLORBAR_CLASSES) && colorbars_of_classes(&self.layouts, &self.maps) {
+            required.push(COLORBAR_CLASSES);
+        }
         // A presentation's map page draws its title over its map frame, where a layer statistic is
         // filled in (#2853); the title of a page with no map frame is drawn as written.
         if !required.contains(&"layout-text-statistics") && self.presentations.iter().any(presentation_uses_text_statistics) {
@@ -979,6 +983,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("raster-classify-manual", command_classes_raster_by_hand),
     ("layout-element-shadow", command_shadows_element),
     ("layout-ellipse-shadow", command_shadows_ellipse),
+    (super::FRAME_PICTURE_TEXT_SHADOW, command_shadows_frame_picture_text),
     (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
     ("layout-picture-clip", command_clips_picture),
 ];
@@ -3008,10 +3013,10 @@ fn command_anchors_element(id: &str, params: &Value) -> bool {
 /// Whether a command gives a layout element a soft shadow (#3458): an older reader draws it without.
 fn command_shadows_element(id: &str, params: &Value) -> bool {
     match id {
-        "layout.update" => params.get("shadow").is_some_and(Value::is_object),
-        // Only a kind that casts one keeps it: on another the read drops it (`Layout::clamp`).
+        "layout.update" | "layout.addElement" => params.get("shadow").is_some_and(Value::is_object),
+        // Only an element that casts one keeps it: on another the read drops it (`Layout::clamp`).
         "layout.import" | "report.existingTemplate" => {
-            imported_layout_uses(id, params, &["\"shadow\""], |e| e.shadow.is_some() && e.kind.casts_shadow())
+            imported_layout_uses(id, params, &["\"shadow\""], |e| e.shadow.is_some() && e.casts_shadow())
         }
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shadows_element)),
         _ => false,
@@ -3051,8 +3056,35 @@ fn ellipse_shadow(e: &rustgis_map::layout::Element) -> bool {
 /// it there, saying so, rather than dropping it.
 fn command_shadows_ellipse(id: &str, params: &Value) -> bool {
     match id {
+        "layout.addElement" => {
+            params.get("shadow").is_some_and(Value::is_object)
+                && params.get("kind").and_then(Value::as_str).is_some_and(|k| matches!(k, "ellipse" | "circle"))
+        }
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"shadow\""], ellipse_shadow),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shadows_ellipse)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a map frame, a picture or a text with a background, with a soft
+/// shadow (#3458): a reader whose rectangles and ellipses alone cast one would drop it.
+fn frame_picture_text_shadow(e: &rustgis_map::layout::Element) -> bool {
+    e.shadow.is_some()
+        && e.casts_shadow()
+        && !matches!(e.kind, rustgis_map::layout::ElementKind::Rectangle { .. } | rustgis_map::layout::ElementKind::Ellipse { .. })
+}
+
+/// Whether a command gives a shadow to a map frame, a picture or a text with a background (#3458).
+/// A saved `layout.update` can't tell the kind, and needs none: a reader whose rectangles and
+/// ellipses alone cast one refuses it there, saying so, rather than dropping it.
+fn command_shadows_frame_picture_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" => {
+            params.get("shadow").is_some_and(Value::is_object)
+                && params.get("kind").and_then(Value::as_str).is_some_and(|k| matches!(k, "picture" | "text" | "dynamicText"))
+        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"shadow\""], frame_picture_text_shadow),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_shadows_frame_picture_text)),
         _ => false,
     }
 }
@@ -4357,9 +4389,36 @@ fn map_file_requires(map: &Map) -> Vec<&'static str> {
 /// A layout file has its own header, as a map file has: what its elements use, as the project
 /// holding it requires for them (#2277). Indented, as layout files have always been written. No
 /// `crs-wkt`: a layout holds no coordinate system, only a measured grid's as text.
-pub(crate) fn layout_file_within(layout: &rustgis_map::layout::Layout, out: Output<'_>) -> Result<Vec<u8>, String> {
-    let requires = layout_capabilities(std::slice::from_ref(layout));
+/// `layout` as a layout file. Its frames' maps (`maps`) aren't saved with it, but tell a colorbar
+/// of a vector layer's classes, which requires `layout-colorbar-classes` (#5197).
+pub(crate) fn layout_file_within(layout: &rustgis_map::layout::Layout, maps: &[Map], out: Output<'_>) -> Result<Vec<u8>, String> {
+    let layouts = std::slice::from_ref(layout);
+    let mut requires = layout_capabilities(layouts);
+    if colorbars_of_classes(layouts, maps) {
+        requires.push(COLORBAR_CLASSES);
+    }
     out.json_pretty(&Item { format: FORMAT, requires, value: layout })
+}
+
+/// A layout colorbar of a vector layer's Graduated Colors classes (#5197): an older reader takes
+/// rasters only, and draws an empty placeholder.
+const COLORBAR_CLASSES: &str = "layout-colorbar-classes";
+
+/// Whether a colorbar of `layouts` names a vector layer of its frame's map, among `maps`, that it
+/// can show ([`COLORBAR_CLASSES`]): one it can't is drawn as a placeholder by any reader. A saved command naming one needs no capability: an older reader
+/// refuses it, saying it has no raster layer of that name.
+fn colorbars_of_classes(layouts: &[rustgis_map::layout::Layout], maps: &[Map]) -> bool {
+    use rustgis_map::layout::ElementKind;
+    layouts.iter().any(|l| {
+        l.elements.iter().any(|e| {
+            let ElementKind::Colorbar { frame, layer: Some(name), .. } = &e.kind else { return false };
+            let Some(ElementKind::MapFrame { map, .. }) = l.element(*frame).map(|f| &f.kind) else { return false };
+            maps.iter()
+                .find(|m| m.name.eq_ignore_ascii_case(map))
+                .and_then(|m| m.layer_by_name(name))
+                .is_some_and(|l| !l.is_raster() && rustgis_map::layout::colorbar_shows(l))
+        })
+    })
 }
 
 /// What the elements of `layouts` use that an older reader would draw without and save again
@@ -4406,6 +4465,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.anchor.is_some()), "layout-element-anchor"),
         (elements().any(|e| e.shadow.is_some()), "layout-element-shadow"),
         (elements().any(ellipse_shadow), "layout-ellipse-shadow"),
+        (elements().any(frame_picture_text_shadow), super::FRAME_PICTURE_TEXT_SHADOW),
         (elements().any(legends_fitting), "layout-legend-fit"),
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_hides_classes), "layout-legend-hidden-classes"),
@@ -6174,6 +6234,16 @@ mod tests {
             (&["layout-element-rotation"], "layout.addElement", json!({"kind": "rectangle", "rotation": 30})),
             (&["layout-element-anchor"], "layout.addElement", json!({"kind": "rectangle", "anchor": {"frame": 1, "lon": 0, "lat": 0}})),
             (&["layout-element-shadow"], "layout.update", json!({"element": 1, "shadow": {}})),
+            (&[], "layout.update", json!({"element": 1, "shadow": null})),
+            (&["layout-element-shadow"], "layout.addElement", json!({"kind": "rectangle", "shadow": {}})),
+            (&["layout-element-shadow", "layout-ellipse-shadow"], "layout.addElement", json!({"kind": "circle", "shadow": {}})),
+            (
+                &["layout-element-background", "layout-element-shadow", "layout-frame-picture-text-shadow"],
+                "layout.addElement",
+                json!({"kind": "text", "background": {}, "shadow": {}}),
+            ),
+            (&["layout-element-shadow", "layout-frame-picture-text-shadow"], "layout.addElement", json!({"kind": "picture", "shadow": {}})),
+            (&[], "layout.addElement", json!({"kind": "rectangle", "shadow": null})),
             (
                 &["layout-element-shadow", "layout-ellipse-shadow"],
                 "layout.import",
@@ -6675,11 +6745,19 @@ mod tests {
         for name in ONLY_FOR_COMMANDS {
             assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");
         }
+        // A capability read from the frames' maps as well as the layout, which a layout imported
+        // on its own doesn't bring: `layout_colorbar` (engine tests) checks the project and the
+        // layout file ask for it.
+        const NEEDS_THE_MAPS: [&str; 1] = ["layout-colorbar-classes"];
+        let exempt = |c: &&str| ONLY_FOR_COMMANDS.contains(c) || NEEDS_THE_MAPS.contains(c);
+        for name in NEEDS_THE_MAPS {
+            assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");
+        }
         assert!(crate::project::CAPABILITIES.iter().any(|c| c.starts_with("layout-")), "no layout capability is read");
         let wrong: Vec<_> = crate::project::CAPABILITIES
             .iter()
             .filter(|c| c.starts_with("layout-"))
-            .filter(|c| imported.contains(*c) == ONLY_FOR_COMMANDS.contains(c))
+            .filter(|c| imported.contains(*c) == exempt(c))
             .collect();
         assert!(wrong.is_empty(), "no layout fixture asks for these, or an exempt one is asked for: {wrong:?}");
         // A layout named, or read from a file with its own header (#2277), needs nothing.
@@ -7008,6 +7086,49 @@ mod tests {
         let requires_of = |p: &Project| serde_json::to_value(p).unwrap()["requires"].clone();
         assert_eq!(requires_of(&project), json!(["layout-element-shadow"]));
         assert_eq!(requires_of(&fixture), json!(["layout-element-shadow", "layout-ellipse-shadow"]));
+    }
+
+    /// A saved import of a layout requires the shadows of map frames, pictures and texts where the
+    /// read keeps them: on a text with a background, not on one without; a rectangle's or an
+    /// ellipse's needs no more than before (#3458). Saved in a project, the fixture's frame, picture
+    /// and text require it.
+    #[test]
+    fn an_imported_frame_picture_or_text_shadow_is_required_where_it_is_kept() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_frame_picture_text_shadow.rgis")).unwrap();
+        let layout = serde_json::to_value(&fixture.layouts[0]).unwrap();
+        let only = |element: Value| {
+            let mut l = layout.clone();
+            l["elements"] = json!([element]);
+            assert!(serde_json::from_value::<rustgis_map::layout::Layout>(l.clone()).is_ok(), "a layout that reads: {l}");
+            l
+        };
+        let element = |kind: Value| json!({"id": 1, "name": "E", "x": 10, "y": 10, "w": 40, "h": 10, "kind": kind, "shadow": {}});
+        let text = json!({"Text": {"text": "T", "size": 12, "color": [0, 0, 0, 255]}});
+        let mut boxed = element(text.clone());
+        boxed["background"] = json!({"fill": [255, 255, 255, 255]});
+        let cases = [
+            (layout.clone(), true),
+            (only(boxed), true),
+            (only(element(text)), false),
+            (only(element(json!({"Picture": {"image": ""}}))), true),
+            (only(element(json!({"Rectangle": {"fill": [255, 255, 255, 255], "outline": [0, 0, 0, 255], "width": 0.5}}))), false),
+        ];
+        for (layout, required) in cases {
+            let text = json!({"text": layout.to_string()});
+            let script = json!({"script": format!("layout.import= {text}")});
+            let capability = "layout-frame-picture-text-shadow";
+            assert_eq!(requires(capability, "layout.import", text.clone()), required, "{layout}");
+            assert_eq!(requires(capability, "script.run", script.clone()), required, "{layout}");
+        }
+        let requires_of = |p: &Project| serde_json::to_value(p).unwrap()["requires"].clone();
+        let shadows = json!(["layout-element-background", "layout-element-shadow", "layout-frame-picture-text-shadow"]);
+        assert_eq!(requires_of(&fixture), shadows);
+        // Without them, only the text's background.
+        let mut project = fixture.clone();
+        for e in &mut project.layouts[0].elements {
+            e.shadow = None;
+        }
+        assert_eq!(requires_of(&project), json!(["layout-element-background"]));
     }
 
     /// A layout element's background is required where it is saved, so an older reader refuses
@@ -7517,7 +7638,7 @@ mod tests {
         let sources: Vec<Option<&str>> = reread.layouts.iter().map(|l| l.elements[0].kind.picture_source()).collect();
         assert_eq!(sources, [Some("/data/logos/north.png"), Some("/data/logos/inset.png")]);
         assert_eq!(
-            layout_file_within(&fixture.layouts[1], Output::UNLIMITED)
+            layout_file_within(&fixture.layouts[1], &fixture.maps, Output::UNLIMITED)
                 .map(|b| String::from_utf8_lossy(&b).contains("layout-picture-source")),
             Ok(true)
         );

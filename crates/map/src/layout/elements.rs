@@ -279,11 +279,12 @@ pub enum ElementKind {
         halo: TextHalo,
     },
     /// The colour scale of a raster layer in a frame's map: a gradient bar for a stretch, steps
-    /// for classes, a block per value for unique values and colour tables (#326).
+    /// for classes, a block per value for unique values and colour tables (#326); or a vector
+    /// layer's Graduated Colors classes, a box each (#5197).
     Colorbar {
         frame: u32,
-        /// The raster layer (by name); `None` is the frame map's top shown raster with a colour scale
-        /// that isn't drawn by classes ([`colorbar_layer`]).
+        /// The raster or Graduated Colors layer (by name); `None` is the frame map's top shown
+        /// raster with a colour scale that isn't drawn by classes ([`colorbar_layer`]).
         #[serde(default)]
         layer: Option<String>,
         /// Drawn beside the bar, e.g. the units: `Elevation (m)`.
@@ -1000,10 +1001,15 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
-    /// Whether an element of this kind draws the soft shadow it is given (#3458): a rectangle and an
-    /// ellipse so far, which cast the shadow of their fill and outline.
+    /// Whether an element of this kind draws the soft shadow it is given of its own shape (#3458): a
+    /// rectangle and an ellipse, of their fill and outline; a map frame, along its shape and
+    /// border; a picture, along its opaque pixels. A text casts the shadow of its background
+    /// instead, when it has one ([`Element::casts_shadow`](crate::layout::Element::casts_shadow)).
     pub fn casts_shadow(&self) -> bool {
-        matches!(self, ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. })
+        matches!(
+            self,
+            ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. } | ElementKind::MapFrame { .. } | ElementKind::Picture { .. }
+        )
     }
 
     /// Whether an element of this kind turns about its centre: all but a map frame, which has its

@@ -1,7 +1,9 @@
 use super::*;
 
+mod colorbar_classes;
 mod colorbar_labels;
 mod element_rotation;
+mod element_shadow_kinds;
 mod extent_fill;
 mod frame_shape_layer;
 mod grid_fine_step;
@@ -3506,9 +3508,14 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
 }
 
 /// A layout with one map frame on `map` and a colorbar of its first raster, by name (one drawn by
-/// classes isn't a colorbar's by default, #1679), at 10–90 × 10–30 mm (a vertical one at 10–30 ×
-/// 10–90 mm), drawn at 96 dpi.
+/// classes isn't a colorbar's by default, #1679), or of its first layer when it has no raster
+/// (#5197), at 10–90 × 10–30 mm (a vertical one at 10–30 × 10–90 mm), drawn at 96 dpi.
 fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str) -> Pixmap {
+    render(&colorbar_layout(map, orientation, reverse, title), &mut [map.clone()], 96.0, &PageInfo::default()).unwrap()
+}
+
+/// The layout [`colorbar_page`] draws.
+fn colorbar_layout(map: &Map, orientation: Orientation, reverse: bool, title: &str) -> Layout {
     let mut l = Layout::new("Layout", 100.0, 100.0);
     let frame = l.add(
         "Map",
@@ -3535,7 +3542,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
         },
     );
     let rect = if orientation == Orientation::Vertical { (10.0, 10.0, 20.0, 80.0) } else { (10.0, 10.0, 80.0, 20.0) };
-    let layer = map.layers.iter().find(|l| l.is_raster()).map(|l| l.name.clone());
+    let layer = map.layers.iter().find(|l| l.is_raster()).or_else(|| map.layers.first()).map(|l| l.name.clone());
     let kind = ElementKind::Colorbar {
         frame,
         layer,
@@ -3549,7 +3556,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
         decimals: None,
     };
     l.add("Colorbar", rect, kind);
-    render(&l, &mut [map.clone()], 96.0, &PageInfo::default()).unwrap()
+    l
 }
 
 /// A page whose frame draws a layer without its cast shadows says why, named by the layer; one
@@ -11731,7 +11738,7 @@ fn a_huge_rectangles_shadow_is_worked_out_round_the_page_only() {
     e.shadow = Some(Shadow { dx: -2.0, dy: -2.0, ..Shadow::default() });
     let k = 300.0 / 25.4;
     let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (50.0 * k) as u32).unwrap();
-    match element_shadow(&l.elements[0], k, (page, k)) {
+    match element_shadow((&l, &[]), &l.elements[0], k, (page, k)) {
         crate::shadow::Cast::Shadow { pixmap, .. } => {
             assert!(pixmap.width() <= page.width() && pixmap.height() <= page.height(), "{} × {}", pixmap.width(), pixmap.height());
         }
@@ -11756,7 +11763,7 @@ fn a_turned_rectangles_mitred_corners_cast_their_shadow() {
     e.shadow = Some(Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: black, opacity: 1.0 });
     let k = 300.0 / 25.4;
     let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (50.0 * k) as u32).unwrap();
-    let crate::shadow::Cast::Shadow { pixmap, x, y } = element_shadow(&l.elements[0], k, (page, k)) else { panic!("no shadow") };
+    let crate::shadow::Cast::Shadow { pixmap, x, y } = element_shadow((&l, &[]), &l.elements[0], k, (page, k)) else { panic!("no shadow") };
     // The right corner is half the diagonal right of the centre (50, 25) mm; the outline's half
     // width, 20 points, reaches √2 times that past it at the miter's tip. Most of the way out there
     // the outline still covers the axis, and so does its shadow.

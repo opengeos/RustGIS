@@ -285,7 +285,7 @@ pub fn commands() -> Vec<C> {
                 r##""image"?: base64, "##,
                 r##""svg"?: SVG text (northArrow: drawn in place of the arrow and its N, which the SVG draws itself as paths, in fill and outline where it has param(fill) and param(outline), and turned with the map; refused when it has filters, text, images, links to other files or animation, or more than a marker's SVG may, or over 256 KiB of text; the style, font, fallback and halo are kept and have no effect while it has one, and giving them says so; refused for other kinds), "##,
                 r##""path"?: picture file (picture: read, and remembered as its file, so a picture whose image goes missing names it and layout.update can read it again; an address is refused, and image and path together; northArrow: an SVG file, read as svg is, not remembered, svg and path together refused; refused in the browser, which has no file paths: give its image or svg; refused for other kinds), "##,
-                r##""layer"?: name|id (table, chart; colorbar: a raster layer, default the top visible raster with a colour scale, not drawn by classes, which a legend lists; profile: a raster layer held whole, not read in place, default the top one shown), "##,
+                r##""layer"?: name|id (table, chart; colorbar: a raster layer, or a vector layer drawn by Graduated Colors (a box per class, its bounds at the edges, classes switched off left out), default the top visible raster with a colour scale, not drawn by classes, which a legend lists; profile: a raster layer held whole, not read in place, default the top one shown), "##,
                 r##""field"?: (chart: a numeric field, default the layer's first; any field when it groups and counts, default then the field it groups by), "##,
                 r##""label"?: a field (chart: each bar's label when not grouped), "##,
                 r##""group"?: a field (chart: a bar per value of this field, its statistic of field over that value's features; blank values make one "(blank)" bar; default none, a bar per feature), "##,
@@ -355,7 +355,8 @@ pub fn commands() -> Vec<C> {
                 r##""y"?, "##,
                 r##""w"?, "##,
                 r##""h"?: mm, "##,
-                r##""background"?: {"fill"?: "#RRGGBB"|"#RRGGBBAA" (default white), "outline"?: colour (default #222222), "width"?: the outline's points of 1/96 inch (default 0, none), "radius"?: mm, its corners (0 to 50), "padding"?: mm it reaches past the box on every side (0 to 50)} | null (a box drawn behind the element, turned with a turned text; none by default; a map frame takes none, so it is refused for grid, extentIndicator and section)}"##,
+                r##""background"?: {"fill"?: "#RRGGBB"|"#RRGGBBAA" (default white), "outline"?: colour (default #222222), "width"?: the outline's points of 1/96 inch (default 0, none), "radius"?: mm, its corners (0 to 50), "padding"?: mm it reaches past the box on every side (0 to 50)} | null (a box drawn behind the element, turned with a turned text; none by default; a map frame takes none, so it is refused for grid, extentIndicator and section), "##,
+                r##""shadow"?: {"dx"?, "dy"?, "blur"?, "color"?, "opacity"?, as in layout.update} | null (a soft shadow drawn just under the element; rectangle, ellipse, circle, picture, and text or dynamicText given a background in the same call; refused for other kinds; a map frame takes one with layout.update)}"##,
             ),
         ),
         C::new("layout.update", "Element Properties", "Publish › Element", update).inputs(update_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files)).params(
@@ -442,7 +443,7 @@ pub fn commands() -> Vec<C> {
                 r##""mapGraticule"?: bool (map frame: false leaves its map's own graticule out, the map view keeping it; true draws it where the map has it on; refused for other elements), "##,
                 r##""shape"?: "rectangle"|"circle"|"ellipse"|"polygon"|"lasso"|{"layer", "where"?, "buffer"?} (map frame: as layout.addFrame takes it), "points"?: [[u, v], …] (map frame: a polygon or lasso shape's corners, 0..1 across the frame, given with its "shape"), "border"?: {"color"?: "#RRGGBB"|"#RRGGBBAA", "width"?: points (1/96 inch), 0 to 20, 0 for none} | null (map frame: the outline along its shape, default #303030 and 0.8, the keys not given keeping theirs; null gives the default back; refused for other elements), "##,
                 r##""section"?: {"name": the section line it changes, "newName"?, "direction"?, "at"?, "color"?, "width"?, "dash"? ([] or null for solid), as in layout.addElement, the keys not given keeping theirs, "remove"?: true to remove it} (map frame; refused for other elements), "##,
-                r##""layer"?: name|id (colorbar: "" for the top visible raster with a colour scale, not drawn by classes), "##,
+                r##""layer"?: name|id (colorbar: a raster layer or a vector layer drawn by Graduated Colors; "" for the top visible raster with a colour scale, not drawn by classes), "##,
                 r##""field"?, "##,
                 r##""label"?, "##,
                 r##""group"?, "##,
@@ -480,7 +481,7 @@ pub fn commands() -> Vec<C> {
                 r##""svg"?: SVG text (northArrow: as in layout.addElement; null or blank removes it and brings the arrow back; refused for other elements), "##,
                 r##""path"?: a PNG or JPEG file (picture: read again, its image replacing the one it has, and remembered as its file; a file missing, over 16 MB, not a PNG or JPEG, or one that can't be drawn is refused and the picture left as it was; image and path together are refused; refused in the browser, which has no file paths: give its image; northArrow: an SVG file read as svg is, svg and path together refused; null leaves each as it is; refused for other elements), "##,
                 r##""background"?: {"fill"?, "outline"?, "width"?, "radius"?, "padding"?, as in layout.addElement, the keys not given keeping theirs} | null (removes it); a map frame takes none, "##,
-                r##""shadow"?: {"dx"?: mm right, "dy"?: mm down (each -25 to 25; default 1.5 and 2), "blur"?: mm the edge spreads (0 to 12, default 3), "color"?: "#RRGGBB"|"#RRGGBBAA" (default black), "opacity"?: 0 to 1 (default 0.35)}, the keys not given keeping theirs | null (removes it) (a soft shadow drawn just under the element, cast by its fill and outline and turned with it; in PNG at the export's resolution, in PDF and SVG as a picture of up to 300 dpi under its vectors; only a rectangle or an ellipse casts one so far)}"##,
+                r##""shadow"?: {"dx"?: mm right, "dy"?: mm down (each -25 to 25; default 1.5 and 2), "blur"?: mm the edge spreads (0 to 12, default 3), "color"?: "#RRGGBB"|"#RRGGBBAA" (default black), "opacity"?: 0 to 1 (default 0.35)}, the keys not given keeping theirs | null (removes it) (a soft shadow drawn just under the element and turned with it, cast by a rectangle's or an ellipse's fill and outline, a map frame's shape and border (a circle, ellipse, polygon or a layer's polygons; its rectangle when they can't shape it), a picture's opaque pixels, and a text's background: a text without one is refused, and taking its background away with null takes its shadow too, and says so; in PNG at the export's resolution, in PDF and SVG as a picture of up to 300 dpi under its vectors; refused for other kinds)}"##,
             ),
 
         ),
@@ -542,7 +543,7 @@ pub fn commands() -> Vec<C> {
         C::new("layout.save", "Save Layout File", "Publish › Save As", |s, p| {
             super::exports::file_command(s, "layout.save", p, |s, out| {
                 let l = active(s, p)?.clone();
-                Ok(super::exports::Made::new(crate::project::layout_file_within(&l, out)?, json!({"path": out.path})))
+                Ok(super::exports::Made::new(crate::project::layout_file_within(&l, &s.project.maps, out)?, json!({"path": out.path})))
             })
         }).inputs(object_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()

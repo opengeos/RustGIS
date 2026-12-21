@@ -1000,7 +1000,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 - **Colorbar**: the colour scale of a raster layer in the frame's map, as the map draws it (its
   stretch, colour ramp and enhancement): a gradient bar for a stretch or a tinted hillshade,
   steps labelled at their breaks for Classify, and a block per value for Unique Values and colour
-  tables. Its properties pick the **Layer** (unless one is picked, the top visible raster with a
+  tables. A vector layer drawn by **Graduated Colors**, when picked, shows a box per class, all
+  as wide, in its symbol's colours (a polygon's or a point's fill, a line's stroke), its breaks
+  at the boxes' edges with the layout's
+  decimal mark, and no number at an open first or last class, so that edge stays bare. Classes
+  switched off are left out, and adding or picking the layer says which (an edge where one was
+  left out shows both its neighbours' bounds); with every class off it draws an empty
+  placeholder and says so. A bound that isn't a number is left unwritten, and said. A layer
+  drawn with stacked strokes or fills (its own or a class's) is refused, saying why, as is any
+  other vector layer, and points drawn as bins or a heat map, with what a colorbar can show; a layer restyled so after it was picked draws an empty placeholder, which an export
+  says with the reason. Its properties pick the **Layer** (the
+  map's rasters and Graduated Colors layers; unless one is picked, the top visible raster with a
   colour scale, not drawn by classes: a legend lists a land cover's classes, and a colorbar
   added over a map with only such rasters draws an empty placeholder and says so), the
   **Title** (the units, such as `Elevation (m)`; the layer's name to start with; a title wider than the colorbar
@@ -1019,6 +1029,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   renamed or removed (it is kept by name, like a table or chart frame's layer) until another is
   picked. From a command:
   `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3,"textSize":12,"decimals":1}`.
+  For a Graduated Colors layer: `layout.addElement={"kind":"colorbar","layer":"Countries","title":"Population"}`.
 - **Shapes**: **Rectangle**, **Circle**, **Ellipse** and **Line** add a shape in the middle of
   the page, to frame, highlight or divide parts of it. The Line menu starts a horizontal, vertical
   or diagonal line; turn it to any angle with its rotation handle or properties.
@@ -1314,17 +1325,27 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update={"element":4,"background":{"fill":"#FFFFFFCC","radius":1,"padding":1.5}}`; the keys
   not given keep theirs, and `"background":null` removes it. `layout.addElement` takes it too. A
   map frame draws its own map and paper, so a background on one is refused.
-- **Shadow**: a rectangle or an ellipse can cast a soft shadow on what is under it, to lift a box,
-  a card or a badge off the page. The shadow is the shape's fill and outline (an ellipse's is
-  round), moved right and down, blurred, and drawn just under the shape, over what is lower on the
-  page; it moves, resizes, hides and turns with the shape, and still falls right and down on the
-  page when the shape is turned. Set it by command (there is no Shadow section in the Format pane yet):
+- **Shadow**: a rectangle, an ellipse, a map frame, a picture or a text with a background can cast
+  a soft shadow on what is under it, to lift a box, a card, an inset map or a badge off the page.
+  The shadow follows what the element draws: a rectangle's or an ellipse's fill and outline (an
+  ellipse's is round); a map frame's shape and border, so a circle, an ellipse, a polygon or a
+  frame shaped by a layer's polygons casts along its shape, not its box (one whose polygons can't
+  shape it is drawn as its rectangle and casts as one); a picture's opaque pixels, so a logo with a
+  clear background casts the shadow of the logo; and a text's background box, padding and rounded
+  corners included. A text casts one only with a background: its Shadow box is greyed until
+  **Background** is on, and taking the background away takes the shadow too, and says so. The
+  shadow is moved right and down, blurred, and drawn just under the element, over what is lower on
+  the page; it moves, resizes, hides and turns with the element, and still falls right and down on
+  the page when the element is turned. Turn on **Shadow** in the element's Format pane, then set
+  its **Offset across** and **Offset down**, its **Softness** (how far its edge spreads), its
+  **Color** and its **Opacity**; each change is one undo step. From a command:
   `layout.update={"element":4,"shadow":{"dx":1.5,"dy":2,"blur":3,"color":"#000000","opacity":0.35}}`,
   in millimetres (offsets -25 to 25, blur 0 to 12) and an opacity of 0 to 1; those are the defaults,
   which `"shadow":{}` gives a new shadow (one already there keeps its values), the keys not given
-  keep theirs, and `"shadow":null` removes it. A PNG export draws it at the export's resolution;
-  in a PDF or SVG it is a picture of up to 300 dpi under the shape, which stays a vector shape.
-  Other kinds refuse a shadow so far.
+  keep theirs, and `"shadow":null` removes it. `layout.addElement` takes it too, for a rectangle,
+  an ellipse, a circle, a picture, and a text given a background in the same call. A PNG export
+  draws it at the export's resolution; in a PDF or SVG it is a picture of up to 300 dpi under the
+  element, which stays as it was. Other kinds (a line, a legend, a scale bar…) refuse a shadow.
 - **Ink**: a legend, a colorbar, a table and a chart draw their text and lines in dark grey; turn on
   **Ink** in the Format pane and pick its colour to read them on a dark page or over imagery. It
   starts white when the colour shown at the element's centre is dark, and dark grey otherwise: that
