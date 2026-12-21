@@ -829,7 +829,11 @@ fn opaque_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map
 ///
 /// The response is the picker's, a `Group` a caller can name with `labelled_by`: a plain scope's
 /// node is one screen readers never see.
-fn alpha_picker(ui: &mut Ui, app: &mut RustGisApp, current: rustgis_engine::map::Rgba) -> (egui::Response, Option<rustgis_engine::map::Rgba>) {
+fn alpha_picker(
+    ui: &mut Ui,
+    app: &mut RustGisApp,
+    current: rustgis_engine::map::Rgba,
+) -> (egui::Response, Option<rustgis_engine::map::Rgba>) {
     // The picker's own state while it shows this colour: the hue stays where it was on black or grey.
     let id = ui.next_auto_id().with("alpha_picker");
     let kept = ui.data(|d| d.get_temp::<([u8; 4], egui::ecolor::Hsva)>(id)).filter(|(c, _)| *c == current.0);
@@ -2240,20 +2244,21 @@ fn graticule_menu(ui: &mut Ui, app: &mut RustGisApp) {
     }
     let set = app.session.map().graticule_color.is_some();
     let current = app.session.map().graticule_rgba();
-    let name = ui.horizontal(|ui| {
-        let name = ui.label(tl!("Grid color"));
-        if ui
-            .add_enabled(set, egui::Button::new(tl!("Default")))
-            .on_hover_text(tl!("The basemap's grid color"))
-            .on_disabled_hover_text(tl!("The grid already has the basemap's color"))
-            .clicked()
-            && let Err(e) = app.run("map.graticule", json!({"color": null}))
-        {
-            app.session.notify(e, true);
-        }
-        name
-    })
-    .inner;
+    let name = ui
+        .horizontal(|ui| {
+            let name = ui.label(tl!("Grid color"));
+            if ui
+                .add_enabled(set, egui::Button::new(tl!("Default")))
+                .on_hover_text(tl!("The basemap's grid color"))
+                .on_disabled_hover_text(tl!("The grid already has the basemap's color"))
+                .clicked()
+                && let Err(e) = app.run("map.graticule", json!({"color": null}))
+            {
+                app.session.notify(e, true);
+            }
+            name
+        })
+        .inner;
     // Drawn in the menu: a colour button's picker is a popup of its own, and opening it closed the
     // menu (#4529). Named by its label, for a screen reader. The saved color's RGB is kept at no
     // opacity, so raising only the opacity keeps the color.
@@ -8655,7 +8660,8 @@ mod tests {
     /// (a quick tap). `finger`: no hover before the press and `PointerGone` after the release, as a
     /// finger tap in a browser gives.
     fn tap_at(h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2, held: bool, finger: bool) {
-        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let button =
+            |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         if !finger {
             h.event(egui::Event::PointerMoved(at));
             h.step();
@@ -8813,7 +8819,8 @@ mod tests {
         let before = h.get_by_label("n00").rect();
         let mut at = h.get_by_label("pop_max").rect().center();
         let touch = |phase, pos| egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase, pos, force: None };
-        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
         h.event(touch(egui::TouchPhase::Start, at));
         h.event(button(at, true));
         h.step();
