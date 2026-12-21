@@ -3558,10 +3558,16 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         {
             return add_source_read(s, p, Origin::Path(path), Some(source.map_err(|e| e.with_context(path))?), whole, None);
         }
+        // A point cloud opened ahead and changed since is refused rather than opened again here,
+        // on the window thread, where a list's tiles would be read without progress or Cancel.
         #[cfg(not(target_arch = "wasm32"))]
         if rustgis_data::vpc::is_cloud_path(path)
-            && let Some(Opened { source, whole, .. }) = take_opened(s, path, lidar_crs_text(p), None)
+            && let Some(opened) = super::reads::take::<Opened>(s, &in_place_key(path, lidar_crs_text(p), None))
         {
+            if !opened.current(path) {
+                return Err(format!("{path}: it changed while it was being opened: add it again"));
+            }
+            let Opened { source, whole, .. } = opened;
             return add_source_read(s, p, Origin::Path(path), Some(source.map_err(|e| e.with_context(path))?), whole, None);
         }
         return add_source(s, p, Origin::Path(path), None);
@@ -4243,6 +4249,11 @@ pub(crate) struct Opened {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Opened {
+    /// Whether `path` (and the files it reads) is as it was when it was opened.
+    fn current(&self, path: &str) -> bool {
+        self.stamp.is_some() && self.stamp == file_stamp(path)
+    }
+
     /// Opens a file where the command runs (the command line, Python, or no opening made ahead).
     fn here(open: impl FnOnce() -> rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>) -> Self {
         Self { stamp: None, source: open(), whole: None }
@@ -4361,7 +4372,8 @@ fn keep_chosen(src: &mut dyn rustgis_data::source::FeatureSource, fields: Option
 
 /// The size and modification time (where the file system keeps one) of `path` and of the files
 /// beside it with the same name before the extension, in any case (a Shapefile's parts, or a
-/// GeoPackage's SQLite WAL/SHM/journal sidecars), by name.
+/// GeoPackage's SQLite WAL/SHM/journal sidecars), by name; and of a virtual point cloud's tiles,
+/// by path.
 /// One that names no file (a dangling link) is left out, as the opening can't read it either;
 /// `None` when the folder can't be listed or another can't be looked at.
 #[cfg(not(target_arch = "wasm32"))]
@@ -4384,6 +4396,9 @@ fn file_stamp(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::ti
             Err(_) => return None,
         }
     }
+    if rustgis_data::vpc::is_vpc_name(&path.to_string_lossy()) {
+        stamp.extend(rustgis_data::vpc::tile_stamps(path)?);
+    }
     stamp.sort();
     Some(stamp)
 }
@@ -4394,7 +4409,7 @@ fn file_stamp(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::ti
 #[cfg(not(target_arch = "wasm32"))]
 fn take_opened(s: &mut Session, path: &str, crs: Option<&str>, encoding: Option<&str>) -> Option<Opened> {
     let opened = super::reads::take::<Opened>(s, &in_place_key(path, crs, encoding))?;
-    (opened.stamp.is_some() && opened.stamp == file_stamp(path)).then_some(opened)
+    opened.current(path).then_some(opened)
 }
 
 /// The key of Add Data's opening of `path` in place, in the coordinate system `crs` names (see
@@ -4449,12 +4464,14 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
         let text = lidar_crs_text(p);
         let crs = parse_lidar_crs(p).ok()?;
         let key = in_place_key(path, text, None);
-        let path = path.to_string();
-        let copy = b(p, "stream") == Some(false);
+        let (path, q) = (path.to_string(), p.clone());
         return Some(super::reads::ahead(NAME, key, move || {
             let stamp = file_stamp(&path);
             let source = rustgis_data::source::open_path_with_lidar_crs(Path::new(&path), None, &[], crs);
-            let whole = source.as_ref().ok().filter(|_| copy).map(|src| rustgis_data::source::materialize(src.as_ref()));
+            // Read whole here when Add Data copies it: with `"stream": false`, or as an engineering
+            // drawing, which is always copied ([`streams_source`]).
+            let copy = |src: &dyn rustgis_data::source::FeatureSource| streams_source(src, &q).is_some_and(|(stream, _)| !stream);
+            let whole = source.as_ref().ok().filter(|src| copy(src.as_ref())).map(|src| rustgis_data::source::materialize(src.as_ref()));
             Opened { stamp, source, whole }
         }));
     }

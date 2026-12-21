@@ -44,9 +44,10 @@ impl LidarSource {
         Self::from_read(crate::lidar::read_sample(std::io::Cursor::new(bytes), name, crs)?)
     }
 
-    /// Opens the tiles a virtual point cloud lists as one cloud ([`crate::vpc`]).
-    pub fn open_vpc(path: &Path, name: &str, crs: Option<Crs>) -> Result<LidarSource> {
-        Self::from_read(crate::vpc::read(path, name, crs)?)
+    /// Opens the tiles a virtual point cloud lists as one cloud ([`crate::vpc`]), with the colour
+    /// fields when `colours` (a saved layer that had them) though no tile has colours now.
+    pub fn open_vpc(path: &Path, name: &str, crs: Option<Crs>, colours: bool) -> Result<LidarSource> {
+        Self::from_read(crate::vpc::read(path, name, crs, colours)?)
     }
 
     /// Keeps the file count separate from its retained display sample.

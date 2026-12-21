@@ -293,6 +293,14 @@ impl GeoJsonSource {
         }
         let mut notes = crate::loss::Notes::new();
         members.report(scan.skipped, &mut notes);
+        // A virtual point cloud's list under another name is read as its tiles' outlines, and said.
+        if let Some(place) = scan.places.first() {
+            file.rewind()?;
+            let (mut pos, mut buf) = (0u64, Vec::new());
+            if read_place(&mut BufReader::new(&mut file), &mut pos, &mut buf, place).is_some_and(|f| crate::vpc::names_point_cloud(&f)) {
+                notes.push(crate::loss::Note::plain(crate::vpc::NAMES_POINT_CLOUDS));
+            }
+        }
         let reproject = Reproject::known(declared_crs(&rest, &mut notes)?);
         // The declaration may come after the features, so only now can each be tried: those with
         // a place the declared system can't give in longitude/latitude are counted and said, and

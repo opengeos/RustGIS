@@ -2370,10 +2370,11 @@ impl SourceLayer {
         cancelled || slot.lock().ok().is_some_and(|r| r.is_some())
     }
 
-    /// Whether opening the saved source starts a native local LAS or LAZ read.
+    /// Whether opening the saved source starts a native local point cloud read (LAS, LAZ, or a
+    /// list of them), which a window opens off the frame once the project is in: with a system
+    /// given to it or not, as reading and sampling it grows with its points and tiles.
     pub fn reopens_assigned_point_cloud(&self) -> bool {
-        if self.lidar_crs.is_none()
-            || self.postgis.is_some()
+        if self.postgis.is_some()
             || self.mysql.is_some()
             || self.sqlserver.is_some()
             || self.path.as_deref().is_some_and(rustgis_data::source::is_remote_name)
@@ -2457,8 +2458,8 @@ impl SourceLayer {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 if reopen_point_cloud {
-                    let (path, crs) = (std::path::PathBuf::from(p), self.lidar_crs);
-                    return self.open_local(move || rustgis_data::source::open_path_with_lidar_crs(&path, None, &[], crs));
+                    let (path, crs, saved) = (std::path::PathBuf::from(p), self.lidar_crs, fields.to_vec());
+                    return self.open_local(move || rustgis_data::source::open_path_with_lidar_crs(&path, None, &saved, crs));
                 }
                 let path = std::path::Path::new(p);
                 if let Some(g) = &self.gdal

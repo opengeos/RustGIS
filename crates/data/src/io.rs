@@ -2744,6 +2744,20 @@ fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections:
                     return Err(error);
                 }
                 scan.summary.members = members;
+                // A virtual point cloud's list under another name is read as its tiles' outlines,
+                // and said: its first feature, parsed again, tells.
+                let names_point_clouds = scan
+                    .ranges
+                    .first()
+                    .and_then(|&(start, end)| text.get(start..end))
+                    .and_then(|first| serde_json::from_str::<Json>(first).ok())
+                    .is_some_and(|first| crate::vpc::names_point_cloud(&first));
+                let said = |mut report: ReadReport| {
+                    if names_point_clouds {
+                        report.messages.push(crate::loss::Note::plain(crate::vpc::NAMES_POINT_CLOUDS));
+                    }
+                    report
+                };
                 // Only the returned root members remain live. The sink's running
                 // total also included the deserializer's now-released key scratch.
                 scan.direct.make_room(limit, geojson_object_bytes(&rest).saturating_add(allocation_block(name.len())));
@@ -2765,7 +2779,7 @@ fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections:
                     ds.features = columns.builder.finish();
                     let declared = declared_crs(&rest, &mut report.messages)?;
                     let (ds, report) = settle_geojson(ds, report, declared, columns.zm)?;
-                    return Ok((ds, report, skipped_collection));
+                    return Ok((ds, said(report), skipped_collection));
                 }
                 let staging = crate::memory::allocation_block(scan.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()));
                 let rows = scan.ranges.into_iter().map(|(start, end)| {
@@ -2775,7 +2789,7 @@ fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections:
                 });
                 let skipped_collection = scan.summary.skipped_collection;
                 let (ds, report) = finish_geojson(name, &rest, scan.summary, budget, staging, 0, rows)?;
-                Ok((ds, report, skipped_collection))
+                Ok((ds, said(report), skipped_collection))
             }
             Some(_) => {
                 drop(scan);
@@ -4652,6 +4666,8 @@ fn read_geojson_value_budget(
         }
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     };
+    // A virtual point cloud's list under another name is read as its tiles' outlines, and said.
+    let names_point_clouds = rows.iter().take(16).any(crate::vpc::names_point_cloud);
     let mut summary = CollectionSummary { collections, ..Default::default() };
     let mut decoded = allocation_block(rows.capacity().saturating_mul(size_of::<Json>()));
     for row in &rows {
@@ -4676,7 +4692,10 @@ fn read_geojson_value_budget(
         Ok((GeoJsonRow::Parsed(row), decoded))
     });
     let skipped_collection = summary.skipped_collection;
-    let (ds, report) = finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)?;
+    let (ds, mut report) = finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)?;
+    if names_point_clouds {
+        report.messages.push(crate::loss::Note::plain(crate::vpc::NAMES_POINT_CLOUDS));
+    }
     Ok((ds, report, skipped_collection))
 }
 

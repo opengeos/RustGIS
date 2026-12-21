@@ -1027,7 +1027,11 @@ pub fn open_path_with_lidar_crs(
         "parquet" | "geoparquet" => parquet::open_any_path(path, &name),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_path(path, &name)?)),
         "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path_with_crs(path, &name, lidar_crs)?)),
-        "vpc" => Ok(Box::new(lidar::LidarSource::open_vpc(path, &name, lidar_crs)?)),
+        "vpc" => {
+            // A saved layer's colour fields are kept, though no tile the list names now has any.
+            let colours = saved.iter().any(|f| f.name == "red");
+            Ok(Box::new(lidar::LidarSource::open_vpc(path, &name, lidar_crs, colours)?))
+        }
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => Ok(Box::new(gpkg::GpkgSource::open(path, layer)?)),
         // Only large GeoJSON files are read in place (see `geojson`); `is_source_name` leaves

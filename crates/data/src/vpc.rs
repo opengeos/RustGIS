@@ -23,6 +23,18 @@ const MAX_TILES: usize = 10_000;
 /// Tiles named in the notice of those left out; the rest are counted.
 const NAMED: usize = 3;
 
+/// What a GeoJSON FeatureCollection whose features name LAS or LAZ files among their assets is told
+/// as it is read: a virtual point cloud's list under another name, or STAC items of point clouds.
+pub const NAMES_POINT_CLOUDS: &str = "its features name LAS or LAZ files, as a virtual point cloud's list does: their outlines are shown, not their points (a list of tiles on this computer opens as points when it is named .vpc)";
+
+/// Whether a GeoJSON feature names a LAS or LAZ file among its `assets` ([`NAMES_POINT_CLOUDS`]).
+pub(crate) fn names_point_cloud(feature: &serde_json::Value) -> bool {
+    let href = |asset: &serde_json::Value| asset.get("href").and_then(serde_json::Value::as_str).map(str::to_string);
+    feature.get("assets").and_then(serde_json::Value::as_object).is_some_and(|assets| {
+        assets.values().filter_map(href).any(|h| crate::lidar::is_lidar_name(h.split(['?', '#']).next().unwrap_or(&h)))
+    })
+}
+
 /// Whether a file name is a virtual point cloud's (`.vpc`).
 pub fn is_vpc_name(name: &str) -> bool {
     name.to_ascii_lowercase().ends_with(".vpc")
@@ -478,6 +490,25 @@ fn listed_crs(listed: parse::Listed, read: &mut Vec<(String, Option<Crs>)>) -> O
     from_wkt.or_else(|| epsg(listed.projjson)).or_else(|| epsg(listed.epsg))
 }
 
+/// The size and modification time of each tile file a list names, by its path, for one that keeps
+/// what it read of the list (Add Data's opening made ahead) only while its tiles are as they were.
+/// `None` when the list can't be read; a tile that can't be looked at is left out, as its read
+/// leaves it out too.
+pub fn tile_stamps(path: &Path) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
+    regular(path).ok()?;
+    let mut text = Vec::new();
+    std::fs::File::open(path).ok()?.take(MAX_VPC_BYTES + 1).read_to_end(&mut text).ok()?;
+    if text.len() as u64 > MAX_VPC_BYTES {
+        return None;
+    }
+    let (found, _) = tiles(&text, "", path.parent().unwrap_or(Path::new("."))).ok()?;
+    let stamps = found.into_iter().filter_map(|tile| {
+        let m = std::fs::metadata(&tile.path).ok()?;
+        Some((tile.path.into_os_string(), m.len(), m.modified().ok()))
+    });
+    Some(stamps.collect())
+}
+
 /// Refuses a path that isn't a regular file, before it is opened: opening a named pipe waits for a
 /// writer, and Cancel can't end that.
 fn regular(path: &Path) -> Result<()> {
@@ -672,21 +703,24 @@ impl System {
 /// point counts. `crs` overrides every tile's own system, and the list's for a tile stands in for
 /// one the tile can't give. A tile that can't be read is said and left out, a tile named again is
 /// read once, and tiles in different systems are refused.
-pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
-    read_within(path, name, crs, Limits::READ)
+/// With `colours` (a saved layer that had them), the colour fields are kept, empty when no tile has
+/// colours now, and said.
+pub(crate) fn read(path: &Path, name: &str, crs: Option<Crs>, colours: bool) -> Result<Cloud> {
+    read_within(path, name, crs, Limits { colours, ..Limits::READ })
 }
 
 /// What a list's read may take: the points it shows, the points its LAZ tiles decompress, and its
-/// threads (by the work and the setting when not given).
+/// threads (by the work and the setting when not given); and whether it keeps the colour fields.
 #[derive(Clone, Copy)]
 struct Limits {
     points: usize,
     decompress: u64,
     threads: Option<usize>,
+    colours: bool,
 }
 
 impl Limits {
-    const READ: Limits = Limits { points: MAX_POINTS, decompress: LIST_DECOMPRESSED, threads: None };
+    const READ: Limits = Limits { points: MAX_POINTS, decompress: LIST_DECOMPRESSED, threads: None, colours: false };
 }
 
 /// [`read`] within `limits`.
@@ -755,6 +789,9 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, limits: Limits) -> Res
         }
     }
     let wide = has_rgb && brightest > 255;
+    // A saved layer's colour fields, which no tile it lists now gives.
+    let emptied = limits.colours && !has_rgb;
+    let has_rgb = has_rgb || limits.colours;
 
     let mut ds = Dataset::new(name, GeometryType::Point, crate::lidar::fields(has_rgb));
     let mut shown = 0u64;
@@ -854,6 +891,11 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, limits: Limits) -> Res
         ds.crs = crs;
         ds.held_in = held_in;
     }
+    if emptied {
+        report.messages.push(Note::plain(format!(
+            "{name}: none of the tiles it lists now has colours: its red, green and blue fields are kept, empty"
+        )));
+    }
 
     for s in said {
         let more = match s.tiles.saturating_sub(s.named.len()) {
@@ -925,6 +967,11 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, limits: Limits) -> Res
 mod tests {
     use super::*;
     use crate::Value;
+
+    /// A list's read, as for a layer added anew.
+    fn read(path: &Path, name: &str, crs: Option<Crs>) -> Result<Cloud> {
+        super::read(path, name, crs, false)
+    }
     use crate::lidar::tests::las;
     use crate::source::{FeatureSource, lidar::LidarSource};
     use serde_json::json;
@@ -982,7 +1029,7 @@ mod tests {
             assert_eq!(cloud.ds.features.row(0).unwrap().value(red), Value::Null);
             assert_ne!(cloud.ds.features.row(1).unwrap().value(red), Value::Null);
         }
-        let source = LidarSource::open_vpc(&dir.list(&["../tiles/a.las", "../tiles/b.las"]), "area", None).unwrap();
+        let source = LidarSource::open_vpc(&dir.list(&["../tiles/a.las", "../tiles/b.las"]), "area", None, false).unwrap();
         assert_eq!((source.info().format, source.info().count), ("LiDAR", Some(3)));
         assert!(crate::source::materialize(&source).is_ok());
     }
@@ -1007,7 +1054,7 @@ mod tests {
         assert_eq!(said[0].0, LossCode::DroppedFeature);
         assert!(said[0].1.contains("5 of its 6 tiles") && said[0].1.contains("and 2 more"), "{}", said[0].1);
         // What is left out keeps the cloud from being taken as whole.
-        let source = LidarSource::open_vpc(&list, "area", None).unwrap();
+        let source = LidarSource::open_vpc(&list, "area", None, false).unwrap();
         assert!(crate::source::materialize(&source).is_err());
     }
 
@@ -1100,7 +1147,7 @@ mod tests {
         let said = losses(&cloud);
         assert!(said.len() == 1 && said[0].0 == LossCode::DroppedFeature && said[0].1.contains("names a.las again"), "{said:?}");
         // The cloud is still read whole.
-        assert!(crate::source::materialize(&LidarSource::open_vpc(&list, "area", None).unwrap()).is_ok());
+        assert!(crate::source::materialize(&LidarSource::open_vpc(&list, "area", None, false).unwrap()).is_ok());
     }
 
     /// One notice for each kind of loss: tiles left out and a tile named again are said together.
@@ -1377,7 +1424,9 @@ mod tests {
         hrefs.push("../tiles/gone.las".into());
         let list = dir.list(&hrefs.iter().map(String::as_str).collect::<Vec<_>>());
         let utm = Crs::from_epsg(32616);
-        let on = |threads| read_within(&list, "area", utm, Limits { points: 60, decompress: 100, threads: Some(threads) }).unwrap();
+        let on = |threads| {
+            read_within(&list, "area", utm, Limits { points: 60, decompress: 100, threads: Some(threads), colours: false }).unwrap()
+        };
         let (one, four) = (on(1), on(4));
         assert_eq!(one.ds.features, four.ds.features);
         assert_eq!(one.report.messages.texts().collect::<Vec<_>>(), four.report.messages.texts().collect::<Vec<_>>());
@@ -1473,5 +1522,57 @@ mod tests {
             let other = Crs::from_epsg(32617);
             assert_eq!(read(&list, "area", other).unwrap().ds.crs, other);
         }
+    }
+    /// A saved layer's colour fields are kept, empty and said, when the only tile with colours is
+    /// gone: reopening it isn't refused as a changed schema (#5004).
+    #[test]
+    fn a_saved_layers_colours_are_kept_when_no_tile_has_them() {
+        let dir = Dir::new("kept-colours");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let list = dir.list(&["../tiles/a.las", "../tiles/gone.las"]);
+        let cloud = super::read(&list, "area", None, true).unwrap();
+        let names: Vec<_> = cloud.ds.fields.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["z", "intensity", "classification", "return", "red", "green", "blue"]);
+        assert_eq!(cloud.ds.features.value(0, 4), crate::ValueRef::Null);
+        assert!(cloud.report.messages.iter().any(|n| n.loss.is_none() && n.text.contains("kept, empty")), "{:?}", cloud.report.messages);
+        // Through the source, as a saved project opens it.
+        let saved = crate::lidar::fields(true);
+        let source = crate::source::open_path_for_fields(&list, None, &saved).unwrap();
+        assert_eq!(source.info().fields.len(), 7);
+        // A layer added anew has no colour fields to keep.
+        assert_eq!(read(&list, "area", None).unwrap().ds.fields.len(), 4);
+    }
+    /// A list under another name is read as GeoJSON, its tiles' outlines, and said as a list of
+    /// point clouds; GeoJSON without LAS or LAZ assets says nothing of it (#4998).
+    #[test]
+    fn a_list_read_as_geojson_is_said_to_name_point_clouds() {
+        let square = json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]});
+        let list = json!({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "geometry": square, "properties": {}, "assets": {"data": {"href": "./a.laz?sig=1"}}}
+        ]});
+        let (ds, report) = crate::io::read_geojson(&list.to_string(), "list").unwrap();
+        assert_eq!(ds.features.len(), 1);
+        assert!(report.messages.iter().any(|n| n.loss.is_none() && n.text == NAMES_POINT_CLOUDS), "{:?}", report.messages);
+        // Read in place, as a large file is.
+        let dir = Dir::new("list-as-geojson");
+        let path = dir.0.join("lists").join("area.json");
+        std::fs::write(&path, list.to_string()).unwrap();
+        let source = crate::source::geojson::GeoJsonSource::open_path(&path, "area").unwrap();
+        assert!(source.info().notes.iter().any(|n| n.text == NAMES_POINT_CLOUDS), "{:?}", source.info().notes);
+        let plain = json!({"type": "FeatureCollection", "features": [{"type": "Feature", "geometry": square, "properties": {}}]});
+        let (_, report) = crate::io::read_geojson(&plain.to_string(), "plain").unwrap();
+        assert!(report.messages.iter().all(|n| n.text != NAMES_POINT_CLOUDS));
+    }
+
+    /// A list's tile stamps change when a tile does, so an opening made before isn't taken (#4998).
+    #[test]
+    fn a_lists_tile_stamps_follow_its_tiles() {
+        let dir = Dir::new("tile-stamps");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let list = dir.list(&["../tiles/a.las", "../tiles/gone.las"]);
+        let before = tile_stamps(&list).unwrap();
+        assert_eq!(before.len(), 1);
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2), (1.5, 2.5, 3.5, 2)], 0);
+        assert_ne!(tile_stamps(&list).unwrap(), before);
     }
 }
