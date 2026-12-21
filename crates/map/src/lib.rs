@@ -9278,6 +9278,14 @@ mod tests {
         edit(&mut m, 0.2);
         // Whether or not that packing ended meanwhile, its index isn't used for the new boxes.
         assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows, "an index of the old boxes was used");
+        // A layer's index let go while it is packed stops that packing.
+        edit(&mut m, 0.25);
+        let _ = m.layers[0].projected_rows_where(near(p));
+        let _ = m.layers[0].projected_rows_where(near(p));
+        let slot = std::sync::Arc::clone(&m.layers[0].hit_index.0);
+        m.layers[0].clear_cache();
+        assert!(slot.lock().unwrap().building.is_none());
+        m.layers[0].projected_in(&flat, &key);
         // Boxes made anew on each change, asked for once each (a drag), are never packed.
         edit(&mut m, 0.3);
         assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows);

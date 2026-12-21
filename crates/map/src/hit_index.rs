@@ -21,7 +21,7 @@ use crate::source::{DrawnBoxes, PACKING_BYTES, f32_box};
 /// no index.
 pub const MIN_ROWS: usize = 1024;
 
-/// Up to this many rows the index is packed where it is first asked for, on the window's thread on
+/// Up to this many rows the index is packed where it is asked for the second time, on the window's thread on
 /// the desktop: about 20 ms for this many (6 ms for 50,000 rows, 107 ms for 500,000, in a release
 /// build), once for each version of the boxes, which drawing them again after an edit or a change of
 /// projection takes longer to make. Past it, on the desktop, it is packed on a worker, and until
@@ -54,12 +54,12 @@ fn inline_rows() -> usize {
 const FLOOR_ROWS: usize = 1_000_000;
 
 #[derive(Default)]
-struct State {
+pub(crate) struct State {
     /// The kept boxes the index, or the packing under way, is made from.
     of: Weak<Vec<Extent>>,
     tree: Option<Arc<DrawnBoxes>>,
     /// The ticket of the packing under way for `of`, on a worker.
-    building: Option<u64>,
+    pub(crate) building: Option<u64>,
     /// The last ticket given.
     tickets: u64,
     /// Whether `of` was asked for once, without an index: the next ask packs one.
@@ -71,11 +71,19 @@ struct State {
 
 /// A layer's index, or none yet. A copy of a layer starts without one.
 #[derive(Default)]
-pub(crate) struct Cache(Arc<Mutex<State>>);
+pub(crate) struct Cache(pub(crate) Arc<Mutex<State>>);
 
 impl Clone for Cache {
     fn clone(&self) -> Self {
         Cache::default()
+    }
+}
+
+/// A layer's index let go (replaced when its boxes are, or with the layer): a packing under way
+/// for it stops at its next check, as nothing can use what it makes.
+impl Drop for Cache {
+    fn drop(&mut self) {
+        self.lock().building = None;
     }
 }
 
