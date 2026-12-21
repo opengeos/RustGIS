@@ -710,14 +710,17 @@ fn a_window_of_a_zip_stops_on_cancel() {
 #[test]
 fn a_window_of_a_zip_needs_ranges() {
     let (archive, _) = zipped_cog(false);
-    let zipped = serve(archive.clone(), false);
+    let zipped = serve(archive, false);
     let mut s = world();
     let url = format!("{}/scenes.zip", zipped.base);
     let e = s.run("layer.addUrl", &json!({"url": url, "layer": "d/scene.tif", "bbox": BOX})).unwrap_err();
     assert_eq!(e, format!("{url}: the server doesn't answer byte-range requests: leave out \"bbox\" to read the whole member"));
     assert!(s.map().layer_by_name("scene").is_none());
-    let sent = zipped.sent.load(Ordering::SeqCst);
-    assert!(sent < archive.len(), "{sent} of {} octets", archive.len());
+    // Only the tail was asked for, by range, and no whole download followed it. (The octets the
+    // server wrote say nothing here: the socket buffers can take all of the archive before the
+    // client, which reads one octet past the tail, closes the connection, #5216.)
+    let asked = zipped.ranges.lock().unwrap().clone();
+    assert_eq!(asked, [format!("-{}", rustgis_data::zip_range::TAIL)]);
 }
 
 /// A member's GeoTIFF whose tiles lie past its own octets (cut short in the zip) is refused, not
