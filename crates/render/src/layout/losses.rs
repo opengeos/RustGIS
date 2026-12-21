@@ -220,15 +220,14 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     (lines.join("\n"), size, face, TextAlign::Left, 0.0, true, true, Some(fits), block)
                 }
                 // A colorbar's title in the lines it is drawn in (#2493), when it draws one: its
-                // frame's map has a raster with a colour scale (else it draws a placeholder).
+                // frame's map has a raster with a colour scale, or the Graduated Colors layer it
+                // names has a class shown (else it draws a placeholder).
                 // Its labels, too, when they would spill out of the element (#2638), as the colorbar
                 // lays them out ([`colorbar_plan`]).
                 ElementKind::Colorbar { frame, layer, title, orientation, ticks, tick_side, reverse, text_size, decimals, .. } => {
                     let ElementKind::MapFrame { map, .. } = &layout.element(*frame)?.kind else { return None };
                     let m = maps.get(map_index(maps, map)?)?;
-                    let scale = rustgis_map::layout::colorbar_layer(m, layer.as_deref())
-                        .and_then(|l| l.raster.as_ref())
-                        .and_then(rustgis_map::layout::color_scale)?;
+                    let scale = rustgis_map::layout::colorbar_layer(m, layer.as_deref()).and_then(rustgis_map::layout::colorbar_scale)?;
                     let bar = Bar {
                         title,
                         orientation: *orientation,

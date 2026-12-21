@@ -1,5 +1,6 @@
 use super::*;
 
+mod colorbar_classes;
 mod colorbar_labels;
 mod element_rotation;
 mod extent_fill;
@@ -3482,8 +3483,8 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
 }
 
 /// A layout with one map frame on `map` and a colorbar of its first raster, by name (one drawn by
-/// classes isn't a colorbar's by default, #1679), at 10–90 × 10–30 mm (a vertical one at 10–30 ×
-/// 10–90 mm), drawn at 96 dpi.
+/// classes isn't a colorbar's by default, #1679), or of its first layer when it has no raster
+/// (#5197), at 10–90 × 10–30 mm (a vertical one at 10–30 × 10–90 mm), drawn at 96 dpi.
 fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str) -> Pixmap {
     let mut l = Layout::new("Layout", 100.0, 100.0);
     let frame = l.add(
@@ -3511,7 +3512,7 @@ fn colorbar_page(map: &Map, orientation: Orientation, reverse: bool, title: &str
         },
     );
     let rect = if orientation == Orientation::Vertical { (10.0, 10.0, 20.0, 80.0) } else { (10.0, 10.0, 80.0, 20.0) };
-    let layer = map.layers.iter().find(|l| l.is_raster()).map(|l| l.name.clone());
+    let layer = map.layers.iter().find(|l| l.is_raster()).or_else(|| map.layers.first()).map(|l| l.name.clone());
     let kind = ElementKind::Colorbar {
         frame,
         layer,

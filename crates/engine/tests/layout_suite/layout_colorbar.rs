@@ -146,3 +146,72 @@ fn a_chart_still_takes_its_options_and_other_elements_take_neither() {
     refused(&mut s, "layout.addElement", json!({"kind": "rectangle", "textSize": 12}), "colorbars take textSize");
     refused(&mut s, "layout.update", json!({"element": rect, "textSize": 12}), "colorbars take textSize");
 }
+
+/// The sample's Countries drawn by Graduated Colors in five quantile classes (#5197).
+fn quantiles(s: &mut Session) {
+    let p = json!({"layer": "Countries", "type": "graduated", "field": "pop_est", "classes": 5, "method": "quantile"});
+    s.run("layer.symbology", &p).unwrap();
+}
+
+/// The notices said since `mark` that name classes left out.
+fn left_out(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("class")).collect()
+}
+
+#[test]
+fn a_colorbar_takes_a_graduated_vector_layer_and_refuses_another_renderer_saying_why() {
+    let (mut s, id) = barred();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let shows = "a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors";
+    let said = format!("'Countries' is drawn by Unique Values: {shows}");
+    refused(&mut s, "layout.addElement", json!({"kind": "colorbar", "layer": "Countries"}), &said);
+    refused(&mut s, "layout.update", json!({"element": id, "layer": "Countries"}), &said);
+    refused(&mut s, "layout.addElement", json!({"kind": "colorbar", "layer": "Nowhere"}), &format!("no layer 'Nowhere' in World: {shows}"));
+    let names = "layer is the name of a raster layer or of a vector layer drawn by Graduated Colors";
+    for bad in [json!(true), json!([]), json!({})] {
+        refused(&mut s, "layout.addElement", json!({"kind": "colorbar", "layer": bad}), names);
+    }
+    quantiles(&mut s);
+    let plain = bar(&s, id);
+    let added = s.run("layout.addElement", &json!({"kind": "colorbar", "layer": "Countries"})).unwrap()["element"].as_u64().unwrap();
+    assert_eq!(bar(&s, added)["layer"], json!("Countries"));
+    assert_eq!(bar(&s, added)["title"], json!("Countries"));
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    let set = bar(&s, id);
+    assert_eq!(set["layer"], json!("Countries"));
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(bar(&s, id), plain);
+    s.run("edit.redo", &Value::Null).unwrap();
+    assert_eq!(bar(&s, id), set);
+    let saved = serde_json::to_value(&s.project).unwrap();
+    let reopened = Project::from_json(&saved.to_string()).unwrap();
+    assert_eq!(serde_json::to_value(&reopened.layouts).unwrap(), saved["layouts"]);
+    // Set back to none, it follows the top raster again.
+    update(&mut s, id, json!({"layer": ""})).unwrap();
+    assert_eq!(bar(&s, id)["layer"], Value::Null);
+}
+
+#[test]
+fn a_colorbar_of_classes_switched_off_says_which_it_leaves_out() {
+    let (mut s, id) = barred();
+    quantiles(&mut s);
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    assert_eq!(left_out(&s, mark), Vec::<String>::new());
+    let countries = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    let rustgis_engine::map::Renderer::Graduated { off, .. } = &mut countries.renderer else { panic!("graduated") };
+    off.insert(1);
+    let said = "the colorbar leaves out 1 class of 'Countries' switched off, as the map draws none of their features: ";
+    let mark = s.notice_mark();
+    s.run("layout.addElement", &json!({"kind": "colorbar", "layer": "Countries"})).unwrap();
+    let notices = left_out(&s, mark);
+    assert!(notices.len() == 1 && notices[0].starts_with(said), "{notices:?}");
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    let notices = left_out(&s, mark);
+    assert!(notices.len() == 1 && notices[0].starts_with(said), "{notices:?}");
+    // Another change leaves it unsaid.
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"ticks": 3})).unwrap();
+    assert_eq!(left_out(&s, mark), Vec::<String>::new());
+}

@@ -42,6 +42,11 @@ pub enum ColorScale {
     Steps { edges: Vec<f64>, colors: Vec<Rgba> },
     /// A colour per value.
     Values(Vec<(f64, Rgba)>),
+    /// A vector layer's Graduated Colors classes (#5197): a box each, all as wide, low to high,
+    /// and the numbers written at their edges, one edge more than there are colours. An open end
+    /// has none; where a class switched off is left out, the edge between its neighbours has two,
+    /// the upper bound of the class below and the lower bound of the class above.
+    Classes { edges: Vec<Vec<f64>>, colors: Vec<Rgba> },
 }
 
 /// Most values a colorbar gives a block of their own (unique values, colour tables).
@@ -56,9 +61,12 @@ pub(super) const RAMP_SAMPLES: usize = 256;
 /// DEM leaves it to the DEM. A raster on a ramp (Stretch, a tinted hillshade) whose pixels aren't
 /// read yet keeps its place: it is returned with no colour scale to show, rather than the one of
 /// a raster under it.
+///
+/// A layer named is a raster or a vector layer drawn by Graduated Colors with classes: any other
+/// is refused ([`colorbar_refusal`]). None named, a vector layer is never the one.
 pub fn colorbar_layer<'a>(map: &'a Map, layer: Option<&str>) -> Option<&'a Layer> {
     match layer {
-        Some(n) => map.layer_by_name(n).filter(|l| l.is_raster()),
+        Some(n) => map.layer_by_name(n).filter(|l| colorbar_refusal(l).is_none()),
         None => map.layers.iter().filter(|l| map.shows(l)).find(|l| {
             l.raster.as_ref().is_some_and(|r| match r.data {
                 None => matches!(r.style.renderer, RasterRenderer::Stretch { .. } | RasterRenderer::ShadedRelief { ramp: Some(_), .. }),
@@ -135,4 +143,114 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
         }
         RasterRenderer::Rgb { .. } | RasterRenderer::ShadedRelief { ramp: None, .. } => None,
     }
+}
+
+/// What a colorbar can show, said where a layer named for one can't be.
+pub const COLORBAR_SHOWS: &str =
+    "a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors";
+
+/// Why a colorbar can't show `l`, named as its layer (#5197): `None` for a raster, or a vector
+/// layer drawn by Graduated Colors with classes; otherwise what draws it, and what a colorbar shows.
+pub fn colorbar_refusal(l: &Layer) -> Option<String> {
+    use crate::symbology::Renderer;
+    if l.is_raster() {
+        return None;
+    }
+    let drawn = match &l.renderer {
+        _ if l.geometry_type() == rustgis_data::GeometryType::None => "is a table, with nothing drawn",
+        Renderer::Graduated { breaks, symbols, .. } if breaks.is_empty() || symbols.is_empty() => {
+            "is drawn by Graduated Colors with no classes"
+        }
+        Renderer::Graduated { .. } => return None,
+        Renderer::Single(_) => "is drawn by a single symbol",
+        Renderer::Unique { .. } => "is drawn by Unique Values",
+        Renderer::Proportional { .. } => "is drawn by Proportional Symbols",
+    };
+    Some(format!("'{}' {drawn}: {COLORBAR_SHOWS}", l.name))
+}
+
+/// The scale a colorbar shows for `l`: a raster's colour scale ([`color_scale`]), or a vector
+/// layer's Graduated Colors classes ([`graduated_scale`]).
+pub fn colorbar_scale(l: &Layer) -> Option<ColorScale> {
+    match &l.raster {
+        Some(r) => color_scale(r),
+        None => graduated_scale(l),
+    }
+}
+
+/// A vector layer's Graduated Colors classes as a colorbar shows them (#5197): a box per class
+/// in its colour as the map draws it ([`class_colour`]), and its bounds at the boxes' edges, none
+/// at an open end ([`crate::symbology::OPEN_BELOW`], [`crate::symbology::OPEN_ABOVE`]) or where
+/// a bound isn't a number. The classes switched off are left out ([`colorbar_classes_off`] says
+/// which). `None` for another renderer, or when every class is off.
+pub fn graduated_scale(l: &Layer) -> Option<ColorScale> {
+    use crate::symbology::{OPEN_ABOVE, OPEN_BELOW, Renderer, graduated_low};
+    let Renderer::Graduated { breaks, symbols, min, off, .. } = &l.renderer else { return None };
+    let written = |v: f64| (v.is_finite() && v > OPEN_BELOW && v < OPEN_ABOVE).then_some(v);
+    let (mut edges, mut colors): (Vec<Vec<f64>>, Vec<Rgba>) = (Vec::new(), Vec::new());
+    let mut lo = graduated_low(breaks, *min);
+    for (i, (hi, symbol)) in breaks.iter().zip(symbols).enumerate() {
+        let below = std::mem::replace(&mut lo, *hi);
+        if off.contains(&i) {
+            continue;
+        }
+        // The edge under this box: the box before's upper bound, and this one's lower bound
+        // where a class left out between them makes the two differ.
+        match edges.last_mut() {
+            Some(edge) => edge.extend(written(below).filter(|v| !edge.contains(v))),
+            None => edges.push(written(below).into_iter().collect()),
+        }
+        edges.push(written(*hi).into_iter().collect());
+        colors.push(class_colour(l, i, symbol));
+    }
+    (!colors.is_empty()).then_some(ColorScale::Classes { edges, colors })
+}
+
+/// The colour Graduated Colors class `i` of `l`, drawn with `symbol`, shows on the map: a line's
+/// stroke, a polygon's or a point's fill. A polygon's top fill, or a line's top stroke, of its
+/// class's own stack (else the layer's) is the one seen, in its own colour if it has one.
+fn class_colour(l: &Layer, i: usize, symbol: &crate::symbology::Symbol) -> Rgba {
+    use crate::symbology::Renderer;
+    let (strokes, fills) = match &l.renderer {
+        Renderer::Graduated { class_strokes, class_fills, .. } => (class_strokes.get(&i), class_fills.get(&i)),
+        _ => (None, None),
+    };
+    match l.geometry_type() {
+        rustgis_data::GeometryType::Polyline => own_or(strokes, &l.line_strokes).last().and_then(|s| s.color).unwrap_or(symbol.stroke),
+        rustgis_data::GeometryType::Polygon => own_or(fills, &l.fill_layers).last().and_then(|f| f.color).unwrap_or(symbol.fill),
+        _ => symbol.fill,
+    }
+}
+
+/// A class's own stack, unless it has none (or an empty one): then the layer's.
+fn own_or<'a, T>(stack: Option<&'a Vec<T>>, layer: &'a [T]) -> &'a [T] {
+    stack.filter(|s| !s.is_empty()).map_or(layer, Vec::as_slice)
+}
+
+/// What a colorbar of `l` says of its Graduated Colors classes switched off, which it leaves out
+/// as the map draws none of their features: how many, and their legend labels (the first 5); or
+/// that it draws an empty placeholder, every class being off. `None` when none is off.
+pub fn colorbar_classes_off(l: &Layer) -> Option<String> {
+    use crate::symbology::Renderer;
+    let Renderer::Graduated { breaks, symbols, off, .. } = &l.renderer else { return None };
+    let classes = breaks.len().min(symbols.len());
+    let left_out: Vec<usize> = off.iter().copied().filter(|i| *i < classes).collect();
+    if left_out.is_empty() || l.is_raster() {
+        return None;
+    }
+    if left_out.len() == classes {
+        return Some(format!("the colorbar draws an empty placeholder: every class of '{}' is switched off", l.name));
+    }
+    let entries = l.renderer.class_entries();
+    let mut labels: Vec<String> = left_out.iter().take(5).filter_map(|i| entries.get(*i)).map(|e| e.label.clone()).collect();
+    if left_out.len() > 5 {
+        labels.push(format!("and {} more", left_out.len() - 5));
+    }
+    let n = left_out.len();
+    Some(format!(
+        "the colorbar leaves out {n} class{} of '{}' switched off, as the map draws none of their features: {}",
+        if n == 1 { "" } else { "es" },
+        l.name,
+        labels.join(", ")
+    ))
 }
