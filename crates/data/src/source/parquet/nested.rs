@@ -4,13 +4,14 @@
 //! read through the same checked pages and decoded-byte budget as the other fields.
 //!
 //! A list is a JSON array, a map an object (its keys as text), a struct an object of its fields.
-//! Leaves of booleans, integers, floats and text are read; a non-finite float is written as text
-//! (`"NaN"`, `"Infinity"`, `"-Infinity"`), which JSON has no number for. A column holding binary
-//! values, decimals, dates or times, or text in DELTA pages, isn't read.
+//! Leaves of booleans, integers, floats, decimals and text are read; a non-finite float is written
+//! as text (`"NaN"`, `"Infinity"`, `"-Infinity"`), which JSON has no number for, and a decimal
+//! exactly, as its digits. A column holding binary values, decimals of more than 38 digits, dates
+//! or times, or text in DELTA pages, isn't read.
 
 use super::{
-    Budget, ColumnValues, Levels, NESTED_LEVEL_BYTES, Pace, clock_kind, column_reader_within, decimal_scale, is_text, read_binary,
-    read_column_levels, text_len,
+    Budget, ColumnValues, Levels, NESTED_LEVEL_BYTES, Pace, clock_kind, column_reader_within, decimal_i128, decimal_scale, is_text,
+    read_binary, read_column_levels, text_len,
 };
 use crate::{DataError, Result, Value};
 use parquet::basic::{ConvertedType, Encoding, LogicalType, Repetition, Type as Physical};
@@ -63,6 +64,8 @@ enum Kind {
     Unsigned,
     Float,
     Text,
+    /// A decimal of this scale, held as integers or bytes.
+    Decimal(u32),
 }
 
 fn repetition(t: &Type) -> Repetition {
@@ -256,8 +259,26 @@ fn kind(c: &ColumnDescPtr) -> std::result::Result<Kind, String> {
     if clock_kind(c).is_some() {
         return refused("times of day");
     }
-    if decimal_scale(c).is_some() {
-        return refused("decimals");
+    if let Some(scale) = decimal_scale(c) {
+        let precision = match c.logical_type_ref() {
+            Some(LogicalType::Decimal(d)) => d.precision,
+            _ => c.type_precision(),
+        };
+        if precision > 38 {
+            return refused("decimals of more than 38 digits");
+        }
+        return match u32::try_from(scale) {
+            Ok(s)
+                if scale <= precision
+                    && matches!(
+                        c.physical_type(),
+                        Physical::INT32 | Physical::INT64 | Physical::FIXED_LEN_BYTE_ARRAY | Physical::BYTE_ARRAY
+                    ) =>
+            {
+                Ok(Kind::Decimal(s))
+            }
+            _ => refused("decimals"),
+        };
     }
     match c.physical_type() {
         Physical::BOOLEAN => Ok(Kind::Bool),
@@ -331,6 +352,13 @@ impl Leaf {
                     ColumnReader::Int64ColumnReader(mut r) => read!(r, I64),
                     ColumnReader::FloatColumnReader(mut r) => read!(r, F32),
                     ColumnReader::DoubleColumnReader(mut r) => read!(r, F64),
+                    // A decimal's bytes, as a BYTE_ARRAY decimal's are held.
+                    ColumnReader::FixedLenByteArrayColumnReader(mut r) => Slots::Text(
+                        read_column_levels(&mut r, take, max_def, &pace, Some(&place), &mut |_| Ok(()), Some(&mut levels))?
+                            .into_iter()
+                            .map(|v| v.map(|b| ByteArray::from(b.data().to_vec())))
+                            .collect(),
+                    ),
                     _ => return Err(DataError::Format(format!("GeoParquet: column '{name}' can't be read as JSON text"))),
                 }
             }
@@ -468,6 +496,34 @@ impl Rows<'_> {
         let at = leaf.at;
         leaf.at += 1;
         let unsigned = matches!(leaf.kind, Kind::Unsigned);
+        if let Kind::Decimal(scale) = leaf.kind {
+            let value = match &leaf.slots {
+                Slots::I32(v) => v.get(at).map(|n| n.map(i128::from)),
+                Slots::I64(v) => v.get(at).map(|n| n.map(i128::from)),
+                Slots::Text(v) => match v.get(at) {
+                    Some(Some(b)) => match decimal_i128(b.data()) {
+                        Some(n) => Some(Some(n)),
+                        None => {
+                            return Err(DataError::Format(format!("GeoParquet: column '{name}' holds a decimal longer than 38 digits")));
+                        }
+                    },
+                    Some(None) => Some(None),
+                    None => None,
+                },
+                _ => None,
+            };
+            return match value {
+                Some(Some(n)) => {
+                    push_decimal(out, n, scale);
+                    Ok(())
+                }
+                Some(None) => {
+                    out.push_str("null");
+                    Ok(())
+                }
+                None => Err(broken(name)),
+            };
+        }
         let written = match &leaf.slots {
             Slots::Bool(v) => v.get(at).map(|b| b.map(|b| out.push_str(if b { "true" } else { "false" }))),
             // An unsigned integer is stored in the bits of a signed one.
@@ -511,6 +567,24 @@ impl Rows<'_> {
 /// The refusal of a column whose levels don't make whole rows (a corrupt file).
 fn broken(name: &str) -> DataError {
     DataError::Format(format!("GeoParquet: the levels of column '{name}' don't fit together"))
+}
+
+/// The decimal `n` × 10^-`scale` as a JSON number, exactly: `1234` of scale 2 is `12.34`.
+fn push_decimal(out: &mut String, n: i128, scale: u32) {
+    if n < 0 {
+        out.push('-');
+    }
+    let digits = n.unsigned_abs().to_string();
+    let scale = usize::try_from(scale).unwrap_or(usize::MAX);
+    if scale == 0 {
+        out.push_str(&digits);
+        return;
+    }
+    let padded = format!("{digits:0>width$}", width = scale.saturating_add(1));
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    out.push_str(whole);
+    out.push('.');
+    out.push_str(fraction);
 }
 
 /// A float as JSON: its shortest text when finite, else as text JSON has no number for.
@@ -671,6 +745,43 @@ mod tests {
         w.write(&RecordBatch::try_new(schema, cols).unwrap()).unwrap();
         w.close().unwrap();
         out
+    }
+
+    /// Decimals as pyarrow writes them, in fixed-length bytes: a top-level column read as numbers,
+    /// and a list of them read as JSON text, exactly.
+    #[test]
+    fn decimals_in_fixed_length_bytes_are_read() {
+        use arrow_array::builder::Decimal128Builder;
+        let wkbs: Vec<Vec<u8>> = (0..2).map(|i| wkb::encode(&Geometry::Point(Coord { x: f64::from(i), y: 0.0 }))).collect();
+        let mut price = Decimal128Builder::new().with_precision_and_scale(20, 2).unwrap();
+        price.append_value(-123_456);
+        price.append_null();
+        let mut prices = ListBuilder::new(Decimal128Builder::new().with_precision_and_scale(38, 4).unwrap());
+        prices.values().append_value(12_345);
+        prices.values().append_value(-1);
+        prices.values().append_null();
+        prices.append(true);
+        prices.append(false);
+        let cols: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![1, 2])),
+            Arc::new(BinaryArray::from(wkbs.iter().map(Vec::as_slice).collect::<Vec<_>>())),
+            Arc::new(price.finish()),
+            Arc::new(prices.finish()),
+        ];
+        let names = ["id", "geometry", "price", "prices"];
+        let schema =
+            Arc::new(Schema::new(names.iter().zip(&cols).map(|(n, c)| Field::new(*n, c.data_type().clone(), true)).collect::<Vec<_>>()));
+        let mut out = Vec::new();
+        let mut w = ::parquet::arrow::ArrowWriter::try_new(&mut out, schema.clone(), None).unwrap();
+        w.write(&RecordBatch::try_new(schema, cols).unwrap()).unwrap();
+        w.close().unwrap();
+        let src = ParquetSource::open_bytes(out, "t").unwrap().with_columns(&["prices"]);
+        let fields = src.info().fields.clone();
+        assert_eq!(fields.iter().find(|f| f.name == "price").map(|f| f.ty), Some(crate::FieldType::Double));
+        let features = src.read(&ALL).unwrap().features;
+        assert_eq!(column(&fields, &features, "price"), [Value::Float(-123_456.0 * 10f64.powi(-2)), Value::Null]);
+        assert_eq!(column(&fields, &features, "prices"), [text("[1.2345,-0.0001,null]"), Value::Null]);
+        assert!(src.info().notes.iter().all(|n| !n.text.contains("decimal") && !n.text.contains("left out")), "{:?}", src.info().notes);
     }
 
     /// The values of `field` in the rows read, by id.
@@ -916,9 +1027,12 @@ mod tests {
         // Read cleanly, nothing is said to be left out of what was asked for.
         assert!(src.info().notes.iter().all(|n| !n.text.contains("asked for")), "{:?}", src.info().notes);
         let src = ParquetSource::open_bytes(legacy_file(&[vec![1], vec![]]), "t").unwrap().with_columns(&["dec", "dl"]);
-        let refused = "2 columns asked for were left out: dec (dec.d holds decimals), \
+        let refused = "1 column asked for was left out: \
             dl (dl.array holds text in DELTA pages, which a list or struct read as JSON doesn't take)";
         assert!(src.info().notes.iter().any(|n| n.text == refused), "{:?}", src.info().notes);
+        // A decimal is written exactly, as its digits.
+        let fields = src.info().fields.clone();
+        assert_eq!(column(&fields, &src.read(&ALL).unwrap().features, "dec"), [text(r#"{"d":12.34}"#), Value::Null]);
     }
 
     #[test]

@@ -2611,8 +2611,23 @@ fn number_stat(s: &Statistics, max: bool) -> Option<f64> {
                 _ => y,
             }
         }),
+        // A number field's bytes are a decimal's.
+        Statistics::ByteArray(v) => (if max { v.max_opt() } else { v.min_opt() }).and_then(|b| outward(decimal_bytes(b.data())?, max)),
+        Statistics::FixedLenByteArray(v) => {
+            (if max { v.max_opt() } else { v.min_opt() }).and_then(|b| outward(decimal_bytes(b.data())?, max))
+        }
         _ => stat(Some(s), max),
     }
+}
+
+/// A bound rounded to a double, moved out by one step past 2^53, where it may have been rounded
+/// in, so it still holds every value.
+fn outward(v: f64, max: bool) -> Option<f64> {
+    Some(match v.abs() > 9_007_199_254_740_992.0 {
+        true if max => v.next_up(),
+        true => v.next_down(),
+        false => v,
+    })
 }
 
 fn column_nulls(md: &ParquetMetaData, group: usize, col: usize) -> Option<u64> {
@@ -2650,9 +2665,36 @@ fn decimal_scale(c: &ColumnDescPtr) -> Option<i32> {
     }
 }
 
-/// The note for the decimal fields a Double may round (#3539): those stored as 64-bit integers
-/// whose values, before the scale, pass 2^53 in a row group's statistics, or may (a row group
-/// without them, and a precision of more than 15 digits). `cols` holds each field's leaf column.
+/// A decimal's unscaled value from its big-endian two's complement bytes, as FIXED_LEN_BYTE_ARRAY
+/// and BYTE_ARRAY decimals hold it, when it fits 16 bytes (a precision up to 38): longer bytes
+/// whose first ones only extend the sign do.
+fn decimal_i128(b: &[u8]) -> Option<i128> {
+    let (high, low) = b.split_at(b.len().saturating_sub(16));
+    let &first = low.first()?;
+    let sign = if first & 0x80 == 0 { 0 } else { 0xff };
+    if high.iter().any(|&x| x != sign) {
+        return None;
+    }
+    Some(low.iter().fold(if sign == 0 { 0 } else { -1 }, |v: i128, &x| (v << 8) | i128::from(x)))
+}
+
+/// [`decimal_i128`] as the nearest double, of any length: past 16 bytes (Arrow's 256-bit decimals,
+/// a precision up to 76, or more) the bytes are summed as a double, rounded as a double rounds.
+/// `None` for no bytes, or a value past the largest double.
+fn decimal_bytes(b: &[u8]) -> Option<f64> {
+    if let Some(v) = decimal_i128(b) {
+        return Some(v as f64);
+    }
+    let negative = b.first()? & 0x80 != 0;
+    // A negative value is -(its bits flipped) - 1: summed as a magnitude, which doesn't cancel.
+    let m = b.iter().fold(0.0f64, |m, &x| m * 256.0 + f64::from(if negative { !x } else { x }));
+    let v = if negative { -(m + 1.0) } else { m };
+    v.is_finite().then_some(v)
+}
+
+/// The note for the decimal fields a Double may round (#3539): those stored as 64-bit integers or
+/// as bytes whose values, before the scale, pass 2^53 in a row group's statistics, or may (a row
+/// group without them, and a precision of more than 15 digits). `cols` holds each field's leaf column.
 /// `None` when no field may be rounded.
 pub(super) fn rounded_decimals_note(md: &ParquetMetaData, fields: &[Field], cols: &[usize]) -> Option<crate::loss::Note> {
     const EXACT: u64 = 1 << 53;
@@ -2661,16 +2703,30 @@ pub(super) fn rounded_decimals_note(md: &ParquetMetaData, fields: &[Field], cols
         .iter()
         .map(|&col| {
             let c = schema.column(col);
-            if c.physical_type() != Physical::INT64 || decimal_scale(&c).is_none() {
+            let wide = matches!(c.physical_type(), Physical::INT64 | Physical::FIXED_LEN_BYTE_ARRAY | Physical::BYTE_ARRAY);
+            if !wide || decimal_scale(&c).is_none() {
                 return 0;
             }
             let precision = match c.logical_type_ref() {
                 Some(LogicalType::Decimal(d)) => d.precision,
                 _ => c.type_precision(),
             };
+            // Bounds of no bytes say nothing; past 16 bytes, one is taken to pass.
+            let past_bytes = |lo: &[u8], hi: &[u8]| match lo.is_empty() || hi.is_empty() {
+                true => precision > 15,
+                false => [lo, hi].iter().any(|b| decimal_i128(b).is_none_or(|v| v.unsigned_abs() > u128::from(EXACT))),
+            };
             let past = |rg: &parquet::file::metadata::RowGroupMetaData| match rg.columns().get(col).and_then(|m| m.statistics()) {
                 Some(Statistics::Int64(v)) => match (v.min_opt(), v.max_opt()) {
                     (Some(lo), Some(hi)) => lo.unsigned_abs() > EXACT || hi.unsigned_abs() > EXACT,
+                    _ => precision > 15,
+                },
+                Some(Statistics::ByteArray(v)) => match (v.min_opt(), v.max_opt()) {
+                    (Some(lo), Some(hi)) => past_bytes(lo.data(), hi.data()),
+                    _ => precision > 15,
+                },
+                Some(Statistics::FixedLenByteArray(v)) => match (v.min_opt(), v.max_opt()) {
+                    (Some(lo), Some(hi)) => past_bytes(lo.data(), hi.data()),
                     _ => precision > 15,
                 },
                 _ => precision > 15,
@@ -2771,7 +2827,8 @@ fn clock_value(n: i64, (unit, utc): (parquet::basic::TimeUnit, bool)) -> Value {
     Value::Text(text)
 }
 
-/// A field type for a top-level column; `None` for types not read (binary, fixed-length).
+/// A field type for a top-level column; `None` for types not read (binary, fixed-length, unless
+/// they hold decimals).
 fn field_type(c: &ColumnDescPtr) -> Option<FieldType> {
     if clock_kind(c).is_some() {
         return Some(FieldType::Text);
@@ -2787,7 +2844,9 @@ fn field_type(c: &ColumnDescPtr) -> Option<FieldType> {
     }
     Some(match c.physical_type() {
         Physical::BOOLEAN => FieldType::Boolean,
-        Physical::INT32 | Physical::INT64 if decimal_scale(c).is_some() => FieldType::Double,
+        Physical::INT32 | Physical::INT64 | Physical::FIXED_LEN_BYTE_ARRAY | Physical::BYTE_ARRAY if decimal_scale(c).is_some() => {
+            FieldType::Double
+        }
         Physical::INT32 | Physical::INT64 => FieldType::Integer,
         Physical::FLOAT | Physical::DOUBLE => FieldType::Double,
         Physical::BYTE_ARRAY if is_text(c) => FieldType::Text,
@@ -3028,6 +3087,25 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
     let clock = clock_kind(&desc);
     let temporal = matches!(field_type(&desc), Some(FieldType::Date | FieldType::DateTime));
     let mut flags = Vec::new();
+    if let Some(scale) = scale.filter(|_| matches!(desc.physical_type(), Physical::FIXED_LEN_BYTE_ARRAY | Physical::BYTE_ARRAY)) {
+        // A decimal stored as bytes. A value its bytes can't give (none, or past the largest
+        // double) is read as empty and said as one that isn't a number.
+        let mut number = |b: Option<&[u8]>| {
+            let v = b.map(|b| decimal_bytes(b).map(|v| v * scale).filter(|v| v.is_finite()));
+            flags.push(if matches!(v, Some(None)) { INVALID } else { 0 });
+            v.flatten().map(Value::Float).unwrap_or_default()
+        };
+        let values = match read_binary(rg, col, take, budget, <[u8]>::len, None)? {
+            Some(bytes) => bytes.iter().map(|v| number(v.as_ref().map(ByteArray::data))).collect(),
+            None => match column_reader_within(rg, col, budget.limit)?.0 {
+                ColumnReader::FixedLenByteArrayColumnReader(mut r) => {
+                    read_column(&mut r, take, max_def)?.iter().map(|v| number(v.as_ref().map(|b| b.data()))).collect()
+                }
+                _ => Vec::new(),
+            },
+        };
+        return Ok(ColumnValues { values, flags });
+    }
     let name = rg.metadata().column(col).column_path().string();
     let mut int = |v: Option<i64>| {
         flags.push(0u8);
