@@ -7406,6 +7406,27 @@ mod tests {
         assert_eq!(h.state().session.map().graticule_color, None);
     }
 
+    /// The graticule menu's color picker takes a green typed at no opacity: `#33669900` with G set
+    /// to 255 saves `#33FF9900`, the opacity still 0 (the picker's numbers are bytes, and egui edits
+    /// them unmultiplied).
+    #[test]
+    fn the_graticule_color_takes_a_green_typed_at_no_opacity() {
+        let mut app = RustGisApp::with_sample();
+        app.session.run("map.graticule", &json!({"color": "#33669900"})).unwrap();
+        let mut h = tab_harness(app, view_tab);
+        let before = h.query_all_by_role(egui::accesskit::Role::SpinButton).count();
+        h.get_by_label("Graticule options").click();
+        h.run();
+        // The picker's numbers are R, G, B, A: the menu's 2nd.
+        h.query_all_by_role(egui::accesskit::Role::SpinButton).nth(before + 1).unwrap().focus();
+        h.run();
+        h.event(egui::Event::Text("255".into()));
+        h.run();
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(h.state().session.map().graticule_rgba().hex8(), "#33FF9900");
+    }
+
     /// The graticule menu's color picker keeps a saved color's RGB at no opacity: raising only the
     /// opacity of `#33669900` saves `#33669980`, not black at that opacity. Types the opacity (a
     /// byte) into the picker's A number, in the menu.

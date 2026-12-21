@@ -293,3 +293,34 @@ fn the_time_bars_field_choice_takes_a_pick() {
         assert!(h.query_by_label_contains("Field: when").is_some(), "the Layers menu is shown (held: {held})");
     }
 }
+
+/// A layer whose many whole-number columns lie between 1000 and 9999 (counts in the thousands,
+/// read as years) lists them all as date fields: the time bar's Field list scrolls, so its last
+/// row can be reached and picked (#4529).
+#[test]
+fn a_long_time_field_list_keeps_its_last_row_in_reach() {
+    let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1800.0, 1200.0));
+    let properties: serde_json::Map<String, serde_json::Value> = (0..100).map(|i| (format!("c{i:02}"), json!(1000 + i))).collect();
+    let text = json!({"type": "FeatureCollection", "features": [{
+        "type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]}, "properties": properties
+    }]})
+    .to_string();
+    let mut app = empty_app();
+    let (dataset, _) = read_geojson(&text, "Counts").unwrap();
+    app.session.map_mut().add_dataset(dataset);
+    app.run("time.bind", json!({"layer": "Counts", "field": "c00"})).unwrap();
+    let field = |app: &RustGisApp| app.session.map().layer_by_name("Counts").unwrap().time.as_ref().unwrap().field.clone();
+    let mut h = harness(app);
+    click(&mut h, "Layers (1)");
+    h.query_all_by_label_contains("Field: c00").next().expect("the Field row").click();
+    h.run();
+    // Rows read "{field} ({share}%)": every value of these reads as a year.
+    h.get_by_label("c99 (100%)").scroll_to_me();
+    h.run();
+    let r = h.get_by_label("c99 (100%)").rect();
+    assert!(window.contains_rect(r), "the last row is in the window: {r:?}");
+    h.get_by_label("c99 (100%)").click();
+    h.run();
+    assert_eq!(field(h.state()), "c99");
+    assert!(h.query_by_label_contains("Field: c99").is_some(), "the Layers menu is shown");
+}
