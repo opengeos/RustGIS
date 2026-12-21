@@ -8879,7 +8879,10 @@ Connection: close
     #[test]
     fn the_last_bytes_answered_whole_read_no_further_than_asked() {
         use std::io::Write;
-        const BODY: usize = 64 << 20;
+        // Larger than any socket buffers: Linux lets a loopback connection's grow to tens of MiB
+        // (`tcp_rmem`, `tcp_wmem`), so a quarter of this is past what they can hold. The server
+        // stops when the connection closes, so the size costs nothing when the fetch refuses.
+        const BODY: usize = 256 << 20;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
