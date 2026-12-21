@@ -145,8 +145,8 @@ fn apply(app: &mut RustGisApp, loaded: Loaded, add: bool) {
     if add {
         // The table keeps its own transformation: the file's isn't taken, and that is said.
         if let Some(t) = &transform {
-            app.session.say(rustgis_engine::data::loss::Note::loss(
-                rustgis_engine::data::loss::LossCode::DroppedValue,
+            app.session.say(Note::loss(
+                LossCode::DroppedValue,
                 crate::i18n::fmt(
                     "The transformation {t} that {file} names isn't taken: the table keeps its own",
                     &[("t", &georef_label(t)), ("file", &file)],
@@ -308,7 +308,7 @@ pub(super) fn save(app: &mut RustGisApp, format: &'static str) {
     let pts = match georef_points(&app.workflow.georef) {
         Ok(pts) => pts,
         Err((point, field)) => {
-            let field = georef_heads(georef_entry_crs(app))[field].clone();
+            let field = georef_heads(georef_entry_crs(app)).get(field).cloned().unwrap_or_default();
             app.workflow.error =
                 Some(crate::i18n::fmt("Point {n}: {field} isn't a number", &[("n", &point.to_string()), ("field", &field)]));
             return;

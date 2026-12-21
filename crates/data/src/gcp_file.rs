@@ -376,9 +376,14 @@ fn read_iiif(text: &str) -> Result<Loaded, String> {
             (Some("polynomial"), Some(3)) => Some("polynomial3".to_string()),
             (Some("thinPlateSpline"), _) => Some("spline".to_string()),
             _ => {
+                let named = match (t["type"].as_str(), t["options"]["order"].as_u64()) {
+                    (Some(kind), Some(order)) => format!("{kind} of order {order}"),
+                    (Some(kind), None) => kind.to_string(),
+                    _ => "of no type".to_string(),
+                };
                 notes.push(Note::loss(
                     LossCode::DroppedValue,
-                    format!("the transformation {} isn't one this program has: it was left out", t["type"]),
+                    format!("the transformation {named} isn't one this program reads: it was left out"),
                 ));
                 None
             }
@@ -398,13 +403,14 @@ fn feature_point(f: &Value) -> Result<Point, String> {
         return Err("not a Point".into());
     }
     let at = f["geometry"]["coordinates"].as_array().filter(|a| a.len() >= 2).ok_or("coordinates aren't [lon, lat]")?;
-    let (lon, lat) = (at[0].as_f64().filter(|v| v.is_finite()), at[1].as_f64().filter(|v| v.is_finite()));
+    let number = |v: Option<&Value>| v.and_then(Value::as_f64).filter(|v| v.is_finite());
+    let (lon, lat) = (number(at.first()), number(at.get(1)));
     let (Some(lon), Some(lat)) = (lon, lat) else { return Err("coordinates aren't numbers".into()) };
     if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
         return Err(format!("({lon}, {lat}) isn't a longitude and latitude"));
     }
     let px = f["properties"]["resourceCoords"].as_array().filter(|a| a.len() == 2).ok_or("resourceCoords isn't [x, y]")?;
-    let (col, row) = (px[0].as_f64().filter(|v| v.is_finite()), px[1].as_f64().filter(|v| v.is_finite()));
+    let (col, row) = (number(px.first()), number(px.get(1)));
     let (Some(col), Some(row)) = (col, row) else { return Err("resourceCoords aren't numbers".into()) };
     Ok(Point { col, row, x: lon, y: lat, on: true })
 }
@@ -460,8 +466,12 @@ fn write_iiif(out: &Out) -> Result<(String, Vec<Note>), String> {
         return Err("a local engineering system has no longitude and latitude, which an IIIF annotation holds".into());
     }
     let to_lonlat = out.crs.transformer().map_err(|e| format!("{} can't be taken to longitude and latitude: {e}", out.crs.label()))?;
+    // IIIF has no switch for a point, and what is switched off must never read as in use: those points are left out.
+    if !out.points.iter().any(|p| p.on) {
+        return Err("no point is switched on: an IIIF annotation can't hold the points that are switched off".into());
+    }
     let mut features = Vec::with_capacity(out.points.len());
-    for (i, p) in out.points.iter().enumerate() {
+    for (i, p) in out.points.iter().enumerate().filter(|(_, p)| p.on) {
         let at = if out.crs == Crs::LonLat {
             Some(rustgis_geom::Coord::new(p.x, p.y))
         } else {
@@ -481,7 +491,7 @@ fn write_iiif(out: &Out) -> Result<(String, Vec<Note>), String> {
     if off > 0 {
         notes.push(Note::loss(
             LossCode::DroppedValue,
-            format!("{off} point(s) switched off are written as the others: an IIIF annotation has no switch for a point"),
+            format!("{off} point(s) switched off are left out: an IIIF annotation has no switch for a point"),
         ));
     }
     let mut body = json!({"type": "FeatureCollection", "features": features});
@@ -670,8 +680,14 @@ mod tests {
         assert_eq!(back.format, Format::Iiif);
         assert_eq!(back.transformation.as_deref(), Some("affine"));
         assert_eq!(back.crs, Some(Crs::LonLat));
-        assert_eq!(back.points.len(), 4);
-        assert!(back.points.iter().all(|p| p.on), "IIIF has no switch");
+        // The point switched off is not in the file: nothing in it reads as in use that the user had switched off.
+        assert_eq!(back.points.len(), 3);
+        assert!(back.points.iter().all(|p| p.on));
+        assert!(!back.points.iter().any(|p| (p.col, p.row) == (50.0, 400.0)), "the switched-off point (50, 400) was left out");
+        assert!(notes.iter().any(|n| n.text.starts_with("1 point(s) switched off are left out")), "{notes:?}");
+        // With none switched on there is nothing to write.
+        let all_off: Vec<Point> = pts.iter().map(|p| Point { on: false, ..*p }).collect();
+        assert!(write(Format::Iiif, &out(&all_off, Crs::LonLat, Some(target))).unwrap_err().contains("no point is switched on"));
         assert_eq!((back.points[1].col, back.points[1].row, back.points[1].x, back.points[1].y), (300.5, 40.25, -73.0, 4.4));
 
         let on: Vec<Point> = pts.iter().map(|p| Point { on: true, ..*p }).collect();
@@ -701,6 +717,12 @@ mod tests {
         assert_eq!(l.transformation, None);
         let said = |s: &str| l.notes.iter().any(|n| n.text.contains(s));
         assert!(said("1 feature(s) skipped") && said("helmert") && said("resource mask") && said("at least three"));
+        // The note names the type and the order as read, without the JSON quotes.
+        let no_order = t.replace(r#"{"type":"helmert"}"#, r#"{"type":"polynomial"}"#);
+        let l = read(&no_order, None).unwrap();
+        assert!(l.notes.iter().any(|n| n.text.contains("the transformation polynomial isn't one this program reads")), "{:?}", l.notes);
+        let order = t.replace(r#"{"type":"helmert"}"#, r#"{"type":"polynomial","options":{"order":9}}"#);
+        assert!(read(&order, None).unwrap().notes.iter().any(|n| n.text.contains("polynomial of order 9")));
     }
 
     #[test]

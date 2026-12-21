@@ -1661,7 +1661,8 @@ fn fit_answer(pts: &[Gcp], kind: Option<Kind>, leave_one_out: bool) -> CmdResult
 
 /// `raster.gcpRead`: the control points a file's text holds (see [`rustgis_data::gcp_file`]). Bounded by its 8 MB and
 /// 1000 points; no Cancel, as nothing in it waits. It runs on the window's thread because the pane needs its answer in
-/// the frame that picked the file: one pass over at most 8 MB that stops at the 1001st point (a few milliseconds for a table, some tens for an annotation of that size).
+/// the frame that picked the file: one pass over at most 8 MB. A table stops at the 1001st point (a few milliseconds); an
+/// annotation is parsed whole first (some tens of milliseconds at that size).
 fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
     use rustgis_data::gcp_file;
     let text = ps(p, "text").ok_or("text is required: the file's text")?;

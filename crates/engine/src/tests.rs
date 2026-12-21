@@ -13445,7 +13445,7 @@ fn control_point_files_round_trip_and_say_what_they_lose() {
         .unwrap();
     assert_eq!(s.notices_since(mark).len(), 1, "the switched-off point has no place in IIIF: {:?}", s.notices_since(mark));
     let r = s.run("raster.gcpRead", &json!({"text": w["text"], "format": "iiif"})).unwrap();
-    assert_eq!((r["count"].as_u64(), r["transformation"].as_str(), r["crs"].as_str()), (Some(5), Some("affine"), Some("EPSG:4326")));
+    assert_eq!((r["count"].as_u64(), r["transformation"].as_str(), r["crs"].as_str()), (Some(4), Some("affine"), Some("EPSG:4326")));
 
     // The names QGIS and GDAL give a transformation are read, and IIIF holds the ones it has: no notice of a lost one.
     for (alias, order) in [("polynomial1", 1), ("affine", 1), ("polynomial2", 2)] {
