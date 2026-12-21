@@ -120,7 +120,8 @@ pub(crate) fn drawn_lines(expanded: String, case: TextCase, wrap: bool, width_mm
 /// where its pen starts, in pixels from the box's left edge, with every space between two words
 /// widened alike so the line's ink ends on `width`. Only spaces (U+0020) widen; letters keep
 /// their spacing. `None`, so the line is drawn at the left as it is, when it has no space between
-/// two words, or no room to spread into (it already reaches `width`, or a measure isn't a number).
+/// two words, or no room to spread into (it already reaches `width`, a word would end past it, or
+/// a measure isn't a number).
 pub(crate) fn spread_pieces(line: &str, width: f32, px: f32, face: text::Face, spacing: f32) -> Option<Vec<(&str, f32)>> {
     let body = line.trim_end_matches(' ');
     let lead = body.len() - body.trim_start_matches(' ').len();
@@ -143,7 +144,14 @@ pub(crate) fn spread_pieces(line: &str, width: f32, px: f32, face: text::Face, s
     }
     let &(last, last_pen, _) = pieces.last()?;
     let extra = (width - last_pen - text::styled_extent(last, px, face, spacing).1) / gaps as f32;
-    (extra.is_finite() && extra > 0.0).then(|| pieces.into_iter().map(|(p, pen, n)| (p, pen + extra * n as f32)).collect())
+    if !(extra.is_finite() && extra > 0.0) {
+        return None;
+    }
+    let spread: Vec<_> = pieces.into_iter().map(|(p, pen, n)| (p, pen + extra * n as f32)).collect();
+    // A negative spacing can draw a word's letters back over each other, so its ink may end past
+    // the next word's: a line whose words would reach past `width` stays as it is.
+    let fits = spread.iter().all(|&(p, pen)| pen + text::styled_extent(p, px, face, spacing).1 <= width + 0.5);
+    fits.then_some(spread)
 }
 
 /// [`spread_pieces`] for a box `width_mm` wide and a text of `size` points, the pens' starts in

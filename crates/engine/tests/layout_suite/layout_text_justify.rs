@@ -158,5 +158,5 @@ fn the_help_names_justify() {
     let help = s.registry.get("layout.addElement").unwrap().params;
     assert!(help.contains(r#""align"?: "left"|"center"|"right"|"justify""#), "{help}");
     let help = s.registry.get("layout.update").unwrap().params;
-    assert!(help.contains(r#""align"?: as in layout.addElement, "justify" too"#), "{help}");
+    assert!(help.contains(r#""align"?: as in layout.addElement ("justify" too)"#), "{help}");
 }

@@ -209,3 +209,34 @@ fn an_svg_justified_line_places_each_word() {
     let xs: Vec<f64> = justified.split("<tspan x=\"").skip(1).filter_map(|t| t.split('"').next()?.parse().ok()).collect();
     assert!(xs.iter().all(|x| (10.0..RIGHT).contains(x)) && xs.iter().any(|x| *x > 40.0), "{xs:?}");
 }
+
+/// A negative letter spacing can draw a word's letters back over each other, so a line's ink
+/// needn't end with its last word: no word of a spread line reaches past the box's right edge,
+/// where `text_area` takes the line's ink to end, and the page draws nothing past it. Without the
+/// spacing, the same text still spreads to the edge.
+#[test]
+fn a_tightened_justified_line_stays_in_its_box() {
+    let ppp = (WRAP_PX_PER_MM / PT_PER_MM) as f32;
+    let (px, width) = (12.0 * 1.33 * ppp, (40.0 * WRAP_PX_PER_MM) as f32);
+    let text = format!("a b {} c {}", "i".repeat(100), "W".repeat(100));
+    for letter_spacing in [-5.0, 0.0] {
+        let style = text_style(false, false, Default::default(), None, TextAlign::Left, letter_spacing).justified(true);
+        let spacing = style.spacing * 1.33 * ppp;
+        let (s, spread) = drawn_lines(text.clone(), TextCase::None, true, 40.0, 12.0, style);
+        for (line, _) in s.lines().zip(&spread).filter(|(_, on)| **on) {
+            for (piece, pen) in spread_pieces(line, width, px, style.face, spacing).unwrap_or_default() {
+                let right = pen + text::styled_extent(piece, px, style.face, spacing).1;
+                assert!(right <= width + 0.5, "{letter_spacing}: {piece:?} ends at {right} px, past {width}");
+            }
+        }
+        let ink = lines(&drawn(&page(&text, true, |k| {
+            if let ElementKind::Text { letter_spacing: l, .. } = k {
+                *l = letter_spacing;
+            }
+        })));
+        assert!(ink.len() > 2 && ink.iter().all(|(_, right)| *right <= RIGHT + 0.1), "{letter_spacing}: {ink:?}");
+        if letter_spacing == 0.0 {
+            assert!((ink[0].1 - RIGHT).abs() <= 0.1, "{ink:?}");
+        }
+    }
+}

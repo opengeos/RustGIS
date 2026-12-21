@@ -371,7 +371,7 @@ pub fn commands() -> Vec<C> {
                 r##""color"? (text, line, rectangle, ellipse: its outline; scaleBar: its lines, dark divisions and labels; legend, colorbar, table, chart, profile: its ink, as in layout.addElement, null giving it the default again; refused for other elements), "##,
                 r##""bold"?, "##,
                 r##""italic"?, "##,
-                r##""align"?: as in layout.addElement, "justify" too, "##,
+                r##""align"?: as in layout.addElement ("justify" too), "##,
                 r##""letterSpacing"?, "##,
                 r##""rotation"?: degrees clockwise, as in layout.addElement (refused for map frames, lines and arrows), "##,
                 r##""anchor"?: {"frame"?, "lon"?, "lat"?}|null (as in layout.addElement: the keys given over those it has, null for none; refused for map frames, lines, arrows and profiles), "##,
