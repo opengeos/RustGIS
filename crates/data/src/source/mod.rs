@@ -1990,6 +1990,11 @@ pub fn budget_setting() -> &'static str {
 /// What refusing a whole read past `budget` says: where the cap is changed, and, when the cap set
 /// as the read started (`cap`) was more, that the budget is less.
 fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> String {
+    whole_read_refusal_of(&info.name, budget, cap)
+}
+
+/// [`whole_read_refusal`] of the layer `name`.
+pub(crate) fn whole_read_refusal_of(name: &str, budget: u64, cap: Option<u64>) -> String {
     let change = budget_setting();
     let mib = 1 << 20;
     let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
@@ -1997,7 +2002,7 @@ fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> Strin
     let lowered = cap
         .filter(|&cap| budget < cap)
         .map_or_else(String::new, |cap| format!(", less than the {} MiB cap: the most the memory allowed", cap >> 20));
-    format!("{}: the whole-read budget is {limit}{lowered}. {WHOLE_READ_ADVICE}, or change the cap in {change}.", info.name)
+    format!("{name}: the whole-read budget is {limit}{lowered}. {WHOLE_READ_ADVICE}, or change the cap in {change}.")
 }
 
 /// Reads the rows a source gives one at a time; with `split`, as [`FeatureSource::visit_every_kind`]
