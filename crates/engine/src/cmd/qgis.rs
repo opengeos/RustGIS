@@ -305,7 +305,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                 report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
                 // Still said: what has no system of its own (annotations, bookmarks) is placed
                 // from the project's.
-                report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
+                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
             }
             Ok(()) if degrees.is_some_and(|g| !g.wgs84 || !g.greenwich) => {
                 let meridian = if degrees.is_some_and(|g| !g.greenwich) { ", its longitudes taken as from Greenwich" } else { "" };
@@ -316,7 +316,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                     None => format!("the project's coordinate system {shown}, drawn in Equirectangular on WGS 84{meridian}"),
                 };
                 report.lost("", NoteKind::Approximated, LossCode::ApproximatedMapProjection, detail);
-                report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
+                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
             }
             Ok(()) => {
                 if let Some(err) = project.crs_error.as_deref() {
@@ -327,7 +327,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                         format!("the project's coordinate system ({err}) didn't read; drawn in {fallback} {shown} instead"),
                     );
                 }
-                report_crs_note(&mut report, "", "the project's coordinate system", project.crs_note.as_ref());
+                report_crs_note(&mut report, "", "the project's coordinate system", &project.crs_notes);
             }
         }
     } else if let Some(err) = &project.crs_error {
@@ -716,9 +716,18 @@ fn add_styled_layer(
                 if let Some(layer_crs) = layer.crs.as_deref() {
                     q["crs"] = json!(layer_crs);
                     // `read_ascii` already reports datum losses from `crs` via `r.lost`; for a
-                    // Shapefile or DXF the definition's own note says them, WKT or PROJ.
-                    if !is_ascii {
-                        report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
+                    // Shapefile or DXF the definition's own note says them, WKT or PROJ. A vertical
+                    // system dropped is said here for a grid too, unless `crs` still names it (a
+                    // custom system keeps its whole text) and the grid's reading says it (#4859).
+                    if is_ascii {
+                        let vertical: Vec<_> = if rustgis_data::raster::wkt::vertical_note(layer_crs).is_some() {
+                            Vec::new()
+                        } else {
+                            layer.crs_notes.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).cloned().collect()
+                        };
+                        report_crs_note(report, name, "its coordinate system", &vertical);
+                    } else {
+                        report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
                     }
                 } else if let Some(err) = layer.crs_error.as_deref()
                     && file_path.is_file()
@@ -753,7 +762,7 @@ fn add_styled_layer(
                 q["crs"] = json!(layer_crs);
                 // `read_delimited_bytes` does not report a WKT's missing datum shift; forward
                 // the definition's own note here, WKT or PROJ, as for Shapefile and DXF.
-                report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
+                report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
             } else if embedded
                 && let Some(err) = layer.crs_error.as_deref()
                 && std::path::Path::new(path).is_file()
@@ -903,7 +912,7 @@ fn add_styled_layer(
                         if let Err(e) = ds.hold_as(parsed, Some(parsed)) {
                             report.approximated(name, format!("held in longitude/latitude, not in {} ({e})", parsed.label()));
                         } else if layer.crs.is_some() {
-                            report_crs_note(report, name, "its coordinate system", layer.crs_note.as_ref());
+                            report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
                         }
                     }
                     Err(e) => report.skipped(name, format!("its coordinate system {c}, which RustGIS can't read ({e})")),
@@ -2976,14 +2985,17 @@ fn crs_display(authid: Option<&str>, crs: &str) -> String {
     crs.to_string()
 }
 
-/// Records a datum/transformation note from resolving an embedded `<spatialrefsys>` definition
-/// into `report`, preserving its [`LossCode`] when present.
-fn report_crs_note(report: &mut Report, layer: &str, what: &str, note: Option<&rustgis_data::loss::Note>) {
-    let Some(note) = note else { return };
-    let text = format!("{what}: {}", note.as_str());
-    match note.loss {
-        Some(code) => report.lost(layer, NoteKind::Approximated, code, text),
-        None => report.approximated(layer, text),
+/// Records the notes from resolving an embedded `<spatialrefsys>` definition (a datum or
+/// transformation approximated, a vertical system dropped) into `report`, each keeping its
+/// [`LossCode`] when it has one.
+fn report_crs_note(report: &mut Report, layer: &str, what: &str, notes: &[rustgis_data::loss::Note]) {
+    for note in notes {
+        let text = format!("{what}: {}", note.as_str());
+        match note.loss {
+            Some(code @ LossCode::DroppedVerticalCrs) => report.lost(layer, NoteKind::Skipped, code, text),
+            Some(code) => report.lost(layer, NoteKind::Approximated, code, text),
+            None => report.approximated(layer, text),
+        }
     }
 }
 
@@ -3982,7 +3994,7 @@ mod tests {
                 crs: None,
                 crs_authid: None,
                 crs_error: None,
-                crs_note: None,
+                crs_notes: Vec::new(),
                 kind: if vector { "vector" } else { "raster" }.into(),
                 vector: false,
                 visible: true,
@@ -4021,7 +4033,7 @@ mod tests {
             crs: None,
             crs_authid: None,
             crs_error: None,
-            crs_note: None,
+            crs_notes: Vec::new(),
             kind: "raster".into(),
             vector: false,
             visible: true,
@@ -4214,7 +4226,7 @@ mod tests {
             crs: Some("EPSG:4326".into()),
             crs_authid: None,
             crs_error: None,
-            crs_note: None,
+            crs_notes: Vec::new(),
             source: qgis::Source::Other { provider: String::new() },
             style: qgis::Style::default(),
             annotations: vec![
@@ -4578,6 +4590,55 @@ mod tests {
             assert_eq!(datum_notes, usize::from(datum_noted), "{srs}: {out_csv}");
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Issue #4859: a layer's or the project's embedded WKT naming a vertical system for heights
+    /// is imported as its horizontal system, with one `dropped.vertical-crs` notice per system: for
+    /// an ASCII grid without a `.prj` and a DXF, and for a custom compound system whose kept
+    /// text still names the heights. A system without heights gives none.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn qgis_import_says_an_embedded_vertical_system_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("rustgis-qgis-vertical-crs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dem.asc"), "ncols 2\nnrows 2\nxllcorner 500000\nyllcorner 5000000\ncellsize 100\n1 2\n3 4\n").unwrap();
+        std::fs::write(
+            dir.join("lines.dxf"),
+            "  0\nSECTION\n  2\nENTITIES\n  0\nLINE\n  8\nRoads\n 10\n500000\n 20\n5000000\n 11\n500100\n 21\n5000000\n  0\nENDSEC\n  0\nEOF\n",
+        )
+        .unwrap();
+
+        let utm = rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::Epsg(32631)).unwrap();
+        let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
+        let custom = r#"PROJCS["Custom TM",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",3.5],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let vertical = LossCode::DroppedVerticalCrs.spec().id;
+        for (wkt, said) in [
+            (format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#), true),
+            (format!("{utm},{vert_cs}"), true),
+            (format!(r#"COMPD_CS["Custom + NAVD88 height",{custom},{vert_cs}]"#), true),
+            (utm.clone(), false),
+            (custom.to_string(), false),
+        ] {
+            let srs = format!("<srs><spatialrefsys><authid>USER:100001</authid><wkt>{wkt}</wkt></spatialrefsys></srs>");
+            let qgs = format!(
+                r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>USER:100000</authid><wkt>{wkt}</wkt></spatialrefsys></projectCrs><projectlayers>
+                <maplayer type="raster"><id>g</id><layername>Grid</layername><provider>gdal</provider><datasource>./dem.asc</datasource>{srs}</maplayer>
+                <maplayer type="vector"><id>d</id><layername>Lines</layername><provider>ogr</provider><datasource>./lines.dxf</datasource>{srs}</maplayer>
+                </projectlayers></qgis>"#
+            );
+            let mut s = Session::new(crate::Project::default());
+            let out = s.run("project.importQgis", &json!({"text": qgs, "dir": dir.display().to_string()})).unwrap();
+            assert_eq!(out["layers"], json!(["Lines", "Grid"]), "{out}");
+            let notes = out["notes"].as_array().unwrap();
+            for layer in ["", "Grid", "Lines"] {
+                let n = notes.iter().filter(|n| n["layer"] == layer && n["loss"] == vertical).count();
+                assert_eq!(n, usize::from(said), "{layer} {wkt}: {out}");
+            }
+            let given = s.losses_given().iter().any(|(code, _)| *code == LossCode::DroppedVerticalCrs);
+            assert_eq!(given, said, "{wkt}: {:?}", s.losses_given());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

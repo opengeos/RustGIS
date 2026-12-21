@@ -1284,8 +1284,9 @@ pub struct Project {
     /// Which fallback element supplied `crs` when the primary coordinate system did not read (for
     /// import notes); `None` when no substitution happened.
     pub crs_fallback: Option<CrsFallback>,
-    /// Datum or transformation approximation note from parsing an embedded WKT or PROJ definition.
-    pub crs_note: Option<rustgis_data::loss::Note>,
+    /// What parsing an embedded WKT or PROJ definition approximated or dropped: a datum or
+    /// transformation, or a compound system's vertical part (`dropped.vertical-crs`), one note each.
+    pub crs_notes: Vec<rustgis_data::loss::Note>,
     /// The view when it was saved: [xmin, ymin, xmax, ymax] in the project's coordinate system.
     pub extent: Option<[f64; 4]>,
     /// Its layers, top first, as its layer tree orders them.
@@ -1339,8 +1340,9 @@ pub struct ProjectLayer {
     /// Why `<srs>` could not be resolved (naming each definition kind tried and its parser error),
     /// when non-empty definitions were present and none could be parsed.
     pub crs_error: Option<String>,
-    /// Datum or transformation approximation note from parsing an embedded WKT or PROJ definition.
-    pub crs_note: Option<rustgis_data::loss::Note>,
+    /// What parsing an embedded WKT or PROJ definition approximated or dropped: a datum or
+    /// transformation, or a compound system's vertical part (`dropped.vertical-crs`), one note each.
+    pub crs_notes: Vec<rustgis_data::loss::Note>,
     /// QGIS's kind of layer (`vector`, `raster`, `vector-tile`, `annotation`, `mesh`, …).
     pub kind: String,
     /// A vector layer (`false`: raster, mesh, point cloud and the like).
@@ -1409,9 +1411,9 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
             (None, legacy) => legacy,
         }
     };
-    let (crs, crs_authid, crs_error, crs_note) = match project_srs {
-        Some(s) => (s.crs, s.authid, s.error, s.note),
-        None => (None, None, None, None),
+    let (crs, crs_authid, crs_error, crs_notes) = match project_srs {
+        Some(s) => (s.crs, s.authid, s.error, s.notes),
+        None => (None, None, None, Vec::new()),
     };
     let mut project = Project {
         title: child(root, "title").and_then(|t| t.text()).map(str::trim).unwrap_or_default().to_string(),
@@ -1419,7 +1421,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         crs_authid,
         crs_error,
         crs_fallback,
-        crs_note,
+        crs_notes,
         extent: canvas.and_then(|c| child(c, "extent")).and_then(extent_of),
         layers: Vec::new(),
         main_annotations: None,
@@ -1530,9 +1532,9 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
         }
         let style = read_style_node(ml, &name, report);
         let annotations = if kind == "annotation" { annotation::read(ml, dir, &name, report) } else { Vec::new() };
-        let (layer_crs, layer_crs_authid, layer_crs_error, layer_crs_note) = match child(ml, "srs").and_then(resolve_srs) {
-            Some(s) => (s.crs, s.authid, s.error, s.note),
-            None => (None, None, None, None),
+        let (layer_crs, layer_crs_authid, layer_crs_error, layer_crs_notes) = match child(ml, "srs").and_then(resolve_srs) {
+            Some(s) => (s.crs, s.authid, s.error, s.notes),
+            None => (None, None, None, Vec::new()),
         };
         layers.push((
             at,
@@ -1544,7 +1546,7 @@ pub fn read_project(text: &str, dir: &str, images: &mut ReadImage, report: &mut 
                 crs: layer_crs,
                 crs_authid: layer_crs_authid,
                 crs_error: layer_crs_error,
-                crs_note: layer_crs_note,
+                crs_notes: layer_crs_notes,
                 kind,
                 vector,
                 visible,
@@ -1991,9 +1993,9 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
     if annotations.is_empty() {
         return None;
     }
-    let (crs, crs_authid, crs_error, crs_note) = match child(node, "srs").and_then(resolve_srs) {
-        Some(s) => (s.crs, s.authid, s.error, s.note),
-        None => (None, None, None, None),
+    let (crs, crs_authid, crs_error, crs_notes) = match child(node, "srs").and_then(resolve_srs) {
+        Some(s) => (s.crs, s.authid, s.error, s.notes),
+        None => (None, None, None, Vec::new()),
     };
     Some(ProjectLayer {
         id: child(node, "id").and_then(|n| n.text()).unwrap_or_default().trim().to_string(),
@@ -2003,7 +2005,7 @@ fn main_annotations(node: Node, dir: &str, report: &mut Report) -> Option<Projec
         crs,
         crs_authid,
         crs_error,
-        crs_note,
+        crs_notes,
         kind: "annotation".to_string(),
         vector: false,
         visible: true,
@@ -2256,18 +2258,23 @@ struct ResolvedSrs {
     crs: Option<String>,
     authid: Option<String>,
     error: Option<String>,
-    note: Option<rustgis_data::loss::Note>,
+    notes: Vec<rustgis_data::loss::Note>,
 }
 
 /// Resolves a bare authority id string (legacy `<properties><SpatialRefSys><ProjectCrs>`).
 fn resolve_authid_only(a: &str) -> ResolvedSrs {
     if a.contains(':') && !a.contains('[') && !a.starts_with('+') {
         match rustgis_data::raster::Crs::parse(a) {
-            Ok(_) => ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, note: None },
-            Err(e) => ResolvedSrs { crs: None, authid: Some(a.to_string()), error: Some(format!("authid '{a}': {e}")), note: None },
+            Ok(_) => ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, notes: Vec::new() },
+            Err(e) => ResolvedSrs { crs: None, authid: Some(a.to_string()), error: Some(format!("authid '{a}': {e}")), notes: Vec::new() },
         }
     } else {
-        ResolvedSrs { crs: None, authid: Some(a.to_string()), error: Some(format!("authid '{a}': not a known authority code")), note: None }
+        ResolvedSrs {
+            crs: None,
+            authid: Some(a.to_string()),
+            error: Some(format!("authid '{a}': not a known authority code")),
+            notes: Vec::new(),
+        }
     }
 }
 
@@ -2294,7 +2301,8 @@ fn normalize_proj4(p: &str) -> Option<String> {
 
 /// Resolves a `<spatialrefsys>` element (or an element containing one):
 /// 1. `<authid>` when it is a known authority code (`EPSG:…`, `ESRI:…`, `OGC:CRS84`);
-/// 2. `<wkt>` (preferred) via [`rustgis_data::raster::wkt::read_wkt`]. A WKT whose root names an
+/// 2. `<wkt>` (preferred) via [`rustgis_data::raster::wkt::read_wkt_noted`], which also says a
+///    compound system's vertical part, or one after the text's own, isn't kept. A WKT whose root names an
 ///    EPSG authority is read as that code, the rule `read_wkt` keeps for every caller (GeoTIFF,
 ///    `.prj`). QGIS normally gives a modified system a `USER:` authid and no EPSG authority, so the
 ///    parameters are not checked against the code again here, as they are for an ESRI code;
@@ -2318,7 +2326,7 @@ fn resolve_srs(node: Node) -> Option<ResolvedSrs> {
         if a.contains(':') && !a.contains('[') && !a.starts_with('+') {
             match Crs::parse(a) {
                 Ok(_) => {
-                    return Some(ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, note: None });
+                    return Some(ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, notes: Vec::new() });
                 }
                 Err(e) => authid_err = Some(format!("authid '{a}': {e}")),
             }
@@ -2328,11 +2336,17 @@ fn resolve_srs(node: Node) -> Option<ResolvedSrs> {
     }
     let mut def_errors: Vec<String> = Vec::new();
     if let Some(w) = wkt_text {
-        match wkt::read_wkt(w) {
-            Ok((crs, note)) => match crs.transformer() {
+        match wkt::read_wkt_noted(w) {
+            Ok((crs, notes)) => match crs.transformer() {
                 Ok(_) => {
-                    let note = if crs.is_planetary() { wkt::typed_crs_note(w, crs) } else { note };
-                    return Some(ResolvedSrs { crs: Some(crs.definition_text()), authid: authid.map(str::to_string), error: None, note });
+                    // On another body the body's own notice says the system once; its heights'
+                    // vertical system, which isn't kept, is still said (#4859).
+                    let notes = if crs.is_planetary() {
+                        wkt::typed_crs_note(w, crs).into_iter().chain(wkt::vertical_note(w)).collect()
+                    } else {
+                        notes
+                    };
+                    return Some(ResolvedSrs { crs: Some(crs.definition_text()), authid: authid.map(str::to_string), error: None, notes });
                 }
                 Err(e) => def_errors.push(format!("WKT: {e}")),
             },
@@ -2346,14 +2360,18 @@ fn resolve_srs(node: Node) -> Option<ResolvedSrs> {
         };
         match parsed {
             Ok(crs) => {
-                let note = crs.lacks_datum_shift().then(|| rustgis_data::loss::Note::loss(LossCode::ApproximatedDatum, NO_DATUM_SHIFT));
-                return Some(ResolvedSrs { crs: Some(crs.definition_text()), authid: authid.map(str::to_string), error: None, note });
+                let notes = crs
+                    .lacks_datum_shift()
+                    .then(|| rustgis_data::loss::Note::loss(LossCode::ApproximatedDatum, NO_DATUM_SHIFT))
+                    .into_iter()
+                    .collect();
+                return Some(ResolvedSrs { crs: Some(crs.definition_text()), authid: authid.map(str::to_string), error: None, notes });
             }
             Err(e) => def_errors.push(format!("PROJ: {e}")),
         }
     }
     let error = if !def_errors.is_empty() { Some(def_errors.join("; ")) } else { authid_err };
-    Some(ResolvedSrs { crs: None, authid: authid.map(str::to_string), error, note: None })
+    Some(ResolvedSrs { crs: None, authid: authid.map(str::to_string), error, notes: Vec::new() })
 }
 
 /// A coordinate system element's (`<srs>`, `<projectCrs>`, `<Bookmark>`) resolved definition, or
