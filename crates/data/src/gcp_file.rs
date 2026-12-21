@@ -146,7 +146,8 @@ fn too_many() -> String {
 
 /// A cell as an error says it: cut, so a file of one huge cell doesn't put it whole in every message.
 fn shown(cell: &str) -> String {
-    let cut: String = cell.chars().take(32).collect();
+    // The cells keep a quoted cell's doubled quotes (they are slices of the line): shown, two are the one quote they stand for.
+    let cut: String = cell.replace("\"\"", "\"").chars().take(32).collect();
     if cut.len() < cell.len() { format!("{cut}…") } else { cut }
 }
 
@@ -244,6 +245,7 @@ fn cell_ranges(line: &str, separator: char) -> Vec<(usize, usize)> {
     cells
 }
 
+/// The cells of a line, as slices of it: a quoted cell without its outer quotes, its doubled quotes kept (`shown` undoubles them).
 fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
     match separator {
         Some(c) => cell_ranges(line, c).into_iter().map(|(from, to)| unquote(&line[from..to])).collect(),
@@ -1113,6 +1115,9 @@ mod tests {
         let l = read(&long, None).unwrap();
         assert_eq!(l.points.len(), 1);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed()); // test-wait: a bound on one pass, not a wait
+        // A column named with quotes is shown as its name in the notice that says it isn't read.
+        let l = read("sourceX,sourceY,mapX,mapY,\"Plaza \"\"Central\"\"\"\n1,2,3,4,x\n", None).unwrap();
+        assert!(l.notes.iter().any(|n| n.text.contains("Plaza \"Central\"") && !n.text.contains("\"\"")), "{:?}", l.notes);
     }
 
     #[test]
