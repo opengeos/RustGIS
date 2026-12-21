@@ -1829,7 +1829,8 @@ fn gradient_and_shapeburst_fills_read_back_as_written() {
 fn data_defined_settings_read_back_as_written() {
     use crate::symbol_by::SymbolBy;
     let by = SymbolBy {
-        size: Some("\"pop\" / 1000".into()),
+        // (Brackets in quoted text don't count where the size's factor is read back out.)
+        size: Some("case when \"k\" = ')(' then \"pop\" / 1000 else (2) end".into()),
         fill: Some("case when \"kind\" = 'a' then '#ff0000' else '0,0,255,128' end".into()),
         stroke: Some("'#123456'".into()),
         stroke_width: Some("\"w\" * 2".into()),
@@ -1850,7 +1851,7 @@ fn data_defined_settings_read_back_as_written() {
         assert_eq!(write_style(&back).unwrap().text, written.text);
     }
     // A point's angle from a field: alone, counterclockwise, and where an expression gives none.
-    for (ccw, expression) in [(false, None), (true, None), (false, Some("\"dir\" + 90"))] {
+    for (ccw, expression) in [(false, None), (true, None), (false, Some("\"dir\" + 90")), (true, Some("\"dir\" + 90"))] {
         let mut l = layer(GeometryType::Point);
         l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: ccw });
         l.symbol_by.angle = expression.map(str::to_string);
@@ -1861,7 +1862,8 @@ fn data_defined_settings_read_back_as_written() {
         match expression {
             None => assert_eq!(back.marker_rotation, l.marker_rotation, "{}", written.text),
             Some(e) => {
-                assert_eq!(back.symbol_by.angle.as_deref(), Some(format!("coalesce(({e}), \"heading\")").as_str()), "{}", written.text);
+                let field = if ccw { "-\"heading\"" } else { "\"heading\"" };
+                assert_eq!(back.symbol_by.angle.as_deref(), Some(format!("coalesce(({e}), {field})").as_str()), "{}", written.text);
             }
         }
     }
@@ -1912,10 +1914,38 @@ fn data_defined_settings_read_back_as_written() {
         other_off: false,
     };
     l.symbol_by.fill = by.fill.clone();
+    // The rest switched off and drawing nothing of its own too: written, switched on.
+    if let Renderer::Unique { other, other_off, .. } = &mut l.renderer {
+        (*other, *other_off) = (none, true);
+    }
     let written = write_style(&l).unwrap();
     assert!(!written.text.contains("render=\"false\""), "{}", written.text);
+    assert_eq!(written.text.matches("<category value=\"\"").count(), 1, "{}", written.text);
     let said = codes(&written);
     assert!(said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("classes switched off")), "{said:?}");
     let (back, _) = round_trip(&l);
     assert_eq!(back.symbol_by.fill, by.fill);
+    // An outline of no colour of its own that an expression colours is drawn; one of no width of
+    // its own that an expression widens too, as a hairline where it gives none (said).
+    for g in [GeometryType::Point, GeometryType::Polygon] {
+        let mut l = layer(g);
+        let mut s = Symbol::default_for(g, 0);
+        s.stroke = Rgba::TRANSPARENT;
+        l.renderer = Renderer::Single(s);
+        l.symbol_by.stroke = by.stroke.clone();
+        let written = write_style(&l).unwrap();
+        assert!(written.notes.is_empty(), "{g:?}: {:?}", codes(&written));
+        assert!(written.text.contains("name=\"outline_style\" type=\"QString\" value=\"solid\""), "{g:?}: {}", written.text);
+        s.stroke_width = 0.0;
+        l.renderer = Renderer::Single(s);
+        l.symbol_by.stroke_width = by.stroke_width.clone();
+        let written = write_style(&l).unwrap();
+        let said = codes(&written);
+        assert!(
+            said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("outlines of no width")),
+            "{said:?}"
+        );
+        let (back, _) = round_trip(&l);
+        assert_eq!(back.symbol_by, l.symbol_by, "{g:?}");
+    }
 }

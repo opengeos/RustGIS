@@ -13,7 +13,7 @@ use crate::effects::{Cluster, Displacement, DropShadow, Extrusion, HeatMap, Oute
 use crate::{Layer, Renderer, Rgba};
 
 /// Millimetres in a RustGIS point (1/96 inch).
-const MM_PER_POINT: f64 = 25.4 / 96.0;
+use super::MM_PER_POINT;
 
 /// A length in RustGIS points as millimetres.
 fn mm(points: f64) -> String {

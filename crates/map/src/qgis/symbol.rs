@@ -1901,7 +1901,7 @@ fn by_expression(
         if (k - 1.0).abs() < 1e-9 || !k.is_finite() {
             text
         } else {
-            // One a style written by RustGIS turned into millimetres: read as it was.
+            // An expression RustGIS's export turned into millimetres reads back as it was.
             unscaled(&text, k).unwrap_or_else(|| format!("({text}) * {}", (k * 1e6).round() / 1e6))
         }
     };
@@ -1931,17 +1931,22 @@ fn unscaled(text: &str, k: f64) -> Option<String> {
     let (inner, f) = text.strip_prefix('(')?.rsplit_once(") * ")?;
     let f: f64 = f.trim().parse().ok()?;
     // The brackets round `inner` must be its own: open nowhere below 0 inside it.
-    let mut depth = 0i32;
+    // (Brackets in quoted text and names don't count.)
+    let (mut depth, mut quote) = (0i32, None);
     for c in inner.chars() {
-        depth += match c {
-            '(' => 1,
-            ')' => -1,
-            _ => 0,
-        };
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => depth += 1,
+            (None, ')') => depth -= 1,
+            _ => {}
+        }
         if depth < 0 {
             return None;
         }
     }
+    let depth = if quote.is_some() { -1 } else { depth };
     ((f * k - 1.0).abs() < 1e-9 && depth == 0 && !inner.trim().is_empty()).then(|| inner.to_string())
 }
 

@@ -264,7 +264,8 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
                 let label = class_labels.get(value).unwrap_or(value);
                 say_control(value, said);
                 say_control(label, said);
-                let render = !off.contains(value) || draws(g, s, strokes, fills) || painted(layer, g, strokes, fills, said);
+                let shown = !off.contains(value) || draws(g, s, strokes, fills);
+                let render = shown || painted_by_expressions(layer, g, strokes, fills, said);
                 let _ = writeln!(
                     out,
                     "{pad}    <category value=\"{}\" label=\"{}\" symbol=\"{}\" render=\"{render}\" type=\"string\"/>",
@@ -281,7 +282,8 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
             // only when it draws nothing: RustGIS still draws it otherwise (as a class switched off).
             let strokes = if other_strokes.is_empty() { &layer.line_strokes } else { other_strokes };
             let fills = if other_fills.is_empty() { &layer.fill_layers } else { other_fills };
-            if !*other_off || draws(g, other, strokes, fills) {
+            let shown = !*other_off || draws(g, other, strokes, fills);
+            if shown || painted_by_expressions(layer, g, strokes, fills, said) {
                 let label = other_label.as_deref().unwrap_or(OTHER_VALUES);
                 say_control(label, said);
                 let _ = writeln!(
@@ -309,7 +311,8 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
                 let upper = if i == last { f64::MAX } else { *b };
                 let strokes = class_strokes.get(&i).unwrap_or(&layer.line_strokes);
                 let fills = class_fills.get(&i).unwrap_or(&layer.fill_layers);
-                let render = !off.contains(&i) || draws(g, s, strokes, fills) || painted(layer, g, strokes, fills, said);
+                let shown = !off.contains(&i) || draws(g, s, strokes, fills);
+                let render = shown || painted_by_expressions(layer, g, strokes, fills, said);
                 let _ = writeln!(
                     out,
                     "{pad}    <range lower=\"{}\" upper=\"{}\" label=\"{}\" symbol=\"{}\" render=\"{render}\"/>",
@@ -340,7 +343,7 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
 /// Whether a class switched off that draws nothing of its own is painted by the layer's
 /// expressions ([`data_defined`] writes them on its symbol): written switched on, so QGIS draws it
 /// as RustGIS does (said, since QGIS then clusters it too).
-fn painted(layer: &Layer, g: GeometryType, strokes: &[LineStroke], fills: &[FillLayer], said: &mut Said) -> bool {
+fn painted_by_expressions(layer: &Layer, g: GeometryType, strokes: &[LineStroke], fills: &[FillLayer], said: &mut Said) -> bool {
     let by = &layer.symbol_by;
     let plain = match g {
         GeometryType::Point | GeometryType::Polyline => strokes.is_empty(),
@@ -354,7 +357,7 @@ fn painted(layer: &Layer, g: GeometryType, strokes: &[LineStroke], fills: &[Fill
     let painted = plain && ink;
     if painted {
         said.approximated(
-            "classes switched off that draw only by the colours or sizes of expressions, written switched on, as RustGIS draws them",
+            "classes switched off that draw only by the colours, sizes or widths of expressions, written switched on, as RustGIS draws them",
         );
     }
     painted
@@ -459,12 +462,12 @@ fn symbol(
         GeometryType::Point | GeometryType::Polyline => strokes.is_empty(),
         _ => fills.is_empty(),
     };
-    data_defined(layer, g, plain, &mut layers, said);
+    data_defined(layer, g, s, plain, &mut layers, said);
     symbol_xml(kind, &layers, 6 + 2 * depth)
 }
 
-/// RustGIS's lengths (1/96 inch) as the millimetres the style's sizes are in: Import QGIS Style
-/// reads an expression of this factor back as it was.
+/// RustGIS's lengths (1/96 inch) as the millimetres the style's sizes are in (Import QGIS Style
+/// reads a size expression of this factor back as it was).
 const MM_PER_POINT: f64 = 25.4 / 96.0;
 
 /// The layer's sizes, colours and angles from fields or expressions ([`Layer::symbol_by`], and a
@@ -472,7 +475,7 @@ const MM_PER_POINT: f64 = 25.4 / 96.0;
 /// as Import QGIS Style reads them back: on a `plain` symbol (one marker, line or fill). Those on
 /// a marker of several marks, a line of several strokes or a polygon of several fills, and those
 /// RustGIS draws on no layer of the kind, are said.
-fn data_defined(layer: &Layer, g: GeometryType, plain: bool, layers: &mut [SymbolLayer], said: &mut Said) {
+fn data_defined(layer: &Layer, g: GeometryType, s: &Symbol, plain: bool, layers: &mut [SymbolLayer], said: &mut Said) {
     let by = &layer.symbol_by;
     let text = |e: &Option<String>| e.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string);
     let points = g == GeometryType::Point;
@@ -502,10 +505,7 @@ fn data_defined(layer: &Layer, g: GeometryType, plain: bool, layers: &mut [Symbo
         let on = if g == GeometryType::Polyline { "lines" } else { "polygons" };
         said.dropped(format!(
             "its {} from fields or expressions, kept but not drawn (RustGIS doesn't draw them on {on}), which a QGIS style can't keep undrawn",
-            match undrawn.as_slice() {
-                [.., last] if undrawn.len() > 1 => format!("{} and {last}", undrawn[..undrawn.len() - 1].join(", ")),
-                _ => undrawn.join(""),
-            }
+            joined(&undrawn)
         ));
     }
     // A field's angle: QGIS's clockwise, minus for one counterclockwise.
@@ -525,8 +525,25 @@ fn data_defined(layer: &Layer, g: GeometryType, plain: bool, layers: &mut [Symbo
                 None => set.push(("angle", t)),
             }
         }
+        // An outline of no colour or width of its own that an expression sets is drawn: QGIS
+        // draws none under the style "no".
+        let colour = s.stroke.a() > 0 || set.iter().any(|(name, _)| *name == "outlineColor");
+        let width_by = set.iter().any(|(name, _)| *name == "outlineWidth");
+        let outlined = g != GeometryType::Polyline && colour && (s.stroke_width > 0.0 || width_by);
+        if outlined && s.stroke_width <= 0.0 {
+            said.approximated(
+                "outlines of no width of their own whose width an expression sets, drawn by QGIS as hairlines where it gives none",
+            );
+        }
         for l in layers.iter_mut() {
             l.by.extend(set.iter().cloned());
+            if outlined {
+                for (k, v) in &mut l.props {
+                    if *k == "outline_style" {
+                        *v = "solid".into();
+                    }
+                }
+            }
         }
         return;
     }
@@ -547,6 +564,14 @@ fn data_defined(layer: &Layer, g: GeometryType, plain: bool, layers: &mut [Symbo
         said.dropped(format!(
             "its sizes, colours and angles from fields or expressions on {of}{turned}, which a QGIS style written by RustGIS doesn't hold yet"
         ));
+    }
+}
+
+/// `items` as a list in a sentence: "a", "a and b", "a, b and c".
+fn joined(items: &[&str]) -> String {
+    match items {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => items.concat(),
     }
 }
 
@@ -1071,7 +1096,7 @@ fn color(c: Rgba) -> String {
 
 /// A length in RustGIS points (1/96 inch) as millimetres.
 fn mm(points: f32) -> String {
-    num(f64::from(points) * 25.4 / 96.0)
+    num(f64::from(points) * MM_PER_POINT)
 }
 
 /// A number as Rust writes it shortest, so it reads back as the same `f64`.
