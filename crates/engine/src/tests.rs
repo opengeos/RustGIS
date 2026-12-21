@@ -46530,6 +46530,33 @@ fn change_detection_leaves_out_see_through_cells() {
     );
 }
 
+/// A layer copied from a GeoParquet publishes its edits to the file: the file then holds them and
+/// the layer reads `inSync`; one read in place has no record to publish with.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_layer_copied_from_a_geoparquet_publishes_its_edits_to_it() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-publish-parquet-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("towns.parquet");
+    let mut s = world();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": path})).unwrap();
+    let id = s.run("layer.addData", &json!({"path": path, "name": "towns", "stream": false})).unwrap()["layer"].as_u64().unwrap();
+    let state = |s: &mut Session| s.run("source.syncState", &json!({"layer": id})).unwrap()["state"].clone();
+    assert_eq!(state(&mut s), "inSync");
+    s.run("edit.setValue", &json!({"layer": id, "row": 0, "field": "name", "value": "Renamed"})).unwrap();
+    assert_eq!(state(&mut s), "edited");
+    let out = s.run("source.publish", &json!({"layer": id})).unwrap();
+    assert_eq!(out["published"], true);
+    assert_eq!(state(&mut s), "inSync");
+    let (read, _) = rustgis_data::io::read_path(&path).unwrap();
+    let name = read.fields.iter().position(|f| f.name == "name").unwrap();
+    assert_eq!(read.value(0, name), rustgis_data::ValueRef::Text("Renamed"));
+    let linked = s.run("layer.addData", &json!({"path": path, "name": "linked", "stream": true})).unwrap()["layer"].as_u64().unwrap();
+    assert!(s.run("source.publish", &json!({"layer": linked})).is_err());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A layer read from a Shapefile publishes its edits to the file (#1385): the file then holds
 /// them, the layer reads `inSync`, and undoing an edit made before shows it as an edit again,
 /// as the file keeps it. A layer without edits writes nothing; a file changed since it was read,
@@ -46792,7 +46819,7 @@ fn a_layer_read_from_a_file_says_whether_it_and_the_file_are_in_step() {
         let id = s.map().layer_by_name("towns.shp").unwrap().id;
         s.map_mut().layer_mut(id).unwrap().dataset.source = Some(path.into());
         let e = s.run("source.syncState", &json!({"layer": id})).unwrap_err();
-        assert!(e.contains("isn't a Shapefile or .geojson file on this computer"), "{path}: {e}");
+        assert!(e.contains("isn't a Shapefile, .geojson or GeoParquet file on this computer"), "{path}: {e}");
         // Nor read on a thread of its own: the desktop's check makes no read, and refuses as it lands.
         let ahead = crate::cmd::reads::read_ahead(&mut s, "source.syncState", &json!({"layer": id})).unwrap();
         assert!(!ahead.reads(), "{path}");

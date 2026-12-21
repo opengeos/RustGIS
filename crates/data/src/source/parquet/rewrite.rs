@@ -1,0 +1,379 @@
+//! A GeoParquet written again in the form it was read from, for Publish to Source (#1385,
+//! [`crate::publish::geoparquet`]): the same columns in the same order with the same Parquet types,
+//! each with the codec it had, row groups of the size the file's largest had, the same writer
+//! version, and its key-value metadata as it was but for what the rows change (the `geo`
+//! metadata's `bbox` and `geometry_types`, and a pandas range index's length). A file that has
+//! anything RustGIS doesn't read, or can't write back as it was, has no form: [`ParquetSource::form`]
+//! says why.
+
+use super::{ParquetSource, clock_kind, decimal_scale, err, field_type, is_text, wkb_type_name};
+use crate::{DataError, Dataset, Field, FieldType, Result, ValueRef};
+use parquet::basic::{Compression, LogicalType, TimeUnit, Type as Physical};
+use parquet::file::metadata::KeyValue;
+use parquet::file::properties::{WriterProperties, WriterVersion};
+use parquet::schema::types::{ColumnPath, SchemaDescriptor, TypePtr};
+use rustgis_geom::Extent;
+use std::sync::Arc;
+
+/// How a value of a field is written to its column.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Enc {
+    Bool,
+    /// A signed integer of this many bits, in an INT32 column.
+    Int32(u32),
+    Int64,
+    Float,
+    Double,
+    Date,
+    /// A timestamp in an INT64 column, in this unit, the UTC instant when `true`.
+    Timestamp(TimeUnit, bool),
+    Text,
+}
+
+/// What a leaf column of the file holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Leaf {
+    Geometry,
+    /// The bounding-box covering's `xmin`, `ymin`, `xmax` or `ymax`.
+    Corner(usize),
+    /// The field at this index, written so.
+    Field(usize, Enc),
+}
+
+/// The form of a GeoParquet to write it again in ([`ParquetSource::form`]).
+pub(crate) struct Form {
+    schema: TypePtr,
+    /// Each leaf column, in schema order, with what it holds and the definition level of a value.
+    leaves: Vec<(Leaf, i16)>,
+    compression: Vec<Compression>,
+    group_rows: usize,
+    version: WriterVersion,
+    metadata: Vec<KeyValue>,
+    primary: String,
+    /// The fields it reads, which the layer written must have.
+    pub(crate) fields: Vec<Field>,
+}
+
+impl ParquetSource {
+    /// The form to write this file again in, or why it can't be written again without losing
+    /// something: a column RustGIS doesn't read, one read as JSON text, one whose type it doesn't
+    /// write as it was (decimals, unsigned integers, INT96 and time-of-day values, a covering in
+    /// single precision), or a geometry column of Parquet's own `GEOMETRY` type (GeoParquet 2.0).
+    pub(crate) fn form(&self) -> std::result::Result<Form, String> {
+        if self.remote.is_some() || self.converted {
+            return Err("it isn't a file on this computer".into());
+        }
+        let md = self.reader.metadata();
+        let schema = md.file_metadata().schema_descr();
+        if let Some(note) = super::super::columns_note(&self.left_out, ["isn't read by RustGIS", "aren't read by RustGIS"]) {
+            return Err(format!("{}, so a rewrite would lose them", note.text));
+        }
+        if !self.nested.is_empty() {
+            let named: Vec<&str> = self.nested.iter().filter_map(|(i, _)| self.info.fields.get(*i)).map(|f| f.name.as_str()).collect();
+            return Err(format!("the layer reads {} as JSON text, which a rewrite would write as text in their place", named.join(", ")));
+        }
+        let geometry = schema.column(self.geom_col);
+        if matches!(geometry.logical_type_ref(), Some(LogicalType::Geometry(_) | LogicalType::Geography(_)))
+            || self.geo_version().is_some_and(|v| !v.starts_with('0') && !v.starts_with('1'))
+        {
+            return Err("it is a GeoParquet 2.0 file, which RustGIS doesn't write yet; export a copy instead".into());
+        }
+        let mut leaves = Vec::with_capacity(schema.num_columns());
+        for i in 0..schema.num_columns() {
+            let c = schema.column(i);
+            let path = c.path().string();
+            if c.max_rep_level() != 0 {
+                return Err(format!("its column {path} repeats, which RustGIS doesn't read"));
+            }
+            let leaf = if i == self.geom_col {
+                Leaf::Geometry
+            } else if let Some(corner) = self.covering.and_then(|cv| cv.iter().position(|&k| k == i)) {
+                if c.physical_type() != Physical::DOUBLE {
+                    return Err(format!("its bounding-box column {path} isn't in double precision, as RustGIS writes one"));
+                }
+                Leaf::Corner(corner)
+            } else if let Some(k) = self.field_cols.iter().position(|&k| k == i) {
+                Leaf::Field(k, encoding(&c).ok_or_else(|| format!("its column {path} has a type RustGIS doesn't write as it was"))?)
+            } else {
+                return Err(format!("its column {path} isn't read by RustGIS, so a rewrite would lose it"));
+            };
+            leaves.push((leaf, c.max_def_level()));
+        }
+        let compression = (0..schema.num_columns())
+            .map(|i| md.row_groups().first().and_then(|g| g.columns().get(i)).map_or(Compression::UNCOMPRESSED, |c| c.compression()))
+            .collect();
+        let group_rows = md.row_groups().iter().map(|g| usize::try_from(g.num_rows()).unwrap_or(0)).max().unwrap_or(0).max(1);
+        let version = if md.file_metadata().version() >= 2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
+        Ok(Form {
+            schema: schema.root_schema_ptr(),
+            leaves,
+            compression,
+            group_rows,
+            version,
+            metadata: md.file_metadata().key_value_metadata().cloned().unwrap_or_default(),
+            primary: geometry.path().string(),
+            fields: self.info.fields.clone(),
+        })
+    }
+
+    /// The version its `geo` metadata gives.
+    fn geo_version(&self) -> Option<String> {
+        let md = self.reader.metadata();
+        let geo = md.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == "geo")?.value.clone()?;
+        serde_json::from_str::<serde_json::Value>(&geo).ok()?.get("version")?.as_str().map(str::to_string)
+    }
+}
+
+/// How a field's column is written, `None` for a type it isn't written back as it was.
+fn encoding(c: &parquet::schema::types::ColumnDescPtr) -> Option<Enc> {
+    if clock_kind(c).is_some() || decimal_scale(c).is_some() {
+        return None;
+    }
+    let ty = field_type(c)?;
+    let logical = c.logical_type_ref();
+    if matches!(logical, Some(LogicalType::Integer(t)) if !t.is_signed)
+        || matches!(
+            c.converted_type(),
+            parquet::basic::ConvertedType::UINT_8
+                | parquet::basic::ConvertedType::UINT_16
+                | parquet::basic::ConvertedType::UINT_32
+                | parquet::basic::ConvertedType::UINT_64
+        )
+    {
+        return None;
+    }
+    Some(match (ty, c.physical_type()) {
+        (FieldType::Boolean, Physical::BOOLEAN) => Enc::Bool,
+        (FieldType::Integer, Physical::INT32) => match (logical, c.converted_type()) {
+            (Some(LogicalType::Integer(t)), _) => Enc::Int32(u32::try_from(t.bit_width).ok()?.clamp(8, 32)),
+            (_, parquet::basic::ConvertedType::INT_8) => Enc::Int32(8),
+            (_, parquet::basic::ConvertedType::INT_16) => Enc::Int32(16),
+            _ => Enc::Int32(32),
+        },
+        (FieldType::Integer, Physical::INT64) => Enc::Int64,
+        (FieldType::Double, Physical::FLOAT) => Enc::Float,
+        (FieldType::Double, Physical::DOUBLE) => Enc::Double,
+        (FieldType::Date, Physical::INT32) => Enc::Date,
+        (FieldType::DateTime, Physical::INT64) => match (logical, c.converted_type()) {
+            (Some(LogicalType::Timestamp(t)), _) => Enc::Timestamp(t.unit, t.is_adjusted_to_u_t_c),
+            (_, parquet::basic::ConvertedType::TIMESTAMP_MILLIS) => Enc::Timestamp(TimeUnit::MILLIS, true),
+            _ => Enc::Timestamp(TimeUnit::MICROS, true),
+        },
+        (FieldType::Text, Physical::BYTE_ARRAY) if is_text(c) => Enc::Text,
+        _ => return None,
+    })
+}
+
+/// A file written in a [`Form`]: its bytes, and for each column the values it couldn't hold (a
+/// null in a column that takes none, a whole number past its width, a decimal a single-precision
+/// column rounds, a date-time between its unit's steps), by the column's name.
+pub(crate) struct Written {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) unfit: Vec<(String, usize)>,
+}
+
+impl Form {
+    /// Writes `ds`, whose fields are the form's and whose geometry is in the file's coordinate
+    /// system, in this form. Looks at Cancel between columns and counts its rows as progress.
+    pub(crate) fn write(&self, ds: &Dataset) -> Result<Written> {
+        use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type, Int64Type};
+        use parquet::file::writer::SerializedFileWriter;
+
+        let leaves = SchemaDescriptor::new(self.schema.clone());
+        let mut props = WriterProperties::builder().set_writer_version(self.version).set_created_by("RustGIS".to_string());
+        for (i, codec) in self.compression.iter().enumerate() {
+            props = props.set_column_compression(ColumnPath::new(leaves.column(i).path().parts().to_vec()), *codec);
+        }
+        let mut w = SerializedFileWriter::new(Vec::new(), self.schema.clone(), Arc::new(props.build())).map_err(err)?;
+        let names: Vec<String> = (0..leaves.num_columns()).map(|i| leaves.column(i).path().string()).collect();
+        let mut unfit = vec![0usize; self.leaves.len()];
+        let mut types: Vec<&'static str> = Vec::new();
+        let mut extent = Extent::EMPTY;
+        let n = ds.features.len();
+        crate::progress::begin(n);
+        for start in (0..n).step_by(self.group_rows) {
+            let rows = start..n.min(start.saturating_add(self.group_rows));
+            for g in rows.clone().filter_map(|r| ds.features.geometry(r)) {
+                let t = wkb_type_name(g);
+                if !types.contains(&t) {
+                    types.push(t);
+                }
+                extent = extent.union(&g.extent());
+            }
+            let boxes: Vec<Option<Extent>> =
+                rows.clone().map(|r| ds.features.geometry(r).map(|g| g.extent()).filter(|e| !e.is_empty())).collect();
+            let mut rg = w.next_row_group().map_err(err)?;
+            for (k, &(leaf, max_def)) in self.leaves.iter().enumerate() {
+                crate::progress::check()?;
+                let mut col =
+                    rg.next_column().map_err(err)?.ok_or_else(|| DataError::Format("GeoParquet: the schema ended early".into()))?;
+                let missed = std::cell::Cell::new(0usize);
+                // The present values and their definition levels: a null is level 0, which a
+                // column that takes no null can't hold.
+                macro_rules! put {
+                    ($ty:ty, $values:expr) => {{
+                        let (mut vals, mut defs) = (Vec::new(), Vec::with_capacity(rows.len()));
+                        for v in $values {
+                            match v {
+                                Some(v) => {
+                                    vals.push(v);
+                                    defs.push(max_def);
+                                }
+                                None if max_def > 0 => defs.push(0),
+                                None => missed.set(missed.get() + 1),
+                            }
+                        }
+                        let defs = (max_def > 0).then_some(defs.as_slice());
+                        col.typed::<$ty>().write_batch(&vals, defs, None).map_err(err)?;
+                    }};
+                }
+                match leaf {
+                    Leaf::Geometry => {
+                        put!(ByteArrayType, rows.clone().map(|r| ds.features.geometry(r).map(|g| ByteArray::from(crate::wkb::encode(g)))))
+                    }
+                    Leaf::Corner(c) => put!(
+                        DoubleType,
+                        boxes.iter().map(|b| b.map(|e| match c {
+                            0 => e.min_x,
+                            1 => e.min_y,
+                            2 => e.max_x,
+                            _ => e.max_y,
+                        }))
+                    ),
+                    Leaf::Field(f, enc) => {
+                        let cells = rows.clone().map(|r| ds.features.value(r, f));
+                        match enc {
+                            Enc::Bool => {
+                                put!(BoolType, cells.map(|v| fit(&missed, v, if let ValueRef::Bool(b) = v { Some(b) } else { None })))
+                            }
+                            Enc::Int32(bits) => {
+                                let (lo, hi) = (-(1i64 << (bits - 1)), (1i64 << (bits - 1)) - 1);
+                                put!(
+                                    Int32Type,
+                                    cells.map(|v| fit(
+                                        &missed,
+                                        v,
+                                        match v {
+                                            ValueRef::Int(x) if (lo..=hi).contains(&x) => i32::try_from(x).ok(),
+                                            _ => None,
+                                        }
+                                    ))
+                                )
+                            }
+                            Enc::Int64 => {
+                                put!(Int64Type, cells.map(|v| fit(&missed, v, if let ValueRef::Int(x) = v { Some(x) } else { None })))
+                            }
+                            Enc::Float => put!(
+                                FloatType,
+                                cells.map(|v| fit(
+                                    &missed,
+                                    v,
+                                    match v {
+                                        // Only a value single precision holds exactly.
+                                        ValueRef::Float(x) if f64::from(x as f32) == x || x.is_nan() => Some(x as f32),
+                                        _ => None,
+                                    }
+                                ))
+                            ),
+                            Enc::Double => {
+                                put!(DoubleType, cells.map(|v| fit(&missed, v, if let ValueRef::Float(x) = v { Some(x) } else { None })))
+                            }
+                            Enc::Date => put!(
+                                Int32Type,
+                                cells.map(|v| fit(&missed, v, if let ValueRef::Date(d) = v { Some(d.days()) } else { None }))
+                            ),
+                            Enc::Timestamp(unit, utc) => put!(
+                                Int64Type,
+                                cells.map(|v| fit(
+                                    &missed,
+                                    v,
+                                    match v {
+                                        // A zoned column holds an instant, an unzoned one a wall-clock time.
+                                        ValueRef::DateTime(t) if utc == t.offset().is_some() => match unit {
+                                            TimeUnit::MILLIS => (t.micros() % 1000 == 0).then(|| t.micros() / 1000),
+                                            TimeUnit::MICROS => Some(t.micros()),
+                                            TimeUnit::NANOS => t.micros().checked_mul(1000),
+                                        },
+                                        _ => None,
+                                    }
+                                ))
+                            ),
+                            Enc::Text => put!(
+                                ByteArrayType,
+                                cells.map(|v| fit(
+                                    &missed,
+                                    v,
+                                    if let ValueRef::Text(s) = v { Some(ByteArray::from(s.as_bytes().to_vec())) } else { None }
+                                ))
+                            ),
+                        }
+                    }
+                }
+                col.close().map_err(err)?;
+                if let Some(u) = unfit.get_mut(k) {
+                    *u += missed.get();
+                }
+            }
+            rg.close().map_err(err)?;
+            crate::progress::step(rows.len())?;
+        }
+        crate::progress::check()?;
+        for kv in &self.metadata {
+            w.append_key_value_metadata(match kv.key.as_str() {
+                "geo" => KeyValue::new(kv.key.clone(), kv.value.as_deref().and_then(|v| geo(v, &self.primary, &mut types, &extent))),
+                "pandas" => KeyValue::new(kv.key.clone(), kv.value.as_deref().map(|v| pandas(v, n))),
+                _ => kv.clone(),
+            });
+        }
+        let bytes = w.into_inner().map_err(err)?;
+        let unfit = names.into_iter().zip(unfit).filter(|(_, n)| *n > 0).collect();
+        Ok(Written { bytes, unfit })
+    }
+}
+
+/// `value`, the value `v` takes in its column, counted in `missed` when there is none for a value.
+fn fit<T>(missed: &std::cell::Cell<usize>, v: ValueRef<'_>, value: Option<T>) -> Option<T> {
+    if value.is_none() && !v.is_null() {
+        missed.set(missed.get() + 1);
+    }
+    value
+}
+
+/// The `geo` metadata `text` with the primary column's `bbox` and `geometry_types` (when it listed
+/// them) of the rows written; `None` (dropped) only when it isn't JSON, which [`ParquetSource::form`]
+/// never gives, as such a file reads with a notice.
+fn geo(text: &str, primary: &str, types: &mut [&'static str], extent: &Extent) -> Option<String> {
+    let mut geo: serde_json::Value = serde_json::from_str(text).ok()?;
+    if let Some(column) = geo.get_mut("columns").and_then(|c| c.get_mut(primary)).and_then(serde_json::Value::as_object_mut) {
+        if column.contains_key("bbox") {
+            if extent.is_empty() {
+                column.remove("bbox");
+            } else {
+                column.insert("bbox".into(), serde_json::json!([extent.min_x, extent.min_y, extent.max_x, extent.max_y]));
+            }
+        }
+        if column.get("geometry_types").and_then(serde_json::Value::as_array).is_some_and(|t| !t.is_empty()) {
+            types.sort_unstable();
+            column.insert("geometry_types".into(), serde_json::json!(types));
+        }
+    }
+    Some(geo.to_string())
+}
+
+/// pandas metadata `text` with a range index's end set for `rows` rows; as it was when it has none.
+fn pandas(text: &str, rows: usize) -> String {
+    let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(text) else { return text.to_string() };
+    let mut changed = false;
+    for index in meta.get_mut("index_columns").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
+        if index.get("kind").and_then(serde_json::Value::as_str) == Some("range") {
+            let start = index.get("start").and_then(serde_json::Value::as_i64).unwrap_or(0);
+            let step = index.get("step").and_then(serde_json::Value::as_i64).unwrap_or(1);
+            let stop = i64::try_from(rows).ok().and_then(|n| n.checked_mul(step)).and_then(|n| n.checked_add(start));
+            if let Some(stop) = stop {
+                index["stop"] = serde_json::json!(stop);
+                changed = true;
+            }
+        }
+    }
+    if changed { meta.to_string() } else { text.to_string() }
+}

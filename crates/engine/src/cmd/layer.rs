@@ -4181,10 +4181,37 @@ fn copied_read(
     } else if table {
         Some(keep_chosen(src, fields).and_then(|()| source::materialize(src)))
     } else if copy {
-        Some(source::split::materialize(src))
+        Some(materialize_copy(src, p))
     } else {
         None
     }
+}
+
+/// A source copied into the project, read whole ([`rustgis_data::source::split::materialize`]):
+/// a GeoParquet on this computer (`p`'s `"path"`) with the record of its file as read, as
+/// [`read_synced`] makes one, so its edits can be published back to it (`source.publish`). A read
+/// that splits it by geometry type has none, as each layer holds only part of the file.
+fn materialize_copy(
+    src: &dyn rustgis_data::source::FeatureSource,
+    p: &Value,
+) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)> {
+    use rustgis_data::source::split::materialize;
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = ps(p, "path").filter(|path| rustgis_data::sync::is_syncable(path) && src.info().format == "GeoParquet") {
+        let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), || materialize(src))?;
+        let (ds, mut report) = read?;
+        if report.split.is_empty() {
+            match files {
+                Some(files) => report.synced = Some(rustgis_data::sync::Synced::record(files, &ds)?),
+                None => report.messages.push(format!(
+                    "{path}: it couldn't be read to record it, so RustGIS can't tell later whether the file changed since; add it again to compare it"
+                )),
+            }
+        }
+        return Ok((ds, report));
+    }
+    let _ = p;
+    materialize(src)
 }
 
 /// Whether Add Data asks whether to copy the file at `path` into the project or link to it
@@ -6245,7 +6272,16 @@ fn add_source_prepared(
                 false,
             );
         } else {
-            let (ds, mut report) = table_whole.take().unwrap_or_else(|| source::split::materialize(src.as_ref())).map_err(err)?;
+            let (ds, mut report) = table_whole.take().unwrap_or_else(|| materialize_copy(src.as_ref(), p)).map_err(err)?;
+            // The record of the file read, kept with the layer: by its whole path, as a relative one
+            // would be taken from wherever RustGIS runs later.
+            let synced = report.synced.take();
+            let synced_source = synced.as_ref().and(match &origin {
+                #[cfg(not(target_arch = "wasm32"))]
+                Origin::Path(path) => std::path::absolute(path).ok().map(|a| a.display().to_string()),
+                _ => None,
+            });
+            let mut synced = synced.filter(|_| synced_source.is_some());
             // A layer for each geometry type when a feature mixes them (#4837), the bottom one first.
             let mut layers = std::mem::take(&mut report.split);
             let split = !layers.is_empty();
@@ -6256,14 +6292,19 @@ fn add_source_prepared(
             for mut ds in layers {
                 let read_as = ds.name.clone();
                 ds.name = if split { source::split::layer_name(&name, ds.geometry_type) } else { name.clone() };
-                ds.source = Some(label.clone());
+                ds.source = Some(synced_source.clone().filter(|_| !split).unwrap_or_else(|| label.clone()));
                 if info.format == "Shapefile" {
                     ds.dbf_encoding = dbf_encoding(p)?.map(std::borrow::Cow::into_owned);
                 }
                 features = features.saturating_add(ds.features.len() as u64);
                 let id = add_dataset(s, ds);
-                if let (Some(r), Some(l)) = (style.clone(), s.map_mut().layer_mut(id)) {
-                    l.renderer = r;
+                if let Some(l) = s.map_mut().layer_mut(id) {
+                    if let Some(r) = style.clone() {
+                        l.renderer = r;
+                    }
+                    if !split {
+                        l.synced = synced.take();
+                    }
                 }
                 named.push((format!("{read_as}: "), s.map().layer(id).map_or(read_as, |l| l.name.clone())));
                 ids.push(id);
