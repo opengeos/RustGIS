@@ -8,6 +8,12 @@ pub(in crate::cmd::layout) const SCALE_BAR_LOOK_KEYS: [&str; 7] = ["style", "uni
 /// Keys read by [`changed_indicators`] (`layout.update`'s `"extentIndicator"` object).
 const UPDATE_INDICATOR_KEYS: &[&str] = &["of", "color", "width", "fill", "remove"];
 
+/// A legend's keys that change which layers and classes it shows, and so what its headings
+/// (#5196) can find: its headings themselves, what it leaves out or hides, its `Other` and
+/// missing-value rows, whether it lists every class, and whether nested sizes make one row. Its
+/// order, labels and look change none of that.
+const LEGEND_LISTS_KEYS: &[&str] = &["headings", "exclude", "hiddenClasses", "allClasses", "hideOther", "showNoData", "sizes"];
+
 /// A map frame's extent indicators with the one the object `v` names restyled, or removed with
 /// `"remove": true`. `of` is the frame it outlines; left out, the frame's only one (#3394).
 fn changed_indicators(kind: &ElementKind, v: &Value) -> Result<Vec<ExtentIndicator>, String> {
@@ -1357,8 +1363,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let excluding =
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
     let fit = tells_legend_fit(&e.kind, p);
-    // A legend with headings says on any change what they name that it doesn't show (#5196).
-    let headed = matches!(&e.kind, ElementKind::Legend { headings, .. } if !headings.is_empty());
+    // A legend with headings says what they name that it doesn't show (#5196) when what it lists
+    // changes; a move or a change of its look builds no rows.
+    let headed = matches!(&e.kind, ElementKind::Legend { headings, .. } if !headings.is_empty())
+        && LEGEND_LISTS_KEYS.iter().any(|k| p.get(*k).is_some());
     // `null` included: it gives a text size or the header back.
     let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
     let grid_keys = [GRID_OPTION_KEYS, &["index"]].concat();

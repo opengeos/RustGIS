@@ -1763,17 +1763,29 @@ impl<'h> Blocks<'h> {
                 start = end;
             }
         }
-        let mut unshown = Vec::new();
-        for (k, h) in self.headings.iter().enumerate() {
-            let shown = |layer: &str, class: Option<&String>| self.hits.contains(&(k + 1, layer.to_ascii_lowercase(), class.cloned()));
-            unshown.extend(h.layers.iter().filter(|n| !shown(n, None)).map(|n| format!("\"{}\": layer '{n}'", h.text)));
-            for (layer, classes) in &h.classes {
-                let lost = classes.iter().filter(|c| !shown(layer, Some(c)));
-                unshown.extend(lost.map(|c| format!("\"{}\": class '{c}' of '{layer}'", h.text)));
-            }
-        }
+        let unshown =
+            headings_naming(self.headings, |k, layer, class| !self.hits.contains(&(k + 1, layer.to_ascii_lowercase(), class.cloned())));
         (out, unshown)
     }
+}
+
+/// What `headings` name that `left` (given the heading's place, the layer and the class) says is
+/// left out, as a legend says it (#5196).
+fn headings_naming(headings: &[LegendHeading], left: impl Fn(usize, &str, Option<&String>) -> bool) -> Vec<String> {
+    let mut unshown = Vec::new();
+    for (k, h) in headings.iter().enumerate() {
+        unshown.extend(h.layers.iter().filter(|n| left(k, n, None)).map(|n| format!("\"{}\": layer '{n}'", h.text)));
+        for (layer, classes) in &h.classes {
+            let lost = classes.iter().filter(|c| left(k, layer, Some(c)));
+            unshown.extend(lost.map(|c| format!("\"{}\": class '{c}' of '{layer}'", h.text)));
+        }
+    }
+    unshown
+}
+
+/// Every name `headings` hold, as a legend that lists nothing says them unshown (#5196).
+pub fn legend_headings_named(headings: &[LegendHeading]) -> Vec<String> {
+    headings_naming(headings, |_, _, _| true)
 }
 
 /// `rows` with a column of its own for every entry, side by side in one row (#3487): a name stays over
@@ -2001,11 +2013,15 @@ pub(super) fn legend_column(
             break;
         }
         // A heading (#5196) only with room for the first entry under it: a layer's name with the row
-        // under that, of a WMS or WMTS legend picture one row of its pixels, as under a name alone.
+        // under that, of a WMS or WMTS legend picture one row of its pixels, as under a name alone,
+        // which it needs room across for.
         if let LegendRow::Heading(_) = row {
             let start = |next: &LegendRow, h: f32| match next {
+                // A picture with no width to draw in can't start the block at any height.
                 LegendRow::Picture(p) => match &**p {
-                    rustgis_tiles::cache::Payload::Image(pic) => picture_scale(r, pic, ppp * size),
+                    rustgis_tiles::cache::Payload::Image(pic) => {
+                        Some(picture_scale(r, pic, ppp * size)).filter(|k| *k > 0.0).unwrap_or(f32::INFINITY)
+                    }
                     _ => 0.0,
                 },
                 _ => h * ppp,

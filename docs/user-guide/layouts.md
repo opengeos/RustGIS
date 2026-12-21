@@ -877,7 +877,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     `layout.update {"element": 3, "headings": [{"text": "Cenozoic", "classes": {"Geology": ["Q", "N"]}}, {"text": "Mesozoic", "layers": ["Intrusions"]}]}`.
     A class is named as in `"hiddenClasses"`, by the label the layer shows for it, and goes under
     the heading that names it rather than the one naming its layer; a layer's name is drawn over its
-    classes in each block that holds some. Within a block the rows keep the map's order, and what no
+    classes in each block that holds some. A point layer's nested sizes (`"sizes": "nested"`) make
+    one row, which stays together under the first heading that names one of them; a size named
+    under another heading is said as not shown. Within a block the rows keep the map's order, and what no
     heading names stays first, before the first heading. A heading is bold and a little larger than
     a layer's name (10.5 points at the default text size), in the layer names' colour, weight and
     size factor. Blocks are laid in the legend's columns as rows are: a block isn't split across
@@ -886,10 +888,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     map hasn't, a class its layer doesn't list, or a layer or class named twice is refused, and so
     are headings beside `"oneRow"` or `"columnBreaks"`. A name the legend's headings hold already
     is kept even once it no longer matches (its class gone with a change of the layer's style, or
-    its layer not in the map the frame now shows), so the rest can still be edited. When the legend is added
-    or changed, what a heading names that the legend doesn't show under it (a layer left out, a
-    class hidden or not drawn in the frame) is said; a later change to the map alone says nothing,
-    and a heading with nothing under it isn't drawn. `[]` takes them off; the Format pane lists
+    its layer not in the map the frame now shows), so the rest can still be edited. When the legend is added,
+    or given what changes what it lists (`"headings"`, `"exclude"`, `"hiddenClasses"`,
+    `"allClasses"`, `"hideOther"`, `"showNoData"`, `"sizes"`) or what its fit is checked for, what a
+    heading names that the legend doesn't show under it (a layer left out, a class hidden or not
+    drawn in the frame; all of it when the frame shows no map of the project) is said; a move, a
+    change of its look or a later change to the map alone says nothing, and a heading with nothing
+    under it isn't drawn. `[]` takes them off; the Format pane lists
     them, with their names on hover, and takes one off with **Remove**; while a legend has
     headings, **One row** and the column marks are off. They follow a renamed layer as its class
     labels do: renamed onto the name of another layer, or one a heading names already, its places

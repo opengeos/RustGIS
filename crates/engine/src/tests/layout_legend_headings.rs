@@ -274,27 +274,70 @@ fn headings_are_taken_off_a_legend_whose_map_is_gone() {
     assert_eq!(headings(&s, legend), Value::Null);
 }
 
-/// A legend with headings says what they name that it doesn't show on any change, a move too;
-/// one without says nothing of headings.
+/// A legend with headings says what they name that it doesn't show when what it lists changes; a
+/// move or a change of its look says nothing of headings, as a legend without them doesn't.
 #[test]
-fn a_legend_with_headings_says_what_they_cannot_show_on_any_change() {
+fn a_legend_with_headings_says_what_they_cannot_show_when_what_it_lists_changes() {
     let (mut s, legend) = laid_out();
     s.run("layout.update", &json!({"element": legend, "exclude": ["Rivers"]})).unwrap();
     s.notices.clear();
     s.run("layout.update", &json!({"element": legend, "x": 12})).unwrap();
     assert!(said(&s).is_empty(), "{:?}", s.notices);
     s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Water", "layers": ["Rivers"]}]})).unwrap();
-    for change in [json!({"x": 20}), json!({"name": "Key"}), json!({"color": "#336699"})] {
+    let unshown = ["the legend's headings name what it doesn't show under them, so they leave it out: \"Water\": layer 'Rivers'"];
+    for change in [json!({"x": 20}), json!({"name": "Key"}), json!({"color": "#336699"}), json!({"visible": true})] {
         s.notices.clear();
         let mut p = change.clone();
         p["element"] = json!(legend);
         s.run("layout.update", &p).unwrap();
-        assert_eq!(
-            said(&s),
-            ["the legend's headings name what it doesn't show under them, so they leave it out: \"Water\": layer 'Rivers'"],
-            "{change}"
-        );
+        assert!(said(&s).is_empty(), "{change}: {:?}", s.notices);
     }
+    for change in [json!({"exclude": ["Rivers", "Cities"]}), json!({"hideOther": true}), json!({"hiddenClasses": {"Countries": ["Asia"]}})]
+    {
+        s.notices.clear();
+        let mut p = change.clone();
+        p["element"] = json!(legend);
+        s.run("layout.update", &p).unwrap();
+        assert!(said(&s).iter().any(|t| t.starts_with(unshown[0])), "{change}: {:?}", s.notices);
+    }
+}
+
+/// With its frame's map gone, a legend lists nothing: a change to what it lists says every name its
+/// headings hold, a move nothing.
+#[test]
+fn a_legend_whose_map_is_gone_says_its_headings_names_when_what_it_lists_changes() {
+    let (mut s, legend) = laid_out();
+    let given = json!([{"text": "Water", "layers": ["Rivers"]}, {"text": "East", "classes": {"Countries": ["Asia"]}}]);
+    s.run("layout.update", &json!({"element": legend, "headings": given})).unwrap();
+    for e in &mut s.project.layouts[0].elements {
+        if let rustgis_map::layout::ElementKind::MapFrame { map, .. } = &mut e.kind {
+            *map = "Gone".into();
+        }
+    }
+    s.notices.clear();
+    s.run("layout.update", &json!({"element": legend, "x": 20})).unwrap();
+    assert!(said(&s).is_empty(), "{:?}", s.notices);
+    s.run("layout.update", &json!({"element": legend, "hideOther": true})).unwrap();
+    assert_eq!(
+        said(&s),
+        [
+            "the legend's headings name what it doesn't show under them, so they leave it out: \"Water\": layer 'Rivers'; \"East\": class 'Asia' of 'Countries'"
+        ]
+    );
+}
+
+/// A layer renamed under a heading to another spelling of its name keeps its place there, unsaid.
+#[test]
+fn a_layer_respelt_under_a_heading_keeps_its_place_unsaid() {
+    let (mut s, legend) = laid_out();
+    s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Water", "layers": ["Rivers"]}]})).unwrap();
+    s.notices.clear();
+    s.run("layer.rename", &json!({"layer": "Rivers", "name": "rivers"})).unwrap();
+    assert!(said(&s).is_empty(), "{:?}", s.notices);
+    assert!(!s.notices.iter().any(|n| n.text.contains("lost its place")), "{:?}", s.notices);
+    let e = s.project.layouts[0].element(legend as u32).unwrap();
+    let rustgis_map::layout::ElementKind::Legend { headings, .. } = &e.kind else { panic!("not a legend") };
+    assert!(headings.list[0].layers.iter().any(|n| n.eq_ignore_ascii_case("rivers")), "{:?}", headings.list);
 }
 
 /// The layers the headings name are inputs of the command that gives them: what an approval binds.
@@ -320,6 +363,8 @@ fn the_layers_headings_name_are_the_commands_inputs() {
 /// A file read in place whose whole read fails, as a broken file's would.
 struct Broken {
     info: rustgis_data::source::SourceInfo,
+    /// How many times its whole read was tried.
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl rustgis_data::source::FeatureSource for Broken {
@@ -341,15 +386,18 @@ impl rustgis_data::source::FeatureSource for Broken {
         _: usize,
         _: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> rustgis_data::Result<()>,
     ) -> rustgis_data::Result<rustgis_data::source::Batch> {
+        self.reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Err(rustgis_data::DataError::Format("the file broke off".into()))
     }
 }
 
-/// A change other than its fit doesn't measure a legend with headings, yet a source it can't read
-/// through to say what they don't show is said, as the fit's own check says it.
+/// A change to what it lists, not its fit, doesn't measure a legend with headings, yet a source it
+/// can't read through to say what they don't show is said, as the fit's own check says it. A move
+/// reads nothing and says nothing.
 #[test]
-fn a_legend_with_headings_says_when_a_source_cannot_be_read_on_any_change() {
+fn a_legend_with_headings_says_when_a_source_cannot_be_read_on_a_change_to_what_it_lists() {
     let (mut s, legend) = laid_out();
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let info = rustgis_data::source::SourceInfo {
         name: "parcels".into(),
         format: "test",
@@ -362,12 +410,16 @@ fn a_legend_with_headings_says_when_a_source_cannot_be_read_on_any_change() {
         notes: Default::default(),
         zm_dropped: false,
     };
-    let source = rustgis_map::source::SourceLayer::from_path("parcels.shp", None, Box::new(Broken { info }));
+    let source = rustgis_map::source::SourceLayer::from_path("parcels.shp", None, Box::new(Broken { info, reads: reads.clone() }));
     s.map_mut().add_streamed("Parcels", source);
     s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Water", "layers": ["Rivers"]}]})).unwrap();
-    s.notices.clear();
-    s.run("layout.update", &json!({"element": legend, "x": 20})).unwrap();
     let unchecked = "a layer's source couldn't be read through, so the legend's fit in its box wasn't checked; exporting says why";
+    s.notices.clear();
+    let before = reads.load(std::sync::atomic::Ordering::Relaxed);
+    s.run("layout.update", &json!({"element": legend, "x": 20})).unwrap();
+    assert!(!s.notices.iter().any(|n| n.text == unchecked), "{:?}", s.notices);
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), before);
+    s.run("layout.update", &json!({"element": legend, "hiddenClasses": {"Countries": ["Asia"]}})).unwrap();
     assert!(s.notices.iter().any(|n| n.text == unchecked), "{:?}", s.notices);
 }
 

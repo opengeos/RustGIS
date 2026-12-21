@@ -184,8 +184,9 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     say_legend(s, li, id, true);
 }
 
-/// What a legend's headings name that it doesn't show under them (#5196), alone: said whenever a
-/// legend with headings is changed, which [`tells_legend_fit`] needn't cover.
+/// What a legend's headings name that it doesn't show under them (#5196), alone: said when what a
+/// legend with headings lists is changed, which [`tells_legend_fit`] needn't cover. It builds the
+/// legend's rows, as the fit's check does; a move or a change of its look doesn't call it.
 pub(in crate::cmd::layout) fn say_legend_headings(s: &mut Session, li: usize, id: u32) {
     say_legend(s, li, id, false);
 }
@@ -262,6 +263,8 @@ fn say_legend(s: &mut Session, li: usize, id: u32, whole: bool) {
         if whole {
             s.warn("the legend's frame shows no map of this project, so the legend lists nothing");
         }
+        // Listing nothing, it shows nothing its headings name.
+        say_unshown(s, &crate::render::layout::legend_headings_named(&headings));
         return;
     };
     let at = crate::render::layout::frame_render_scale(map, center, scale);

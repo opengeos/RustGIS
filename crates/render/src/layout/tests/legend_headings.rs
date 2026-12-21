@@ -202,6 +202,13 @@ fn a_heading_naming_nested_sizes_takes_their_row() {
     let sizes_at = rows.iter().position(|r| matches!(r, LegendRow::Sizes(..)));
     assert!(heading_at.is_some() && heading_at < sizes_at, "{heading_at:?} {sizes_at:?}");
     assert!(unshown.is_empty(), "{unshown:?}");
+    // Named under two headings, the row stays whole under the first; the second's size is said.
+    let headings = [heading("Small", &[], ("towns", &[sized[0].as_str()])), heading("Large", &[], ("towns", &[sized[1].as_str()]))];
+    let (rows, _, unshown) = legend_rows_headed(&map, None, &nested, &headings);
+    let titles: Vec<&str> = rows.iter().filter_map(|r| if let LegendRow::Heading(t) = r { Some(&**t) } else { None }).collect();
+    assert_eq!(titles, ["Small"]);
+    assert_eq!(rows.iter().filter(|r| matches!(r, LegendRow::Sizes(..))).count(), 1);
+    assert_eq!(unshown, [format!("\"Large\": class '{}' of 'towns'", sized[1])]);
 }
 
 /// A heading is drawn only with room for the first entry under it, a layer's name with its row.
@@ -250,6 +257,31 @@ fn a_heading_over_a_legend_picture_needs_a_row_of_its_pixels() {
     };
     assert_eq!(drawn(heading + name + pixel * 0.5), Vec::<String>::new());
     assert_eq!(drawn(heading + name + pixel * 1.5), ["H", "web"]);
+}
+
+/// A column no wider than a legend picture's indent draws none of the picture, so a heading over
+/// it isn't drawn however tall the room, with or without the layer's name between them.
+#[test]
+fn a_heading_over_a_legend_picture_with_no_width_to_draw_in_is_not_drawn() {
+    let map = rows_map(6);
+    let o = LegendOptions { hide_other: true, ..opts(true) };
+    let pic = std::sync::Arc::new(rustgis_tiles::cache::Payload::Image(Pixmap::new(40, 60).unwrap()));
+    for rows in [
+        vec![LegendRow::Heading("H".into()), LegendRow::Head("web".into()), LegendRow::Picture(pic.clone())],
+        vec![LegendRow::Heading("H".into()), LegendRow::Picture(pic.clone())],
+    ] {
+        let sides = symbol_sides(&rows, 1e6);
+        let sizes = RowSizes::of(&rows, &sides, 1.0, o.look());
+        LINES_DRAWN.set(Some(Vec::new()));
+        let mut pm = Pixmap::new(300, 300).unwrap();
+        crate::canvas::with_canvas(&mut pm, |c| {
+            // The picture's indent, six points, is the whole column.
+            let r = Rect::from_xywh(0.0, 0.0, 6.0 * o.size, 300.0).unwrap();
+            legend_column(c, r, Measured::new(&rows, &sides, &sizes), (true, 0.0), &map, &o, INK, 1.0, Pass::Ink);
+        });
+        let drawn = LINES_DRAWN.take().unwrap_or_default().into_iter().map(|(t, _)| t).collect::<Vec<_>>();
+        assert_eq!(drawn, Vec::<String>::new(), "{} rows", rows.len());
+    }
 }
 
 /// A manual legend's block taller than its room is split across its columns, as drawn: measured in
