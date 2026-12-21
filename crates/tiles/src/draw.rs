@@ -1042,8 +1042,9 @@ fn tiles_in_with(
                     }
                     add_failure(&mut failures, TileFailure { count: 1, reason: e.clone() });
                     // An elevation tile that couldn't be read is counted as one ([`ElevationGaps`]);
-                    // a refused address stays the drawing's error, as for any source.
-                    if heights {
+                    // a refused address (one a redirect led to, too) stays the drawing's error, as
+                    // for any source.
+                    if heights && !crate::address::is_refusal(&e) {
                         once(&mut failed_ids, p.id);
                         unread.get_or_insert(e);
                     } else {
@@ -2563,7 +2564,8 @@ pub(crate) mod tests {
     /// A hillshade's elevation tiles in view that drew nothing are counted (#3282): those the
     /// server has no data for (404, 410) as no data, those that failed or aren't pictures as
     /// failed, with why, and neither in the drawing's error; a source whose tiles all draw has
-    /// none. Both drawn straight (the whole world) and from pictures (a part of it).
+    /// none; a refused address stays the drawing's error, as for any source. Both drawn straight
+    /// (the whole world) and from pictures (a part of it).
     #[test]
     fn elevation_tiles_that_drew_nothing_are_counted() {
         let _turn = cache::turn();
@@ -2584,6 +2586,8 @@ pub(crate) mod tests {
                 "retired" => done(Err("http status: 410".into())),
                 "broken" => done(Err("http status: 500".into())),
                 "garbled" => done(Ok(b"not a picture".to_vec())),
+                // A redirect to an address that is never fetched, refused by the transport.
+                "redirected" => done(Err("redirected to http://127.0.0.1/: that peer address is never fetched".into())),
                 _ => done(Ok(png.clone())),
             }
         });
@@ -2591,9 +2595,14 @@ pub(crate) mod tests {
         let world = (Frame { left: -half, top: half, m_per_px: 2.0 * half / 512.0, ppp: 1.0 }, 512);
         let nw = TileId { z: 1, x: 0, y: 0 }.extent();
         let part = (Frame { left: nw.min_x, top: nw.max_y, m_per_px: nw.width() / 256.0, ppp: 1.0 }, 256);
-        for (case, no_data, failed) in
-            [("gone", true, false), ("retired", true, false), ("broken", false, true), ("garbled", false, true), ("fine", false, false)]
-        {
+        for (case, no_data, failed) in [
+            ("gone", true, false),
+            ("retired", true, false),
+            ("broken", false, true),
+            ("garbled", false, true),
+            ("fine", false, false),
+            ("redirected", false, false),
+        ] {
             for (name, (frame, side)) in [("world", world), ("part", part)] {
                 let spec = test_spec(crate::source::Kind::Style, &format!("https://relief-gaps.example/{case}/style.json"));
                 let mut pm = Pixmap::new(side, side).unwrap();
@@ -2609,6 +2618,10 @@ pub(crate) mod tests {
                 let e = &d.elevation;
                 assert_eq!((e.no_data > 0, e.failed > 0), (no_data, failed), "{case} {name}: {e:?}");
                 assert_eq!(e.reason.is_some(), failed, "{case} {name}: {e:?}");
+                if case == "redirected" {
+                    assert!(d.error.as_deref().is_some_and(|e| e.contains("never fetched")), "{case} {name}: {:?}", d.error);
+                    continue;
+                }
                 assert_eq!(d.error, None, "{case} {name}: said as elevation gaps, not an error");
                 assert_eq!(d.absent, None, "{case} {name}: an elevation source doesn't say it has none");
                 if name == "world" && no_data {
