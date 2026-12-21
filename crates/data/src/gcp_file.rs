@@ -200,10 +200,19 @@ fn unquote(cell: &str) -> &str {
 }
 
 fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
-    match separator {
-        Some(c) => line.split(c).map(unquote).collect(),
-        None => line.split_whitespace().map(unquote).collect(),
+    let Some(c) = separator else { return line.split_whitespace().map(unquote).collect() };
+    // Cut at the separator outside double quotes, so a quoted cell may hold one.
+    let (mut cells, mut start, mut quoted) = (Vec::new(), 0, false);
+    for (i, ch) in line.char_indices() {
+        if ch == '"' {
+            quoted = !quoted;
+        } else if ch == c && !quoted {
+            cells.push(unquote(&line[start..i]));
+            start = i + ch.len_utf8();
+        }
     }
+    cells.push(unquote(&line[start..]));
+    cells
 }
 
 /// The separator of a table's lines: tab, semicolon, comma, else whitespace.
@@ -475,10 +484,7 @@ pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
         Format::Csv => {
             // A system built from a definition is written as the definition it was read from (its units, axes and datum
             // are in it; a PROJ string for one that has no other); an ordinary one as its code.
-            let system = match out.crs {
-                Crs::Custom(_) => out.crs.definition_text(),
-                _ => out.crs.code(),
-            };
+            let system = out.crs.definition_or_code();
             let mut s = format!("#CRS: {system}\nsourceX,sourceY,mapX,mapY,enable\n");
             for p in out.points {
                 s.push_str(&format!("{},{},{},{},{}\n", p.col, p.row, p.x, p.y, u8::from(p.on)));
@@ -930,6 +936,19 @@ mod tests {
         // An empty line names no system and replaces nothing.
         let empty = read("#CRS: EPSG:4326\n#CRS:\n1,2,3,4\n", None).unwrap();
         assert!(empty.notes.iter().all(|n| !n.text.contains("coordinate systems")), "{:?}", empty.notes);
+    }
+
+    #[test]
+    fn a_quoted_cell_may_hold_the_separator() {
+        let l = read("name,sourceX,sourceY,mapX,mapY\n\"Plaza, Central\",1,2,3,4\n5,6,7,8,\"Calle 5, Norte\"\n", None).unwrap();
+        // The first row reads; the second has a quoted cell where mapY is, which isn't a number: skipped and counted.
+        assert_eq!(l.points, vec![pt(1.0, 2.0, 3.0, 4.0, true)]);
+        assert!(l.notes.iter().any(|n| n.text.contains("1 row(s) skipped") && n.text.contains("line 3")), "{:?}", l.notes);
+        // A quoted separator at the end of a row isn't an extra cell, and a quoted column name may hold one.
+        let l = read("sourceX,sourceY,mapX,mapY,\"note, long\"\n1,2,3,4,\"a, b\"\n", None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        assert!(l.notes.iter().all(|n| !n.text.contains("more cells")), "{:?}", l.notes);
+        assert!(l.notes.iter().any(|n| n.text.contains("note, long")), "the unread column is named whole: {:?}", l.notes);
     }
 
     #[test]

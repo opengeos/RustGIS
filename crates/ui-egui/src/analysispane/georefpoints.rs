@@ -122,13 +122,13 @@ pub(crate) fn picked(app: &mut RustGisApp, id: &str, name: &str, bytes: &[u8]) -
 /// typed points.
 fn received(app: &mut RustGisApp, table: Option<TableKey>, name: &str, text: Result<String, String>) {
     // Another table by now, or a request that isn't known: the file isn't put in the one shown.
-    let why = match table {
+    let said = match table {
         Some(key) if key == table_key(app) => None,
-        Some(_) => Some("{file} wasn't loaded: the points it was for changed"),
-        None => Some("{file} wasn't loaded: the request for it is no longer there"),
+        Some(_) => Some(crate::i18n::fmt("{file} wasn't loaded: the points it was for changed", &[("file", name)])),
+        None => Some(crate::i18n::fmt("{file} wasn't loaded: the request for it is no longer there", &[("file", name)])),
     };
-    if let Some(why) = why {
-        app.session.say(Note::loss(LossCode::DroppedFeature, crate::i18n::fmt(why, &[("file", name)])));
+    if let Some(said) = said {
+        app.session.say(Note::loss(LossCode::DroppedFeature, said));
         return;
     }
     match text.and_then(|text| read_file(app, name, &text)) {

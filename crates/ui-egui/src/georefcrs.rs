@@ -39,10 +39,7 @@ pub(crate) fn code(crs: Crs) -> String {
 /// The system as text a command reads back as this very system: a code for an ordinary one, and for one built from a
 /// definition that definition (its PROJ string has lost what its WKT says, and refuses a grid it names).
 pub(crate) fn definition(crs: Crs) -> String {
-    match crs {
-        Crs::Custom(_) => crs.definition_text(),
-        _ => code(crs),
-    }
+    crs.definition_or_code()
 }
 
 /// The system an «Other EPSG» box holds: a code such as `32613` or `EPSG:32613` of a system the engine knows.

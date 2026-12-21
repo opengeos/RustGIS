@@ -1689,10 +1689,7 @@ fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
         "points": points,
         // A system built from a definition is answered as the definition it was read from, which `Crs::parse` reads back as
         // that system: its PROJ string has lost the units and axes, and `Crs::parse` refuses one that names a grid.
-        "crs": loaded.crs.map(|c| match c {
-            Crs::Custom(_) => c.definition_text(),
-            _ => c.code(),
-        }),
+        "crs": loaded.crs.map(Crs::definition_or_code),
         "transformation": loaded.transformation,
         "target": target,
     }))
