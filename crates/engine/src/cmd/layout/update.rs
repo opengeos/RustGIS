@@ -647,10 +647,14 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         Some(ElementKind::Legend { font, font_name, .. }) if gives_font(p) => Some(text_font(p, (*font, font_name.clone()))?),
         _ => None,
     };
+    // Only a text is justified (#5198); another kind's alignment is read nowhere.
+    if gives_justify(p) && !matches!(kind_now, Some(ElementKind::Text { .. })) {
+        return Err(ONLY_TEXT_JUSTIFY.into());
+    }
     // A text element's italic, alignment and spacing, checked before anything changes.
     let new_text_style = match s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind) {
-        Some(ElementKind::Text { italic, align, letter_spacing, font, font_name, .. }) => {
-            Some((text_style(p, *italic, *align, *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
+        Some(ElementKind::Text { italic, align, justify, letter_spacing, font, font_name, .. }) => {
+            Some((text_style(p, *italic, (*align, Some(*justify)), *letter_spacing)?, text_font(p, (*font, font_name.clone()))?))
         }
         // A north arrow's and a scale bar's are read with their look, by `restyle`, a legend's below.
         Some(ElementKind::NorthArrow { .. } | ElementKind::ScaleBar { .. } | ElementKind::Legend { .. }) => None,
@@ -709,7 +713,10 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         None => asked.filter(|_| gives_font(p)).and_then(|(f, n, style)| font_warning(f, n, fallback_given, style)),
     };
     if p.get("radius").is_some_and(|v| !v.is_null())
-        && !matches!(s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), Some(ElementKind::Rectangle { .. }))
+        && !matches!(
+            s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind),
+            Some(ElementKind::Rectangle { .. } | ElementKind::Picture { .. })
+        )
     {
         return Err(ONLY_RECTANGLE_RADIUS.into());
     }
@@ -912,6 +919,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         _ if gives_picture(p) => return Err(ONLY_PICTURE_FILE.into()),
         _ => None,
     };
+    // Its shape (#5200), checked before anything changes.
+    let new_clip = match kind_now {
+        Some(ElementKind::Picture { clip, radius, .. }) => picture_clip_param(p, (*clip, *radius))?,
+        _ if p.get("clip").is_some_and(|v| !v.is_null()) => return Err(ONLY_PICTURE_CLIP.into()),
+        _ => None,
+    };
     let unremembered = new_picture.as_ref().is_some_and(|g| g.unremembered);
     // Given an image, a picture that remembered its file forgets it, which is said.
     let forgotten =
@@ -1041,6 +1054,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             bold,
             italic,
             align,
+            justify,
             letter_spacing,
             font,
             font_name,
@@ -1059,8 +1073,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             if let Some((o, f)) = new_outline_fill {
                 (*outline, *fill) = (o, f);
             }
-            if let Some(((i, a, l), (f, n))) = new_text_style {
-                (*italic, *align, *letter_spacing, *font, *font_name) = (i, a, l, f, n);
+            if let Some(((i, (a, j), l), (f, n))) = new_text_style {
+                (*italic, *align, *justify, *letter_spacing, *font, *font_name) = (i, a, j, l, f, n);
             }
             if let Some(w) = new_wrap {
                 *wrap = w;
@@ -1315,9 +1329,12 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
                 *field = f;
             }
         }
-        ElementKind::Picture { image, source } => {
+        ElementKind::Picture { image, source, clip, radius } => {
             if let Some(g) = new_picture {
                 (*image, *source) = (g.image, g.source);
+            }
+            if let Some(c) = new_clip {
+                (*clip, *radius) = c;
             }
         }
         _ => {}
@@ -1439,6 +1456,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         // outline reaches further past its letters (#3459).
         say_text_fit(s, li, id, false);
     }
+    super::text::say_justify_unwrapped(s, li, id, p);
     say_fit_unread(s, li, id, p);
     if p.get("text").is_some_and(Value::is_string) {
         say_text_statistics(s, li, id);

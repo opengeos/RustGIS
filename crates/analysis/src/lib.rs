@@ -270,6 +270,13 @@ pub trait Inputs {
     fn own_dataset(&self, layer: &str) -> Option<Result<&Dataset, String>> {
         self.dataset(layer).map(Ok)
     }
+    /// The active map's coordinate system, for a plugin tool's layer parameter that asks for its
+    /// features in it (`"crs": "map"`, #1934): Web Mercator for the globe, or the projection's
+    /// EPSG system. An error says why there is none to give (no map, another body's, a projection
+    /// with no EPSG code).
+    fn map_crs(&self) -> Result<rustgis_data::raster::Crs, String> {
+        Err("there is no map to take a coordinate system from".into())
+    }
     /// The active map's flat projection, for tools that show what it does to the Earth (Tissot's
     /// indicatrix): its name. `None` when there's no map or it is a globe.
     fn projection_name(&self) -> Option<String> {
@@ -348,6 +355,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "merge",
     "checkGeometry",
     "repairGeometry",
+    "compareRepairs",
     // Overlays and spatial relations, worked on in the system's plane (#2032 C2e-2).
     "clip",
     "erase",
@@ -1036,6 +1044,9 @@ impl Inputs for LoopsRead<'_> {
     }
     fn own_dataset(&self, layer: &str) -> Option<Result<&Dataset, String>> {
         self.inner.own_dataset(layer)
+    }
+    fn map_crs(&self) -> Result<rustgis_data::raster::Crs, String> {
+        self.inner.map_crs()
     }
     fn projection_name(&self) -> Option<String> {
         self.inner.projection_name()
