@@ -203,15 +203,26 @@ fn unquote(cell: &str) -> &str {
 
 /// Walks `line` and calls `found` with each of `separators` outside double quotes and where it is: a quote opens a quoted
 /// cell (which may hold a separator) only where a cell starts, after the spaces that may precede it, and the next quote closes
-/// it; a quote anywhere else is part of the text. The one place that says what a quoted cell is.
+/// it, two together inside it being one quote of its text (as a spreadsheet writes it); a quote anywhere else is part of the
+/// text. One pass over the line. The one place that says what a quoted cell is.
 fn scan(line: &str, separators: &[char], mut found: impl FnMut(char, usize)) {
-    let (mut start, mut quoted) = (0, false);
-    for (i, ch) in line.char_indices() {
-        if ch == '"' && (quoted || line[start..i].trim().is_empty()) {
-            quoted = !quoted;
+    // `blank`: nothing but spaces yet in this cell, where a quote may open it.
+    let (mut blank, mut quoted) = (true, false);
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch == '"' && quoted {
+            if chars.peek().is_some_and(|&(_, next)| next == '"') {
+                chars.next();
+            } else {
+                quoted = false;
+            }
+        } else if ch == '"' && blank {
+            (quoted, blank) = (true, false);
         } else if !quoted && separators.contains(&ch) {
             found(ch, i);
-            start = i + ch.len_utf8();
+            blank = true;
+        } else if !ch.is_whitespace() {
+            blank = false;
         }
     }
 }
@@ -1017,6 +1028,23 @@ mod tests {
         // The last one, unreadable, refuses; and a file with no point doesn't parse any.
         assert!(read("#CRS: EPSG:4326\n#CRS: nonsense\n1,2,3,4\n", None).unwrap_err().contains("can't be read"));
         assert!(read("#CRS: nonsense\nsourceX,sourceY,mapX,mapY\n", None).unwrap_err().contains("no control point"));
+    }
+
+    #[test]
+    fn a_doubled_quote_inside_a_quoted_cell_is_one_quote_of_its_text() {
+        // RFC 4180: the row a spreadsheet writes for a name that holds quotes and a comma reads, whole.
+        let l = read("name,sourceX,sourceY,mapX,mapY\n\"Plaza \"\"Central, Norte\"\"\",1,2,3,4\n", None).unwrap();
+        assert_eq!(l.points, vec![pt(1.0, 2.0, 3.0, 4.0, true)]);
+        assert!(l.notes.iter().all(|n| !n.text.contains("skipped") && !n.text.contains("more cells")), "{:?}", l.notes);
+        // A cell of only a doubled quote is an empty quoted text; the next cell is not swallowed.
+        let l = read("sourceX,sourceY,mapX,mapY,name\n1,2,3,4,\"\"\"\"\n5,6,7,8,x\n", None).unwrap();
+        assert_eq!(l.points.len(), 2);
+        // One pass: a line of a million spaces and quotes is read in a blink, not quadratically.
+        let long = format!("sourceX,sourceY,mapX,mapY\n1,2,3,4\n{}\n", " \"".repeat(1 << 20));
+        let started = std::time::Instant::now();
+        let l = read(&long, None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed()); // test-wait: a bound on one pass, not a wait
     }
 
     #[test]
