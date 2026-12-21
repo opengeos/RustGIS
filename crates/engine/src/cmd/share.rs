@@ -103,6 +103,23 @@ pub fn parquet_layout(p: &Value, ext: &str) -> Result<ParquetLayout, String> {
     Ok(ParquetLayout { version, covering, spatial_order })
 }
 
+/// The GeoParquet options of a layer's export (`share.exportLayer`).
+pub const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
+
+/// Whether `p` gives any of the GeoParquet options.
+pub fn parquet_keys_given(p: &Value) -> bool {
+    PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null()))
+}
+
+/// Refuses the GeoParquet options for a table's export, which writes plain Parquet, rather than
+/// dropping them without a word.
+pub fn refuse_parquet_keys_for_table(p: &Value) -> Result<(), String> {
+    if parquet_keys_given(p) {
+        return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
+    }
+    Ok(())
+}
+
 /// A GeoPackage export's table, from `mode` and `tableName`, which only a GeoPackage (extension
 /// `ext`) takes; the front end checks a request with it before asking for a file.
 pub fn gpkg_table(p: &Value, ext: &str) -> Result<GpkgTable, String> {
@@ -898,6 +915,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let gpkg = gpkg_table(p, &ext)?;
     let layout = parquet_layout(p, &ext)?;
+    let parquet_given = parquet_keys_given(p);
     let compatibility = ps(p, "crs").and_then(|text| asked.and_then(|crs| rustgis_data::raster::wkt::typed_crs_note(text, crs)));
     let (boxes, map) = (s.constructions.clone(), s.map().instance_id());
     let project = s.project.coordinate_system;
@@ -915,7 +933,7 @@ pub(crate) fn layer_work(s: &Session, p: &Value) -> Result<Work, String> {
     }
     Ok(Box::new(move || {
         let note = boxes.export_notes(map, &l)?;
-        let mut wrote = write_layer(&l, &path, &path, asked, project, (gpkg, layout), download)?;
+        let mut wrote = write_layer(&l, &path, &path, asked, project, (gpkg, layout, parquet_given), download)?;
         wrote.notes.extend(note);
         if let Some(note) = compatibility {
             wrote.notes.insert(0, note.prefixed("crs"));
@@ -989,7 +1007,7 @@ pub(crate) fn write_layer(
     shown: &str,
     asked: Option<Crs>,
     project: Option<Crs>,
-    (gpkg, layout): (GpkgTable, ParquetLayout),
+    (gpkg, layout, parquet_given): (GpkgTable, ParquetLayout, bool),
     download: Option<Room>,
 ) -> Result<Wrote, String> {
     let ext = Path::new(&path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
@@ -1123,7 +1141,7 @@ pub(crate) fn write_layer(
         format_notes.extend(e.format_notes);
         // A layer read in place is written as its source gives it, a chunk at a time, so its rows
         // can't be reordered without holding them all.
-        if parquet && chunks.is_some() && layout.spatial_order() && layer.geometry_type != rustgis_data::GeometryType::None {
+        if parquet && chunks.is_some() && layout.spatial_order() && written_geometry != rustgis_data::GeometryType::None {
             format_notes.push(Note::plain(format!(
                 "{path}: {}: the rows are in the order the layer is read in place, not reordered by location",
                 layer.name
@@ -1201,7 +1219,7 @@ pub(crate) fn write_layer(
         )));
     }
     // A table without geometry is written as plain Parquet, which has no GeoParquet version.
-    if parquet && written_geometry == rustgis_data::GeometryType::None && layout != ParquetLayout::default() {
+    if parquet && written_geometry == rustgis_data::GeometryType::None && parquet_given {
         said.push(Note::plain(format!(
             "{path}: the layer has no geometry, so it was written as plain Parquet: geoparquet, covering and spatialOrder don't apply"
         )));

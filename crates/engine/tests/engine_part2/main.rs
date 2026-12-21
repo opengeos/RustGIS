@@ -268,6 +268,7 @@ fn a_layer_exports_as_geoparquet_2() {
     for (name, key, expected) in [
         ("table2.parquet", Some(("geoparquet", json!("2.0"))), 1),
         ("table3.parquet", Some(("spatialOrder", json!(true))), 1),
+        ("table11.parquet", Some(("geoparquet", json!("1.1"))), 1),
         ("table.parquet", None, 0),
     ] {
         let mut p = json!({"layer": "no places", "path": dir.join(name)});
@@ -279,6 +280,12 @@ fn a_layer_exports_as_geoparquet_2() {
         let plain = s.notices_since(mark).iter().filter(|n| n.text.contains("written as plain Parquet")).count();
         assert_eq!(plain, expected, "{name}: {:?}", s.notices_since(mark));
     }
+    // A standalone table is written as plain Parquet, so its export refuses the options.
+    let mut totals = Dataset::new("totals", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+    totals.push(None, vec![rustgis_data::Value::Int(1)]);
+    s.project.add_table(totals);
+    let e = s.run("share.exportTable", &json!({"table": "totals", "path": dir.join("totals.parquet"), "geoparquet": "2.0"})).unwrap_err();
+    assert!(e.to_string().contains("a table is written as plain Parquet"), "{e}");
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");
     assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));

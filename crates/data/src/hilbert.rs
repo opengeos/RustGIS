@@ -80,8 +80,8 @@ type Slot = (u64, usize);
 
 /// The rows of `features` in Hilbert order of the centres of their boxes, as indexes: ties, and
 /// rows without a place (no geometry or an empty one), which come last, keep their order, so the
-/// same layer gives the same order each time. Holds 16 bytes a row while it sorts and 8 a row
-/// after. The boxes are found twice, once for the grid and once for the places, on up to
+/// same layer gives the same order each time. Holds 16 bytes a row while it sorts, 24 for a moment
+/// as the indexes are taken out, and 8 a row after. The boxes are found twice, once for the grid and once for the places, on up to
 /// [`crate::threads::max`] threads from [`crate::io::conversion_threads`] rows on, each looking
 /// at Cancel between pieces of rows; the sort is one step without a check.
 pub(crate) fn order(features: &Features) -> Result<Vec<usize>> {

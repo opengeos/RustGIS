@@ -560,17 +560,8 @@ pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_
 /// Tools pane's file parameter, not onto the map.
 pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
 
-/// The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
-const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
-
-/// Refuses the GeoParquet options for a table's export, which writes plain Parquet, rather than
-/// dropping them without a word.
-fn table_takes_no_parquet_keys(p: &Value, table: bool) -> Result<(), String> {
-    if table && PARQUET_KEYS.iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
-        return Err("geoparquet, covering and spatialOrder are for a layer's GeoParquet export: a table is written as plain Parquet".into());
-    }
-    Ok(())
-}
+// The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
+use rustgis_engine::cmd::share::PARQUET_KEYS;
 
 /// The preference the default raster style (`raster.setDefaultStyle`) is kept under.
 const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
@@ -8456,7 +8447,9 @@ impl RustGisApp {
                 let ext = p.get("format").and_then(Value::as_str).unwrap_or("geojson").to_ascii_lowercase();
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
                 rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
-                table_takes_no_parquet_keys(p, table)?;
+                if table {
+                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                }
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
                 let mut args = json!({target: id});
@@ -8594,7 +8587,9 @@ impl RustGisApp {
                 // Checked as the command checks them, before a file is asked for; then passed on.
                 let gpkg = rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
                 rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
-                table_takes_no_parquet_keys(p, table)?;
+                if table {
+                    rustgis_engine::cmd::share::refuse_parquet_keys_for_table(p)?;
+                }
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
