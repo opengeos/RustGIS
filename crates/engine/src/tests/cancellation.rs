@@ -854,11 +854,41 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         run_case(&session, "lidarGrid", &json!({"input":"Cloud","cellSize":1,"radius":1}), Kind::Tool);
     }
 
+    // SQL queries run DuckDB off the window thread directly, in tasks, and in scripts (#4846).
+    // First-check coverage runs here (Cancel stops before launching duckdb); the full boundary
+    // sweep runs in `duckdb_add_sql_cancelling_at_each_check_leaves_nothing_behind` so PR CI's
+    // GDAL/DuckDB filter selects it directly.
+    if !boundaries {
+        let sql_p = json!({"sql": "SELECT ST_Point(1, 2) AS geom, 1 AS id", "name": "SqlPoint", "stream": false});
+        read(&s, "layer.addSql", &sql_p);
+        let mut sql_task = Session::new(s.project.clone());
+        sql_task
+            .run(
+                "task.new",
+                &json!({
+                    "name": "SqlCancelTask",
+                    "steps": [
+                        {"title": "Query", "command": "layer.addSql", "params": sql_p},
+                        {"title": "Rename", "command": "layer.rename", "params": {"layer": "SqlPoint", "name": "SqlRenamed"}}
+                    ]
+                }),
+            )
+            .unwrap();
+        read(&sql_task, "task.run", &json!({"task": "SqlCancelTask"}));
+        read(&s, "script.run", &json!({"script": format!("layer.addSql {sql_p}")}));
+    }
+
     // Reads made ahead that aren't run here, and why.
-    let exempt = [(
-        "layer.addDatabase",
-        "it reads a PostGIS server, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",
-    )];
+    let exempt = [
+        (
+            "layer.addDatabase",
+            "it reads a PostGIS server, which CI doesn't run, or converts a DuckDB file, which this sweep's fixtures don't hold (making one needs the duckdb program); both look at Cancel between tables (postgis_live tests in rustgis-engine, convert_file_tables)",
+        ),
+        (
+            "ee.add",
+            "its read ahead makes up to four sequential HTTP requests (token renewal, map POST, and one 401 retry), or with bbox one getPixels request per part of the box, with Cancel checks (rustgis_data::progress::check) between them, while each blocking request itself has no check inside it and is bounded by its timeout (30 s for a map, 2 minutes for a part of a box); the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee, ee_maps and ee_pixels tests cover it, including Cancel between requests)",
+        ),
+    ];
     let covered = covered.into_inner();
     for (command, why) in exempt {
         assert!(!covered.contains(command), "{command} is run here: take it out of the exemptions ({why})");
@@ -1036,6 +1066,7 @@ fn session(fixture: &Session) -> Session {
     s.symbology_clipboard = fixture.symbology_clipboard.clone();
     s.set_packages_folder(fixture.packages_folder.clone());
     s.active_layer = fixture.active_layer;
+    s.trusted_tasks = fixture.trusted_tasks.clone();
     for name in ["Cities before", "Cities", "Cities redo"] {
         let id = s.map().layers.iter().find(|l| l.name.starts_with("Cities")).unwrap().id;
         s.run("layer.rename", &json!({"layer": id, "name": name})).unwrap();
@@ -1488,4 +1519,42 @@ fn trace_memory_preflight_keeps_project_and_history_in_direct_and_background_run
         assert!(after == before);
         assert!(history(&s) == undo);
     }
+}
+
+/// Boundary cancellation sweep for `layer.addSql` directly, in `task.run`, and in `script.run`,
+/// gated directly on `duckdb::test_runs()` so PR CI's GDAL/DuckDB filter selects this test (#4846).
+#[test]
+fn duckdb_add_sql_cancelling_at_each_check_leaves_nothing_behind() {
+    if !rustgis_data::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Dir(std::env::temp_dir().join(format!("rustgis-cancel-duckdb-sql-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&dir.0);
+    std::fs::create_dir_all(&dir.0).unwrap();
+
+    let s = world();
+    let sql_p = json!({"sql": "SELECT ST_Point(1, 2) AS geom, 1 AS id", "name": "SqlPoint", "stream": false});
+    exercise(&s, "layer.addSql", &sql_p, Kind::Read, &dir.0, true);
+
+    let mut sql_task = Session::new(s.project.clone());
+    sql_task
+        .run(
+            "task.new",
+            &json!({
+                "name": "SqlCancelTask",
+                "steps": [
+                    {"title": "Query", "command": "layer.addSql", "params": sql_p},
+                    {"title": "Rename", "command": "layer.rename", "params": {"layer": "SqlPoint", "name": "SqlRenamed"}}
+                ]
+            }),
+        )
+        .unwrap();
+    exercise(&sql_task, "task.run", &json!({"task": "SqlCancelTask"}), Kind::Read, &dir.0, true);
+    exercise(&s, "script.run", &json!({"script": format!("layer.addSql {sql_p}")}), Kind::Read, &dir.0, true);
 }

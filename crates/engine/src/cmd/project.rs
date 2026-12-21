@@ -36,7 +36,16 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),
         C::new("info.project", "Project Info", "Project", info).inputs(super::tiles::listing_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"nameFilter"?: string, "includeFields"?: bool}"#),
         C::new("project.needsAttention", "Needs Attention", "Project", needs_attention).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details: {errorCode, path, error}, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources). kind is the row's stable identity ("source-unreadable"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. details.errorCode is the cause's error code (see rustgis-cli explain), null when the error has none; details.path is the source path; details.error is the reader's message, null when the error code already says it. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
+            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources, and layers whose features Check Geometry flagged this session). kind is the row's stable identity ("source-unreadable", "geometry-invalid"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. One row per layer and kind: count is how many features it covers (1 for a source). status is "open", or "needs-rechecking" when the layer's geometry or rows changed after the check. cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. For source-unreadable, details is {errorCode: the cause's error code (see rustgis-cli explain), null when the error has none; path: the source path; error: the reader's message, null when the error code already says it}. For geometry-invalid, details is {checked, of: the features checked of those the layer had (fewer when it ran on a selection or a definition query), problems: {problem id: features}}; attention.features lists the features, a page at a time. Results of Check Geometry are kept for the session only (run it with gp.run), never saved. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
+        ),
+        C::new("attention.features", "Needs Attention Features", "Project", crate::attention::geometry::listed).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{"layer": name|id (in the active map), "kind": "geometry-invalid", "offset"?: whole number (default 0), "limit"?: 1 to 500 (default 50)} → {kind, map, subject, count, status, offset, features: [{subject: {kind: "feature", layer, fingerprint}, id, problems: [problem id], problem: plain words, detail: what is wrong, null unless the feature is as checked and costs at most 500 (vertices, plus one per ring and part), within 25,000 described per request (problem says it otherwise), now: "asChecked"|"notCompared"|"notFound" (notCompared: the layer changed since the check (status "needs-rechecking"), or is read in place, so the feature is listed as the check found it, not compared or described; notFound: it isn't at its row as checked: moved, deleted, or its id changed), actions: [{cmd, params}], empty unless asChecked}], omitted: the flagged features this page doesn't list} (the features Check Geometry flagged in a layer of project.needsAttention, in the order it checked them)"#,
+        ),
+        C::new("attention.select", "Select Flagged Features", "Project", crate::attention::geometry::select).roles(&[]).effects(crate::policy::Effects::NONE).params(
+            r#"{"layer": name|id (in the active map), "kind": "geometry-invalid", "fingerprint"?: a feature's, from its subject (default: every flagged feature), "id"?: whole number (with fingerprint: that feature only, not every flagged feature of its shape), "row"?: whole number (with fingerprint: the feature at that row as checked, as a listed feature's action gives it, told apart from an identical one; refused once that row no longer holds it)} → {selected, missing: flagged features that aren't at their rows as checked (moved, deleted, or their ids changed), which it doesn't select} (selects the features Check Geometry flagged; refused while the row needs rechecking, until Check Geometry runs again, and for a layer read in place)"#,
+        ),
+        C::new("attention.zoomTo", "Zoom To Flagged Feature", "Project", crate::attention::geometry::zoom_to).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{"layer": name|id (in the active map), "kind": "geometry-invalid", "fingerprint": a feature's, from its subject, "id"?: whole number (that feature only, not every flagged feature of its shape), "row"?: whole number (the feature at that row as checked, as a listed feature's action gives it; refused once that row no longer holds it)} → {features} (zooms to a feature Check Geometry flagged; refused while the row needs rechecking, until Check Geometry runs again, and for a layer read in place)"#,
         ),
         C::new("info.commands", "List Commands", "Help", list).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // The session log (#797): read, written out, emptied, turned on or off. It sits outside
@@ -52,9 +61,10 @@ pub fn commands() -> Vec<C> {
     ]
 }
 
-/// `project.needsAttention` is cheap on the UI thread: it inspects layer metadata and does no I/O.
+/// `project.needsAttention` is cheap on the UI thread: it inspects layer metadata and what the
+/// session's geometry checks kept, reads no feature and does no I/O.
 fn needs_attention(s: &mut Session, _: &Value) -> CmdResult {
-    Ok(Value::Array(crate::attention::sources(&s.project).map(|source| source.row()).collect()))
+    Ok(Value::Array(crate::attention::rows(s)))
 }
 
 /// `project.log`: the log's entries that match, newest last.
@@ -262,7 +272,7 @@ pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
 
 /// The notices for each layer's opening notes: one per kind of loss, a layer counted once for
 /// each.
-fn conversion_notices(layers: Vec<(String, rustgis_data::loss::Notes)>) -> Vec<rustgis_data::loss::Note> {
+pub(crate) fn conversion_notices(layers: Vec<(String, rustgis_data::loss::Notes)>) -> Vec<rustgis_data::loss::Note> {
     use rustgis_data::loss::{Counted, Finder};
     type Key = (Option<(Finder, Counted)>, Option<String>, Option<&'static str>);
     let mut losses = std::collections::BTreeMap::<Key, ConversionLoss>::new();
@@ -452,6 +462,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
         // read here, waited for, as before #4383. Only the user's own open shows first.
         let in_steps = s.task_running || s.notebook_running || s.steps_running > 0 || !s.policy_user();
         if defer_point_clouds(s) && in_steps {
+            let mut converted = false;
             for layer in p.maps.iter_mut().flat_map(|m| &mut m.layers) {
                 if raster_needs_open(layer)
                     && let Some(rl) = layer.raster.as_mut()
@@ -462,18 +473,35 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                         unread.add(1, &layer.name);
                     }
                 }
+                // Its DuckDB tables whose conversion is gone are converted in place too, as
+                // before #4605; a failure stays with the layer, which the session says.
+                if reconversion_needs_open(layer) {
+                    converted = true;
+                    // Inside the read's password scope, as when `repair` converted it: the
+                    // outgoing project's saved logins aren't seen.
+                    if let Err(e) = rustgis_data::source::duckdb::with_isolated_passwords(|| layer.open_saved_source()) {
+                        log::warn!("{}: {e}", layer.name);
+                    }
+                }
+            }
+            // Converted where the project's read used to convert them, before its last look at
+            // Cancel: one cancelled meanwhile cancels the open, which keeps the project open now.
+            if converted && let Err(e) = rustgis_data::progress::check() {
+                give_back(s);
+                return Err(e.to_string());
             }
         }
         (in_steps, unread)
     };
     #[cfg(not(target_arch = "wasm32"))]
-    let (deferred_point_clouds, deferred_databases, deferred_rasters) = {
+    let (deferred_point_clouds, deferred_databases, deferred_rasters, deferred_reconversions) = {
         let layers = || p.maps.iter().flat_map(|map| &map.layers);
         let defers = defer_point_clouds(s);
         let clouds = defers && layers().any(point_cloud_needs_open);
         let databases = defers && layers().any(database_needs_open);
         let rasters = defers && !in_steps && layers().any(raster_needs_open);
-        if clouds || databases || rasters {
+        let reconversions = defers && !in_steps && layers().any(reconversion_needs_open);
+        if clouds || databases || rasters || reconversions {
             use rustgis_data::source::remote::{check_still, current_still};
 
             if let Err(error) = check_still(&current_still()) {
@@ -481,9 +509,14 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                 return Err(error);
             }
             let still = s.replacement_still();
-            (clouds.then(|| still.clone()), databases.then(|| still.clone()), rasters.then_some(still))
+            (
+                clouds.then(|| still.clone()),
+                databases.then(|| still.clone()),
+                rasters.then(|| still.clone()),
+                reconversions.then_some(still),
+            )
         } else {
-            (None, None, None)
+            (None, None, None, None)
         }
     };
     let outgoing_opened = s.opened;
@@ -496,6 +529,11 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.put_aside();
     s.defer_abandoned_open_reads(outgoing_opened, outgoing_open_reads);
     s.project = p;
+    // A project replaced inside a running transaction brings its own starting maps (e.g. a new
+    // project's empty map), independent of the outgoing project's maps or coordinate system.
+    if s.first_layer_maps.is_some() {
+        s.first_layer_maps = Some(map_ids(&s.project));
+    }
     // Its database layers open once its saved logins are in (`connections::resolve_project`).
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -532,6 +570,23 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
             for warning in warnings {
                 s.warn(warning);
+            }
+        });
+    }
+    // Its DuckDB tables whose conversion is gone are converted again off the frame, landing as
+    // the window draws with the status row's Cancel; their failures and notes are said then
+    // (`Session::notice_landed_rasters`), as for a layer converted in place (#4605).
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(still) = deferred_reconversions {
+        rustgis_data::source::remote::with_captured_still(Some(still), || {
+            for layer in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+                if reconversion_needs_open(layer)
+                    && let Some(source) = layer.source.as_mut()
+                    && let Err(error) = source.reconvert_off_frame()
+                {
+                    log::warn!("{}: {error}", layer.name);
+                    source.error.get_or_insert(error);
+                }
             }
         });
     }
@@ -589,6 +644,8 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.active_layout = s.project.saved_open_layout();
     s.tool = Tool::Explore;
     s.clear_history();
+    // Drop any cached network graph whose owning layer left with the replaced project or its undo history.
+    rustgis_analysis::network::purge_dead_cache();
     s.file_identity = s.state();
     s.history_from_file = s.project.gp_history.len();
     // Zarr layers that follow the time slider read the step it is at.
@@ -988,6 +1045,16 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
             && src.error.is_none()
             && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
     })
+}
+
+/// A saved DuckDB table whose conversion is gone, which a window converts again off the frame
+/// ([`rustgis_map::source::SourceLayer::reconvert_off_frame`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn reconversion_needs_open(layer: &rustgis_map::Layer) -> bool {
+    layer
+        .source
+        .as_ref()
+        .is_some_and(|src| src.reconverts_at_open() && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed))
 }
 
 /// A saved raster a window reads off the frame once its project is in: one repair left unread
@@ -1627,23 +1694,34 @@ pub(crate) fn first_layer_watch(s: &Session, spec: &crate::CommandSpec) -> Optio
         p.maps.iter().flat_map(|m| m.layers.iter()).map(rustgis_map::Layer::instance_id).filter(|id| !waiting.contains(id)).collect();
     // Only maps already in Web Mercator before the step may follow the system, and not the active
     // map when `map.projection` is explicitly choosing its projection.
+    // Of those, only maps there when the outermost mutating transaction started (or when it
+    // replaced the project): one a step inside it made (an imported project's map, a script's or
+    // plugin's new map) keeps the projection it was given.
     let explicit_projection = if spec.id == "map.projection" { p.maps.get(p.active_map).map(rustgis_map::Map::instance_id) } else { None };
     let maps = p
         .maps
         .iter()
         .filter(|m| m.projection == rustgis_map::Projection::WebMercator && Some(m.instance_id()) != explicit_projection)
         .map(rustgis_map::Map::instance_id)
+        .filter(|id| s.first_layer_maps.as_ref().is_none_or(|outer| outer.contains(id)))
         .collect();
     Some(FirstLayerWatch { opened: s.opened, before, maps, adds_data })
+}
+
+/// The instance ids of the project's maps, captured when an outermost mutating transaction starts
+/// or replaces the project ([`Session::first_layer_maps`]).
+pub(crate) fn map_ids(project: &crate::project::Project) -> std::collections::HashSet<u64> {
+    project.maps.iter().map(rustgis_map::Map::instance_id).collect()
 }
 
 /// What [`first_layer_watch`] saw before a step, for [`take_first_layer_system`] after it.
 pub(crate) struct FirstLayerWatch {
     opened: u64,
     before: std::collections::HashSet<u64>,
-    /// The maps already in Web Mercator before the step (excluding an active map whose projection
-    /// `map.projection` is choosing): one the step made (Import Map) or explicitly projected keeps
-    /// the projection it was given.
+    /// The maps already in Web Mercator before the step and before the command it is a step of
+    /// (excluding an active map whose projection `map.projection` is choosing): one the step or
+    /// command made (Import Map, an imported project's) or explicitly projected keeps the projection
+    /// it was given.
     maps: std::collections::HashSet<u64>,
     /// The step adds data: the layers it added are looked at, besides the rasters waiting.
     adds_data: bool,
@@ -1675,7 +1753,7 @@ pub fn layer_system(l: &rustgis_map::Layer) -> Option<rustgis_data::raster::Crs>
 /// for the first time now (it was empty: the map of a new project) is drawn in the system too, so
 /// the layer is drawn as it is stored rather than through a Web Mercator copy of it. A map whose
 /// projection was changed keeps it, as does one already holding a layer that gave no system (in
-/// longitude/latitude), whose view was made in Web Mercator.
+/// longitude/latitude), whose view was made in Web Mercator, and one a step of the same command made.
 pub(crate) fn take_first_layer_system(s: &mut Session, FirstLayerWatch { opened, before, maps, adds_data }: &FirstLayerWatch) {
     if s.opened != *opened || !s.project.crs_from_first_layer || s.project.coordinate_system.is_some() {
         return;

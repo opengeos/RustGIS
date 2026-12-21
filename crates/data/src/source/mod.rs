@@ -661,6 +661,12 @@ pub trait FeatureSource: Send + Sync {
     fn numbers_rows(&self) -> bool {
         false
     }
+    /// Cached PostGIS server-side cluster + database identity (`<system_identifier>:<datname>`),
+    /// non-blocking (never opens a connection or runs a query); `None` for non-PostGIS sources or
+    /// when unavailable.
+    fn postgis_server_id(&self) -> Option<String> {
+        None
+    }
     /// Whether the map draws the source by complete traversal ([`FeatureSource::visit_chunks`])
     /// on every render rather than from a sampled view window. Implies
     /// [`FeatureSource::visits_chunks`].
@@ -760,6 +766,19 @@ pub trait FeatureSource: Send + Sync {
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         self.visit_whole_rows(check_workspace, visit)
+    }
+    /// Like `visit_whole_rows_with_workspace`, for a source that may also build rows into columns
+    /// on threads of its own and hand them to `parts` whole, in order among the rows it gives
+    /// `visit`, each with the bytes its reader holds beside them.
+    #[doc(hidden)]
+    fn visit_whole_rows_in_parts(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+        _parts: &mut dyn FnMut(crate::columns::BuiltRows, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        self.visit_whole_rows_with_workspace(check_workspace, workspace_left, visit)
     }
     /// Whether [`FeatureSource::visit_every_kind`] gives every type, asked before a read so that a
     /// source that can't is read only once. A source that can't keeps the first type and says so.
@@ -1910,7 +1929,11 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
             n.saturating_add(chunk_memory::feature_bytes(f) as u64).saturating_add(pad)
         });
         let needed = features.len().saturating_add(chunk.len());
-        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes));
+        // An unfinished last part's typed columns stay held while it is decoded to take the
+        // chunk's first rows. `held` already counts that part's rows as values, so they count
+        // twice: on the safe side, as is the tail the decode briefly holds both ways.
+        let tail = features.encoded_tail_bytes() as u64;
+        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes)).saturating_add(tail);
         if estimate > budget {
             return Err(too_large());
         }
@@ -1956,26 +1979,37 @@ fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> Strin
 /// gives them.
 fn read_whole_rows(
     src: &dyn FeatureSource,
-    mut builder: crate::columns::ReadBuilder,
+    builder: crate::columns::ReadBuilder,
     budget: usize,
     too_large: impl Fn() -> DataError,
     split: Option<&split::SplitProgress>,
 ) -> Option<Result<(Batch, crate::Features)>> {
     let held = std::cell::Cell::new(builder.held_bytes());
+    let builder = std::cell::RefCell::new(builder);
     let check_workspace = |scratch: usize| {
         if held.get().saturating_add(scratch) > budget { Err(too_large()) } else { Ok(()) }
     };
     let workspace_left = || budget.saturating_sub(held.get());
+    // A source hands over rows and parts one at a time, never from inside another.
+    let taken = || DataError::Format(format!("{}: rows handed to the reader while it was taking others", src.info().name));
     let mut push = |row: Feature, decoder: usize| {
+        let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
         builder.push(row.id, row.geometry, row.attrs, budget.saturating_sub(decoder), &too_large)?;
         held.set(builder.held_bytes());
         Ok(())
     };
+    let mut parts = |rows: crate::columns::BuiltRows, beside: usize| {
+        let mut builder = builder.try_borrow_mut().map_err(|_| taken())?;
+        let result = builder.append(rows.0, budget.saturating_sub(beside), &too_large);
+        held.set(builder.held_bytes());
+        result
+    };
     let result = match split {
         Some(_) if !src.splits_kinds() => None,
         Some(split) => src.visit_every_kind(&check_workspace, &workspace_left, split, &mut push),
-        None => src.visit_whole_rows_with_workspace(&check_workspace, &workspace_left, &mut push),
+        None => src.visit_whole_rows_in_parts(&check_workspace, &workspace_left, &mut push, &mut parts),
     }?;
+    let builder = builder.into_inner();
     Some(result.and_then(|batch| {
         use crate::memory::allocation_block as block;
 
@@ -2332,8 +2366,17 @@ pub(crate) fn gpkg_reproject(srs_id: i64, row: Option<GpkgSrs>, notes: &mut crat
     if let Some(reproject) = declared_reproject(declared, notes) {
         return reproject;
     }
+    // The spec's "undefined cartesian" id -1 is a flat local plane, of no stated unit: read as a
+    // local engineering system in metres (#1971), and said.
+    if srs_id == -1 {
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::AssumedEngineeringCrs,
+            format!("{what} is the GeoPackage's undefined Cartesian system; read as a local engineering system in metres"),
+        ));
+        return Ok(Reproject::from_crs(Crs::Engineering, notes));
+    }
     // Longitude/latitude is what WGS 84 and the spec's "undefined geographic" id 0 mean; any other
-    // id, the "undefined cartesian" -1 too, is assumed to be it.
+    // id is assumed to be it.
     if srs_id != 0 && srs_id != 4326 {
         notes.push(crate::loss::Note::loss(
             crate::loss::LossCode::AssumedCrs,

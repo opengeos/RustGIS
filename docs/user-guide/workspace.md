@@ -265,7 +265,11 @@ a script past 10,000 lines says to run it in parts. A log that starts in a proje
 starts the script by opening its file, when that is known (not saved elsewhere since). What the
 log no longer holds, cleared or turned off, is said at the top, and with a
 [`dropped.session-commands`](loss-codes.md#dropped.session-commands) notice. With a `path` (a
-`.py`, `.sh` or `.txt` file) it is written there too. History's **Save as Python Script…**
+`.py`, `.sh` or `.txt` file) it is written there too. Without a path the answer has
+`{fileName, text, commands, comments}`; with one it has `{fileName, commands, comments, path}` and
+the file, not the answer, holds the script text (in the browser nothing is
+written at `path`: the command answers with a pending download, and the answer once it is delivered
+keeps `text`). History's **Save as Python Script…**
 covers geoprocessing runs only; a [notebook](layouts.md#presentations-and-notebooks) (`notebook.save`) holds code you write
 yourself.
 
@@ -423,12 +427,16 @@ Each layer keeps its look:
   [displacement](cartography.md#layer-effects), each drawing its points with the renderer inside
   it (around a renderer that draws nothing, nothing is grouped): its distance in millimetres, points, pixels or inches as points, held to 1 to 200 (one in
   map units or metres, which RustGIS can't group by, as QGIS's default 3 mm, noted); a cluster's
-  symbol as the circle (its first simple marker's size, fill and outline colour) and the number
+  symbol as the circle (its first simple marker's size, fill and outline colour; a fill set by
+  `@cluster_color` alone, QGIS's points' colour, is read as the points' own colour, the first
+  point's where they differ, noted for a layer with classes; a symbol faded keeps its opacity
+  over a single symbol's colour and is noted over classes) and the number
   written on it (a font marker writing `@cluster_size`, in its colour, at four fifths of the
   circle as QGIS's default symbol does); a displacement's placement (ring, concentric rings or
   grid), its ring's colour (none where it is clear) and width, the room added to the ring, and its
   centre symbol's fill, outline and size, a circle (a clear one draws nothing and keeps its
-  room, as in QGIS; one with no simple marker is drawn empty, its room kept). Other symbol
+  room, as in QGIS, and is none where it has no size and no outline; one with no simple marker is
+  drawn empty, its room kept). Other symbol
   layers, settings set by expressions (drawn with their fixed values), shapes other than a
   circle and a displacement's labels beside each displaced point (the layer's own labels stay
   at each point's place) are noted. Points of
@@ -441,7 +449,9 @@ Each layer keeps its look:
   one is drawn, noted. The 2.5D renderer becomes an
   [extrusion](cartography.md#layer-effects): the roofs' colour as the fill, raised by its height
   (a number above 0, a field, or a field times a number above 0, in the layer's units and
-  converted to metres; features whose field holds no number above 0 lie flat, counted, or for a
+  converted to metres; a field may give a height for rows it holds no number in, as
+  `coalesce(to_real("floors"), 4)`; features whose field holds no number above 0 (or, with such
+  a height, a number of 0 or less) lie flat, counted, or for a
   layer read in place said without a count; another expression, a layer in degrees or a missing
   field lies flat, and an extrusion the layer had is taken off), walls shaded when its wall
   shading is on and a cast shadow when its shadow is. The roofs rise straight up RustGIS's
@@ -458,9 +468,13 @@ Each layer keeps its look:
   doesn't read on the layer, or measures geometry, is left out, each point counting 1, noted);
   its fixed maximum, or none for the densest place in the view; and its colour ramp, a gradient
   with its stops or a preset ramp's colours, each over an equal share of the densities as in
-  QGIS. RustGIS fades the lowest densities to transparent where QGIS paints its ramp's first
-  colour over the whole view, picks its own render quality (noted where QGIS's isn't its
-  default), draws no diagram over a heat map and
+  QGIS. RustGIS fades the lowest fifth of the densities in from transparent, so the ramp's
+  colours there are made as much more opaque, and a ramp that starts clear draws as in QGIS
+  where it grows opaque no faster than that fade; where it does (or has too many stops for the
+  positions this adds), RustGIS draws it fainter there, or otherwise between its own stops, noted. Where QGIS paints its ramp's
+  first colour over the whole view, RustGIS still fades it. RustGIS
+  picks its own render quality (noted where QGIS's isn't its default), draws no diagram over a
+  heat map and
   shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
   adds nothing in RustGIS, where QGIS takes it off (noted for a heat map with a weight). A layer
   that isn't of points, or a raster, takes no heat map, noted, and a style with another renderer
@@ -704,14 +718,23 @@ raster as it was. On a raster still loading (a remote file), the bands can't be 
 style is applied, noted as unchecked, and a band the file hasn't is drawn from its last band.
 In the desktop app the style file and its raster image and SVG markers' files are read in the
 background, with Cancel: the layer is styled once they are read, and a cancelled import leaves it as it was.
+For a call by the Assistant, an MCP agent or a plugin, Import QGIS Style reads only marker
+pictures embedded in the style; a picture named by file is drawn as a circle and noted as
+`dropped.style-picture`, whatever approval the user gave. A QGIS project import from an attached
+agent with an explicit full grant follows the same rule. The user's own imports read the pictures.
+A picture that cannot be read for any caller is drawn as a circle and noted as
+[`dropped.marker-picture`](loss-codes.md#dropped.marker-picture). This includes a missing or
+unreadable file, an address RustGIS does not read, an image or import limit, and a relative name
+when the import has no folder.
 
 A file added with a QGIS style of its base name beside it (`landuse.qml` beside `landuse.tif`,
 `roads.qml` beside `roads.shp`) takes that style, as QGIS applies it when it opens the file: Add
 Data reads it as Import QGIS Style does, with the same notes, names each layer the file gave, and
 says that the style was applied (or why it wasn't, leaving the layer as it was added). One Undo
 removes the layer and its style. `"qgisStyle": false` in `layer.addData` leaves it unapplied.
-Since the style and the pictures it names can be anywhere, the Assistant asks before adding a
-local file that can take one at every access level, unless it passes `"qgisStyle": false`. A
+For the Assistant, agents and plugins the style is one of the files Add Data lists before it
+runs, and only the pictures embedded in it are read, whatever the call was allowed or approved:
+those it names by file could be anywhere, and are noted as not read. A
 ZIP or KMZ, a folder (a File Geodatabase) and the layers of a QGIS or GeoLibre project take no
 style beside them: a project's layers keep the project's own style. Saved in a RustGIS project,
 a layer keeps the style it has there when the project is opened again.
@@ -722,11 +745,61 @@ layers in the same way, a ZIP's included, and isn't opened as a file of its own.
 embedded in such a style are read; one it names by its file is noted. A file that opens a dialog
 first (a DXF drawing, a text opened with Add Delimited Text) or doesn't open doesn't take it,
 and that is said: once its layer is added, apply the style with Import QGIS Style. The same style can be given
-to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`.
+to `layer.addDataBytes` and `layer.addDataText` as `"qgisStyleText"`. Such style text reads only
+embedded pictures for every caller; a picture it names by file is reported as
+[`dropped.marker-picture`](loss-codes.md#dropped.marker-picture).
 
 RustGIS works out a map's scale with the OGC's 0.28 mm screen pixel, QGIS at 96 pixels to the
 inch, so the same view is a larger scale in QGIS; scales from QGIS (reference scales, visibility
 ranges) are multiplied by 0.945 on the way in, so a layer shows at the same zoom in both.
+
+The other way, **Export QGIS Style…** in the Symbology pane (`style.exportQgis={"layer": "Roads",
+"path": "…/roads.qml"}`) writes a feature layer's look as a QGIS layer style, which Import QGIS
+Style (and QGIS) reads back: its Single Symbol, Unique Values or Graduated Colors renderer with each
+class's symbol and label, its markers (shapes and font characters) and points' stacked marks, its
+lines' stacked strokes with their dashes, offsets, caps and joins, its polygons' fills (colours,
+hatch lines and dots) and outline, its symbol levels, opacity, blending and visibility range, and
+its reference scale. Around the renderer it writes the layer's drop shadow and outer glow as the
+renderer's effects; Merge features and Fill outside polygons as QGIS's merged feature and inverted
+polygon renderers (both: "Merge polygons before rendering"); point clusters and point displacement
+as QGIS's renderers of them, with the cluster's circle and number, filled with the points' own
+colour (`@cluster_color`) where it has no fill of its own, and the displacement's placement, ring
+and centre symbol; a heat map as QGIS's heat map renderer, its ramp faded in over the lowest fifth
+as RustGIS draws it (QGIS paints a ramp's first colour over the whole view), with the places it
+turns (a custom ramp's own stops, the edges between a qualitative ramp's swatches), and its weight
+counting nothing where it gives no number, as RustGIS counts it; and an extrusion as QGIS's 2.5D
+renderer, its height in the layer's units (with its fixed height for rows whose field holds no
+number, and for every row where the layer no longer has the field), the walls in the roof's colour,
+lit where RustGIS lights them, with QGIS's shadow for a cast shadow, raised straight up the map. Its
+labels are written as QGIS's: the Default class alone (on and with no clause) as simple labels, else
+each class a rule of rule-based labels by its clause (a class switched off, switched off), with its
+text (a field or an expression), font (QGIS's Sans Serif where it has none), size, colour, weight
+and slant, letter spacing, halo as QGIS's buffer, background, wrapping and line alignment,
+placement, offset, distance from its line, repeat and overrun along a line, weight as QGIS's label
+priority, scale range, and size, colour and angle by expression; the layer's features are an
+obstacle to labels only where RustGIS's are. Graduated Colors' first and last classes are written
+open, as RustGIS draws a value below the first bound or above the last in those classes. Symbol
+sizes are written in millimetres, which QGIS takes at 96 pixels to the inch as RustGIS's points are,
+label sizes in points, and scales divided by 0.945. What the style can't hold yet (label callouts,
+other places tried round a point, every label drawn where they crowd, diagrams, sizes, colours and
+angles by field or expression, masks, points' hash marks, lines of markers and arrows), isn't in a
+style at all (definition queries, which QGIS keeps on the layer as its filter, and time windows),
+QGIS has no setting for (bins, display filters, draw priority, an extrusion's base and walls facing
+away, and labels' viewing distances, stacking, smaller sizes, order by expression, room round them,
+duplicates left out, repel, guides, names fitted to their lines and other places tried along a line
+or inside a polygon), a style can't keep undrawn (Merge features or Fill outside kept but not drawn,
+clusters or
+displacement kept under a heat map) or a 2.5D renderer can't draw (an extrusion of a layer with
+classes, or of a layer in degrees, written flat) is said with
+[`dropped.qgis-export`](loss-codes.md#dropped.qgis-export), as are the point symbols kept under a
+heat map; proportional symbols, written as one symbol, classes, label classes, label text, sizes,
+colours and angles by an expression, written as RustGIS has it, labels beside a line's middle,
+written centred on it, image markers, written as circles, gradient and shapeburst fills, written as
+their first colour, and an extrusion, raised by QGIS on the map rather than in RustGIS's oblique
+view, with [`approximated.qgis-export`](loss-codes.md#approximated.qgis-export). A heat map's weight
+gets a plain notice: a weight below 0, if there is one, takes heat off in QGIS (RustGIS adds
+nothing), and a field of text's values that aren't numbers count 1 there. A raster's or a graphics
+layer's style isn't written.
 
 ## Layers pane terminology
 

@@ -69,8 +69,6 @@ The shared pieces the everyday workflow stands on.
 ### Correct results
 A result is right, or RustGIS says what it lost or assumed
 ([AGENTS.md](AGENTS.md#never-silent)).
-- Known silent losses still to cover: XLSB cached formula errors (`BrtFmlaError`) and rich inline
-  strings (`BrtCellRString`) skipped by the workbook reader _(open)_.
 - Lossy sample files in `never_silent_reading.rs` for the readers it doesn't cover yet:
   remaining distinct loss families and parser paths (see the finite
   [coverage inventory](crates/engine/testdata/reading-losses/README.md#coverage-boundaries)). It covers GeoJSON, TopoJSON, CSV,
@@ -89,8 +87,6 @@ A result is right, or RustGIS says what it lost or assumed
 - Data without a coordinate system: one written rule per format (assumed with a notice, or
   refused), tested. Custom coordinate systems saved by name
   ([#1702](https://github.com/opengeos/RustGIS/issues/1702)).
-- A Known Limitations page that collects every limit in one place: memory budget, feature
-  counts, sampled drawing, what the browser refuses, missing datum grids _(open)_.
 
 ### Projects, saved files and the data model
 Projects that open whatever their size, saved work that keeps working from release to release
@@ -247,8 +243,8 @@ attributes kept.
   (Infographics draws bar charts by group and scatter plots of two fields, over the whole layer
   or the view, today).
 - ISEA3H (DGGAL) and DGGRID grids, next to Generate Tessellation's H3, S2, A5 and hexagons _(open)_.
-- Reverse geocoding; a DEM downloader so
-  viewshed works without a loaded elevation raster _(open)_.
+- Reverse geocoding; a viewshed that fetches its own elevation, where today Elevation From Tiles
+  makes the DEM layer first _(open)_.
 
 ### Lay out and share
 - Map series at a fixed scale, and the current feature's attributes in the page's text (the

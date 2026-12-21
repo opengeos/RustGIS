@@ -202,9 +202,6 @@ pub struct State {
     pub chosen: Vec<String>,
     /// The items ticked for download, by collection and id: only those in the list count.
     pub ticked: std::collections::BTreeSet<(String, String)>,
-    /// The download under way was started by Download as mosaic or as point cloud: once it lands,
-    /// the layer is added from the list it saved ([`crate::exportjob::land`]).
-    pub after: Option<ListFor>,
     /// The item whose properties are shown.
     pub details: Option<usize>,
     /// The JSON view of the item whose details are open: its own document, read or read from.
@@ -291,7 +288,6 @@ impl Default for State {
             sort_is_default: false,
             chosen: Vec::new(),
             ticked: Default::default(),
-            after: None,
             details: None,
             json: None,
             counted: false,
@@ -893,9 +889,7 @@ pub fn open_preset(app: &mut RustGisApp, preset: Option<Preset>, p: &serde_json:
         // A fresh dialog, keeping the last footprints (removed when the next ones come).
         let footprints = app.ui.stac.footprints.take();
         let area_epoch = app.ui.stac.area_epoch.wrapping_add(1);
-        // A download under way still adds its layer when it lands.
-        let after = app.ui.stac.after.take();
-        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, after, ..State::default() };
+        app.ui.stac = State { footprints, preset: Some(preset), api: preset.address().to_string(), area_epoch, ..State::default() };
         let st = &mut app.ui.stac;
         match preset {
             Preset::Planet | Preset::Portolan | Preset::Vantor => {
@@ -1639,7 +1633,7 @@ pub fn dialog(app: &mut RustGisApp, ui: &mut egui::Ui) {
     cube_row(app, ui, busy);
     let t = crate::theme::Tokens::get(ui.ctx());
     if let Some(e) = &app.ui.stac.error {
-        ui.label(egui::RichText::new(e).color(t.red));
+        crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red));
     }
     if let Some(i) = &app.ui.stac.info {
         ui.label(egui::RichText::new(i).weak());
@@ -2668,6 +2662,8 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
         let chosen = app.ui.stac.chosen.clone();
         let ticked = app.ui.stac.ticked.clone();
         let opened = app.session.opened;
+        // The map the layer is asked for in, not one activated while the folder is chosen.
+        let mosaic_for = crate::exportjob::MosaicFor::active(app);
         // The login of the connection picked now, not of one picked while the folder is chosen.
         let connection = selected_connection(app);
         let _ = app.ask_folder(None, move |app, picked| {
@@ -2678,9 +2674,11 @@ fn download_row(app: &mut RustGisApp, ui: &mut egui::Ui) {
             }
             let params = download_params(&items, &chosen, &ticked, &folder, as_list, connection.as_deref());
             match app.run("stac.download", params) {
-                Ok(_) => {
+                Ok(answer) => {
                     app.ui.stac.error = None;
-                    app.ui.stac.after = as_list;
+                    if let Some(kind) = as_list {
+                        crate::exportjob::add_list_after_download(app, &answer, mosaic_for, kind);
+                    }
                 }
                 Err(e) => app.ui.stac.error = Some(crate::connectionui::translated(&e)),
             }
@@ -2736,8 +2734,9 @@ fn download_params(
 }
 
 /// The layer a download is asked to add from the list it saves beside its files.
+#[cfg(not(target_arch = "wasm32"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ListFor {
+pub(crate) enum ListFor {
     /// GeoTIFF tiles as one raster layer (`stac.addMosaic`), from a `mosaic.json` list.
     Mosaic,
     /// LAS, LAZ or COPC tiles as one point cloud layer (`layer.addData`), from a `points.vpc` list.
@@ -3297,6 +3296,313 @@ mod tests {
     use crate::RustGisApp;
 
     #[cfg(not(target_arch = "wasm32"))]
+    fn started_mosaic_download() -> (RustGisApp, tempfile::TempDir) {
+        use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
+        use std::io::{Read, Write};
+
+        let tile = Raster::new(
+            "tile",
+            2,
+            2,
+            vec![vec![1.0f32; 4]],
+            GeoTransform { origin_x: 0.0, origin_y: 2.0, pixel_width: 1.0, pixel_height: -1.0 },
+            Crs::LonLat,
+            None,
+            ColorHint::Gray,
+            "Float32",
+        )
+        .unwrap();
+        let tif = geotiff::write(&tile, 0).unwrap();
+        let item = serde_json::json!({"type": "Feature", "stac_version": "1.0.0", "id": "tile", "geometry": null,
+            "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+            "assets": {"data": {"href": "./tile.tif", "type": "image/tiff; application=geotiff", "roles": ["data"]}}})
+        .to_string()
+        .into_bytes();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        std::thread::Builder::new()
+            .spawn(move || {
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { continue };
+                    let mut request = [0u8; 2048];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    let path = String::from_utf8_lossy(&request[..read]).split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let body = match path.as_str() {
+                        "/tile.json" => Some(&item),
+                        "/tile.tif" => Some(&tif),
+                        _ => None,
+                    };
+                    if let Some(body) = body {
+                        let _ = write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                        let _ = stream.write_all(body);
+                    } else {
+                        let _ = write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    }
+                }
+            })
+            .unwrap();
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let answer = app
+            .run(
+                "stac.download",
+                serde_json::json!({"items": [{"url": format!("{base}/tile.json")}], "folder": folder.path(), "list": MOSAIC_LIST}),
+            )
+            .unwrap();
+        let to = crate::exportjob::MosaicFor::active(&app);
+        crate::exportjob::add_mosaic_after_download(&mut app, &answer, to);
+        (app, folder)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn wait_for_download_worker(app: &RustGisApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !crate::exportjob::worker_finished(app) {
+            assert!(std::time::Instant::now() < end, "the download worker never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the download worker publishes completion to its polled slot
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn land_raster_job(app: &mut RustGisApp) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while crate::analysispane::land_job(app) {
+            assert!(std::time::Instant::now() < end, "the raster job never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the raster worker publishes completion to its polled slot
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_pending_mosaic(app: &mut RustGisApp) -> bool {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        loop {
+            let keep = crate::exportjob::land(app);
+            if !keep || app.workflow.job.is_some() {
+                return keep;
+            }
+            assert!(std::time::Instant::now() < end, "the pending mosaic check never finished");
+            std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the list-check worker publishes its result to its polled slot
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_as_mosaic_late_cancel_stops_the_add() {
+        let (mut app, folder) = started_mosaic_download();
+        wait_for_download_worker(&app);
+        crate::exportjob::cancel_running(&app);
+
+        assert!(!crate::exportjob::land(&mut app));
+        let list = folder.path().join(MOSAIC_LIST).display().to_string();
+        assert!(folder.path().join(MOSAIC_LIST).is_file());
+        assert!(app.workflow.job.is_none(), "a cancelled request must not start its mosaic");
+        assert!(
+            app.session.notices.iter().any(|notice| !notice.error && notice.text.contains(&list) && notice.text.contains("stac.addMosaic")),
+            "late Cancel must say where the saved mosaic can be added: {:?}",
+            app.session.notices.last()
+        );
+    }
+
+    /// A download that finished after its project was closed has written its files: its list is said.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_as_mosaic_names_its_list_when_its_project_was_replaced() {
+        let (mut app, folder) = started_mosaic_download();
+        wait_for_download_worker(&app);
+        app.run("project.new", serde_json::json!({})).unwrap();
+
+        assert!(!crate::exportjob::land(&mut app));
+        let list = folder.path().join(MOSAIC_LIST);
+        assert!(list.is_file());
+        assert!(app.workflow.job.is_none(), "the mosaic must not enter the other project");
+        assert_eq!(plain_notices(&app, "stac.addMosaic", &list.display().to_string()), 1, "{:?}", app.session.notices);
+    }
+
+    /// The map's raster layers by name.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn rasters_of(app: &RustGisApp, map: &str) -> Vec<String> {
+        let map = app.session.project.maps.iter().find(|m| m.name == map).unwrap();
+        map.layers.iter().filter(|l| l.raster.is_some()).map(|l| l.name.clone()).collect()
+    }
+
+    /// How many plain notices say `text` of the list `path`.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn plain_notices(app: &RustGisApp, text: &str, path: &str) -> usize {
+        app.session.notices.iter().filter(|n| !n.error && n.text.contains(text) && n.text.contains(path)).count()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_as_mosaic_waits_for_the_map_it_was_asked_for_in() {
+        let (mut app, folder) = started_mosaic_download();
+        let asked_in = app.session.map().name.clone();
+        wait_for_download_worker(&app);
+        app.run("map.new", serde_json::json!({"name": "Other"})).unwrap();
+
+        assert!(!crate::exportjob::land(&mut app), "waiting for a map asks for no frames");
+        assert!(!crate::exportjob::land(&mut app));
+        let list = folder.path().join(MOSAIC_LIST).display().to_string();
+        assert!(app.workflow.job.is_none(), "the mosaic must not enter the other map");
+        assert_eq!(plain_notices(&app, "will be added when the map", &list), 1, "said once");
+
+        app.run("map.activate", serde_json::json!({"name": &asked_in})).unwrap();
+        assert!(start_pending_mosaic(&mut app), "a started mosaic asks for frames until it lands");
+        land_raster_job(&mut app);
+        assert_eq!(rasters_of(&app, &asked_in), ["mosaic"]);
+        assert_eq!(rasters_of(&app, "Other"), Vec::<String>::new());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_as_mosaic_survives_opening_another_stac_preset() {
+        let (mut app, _folder) = started_mosaic_download();
+        open_preset(&mut app, Some(Preset::Sentinel2), &serde_json::Value::Null).unwrap();
+        wait_for_download_worker(&app);
+
+        assert!(start_pending_mosaic(&mut app), "a started mosaic asks for frames until it lands");
+        assert!(app.workflow.job.is_some(), "replacing the STAC pane state must not drop the export job's request");
+        land_raster_job(&mut app);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn download_as_mosaic_retries_after_the_raster_slot_frees() {
+        let (mut app, _folder) = started_mosaic_download();
+        wait_for_download_worker(&app);
+        app.run("raster.rasterize", serde_json::json!({"layer": "Countries", "field": "name", "cellSize": 5})).unwrap();
+
+        assert!(crate::exportjob::land(&mut app), "the mosaic request stays pending while the raster slot is busy");
+        assert!(app.export_job.is_none(), "the completed download must release the export slot");
+        assert!(crate::exportjob::save_is_idle(&app), "the pending mosaic must not block Save");
+        assert!(crate::exportjob::idle(&app).is_ok(), "the pending mosaic must not block another export");
+        land_raster_job(&mut app);
+        assert!(start_pending_mosaic(&mut app), "a started mosaic asks for frames until it lands");
+        assert!(app.export_job.is_none() && app.workflow.job.is_some(), "the saved mosaic request starts when the slot is free");
+        assert!(app.workflow.result.is_some(), "the finished run's answer still shows while the mosaic is read");
+        land_raster_job(&mut app);
+        assert!(!crate::exportjob::land(&mut app));
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn synchronous_download_answer_runs_the_add_and_reports_a_start_failure() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = false;
+        let list = folder.path().join(MOSAIC_LIST).display().to_string();
+        let answer = serde_json::json!({"list": &list});
+        app.ui.stac.error = Some("another STAC action failed".into());
+        let mark = app.session.notice_mark();
+
+        let to = crate::exportjob::MosaicFor::active(&app);
+        crate::exportjob::add_mosaic_after_download(&mut app, &answer, to);
+
+        assert!(app.export_job.is_none() && app.workflow.job.is_none());
+        assert_eq!(app.ui.stac.error.as_deref(), Some("another STAC action failed"), "the poller must not change the pane's error");
+        assert!(
+            app.session.notices_since(mark).iter().any(|notice| notice.error && notice.text.contains(&list)),
+            "the add failure's reason must be a notice: {:?}",
+            app.session.notices_since(mark)
+        );
+        assert!(
+            app.session.notices.iter().any(|notice| !notice.error && notice.text.contains(&list) && notice.text.contains("stac.addMosaic")),
+            "the add failure must also say where the saved list can be added: {:?}",
+            app.session.notices.last()
+        );
+    }
+
+    /// A synchronous answer without the promised list says why no mosaic was started.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mosaic_request_without_a_saved_list_is_said() {
+        let mut app = RustGisApp::with_sample();
+        let to = crate::exportjob::MosaicFor::active(&app);
+        crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"folder": "somewhere"}), to);
+        assert!(app.session.notices.iter().any(|notice| !notice.error && notice.text.contains("did not save a mosaic list")));
+    }
+
+    /// A mosaic that waited only for its map preserves the Workflows pane's earlier answer and
+    /// says its earlier error before starting clears that pane for the mosaic.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mosaic_waiting_only_for_its_map_preserves_workflow_output() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let asked_in = app.session.map().name.clone();
+        let to = crate::exportjob::MosaicFor::active(&app);
+        app.run("map.new", serde_json::json!({"name": "Other"})).unwrap();
+        crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"list": "missing-mosaic.json"}), to);
+
+        let kept = serde_json::json!({"kept": "earlier answer"});
+        app.workflow.result = Some(kept.clone());
+        app.workflow.error = Some("Earlier workflow failed".into());
+        let mark = app.session.notice_mark();
+        app.run("map.activate", serde_json::json!({"name": asked_in})).unwrap();
+
+        assert!(crate::exportjob::land(&mut app));
+        assert_eq!(app.workflow.result, Some(kept), "the earlier answer remains while the mosaic runs");
+        assert!(
+            app.session.notices_since(mark).iter().any(|notice| notice.error && notice.text == "Earlier workflow failed"),
+            "the earlier error must not disappear: {:?}",
+            app.session.notices_since(mark)
+        );
+    }
+
+    /// A mosaic waiting for another map doesn't hold back one asked for in the active map, and the
+    /// run a mosaic waited for still says why it failed.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_waiting_mosaic_hides_neither_another_mosaic_nor_a_failed_run() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let first = crate::exportjob::MosaicFor::active(&app);
+        app.run("map.new", serde_json::json!({"name": "Other"})).unwrap();
+        crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"list": "first.json"}), first);
+        assert!(app.workflow.job.is_none(), "the first waits for its map");
+        let second = crate::exportjob::MosaicFor::active(&app);
+        crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"list": "second.json"}), second);
+        assert!(app.workflow.job.is_some(), "the second starts in the active map");
+        assert_eq!(plain_notices(&app, "the mosaic was not added", ""), 0);
+
+        // A third waits for the second's run, which fails: there is no such list.
+        crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"list": "third.json"}), second);
+        land_raster_job(&mut app);
+        let error = app.workflow.error.clone().expect("no such list");
+        assert!(error.contains("second.json"), "{error}");
+        crate::exportjob::land(&mut app);
+        assert!(app.workflow.job.is_some(), "the third starts once the slot is free");
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains("second.json")), "the failure is still said");
+    }
+
+    /// A mosaic waiting behind a raster job whose project is replaced, or whose map is deleted, is
+    /// not added anywhere, and the list it was saved with is named.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pending_mosaic_with_nowhere_to_go_names_its_list() {
+        for replaced in [true, false] {
+            let mut app = RustGisApp::with_sample();
+            app.reads_off_frame = true;
+            let asked_in = app.session.map().name.clone();
+            app.run("raster.rasterize", serde_json::json!({"layer": "Countries", "field": "name", "cellSize": 5})).unwrap();
+            let to = crate::exportjob::MosaicFor::active(&app);
+            crate::exportjob::add_mosaic_after_download(&mut app, &serde_json::json!({"list": "saved-mosaic.json"}), to);
+            assert!(crate::exportjob::land(&mut app), "the mosaic is pending behind the raster job");
+
+            if replaced {
+                app.run("project.new", serde_json::Value::Null).unwrap();
+            } else {
+                app.run("map.new", serde_json::json!({"name": "Other"})).unwrap();
+                app.run("map.remove", serde_json::json!({"name": &asked_in})).unwrap();
+            }
+
+            assert!(!crate::exportjob::land(&mut app));
+            assert!(!crate::exportjob::land(&mut app));
+            assert_eq!(plain_notices(&app, "the mosaic was not added", "saved-mosaic.json"), 1, "replaced: {replaced}");
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_new_list_starts_with_nothing_ticked() {
         let mut app = RustGisApp::with_sample();
@@ -3398,8 +3704,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
     }
 
-    /// Download as point cloud: only for point clouds, each item's count kept for its list, and the
-    /// layer still added when another preset is opened while the files arrive.
+    /// Download as point cloud: only for point clouds, and each item's count is kept for its list.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_point_cloud_download_takes_only_point_clouds_and_keeps_their_counts() {
@@ -3420,12 +3725,6 @@ mod tests {
         assert_eq!(ticked_point_clouds(&st), 1);
         st.ticked.insert(key(&picture));
         assert_eq!((ticked_point_clouds(&st), st.ticked.len()), (1, 2));
-        // Another preset opened while a download is under way: its layer is still added.
-        let mut app = RustGisApp::with_sample();
-        app.ui.stac.after = Some(ListFor::PointCloud);
-        app.run("ui.stac.usgsLidar", serde_json::Value::Null).unwrap();
-        app.run("ui.stac.sentinel2", serde_json::Value::Null).unwrap();
-        assert_eq!(app.ui.stac.after, Some(ListFor::PointCloud));
     }
 
     /// A taken list name is never given again, for a point cloud's list too.
@@ -3505,19 +3804,16 @@ mod tests {
         app.reads_off_frame = true;
         let items: Vec<_> = ["a", "b"].iter().map(|id| serde_json::json!({"url": format!("{base}/{id}.json")})).collect();
         let params = serde_json::json!({"items": items, "folder": folder, "list": MOSAIC_LIST});
-        app.run("stac.download", params).unwrap();
-        app.ui.stac.after = Some(ListFor::Mosaic);
+        let answer = app.run("stac.download", params).unwrap();
+        let to = crate::exportjob::MosaicFor::active(&app);
+        crate::exportjob::add_mosaic_after_download(&mut app, &answer, to);
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while crate::exportjob::land(&mut app) {
             assert!(std::time::Instant::now() < end, "the download never landed");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the download worker publishes completion to the frame's polled slot
         }
         // The files and the list are there, and the mosaic is started as a step of its own.
-        assert!(
-            folder.join(MOSAIC_LIST).is_file() && app.ui.stac.after.is_none() && app.ui.stac.error.is_none(),
-            "{:?}",
-            app.ui.stac.error
-        );
+        assert!(folder.join(MOSAIC_LIST).is_file() && app.ui.stac.error.is_none(), "{:?}", app.ui.stac.error);
         assert!(app.workflow.job.is_some(), "the mosaic runs off the window");
         while crate::analysispane::land_job(&mut app) {
             assert!(std::time::Instant::now() < end, "the mosaic never landed");
@@ -3600,27 +3896,26 @@ mod tests {
         let none = std::collections::BTreeSet::new();
         let list = download_params(&[], &[], &none, folder.to_str().unwrap(), Some(ListFor::PointCloud), None)["list"].clone();
         assert_eq!(list, POINTS_LIST);
-        app.run("stac.download", serde_json::json!({"items": items, "folder": folder, "list": list})).unwrap();
-        app.ui.stac.after = Some(ListFor::PointCloud);
+        let answer = app.run("stac.download", serde_json::json!({"items": items, "folder": folder, "list": list})).unwrap();
+        let to = crate::exportjob::MosaicFor::active(&app);
+        crate::exportjob::add_list_after_download(&mut app, &answer, to, ListFor::PointCloud);
+        // Opening another preset while the download runs must not drop the pending point cloud.
+        open_preset(&mut app, Some(Preset::Sentinel2), &serde_json::Value::Null).unwrap();
         let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while crate::exportjob::land(&mut app) {
             assert!(std::time::Instant::now() < end, "the download never landed");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the download worker publishes completion to the frame's polled slot
         }
-        assert!(
-            folder.join(POINTS_LIST).is_file() && app.ui.stac.after.is_none() && app.ui.stac.error.is_none(),
-            "{:?}",
-            app.ui.stac.error
-        );
+        assert!(folder.join(POINTS_LIST).is_file() && app.ui.stac.error.is_none(), "{:?}", app.ui.stac.error);
         // The list is read off the window, then lands as one layer of both tiles' points.
         while crate::readjob::land(&mut app) {
             assert!(std::time::Instant::now() < end, "the point cloud never landed");
             std::thread::sleep(std::time::Duration::from_millis(5)); // test-wait: the read worker publishes completion to the frame's polled slot
         }
-        let features = app.session.map().layer_by_name("points").map(|l| l.dataset.features.len());
+        let features = app.session.map().layer_by_name("points").and_then(|l| l.feature_count());
         let notices: Vec<_> = app.session.notices.iter().map(|n| n.text.clone()).collect();
         let _ = std::fs::remove_dir_all(&folder);
-        assert!(features.is_some(), "no point cloud layer: {notices:?}");
+        assert_eq!(features, Some(3), "expected both tiles' 3 points: {notices:?}");
     }
 
     #[test]

@@ -124,6 +124,8 @@ struct PendingRead {
 pub struct Agent {
     pub config: Config,
     turns: Vec<Turn>,
+    /// Signed Converse history belongs to one endpoint and model.
+    signed_for: Option<(String, String, String)>,
     pub transcript: Vec<Entry>,
     turn_start: usize,
     turn_touched_files: bool,
@@ -157,7 +159,7 @@ pub struct Agent {
     /// ([`provider::refuses_images`]): their requests carry the images' captions instead, and
     /// `view_map` says the model doesn't read them.
     no_images: Vec<(String, String, String)>,
-    /// The Chat Completions provider, address and model the request waiting was sent to: a refusal
+    /// The Chat Completions or Converse destination the request waiting was sent to: a refusal
     /// is theirs even if the settings changed since.
     sent_to: Option<(String, String, String)>,
     /// The provider, address and model the request waiting carried images to: a refusal of them
@@ -244,6 +246,7 @@ impl Agent {
         Agent {
             config,
             turns: Vec::new(),
+            signed_for: None,
             transcript: Vec::new(),
             turn_start: 0,
             turn_touched_files: false,
@@ -754,26 +757,45 @@ impl Agent {
             self.state = State::Idle;
             return Step::Done;
         }
-        // Old pictures, or all of them for a model that doesn't read them, go as their captions.
+        // Do not rewrite a signed prefix or pass its private blocks to a different model.
+        let signed = crate::bedrock::signed_prefix(&self.turns);
+        if signed > 0 && self.signed_for.as_ref() != Some(&identity(&self.config)) {
+            self.transcript.push(Entry::Error(
+                "Compact the conversation or start a new one before switching models with signed Bedrock history.".into(),
+            ));
+            self.state = State::Idle;
+            return Step::Done;
+        }
         let refused = self.refused_images();
-        compact::keep_images(&mut self.turns, if refused { 0 } else { compact::KEPT_IMAGES });
-        compact::keep_pictures(&mut self.turns, if refused { 0 } else { compact::KEPT_PICTURES });
+        let recent = &mut self.turns[signed..];
+        compact::keep_images(recent, if refused { 0 } else { compact::KEPT_IMAGES });
+        compact::keep_pictures(recent, if refused { 0 } else { compact::KEPT_PICTURES });
         // Past the budget: trim the finished part of the conversation, then summarise it.
         if compact::size(&self.turns) > compact::BUDGET {
             let upto = compact::boundary(&self.turns);
-            compact::trim(&mut self.turns, upto);
+            if signed == 0 {
+                compact::trim(&mut self.turns, upto);
+            }
             if compact::size(&self.turns) > compact::BUDGET {
-                if upto > 0 {
+                if upto > 0 && upto >= signed {
                     return self.summarise(upto, true);
                 }
                 // Nothing finished to summarise (one long run): cut its long results instead.
-                compact::trim_results(&mut self.turns);
+                compact::trim_results(&mut self.turns[signed..]);
             }
         }
         self.state = State::Waiting;
         self.preview = Some(provider::StreamPreview::new(self.config.api()));
-        self.sent_to = (self.config.api() == provider::Api::OpenAi).then(|| identity(&self.config));
-        self.sent_images_to = compact::has_images(&self.turns).then(|| identity(&self.config));
+        let destination = identity(&self.config);
+        let captions = !crate::bedrock::rich_results(&self.config) && compact::has_tool_images(&self.turns);
+        if captions && self.sent_to.as_ref() != Some(&destination) {
+            self.transcript.push(Entry::Note(Note::new(
+                "This Bedrock model receives captions for earlier map pictures. You can still attach user pictures on compatible models.",
+            )));
+        }
+        let sent_images = if captions { compact::has_pictures(&self.turns) } else { compact::has_images(&self.turns) };
+        self.sent_images_to = sent_images.then(|| destination.clone());
+        self.sent_to = Some(destination);
         let off = self.refused_reasoning().then(|| Config { reasoning: Some(false), ..self.config.clone() });
         Step::Send(provider::chat_request(off.as_ref().unwrap_or(&self.config), &self.system, &self.turns, &self.tool_defs()))
     }
@@ -781,7 +803,7 @@ impl Agent {
     /// Whether the selected provider, address and model refused reasoning alongside tools
     /// ([`Agent::no_reasoning`]).
     fn refused_reasoning(&self) -> bool {
-        self.config.api() == provider::Api::OpenAi && self.no_reasoning.contains(&identity(&self.config))
+        matches!(self.config.api(), provider::Api::OpenAi | provider::Api::Mantle) && self.no_reasoning.contains(&identity(&self.config))
     }
 
     /// Whether the selected provider, address and model refused images ([`Agent::no_images`]).
@@ -833,6 +855,9 @@ impl Agent {
                 let markdown = skills::load(&self.skills, name)?;
                 Ok((tools::bounded_json(&serde_json::json!({"name":name,"markdown":markdown}), tokens), Vec::new()))
             }
+            "view_map" if !crate::bedrock::rich_results(&self.config) => {
+                Err("This Bedrock model cannot take map images in tool results. Use a Nova or Claude 3/4 model for view_map.".into())
+            }
             "view_map" if self.refused_images() => {
                 Err("this model doesn't read images: check the map with list_layers and read_features instead".into())
             }
@@ -867,6 +892,7 @@ impl Agent {
     /// [`Agent::summarise`] without the note (a retry already said it).
     fn summarise_quietly(&mut self, upto: usize, resume: bool) -> Step {
         self.state = State::Compacting { upto, resume };
+        self.sent_to = Some(identity(&self.config));
         self.preview = None;
         // A summary is asked for in text only.
         self.sent_images_to = None;
@@ -982,6 +1008,15 @@ impl Agent {
             return self.after_child(step, s);
         }
         self.preview = None;
+        if let Some(to) = &self.sent_to
+            && (crate::bedrock::selected(&to.0) || crate::bedrock::selected(&self.config.provider))
+            && to != &identity(&self.config)
+        {
+            self.usage.partial = true;
+            self.transcript.push(Entry::Error("The Bedrock destination changed while waiting. No calls from this reply ran.".into()));
+            self.state = State::Idle;
+            return Step::Done;
+        }
         let parsed = resp.as_ref().map_err(Clone::clone).and_then(|r| provider::parse_reply(self.config.api(), r));
         // A request that failed may still have been charged for, without saying how much.
         if parsed.is_err() {
@@ -1005,7 +1040,7 @@ impl Agent {
             self.usage.add(reply.usage.unwrap_or(provider::Usage { partial: true, ..Default::default() }));
         }
         let images_refused = matches!(&parsed, Err(e) if self.sent_images_to.as_ref().is_some_and(|to| !self.no_images.contains(to))
-            && provider::refuses_images(e));
+            && crate::bedrock::signed_prefix(&self.turns) == 0 && provider::refuses_images(e));
         if self.retries < MAX_RETRIES
             && !images_refused
             && let Some(after) = provider::retry_delay_for(&resp, &parsed, self.retries)
@@ -1036,17 +1071,25 @@ impl Agent {
         let reply = match parsed {
             Ok(r) => r,
             // Too long for the model: compact the finished part of the conversation and go on, once.
-            Err(e) if compact::overflowed(&e) && !self.overflow_compacted => {
-                self.overflow_compacted = true;
+            Err(mut e) if compact::overflowed(&e) => {
                 let upto = compact::boundary(&self.turns);
-                // The run under way's results may be what's too long: cut them too.
-                let trimmed = compact::trim_results(&mut self.turns);
-                if upto > 0 {
-                    compact::trim(&mut self.turns, upto);
-                    return self.summarise(upto, true);
+                let signed = crate::bedrock::signed_prefix(&self.turns);
+                if !self.overflow_compacted {
+                    self.overflow_compacted = true;
+                    let trimmed = compact::trim_results(&mut self.turns[signed..]);
+                    if upto > 0 && upto >= signed {
+                        if signed == 0 {
+                            compact::trim(&mut self.turns, upto);
+                        }
+                        return self.summarise(upto, true);
+                    }
+                    if trimmed {
+                        return self.send();
+                    }
                 }
-                if trimmed {
-                    return self.send();
+                if signed > upto {
+                    e.detail
+                        .push_str(" Signed Bedrock history cannot be shortened during this run. Use Compact or start a new conversation.");
                 }
                 self.transcript.push(Entry::Error(e));
                 self.state = State::Idle;
@@ -1054,7 +1097,8 @@ impl Agent {
             }
             // The model takes tools only without reasoning: ask again so, once, and keep it so.
             Err(e)
-                if self.sent_to.as_ref().is_some_and(|to| !self.no_reasoning.contains(to))
+                if matches!(self.config.api(), provider::Api::OpenAi | provider::Api::Mantle)
+                    && self.sent_to.as_ref().is_some_and(|to| !self.no_reasoning.contains(to))
                     && provider::refuses_reasoning_with_tools(&e) =>
             {
                 self.no_reasoning.extend(self.sent_to.take());
@@ -1064,7 +1108,7 @@ impl Agent {
             Err(_) if images_refused => {
                 self.no_images.extend(self.sent_images_to.take());
                 // Each kind of picture the request carried is said: the map's, the user's.
-                if compact::has_tool_images(&self.turns) {
+                if crate::bedrock::rich_results(&self.config) && compact::has_tool_images(&self.turns) {
                     self.transcript.push(Entry::Note(Note::new(
                         "The model doesn't read images: the map's pictures go to it as their captions, and view_map is off for it.",
                     )));
@@ -1080,6 +1124,20 @@ impl Agent {
                 return Step::Done;
             }
         };
+        // Validate the whole batch before the first call can reach the approval queue.
+        if crate::bedrock::selected(&self.config.provider) && !reply.calls.is_empty() {
+            let defs = self.tool_defs();
+            for call in &reply.calls {
+                if let Some(def) = defs.iter().find(|t| t.name == call.name)
+                    && let Some(required) = def.schema["required"].as_array()
+                    && required.iter().filter_map(serde_json::Value::as_str).any(|key| call.args[key].is_null())
+                {
+                    self.transcript.push(Entry::Error("Bedrock omitted a required tool argument. No calls ran.".into()));
+                    self.state = State::Idle;
+                    return Step::Done;
+                }
+            }
+        }
         if !reply.text.trim().is_empty() {
             self.transcript.push(Entry::Assistant(reply.text.trim().to_string()));
         }
@@ -1093,6 +1151,9 @@ impl Agent {
             self.transcript.push(Entry::Error(error));
         }
         let calls = reply.calls.clone();
+        if self.config.api() == provider::Api::Converse && reply.native.is_array() {
+            self.signed_for = Some(identity(&self.config));
+        }
         self.turns.push(Turn::Assistant { text: reply.text, calls: reply.calls, native: Some((self.config.api(), reply.native)) });
         if calls.is_empty() {
             self.state = State::Idle;
@@ -1259,11 +1320,32 @@ impl Agent {
         let spectral = command == Some("raster.spectral") && rustgis_engine::cmd::imagery::spectral_reads_in_place(s, params);
         let raster_read = (identify || spectral || command.is_some_and(|c| rustgis_engine::cmd::surface::reads_in_place(s, c, params)))
             && s.map().layers.iter().any(|l| l.raster.as_ref().is_some_and(|r| r.reads_in_place()));
-        let background_read =
-            cfg!(not(target_arch = "wasm32")) && matches!(command, Some("analysis.route" | "labels.convert" | "labels.report"));
+        let background_read = cfg!(not(target_arch = "wasm32"))
+            && matches!(
+                command,
+                Some(
+                    "analysis.route"
+                        | "labels.convert"
+                        | "labels.report"
+                        | "edit.calculateGeometry"
+                        | "table.statistics"
+                        | "info.chart"
+                        | "data.similar"
+                        | "topology.validate"
+                        | "edit.previewShapeConversion"
+                        | "raster.imageGrid"
+                        | "layer.sizeBy"
+                        | "map.reloadTiles"
+                        | "map.repairTiles"
+                )
+            );
         let area_read = cfg!(not(target_arch = "wasm32"))
             && command.is_some_and(|c| rustgis_engine::cmd::design::measures_ambiguous_areas(s, c, params));
-        if allow && call.name == "run_command" && (raster_read || background_read || area_read) {
+        // An ArcGIS package is unpacked and its datasets listed on a read thread (#4650); other
+        // files are listed as the command runs.
+        let package_read = command == Some("info.fileLayers") && rustgis_engine::cmd::layer::lists_package_ahead(params);
+        if allow && call.name == "run_command" && (raster_read || background_read || area_read || package_read) {
+            self.turn_touched_files = self.turn_touched_files || tools::may_touch_files(s, &call);
             let mut completion = tools::CommandCompletion::capture(s);
             let ahead = tools::policy_call(&call)
                 .and_then(|c| c.ok_or_else(|| "missing point read call".to_string()))
@@ -2425,5 +2507,154 @@ mod tests {
         let step = a.finish_read(a.generation(), done, &mut s);
         assert!(matches!(step, Step::Send(_)), "{step:?}");
         assert_eq!(s.map().layer(id).unwrap().labels.default.by.text.as_deref(), Some("$area"));
+    }
+
+    /// On the desktop, Assistant `edit.calculateGeometry` pauses for the scoped background worker
+    /// via `Step::Read`, lands the calculated field on completion, and delivers the terminal JSON
+    /// payload back to the model (#5058).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn assistant_calculate_geometry_pauses_for_background_read_and_lands() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Cell};
+        use rustgis_engine::geom::Coord;
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Cities", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(10.0, 20.0))), vec![Cell::Text("Alpha".into())]);
+        let id = s.map_mut().add_dataset(ds);
+        let mut a = Agent::new(test_cfg(), &s);
+        assert!(matches!(a.ask("calculate x for Cities", &s), Step::Send(_)));
+        let response = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "cg1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({
+                                "command": "edit.calculateGeometry",
+                                "params": {
+                                    "layer": "Cities",
+                                    "field": "lon_x",
+                                    "create": true,
+                                    "property": "x",
+                                    "unit": "deg",
+                                    "scope": "all"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        let reply = Ok(HttpResponse { status: 200, body: response.to_string().into_bytes(), headers: vec![] });
+        assert_eq!(a.receive(a.generation(), reply, &mut s), Step::Read, "must pause for background read worker");
+        assert!(s.map().layer(id).unwrap().dataset.field_index("lon_x").is_none(), "must not land before worker finishes");
+        let ahead = a.take_read().expect("pending read prepared");
+        let done = ahead.run(&rustgis_engine::analysis::control::Control::stoppable());
+        let step = a.finish_read(a.generation(), done, &mut s);
+        assert!(matches!(step, Step::Send(_)), "{step:?}");
+        let ds = &s.map().layer(id).unwrap().dataset;
+        let fi = ds.field_index("lon_x").expect("calculated field landed");
+        assert_eq!(ds.value(0, fi).to_string().parse::<f64>().unwrap(), 10.0);
+        assert!(
+            a.transcript.iter().any(|entry| matches!(
+                entry,
+                Entry::Tool { name, result, error: false, .. } if name == "run_command" && result.contains("\"lon_x\"")
+            )),
+            "terminal result delivered to transcript: {:?}",
+            a.transcript
+        );
+
+        // Renaming or shadowing the target layer before landing must refuse cleanly without
+        // writing to either layer (`geometry_calc::land_computed` re-resolves `layer`).
+        let mut ds2 = Dataset::new("Other", GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+        ds2.push(Some(Geometry::Point(Coord::new(30.0, 40.0))), vec![Cell::Text("Beta".into())]);
+        let id2 = s.map_mut().add_dataset(ds2);
+        let reply2 = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "cg2",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({
+                                "command": "edit.calculateGeometry",
+                                "params": {
+                                    "layer": "Cities",
+                                    "field": "lat_y",
+                                    "create": true,
+                                    "property": "y",
+                                    "unit": "deg",
+                                    "scope": "all"
+                                }
+                            }).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            a.receive(a.generation(), Ok(HttpResponse { status: 200, body: reply2.to_string().into_bytes(), headers: vec![] }), &mut s),
+            Step::Read
+        );
+        let ahead2 = a.take_read().expect("second pending read");
+        let done2 = ahead2.run(&rustgis_engine::analysis::control::Control::stoppable());
+        // Rename original Cities and rename Other -> Cities before landing.
+        s.map_mut().layer_mut(id).unwrap().name = "OldCities".into();
+        s.map_mut().layer_mut(id2).unwrap().name = "Cities".into();
+        let step2 = a.finish_read(a.generation(), done2, &mut s);
+        assert!(matches!(step2, Step::Send(_)), "{step2:?}");
+        assert!(s.map().layer(id).unwrap().dataset.field_index("lat_y").is_none(), "renamed original must stay untouched");
+        assert!(s.map().layer(id2).unwrap().dataset.field_index("lat_y").is_none(), "shadowing layer must stay untouched");
+
+        // A file-effect background read (`map.reloadTiles`) still requires approval before
+        // entering `Step::Read`, and once approved records file access on the turn.
+        s.map_mut().tiles.push(rustgis_engine::map::TileLayer::new(
+            "Local",
+            rustgis_engine::map::TileKind::PmTiles,
+            std::env::temp_dir().join("nonexistent-reload-tiles.pmtiles").display().to_string(),
+        ));
+        assert!(!a.turn_touched_files(), "non-file reads must not mark turn_touched_files");
+        let reload_reply = json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [{
+                        "id": "rt1",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json!({"command": "map.reloadTiles", "params": {"index": 0}}).to_string()
+                        }
+                    }]
+                }
+            }]
+        });
+        assert_eq!(
+            a.receive(
+                a.generation(),
+                Ok(HttpResponse { status: 200, body: reload_reply.to_string().into_bytes(), headers: vec![] }),
+                &mut s
+            ),
+            Step::Confirm,
+            "map.reloadTiles must require approval before background dispatch"
+        );
+        assert!(!a.turn_touched_files(), "unapproved call must not mark turn_touched_files");
+        let asked = a.asking().expect("pending approval for map.reloadTiles");
+        let step3 = a.decide(&asked, true, false, &mut s).expect("approval handled");
+        assert_eq!(step3, Step::Read, "approved map.reloadTiles must enter Step::Read");
+        assert!(a.turn_touched_files(), "approved map.reloadTiles must mark turn_touched_files on the background path");
+        let ahead3 = a.take_read().expect("pending reloadTiles read");
+        let done3 = ahead3.run(&rustgis_engine::analysis::control::Control::stoppable());
+        let step4 = a.finish_read(a.generation(), done3, &mut s);
+        assert!(matches!(step4, Step::Send(_)), "{step4:?}");
+        assert!(a.turn_touched_files(), "turn_touched_files must remain set after finish_read");
     }
 }

@@ -347,6 +347,9 @@ pub(crate) struct Node {
     pub(super) file_places: Option<Vec<std::path::PathBuf>>,
     /// The file the call names ([`crate::cmd::Inputs::file_given`]).
     pub(super) file_given: Option<std::path::PathBuf>,
+    /// A file the call reads whole ([`crate::cmd::Inputs::file_read`]); its open guard binds it,
+    /// but it does not affect the decision or its message.
+    pub(super) file_read: Option<std::path::PathBuf>,
     /// Why `file_places` is `None` ([`crate::cmd::Inputs::unlisted`]).
     pub(super) unlisted: crate::cmd::Unlisted,
     pub(super) display: ReviewDetail,
@@ -463,6 +466,9 @@ struct Builder<'a> {
     dataset_outputs: std::collections::BTreeMap<String, (u16, u64)>,
     /// Whether the caller is an agent, for its relative paths ([`Session::given_paths`]).
     agent: bool,
+    /// PostGIS connection in effect for subsequent planned steps, updated by `pg.connect` and
+    /// `pg.disconnect` in strict multi-step scripts so `pg.connect` -> `pg.exportLayer` verifies.
+    planned_postgis: Option<String>,
 }
 impl Session {
     /// Expands a bounded ordered plan and binds project/defaults, namespaces and private identities.
@@ -483,6 +489,7 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: scope.kind.is_agent(),
+            planned_postgis: self.postgis.clone(),
         };
         b.charge(&self.connections)?;
         let accounts = self.policy_accounts();
@@ -540,6 +547,7 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: self.policy_agent(),
+            planned_postgis: self.postgis.clone(),
         }
         .call(scope, call)
         .map_err(String::from)
@@ -562,9 +570,21 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: self.policy_agent(),
+            planned_postgis: self.postgis.clone(),
         }
         .command(id, params, 0)
         .map_err(String::from)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn planned_child_places(&self, scope: &Scope, call: &Call, child: usize) -> Result<Vec<Value>, String> {
+        let plan = self.plan(scope, call).map_err(String::from)?;
+        Ok(plan.root.children.get(child).map(|n| n.places.clone()).unwrap_or_default())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn command_places(&self, id: &str, params: &Value) -> Result<Vec<Value>, String> {
+        self.command_node(id, params).map(|n| n.places)
     }
     /// Resolves a single checked tool stage from its immutable runtime schema.
     pub(super) fn tool_node(&self, name: &str, params: &Value) -> Result<Node, String> {
@@ -584,6 +604,7 @@ impl Session {
             table_outputs: Default::default(),
             dataset_outputs: Default::default(),
             agent: self.policy_agent(),
+            planned_postgis: self.postgis.clone(),
         }
         .tool(name, params)
         .map_err(String::from)
@@ -674,6 +695,7 @@ impl<'a> Builder<'a> {
             places: Vec::new(),
             file_places: None,
             file_given: None,
+            file_read: None,
             unlisted: crate::cmd::Unlisted::Unknown,
             display: ReviewDetail { operation: String::new(), targets: Vec::new(), places: Vec::new() },
             children: Vec::new(),
@@ -722,7 +744,10 @@ impl<'a> Builder<'a> {
         // the access check all see the file the command will use (#3390).
         let resolved = self.s.given_paths(self.agent, id, params)?;
         let params = &*resolved;
-        if self.strict && self.selection.names_changed && (spec.inputs.is_some() || params.get("map").is_some()) {
+        // Add Tile Layer, Add Service Layer and Identify WMS Layer bind a layer by name only
+        // through a mask (#2530).
+        let names_layers = spec.inputs.is_some() && !crate::cmd::tiles::binds_no_name(self.context().map(), spec.id, params);
+        if self.strict && self.selection.names_changed && (names_layers || params.get("map").is_some()) {
             return Err(
                 "a later map selector follows a rename whose namespace cannot be frozen; split the request or run it yourself".into()
             );
@@ -799,6 +824,15 @@ impl<'a> Builder<'a> {
         {
             self.outputs.insert((self.context().map().instance_id(), name.trim().to_ascii_lowercase()));
             self.table_outputs.insert(name.trim().to_ascii_lowercase());
+        }
+        if self.strict {
+            if id == "pg.connect"
+                && let Ok(dsn) = crate::cmd::pg::planned_connection(params)
+            {
+                self.planned_postgis = Some(dsn);
+            } else if id == "pg.disconnect" {
+                self.planned_postgis = None;
+            }
         }
         if self.strict
             && let Some(transition) = spec.transition
@@ -994,16 +1028,15 @@ impl<'a> Builder<'a> {
                         self.charge(&path.to_string_lossy())?;
                     }
                     n.file_places = inputs.file_places;
-                    if let crate::cmd::Unlisted::Style { files: Some(files), .. } = &inputs.unlisted {
-                        for path in files {
-                            self.charge(&path.to_string_lossy())?;
-                        }
-                    }
                 }
                 // Why the files aren't listed holds for an unresolved call too (its resolver's
                 // refusal); a wired call's paths are known only when it runs.
                 if n.wires.is_empty() {
                     n.file_given = inputs.file_given;
+                    if let Some(path) = &inputs.file_read {
+                        self.charge(&path.to_string_lossy())?;
+                    }
+                    n.file_read = inputs.file_read;
                     n.unlisted = inputs.unlisted;
                 }
                 let uses_default = inputs.uses_default;
@@ -1156,7 +1189,7 @@ impl<'a> Builder<'a> {
             n.places.push(json!({"locator":path}));
         }
         if n.id() == "pg.exportLayer" {
-            if let Some(dsn) = &self.s.postgis {
+            if let Some(dsn) = &self.planned_postgis {
                 let lower = dsn.trim().to_ascii_lowercase();
                 let shown = if lower.starts_with("postgresql://") || lower.starts_with("postgres://") {
                     rustgis_data::source::pgconn::public_label(dsn)

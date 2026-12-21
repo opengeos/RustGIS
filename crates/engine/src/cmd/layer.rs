@@ -28,7 +28,7 @@ pub fn commands() -> Vec<C> {
     vec![
         C::new("layer.addData", "Add Data", "Home › Add", add_data).inputs(add_data_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .read_ahead("Add Data", false, add_data_prepare)
-            .params(r#"{"path": "string; an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; not in the browser) is unpacked to the packages folder (RustGIS/Packages among the documents, or RUSTGIS_PACKAGES_DIR), or the folder an earlier open unpacked it to is reused, and the data in its commondata/ and its newest version folder (p30, v107) is added, what isn't data said; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for an ArcGIS package, a dataset by its path inside it (p30/chile.gdb) or one of its layers (p30/chile.gdb/roads), as info.fileLayers lists them (every dataset when left out); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "layers"?: "[strings]: for an ArcGIS package, several of its datasets or layers by those names (as \"layer\" takes them), added in one request, so one Undo step takes them all away: the package is looked through once and the datasets named are sized together (each file once, as every dataset of a package is; one dataset named by itself isn't); one that isn't found or fails is said and the others are added; not together with \"layer\", and for no other file", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo, a GeoTIFF (whatever its GeoTIFF tags say, one whose system can't be placed too) or a GeoPDF, as a picture with no coordinates), "crs"?: "EPSG:… (or WKT, or ENGINEERING for a local engineering drawing in metres, which goes in a map of its own) for Shapefile coordinates (overrides .prj), an ESRI ASCII grid (.asc: overrides its .prj, said when that names another system; kept when the project reopens), LAS or LAZ coordinates (overrides the file's CRS; for a virtual point cloud (.vpc) of LAS or LAZ tiles, every tile's), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), a GeoTIFF (.tif, also uploaded) that names no coordinate system or only a local one (LOCAL_CS) that can't be placed (read in it, said; a file naming its own usable system keeps it, and the one given is said set aside; kept when the project reopens; not with \"as\": \"scan\"), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "columns"?: "[paths]: of a GeoParquet, nested columns read as fields too, kept with the layer: a struct's field by its dotted path (names.primary), and a list, map or struct by its path (address_levels) as one Text field holding the value's JSON text; a path the file hasn't, or a column that can't be read, is said", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs"}"#),
+            .params(r#"{"path": "string; an Arc/Info binary grid (a folder holding hdr.adf, or that hdr.adf; integer cells, no CCITT blocks, read as WGS 84 longitude/latitude) is a raster layer; an ArcGIS package (.ppkx, .mpkx, .lpkx, .mpk, .lpk; not in the browser) is unpacked to the packages folder (RustGIS/Packages among the documents, or RUSTGIS_PACKAGES_DIR), or the folder an earlier open unpacked it to is reused, and the data in its commondata/ and its newest version folder (p30, v107) is added, what isn't data said; in the desktop and phone apps a large tiled GeoTIFF on this computer can answer before its overview is read, with \"pending\": true and null width and height, while the map draws its tiles (the command line and Python wait for it)", "name"?: "string; for a PDF opened as its layers, or a CityJSON or CityGML model added by itself that gives several layers, the group's (its layers keep their names; in a zip it goes to the first layer)", "layer"?: "GeoPackage, GDAL, DuckDB or DXF layer, or a PDF's page number (the first when left out or blank); for an ArcGIS package, a dataset by its path inside it (p30/chile.gdb) or one of its layers (p30/chile.gdb/roads), as info.fileLayers lists them (every dataset when left out); for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (read whole, its .aux.xml applied)", "layers"?: "[strings]: for an ArcGIS package, several of its datasets or layers by those names (as \"layer\" takes them), added in one request, so one Undo step takes them all away: the package is looked through once and the datasets named are sized together (each file once, as every dataset of a package is; one dataset named by itself isn't); one that isn't found or fails is said and the others are added; not together with \"layer\", and for no other file", "pdfLayers"?: "bool: a PDF page with layers (optional content groups) as a group of them, one raster each, true by default; false opens the page as one picture", "paperSpace"?: "bool: a DXF's layout entities too", "blocks"?: "bool: a DXF's block (图块) contents, true by default", "stream"?: "bool: true links the file instead of copying it (read in place, a view at a time; the project keeps its path, not its features), false copies it into the project; left out, decided by its size or feature count", "as"?: "scan" (a TIFF, PNG, JPEG or PDF page, even a photo with a GPS position, a GeoTIFF (whatever its GeoTIFF tags say, one whose system can't be placed too) or a GeoPDF, as a picture with no coordinates; a JPEG with no GPS position and no world file opens as a scan with no coordinates), "crs"?: "EPSG:… (or WKT, or ENGINEERING for a local engineering drawing in metres, which goes in a map of its own) for Shapefile coordinates (overrides .prj), an ESRI ASCII grid (.asc: overrides its .prj, said when that names another system; kept when the project reopens), LAS or LAZ coordinates (overrides the file's CRS; for a virtual point cloud (.vpc) of LAS or LAZ tiles, every tile's), a CSV, a DXF (which never says), a CityJSON or CityGML model (it replaces the system a model file names; in a zip, it is used for a model naming none RustGIS knows), a GeoTIFF (.tif, also uploaded) that names no coordinate system or only a local one (LOCAL_CS) that can't be placed (read in it, said; a file naming its own usable system keeps it, and the one given is said set aside; kept when the project reopens; not with \"as\": \"scan\"), or a GDAL or DuckDB file that doesn't say (GDAL takes an authority code such as EPSG:2263 or the exact names WGS84, WGS72, NAD27, NAD83, not WKT or a file)", "encoding"?: "dBASE text code page name or number (such as Shift_JIS or 932), overriding .cpg and the DBF language driver, for Shapefiles and .dbf tables, including in ZIP", "x"?: "CSV or workbook x/longitude column (in a zip, for each CSV and workbook member that has it)", "y"?: "CSV or workbook y/latitude column (as x)", "wkt"?: "CSV or workbook WKT geometry column (as x)", "delimiter"?: ","|";"|"\\t"|"|", "fields"?: "[column names]: of a Parquet file with no geometry column (a standalone table), read only these, in this order (the others are never decoded)", "columns"?: "[paths]: of a GeoParquet, nested columns read as fields too, kept with the layer: a struct's field by its dotted path (names.primary), and a list, map or struct by its path (address_levels) as one Text field holding the value's JSON text; a path the file hasn't, or a column that can't be read, is said", "qgisStyle"?: "bool: a QGIS style (.qml) of the file's base name beside it (roads.qml beside roads.shp) is applied to the layers it adds, as QGIS applies it, true by default; false leaves it unapplied; in the browser, where a picked file has no folder to look in, a .qml picked with the file is given to layer.addDataBytes or addDataText as qgisStyleText", "scaled"?: "bool: a raster's bands with a scale and offset (in its GDAL metadata or a .aux.xml sidecar) have them applied, so its values are in the units the file says they mean (Float32), true by default; false keeps the values as stored. A raster read in place is scaled too (its overview, the map, identify and tools). A dated series and a data cube's file (tile layers) keep their stored values unless given true (their range then in physical units, map.setTiles switching them), and say so; embeddings keep theirs", "undef"?: "bool: a GrADS descriptor's (.ctl) cells equal to its UNDEF are no data, true by default; false keeps them as values, the grid then having no no-data value, and the notice counting them says they are kept. The layer keeps the choice when any cell was UNDEF, so a saved project reads them so again. Said ignored for any other file"}"#),
         C::new("layer.addPhotos", "Add Photos", "Home › Add", add_photos).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .read_ahead("Add Photos", true, prepare_add_photos)
             .params(
@@ -47,6 +47,8 @@ pub fn commands() -> Vec<C> {
                 crate::roles::ParamRole { key: "query", role: crate::roles::Role::Sql },
             ])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files).with(crate::policy::Effect::Network))
+            .on_a_copy(OnACopy::Yes)
+            .read_ahead("Add Data From SQL", false, prepare_add_sql)
             .params(
                 r#"{"sql": "one DuckDB SELECT; DuckDB Spatial's ST_ functions, read_parquet('…'), web addresses", "name"?: string, "database"?: "a .duckdb file or a PostgreSQL connection (postgres:host=… dbname=…) whose tables the query names", "password"?: "the connection's, kept for this session only", "crs"?: "EPSG:… of a geometry that doesn't say", "stream"?: bool, "ran"?: "a result the app ran (the SQL pane)"}"#,
             ),
@@ -65,10 +67,10 @@ pub fn commands() -> Vec<C> {
             .read_ahead("Load All Features", false, prepare_load_all)
             .params(r#"{"layer"?: name|id}"#),
         C::new("layer.addUrl", "Add Data From URL", "Home › Add › Add Data", add_url).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Network)).params(
-            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole; the first variable, level and time are read)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the archive is downloaded whole, the member read whole, its .aux.xml applied)", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system: an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)"}"#,
+            r#"{"url": "https://…/data.geojson|.csv|.parquet|.fgb|.gpkg|.las|.laz|.zip|.dbf|.shp (its .dbf fetched beside it, and its .shx, .prj and .cpg when there)|.kml|.kmz|.gpx|.tif|.asc (ESRI ASCII grid: crs supplies its coordinate system)|.grb|.grib|.grb2|.grib2 (GRIB)|.ctl (GrADS descriptor: the data file its DSET ^name names fetched beside it, whole; the first variable, level and time are read)|.jp2 (JPEG 2000: desktop, through GDAL) (the format from the address, else the contents) | a .pmtiles archive", "bytes"?: "[first, last]: only these octets of a GRIB file (counted from 0, both included, as HTTP's Range and curl -r write them; at most 64 MiB), read as the file (desktop and command line): a record found in its wgrib inventory; with bbox (desktop and command line), only the headers (a bitmap with them) and the rows of the box are downloaded from a record of simple packing, and any other record is downloaded whole and cut to the box, with a notice", "format"?: "grib: with bytes, the address is a GRIB file whatever its name says", "name"?: text, "layer"?: "one layer of a zip, KML or GPX; for a zip, a name ending in .tif or .tiff is a GeoTIFF member of it, by its path (the member read whole, its .aux.xml applied; with \"bbox\", a window of one stored uncompressed, its tiles read by range); of a zip whose server answers byte ranges, only the members the layer comes from are fetched, and in other cases (among them a server without ranges) the archive is downloaded whole", "zoom"?: "bool: true frames everything added; false keeps the view, even on an empty map; omitted, the first content on an empty map is framed (a GeoParquet, FlatGeobuf or cloud-optimised GeoTIFF read in place likewise; a PMTiles or MBTiles archive ignores zoom and is framed on its bounds unless it covers the whole world)", "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?: "scan" (a TIFF, PNG, JPEG or PDF as a picture with no coordinates; without it a JPEG address with a GPS position is read as a photo), "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData: a GeoParquet, read in place or whole; with bbox on a GeoParquet, read as fields of the features in the box), "whole"?: "bool: download a cloud-optimised GeoTIFF whole (as a raster layer) instead of reading it in place, and a zip whole instead of only the members its layer comes from (an address without a file name is read in place when its first bytes are a cloud-optimised GeoTIFF)", "cog"?: "bool: the address is a cloud-optimised GeoTIFF whatever its name says (the app's probe found it so)", "bbox"?: "[min x, min y, max x, max y] for a FlatGeobuf or GeoParquet address, in the file's coordinate system: an ordinary vector layer with whole features whose bounds meet the box, read by range through the file's spatial index or bbox covering, else downloaded whole within a size cap and cut to the box; otherwise [west, south, east, north] in degrees | 'view': a cloud-optimised GeoTIFF's window as a raster layer (or of a GeoTIFF stored uncompressed in a zip, named by \"layer\") (in the web app read off the page's frame and answered pending, as a download), read by range at full resolution, in the file's coordinate system, with its colour table and class names; at most 64 million values (all bands); with bytes, the cells of a GRIB record the box touches, also across the antimeridian (west greater than east)", "where"?: sql (with a vector bbox: definition query applied before the feature limit), "cellSize"?: "with bbox: the coarsest overview whose cells are at most this size is read (the file's units; metres for longitude/latitude, a degree taken as 111.32 km); a GeoTIFF in strips, its overviews in strips too when it has some, then takes one strip and column in as many as that size holds on that level", "cube"?: "bool: a data cube's file: a tile layer that follows the time slider (stac.addCube adds them), kept one when the project opens again", "start"?, "end"?, "unit"?, "interval"?, "dates"?: "a GeoTIFF address with date placeholders ({date:YYYY}, {YYYY}{MM}{DD}), one file per date: the dates it spans and steps through (as time.set), turning the time slider on", "connection"?: "the id of the saved web-service connection it comes from (as service.add)", "allPages"?: "bool: a web service's features (an ArcGIS query, WFS GetFeature, OGC API Features items): read every page, up to the limit, as service.add reads them, known by the address as its layers are, and an ArcGIS layer drawn as its description says; without it the first answer only is added, and a cut one is said", "service"?: "bool: the older name of allPages", "bounds"?: "with service: [west, south, east, north], the layer's longitude/latitude bounds its axes are checked against", "from"?: "the web document address that named url (internal: enforces public-address reach)", "fromDocument"?: bool, "anonymous"?: bool (internal: a plugin-origin download must never adopt a saved login), "coverage"?: bool (a WCS coverage's GetCoverage address, service.coverage's: a GeoTIFF, else the service's error; one that doesn't say its system is read in the one the address asks for), "coverageCrs"?: "EPSG:<code> (with coverage: the system it was asked in, service.coverage's coverageCrs, when the address doesn't say it)", "request"?: "number (internal: the download a plugin command left to the app, #1202)", "scaled"?: "bool (as layer.addData; with bbox, the window's values)", "undef"?: "bool (as layer.addData; with false, the GeoTIFF the project keeps of a .ctl's grid with UNDEF cells has no no-data value)"}"#,
         ),
         C::new("layer.addDownload", "Add Downloaded Data", "Home › Add", add_download).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Reserved).with(crate::policy::Effect::Files))
-            .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: "as layer.addUrl", "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData; kept for a vector area the app has read), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "bbox"?: "[min x, min y, max x, max y] (internal: requires a vector area the app has already read; use layer.addUrl to start the read)", "where"?: sql (internal: the filter applied to that finished vector area), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData)}"#),
+            .params(r#"{"id": a download the app finished (Home › Add › Add Data › From URL), "url": its address, "name"?: text, "layer"?: "as layer.addUrl", "zoom"?: bool, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData; kept for a vector area the app has read), "service"?: bool (a service's features: their axes (when they came as GeoJSON) and paging are checked, and the address is kept as the layer's source), "bounds"?: [west, south, east, north] (with service: the layer's longitude/latitude bounds from its capabilities, which its axes are checked against; without bounds they are left as they come; ignored without service), "coverage"?: bool (a WCS coverage: a GeoTIFF, else the service's error, and its request kept as the layer's source), "coverageCrs"?: "EPSG:<code>" (internal, with coverage: the system service.coverage's request asks it in (its coverageCrs), for an answer that doesn't say its own, when the address doesn't say it), "drawingInfo"?: object (internal, with service: an ArcGIS layer's drawingInfo from its description, which the layer is drawn with), "geolibreProject"?: bool (internal: downloaded project JSON), "geolibreLayer"?: {"token", "record"} (internal: reserved imported layer and its saved style), "geolibreZarr"?: bool (internal: an imported Zarr slice as GeoTIFF), "connection"?: "as layer.addUrl", "anonymous"?: bool (internal: preserves a plugin-origin download's anonymous reads), "request"?: number (internal: the download a plugin command left to the app, #1202), "bbox"?: "[min x, min y, max x, max y] (internal: requires a vector area the app has already read; use layer.addUrl to start the read)", "where"?: sql (internal: the filter applied to that finished vector area), "window"?: {"bbox", "cellSize"?, "cog"?} (internal: what a cloud-optimised GeoTIFF's window the app read off the frame asked for, for a task to read it again, #1330), "scaled"?: bool (as layer.addData), "undef"?: "bool (as layer.addUrl)"}"#),
         C::new("layer.addEncodedPolyline", "Add Encoded Polyline", "Home › Add", add_encoded_polyline).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"polyline": "encoded polyline text" | [texts] (one line each), "precision"?: 5 (Google) | 6 (OSRM, Valhalla), "name"?: text}"#,
         ),
@@ -192,8 +194,14 @@ pub fn commands() -> Vec<C> {
             // A Classify's colours set by hand, which another ramp replaces; its own ramp keeps them.
             let mut class_colors = 0;
             let mut name = String::new();
+            let mut tones_off = None;
             let out = with(s, p, |l| match &mut l.raster {
                 Some(rl) => match &rl.style.renderer {
+                    // A relief's tones (#3997) colour it as a ramp does: the ramp takes over.
+                    rustgis_map::RasterRenderer::ShadedRelief { tones: Some(_), .. } => {
+                        tones_off = Some(l.name.clone());
+                        rl.style.set_ramp(r);
+                    }
                     rustgis_map::RasterRenderer::Classify { ramp: cur, .. } if *cur == r => {}
                     rustgis_map::RasterRenderer::Classify { class_colors: c, .. } => {
                         class_colors = c.len();
@@ -214,6 +222,12 @@ pub fn commands() -> Vec<C> {
             })?;
             notify_dropped(s, dropped);
             super::raster::say_dropped_class_style(s, &name, class_colors);
+            if let Some(layer) = tones_off {
+                s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedReliefColor,
+                    format!("{layer}: its Shaded Relief's tones were removed, as the color scheme colors the relief").into(),
+                );
+            }
             Ok(out)
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?, "ramp": colour ramp name}"#)
         .when(need_layer),
@@ -2397,6 +2411,27 @@ pub fn add_dataset(s: &mut Session, mut ds: rustgis_data::Dataset) -> u32 {
 /// The photo layer single photos join (added by Add Data, dropped or uploaded one at a time).
 pub(crate) const PHOTOS: &str = "Photos";
 
+/// A JPEG with no GPS position and no world file beside it: a picture to place, not a photo to map. One with a world
+/// file keeps the route it had, which reads the world file or names the photo left out.
+/// The decision for a path: a photo name, no world file, and [`rustgis_data::photo::file_lacks_position`].
+fn jpeg_without_position(path: &str) -> bool {
+    rustgis_data::photo::is_photo_name(path)
+        // The EXIF first: a few KB, and a photo with a position never lists its folder for a world file here.
+        && rustgis_data::photo::file_lacks_position(path)
+        && rustgis_data::raster::world::beside(Path::new(path)).is_none()
+}
+
+/// Whether the read prepared ahead for `path` is a scan's: the decision made then stands, whatever the file is by now
+/// (it can have gone), and its GPS position is not read a second time.
+fn prepared_as_scan(s: &Session, p: &Value, path: &str) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let (Ok(page), Ok(crs)) = (super::raster::pdf_page(path, p), super::raster::given_crs_of_path(p, path, true)) {
+        return super::reads::placed_for(s, &super::raster::read_key(path, page.as_deref(), true, scaled(p), !s.in_place_wait, crs));
+    }
+    let _ = (s, p, path);
+    false
+}
+
 /// Adds photos as points: to the photo layer named `name` when there is one, else to a new one.
 /// `feed` hands the reader one photo at a time, so only one file's bytes are held at once; the
 /// reader stops taking photos when the layer is full. Photos without a GPS position are left out
@@ -3036,7 +3071,7 @@ pub(crate) fn add_geodatabase_with(
     Ok(out)
 }
 
-/// The files a local file's reader reads: List Layers in File's, and Add Data's before its style.
+/// The files a local file's reader reads: List Layers in File's, and Add Data's besides its style.
 /// Binds readers whose paths are fixed once the input file is known. Folder-based readers can
 /// discover additional files, even when the folder's name ends in a data file's extension.
 fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
@@ -3044,7 +3079,15 @@ fn file_inputs(_: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, 
     let path = Path::new(s_req(p, "path")?);
     if !cfg!(target_arch = "wasm32") {
         inputs.file_given = Some(path.to_path_buf());
-        if path.is_file() {
+        // An Arc/Info grid, named by its folder or its `hdr.adf`: the `.adf` files of its folder, whichever is given.
+        if let Some(dir) = rustgis_data::raster::aig::grid_dir(path) {
+            match grid_file_places(&dir, FOLDER_LISTED) {
+                Ok(places) => inputs.file_places = Some(places),
+                // A folder that can't be listed is still bound, whichever spelling was given (`hdr.adf` binds only itself).
+                Err(super::Unlisted::Unknown) => inputs.unlisted = super::Unlisted::UnlistedFolder(dir),
+                Err(unlisted) => inputs.unlisted = unlisted,
+            }
+        } else if path.is_file() {
             match read_file_places(path) {
                 Ok(places) => inputs.file_places = Some(places),
                 Err(unlisted) => inputs.unlisted = unlisted,
@@ -3065,10 +3108,33 @@ fn read_file_places(path: &Path) -> Result<Vec<std::path::PathBuf>, super::Unlis
     if delimited_or_workbook(path) || path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("gpx")) {
         Ok(vec![path.to_path_buf()])
     } else if native_raster(path) {
-        raster_file_places(path, RASTER_FOLDER_LISTED)
+        raster_file_places(path, FOLDER_LISTED)
     } else {
-        super::whole::direct_file_places(path).ok_or(super::Unlisted::Unknown)
+        super::whole::direct_file_places(path)
     }
+}
+
+/// The files an Arc/Info grid's read opens: the `.adf` files of its folder (`hdr.adf`, `dblbnd.adf`, the tiles and their
+/// indexes, in whichever case the folder spells them), which the policy checks like a raster's sidecars, and the folder
+/// itself, listed as well so that it is bound whichever spelling of the grid was given (`hdr.adf` binds only the files
+/// named after it): the run then checks any other file in it, one made after this listing, as it opens it. It reads at most
+/// `max` names of the folder, never a file's contents, and asks (as [`raster_file_places`] does) for a folder of more
+/// entries.
+fn grid_file_places(dir: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
+    use super::Unlisted::{LargeFolder, Unknown};
+    let mut places = Vec::new();
+    for (listed, entry) in std::fs::read_dir(dir).map_err(|_| Unknown)?.enumerate() {
+        if listed >= max {
+            return Err(LargeFolder(std::path::absolute(dir).unwrap_or_else(|_| dir.to_path_buf())));
+        }
+        let name = entry.map_err(|_| Unknown)?.file_name();
+        if Path::new(&name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("adf")) {
+            places.push(dir.join(name));
+        }
+    }
+    places.push(dir.to_path_buf());
+    places.sort();
+    Ok(places)
 }
 
 /// A raster RustGIS reads itself ([`rustgis_data::raster::READ_EXTENSIONS`]: not a PDF's page,
@@ -3079,8 +3145,9 @@ fn native_raster(path: &Path) -> bool {
         .is_some_and(|ext| rustgis_data::raster::READ_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
 }
 
-/// The most entries of a raster's folder [`raster_file_places`] looks through.
-const RASTER_FOLDER_LISTED: usize = 10_000;
+/// The most entries of a file's folder looked through for its companion files: a raster's
+/// ([`raster_file_places`]) and a Shapefile's (`whole::direct_file_places`).
+pub(super) const FOLDER_LISTED: usize = 10_000;
 
 /// The files a native raster read opens: the raster and the files of its base name beside it, in
 /// whichever case the folder spells them (its `.aux.xml`, world file and `.prj`) (#3985). Only
@@ -3121,21 +3188,23 @@ fn raster_file_places(path: &Path, max: usize) -> Result<Vec<std::path::PathBuf>
     Ok(places)
 }
 
-/// Add Data's files: its reader's ([`file_inputs`]), unlisted when it may read a QGIS style beside
-/// the file ([`add_data`]).
+/// Add Data's files: its reader's ([`file_inputs`]) and, when it may read a QGIS style beside the
+/// file ([`add_data`]), that `.qml`, whether or not it is there now: one written after this answer
+/// and before the read is then still one of the files listed. A style read in a run whose files
+/// were listed reads only the pictures embedded in it ([`super::qgis::read_style_beside`]), so the
+/// pictures it names elsewhere aren't files it reads.
 fn add_data_inputs(context: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     let mut inputs = file_inputs(context, p)?;
     let path = Path::new(s_req(p, "path")?);
-    if !cfg!(target_arch = "wasm32") && path.is_file() {
-        // A QGIS style beside the file is read too (`add_data`), and the pictures it names may be
-        // anywhere: the files read can't all be listed. Whether a style is there now isn't asked,
-        // since one written after this answer and before the read would be read unlisted.
-        // The files it reads without a style are kept with the reason: the refusal suggests
-        // `"qgisStyle": false` only when they could all be listed.
-        // A folder too large to list keeps its own reason: leaving the style unread wouldn't help.
-        let large = matches!(inputs.unlisted, super::Unlisted::LargeFolder(_));
-        if !large && b(p, "qgisStyle") != Some(false) && super::qgis::takes_style_beside(path) {
-            inputs.unlisted = super::Unlisted::Style { path: path.to_path_buf(), files: inputs.file_places.take() };
+    if !cfg!(target_arch = "wasm32")
+        && path.is_file()
+        && b(p, "qgisStyle") != Some(false)
+        && super::qgis::takes_style_beside(path)
+        && let Some(places) = &mut inputs.file_places
+    {
+        let style = super::qgis::style_path(path);
+        if !places.contains(&style) {
+            places.push(style);
         }
     }
     Ok(inputs)
@@ -3259,7 +3328,8 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
             .filter(|(read_for, _)| ps(p, "path") == Some(read_for.as_str()))
             .map(|(_, beside)| beside);
         // Read before the file is added: a style the run's guard refuses stops the add, saying why.
-        let beside = ahead.unwrap_or_else(|| ps(p, "path").and_then(super::qgis::read_style_beside));
+        let embedded_only = super::qgis::style_pictures_embedded_only(s);
+        let beside = ahead.unwrap_or_else(|| ps(p, "path").and_then(|path| super::qgis::read_style_beside(path, embedded_only)));
         if let Some(beside) = &beside {
             super::qgis::style_refused(beside)?;
         }
@@ -3285,12 +3355,14 @@ fn add_data(s: &mut Session, p: &Value) -> CmdResult {
 fn add_data_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     #[cfg(not(target_arch = "wasm32"))]
     if ps(p, "path").is_some_and(super::packages::is_package) {
-        return Ok(with_style_beside_ahead(p, super::packages::ahead(s, p, !s.in_place_wait)).into());
+        let embedded_only = super::qgis::style_pictures_embedded_only(s);
+        return Ok(with_style_beside_ahead(p, super::packages::ahead(s, p, !s.in_place_wait), embedded_only).into());
     }
     if p.get("layers").is_some_and(|layers| !layers.is_null()) {
         return Ok(None.into());
     }
-    Ok(with_style_beside_ahead(p, add_data_ahead(p, !s.in_place_wait)).into())
+    let embedded_only = super::qgis::style_pictures_embedded_only(s);
+    Ok(with_style_beside_ahead(p, add_data_ahead(p, !s.in_place_wait), embedded_only).into())
 }
 
 /// Add Data's read ahead (`work`, [`add_data_ahead`]) with the QGIS style beside the file looked
@@ -3301,7 +3373,11 @@ fn add_data_prepare(s: &mut Session, p: &Value, _: super::reads::ReadContext) ->
 /// its own only when a style is beside it now: one written between this and the command is read
 /// in the command, beside the file's own opening there, rather than making every such add a read.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+pub(crate) fn with_style_beside_ahead(
+    p: &Value,
+    work: Option<super::reads::ReadWork>,
+    embedded_only: bool,
+) -> Option<super::reads::ReadWork> {
     let path = ps(p, "path").filter(|_| b(p, "qgisStyle") != Some(false)).map(str::to_string);
     let Some(path) = path.filter(|path| super::qgis::takes_style_beside(Path::new(path)) && Path::new(path).is_file()) else { return work };
     let work = match work {
@@ -3310,19 +3386,25 @@ pub(crate) fn with_style_beside_ahead(p: &Value, work: Option<super::reads::Read
         None => return None,
     };
     Some(work.with_beside(move || {
-        let beside = super::qgis::read_style_beside(&path);
+        let beside = super::qgis::read_style_beside(&path, embedded_only);
         (path, beside)
     }))
 }
 
 #[cfg(target_arch = "wasm32")]
-pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::ReadWork>) -> Option<super::reads::ReadWork> {
+pub(crate) fn with_style_beside_ahead(_: &Value, work: Option<super::reads::ReadWork>, _: bool) -> Option<super::reads::ReadWork> {
     work
 }
 
 /// Preserve the typed system cause and the path at Add Data's filesystem boundary.
 fn file_io_error(path: &str, error: std::io::Error) -> String {
     rustgis_data::DataError::from(error).with_context(path)
+}
+
+/// Whether Add Data reads `path` as a raster RustGIS reads itself: by its name, or an Arc/Info binary grid's
+/// folder or `hdr.adf` (#4633).
+fn is_raster_path(path: &str) -> bool {
+    rustgis_data::raster::is_raster_name(path) || rustgis_data::raster::aig::is_grid_path(path)
 }
 
 /// What Add Data checks of `p` for the file at `path` before reading it: its `encoding`, which
@@ -3345,13 +3427,19 @@ pub(crate) fn add_data_checks<'a>(s: &mut Session, p: &'a Value, path: &str) -> 
 /// DBF picks with geometry follow the full Shapefile import path.
 pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let path = s_req(p, "path")?;
+    // An Arc/Info grid's folder is a raster whatever its name ends in (`x.jpg`, `x.pdf`, `x.lpk`, `x.dbf`): not a photo, a
+    // PDF, a package, or a table beside a Shapefile, and its `hdr.adf` goes the same way as the folder (#4633).
+    let grid = rustgis_data::raster::aig::is_grid_path(path);
+    // A GrADS descriptor's `UNDEF` cells kept as values (#3888); said ignored for any other file,
+    // an ArcGIS package or a grid folder named `.ctl` too (a package's datasets are added without it).
+    let undef = super::raster::grads_undef_for(s, p, !grid && rustgis_data::raster::grads::is_descriptor_name(path))?;
     // An Esri package: unpacked and its datasets added (#4159); the browser has no folder to
     // unpack to, so it is refused there by name, saying how to get at its data.
     #[cfg(not(target_arch = "wasm32"))]
     if super::packages::is_package(path) {
         return super::packages::add(s, p);
     }
-    if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)) {
+    if let Some(refused) = rustgis_data::formats::package_refusal(Path::new(path)).filter(|_| !grid) {
         return Err(rustgis_data::error::ErrorCode::UnsupportedPackage.message(format!("{path}: {refused}")));
     }
     // Only a package's datasets are named in a list: adding the whole file for it would add what
@@ -3361,7 +3449,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     }
     let encoding = add_data_checks(s, p, path)?;
     #[cfg(not(target_arch = "wasm32"))]
-    if Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")) {
+    if !grid && Path::new(path).extension().is_some_and(|e| e.eq_ignore_ascii_case("dbf")) {
         if let Some(read) = super::reads::take::<WholeRead>(s, &dbf_shapefile_key(path)) {
             if let Some(crs) = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()) {
                 super::parse_crs(s, crs)?;
@@ -3375,16 +3463,30 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         {
             let mut q = p.clone();
             q["path"] = json!(shp.display().to_string());
+            // Said ignored once, above.
+            if let Some(o) = q.as_object_mut() {
+                o.remove("undef");
+            }
             return add_data_file(s, &q);
         }
     }
     let path = &*gdb_path(path);
-    // `"as": "scan"` opens a TIFF, PNG or JPEG as a picture with no coordinates, a photo too.
-    let scan = super::raster::wants_scan(p, path)?;
-    // A photo: a point in the photo layer (one without a GPS position is named and left out). In the
-    // browser `add_photos` asks for an upload, so a JPEG isn't taken for a scan there either. A
-    // JPEG with a world file beside it (`.jgw`) is a picture placed by it, a raster (#2075).
-    let photo = !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
+    // `"as": "scan"` opens a TIFF, PNG or JPEG as a picture with no coordinates, a photo too. A
+    // JPEG with no GPS position (and no world file) is one already, as an untagged PNG is (#4857).
+    // An Arc/Info grid folder is never a scan, whatever its folder name ends in.
+    let scan = if grid {
+        if super::raster::as_scan(p)? {
+            return Err(format!("{path}: \"as\": \"scan\" opens a TIFF, PNG, JPEG or PDF"));
+        }
+        false
+    } else {
+        super::raster::wants_scan(p, path)?
+            || (rustgis_data::photo::is_photo_name(path) && (prepared_as_scan(s, p, path) || jpeg_without_position(path)))
+    };
+    // A photo: a point in the photo layer, for a JPEG with a GPS position (one with none, or none
+    // that can be read, is a scan above, the second said). A JPEG with a world file beside it (`.jgw`) is a picture placed by
+    // it, a raster (#2075).
+    let photo = !grid && !scan && rustgis_data::photo::is_photo_name(path) && !rustgis_data::raster::world::places(Path::new(path));
     // `"scaled"` is for a raster's bands; a Zarr store's are scaled as its attributes say, always.
     // A GeoPackage's feature and raster tables aren't known by name, so `add_source_read` decides
     // after the read.
@@ -3399,26 +3501,29 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
     let gpkg = rustgis_data::raster::is_gpkg_name(path);
     if zarr {
         scaled_ignored(s, p, "scaled was ignored because a Zarr store's scale and offset are always applied");
-    } else if photo || !(rustgis_data::raster::is_raster_name(path) || gdal || gdb || gpkg || zip_member_layer(p, path).is_some()) {
+    } else if photo || !(is_raster_path(path) || gdal || gdb || gpkg || zip_member_layer(p, path).is_some()) {
         scaled_ignored(s, p, scaled_ignored_because(path));
     }
     if photo {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or(PHOTOS).to_string();
         return add_photos(s, &json!({"paths": [path], "name": name}));
     }
-    if rustgis_data::raster::is_raster_name(path) {
+    if is_raster_path(path) {
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty());
-        let page = super::raster::pdf_page(path, p)?;
-        // An SRTM tile or DTED file has no subdataset or coordinate system to choose: said. Nor
-        // has a scan, which has no coordinates.
-        let ignored = rustgis_data::raster::elevation_ignores(path, ps(p, "layer"), ps(p, "crs"))
+        let page = if grid { None } else { super::raster::pdf_page(path, p)? };
+        // An SRTM tile, DTED file or Arc/Info grid has no subdataset or coordinate system to
+        // choose: said. Nor has a scan, which has no coordinates.
+        let ignored = rustgis_data::raster::elevation_ignores_path(path, ps(p, "layer"), ps(p, "crs"))
             .or_else(|| super::raster::scan_ignores_crs(p, path, scan));
         // A PDF with layers: a group of them (#3442).
-        if super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
+        if !grid && super::raster::wants_pdf_layers(path, p, page.as_deref(), scan)? {
             return super::raster::add_pdf(s, path, name, page.as_deref(), ignored);
         }
-        let crs = super::raster::given_crs(p, path, scan)?;
-        return super::raster::add_path(s, path, name, page.as_deref(), scan, ignored, scaled(p), crs);
+        let crs = super::raster::given_crs_of_path(p, path, scan)?;
+        // An Arc/Info grid is saved with, and read from, its folder, whether its folder or its `hdr.adf` was given, unless the
+        // folder wouldn't be read from the header given: then that header.
+        let folder = rustgis_data::raster::aig::source_path(Path::new(path)).map(|dir| dir.display().to_string());
+        return super::raster::add_path(s, folder.as_deref().unwrap_or(path), name, page.as_deref(), scan, ignored, scaled(p), crs, undef);
     }
     // A Zarr store's folder: its first variable, or the one "layer" names.
     #[cfg(not(target_arch = "wasm32"))]
@@ -4382,7 +4487,10 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     const NAME: &str = "Add Data";
     let encoding = dbf_encoding(p).ok()?;
     let path = gdb_path(ps(p, "path")?).into_owned();
-    if let Some(shp) = rustgis_data::io::shapefile_for_dbf(Path::new(&path)) {
+    // A grid's folder called `x.dbf` is a raster, not the table of a Shapefile beside it.
+    if !rustgis_data::raster::aig::is_grid_path(&path)
+        && let Some(shp) = rustgis_data::io::shapefile_for_dbf(Path::new(&path))
+    {
         let mut q = p.clone();
         q["path"] = json!(shp.display().to_string());
         // Opened in place, it is taken by its own key as add_data goes on to the Shapefile.
@@ -4391,22 +4499,34 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
         }
         return add_data_ahead(&q, preview).map(|work| work.with_key(dbf_shapefile_key(&path)));
     }
-    if let Some(work) = in_place_ahead(p, &path) {
+    // A grid's folder is read as a raster whatever its name ends in, as `add_data` reads it: not as the Parquet file, or
+    // the other file read in place, that its name says.
+    if !rustgis_data::raster::aig::is_grid_path(&path)
+        && let Some(work) = in_place_ahead(p, &path)
+    {
         return Some(work);
     }
-    let scan = super::raster::wants_scan(p, &path).ok()?;
-    if !scan && rustgis_data::photo::is_photo_name(&path) && !rustgis_data::raster::world::places(Path::new(&path)) {
+    let grid_before = rustgis_data::raster::aig::is_grid_path(&path);
+    if grid_before && super::raster::as_scan(p).ok()? {
         return None;
     }
-    if rustgis_data::raster::is_raster_name(&path) {
-        // A page that isn't one is refused when the command runs.
-        let page = super::raster::pdf_page(&path, p).ok()?;
-        if super::raster::wants_pdf_layers(&path, p, page.as_deref(), scan).ok()? {
+    let scan = !grid_before && (super::raster::wants_scan(p, &path).ok()? || jpeg_without_position(&path));
+    if !grid_before && !scan && rustgis_data::photo::is_photo_name(&path) && !rustgis_data::raster::world::places(Path::new(&path)) {
+        return None;
+    }
+    if is_raster_path(&path) {
+        // An Arc/Info grid is read, and its layer reopened, by its folder whichever of its names was given.
+        // (The header itself when reading the folder wouldn't take the header given: `Hdr.Adf` alone, or `HDR.ADF` beside `hdr.adf`.)
+        let path = rustgis_data::raster::aig::source_path(Path::new(&path)).map_or(path, |dir| dir.display().to_string());
+        // A page that isn't one is refused when the command runs; a grid's folder has none, whatever it is called.
+        let grid = rustgis_data::raster::aig::is_grid_path(&path);
+        let page = if grid { None } else { super::raster::pdf_page(&path, p).ok()? };
+        if !grid && super::raster::wants_pdf_layers(&path, p, page.as_deref(), scan).ok()? {
             let key = super::raster::pdf_key(&path, page.as_deref());
             return Some(ahead(NAME, key, move || super::raster::read_pdf(&path, page.as_deref())));
         }
         let physical = scaled(p);
-        let crs = super::raster::given_crs(p, &path, scan).ok()?.map(str::to_string);
+        let crs = super::raster::given_crs_of_path(p, &path, scan).ok()?.map(str::to_string);
         let key = super::raster::read_key(&path, page.as_deref(), scan, physical, preview, crs.as_deref());
         return Some(ahead(NAME, key, move || super::raster::read_raster(&path, page.as_deref(), scan, physical, preview, crs.as_deref())));
     }
@@ -4992,7 +5112,7 @@ fn overlays_drawn(
         ));
     }
     if !notes.is_empty() {
-        s.notify(format!("{file_name}: {}", notes.join("; ")), false);
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{file_name}: {}", notes.join("; ")).into());
     }
     out
 }
@@ -6302,6 +6422,7 @@ pub(crate) fn gdal_parts(mut converted: Vec<rustgis_data::source::gdal::Converte
                 family: c.family,
                 crs: crs.map(str::to_string),
             }),
+            replayed_dataset: None,
         })
         .collect()
 }
@@ -6349,17 +6470,37 @@ pub fn database_param(p: &Value) -> Option<rustgis_data::source::duckdb::Databas
     Some(db)
 }
 
+/// Parses the SQL command's `database` and optional `password` without mutating the session's
+/// global password cache, refusing database engines that are read live instead of via DuckDB.
+#[cfg(not(target_arch = "wasm32"))]
+fn parse_sql_database(p: &Value) -> Result<(Option<rustgis_data::source::duckdb::Database>, Option<String>), String> {
+    use rustgis_data::source::duckdb::Database;
+    let Some(d) = ps(p, "database").map(str::trim).filter(|d| !d.is_empty()) else {
+        return Ok((None, None));
+    };
+    let (db, inline) = Database::parse_secret(d);
+    match db {
+        Database::Mysql(_) | Database::Sqlserver(_) => {
+            Err("SQL queries don't run on MySQL, MariaDB or SQL Server databases: add their tables with Home › Add › Add Data › Database…"
+                .into())
+        }
+        Database::File(f) => Ok((Some(Database::File(std::path::absolute(&f).unwrap_or(f))), None)),
+        pg @ Database::Postgres(_) => {
+            let pw = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string).or(inline);
+            Ok((Some(pg), pw))
+        }
+    }
+}
+
 /// The database an SQL query names in `database` ([`database_param`]): a DuckDB file or a
 /// PostgreSQL connection, never a MySQL, MariaDB or SQL Server one (read live instead).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn sql_database_param(p: &Value) -> Result<Option<rustgis_data::source::duckdb::Database>, String> {
-    match database_param(p) {
-        Some(rustgis_data::source::duckdb::Database::Mysql(_) | rustgis_data::source::duckdb::Database::Sqlserver(_)) => {
-            Err("SQL queries don't run on MySQL, MariaDB or SQL Server databases: add their tables with Home › Add › Add Data › Database…"
-                .into())
-        }
-        db => Ok(db),
+    let (db, password) = parse_sql_database(p)?;
+    if let (Some(rustgis_data::source::duckdb::Database::Postgres(dsn)), Some(pw)) = (&db, password.as_deref()) {
+        rustgis_data::source::duckdb::remember_password(dsn, pw);
     }
+    Ok(db)
 }
 
 /// The tables of a database (a live connection or a DuckDB file) that have a geometry column.
@@ -6417,7 +6558,7 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
                 return land_file_tables(s, p, &db, converted?);
             }
         } else if let Some(prepared) = super::reads::take::<PreparedDatabase>(s, &database_key(p)) {
-            let (live, listed, probed) = prepared?;
+            let (live, listed, probed, _reservations) = prepared?;
             return land_live(s, p, &db, &live, probed, listed);
         }
         add_tables(s, p, &db)
@@ -6427,7 +6568,7 @@ fn add_database(s: &mut Session, p: &Value) -> CmdResult {
 /// A PostGIS database's tables listed and probed ahead: the connection, the tables kept and
 /// each probed, or the add's error.
 #[cfg(not(target_arch = "wasm32"))]
-type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>), String>;
+type PreparedDatabase = Result<(LiveDb, Listed, Vec<Probed>, Vec<crate::LivePostgisReservation>), String>;
 
 /// A DuckDB file's tables converted ahead (#4605), or the add's error.
 #[cfg(not(target_arch = "wasm32"))]
@@ -6498,7 +6639,7 @@ pub fn reads_database_ahead(p: &Value) -> bool {
 /// the read, as another add of the database may be queued behind it), which the command then
 /// remembers for the session as it lands.
 #[cfg(not(target_arch = "wasm32"))]
-fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+fn add_database_ahead(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     use rustgis_data::source::duckdb::Database;
     // A DuckDB file: its tables listed and each converted on the read thread, Cancel looked at
     // between tables (#4605); the layers are added where the command runs.
@@ -6520,8 +6661,10 @@ fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) 
     let password = ps(p, "password").filter(|pw| !pw.is_empty()).map(str::to_string).or(inline);
     let wanted = ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).map(str::to_string);
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    let live_postgis = s.live_postgis.clone();
     let work = super::reads::ahead("Add Data From Database", database_key(p), move || -> PreparedDatabase {
         let label = db.short();
+        let original = db.label();
         let err = |e: rustgis_data::DataError| e.with_context(&label);
         let Database::Postgres(dsn) = &db else { return Err(format!("{label}: not a database read live")) };
         let live = LiveDb::Postgis(rustgis_data::source::postgis::connect_given(dsn, password.as_deref()).map_err(err)?);
@@ -6529,8 +6672,23 @@ fn add_database_ahead(_: &mut Session, p: &Value, _: super::reads::ReadContext) 
         let tables = list_live(&live, wanted.as_deref()).map_err(err)?;
         rustgis_data::progress::check().map_err(err)?;
         let mut listed = Listed::new(tables, 0, Vec::new(), &label)?;
+        // Reserve every PostGIS table fail-closed (`server_id: None`) before `probe_live` opens
+        // its source so a concurrent `pg.exportLayer(replace: true)` cannot slip between probe and
+        // `land_live` (#4975).
+        let reservations: Vec<_> = listed
+            .tables
+            .iter()
+            .map(|t| {
+                crate::LivePostgisReservation::new(
+                    live_postgis.clone(),
+                    t.label(),
+                    rustgis_map::source::PostgisOrigin { database: original.clone(), table: t.label(), family: None, crs: crs.clone() },
+                    None,
+                )
+            })
+            .collect();
         let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs.as_deref()).map_err(err)?;
-        Ok((live, listed, probed))
+        Ok((live, listed, probed, reservations))
     });
     Ok(Some(work).into())
 }
@@ -7040,6 +7198,27 @@ fn add_live(s: &mut Session, p: &Value, db: &rustgis_data::source::duckdb::Datab
         _ => list_live(&live, wanted).map_err(err)?,
     };
     let mut listed = Listed::new(tables, unadded, said, &label)?;
+    let _reservations: Vec<_> = if matches!(live, LiveDb::Postgis(_)) {
+        let original = db.label();
+        listed
+            .tables
+            .iter()
+            .map(|t| {
+                s.reserve_live_postgis(
+                    t.label(),
+                    rustgis_map::source::PostgisOrigin {
+                        database: original.clone(),
+                        table: t.label(),
+                        family: None,
+                        crs: crs.map(str::to_string),
+                    },
+                    None,
+                )
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let probed = probe_live(&live, std::mem::take(&mut listed.tables), crs).map_err(err)?;
     land_live(s, p, db, &live, probed, listed)
 }
@@ -7236,6 +7415,10 @@ fn land_live(
                     Origin::Sqlserver(&ms)
                 }
             };
+            let _pg_reservation = match origin {
+                Origin::Postgis(pg) => Some(s.reserve_live_postgis(name.clone(), pg.clone(), None)),
+                _ => None,
+            };
             let mut q = json!({"name": name});
             if let Some(v) = p.get("stream") {
                 q["stream"] = v.clone();
@@ -7251,7 +7434,20 @@ fn land_live(
             added = true;
             features = features.saturating_add(r["features"].as_u64().unwrap_or(0));
             streamed |= r["streamed"].as_bool().unwrap_or(false);
-            ids.extend(r["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()));
+            let new_ids: Vec<u32> =
+                r["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
+            if let LiveDb::Postgis(conn) = live {
+                // Re-read server identity after rows have been materialized so a reconnect during
+                // the read never leaves an earlier server's identity on the installed layer.
+                let server_id = rustgis_data::source::postgis::server_identity(conn);
+                for id in &new_ids {
+                    if let Some(layer) = s.map_mut().layer_mut(*id) {
+                        layer.postgis_server_id = server_id.clone();
+                    }
+                }
+                s.sync_live_postgis();
+            }
+            ids.extend(new_ids);
         }
         if !added && !failed {
             empty += 1;
@@ -7287,7 +7483,142 @@ fn land_live(
     Ok(out)
 }
 
+/// Read-ahead key for a prepared `layer.addSql` result (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const ADD_SQL_AHEAD: &str = "layer.addSql";
+
+/// Inputs extracted for a background `layer.addSql` read without mutating the session's global
+/// password cache (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct SqlSpec {
+    sql: String,
+    database: Option<rustgis_data::source::duckdb::Database>,
+    password: Option<String>,
+    crs: Option<String>,
+}
+
+/// Prepared DuckDB query output carried from a read-ahead or script/task worker to `add_sql`,
+/// checked against its SQL, normalized database label, and CRS so landing refuses a mismatched
+/// query rather than running DuckDB on the window thread (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+pub(crate) struct PreparedSql {
+    sql: String,
+    database: Option<String>,
+    crs: Option<String>,
+    result: Result<rustgis_data::source::duckdb::Output, String>,
+    /// Worker-created layers from copy-ahead recording:
+    /// `(map_instance, layer_id, layer_instance, features, materialized_dataset_and_report)`.
+    /// Both `features` and the materialized dataset share the worker's `Arc`-backed row storage
+    /// (0x extra row copy), letting live script replay reuse the materialized dataset and its
+    /// [`rustgis_data::ReadReport`] notices without re-reading GeoParquet on the window thread and
+    /// preserving `Features::shares` for later copy-ahead steps (`analysis.route`, `gp.run`, etc.).
+    /// Empty for direct/task/trailing SQL.
+    created_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl PreparedSql {
+    /// Whether this prepared query ended with an error.
+    pub(crate) fn is_err(&self) -> bool {
+        self.result.is_err()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_output_for_test(
+        sql: &str,
+        database: Option<&str>,
+        crs: Option<&str>,
+        out: rustgis_data::source::duckdb::Output,
+    ) -> Self {
+        Self {
+            sql: sql.to_string(),
+            database: database.map(str::to_string),
+            crs: crs.map(str::to_string),
+            result: Ok(out),
+            created_layers: Vec::new(),
+        }
+    }
+}
+
+/// Extracts `layer.addSql`'s DuckDB inputs without touching the session's global password cache.
+/// Returns `None` for SQL pane results (`"ran"`), missing `"sql"`, or live-only database engines
+/// so `add_sql` handles those inline (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn sql_spec_from_params(p: &Value) -> Option<SqlSpec> {
+    if p.get("ran").is_some_and(|v| !v.is_null()) {
+        return None;
+    }
+    let sql = ps(p, "sql")?.to_string();
+    let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
+    let (database, password) = parse_sql_database(p).ok()?;
+    Some(SqlSpec { sql, database, password, crs })
+}
+
+/// Runs `query` with an optional PostgreSQL password: inside a worker-local password scope
+/// (`with_local_passwords`), remembers the password in that worker-local scope so later ordered
+/// SQL steps inherit it without mutating global session state; outside one, isolates it to this
+/// single query (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+fn run_duckdb_with_password(
+    query: &rustgis_data::source::duckdb::Query<'_>,
+    password: Option<&str>,
+) -> rustgis_data::Result<rustgis_data::source::duckdb::Output> {
+    use rustgis_data::source::duckdb;
+    match (query.database, password) {
+        (Some(duckdb::Database::Postgres(dsn)), Some(pw)) if duckdb::has_local_passwords() => {
+            duckdb::remember_password(dsn, pw);
+            duckdb::run(query)
+        }
+        (Some(duckdb::Database::Postgres(dsn)), Some(pw)) => duckdb::with_given_password(dsn, pw, || duckdb::run(query)),
+        _ => duckdb::run(query),
+    }
+}
+
+/// Runs `spec` through DuckDB off the window thread, checking Cancel before and after the query
+/// (`external::run` also kills the DuckDB child process on Cancel every 50 ms, #4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_sql_spec(spec: SqlSpec) -> PreparedSql {
+    use rustgis_data::source::duckdb;
+    let SqlSpec { sql, database, password, crs } = spec;
+    let full = database.as_ref().map(|d| d.label());
+    let result = (|| -> Result<duckdb::Output, String> {
+        rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
+        let query = duckdb::Query { sql: &sql, database: database.as_ref(), crs: crs.as_deref() };
+        let out = run_duckdb_with_password(&query, password.as_deref()).map_err(|e| super::data_error_message(&e))?;
+        rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
+        Ok(out)
+    })();
+    PreparedSql { sql, database: full, crs, result, created_layers: Vec::new() }
+}
+
+/// Prepares `layer.addSql`'s DuckDB query on a background worker with indeterminate progress and
+/// Cancel; SQL pane results (`"ran"`) stay on the existing inline path (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+fn prepare_add_sql(_s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    let Some(spec) = sql_spec_from_params(p) else {
+        return Ok(super::reads::Preparation::default());
+    };
+    let work = super::reads::ahead("Add Data From SQL", ADD_SQL_AHEAD.into(), move || {
+        rustgis_data::progress::begin(0);
+        rustgis_data::source::duckdb::with_local_passwords(|| run_sql_spec(spec))
+    });
+    Ok(Some(work).into())
+}
+
+#[cfg(target_arch = "wasm32")]
+fn prepare_add_sql(s: &mut Session, p: &Value, c: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
+    super::reads::no_read(s, p, c)
+}
+
 /// Runs a DuckDB query and adds its result as a layer (a layer per geometry type it mixes).
+///
+/// On the desktop, direct calls, tasks, and scripts prepare the DuckDB query off the window thread
+/// via [`prepare_add_sql`], `prepare_task`, or `script_ahead`, and landing refuses any prepared
+/// result whose SQL, database, or CRS changed rather than re-running DuckDB on the window thread.
+/// The inline `duckdb::run` path below serves direct synchronous callers (CLI, Python, tests),
+/// copy-ahead recording on a worker thread, and task or script steps after a file-writing command
+/// whose output file must exist before the query runs (#4846).
 fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
     let sql = s_req(p, "sql")?;
     #[cfg(target_arch = "wasm32")]
@@ -7299,14 +7630,24 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
     {
         use rustgis_data::source::duckdb;
         let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-        let database = sql_database_param(p)?;
-        let full = database.as_ref().map(|d| d.label());
         // A result the app ran off the frame (the SQL pane), taken only for the query and database
-        // it came from (the layer saves them); or the query run now.
+        // it came from (the layer saves them); or a read-ahead/script worker result for the same
+        // SQL+database; or the query run now (#4846).
         if p.get("ran").is_some_and(|v| !v.is_null()) && !s.policy_user() {
             return Err("internal query results are reserved for the app".into());
         }
+        let recording = matches!(s.tools_ahead, Some(super::gp::Ahead::Recording(_)));
+        let (database, given_password) = if recording {
+            // While recording on a script worker copy, avoid mutating global password state
+            // before the live script lands (#4846).
+            parse_sql_database(p)?
+        } else {
+            (sql_database_param(p)?, None)
+        };
+        let full = database.as_ref().map(|d| d.label());
         let ran = p.get("ran").and_then(Value::as_u64);
+        let mut worker_created: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)> =
+            Vec::new();
         let out = match ran {
             Some(id) => {
                 let (_, ran_sql, ran_db, out) =
@@ -7316,8 +7657,57 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
                 }
                 out.clone()
             }
-            None => duckdb::run(&duckdb::Query { sql, database: database.as_ref(), crs }).map_err(|e| super::data_error_message(&e))?,
+            None => {
+                let ahead = match super::reads::take::<PreparedSql>(s, ADD_SQL_AHEAD) {
+                    Some(ready) => Some(ready),
+                    None => super::gp::take_read::<PreparedSql>(s, "layer.addSql", p)?,
+                };
+                match ahead {
+                    Some(ready) => {
+                        if ready.sql != sql || ready.database != full || ready.crs.as_deref() != crs {
+                            return Err("the SQL query changed since it was prepared: run it again".into());
+                        }
+                        worker_created = ready.created_layers;
+                        ready.result?
+                    }
+                    None => {
+                        let run = || -> Result<duckdb::Output, String> {
+                            if recording {
+                                rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
+                            }
+                            let query = duckdb::Query { sql, database: database.as_ref(), crs };
+                            let out =
+                                run_duckdb_with_password(&query, given_password.as_deref()).map_err(|e| super::data_error_message(&e))?;
+                            if recording {
+                                rustgis_data::progress::check().map_err(|e| super::data_error_message(&e))?;
+                            }
+                            Ok(out)
+                        };
+                        match run() {
+                            Ok(out) => out,
+                            Err(err) => {
+                                if recording {
+                                    super::gp::record_read(
+                                        s,
+                                        "layer.addSql",
+                                        p,
+                                        PreparedSql {
+                                            sql: sql.to_string(),
+                                            database: full.clone(),
+                                            crs: crs.map(str::to_string),
+                                            result: Err(err.clone()),
+                                            created_layers: Vec::new(),
+                                        },
+                                    );
+                                }
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+            }
         };
+        let recorded_out = (recording && ran.is_none()).then(|| out.clone());
         let name = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("Query");
         let origin = |family| rustgis_map::source::DuckdbOrigin {
             sql: Some(sql.to_string()),
@@ -7326,13 +7716,75 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             crs: crs.map(str::to_string),
             family,
         };
-        let parts = duckdb_parts(s, name, out, origin);
+        let mut parts = duckdb_parts(s, name, out, origin);
+        if parts.len() == worker_created.len() {
+            for (part, (_, _, _, _, replayed_ds)) in parts.iter_mut().zip(&mut worker_created) {
+                part.replayed_dataset = replayed_ds.take();
+            }
+        }
         // The name given names the layer, or the layers by geometry type.
         let mut q = p.clone();
         if let Some(o) = q.as_object_mut() {
             o.remove("name");
         }
-        let added = add_converted(s, &q, "the query", full.as_deref().unwrap_or("DuckDB query"), parts)?;
+        let mut recorded_reports: Vec<(String, Option<rustgis_data::ReadReport>)> = Vec::new();
+        let added = add_converted_inner(
+            s,
+            &q,
+            "the query",
+            full.as_deref().unwrap_or("DuckDB query"),
+            parts,
+            recorded_out.is_some().then_some(&mut recorded_reports),
+        )?;
+        let landed_map = s.map().instance_id();
+        let live_ids: Vec<u32> =
+            added["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
+        if worker_created.len() == live_ids.len() {
+            for ((worker_map, worker_id, worker_instance, worker_features, _), live_id) in worker_created.into_iter().zip(&live_ids) {
+                if let Some(layer) = s.map_mut().layer_mut(*live_id) {
+                    if layer.dataset.features.len() == worker_features.len() {
+                        layer.dataset.features = worker_features;
+                    }
+                    let live_instance = layer.instance_id();
+                    super::gp::bind_replayed_map(s, worker_map, landed_map);
+                    super::gp::bind_replayed_layer(s, worker_map, worker_id, worker_instance, *live_id, live_instance);
+                }
+            }
+        }
+        if let Some(out) = recorded_out {
+            let mut reports = recorded_reports.into_iter();
+            let live_layers: Vec<(u64, u32, u64, rustgis_data::Features, Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>)> =
+                live_ids
+                    .iter()
+                    .filter_map(|&id| {
+                        let (read_name, report) = reports.next().unzip();
+                        s.map().layer(id).map(|l| {
+                            let ds = (!l.is_streamed()).then(|| {
+                                let mut dataset = l.dataset.clone();
+                                if let Some(read_name) = read_name {
+                                    dataset.name = read_name;
+                                }
+                                (dataset, report.flatten().unwrap_or_default())
+                            });
+                            (landed_map, id, l.instance_id(), l.dataset.features.clone(), ds)
+                        })
+                    })
+                    .collect();
+            let created: Vec<(u64, u32, u64)> = live_layers.iter().map(|&(m, lid, inst, _, _)| (m, lid, inst)).collect();
+            super::gp::record_read_with_layers(
+                s,
+                "layer.addSql",
+                p,
+                PreparedSql {
+                    sql: sql.to_string(),
+                    database: full,
+                    crs: crs.map(str::to_string),
+                    result: Ok(out),
+                    created_layers: live_layers,
+                },
+                created,
+            );
+        }
         // The result is used: forgotten once its layers are in (kept if adding failed).
         if let Some(id) = ran {
             s.sql_results.retain(|(r, ..)| *r != id);
@@ -7375,6 +7827,7 @@ pub(crate) fn duckdb_parts(
             in_lonlat: false,
             zm_dropped: part.zm_dropped > 0,
             origin: ConvertedOrigin::Duckdb(origin(part.family)),
+            replayed_dataset: None,
         })
         .collect()
 }
@@ -7392,6 +7845,10 @@ pub(crate) struct Converted {
     /// says so too.
     zm_dropped: bool,
     origin: ConvertedOrigin,
+    /// Pre-materialized dataset and its [`rustgis_data::ReadReport`] notices from a script
+    /// copy-ahead recording, reused during live replay so rows are shared via `Arc` without a
+    /// second Parquet read or lost notices (#4846).
+    replayed_dataset: Option<(rustgis_data::Dataset, rustgis_data::ReadReport)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -7405,6 +7862,18 @@ enum ConvertedOrigin {
 /// the layers' source.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &str, converted: Vec<Converted>) -> CmdResult {
+    add_converted_inner(s, p, label, original, converted, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn add_converted_inner(
+    s: &mut Session,
+    p: &Value,
+    label: &str,
+    original: &str,
+    converted: Vec<Converted>,
+    mut recorded_reports: Option<&mut Vec<(String, Option<rustgis_data::ReadReport>)>>,
+) -> CmdResult {
     let empty_before = super::map_is_empty(s);
     let parts = converted.len();
     let single = parts == 1;
@@ -7423,6 +7892,7 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
             q["stream"] = v.clone();
         }
         let file = c.path.display().to_string();
+        let mut part_report: Option<rustgis_data::ReadReport> = None;
         // One layer that can't be added doesn't stop the others.
         let added = match &c.origin {
             ConvertedOrigin::Gdal(_) => {
@@ -7437,9 +7907,22 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
                     Some(Database::File(path)) => Some(path.as_path()),
                     _ => None,
                 };
-                ParquetSource::open_converted_path(&c.path, &c.name, original, None)
-                    .map_err(|e| e.with_context(&file))
-                    .and_then(|opened| add_source_with(s, &q, Origin::Path(&file), Some(Box::new(opened)), None))
+                ParquetSource::open_converted_path(&c.path, &c.name, original, None).map_err(|e| e.with_context(&file)).and_then(|opened| {
+                    let whole = match c.replayed_dataset {
+                        Some(replayed) => Some(Ok(replayed)),
+                        None if recorded_reports.is_some() && matches!(streams_source(&opened, &q), Some((false, _))) => {
+                            let materialized = rustgis_data::source::split::materialize(&opened);
+                            if let Ok((_, r)) = &materialized {
+                                let mut kept = r.clone();
+                                kept.split.clear();
+                                part_report = Some(kept);
+                            }
+                            Some(materialized)
+                        }
+                        None => None,
+                    };
+                    add_source_read(s, &q, Origin::Path(&file), Some(Box::new(opened)), whole, None)
+                })
             }
         };
         let r = match added {
@@ -7453,6 +7936,9 @@ pub(crate) fn add_converted(s: &mut Session, p: &Value, label: &str, original: &
         features = features.saturating_add(r["features"].as_u64().unwrap_or(0));
         streamed |= r["streamed"].as_bool().unwrap_or(false);
         for id in r["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()) {
+            if let Some(reports) = recorded_reports.as_deref_mut() {
+                reports.push((c.name.clone(), part_report.clone()));
+            }
             if let Some(l) = s.map_mut().layer_mut(id) {
                 l.dataset.source = Some(original.to_string());
                 l.dataset.zm_dropped |= c.zm_dropped;
@@ -7679,6 +8165,27 @@ pub(crate) fn settle_added(s: &mut Session, ids: &[u32]) -> Result<(), String> {
     // with a place on the globe never share a map (#1971). Refused, the add is rolled back.
     if let Some(why) = super::navigate::kinds_mixed(s.map()) {
         return Err(format!("{why}: add the layer file to a map of its own (New Map) first"));
+    }
+    // A raster drawing is known as one only once read: the map, holding layers of its kind alone,
+    // becomes the drawing's, as an empty map does for a drawing added (`map_for_system`).
+    let m = s.map();
+    if super::navigate::projection_refused(m, &m.projection).is_some() {
+        let engineering = m.projection != rustgis_map::Projection::Engineering;
+        let map = m.name.clone();
+        let n = super::navigate::ready_map(s.map_mut(), engineering);
+        if !engineering {
+            s.map_mut().basemap = s.new_map_basemap.unwrap_or(rustgis_map::Basemap::Paper);
+        }
+        super::navigate::say_tiles_removed(s, &map, n);
+        s.notify(
+            if engineering {
+                format!("Map '{map}' shows the layer file's local engineering drawing: no basemap, coordinates in metres")
+            } else {
+                format!("Map '{map}' shows the layer file's layers with a place on the globe in Web Mercator")
+            },
+            false,
+        );
+        s.zoom_to_layers(ids, rustgis_map::ExtentOf::All);
     }
     super::project::say_conversion_fallbacks(s);
     let active = s.project.active_map;
@@ -8042,14 +8549,14 @@ pub fn url_options(url: &str) -> Vec<UrlOption> {
             help: "A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.",
         });
     }
-    // A JPEG is read as a geotagged photo unless asked as a scan; other pictures without
-    // coordinates open as scans anyway. A dated address can't be opened as one.
+    // A JPEG with a GPS position is read as a geotagged photo unless asked as a scan; other pictures
+    // without coordinates, a JPEG with no position too, open as scans anyway. A dated address can't be opened as one.
     if rustgis_data::photo::is_photo_name(&url_last_segment(url)) && !rustgis_data::time::is_template(url) {
         options.push(UrlOption {
             key: "as",
             value: Value::from("scan"),
             label: "Open as a scan (a picture with no coordinates)",
-            help: "A JPEG is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.",
+            help: "A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.",
         });
     }
     options
@@ -8316,6 +8823,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
     }
     let encoding = dbf_encoding(p)?;
     url_fields_heard(p, url)?;
+    super::raster::grads_undef_for(s, p, is_grads_address(url))?;
     // A plugin command run again once the download it left to the app was added (#1202): what
     // adding it answered, as often as the run asks for it (the app downloaded and added it once).
     // Answering it changes nothing (the layer is its own undo step).
@@ -8618,10 +9126,19 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
                 return add_cog(s, p, url, true);
             }
         }
+        // The members of a zip a read by range left out (#5084), said once it is added.
+        let mut unfetched = None;
         let bytes = if is_grads_address(url) {
             download_grads_blocking_with(url, public, anonymous)?
         } else if rustgis_data::io::shapefile_part_urls(url).is_some() {
             download_shapefile_blocking_with(url, public, anonymous)?
+        } else if let Some(want) =
+            super::zip_range::wanted(url, ps(p, "layer"), b(p, "whole") == Some(true)).filter(|_| p.get("bytes").is_none_or(Value::is_null))
+        {
+            // Only the members "layer" picks, by range, where the server answers ranges (#5084).
+            let (zip, note) = super::zip_range::fetch_blocking(&fetch_url, want, public).map_err(named)?;
+            unfetched = note;
+            zip
         } else if public {
             crate::render::rustgis_tiles::cache::download_public_within(
                 &fetch_url,
@@ -8648,6 +9165,7 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             super::raster::ByteRead { asked, encoding: encoding.as_deref(), fetched: is_grads_address(url), ..Default::default() },
         )
         .map_err(named)?;
+        super::zip_range::say_left_out(s, unfetched);
         for note in [left_out, cut].into_iter().flatten() {
             s.notify(note, false);
         }
@@ -9129,6 +9647,18 @@ pub(crate) fn shapefile_parts_after(
     Ok(after)
 }
 
+/// What is left of a download's wait that its parts share, ending at `until`. Run out, the next
+/// part isn't asked for (a zero timeout may mean none): that is the download's own deadline, so
+/// it is a network timeout, said with where a large file goes instead (#4972).
+#[cfg(not(target_arch = "wasm32"))]
+fn shared_wait_left(until: std::time::Instant) -> Result<std::time::Duration, String> {
+    use crate::render::rustgis_tiles::cache;
+    match until.saturating_duration_since(std::time::Instant::now()) {
+        w if w.is_zero() => Err(cache::large_file_hint(rustgis_data::error::ErrorCode::NetworkTimeout.message("timed out"))),
+        w => Ok(w),
+    }
+}
+
 /// A Shapefile by its `.shp` address, waited for (#1238): the `.shp`, then its `.dbf`, `.shx`,
 /// `.prj` and `.cpg` where [`shapefile_parts_after`] says (each but the `.dbf` only when it is
 /// there), zipped, within one download's budget together.
@@ -9141,10 +9671,8 @@ fn download_shapefile_blocking_with(url: &str, public: bool, anonymous: bool) ->
     // where a large file goes instead.
     let within = |u: &str, max: usize, omit: &'static [u16], ceiling: Reach| {
         let fetch_u = crate::service_logins::fetch_url(anonymous, u);
-        match until.saturating_duration_since(std::time::Instant::now()) {
-            w if w.is_zero() => Err(cache::large_file_hint("timed out".into())),
-            w => cache::download_blocking_with_origin_within(&fetch_u, max, w, omit, ceiling).map_err(cache::large_file_hint),
-        }
+        let w = shared_wait_left(until)?;
+        cache::download_blocking_with_origin_within(&fetch_u, max, w, omit, ceiling).map_err(cache::large_file_hint)
     };
     let ceiling = if public { Reach::Public } else { Reach::Local };
     let fetched = within(url, cache::MAX_DOWNLOAD, &[], ceiling).map_err(|e| part_failed(url, e))?;
@@ -9232,7 +9760,8 @@ fn grads_data_page(data_url: &str, name: &str) -> String {
 /// A GrADS descriptor's data file that failed to come, named by its address.
 fn grads_data_failed(data_url: &str, name: &str, e: String) -> String {
     let e = if e.starts_with("larger than ") { format!("{e}, what the .ctl left of the download limit") } else { e };
-    grads_failed(data_url, format!("GrADS descriptor: its data file {name} couldn't be fetched: {e}"))
+    let context = format!("GrADS descriptor: its data file {name} couldn't be fetched");
+    grads_failed(data_url, rustgis_data::error::ErrorCode::with_context(&e, context))
 }
 
 /// A GrADS descriptor's or its data file's failure, named by its address without its keys or
@@ -9259,10 +9788,8 @@ fn download_grads_blocking_with(url: &str, public: bool, anonymous: bool) -> Res
     let until = std::time::Instant::now() + cache::BLOCKING_TIMEOUT;
     let within = |u: &str, max: usize, ceiling: Reach| {
         let fetch_u = crate::service_logins::fetch_url(anonymous, u);
-        match until.saturating_duration_since(std::time::Instant::now()) {
-            w if w.is_zero() => Err(cache::large_file_hint("timed out".into())),
-            w => cache::download_blocking_with_origin_within(&fetch_u, max, w, &[], ceiling).map_err(cache::large_file_hint),
-        }
+        let w = shared_wait_left(until)?;
+        cache::download_blocking_with_origin_within(&fetch_u, max, w, &[], ceiling).map_err(cache::large_file_hint)
     };
     let ceiling = if public { Reach::Public } else { Reach::Local };
     let ctl = within(url, MAX_DESCRIPTOR_BYTES as usize, ceiling).map_err(|e| grads_failed(url, e))?;
@@ -9327,7 +9854,33 @@ pub fn download_data(url: &str, max: usize, done: crate::render::rustgis_tiles::
 /// Like [`download_data`], restricting network connections to public internet addresses when `public`
 /// is `true` (an address named by a web document rather than directly by the user).
 pub fn download_data_from(url: &str, public: bool, max: usize, done: crate::render::rustgis_tiles::cache::Done) {
+    download_data_picking(url, public, None, max, done);
+}
+
+/// Like [`download_data_from`], for Add Data From URL's `"layer"` (`layer`): of a zip, only the
+/// members it picks are fetched, by range, where the server answers ranges (#5084), and `done`
+/// gets them zipped; elsewhere the whole archive, as before.
+pub fn download_data_picking(url: &str, public: bool, layer: Option<&str>, max: usize, done: crate::render::rustgis_tiles::cache::Done) {
     use crate::render::rustgis_tiles::cache;
+    if let Some(want) = super::zip_range::wanted(url, layer, false) {
+        let ceiling =
+            if public { crate::render::rustgis_tiles::address::Reach::Public } else { crate::render::rustgis_tiles::address::Reach::Local };
+        // Each request counts into the download's progress, as its first does.
+        let progress = cache::current_progress();
+        let counted = progress.clone();
+        let get: super::zip_range::Get = std::sync::Arc::new(move |u: &str, max: usize, done: cache::FetchedDone| {
+            cache::with_progress(counted.clone(), || cache::download_limited_reaching_with_origin(u, max, None, ceiling, done))
+        });
+        let at = url.to_string();
+        let whole: super::zip_range::Whole = Box::new(move |done: cache::Done| {
+            cache::with_progress(progress, || {
+                if public { cache::download_public_limited(&at, max, done) } else { cache::download_limited(&at, max, done) }
+            })
+        });
+        return super::zip_range::fetch(url.to_string(), want.to_string(), max, get, whole, done);
+    }
+    // Downloaded whole: what a read by range of it left out is no longer so.
+    super::zip_range::forget_left_out(url);
     if is_grads_address(url) {
         return download_grads(url, public, max, done);
     }
@@ -10014,6 +10567,31 @@ pub fn read_vector_url_extent(
     );
 }
 
+/// The GeoTIFF in a zip a window reads (#5084): `"layer"` naming one, of an address of a `.zip`
+/// (not one of its byte ranges, nor with `"whole": true`). Its octets are read from the archive's
+/// when it is stored as it is ([`cog::member_address`]).
+///
+/// [`cog::member_address`]: crate::render::rustgis_tiles::cog::member_address
+fn member_window<'a>(p: &'a Value, url: &str) -> Option<&'a str> {
+    super::zip_range::wanted(url, ps(p, "layer"), b(p, "whole") == Some(true)).filter(|l| rustgis_data::io::is_zip_geotiff_layer(l))
+}
+
+/// The address a window's messages quote: without its anonymous mark, and for a GeoTIFF in a zip
+/// ([`cog::MEMBER`]) its archive's, the address the command was given.
+///
+/// [`cog::MEMBER`]: crate::render::rustgis_tiles::cog::MEMBER
+fn window_shown(url: &str) -> &str {
+    let plain = crate::render::rustgis_tiles::s3::split_anonymous(url).0;
+    plain.split_once(crate::render::rustgis_tiles::cog::MEMBER).map_or(plain, |(archive, _)| archive)
+}
+
+/// Default layer name for a GeoTIFF member path in a zip: its leaf filename without its extension,
+/// preserving literal `?` and `#` characters that URL naming (`cog_name`) strips.
+fn member_name(member: &str) -> String {
+    let file = member.rsplit('/').next().filter(|f| !f.is_empty()).unwrap_or("GeoTIFF");
+    file.rsplit_once('.').map(|(stem, _)| stem).filter(|s| !s.is_empty()).unwrap_or(file).to_string()
+}
+
 /// Refuses what can't be a window of `url`, before anything is fetched.
 fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
     no_geolibre_state(p)?;
@@ -10023,8 +10601,11 @@ fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
         ));
     }
     // An address naming another kind of file is refused before anything is fetched (one
-    // with no extension, or a GeoTIFF's, is read; `"cog": true` says it is one).
+    // with no extension, or a GeoTIFF's, is read; `"cog": true` says it is one), but for a zip
+    // whose GeoTIFF `"layer"` names.
+    let member = member_window(p, url);
     if b(p, "cog") != Some(true)
+        && member.is_none()
         && let Some(ext) =
             address_extension(rustgis_data::s3_address::inner(url)).filter(|e| !matches!(e.as_str(), "tif" | "tiff" | "geotiff"))
     {
@@ -10036,7 +10617,12 @@ fn window_checks(p: &Value, url: &str, scan: bool) -> Result<(), String> {
     // A data cube's file is a tile layer that follows the time slider, and a window is a raster:
     // `"cube": false` asks for nothing.
     let cube = (b(p, "cube") == Some(true)).then_some("cube");
-    let unread: Vec<&str> = WINDOW_UNREAD.iter().copied().filter(|k| p.get(*k).is_some_and(|v| !v.is_null())).chain(cube).collect();
+    let unread: Vec<&str> = WINDOW_UNREAD
+        .iter()
+        .copied()
+        .filter(|k| p.get(*k).is_some_and(|v| !v.is_null()) && !(*k == "layer" && member.is_some()))
+        .chain(cube)
+        .collect();
     if !unread.is_empty() {
         return Err(format!("{url}: a window (\"bbox\") doesn't read {}: leave it out", unread.join(", ")));
     }
@@ -10130,7 +10716,12 @@ fn window_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>) -> 
     // reads off the frame (a plugin's, queued with `"anonymous": true`) is as anonymous as one read
     // while the command runs.
     let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-    let url = crate::service_logins::fetch_url(anonymous, url);
+    let fetch = crate::service_logins::fetch_url(anonymous, url);
+    // A GeoTIFF in a zip: read at its own address, and named for itself unless a name is given.
+    let (url, name) = match member_window(p, url) {
+        Some(member) => (crate::render::rustgis_tiles::cog::member_address(&fetch, member), name.or_else(|| Some(member_name(member)))),
+        None => (fetch, name),
+    };
     Ok(WindowAsked { url, bbox, cell, name, bands: None, auto_cell: false, rows: None, scaled: scaled(p) })
 }
 
@@ -10221,7 +10812,7 @@ pub(crate) fn plan_window(
 ) -> Result<WindowPlan, String> {
     use rustgis_data::raster::cog::Level;
     let fetch = asked.url.as_str();
-    let url = crate::render::rustgis_tiles::s3::split_anonymous(fetch).0;
+    let url = window_shown(fetch);
     let named = |e: String| crate::sources::message_with_address(url, &e);
     let [west, south, east, north] = asked.bbox;
     let cell = asked.cell;
@@ -10425,7 +11016,7 @@ pub(crate) fn finish_window(
     rounded: Vec<u64>,
     overflowed: u64,
 ) -> Result<WindowRaster, String> {
-    let url = crate::render::rustgis_tiles::s3::split_anonymous(&asked.url).0;
+    let url = window_shown(&asked.url);
     let named = |e: String| crate::sources::message_with_address(url, &e);
     let WindowPlan {
         info,
@@ -10535,7 +11126,7 @@ pub(crate) fn read_window_raster_admitted(
     use crate::render::rustgis_tiles::cog;
     // The address fetched (wrapped when read anonymously, [`window_settled`]) and the one said.
     let fetch = asked.url.as_str();
-    let url = crate::render::rustgis_tiles::s3::split_anonymous(fetch).0;
+    let url = window_shown(fetch);
     let named = |e: String| crate::sources::message_with_address(url, &e);
     // The five minutes count from the header's read.
     let started = std::time::Instant::now();
@@ -10571,9 +11162,9 @@ pub(crate) fn read_window_raster_admitted(
 
 /// [`read_cog_window`], giving up within a moment of `stop` being set (the app's Cancel of the
 /// download, or its project closed): in the wait on the header, before each batch of bands and in
-/// the wait on their tiles. Making the raster and writing its GeoTIFF, once the values are in,
-/// don't look. With a GRIB record's range (`"bytes"`), its rows of the box instead
-/// ([`read_grib_rows_until`]).
+/// the wait on their tiles. Making the raster, once the values are in, doesn't look; writing its
+/// GeoTIFF looks at the progress probe its caller installed. With a GRIB record's range
+/// (`"bytes"`), its rows of the box instead ([`read_grib_rows_until`]).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_cog_window_until(asked: &WindowAsked, stop: &std::sync::atomic::AtomicBool) -> Result<CogWindow, String> {
     if let Some(rows) = &asked.rows {
@@ -10586,7 +11177,7 @@ pub fn read_cog_window_until(asked: &WindowAsked, stop: &std::sync::atomic::Atom
 /// window (a cloud-optimised one, or plain when it can't be), with what to say of it. Waits for
 /// nothing.
 pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<CogWindow, String> {
-    let shown = crate::render::rustgis_tiles::s3::split_anonymous(&asked.url).0;
+    let shown = window_shown(&asked.url);
     let named = |e: String| crate::sources::message_with_address(shown, &e);
     let WindowRaster { raster: r, read, finer, edges, columns, rows, level, cell_size } = read;
     let name = asked.name.clone().unwrap_or_else(|| cog_name(shown));
@@ -10653,7 +11244,7 @@ pub fn read_cog_window_async(
     done: WindowDone,
 ) {
     use crate::render::rustgis_tiles::{cache, cog};
-    let shown = crate::render::rustgis_tiles::s3::split_anonymous(&asked.url).0.to_string();
+    let shown = window_shown(&asked.url).to_string();
     if asked.rows.is_some() {
         return done(Err(crate::sources::message_with_address(
             &shown,
@@ -10995,6 +11586,7 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         );
     }
     let encoding = dbf_encoding(p)?;
+    super::raster::grads_undef_for(s, p, is_grads_address(&url))?;
     // Read before the download is taken, so a bad one leaves it to be added again.
     let service = super::b(p, "service").unwrap_or(false);
     let coverage = super::b(p, "coverage").unwrap_or(false);
@@ -11108,6 +11700,10 @@ fn add_download(s: &mut Session, p: &Value) -> CmdResult {
         b(p, "zoom"),
         super::raster::ByteRead { drawn, asked, encoding: encoding.as_deref(), fetched: is_grads_address(&url) },
     )?;
+    // The members of a zip the app's read by range left out (#5084), said once it is added: an add
+    // that failed leaves them to the next.
+    let unfetched = super::zip_range::take_left_out(&url, ps(p, "layer"));
+    super::zip_range::say_left_out(s, unfetched);
     for note in [left_out, cut].into_iter().flatten() {
         s.notify(note, false);
     }
@@ -11646,6 +12242,12 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
             replace(&mut values.raster);
         }
     }
+    // A tile layer's mask too (#2530).
+    for tile in &mut s.map_mut().tiles {
+        if let Some(mask) = &mut tile.mask {
+            replace(mask);
+        }
+    }
     // The terrain's water layer (#1915), kept by name as a mask is.
     if let Some(water) = s.map_mut().view.terrain.as_mut().and_then(|t| t.water.as_mut()) {
         replace(&mut water.layer);
@@ -11889,6 +12491,7 @@ fn follow_removal(s: &mut Session, names: &[String]) {
     square_labels_follow_removal(s, names);
     layouts_follow_removal(s, names);
     pages_follow_removal(s, names);
+    tiles_follow_removal(s, names);
     // A legend that left it out forgets it.
     for n in names {
         legends_follow_layer(s, n, None);
@@ -11949,6 +12552,31 @@ fn layouts_follow_removal(s: &mut Session, names: &[String]) {
     ];
     if let Some(notice) = removed_notice(keys, count, &named) {
         s.notify_text(notice, false);
+    }
+}
+
+/// After layers called `names` are removed: a tile layer masked by one of them (#2530), with no
+/// polygon layer of that name left, loses its mask, so it draws whole as it is shown and saved,
+/// and isn't masked unseen by a layer of that name added later: how many tile layers, said once.
+/// Undo brings the mask back with the layer.
+fn tiles_follow_removal(s: &mut Session, names: &[String]) {
+    let polygon =
+        |s: &Session, n: &str| s.map().layers.iter().any(|l| l.name.eq_ignore_ascii_case(n) && l.geometry_type() == GeometryType::Polygon);
+    let gone: Vec<&String> = names.iter().filter(|n| !polygon(s, n)).collect();
+    let mut named: Vec<&str> = Vec::new();
+    let mut count = 0usize;
+    for t in &mut s.map_mut().tiles {
+        if t.mask.as_deref().is_some_and(|m| reads_removed(&[m], &gone, &mut named)) {
+            t.mask = None;
+            count += 1;
+        }
+    }
+    let keys = [
+        "{count} tile layer(s) were masked by the removed layer {names}: their mask is taken off, so they draw whole",
+        "{count} tile layer(s) were masked by the removed layers {names}: their mask is taken off, so they draw whole",
+    ];
+    if let Some(notice) = removed_notice(keys, count, &named) {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedMask, notice);
     }
 }
 
@@ -12978,6 +13606,22 @@ mod tests {
     use crate::Session;
     use serde_json::json;
 
+    /// A Shapefile's or GrADS descriptor's parts share one wait: run out before a part is asked
+    /// for, it is the download's own deadline, a network timeout said with the large-file hint, its
+    /// part's address after the code (#4972). Time left is given as it is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_shared_wait_run_out_is_a_network_timeout() {
+        use rustgis_data::error::ErrorCode;
+        let e = super::shared_wait_left(std::time::Instant::now()).unwrap_err();
+        assert_eq!(ErrorCode::from_message(&e), Some(ErrorCode::NetworkTimeout), "{e}");
+        assert!(e.starts_with("[error.network-timeout] timed out (a large file: "), "{e}");
+        let part = super::part_failed("https://x.test/roads.dbf", e.clone());
+        assert!(part.starts_with("[error.network-timeout] https://x.test/roads.dbf: timed out (a large file: "), "{part}");
+        let ahead = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        assert!(super::shared_wait_left(ahead).is_ok_and(|w| !w.is_zero()));
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn failed_gdal_fallback_preserves_causes_and_known_codes() {
@@ -13044,6 +13688,130 @@ mod tests {
         assert_ne!(one, key("postgresql://user:another@db.example/gis"));
     }
 
+    /// An Arc/Info grid's files, listed for the policy by its folder or its `hdr.adf`: the grid's own `.adf` files in
+    /// its folder, so a guarded caller that can't be asked still adds it, and a folder too large to list is asked about.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_arc_info_grids_files_are_its_adf_files_by_either_spelling() {
+        use crate::cmd::InputSource;
+        let dir = std::env::temp_dir().join(format!("rustgis-grid-places-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let grid = dir.join("koppen");
+        std::fs::create_dir_all(&grid).unwrap();
+        for name in ["hdr.adf", "dblbnd.adf", "w001001.adf", "w001001x.adf", "prj.adf", "notes.txt"] {
+            std::fs::write(grid.join(name), "x").unwrap();
+        }
+        let s = Session::new(crate::Project::default());
+        let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap();
+        // The folder itself, bound with them, then its `.adf` files: by either spelling.
+        let all = [
+            grid.clone(),
+            grid.join("dblbnd.adf"),
+            grid.join("hdr.adf"),
+            grid.join("prj.adf"),
+            grid.join("w001001.adf"),
+            grid.join("w001001x.adf"),
+        ];
+        assert_eq!(places(json!({"path": grid})).file_places, Some(all.to_vec()));
+        assert_eq!(places(json!({"path": grid, "qgisStyle": false})).file_places, Some(all.to_vec()));
+        let header = grid.join("hdr.adf");
+        assert_eq!(places(json!({"path": header, "qgisStyle": false})).file_places, Some(all.to_vec()));
+        // The header, as any raster file, may have a style beside it: listed with the files unless that is turned off.
+        let mut with_style = all.to_vec();
+        with_style.push(super::super::qgis::style_path(&header));
+        assert_eq!(places(json!({"path": header})).file_places, Some(with_style));
+        // Folders of more than the limit are not looked through.
+        for i in 0..super::FOLDER_LISTED {
+            std::fs::create_dir(grid.join(format!("d{i}"))).unwrap();
+        }
+        assert_eq!(places(json!({"path": grid})).unlisted, crate::cmd::Unlisted::LargeFolder(grid.clone()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder holding an Arc/Info grid is read as one whatever its name ends in: Add Data prepares the raster's read,
+    /// not the Parquet file its name suggests.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grid_folder_named_like_parquet_is_prepared_as_a_raster() {
+        let root = std::env::temp_dir().join(format!("rustgis-grid-ahead-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        // Names that send a file to the Parquet, photo or PDF reading.
+        for name in ["elevation.parquet", "x.jpg", "x.png", "x.pdf"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+            let path = dir.display().to_string();
+            let work = super::add_data_ahead(&json!({"path": path, "layer": "1"}), false).expect("a read is prepared");
+            assert_eq!(work.key(), super::super::raster::read_key(&path, None, false, true, false, None), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A folder holding an Arc/Info grid is not an Esri package or a table beside a Shapefile, whatever its name ends in, and
+    /// the folder and its `hdr.adf` are sent the same way: ordinary packages and DBF files keep their routes (#4633).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_grid_folder_named_like_a_package_or_a_dbf_table_is_prepared_as_a_raster() {
+        let root = std::env::temp_dir().join(format!("rustgis-grid-package-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in ["rain.lpk", "x.LPKX", "x.ppkx", "x.dbf"] {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+            // A Shapefile beside the folder, as a table of the same name has.
+            std::fs::write(root.join("x.shp"), "x").unwrap();
+            let folder = dir.display().to_string();
+            let header = dir.join("hdr.adf").display().to_string();
+            for path in [&folder, &header] {
+                assert!(!super::super::packages::is_package(path), "{name}: {path}");
+            }
+            let key = super::super::raster::read_key(&folder, None, false, true, false, None);
+            for path in [&folder, &header] {
+                let work = super::add_data_ahead(&json!({"path": path}), false).expect("a read is prepared");
+                assert_eq!(work.key(), key, "{name}: {path}");
+            }
+        }
+        // A package by its name is still one, and a table beside a Shapefile still opens it.
+        let package = root.join("real.lpk");
+        std::fs::write(&package, "x").unwrap();
+        assert!(super::super::packages::is_package(&package.display().to_string()));
+        let table = root.join("x2.dbf");
+        std::fs::write(&table, "x").unwrap();
+        std::fs::write(root.join("x2.shp"), "x").unwrap();
+        // The table's read is the Shapefile's: nothing is prepared as a raster, and a grid check doesn't take it.
+        assert!(!rustgis_data::raster::aig::is_grid_path(&table.display().to_string()));
+        assert!(rustgis_data::io::shapefile_for_dbf(&table).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// An Arc/Info grid takes no coordinate system, so a `"crs"` given changes neither the key of the read made before the
+    /// command nor the one the command looks it up by, whichever spelling of the grid is named (a folder called `x.asc`
+    /// is an ASCII grid's name too) (#4633).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_crs_given_for_a_grid_is_left_out_of_its_read_key_for_both_spellings() {
+        let root = std::env::temp_dir().join(format!("rustgis-grid-crs-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("elevation.asc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("hdr.adf"), "x").unwrap();
+        let folder = dir.display().to_string();
+        let header = dir.join("hdr.adf").display().to_string();
+        let key = super::super::raster::read_key(&folder, None, false, true, false, None);
+        for path in [&folder, &header] {
+            let p = json!({"path": path, "crs": "EPSG:4326"});
+            assert_eq!(super::super::raster::given_crs_of_path(&p, path, false), Ok(None), "{path}");
+            let work = super::add_data_ahead(&p, false).expect("a read is prepared");
+            assert_eq!(work.key(), key, "{path}");
+        }
+        // Bytes have only a name: an upload called like a grid folder that is here keeps its crs, TIFF or ASCII.
+        let p = json!({"crs": "EPSG:4326"});
+        assert_eq!(super::super::raster::given_crs(&p, &folder, false), Ok(Some("EPSG:4326")));
+        assert_eq!(super::super::raster::given_crs(&p, "dem.tif", false), Ok(Some("EPSG:4326")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// A native raster's files are it and the files of its base name beside it, each once, in any
     /// case; a folder past the limit leaves them unlisted, so the call asks (#3985).
     #[cfg(not(target_arch = "wasm32"))]
@@ -13103,11 +13871,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A style beside a file reads more than the file's own files (the style and the pictures it
-    /// names), and one may be written after the add is approved, so Add Data lists its files only
-    /// with the style turned off, whether or not a style is there.
+    /// Add Data lists the style beside a file with the file's own files, whether or not one is
+    /// there, since one may be written after the add is approved; with the style turned off it
+    /// lists the file's own alone.
     #[test]
-    fn a_style_beside_a_file_leaves_add_datas_files_unlisted() {
+    fn add_datas_files_list_the_style_beside_the_file() {
         use crate::cmd::InputSource;
         let dir = std::env::temp_dir().join(format!("rustgis-style-beside-places-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -13117,10 +13885,11 @@ mod tests {
         let s = Session::new(crate::Project::default());
         let path = file.display().to_string();
         let places = |p: serde_json::Value| super::add_data_inputs(&s.input_context(), &p).unwrap().file_places;
-        // No style yet: still unlisted, as one may be written before the read.
-        assert_eq!(places(json!({"path": path})), None);
+        let with_style = Some(vec![file.clone(), dir.join("sites.qml")]);
+        // No style yet: still listed, as one may be written before the read.
+        assert_eq!(places(json!({"path": path})), with_style);
         std::fs::write(dir.join("sites.qml"), "<qgis/>").unwrap();
-        assert_eq!(places(json!({"path": path})), None);
+        assert_eq!(places(json!({"path": path})), with_style);
         assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
         std::fs::remove_file(dir.join("sites.qml")).unwrap();
         assert_eq!(places(json!({"path": path, "qgisStyle": false})), Some(vec![file.clone()]));
@@ -13140,12 +13909,16 @@ mod tests {
         std::fs::write(&tif, "x").unwrap();
         std::fs::write(dir.join("dem.qml"), "<qgis/>").unwrap();
         // Folders, not files: the entries count, and folders are quicker to make.
-        for i in 0..super::RASTER_FOLDER_LISTED {
+        for i in 0..super::FOLDER_LISTED {
             std::fs::create_dir(dir.join(format!("d{i}"))).unwrap();
         }
         let s = Session::new(crate::Project::default());
         let inputs = super::add_data_inputs(&s.input_context(), &json!({"path": tif})).unwrap();
         assert_eq!(inputs.unlisted, crate::cmd::Unlisted::LargeFolder(dir.clone()));
+        // A Shapefile's parts in such a folder aren't listed either, for the same reason.
+        let shp = dir.join("roads.shp");
+        std::fs::write(&shp, "x").unwrap();
+        assert_eq!(super::read_file_places(&shp), Err(crate::cmd::Unlisted::LargeFolder(dir.clone())));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13308,6 +14081,7 @@ mod tests {
         assert!(s.notices_since(mark).is_empty(), "nothing left out, nothing said");
         let mark = s.notice_mark();
         super::overlays_drawn(&mut s, "a.kmz", (Vec::new(), 0, 2), false);
+        assert_eq!(s.notices_since(mark)[0].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(
             said,

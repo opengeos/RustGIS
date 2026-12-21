@@ -25,12 +25,18 @@ const NAME: &str = "Add Data";
 /// The most datasets of a package an error names.
 const MAX_NAMED: usize = 12;
 
-/// Whether `path` names an ArcGIS package (by its extension, in any case).
-pub(crate) fn is_package(path: &str) -> bool {
+/// Whether `path` is named like an ArcGIS package (by its extension, in any case).
+fn has_package_name(path: &str) -> bool {
     Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| rustgis_data::formats::esri_package(&e.to_ascii_lowercase()).is_some())
+}
+
+/// Whether `path` is an ArcGIS package: named like one (by its extension, in any case), and not a folder holding an
+/// Arc/Info grid (`rain.lpk/`, whose `hdr.adf` isn't named like one), which is a raster whatever its name ends in (#4633).
+pub(crate) fn is_package(path: &str) -> bool {
+    has_package_name(path) && !rustgis_data::raster::aig::is_grid_path(path)
 }
 
 /// A package unpacked, with what it holds and the datasets Add Data opens from it.
@@ -267,7 +273,7 @@ fn resolve(
         // A file the package holds that isn't added with the rest (a text file), by itself. Not a
         // package: its own unpack belongs on Add Data's read thread, not here.
         None => match file_inside(unpacked, want) {
-            Some(item) if is_package(want) => Err(Miss::Nested(unpacked.join(item))),
+            Some(item) if has_package_name(want) => Err(Miss::Nested(unpacked.join(item))),
             Some(item) => Ok((item, want.to_string(), None)),
             None => Err(Miss::Absent),
         },
@@ -413,6 +419,8 @@ fn open(path: &str, packages: &Path, p: &Value) -> Result<Opened, String> {
         }
         template.remove("layer");
         template.remove("layers");
+        // Said ignored once, of the package itself (`"undef"`, #3888), not again of each dataset.
+        template.remove("undef");
     }
     let mut members = Vec::with_capacity(picks.len());
     for (item, name, layer) in picks {
@@ -910,9 +918,12 @@ fn unpack_and_list(path: &str, packages: &Path, p: &Value) -> Result<(Opened, Ve
 
 /// `info.fileLayers` of a package: unpacks it (or finds its folder) and lists its datasets, a
 /// file holding several layers, and a geodatabase holding one, by each of them
-/// (`p30/chile.gdb/roads`). Run by the desktop's `app.run` (Command Search, List Tables), the
-/// unpack and the listings are made ahead, on a read thread ([`list_ahead`]); other callers list
-/// on their own thread.
+/// (`p30/chile.gdb/roads`). Run on the desktop by `app.run` (Command Search, List Tables), the
+/// Assistant or an attached agent, the unpack and the listings are made ahead, on a read thread
+/// ([`list_ahead`]). The layer picker, Repair Data Source, Python, MCP over stdio and the command
+/// line list on their own thread, which isn't the window's. A script's step and a plugin's call
+/// list inside the command running them, on its thread (a desktop plugin's is the window's): a
+/// read is made ahead only for a command run alone, before it starts.
 pub(crate) fn list(s: &mut Session, p: &Value) -> CmdResult {
     let path = super::layer::s_req(p, "path")?;
     let read = match super::reads::take::<ListRead>(s, &list_key(p)) {

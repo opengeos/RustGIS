@@ -82,10 +82,9 @@ impl<'a> RowRef<'a> {
     }
 
     /// Field `field` as a [`Value`], or `None` past the row's last field: borrowed where it is
-    /// kept as one, made for a number kept typed (nothing is allocated). For the expression
-    /// evaluator, which hands field values on as `Cow<Value>` without copying their text, and for
-    /// the memory estimate of a split into layers, which counts text capacity. Everything else
-    /// reads [`RowRef::value`].
+    /// kept as one, made for a number kept typed (nothing is allocated) and for packed text (a
+    /// copy). For the expression evaluator, which hands field values on as `Cow<Value>`.
+    /// Everything else reads [`RowRef::value`].
     #[inline]
     pub(crate) fn stored_value(self, field: usize) -> Option<std::borrow::Cow<'a, Value>> {
         match self.at {
@@ -94,8 +93,17 @@ impl<'a> RowRef<'a> {
         }
     }
 
-    /// What field `field` keeps in this row: a number kept typed takes 8 bytes, a [`Value`] 24
-    /// and its text; 0 past the row's last field. For the estimate of what a layer read whole keeps.
+    /// What a copy of field `field`'s value allocates for its text (0 past the row's last field),
+    /// measured without making one.
+    pub(crate) fn heap_bytes(self, field: usize, block: &impl Fn(usize) -> usize) -> usize {
+        match self.at {
+            At::Row(f) => f.attrs.get(field).map_or(0, |v| crate::columns::CellBytes::heap_bytes(v, block)),
+            At::Part(p, i) => p.cols.get(field).map_or(0, |c| c.heap_bytes_at(i, block)),
+        }
+    }
+
+    /// What field `field` keeps in this row: a value kept typed takes its share of the typed chunk
+    /// (8 bytes for a number), a [`Value`] 24 and its text; 0 past the row's last field. For the estimate of what a layer read whole keeps.
     pub(crate) fn kept_bytes(self, field: usize) -> usize {
         match self.at {
             At::Row(f) => f.attrs.get(field).map_or(0, |v| {
@@ -526,6 +534,19 @@ impl Features {
         t.remove_column(field);
     }
 
+    /// Stores field `field` again as a read column is stored (numbers, packed text or a
+    /// dictionary, #3902) where writes left it as values: call it after writing most of a column
+    /// cell by cell (Calculate Field, Convert Field), which leaves a new field's chunks, and packed
+    /// text written with other text, as values for good. Chunks an Undo step or another copy of the
+    /// rows shares are left as they are, so nothing is copied; the values read the same. One pass
+    /// over the column's chunks, without a look at Cancel (about as long as reading it once).
+    pub fn pack_column(&mut self, field: usize) {
+        if let Some(t) = std::sync::Arc::get_mut(&mut self.table) {
+            t.changing();
+            t.pack_column(field);
+        }
+    }
+
     /// Replaces column `field` with `values`, one per row in order, returning the old column
     /// (Calculate Field): the change a column-shaped edit records. Gives `values` back, and
     /// nothing changes, when there isn't one per row or there is no field `field`.
@@ -603,6 +624,12 @@ impl Features {
         self.max_id = None;
         let (t, mut copy) = self.table_for_append();
         t.extend(rows, &mut copy);
+    }
+
+    /// What appending a read batch decodes while it is still held: the encoded columns of an
+    /// unfinished last part.
+    pub(crate) fn encoded_tail_bytes(&self) -> usize {
+        self.table.encoded_tail_bytes()
     }
 
     /// Appends rows to a fresh reader-owned table, propagating allocation failures, typing numbers
@@ -812,6 +839,83 @@ mod tests {
         assert_eq!(edited.set_value(n - 1, 2, Value::Null), Some(Value::Int(-(n as i64 - 1))));
         assert_eq!(edited.value(3, 0), ValueRef::Text("three"));
         assert_eq!(edited.value(n - 1, 2), ValueRef::Null);
+        assert!(typed(&before));
+        assert_eq!(before.rows().map(RowRef::to_feature).collect::<Vec<_>>(), (0..n).map(row).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn packed_text_round_trips_through_a_saved_project_and_undo() {
+        let n = crate::columns::PART * 2 + 70;
+        let text = |i: usize| match i % 6 {
+            0 => Value::Null,
+            1 => Value::Text(String::new()),
+            _ => Value::Text(format!("{i} rue de l’Église, 札幌")),
+        };
+        let row = |i: usize| Feature::new(i as u64 + 1, None, vec![text(i)]);
+        let features = Features::from((0..n).map(row).collect::<Vec<_>>());
+        let packed = |f: &Features| f.table.parts().iter().all(|p| p.cols.iter().all(|c| c.is_typed()));
+        assert!(packed(&features));
+        let back: Features = serde_json::from_str(&serde_json::to_string(&features).unwrap()).unwrap();
+        assert_eq!(back, features);
+        assert!(packed(&back), "an opened project keeps its text packed");
+        assert_eq!((back.value(6, 0), back.value(7, 0)), (ValueRef::Null, ValueRef::Text("")));
+        assert_eq!(back.value(8, 0), ValueRef::Text("8 rue de l’Église, 札幌"));
+
+        // What an Undo step holds is the layer before the edit, unchanged by it.
+        let before = features.clone();
+        let mut edited = features;
+        assert_eq!(edited.set_value(3, 0, Value::Int(3)), Some(text(3)));
+        assert_eq!(edited.set_value(n - 1, 0, Value::Null), Some(text(n - 1)));
+        assert_eq!(edited.set_value(n - 2, 0, Value::Text("new".into())), Some(text(n - 2)));
+        assert_eq!(
+            (edited.value(3, 0), edited.value(n - 1, 0), edited.value(n - 2, 0)),
+            (ValueRef::Int(3), ValueRef::Null, ValueRef::Text("new"))
+        );
+        assert!(packed(&before));
+        assert_eq!(before.rows().map(RowRef::to_feature).collect::<Vec<_>>(), (0..n).map(row).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn yes_no_and_dates_round_trip_through_a_saved_project_and_undo() {
+        let n = crate::columns::PART * 2 + 70;
+        let day = |i: usize| crate::Date::from_days(i as i64 * 5 - 3_000).unwrap();
+        let at = |i: usize| {
+            let micros = 1_600_000_000_000_000 + i as i64 * 1_000_001;
+            match i % 3 {
+                0 => crate::DateTime::local(micros),
+                1 => crate::DateTime::with_offset(micros, 0),
+                _ => crate::DateTime::with_offset(micros, -570),
+            }
+            .unwrap()
+        };
+        let row = |i: usize| {
+            let null = i.is_multiple_of(9);
+            let or_null = |v: Value| if null { Value::Null } else { v };
+            Feature::new(
+                i as u64 + 1,
+                None,
+                vec![or_null(Value::Bool(i.is_multiple_of(2))), or_null(Value::Date(day(i))), or_null(Value::DateTime(at(i)))],
+            )
+        };
+        let features = Features::from((0..n).map(row).collect::<Vec<_>>());
+        let typed = |f: &Features| f.table.parts().iter().all(|p| p.cols.iter().all(|c| c.is_typed()));
+        assert!(typed(&features));
+        let back: Features = serde_json::from_str(&serde_json::to_string(&features).unwrap()).unwrap();
+        assert_eq!(back, features);
+        assert!(typed(&back), "an opened project keeps them typed");
+        assert_eq!((back.value(9, 0), back.value(10, 0)), (ValueRef::Null, ValueRef::Bool(true)));
+        assert_eq!((back.value(10, 1), back.value(11, 2)), (ValueRef::Date(day(10)), ValueRef::DateTime(at(11))));
+
+        // What an Undo step holds is the layer before the edit, unchanged by it.
+        let before = features.clone();
+        let mut edited = features;
+        assert_eq!(edited.set_value(1, 0, Value::Null), Some(Value::Bool(false)));
+        assert_eq!(edited.set_value(2, 1, Value::Date(day(0))), Some(Value::Date(day(2))));
+        assert_eq!(edited.set_value(n - 1, 2, Value::Text("later".into())), Some(Value::DateTime(at(n - 1))));
+        assert_eq!(
+            (edited.value(1, 0), edited.value(2, 1), edited.value(n - 1, 2)),
+            (ValueRef::Null, ValueRef::Date(day(0)), ValueRef::Text("later"))
+        );
         assert!(typed(&before));
         assert_eq!(before.rows().map(RowRef::to_feature).collect::<Vec<_>>(), (0..n).map(row).collect::<Vec<_>>());
     }
@@ -1140,5 +1244,38 @@ mod tests {
         assert!(fired);
         assert_eq!(dst.features.len(), 3);
         assert_eq!(shared.len(), 4);
+    }
+
+    #[test]
+    fn packing_a_written_column_types_it_again_and_copies_no_shared_chunk() {
+        let n = crate::columns::PART * 2;
+        let text = |c: char, i: usize| Value::Text(format!("{c}{i:06}"));
+        let mut f = Features::from((0..n).map(|i| Feature::new(i as u64 + 1, None, vec![text('a', i)])).collect::<Vec<_>>());
+        f.try_add_columns(1, Value::Null, || Ok::<(), ()>(())).unwrap();
+        let snapshot = f.clone();
+        // Other text over the first part's packed text, and numbers into the new field's first part.
+        for r in 0..crate::columns::PART {
+            f.set_value(r, 0, text('b', r));
+            f.set_value(r, 1, Value::Float(r as f64 / 2.0));
+        }
+        let col = |f: &Features, part: usize, field: usize| f.table.parts()[part].cols[field].clone();
+        assert!(!col(&f, 0, 0).is_encoded() && !col(&f, 0, 1).is_encoded());
+        let held = f.held_bytes();
+        f.pack_column(0);
+        f.pack_column(1);
+        assert!(col(&f, 0, 0).is_typed() && col(&f, 0, 1).is_typed());
+        assert!(f.held_bytes() < held);
+        // The second part, which the snapshot shares, is left as it is: shared, not copied.
+        for field in 0..2 {
+            assert!(std::sync::Arc::ptr_eq(&col(&f, 1, field), &col(&snapshot, 1, field)));
+        }
+        assert!(col(&f, 1, 0).is_typed() && !col(&f, 1, 1).is_encoded());
+        for r in [0, crate::columns::PART - 1, crate::columns::PART, n - 1] {
+            let (want, number) =
+                if r < crate::columns::PART { (text('b', r), Value::Float(r as f64 / 2.0)) } else { (text('a', r), Value::Null) };
+            assert_eq!(f.value(r, 0).to_value(), want);
+            assert_eq!(f.value(r, 1).to_value(), number);
+            assert_eq!(snapshot.value(r, 0).to_value(), text('a', r));
+        }
     }
 }

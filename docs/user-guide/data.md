@@ -26,8 +26,9 @@ Formats](data-formats.md).
 | DuckDB databases (`.duckdb`, `.ddb`) and SQL queries | Yes (desktop, when DuckDB is installed) | No |
 | GeoTIFF and cloud-optimised GeoTIFF (`.tif`, `.tiff`) | Yes | Yes |
 | ASCII grid (`.asc`, with an optional `.prj`) | Yes | No |
-| GRIB editions 1 and 2, simple packing and GRIB2's complex packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
+| GRIB editions 1 and 2, simple packing, GRIB2's complex packing and its CCSDS packing on latitude/longitude grids (`.grb`, `.grib`, `.grb2`, `.grib2`) | Yes | No |
 | SRTM height tiles (`.hgt`) and DTED (`.dt0`–`.dt2`) | Yes | No |
+| Arc/Info binary grids (a folder with `hdr.adf`; integer cells, by path) | Yes (desktop, command line and Python) | No |
 | GrADS gridded binary (a `.ctl` descriptor and the data file it names) | Yes (by path on the desktop, command line and Python; by address) | By address (the same download path; not yet tried in a browser) |
 | Unreferenced TIFF and PNG scans; JPEG with `"as": "scan"` | Yes | GeoTIFF after georeferencing |
 | PDF pages: GeoPDFs placed by their coordinates, other pages as scans; a page with PDF layers as a group of them | Yes (desktop, command line and Python) | GeoTIFF after georeferencing |
@@ -1952,8 +1953,10 @@ to be coarser than the file's original full-resolution cells to stay within the 
 including when an overview or every few pixels of the image were read. A GeoTIFF with no coordinate system whose
 coordinates fit in degrees is read as WGS 84 with a notice, as is one whose own projection can't be read
 (the notice says why); metres of a system that can't be read are refused. A GeoTIFF with a georeference but no
-coordinate system, or only a local one (`LOCAL_CS`, as an old scan georeferenced in a site grid has), is refused
-with what is wrong and the two ways out: give `"crs"` to `layer.addData` (or `layer.addDataBytes`), such as
+coordinate system, or only a local one in a unit other than metres (`LOCAL_CS`), is refused with what is wrong
+and the two ways out (a local one in metres, or naming no unit, as an old scan georeferenced in a site grid
+has, is read as a local engineering drawing in a map of its own: see
+[Coordinate systems](coordinates.md#local-engineering-drawings)): give `"crs"` to `layer.addData` (or `layer.addDataBytes`), such as
 `"crs": "EPSG:31255"`, and it is read in that system, with a notice, and kept with the layer when the project
 reopens (a RustGIS older than this refuses such a project by name); or open it with `"as": "scan"` and place it
 with **Georeference**. A `"crs"` given for a GeoTIFF that names its own usable system is set aside for the
@@ -2409,6 +2412,26 @@ as set, as their grids are worked out once over the whole raster. `"none"` or `n
 lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
 and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
 sets it needs `shaded-relief-z-scaling`. The Shaded Relief panel has no row for it yet.
+
+**Tones**, on a grey Shaded Relief layer (`raster.symbology` `"tones": {"shadow", "flat", "highlight"}`),
+choose the three greys of the relief as colors: the **flat** tone is flat ground (default white), the
+**shadow** tone is a slope turned from the sun (default the flat tone at a quarter of its light) and the
+**highlight** tone is the sun's brightest light (default white). In the open, flat ground draws the flat tone at any
+sun altitude, as the light on it is taken from the full sky; flat ground in a cast shadow, under a
+texture or with flat-area detail (`flats`) is drawn off it, as those move its light. The tones are mixed in linear light and
+given back as sRGB, so a black shadow and a white flat tone meet in the middle at the grey a camera would
+record. Rock is blended into the toned color by its share, after the light, so a slope that is fully rock is the rock color whatever its shading (on a ramp, rock is tinted before the light), and haze and the layer's brightness, contrast
+and gamma apply after, as they do to a grey relief. Tones make the relief grey, so they are refused beside
+a `"ramp"`, a `"sunColor"` or a `"shadowColor"`, which color it too, naming the one to clear: give
+`"tones": null` (or `false`) to go back to a ramp. A ramp or a light color given alone leaves the tones in place and
+is refused as well, so give `"tones": null` with it for it to take over; `layer.ramp`, a color scheme, takes the tones off
+itself, and so does another Symbology type. To put tones back on a relief with a light color, set `"sunColor": null` and
+`"shadowColor": null` in the same request. A color is an opaque `#RRGGBB`, black included; a
+color left out or `null` is its default, and a new object replaces the whole. Left out, the layer's tones
+are kept. A relief preset keeps them, and applied to a layer with a color ramp, which a preset leaves as
+it is, the tones are left out and that is said (`dropped.relief-color`). A file that sets tones beside a ramp or a light color is
+repaired as it opens (the tones are taken off, said as `changed.repaired`). A color ramp or a light color given with `"tones": null` to a toned relief takes the tones off, `layer.ramp` and another Symbology type do so without it, and tones given to a relief with a ramp take the ramp off; each is said as `dropped.relief-color`. A project that sets tones needs
+`shaded-relief-tones`. The Shaded Relief panel has no buttons for them yet.
 
 With **Resampling** set to bilinear, a Shaded Relief layer's light (its hillshade, cast shadows,
 sky visibility and fill light) and its rock tint are blended between the cells' centres, as its

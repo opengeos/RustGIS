@@ -1268,9 +1268,12 @@ Turn labels on per layer (Labeling › Labels › **Label**), then:
   name can't follow its line (too bent for its wider letters, or outside its polygon), it is set
   at the class's spacing, as without `stretch`; with none set, spacing is as before
   (`labels.style={"layer": "Serras", "italic": true, "stretch": 0.7}`).
-- **Lock** keeps the labelled features fixed while you pan and zoom; **Pause** stops drawing
-  labels for faster navigation; **View Unplaced** draws the labels that didn't fit in red. They
-  apply to the whole map, so they are on the ribbon (Labeling › Map Labeling), not in the pane.
+- **Lock** keeps the labelled features fixed while you pan and zoom (on a flat Web Mercator map
+  not tilted, tile layers' own labels, such as a vector basemap's place names, are hidden from its
+  next redraw while it holds; a change of projection places the labels afresh); **Pause** stops
+  drawing labels for faster navigation; **View Unplaced** draws the labels that didn't fit in red.
+  They apply to the whole map, so they are on the ribbon (Labeling › Map Labeling), not in the
+  pane.
 - **Convert** (Labeling › Map Labeling, or Layers › right-click › **Convert To Annotation**) turns a
   layer's labels into an annotation layer: one point per label, carrying its
   text in a `TEXT` field, which you can then edit, move or delete like any other features.
@@ -1439,7 +1442,10 @@ the Layers pane, it changes what that pane shows, not the layer, so it isn't a s
 
 ## Layer effects
 
-On the **Style** tab, **Masking** shows a layer only inside another layer's polygons;
+On the **Style** tab, **Masking** shows a layer only inside another layer's polygons (a tile
+layer, such as a WMS map, takes one from **Masking** in its menu in the Layers pane, or
+`map.setTiles` with `"mask"`, and is added already masked with `"mask"` in `map.addTiles`, or in
+`service.add` for a layer added as map tiles, such as a WMS or WMTS layer);
 **Display Filters** show different features at different scales (a SQL condition per scale
 range); **Aggregation** draws points as hexagon or square bins coloured by count (the darkest for the most points a bin on the map holds),
 as a heat map, or near points as clusters.
