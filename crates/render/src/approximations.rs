@@ -1190,17 +1190,18 @@ pub(crate) fn elevation_failed_text(layer: &str, n: usize, reason: &str) -> Stri
     )
 }
 
-/// Notes what a tile layer's elevation tiles in view that drew nothing leave flat (`gaps`), each
-/// kind once a layer ([`ELEVATION_TILES`]): those the server has no data for as a plain notice,
-/// those that couldn't be read as a [`LossCode::DroppedReliefTiles`] loss.
-pub(crate) fn elevation_gaps(layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
+/// Notes what the elevation tiles in view that drew nothing of the map's tile layer `index`,
+/// named `layer`, leave flat (`gaps`), each kind once a layer ([`ELEVATION_TILES`]; two layers
+/// of one name each): those the server has no data for as a plain notice, those that couldn't be
+/// read as a [`LossCode::DroppedReliefTiles`] loss.
+pub(crate) fn elevation_gaps(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
     if gaps.no_data > 0 {
-        note(format!("{ELEVATION_TILES}no data\0{layer}"), elevation_no_data_text(layer, gaps.no_data));
+        note(format!("{ELEVATION_TILES}no data\0{index}\0{layer}"), elevation_no_data_text(layer, gaps.no_data));
     }
     if gaps.failed > 0 {
         let reason = gaps.reason.as_deref().unwrap_or("unknown");
         note_loss(
-            format!("{ELEVATION_TILES}failed\0{layer}"),
+            format!("{ELEVATION_TILES}failed\0{index}\0{layer}"),
             LossCode::DroppedReliefTiles,
             elevation_failed_text(layer, gaps.failed, reason),
         );
@@ -1211,16 +1212,17 @@ pub(crate) fn elevation_gaps(layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
 /// ([`elevation_gaps`]).
 const ELEVATION_TILES: &str = "\0elevation tiles\0";
 
-/// Whether this thread keeps a notice of a tile layer's elevation tiles that drew nothing already.
-pub(crate) fn elevation_gaps_kept() -> bool {
-    SAID.with_borrow(|s| s.iter().any(|(key, _)| key.starts_with(ELEVATION_TILES)))
+/// The kinds of the notices of tile layers' elevation tiles that drew nothing this thread keeps
+/// already.
+pub(crate) fn elevation_gaps_kept() -> Vec<String> {
+    SAID.with_borrow(|s| s.iter().filter(|(key, _)| key.starts_with(ELEVATION_TILES)).map(|(key, _)| key.clone()).collect())
 }
 
-/// Forgets the notices of tile layers' elevation tiles that drew nothing, for a frame drawn again
-/// until its tiles have come: its last pass says the counts it drew, not its first, which had
-/// tiles still on their way.
-pub(crate) fn forget_elevation_gaps() {
-    SAID.with_borrow_mut(|s| s.retain(|(key, _)| !key.starts_with(ELEVATION_TILES)));
+/// Forgets the notices of tile layers' elevation tiles that drew nothing but those of the kinds
+/// `kept` (said before), for a frame drawn again until its tiles have come: its last pass says
+/// the counts it drew, not its first, which had tiles still on their way.
+pub(crate) fn forget_elevation_gaps_but(kept: &[String]) {
+    SAID.with_borrow_mut(|s| s.retain(|(key, _)| !key.starts_with(ELEVATION_TILES) || kept.contains(key)));
 }
 
 /// Notes [`ground_without_height_text`].

@@ -65,8 +65,8 @@ pub struct Drawn {
 pub struct ElevationGaps {
     /// Tiles the server answered it hasn't (HTTP 404 or 410).
     pub no_data: usize,
-    /// Tiles that couldn't be read: a server error, a timeout, a refused address, a tile that
-    /// isn't a picture of heights.
+    /// Tiles that couldn't be read: a server error, a timeout, a tile that isn't a picture of
+    /// heights. A tile whose address is refused stays the drawing's error, as for any source.
     pub failed: usize,
     /// Why the first of those that failed couldn't be read.
     pub reason: Option<String>,
@@ -941,7 +941,7 @@ fn tiles_in_with(
     let mut outcome = crate::status::FetchOutcome::default();
     // An elevation source's tiles in view the server hasn't, and those that failed, each once: a
     // view of the whole world places a tile again a world over.
-    let (mut no_data_ids, mut failed_ids) = (Vec::new(), Vec::new());
+    let (mut no_data_ids, mut failed_ids, mut unread) = (Vec::new(), Vec::new(), None);
     let once = |ids: &mut Vec<TileId>, id: TileId| {
         if heights && !ids.contains(&id) {
             ids.push(id);
@@ -1003,7 +1003,6 @@ fn tiles_in_with(
                     }
                     add_failure(&mut failures, TileFailure { count: 1, reason: e.clone() });
                     first_error.get_or_insert(e);
-                    once(&mut failed_ids, p.id);
                 }
                 continue;
             }
@@ -1038,13 +1037,19 @@ fn tiles_in_with(
                 retry |= visible;
                 mesh_gaps |= visible;
                 if !cache::routine_tile_failure(&e) {
-                    omitted += 1;
                     if let Some(src_id) = in_status {
                         outcome.record_tile(src_id, p.id, crate::status::TileState::Failed, Some(&e));
                     }
                     add_failure(&mut failures, TileFailure { count: 1, reason: e.clone() });
-                    first_error.get_or_insert(e);
-                    once(&mut failed_ids, p.id);
+                    // An elevation tile that couldn't be read is counted as one ([`ElevationGaps`]);
+                    // a refused address stays the drawing's error, as for any source.
+                    if heights {
+                        once(&mut failed_ids, p.id);
+                        unread.get_or_insert(e);
+                    } else {
+                        omitted += 1;
+                        first_error.get_or_insert(e);
+                    }
                 } else if e == cache::DROPPED && visible {
                     if let Some(src_id) = in_status {
                         outcome.record_tile(src_id, p.id, crate::status::TileState::Pending, None);
@@ -1072,10 +1077,7 @@ fn tiles_in_with(
     }
     // Stand-ins first, so the real tiles draw over their edges.
     stand_ins.extend(exact);
-    let mut elevation = ElevationGaps::default();
-    if heights {
-        elevation = ElevationGaps { no_data: no_data_ids.len(), failed: failed_ids.len(), reason: first_error.take() };
-    }
+    let elevation = ElevationGaps { no_data: no_data_ids.len(), failed: failed_ids.len(), reason: unread };
     if let Some(reason) = first_error {
         add_error(error, format!("{omitted} tiles left out: {reason}"));
     }

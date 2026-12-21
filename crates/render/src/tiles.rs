@@ -37,9 +37,10 @@ pub(crate) struct TileOutput {
     pub partial: Vec<(u32, String)>,
     /// Raster layers read in place whose tiles are still on their way, by id.
     pub pending_in_place: Vec<u32>,
-    /// Tile layers whose elevation tiles in view drew nothing (hillshade, color relief), by
-    /// name: said as approximations ([`crate::approximations::elevation_gaps`]), not errors.
-    pub elevation: Vec<(String, rustgis_tiles::ElevationGaps)>,
+    /// Tile layers whose elevation tiles in view drew nothing (hillshade, color relief), by map
+    /// tile index and name: said as approximations ([`crate::approximations::elevation_gaps`]),
+    /// not errors.
+    pub elevation: Vec<(usize, String, rustgis_tiles::ElevationGaps)>,
 }
 
 impl TileOutput {
@@ -612,7 +613,7 @@ fn collect(d: rustgis_tiles::Drawn, index: usize, t: &TileLayer, out: &mut TileO
         out.absent.extend(e.split("; ").map(|e| format!("{name}: {e}")));
     }
     if !d.elevation.is_empty() {
-        out.elevation.push((name.clone(), d.elevation));
+        out.elevation.push((index, name.clone(), d.elevation));
     }
     // The layer's opacity fades its text and icons as it fades the rest of what it draws (#1358).
     let _layer = crate::approximations::NamedLayer::new(name);

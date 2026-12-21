@@ -398,9 +398,7 @@ fn write(
             pending += u32::from(d.pending);
             // The drawing leaves out a tile that failed without saying so: the cache does.
             let missing = failed_tiles(&g.tiles, &frame, bw, bh, fetched);
-            // An elevation source's tiles that couldn't be read are counted apart from its error.
-            let elevation_error = d.elevation.reason.as_ref().map(|r| format!("{} tiles left out: {r}", d.elevation.failed));
-            if d.error.is_some() || elevation_error.is_some() || !missing.is_empty() {
+            if d.error.is_some() || !missing.is_empty() {
                 failed += 1;
             }
             // A tile on the edge of two blocks is in both: counted once.
@@ -411,7 +409,7 @@ fn write(
                 }
                 missing_errors.push(e);
             }
-            for e in d.error.into_iter().chain(elevation_error).chain(missing_errors) {
+            for e in d.error.into_iter().chain(missing_errors) {
                 if !errors.contains(&e) {
                     errors.push(e);
                 }

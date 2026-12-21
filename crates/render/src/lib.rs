@@ -6342,7 +6342,7 @@ fn render_frame_attempt(
     let complete = |t: &tiles::TileOutput| {
         !t.pending
             && t.errors.is_empty()
-            && t.elevation.iter().all(|(_, gaps)| gaps.failed == 0)
+            && t.elevation.iter().all(|(_, _, gaps)| gaps.failed == 0)
             && t.partial.is_empty()
             && t.pending_in_place.is_empty()
             && rustgis_tiles::lacking().is_none()
@@ -10807,8 +10807,8 @@ fn render_frame_attempt(
         }
     }
     // Elevation tiles in view that drew nothing leave a hillshade or color relief flat (#3282).
-    for (name, gaps) in &tile_out.elevation {
-        approximations::elevation_gaps(name, gaps);
+    for (index, name, gaps) in &tile_out.elevation {
+        approximations::elevation_gaps(*index, name, gaps);
     }
     // A frame can reuse its basemap after the previous frame's notices have been read.
     for (index, text) in tile_out.repairs {
@@ -14426,7 +14426,7 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
     // Elevation tiles that couldn't be read are the last pass's to count (a tile on its way in an
     // earlier one may fail too), unless a frame before this one said them already.
     let terrain_tiles_said = approximations::terrain_tiles_kept();
-    // So are a tile layer's elevation tiles that drew nothing.
+    // So are a tile layer's elevation tiles that drew nothing; those said before this frame stay.
     let elevation_gaps_said = approximations::elevation_gaps_kept();
     let mut r = render_cpu(map, view, true, record, failed_source, env)?;
     if NO_TILE_WAIT.with(std::cell::Cell::get) {
@@ -14456,9 +14456,7 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
         if !terrain_tiles_said {
             approximations::forget_terrain_tiles();
         }
-        if !elevation_gaps_said {
-            approximations::forget_elevation_gaps();
-        }
+        approximations::forget_elevation_gaps_but(&elevation_gaps_said);
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
     Some(r)

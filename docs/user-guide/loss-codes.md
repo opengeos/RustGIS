@@ -651,7 +651,7 @@ with details of their own (a route is read as a line, without its points' names 
 
 ### `dropped.relief-tiles` { #dropped.relief-tiles }
 
-Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout, a refused address or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.
+Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.
 
 **Where you see it:** the map view, an export or a layout map frame with a hillshade or color-relief layer (a tile layer whose style has a `raster-dem` source), when an elevation tile in view fails. A tile the server has no data for (HTTP 404 or 410), as is common over the sea, isn't this loss: the notice for those says how many tiles had no data. The notice gives how many tiles failed and why the first did.
 
