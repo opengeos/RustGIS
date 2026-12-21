@@ -11,7 +11,9 @@ struct Place {
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
-    @location(0) color: vec4<f32>,
+    // Screen-linear, as egui draws a mesh (clip w = 1): a wall's foot-to-top shading comes out
+    // as the CPU-placed mesh's.
+    @location(0) @interpolate(linear) color: vec4<f32>,
 };
 
 @vertex

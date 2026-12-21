@@ -2178,12 +2178,14 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if globe_view {
         app.map.drape.paint_space(ui.ctx(), &painter, rect, app.session.map(), ppp);
     } else if tilt_draped || fade.is_some() {
+        // Only with the map on the GPU: switched to the CPU (or taken off after running out of
+        // memory), the placer and its buffers are let go and the CPU places the kept mesh.
         #[cfg(not(target_arch = "wasm32"))]
-        app.map.tilt_drape.set_gpu(app.map.render_state.as_ref());
+        app.map.tilt_drape.set_gpu(app.map.render_state.as_ref().filter(|_| app.map.gpu_enabled));
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
         // The 3D layers placed from the last view's mesh while the next is built: marked in the
         // top-right corner, below the navigation buttons where there are some.
-        if app.map.tilt_drape.standing_in() {
+        if app.map.tilt_drape.standing_in() && !app.map.hide_overlays {
             let down = if app.chrome.is_none() { NAVIGATION_BOTTOM + 15.0 } else { 28.0 };
             let at = pos2(rect.max.x - 28.0, (rect.min.y + down).min(rect.max.y - 40.0));
             crate::layoutview::busy_mark(ui, at, tl!("3D layers still being drawn"));
