@@ -51,7 +51,7 @@ impl LidarSource {
 
     /// Keeps the file count separate from its retained display sample.
     fn from_read(cloud: crate::lidar::Cloud) -> Result<LidarSource> {
-        let crate::lidar::Cloud { ds, report, count, places, stated: _, brightest: _ } = cloud;
+        let crate::lidar::Cloud { ds, report, count, places, .. } = cloud;
         let crs = ds.coord_crs();
         let Dataset { name, geometry_type, fields, features, .. } = ds;
         // The extent in longitude/latitude, from the places that have one there.
