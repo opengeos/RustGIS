@@ -196,10 +196,88 @@ fn hostile_bounds_draw_their_boxes_without_their_numbers() {
     }
     let scale = colorbar_scale(&map.layers[0]).unwrap();
     let ColorScale::Classes { edges, colors } = &scale else { panic!() };
-    assert_eq!(colors.len(), 4, "a class without a symbol isn't drawn, as on the map");
-    assert_eq!(edges, &vec![vec![], vec![], vec![1e20], vec![], vec![0.5]]);
-    assert_eq!(colorbar_written(&scale, 5, None, true), vec!["100000000000,0B".to_string(), "0,50".to_string()]);
+    // A class without a symbol of its own is drawn, as on the map, in the first class's.
+    assert_eq!(colors, &vec![FILLS[0], FILLS[1], FILLS[2], FILLS[3], FILLS[0]]);
+    assert_eq!(edges, &vec![vec![], vec![], vec![1e20], vec![], vec![0.5], vec![5.0]]);
+    let written = colorbar_written(&scale, 5, None, true);
+    assert_eq!(written, ["100000000000,0B", "0,50", "5"].map(String::from).to_vec());
     let _ = colorbar_page(&map, Orientation::Vertical, true, "");
+}
+
+/// The colours of the layer's own stack of `g` drawn under every class, from `fills` (a
+/// polygon's) or `strokes` (a line's).
+fn stacked(g: GeometryType, fills: Vec<rustgis_map::fills::FillLayer>, strokes: Vec<rustgis_map::symbology::LineStroke>) -> Vec<Rgba> {
+    let mut map = graduated(g);
+    (map.layers[0].fill_layers, map.layers[0].line_strokes) = (fills, strokes);
+    let ColorScale::Classes { colors, .. } = colorbar_scale(&map.layers[0]).unwrap() else { panic!() };
+    colors
+}
+
+/// A layer's stack with a fill or stroke that follows the class shows the class's colour, though
+/// a layer of a fixed colour (a black hatch, a casing) lies over it; one of fixed colours only
+/// shows them for every class, as the map draws it.
+#[test]
+fn a_layer_stack_that_follows_the_class_shows_the_class_colours() {
+    use rustgis_map::fills::{FillLayer, FillPattern};
+    use rustgis_map::symbology::LineStroke;
+    let black = Rgba::rgb(0, 0, 0);
+    let hatch =
+        FillLayer { color: Some(black), pattern: FillPattern::Hatch { angle: 45.0, spacing: 6.0, width: 1.0, offset: 0.0 }, level: None };
+    let solid = FillLayer { color: None, ..Default::default() };
+    assert_eq!(stacked(GeometryType::Polygon, vec![solid, hatch], Vec::new()), FILLS.to_vec());
+    let grey = FillLayer { color: Some(Rgba::rgb(9, 9, 9)), ..Default::default() };
+    assert_eq!(stacked(GeometryType::Polygon, vec![grey, hatch], Vec::new()), vec![Rgba::rgb(9, 9, 9); 5]);
+    let core = LineStroke { color: None, ..Default::default() };
+    let over = LineStroke { color: Some(black), ..Default::default() };
+    assert_eq!(stacked(GeometryType::Polyline, Vec::new(), vec![core, over]), STROKES.to_vec());
+    assert_eq!(stacked(GeometryType::Polyline, Vec::new(), vec![over]), vec![black; 5]);
+}
+
+/// A class's own fills show their topmost solid one, in the order they are drawn: by level when
+/// the layer draws in levels.
+#[test]
+fn a_class_stack_shows_its_topmost_solid_fill_as_drawn() {
+    use rustgis_map::fills::{FillLayer, FillPattern};
+    let (a, b) = (Rgba::rgb(1, 2, 3), Rgba::rgb(4, 5, 6));
+    let hatch = FillLayer {
+        color: Some(Rgba::rgb(0, 0, 0)),
+        pattern: FillPattern::Hatch { angle: 0.0, spacing: 4.0, width: 1.0, offset: 0.0 },
+        level: None,
+    };
+    let mut map = graduated(GeometryType::Polygon);
+    if let Renderer::Graduated { class_fills, .. } = renderer(&mut map) {
+        class_fills.insert(0, vec![FillLayer { color: Some(a), ..Default::default() }, hatch]);
+        class_fills.insert(
+            1,
+            vec![
+                FillLayer { color: Some(a), level: Some(1), ..Default::default() },
+                FillLayer { color: Some(b), level: Some(0), ..Default::default() },
+            ],
+        );
+    }
+    let first_two = |map: &Map| match colorbar_scale(&map.layers[0]) {
+        Some(ColorScale::Classes { colors, .. }) => (colors[0], colors[1]),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(first_two(&map), (a, b));
+    map.layers[0].stroke_levels = true;
+    assert_eq!(first_two(&map), (a, a), "level 1 is drawn over level 0");
+}
+
+/// Points drawn as bins or a heat map show no class colours on the page: refused.
+#[test]
+fn a_graduated_layer_drawn_as_bins_or_a_heat_map_is_refused() {
+    let mut map = graduated(GeometryType::Point);
+    assert!(rustgis_map::layout::colorbar_shows(&map.layers[0]));
+    map.layers[0].aggregation = Some(rustgis_map::effects::Aggregation::bins(true, 24.0));
+    assert!(!rustgis_map::layout::colorbar_shows(&map.layers[0]));
+    assert_eq!(
+        colorbar_refusal(&map.layers[0]).as_deref(),
+        Some(
+            "'classes' is drawn as bins or a heat map: a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors"
+        )
+    );
+    assert!(rustgis_map::layout::colorbar_layer(&map, Some("classes")).is_none());
 }
 
 /// A raster's colorbar is drawn from its colour scale exactly as before.

@@ -5,7 +5,7 @@ use crate::RustGisApp;
 use crate::widgets::Dragged;
 use egui::Ui;
 use rustgis_engine::map::layout::{
-    Element, ElementKind, Layout, MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS, Orientation, TickSide, colorbar_refusal,
+    Element, ElementKind, Layout, MAX_COLORBAR_DECIMALS, MAX_COLORBAR_TICKS, Orientation, TickSide, colorbar_shows,
 };
 use serde_json::{Value, json};
 
@@ -38,7 +38,7 @@ pub(super) fn colorbar_rows(
             .maps
             .iter()
             .find(|m| m.name.eq_ignore_ascii_case(map))
-            .map(|m| m.layers.iter().filter(|l| colorbar_refusal(l).is_none()).map(|l| l.name.clone()).collect())
+            .map(|m| m.layers.iter().filter(|l| colorbar_shows(l)).map(|l| l.name.clone()).collect())
             .unwrap_or_default(),
         _ => Vec::new(),
     };

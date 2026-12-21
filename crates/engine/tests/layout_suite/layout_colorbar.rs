@@ -214,4 +214,12 @@ fn a_colorbar_of_classes_switched_off_says_which_it_leaves_out() {
     let mark = s.notice_mark();
     update(&mut s, id, json!({"ticks": 3})).unwrap();
     assert_eq!(left_out(&s, mark), Vec::<String>::new());
+    // Every class off: an empty placeholder, said.
+    let countries = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    let rustgis_engine::map::Renderer::Graduated { off, .. } = &mut countries.renderer else { panic!("graduated") };
+    off.extend(0..5);
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    let all = "the colorbar draws an empty placeholder: every class of 'Countries' is switched off";
+    assert_eq!(left_out(&s, mark), vec![all.to_string()]);
 }

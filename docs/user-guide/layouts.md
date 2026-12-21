@@ -974,7 +974,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 - **Colorbar**: the colour scale of a raster layer in the frame's map, as the map draws it (its
   stretch, colour ramp and enhancement): a gradient bar for a stretch or a tinted hillshade,
   steps labelled at their breaks for Classify, and a block per value for Unique Values and colour
-  tables. Its properties pick the **Layer** (unless one is picked, the top visible raster with a
+  tables. A vector layer drawn by **Graduated Colors**, when picked, shows a box per class, all
+  as wide, in its colours as the map draws them (a polygon's or a point's fill, a line's stroke,
+  a class's own fills or strokes first), its breaks at the boxes' edges with the layout's
+  decimal mark, and no number at an open first or last class ("up to", "more than"). Classes
+  switched off are left out, and adding or picking the layer says which (an edge where one was
+  left out shows both its neighbours' bounds); with every class off it draws an empty
+  placeholder and says so. Any other vector layer, and points drawn as bins or a heat map, is
+  refused, with the renderers a colorbar can show. Its properties pick the **Layer** (the
+  map's rasters and Graduated Colors layers; unless one is picked, the top visible raster with a
   colour scale, not drawn by classes: a legend lists a land cover's classes, and a colorbar
   added over a map with only such rasters draws an empty placeholder and says so), the
   **Title** (the units, such as `Elevation (m)`; the layer's name to start with; a title wider than the colorbar
@@ -993,6 +1001,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   renamed or removed (it is kept by name, like a table or chart frame's layer) until another is
   picked. From a command:
   `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3,"textSize":12,"decimals":1}`.
+  For a Graduated Colors layer: `layout.addElement={"kind":"colorbar","layer":"Countries","title":"Population"}`.
 - **Shapes**: **Rectangle**, **Circle**, **Ellipse** and **Line** add a shape in the middle of
   the page, to frame, highlight or divide parts of it. The Line menu starts a horizontal, vertical
   or diagonal line; turn it to any angle with its rotation handle or properties.
