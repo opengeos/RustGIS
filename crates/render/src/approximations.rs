@@ -1174,6 +1174,55 @@ pub(crate) fn forget_terrain_tiles() {
     SAID.with_borrow_mut(|s| s.retain(|(key, _)| key != TERRAIN_TILES));
 }
 
+/// What to say of `n` elevation tiles of tile layer `layer` that the server has no data for
+/// (HTTP 404 or 410): routine over the sea, so not a loss (#3282).
+pub(crate) fn elevation_no_data_text(layer: &str, n: usize) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!("{layer}: {tiles} in view had no data, often over the sea, and are drawn flat, without hillshade or color relief")
+}
+
+/// What to say of `n` elevation tiles of tile layer `layer` that couldn't be read, the first for
+/// `reason` (#3282).
+pub(crate) fn elevation_failed_text(layer: &str, n: usize, reason: &str) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!(
+        "{layer}: {tiles} in view couldn't be read, so the ground they cover is drawn flat, without hillshade or color relief (first: {reason})"
+    )
+}
+
+/// Notes what a tile layer's elevation tiles in view that drew nothing leave flat (`gaps`), each
+/// kind once a layer ([`ELEVATION_TILES`]): those the server has no data for as a plain notice,
+/// those that couldn't be read as a [`LossCode::DroppedReliefTiles`] loss.
+pub(crate) fn elevation_gaps(layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
+    if gaps.no_data > 0 {
+        note(format!("{ELEVATION_TILES}no data\0{layer}"), elevation_no_data_text(layer, gaps.no_data));
+    }
+    if gaps.failed > 0 {
+        let reason = gaps.reason.as_deref().unwrap_or("unknown");
+        note_loss(
+            format!("{ELEVATION_TILES}failed\0{layer}"),
+            LossCode::DroppedReliefTiles,
+            elevation_failed_text(layer, gaps.failed, reason),
+        );
+    }
+}
+
+/// Starts the kinds of the notices of a tile layer's elevation tiles that drew nothing
+/// ([`elevation_gaps`]).
+const ELEVATION_TILES: &str = "\0elevation tiles\0";
+
+/// Whether this thread keeps a notice of a tile layer's elevation tiles that drew nothing already.
+pub(crate) fn elevation_gaps_kept() -> bool {
+    SAID.with_borrow(|s| s.iter().any(|(key, _)| key.starts_with(ELEVATION_TILES)))
+}
+
+/// Forgets the notices of tile layers' elevation tiles that drew nothing, for a frame drawn again
+/// until its tiles have come: its last pass says the counts it drew, not its first, which had
+/// tiles still on their way.
+pub(crate) fn forget_elevation_gaps() {
+    SAID.with_borrow_mut(|s| s.retain(|(key, _)| !key.starts_with(ELEVATION_TILES)));
+}
+
 /// Notes [`ground_without_height_text`].
 pub(crate) fn ground_without_height(text: String) {
     note("\0block ground".to_string(), text);
