@@ -109,6 +109,11 @@ pub struct Report {
     /// feature symbols can take back only its own.
     #[serde(skip)]
     picture_notes: PictureNotes,
+    /// Counts already notified to the session by a layer reader (keyed by note index in `notes`,
+    /// covering both listed notes and closing overflow entries), kept in step by
+    /// [`Report::remove_note`].
+    #[serde(skip)]
+    notified: HashMap<usize, usize>,
 }
 
 /// Marker-picture losses (kind, code and text), each with how often it was said.
@@ -246,18 +251,23 @@ impl Report {
         }
     }
 
-    fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) {
+    fn note_coded(&mut self, layer: &str, kind: NoteKind, loss: Option<LossCode>, text: String) -> usize {
         let key: NoteKey = (layer.to_string(), kind, loss, text);
-        if let Some(n) = self.index.get(&key).and_then(|&i| self.notes.get_mut(i)) {
+        if let Some(&i) = self.index.get(&key)
+            && let Some(n) = self.notes.get_mut(i)
+        {
             n.count = n.count.saturating_add(1);
+            i
         } else if self.notes.len() < MAX_NOTES {
-            self.index.insert(key.clone(), self.notes.len());
+            let i = self.notes.len();
+            self.index.insert(key.clone(), i);
             let (layer, kind, loss, text) = key;
             self.notes.push(Note { layer, kind, text, count: 1, loss });
+            i
         } else {
             let (layer, kind, loss, text) = key;
             self.remember_past(past_key(&layer, kind, loss, &text), 1);
-            self.count_past_cap(kind, loss, 1);
+            self.count_past_cap(kind, loss, 1).unwrap_or(0)
         }
     }
 
@@ -271,25 +281,29 @@ impl Report {
     }
 
     /// Past the cap, `n` new notes are counted in the one closing note of their kind and code,
-    /// never listed themselves (a loss keeps its code there).
-    fn count_past_cap(&mut self, kind: NoteKind, loss: Option<LossCode>, n: usize) {
+    /// never listed themselves (a loss keeps its code there). Returns the closing note's index.
+    fn count_past_cap(&mut self, kind: NoteKind, loss: Option<LossCode>, n: usize) -> Option<usize> {
         if n == 0 {
-            return;
+            return None;
         }
         let at = (kind, loss);
         let more = self.more.get(&at).copied().unwrap_or(0).saturating_add(n);
         let text = format!("{more} more note(s) not listed");
-        match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i)) {
-            Some(closing) => {
+        let index = match self.closing.get(&at).copied().and_then(|i| self.notes.get_mut(i).map(|c| (i, c))) {
+            Some((i, closing)) => {
                 closing.text = text;
                 closing.count = closing.count.saturating_add(n);
+                i
             }
             None => {
+                let i = self.notes.len();
                 self.notes.push(Note { layer: String::new(), kind, text, count: n, loss });
-                self.closing.insert(at, self.notes.len() - 1);
+                self.closing.insert(at, i);
+                i
             }
-        }
+        };
         self.more.insert(at, more);
+        Some(index)
     }
 
     pub fn approximated(&mut self, layer: &str, text: impl Into<String>) {
@@ -309,6 +323,24 @@ impl Report {
             *self.picture_notes.entry((kind, code, text.clone())).or_default() += 1;
         }
         self.note_coded(layer, kind, Some(code), text);
+    }
+
+    /// Like [`Self::lost`], for a loss a layer reader already notified to the session: keeps the
+    /// entry (or overflow count) in [`Self::notes`] while [`Self::unnotified_count`] excludes it so
+    /// session notifications are not duplicated.
+    pub fn lost_notified(&mut self, layer: &str, kind: NoteKind, code: LossCode, text: impl Into<String>) {
+        let text = text.into();
+        if matches!(code, LossCode::DroppedMarkerPicture | LossCode::DroppedStylePicture) {
+            *self.picture_notes.entry((kind, code, text.clone())).or_default() += 1;
+        }
+        let i = self.note_coded(layer, kind, Some(code), text);
+        let entry = self.notified.entry(i).or_default();
+        *entry = entry.saturating_add(1);
+    }
+
+    /// How many occurrences of `self.notes[index]` have not yet been notified to the session.
+    pub fn unnotified_count(&self, index: usize) -> usize {
+        self.notes.get(index).map_or(0, |n| n.count.saturating_sub(self.notified.get(&index).copied().unwrap_or(0)))
     }
 
     /// How many times `text` was noted for `layer` (plain).
@@ -339,6 +371,9 @@ impl Report {
                 && note.count > count
             {
                 note.count -= count;
+                if let Some(n) = self.notified.get_mut(&at) {
+                    *n = (*n).min(note.count);
+                }
                 return;
             }
             let listed = self.notes.get(at).map_or(0, |n| n.count);
@@ -372,6 +407,9 @@ impl Report {
         } else if let Some(closing) = self.notes.get_mut(i) {
             closing.text = format!("{more} more note(s) not listed");
             closing.count = closing.count.saturating_sub(count);
+            if let Some(n) = self.notified.get_mut(&i) {
+                *n = (*n).min(closing.count);
+            }
         }
     }
 
@@ -385,6 +423,7 @@ impl Report {
                 *i -= 1;
             }
         }
+        self.notified = self.notified.drain().filter(|&(i, _)| i != at).map(|(i, n)| (if i > at { i - 1 } else { i }, n)).collect();
         // The closing notes moved up with the rest.
         self.closing.clear();
         for (&(kind, loss), &more) in &self.more {
@@ -2307,7 +2346,8 @@ fn normalize_proj4(p: &str) -> Option<String> {
 ///    EPSG authority is read as that code, the rule `read_wkt` keeps for every caller (GeoTIFF,
 ///    `.prj`). QGIS normally gives a modified system a `USER:` authid and no EPSG authority, so the
 ///    parameters are not checked against the code again here, as they are for an ESRI code;
-/// 3. `<proj4>` via [`rustgis_data::raster::Crs::parse`].
+/// 3. `<proj4>` via [`rustgis_data::raster::Crs::parse`], still noting a vertical system dropped
+///    from any accompanying `<wkt>` (`dropped.vertical-crs`).
 ///
 /// Returns `None` when no `<spatialrefsys>` exists or all of `<authid>`, `<wkt>`, `<proj4>` are
 /// blank. When definitions exist but none can be used, `crs` is `None` and `error` names each
@@ -2367,6 +2407,7 @@ fn resolve_srs(node: Node) -> Option<ResolvedSrs> {
                     .lacks_datum_shift()
                     .then(|| rustgis_data::loss::Note::loss(LossCode::ApproximatedDatum, NO_DATUM_SHIFT))
                     .into_iter()
+                    .chain(wkt_text.and_then(wkt::vertical_note))
                     .collect();
                 return Some(ResolvedSrs { crs: Some(crs.definition_text()), authid: authid.map(str::to_string), error: None, notes });
             }

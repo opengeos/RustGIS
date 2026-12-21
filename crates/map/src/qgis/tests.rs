@@ -6610,6 +6610,45 @@ fn embedded_crs_says_its_vertical_system_is_dropped() {
     // Another body's compound system keeps its single vertical note without duplicating the body note.
     assert!(planetary.crs.is_some() && planetary.crs_error.is_none(), "{planetary:?}");
     assert_eq!(codes(&planetary.crs_notes), vec![vertical], "{:?}", planetary.crs_notes);
+
+    // When `<wkt>` fails to build a transformer (or parse) and `<proj4>` succeeds as fallback,
+    // any vertical system named in `<wkt>` is still reported.
+    let bad_proj = r#"PROJCS["Unsupported",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Not_A_Real_Projection"],UNIT["metre",1]]"#;
+    let fallback_qgs = format!(
+        r#"<qgis><projectlayers><maplayer type="raster"><id>fb</id><layername>Fallback</layername><provider>gdal</provider><datasource>fb.asc</datasource>
+        <srs><spatialrefsys><authid>USER:100003</authid><wkt>COMPD_CS["Bad + NAVD88",{bad_proj},{vert_cs}]</wkt><proj4>+proj=tmerc +lat_0=0 +lon_0=3 +k=0.9996 +x_0=500000 +y_0=0 +datum=WGS84 +units=m +no_defs</proj4></spatialrefsys></srs></maplayer></projectlayers></qgis>"#
+    );
+    let mut fb_report = Report::default();
+    let fb_project = read_project(&fallback_qgs, "", &mut fb_report).unwrap();
+    let fb = &fb_project.layers[0];
+    assert!(fb.crs.as_deref().is_some_and(|c| c.starts_with("+proj=tmerc")), "{fb:?}");
+    assert_eq!(fb.crs_error, None);
+    assert_eq!(codes(&fb.crs_notes), vec![vertical], "{:?}", fb.crs_notes);
+}
+
+#[test]
+fn report_lost_notified_deduplicates_listed_and_overflow_entries() {
+    let mut report = Report::default();
+    report.lost_notified("Grid", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped");
+    assert_eq!(report.notes.len(), 1);
+    assert_eq!(report.notes[0].count, 1);
+    assert_eq!(report.unnotified_count(0), 0);
+
+    // Fill the report to its cap, then add one already-notified overflow loss and one unnotified
+    // overflow loss of the same kind and code: both go into the closing entry, whose text updates,
+    // while `unnotified_count` excludes only the already-notified one.
+    for i in 1..MAX_NOTES {
+        report.approximated("Fill", format!("note {i}"));
+    }
+    report.lost_notified("GridOverflow", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped 1");
+    let closing = report.notes.len() - 1;
+    assert_eq!(report.notes[closing].layer, "");
+    assert_eq!(report.notes[closing].count, 1);
+    assert_eq!(report.unnotified_count(closing), 0);
+
+    report.lost("OtherOverflow", NoteKind::Skipped, LossCode::DroppedVerticalCrs, "dropped 2");
+    assert_eq!(report.notes[closing].count, 2);
+    assert_eq!(report.unnotified_count(closing), 1);
 }
 
 #[test]
