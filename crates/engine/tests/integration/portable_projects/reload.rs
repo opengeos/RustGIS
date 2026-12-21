@@ -2174,8 +2174,10 @@ fn a_saved_conversion_that_fails_to_open_in_place_says_so_once() {
         let source = cli.map().layers[0].source.as_ref().unwrap();
         assert!(!source.is_open() && !source.is_pending() && source.error.is_some(), "{:?}", source.error);
         assert!(saved_conversion_notices(&cli, mark).is_empty(), "{:?}", cli.notices_since(mark));
-        let said = cli.notices_since(mark).iter().filter(|n| n.text.contains("Survey")).count();
-        assert_eq!(said, 1, "{:?}", cli.notices_since(mark));
+        // With the code `--strict` stops on, whichever way it is said.
+        let notices = cli.notices_since(mark);
+        let said: Vec<_> = notices.iter().filter(|n| n.text.contains("Survey")).map(|n| n.loss()).collect();
+        assert_eq!(said, [Some(rustgis_engine::data::loss::LossCode::DroppedUnreadableLayer)], "{notices:?}");
         // The next pass has nothing more to say of it.
         cli.notice_landed_rasters();
         assert_eq!(cli.notices_since(mark).iter().filter(|n| n.text.contains("Survey:")).count(), 1, "{:?}", cli.notices_since(mark));

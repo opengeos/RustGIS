@@ -269,10 +269,14 @@ pub(crate) fn settle_saved_conversions(s: &mut Session) {
                 }
             }
         }
-        match failed {
-            Some((1, name, error)) => s.warn(format!("{name}: {error}")),
-            Some((count, name, error)) => s.warn(format!("{count} layers' saved conversions couldn't be opened; first: {name}: {error}")),
-            None => {}
+        if let Some((count, name, error)) = failed {
+            let text = if count == 1 {
+                format!("{name}: {error}")
+            } else {
+                format!("{count} layers' saved conversions couldn't be opened; first: {name}: {error}")
+            };
+            // The layers stay without their data, as a linked file's that can't be read.
+            s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadableLayer, text.into());
         }
     }
     say_conversion_fallbacks(s);
