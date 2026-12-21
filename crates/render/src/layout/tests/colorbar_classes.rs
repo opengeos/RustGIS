@@ -112,6 +112,26 @@ fn a_line_layer_takes_its_stroke_colours() {
     assert_eq!(colors, STROKES.to_vec());
 }
 
+/// A hollow class (a fill that doesn't show) shows its outline, as the map draws it; with no
+/// outline either, its box is as empty as the map.
+#[test]
+fn a_hollow_class_shows_its_outline() {
+    for g in [GeometryType::Polygon, GeometryType::Point] {
+        let mut map = graduated(g);
+        if let Renderer::Graduated { symbols, .. } = renderer(&mut map) {
+            symbols[1].fill = Rgba::TRANSPARENT;
+            symbols[1].stroke = Rgba::new(10, 20, 30, 255);
+            symbols[1].stroke_width = 1.0;
+            symbols[2].fill = Rgba::TRANSPARENT;
+            symbols[2].stroke_width = 0.0;
+        }
+        let ColorScale::Classes { colors, .. } = colorbar_scale(&map.layers[0]).unwrap() else { panic!() };
+        assert_eq!(colors[1], Rgba::new(10, 20, 30, 255), "{g:?}");
+        assert_eq!(colors[2], Rgba::TRANSPARENT, "{g:?}");
+        assert_eq!(colors[0], FILLS[0], "{g:?}");
+    }
+}
+
 #[test]
 fn classes_switched_off_are_left_out_and_said() {
     let mut map = graduated(GeometryType::Polygon);

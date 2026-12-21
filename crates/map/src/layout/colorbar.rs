@@ -251,11 +251,13 @@ fn class_symbol(l: &Layer, i: usize) -> crate::symbology::Symbol {
 
 /// The colour Graduated Colors class `i` of `l` shows on the map, drawn without a symbol stack
 /// (the only way a colorbar shows one, [`colorbar_shows`]): a line's stroke, a polygon's fill, a
-/// point's fill, as the map draws the class's plain symbol.
+/// point's fill, as the map draws the class's plain symbol. A hollow polygon or point (a fill that
+/// doesn't show) shows its outline where the map draws one (a colour that shows, of some width).
 fn class_colour(l: &Layer, i: usize) -> Rgba {
     let symbol = class_symbol(l, i);
     match l.geometry_type() {
         rustgis_data::GeometryType::Polyline => symbol.stroke,
+        _ if symbol.fill.a() == 0 && symbol.stroke.a() > 0 && symbol.stroke_width > 0.0 => symbol.stroke,
         rustgis_data::GeometryType::Polygon | rustgis_data::GeometryType::Point | rustgis_data::GeometryType::None => symbol.fill,
     }
 }
