@@ -32,9 +32,18 @@ pub(super) struct Key {
 pub(super) fn read_key(path: &Path) -> Result<Key, String> {
     use std::io::Read;
     let shown = path.display().to_string();
-    let file = std::fs::File::open(path).map_err(|e| format!("couldn't read the service account key {shown}: {e}"))?;
+    let unread = |e: std::io::Error| format!("couldn't read the service account key {shown}: {e}");
+    // A pipe or a device would block the open or the read: only a regular file is opened.
+    let not_a_file = || format!("{shown} isn't a service account key: it isn't a regular file");
+    if !std::fs::metadata(path).map_err(unread)?.is_file() {
+        return Err(not_a_file());
+    }
+    let file = std::fs::File::open(path).map_err(unread)?;
+    if !file.metadata().map_err(unread)?.is_file() {
+        return Err(not_a_file());
+    }
     let mut text = Vec::new();
-    file.take(MAX_KEY_FILE + 1).read_to_end(&mut text).map_err(|e| format!("couldn't read the service account key {shown}: {e}"))?;
+    file.take(MAX_KEY_FILE + 1).read_to_end(&mut text).map_err(unread)?;
     if text.len() as u64 > MAX_KEY_FILE {
         return Err(format!("{shown} isn't a service account key: it is larger than 64 KiB"));
     }

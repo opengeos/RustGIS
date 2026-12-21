@@ -513,3 +513,90 @@ fn a_service_account_s_sign_out_says_its_own_outcome() {
     assert!(matches!(&out, Some((_, None))));
     assert_eq!(revoked(), Some(Revoked::NotRevoked));
 }
+
+/// A service account's sign-in expiring within the renewal margin, its key file at `path`.
+#[cfg(not(target_arch = "wasm32"))]
+fn expiring(path: &std::path::Path, token: &str) {
+    let grant = Grant { access_token: token.into(), refresh_token: None, expires_at: now_secs() + 30, username: String::new() };
+    sign_in_service("my-ee-project", path, SA.into(), grant);
+}
+
+/// A renewal made for one sign-in never lands in a later one, even with the same key file and
+/// account: the later sign-in keeps its own token.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_renewal_for_an_earlier_sign_in_doesn_t_land_in_a_later_one() {
+    let _turn = one_at_a_time();
+    let _ = sign_out();
+    let path = std::path::Path::new("k.json");
+    expiring(path, "x-1");
+    let r = renewal_due().unwrap();
+    expiring(path, "y-1");
+    renewal_done(&r, Ok(br#"{"access_token": "x-2", "expires_in": 3599}"#));
+    let auth = authorization();
+    let _ = sign_out();
+    assert_eq!(auth.as_deref(), Some("Bearer y-1"));
+}
+
+/// A revocation still under way for an earlier sign-out doesn't replace what a later service
+/// account's sign-out said.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_late_revocation_doesn_t_replace_a_later_sign_out_s_outcome() {
+    let _turn = one_at_a_time();
+    let _ = sign_out();
+    let earlier = {
+        let mut f = flow();
+        f.revoked = Some(Revoked::Sending);
+        f.revocations += 1;
+        f.revocations
+    };
+    expiring(std::path::Path::new("k.json"), "sa-1");
+    let _ = sign_out_client();
+    not_revoked();
+    let r = Revocation { endpoint: REVOKE.into(), body: "token=t".into() };
+    revoke_as(earlier, "42-x.apps.googleusercontent.com", &r, |_, _| Ok((200, Vec::new())));
+    assert_eq!(revoked(), Some(Revoked::NotRevoked));
+}
+
+/// Google refusing a service account's renewal keeps its session until the token expires, saying
+/// why, so a fixed key or access can renew it; a test's Earth Engine gets the renewal.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_refused_service_renewal_keeps_the_session_and_says_why() {
+    let _turn = one_at_a_time();
+    let _ = sign_out();
+    let path = written("refused", &key_file(TOKEN));
+    crate::ee_maps::set_test_api(Some("http://127.0.0.1:9"));
+    expiring(&path, "sa-1");
+    let endpoint = renewal_due().map(|r| r.endpoint);
+    crate::ee_maps::set_test_api(None);
+    let fresh =
+        authorization_fresh_using(|_, _| Ok(br#"{"error": "invalid_grant", "error_description": "Invalid JWT Signature."}"#.to_vec()));
+    let kept = signed_in();
+    let _ = sign_out();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(endpoint.as_deref(), Some("http://127.0.0.1:9/token"));
+    assert_eq!(fresh.as_deref(), Some("Bearer sa-1"));
+    let said = "Google refused the sign-in: invalid_grant (Invalid JWT Signature.)";
+    assert_eq!(kept.and_then(|i| i.renewal_error).as_deref(), Some(said));
+}
+
+/// A key path that isn't a regular file (a folder, a pipe that would block) is refused before
+/// it is opened.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_key_path_that_isn_t_a_regular_file_is_refused() {
+    let not = |p: &std::path::Path| format!("{} isn't a service account key: it isn't a regular file", p.display());
+    let folder = std::env::temp_dir();
+    assert_eq!(service::grant_using(&folder, |_, _| panic!("nothing is sent")).err(), Some(not(&folder)));
+    #[cfg(unix)]
+    {
+        let pipe = std::env::temp_dir().join(format!("rustgis-ee-{}-pipe", std::process::id()));
+        let _ = std::fs::remove_file(&pipe);
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let got = service::grant_using(&pipe, |_, _| panic!("nothing is sent")).err();
+        std::fs::remove_file(&pipe).unwrap();
+        assert_eq!(got, Some(not(&pipe)));
+    }
+}
