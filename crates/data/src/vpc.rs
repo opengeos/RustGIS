@@ -54,6 +54,8 @@ struct Tile {
     listed: u64,
     /// The coordinate system the list gives for it.
     crs: Option<Crs>,
+    /// What reading that system dropped or approximated, said by a tile that takes it.
+    crs_notes: Vec<crate::loss::Note>,
 }
 
 /// A tile that isn't shown, why, and how many points the list says it has (at least one, so the
@@ -453,7 +455,7 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
     }
     let (mut found, mut left) = (Vec::new(), Vec::new());
     // A list gives every tile the same system, as a rule: each definition is read once.
-    let mut read_wkt: Vec<(String, Option<Crs>)> = Vec::new();
+    let mut read_wkt: Vec<(String, Option<(Crs, Vec<crate::loss::Note>)>)> = Vec::new();
     for (i, feature) in features.kept.into_iter().enumerate() {
         let listed = feature.listed;
         let Some(href) = feature.lidar.or(feature.data).filter(|h| !h.is_empty()) else {
@@ -466,8 +468,8 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
                 left.push(LeftOut { name: short, why: "not a LAS or LAZ file".into(), points: listed.max(1) });
             }
             Ok(path) => {
-                let crs = listed_crs(feature.crs, &mut read_wkt);
-                found.push(Tile { name: short, path, listed, crs });
+                let (crs, crs_notes) = listed_crs(feature.crs, &mut read_wkt).map_or((None, Vec::new()), |(c, n)| (Some(c), n));
+                found.push(Tile { name: short, path, listed, crs, crs_notes });
             }
             Err(why) => left.push(LeftOut { name: short, why: why.into(), points: listed.max(1) }),
         }
@@ -477,24 +479,30 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
 
 /// The system a list gives for a tile: its WKT2, else its PROJJSON's EPSG code, else its EPSG
 /// code, the first that RustGIS converts. Definitions already read are in `read`.
-fn listed_crs(listed: parse::Listed, read: &mut Vec<(String, Option<Crs>)>) -> Option<Crs> {
+fn listed_crs(
+    listed: parse::Listed,
+    read: &mut Vec<(String, Option<(Crs, Vec<crate::loss::Note>)>)>,
+) -> Option<(Crs, Vec<crate::loss::Note>)> {
     let from_wkt = listed.wkt2.and_then(|wkt| match read.iter().find(|(w, _)| *w == wkt) {
-        Some((_, crs)) => *crs,
+        Some((_, crs)) => crs.clone(),
         None => {
-            let crs = if wkt.contains('[') { crate::raster::wkt::read_wkt_noted(&wkt).ok().map(|(c, _)| c) } else { Crs::parse(&wkt).ok() };
-            read.push((wkt, crs));
+            let crs = if wkt.contains('[') {
+                crate::raster::wkt::read_wkt_noted(&wkt).ok()
+            } else {
+                Crs::parse(&wkt).ok().map(|c| (c, Vec::new()))
+            };
+            read.push((wkt, crs.clone()));
             crs
         }
     });
-    let epsg = |code: Option<u64>| code.and_then(|c| u32::try_from(c).ok()).and_then(Crs::from_epsg);
+    let epsg = |code: Option<u64>| code.and_then(|c| u32::try_from(c).ok()).and_then(Crs::from_epsg).map(|c| (c, Vec::new()));
     from_wkt.or_else(|| epsg(listed.projjson)).or_else(|| epsg(listed.epsg))
 }
 
-/// The size and modification time of each tile file a list names, by its path, for one that keeps
-/// what it read of the list (Add Data's opening made ahead) only while its tiles are as they were.
-/// `None` when the list can't be read; a tile that can't be looked at is left out, as its read
-/// leaves it out too.
-pub fn tile_stamps(path: &Path) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
+/// The tile files a list names, by their paths, for one that keeps what it read of the list (Add
+/// Data's opening made ahead) only while they are as they were ([`tile_stamps`]). `None` when
+/// the list can't be read.
+pub fn tile_paths(path: &Path) -> Option<Vec<PathBuf>> {
     regular(path).ok()?;
     let mut text = Vec::new();
     std::fs::File::open(path).ok()?.take(MAX_VPC_BYTES + 1).read_to_end(&mut text).ok()?;
@@ -502,11 +510,17 @@ pub fn tile_stamps(path: &Path) -> Option<Vec<(std::ffi::OsString, u64, Option<s
         return None;
     }
     let (found, _) = tiles(&text, "", path.parent().unwrap_or(Path::new("."))).ok()?;
-    let stamps = found.into_iter().filter_map(|tile| {
-        let m = std::fs::metadata(&tile.path).ok()?;
-        Some((tile.path.into_os_string(), m.len(), m.modified().ok()))
+    Some(found.into_iter().map(|tile| tile.path).collect())
+}
+
+/// The size and modification time of each of the tile files `paths` ([`tile_paths`]), by path:
+/// a tile that can't be looked at is left out, as a list's read leaves it out too.
+pub fn tile_stamps(paths: &[PathBuf]) -> Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)> {
+    let stamps = paths.iter().filter_map(|path| {
+        let m = std::fs::metadata(path).ok()?;
+        Some((path.clone().into_os_string(), m.len(), m.modified().ok()))
     });
-    Some(stamps.collect())
+    stamps.collect()
 }
 
 /// Refuses a path that isn't a regular file, before it is opened: opening a named pipe waits for a
@@ -644,7 +658,7 @@ fn read_tiles(ready: &[Ready], shares: &[Share], over: Option<Crs>, threads: usi
                 let (Some(r), Some(share)) = (ready.get(i), shares.get(i)) else { break };
                 // The tile's own progress would restart the count: it still stops on Cancel.
                 let read = crate::progress::without_counting(|| -> Result<Points> {
-                    let given = Given { over, listed: r.tile.crs };
+                    let given = Given { over, listed: r.tile.crs, listed_notes: &r.tile.crs_notes };
                     crate::lidar::read_tile(BufReader::new(open_unchanged(&r.tile.path, r.stamp)?), &r.tile.name, given, *share)
                 });
                 let cancelled = matches!(read, Err(DataError::Cancelled));
@@ -1523,6 +1537,29 @@ mod tests {
             assert_eq!(read(&list, "area", other).unwrap().ds.crs, other);
         }
     }
+
+    /// A tile that declares no system takes the one its list gives, and says so, with what reading
+    /// the list's system lost: a grid shift it doesn't apply (#5300).
+    #[test]
+    fn a_tile_without_a_system_says_it_takes_its_lists() {
+        use crate::raster::wkt::tests::BOUND_BY_A_GRID;
+        let dir = Dir::new("listed-crs-none");
+        std::fs::write(dir.0.join("tiles").join("a.las"), las(4, 6, &[(500_000.0, 4_200_000.0, 1.0, 2)], None)).unwrap();
+        let feature =
+            json!({"type": "Feature", "properties": {"proj:wkt2": BOUND_BY_A_GRID}, "assets": {"data": {"href": "../tiles/a.las"}}});
+        let cloud = read(&list_of(&dir, vec![feature]), "area", None).unwrap();
+        let said = |what: &str| cloud.report.messages.iter().any(|n| n.text.contains(what));
+        assert!(said("declares no coordinate system; the coordinate system its list gives for it is taken"), "{:?}", cloud.report.messages);
+        assert!(
+            losses(&cloud).iter().any(|(code, text)| *code == LossCode::ApproximatedTransformation && text.contains("conus")),
+            "{:?}",
+            cloud.report.messages
+        );
+        // A list that gives none says nothing of it.
+        let bare = json!({"type": "Feature", "properties": {}, "assets": {"data": {"href": "../tiles/a.las"}}});
+        let cloud = read(&list_of(&dir, vec![bare]), "area", None).unwrap();
+        assert!(cloud.report.messages.iter().all(|n| !n.text.contains("its list gives")), "{:?}", cloud.report.messages);
+    }
     /// A saved layer's colour fields are kept, empty and said, when the only tile with colours is
     /// gone: reopening it isn't refused as a changed schema (#5004).
     #[test]
@@ -1547,11 +1584,13 @@ mod tests {
     #[test]
     fn a_list_read_as_geojson_is_said_to_name_point_clouds() {
         let square = json!({"type": "Polygon", "coordinates": [[[0, 0], [1, 0], [1, 1], [0, 0]]]});
+        // Its first feature names no tile: a later one tells (#5300).
         let list = json!({"type": "FeatureCollection", "features": [
+            {"type": "Feature", "geometry": square, "properties": {}},
             {"type": "Feature", "geometry": square, "properties": {}, "assets": {"data": {"href": "./a.laz?sig=1"}}}
         ]});
         let (ds, report) = crate::io::read_geojson(&list.to_string(), "list").unwrap();
-        assert_eq!(ds.features.len(), 1);
+        assert_eq!(ds.features.len(), 2);
         assert!(report.messages.iter().any(|n| n.loss.is_none() && n.text == NAMES_POINT_CLOUDS), "{:?}", report.messages);
         // Read in place, as a large file is.
         let dir = Dir::new("list-as-geojson");
@@ -1570,9 +1609,14 @@ mod tests {
         let dir = Dir::new("tile-stamps");
         dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
         let list = dir.list(&["../tiles/a.las", "../tiles/gone.las"]);
-        let before = tile_stamps(&list).unwrap();
-        assert_eq!(before.len(), 1);
+        let paths = tile_paths(&list).unwrap();
+        let before = tile_stamps(&paths);
+        assert_eq!((paths.len(), before.len()), (2, 1));
         dir.tile("a.las", &[(1.0, 2.0, 3.0, 2), (1.5, 2.5, 3.5, 2)], 0);
-        assert_ne!(tile_stamps(&list).unwrap(), before);
+        assert_ne!(tile_stamps(&paths), before);
+        // A tile missing when the list was read and there now changes them too.
+        let changed = tile_stamps(&paths);
+        dir.tile("gone.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        assert_ne!(tile_stamps(&paths), changed);
     }
 }

@@ -2745,13 +2745,8 @@ fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections:
                 }
                 scan.summary.members = members;
                 // A virtual point cloud's list under another name is read as its tiles' outlines,
-                // and said: its first feature, parsed again, tells.
-                let names_point_clouds = scan
-                    .ranges
-                    .first()
-                    .and_then(|&(start, end)| text.get(start..end))
-                    .and_then(|first| serde_json::from_str::<Json>(first).ok())
-                    .is_some_and(|first| crate::vpc::names_point_cloud(&first));
+                // and said, whichever of its features names a tile.
+                let names_point_clouds = scan.names_point_clouds;
                 let said = |mut report: ReadReport| {
                     if names_point_clouds {
                         report.messages.push(crate::loss::Note::plain(crate::vpc::NAMES_POINT_CLOUDS));
@@ -4121,6 +4116,8 @@ struct CollectionScan {
     direct: DirectGeoJson,
     /// A later features member can replace a collection that exceeds its workspace.
     refused: Option<DataError>,
+    /// A feature names a LAS or LAZ file among its assets ([`crate::vpc::NAMES_POINT_CLOUDS`]).
+    names_point_clouds: bool,
 }
 
 /// A collection with stable field names and types can install its first decoded rows as they
@@ -4316,6 +4313,7 @@ impl CollectionScan {
         // Valid JSON can have a number the parser can't hold, which skips that feature.
         let valid = match serde_json::from_str::<Json>(raw) {
             Ok(feature) => {
+                self.names_point_clouds |= crate::vpc::names_point_cloud(&feature);
                 let (decoded, geometry_workspace) = geojson_feature_workspace(&feature);
                 let limit = self.limit;
                 let paste_budget = self.paste_budget;
@@ -4667,7 +4665,7 @@ fn read_geojson_value_budget(
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     };
     // A virtual point cloud's list under another name is read as its tiles' outlines, and said.
-    let names_point_clouds = rows.iter().take(16).any(crate::vpc::names_point_cloud);
+    let names_point_clouds = rows.iter().any(crate::vpc::names_point_cloud);
     let mut summary = CollectionSummary { collections, ..Default::default() };
     let mut decoded = allocation_block(rows.capacity().saturating_mul(size_of::<Json>()));
     for row in &rows {

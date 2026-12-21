@@ -44018,6 +44018,25 @@ fn a_point_cloud_opened_ahead_and_changed_since_is_refused() {
     assert!(why.contains("changed while it was being opened"), "{why}");
 }
 
+/// A list that can't be read, opened ahead, gives its own error, not "changed while it was being
+/// opened", which adding it again can't fix (#5300).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_point_cloud_that_cant_be_opened_ahead_gives_its_own_error() {
+    use rustgis_analysis::control::Control;
+    let dir = std::env::temp_dir().join(format!("rustgis-vpc-broken-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let list = dir.join("county.vpc");
+    std::fs::write(&list, "{}").unwrap();
+    let p = json!({"path": list.display().to_string()});
+    let mut s = Session::new(Project::default());
+    let read = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap().run(&Control::new()).unwrap();
+    let why = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!why.contains("changed while it was being opened") && why.contains("county.vpc"), "{why}");
+}
+
 /// An engineering point cloud, which Add Data always copies, is read whole on the read thread,
 /// not when it lands (#5004).
 #[cfg(not(target_arch = "wasm32"))]

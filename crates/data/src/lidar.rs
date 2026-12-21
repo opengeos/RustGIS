@@ -296,15 +296,17 @@ pub(crate) const LIST_DECOMPRESSED: u64 = MAX_DECOMPRESSED;
 /// The coordinate systems a tile may take, in order: an override for every tile, its own records'
 /// system, then the one its list gives for it.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Given {
+pub(crate) struct Given<'a> {
     pub(crate) over: Option<Crs>,
     pub(crate) listed: Option<Crs>,
+    /// What reading the list's system dropped or approximated, said when the tile takes it.
+    pub(crate) listed_notes: &'a [crate::loss::Note],
 }
 
 /// A display sample of one tile of a list ([`Share`]), as points not yet rows: the list puts them
 /// in its layer ([`push_rows`]) once it has decided how its colours are read. The sampling isn't
 /// said (the list says it once for all its tiles), nor the decompression budget.
-pub(crate) fn read_tile<R: Read + Seek + Send + Sync>(r: R, name: &str, given: Given, share: Share) -> Result<Points> {
+pub(crate) fn read_tile<R: Read + Seek + Send + Sync>(r: R, name: &str, given: Given<'_>, share: Share) -> Result<Points> {
     points_of(r, name, given, Plan::Tile(share))
 }
 
@@ -418,7 +420,7 @@ pub(crate) fn push_rows(ds: &mut Dataset, points: Vec<Point>, ids: Ids, colours:
 /// Shared decoder; only a display read may sample an oversized cloud.
 fn read_points<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>, sample: bool, cap: usize) -> Result<Cloud> {
     let Points { points, places, report, count, held, colours, brightest, .. } =
-        points_of(r, name, Given { over: crs, listed: None }, Plan::File { cap, sample })?;
+        points_of(r, name, Given { over: crs, ..Given::default() }, Plan::File { cap, sample })?;
     let mut ds = Dataset::new(name, GeometryType::Point, fields(colours));
     if let Some((crs, held_in)) = held {
         ds.crs = crs;
@@ -433,7 +435,7 @@ fn read_points<R: Read + Seek + Send + Sync>(r: R, name: &str, crs: Option<Crs>,
 }
 
 /// Reads a file's header, records and the points `plan` picks, with what is lost.
-fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given, plan: Plan) -> Result<Points> {
+fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_>, plan: Plan) -> Result<Points> {
     let mut head = vec![0u8; 375];
     r.seek(SeekFrom::Start(0))?;
     let got = read_up_to(&mut r, &mut head)?;
@@ -456,6 +458,13 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given, p
     let mut said = false;
     let mut declared = None;
     let override_given = given.over.is_some();
+    // The list's system, taken for a tile that gives none it can use: said, with what reading it lost.
+    let listed = |why: String, report: &mut ReadReport| {
+        report.messages.push(crate::loss::Note::plain(format!("{name}: {why}; the coordinate system its list gives for it is taken")));
+        for note in given.listed_notes.iter().cloned() {
+            report.messages.push(note.prefixed(&format!("{name}: the coordinate system its list gives")));
+        }
+    };
     let crs = match given.over {
         Some(c) => Some(c),
         None => match crs_of(&vlrs) {
@@ -470,9 +479,7 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given, p
                 said = true;
                 match given.listed {
                     Some(c) => {
-                        report
-                            .messages
-                            .push(crate::loss::Note::plain(format!("{name}: {e}; the coordinate system its list gives for it is taken")));
+                        listed(e, &mut report);
                         Some(c)
                     }
                     None => {
@@ -484,7 +491,12 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given, p
                     }
                 }
             }
-            None => given.listed,
+            None => {
+                if given.listed.is_some() {
+                    listed("it declares no coordinate system".into(), &mut report);
+                }
+                given.listed
+            }
         },
     };
     let lonlat_bounds = (-180.0..=180.0).contains(&h.bounds[0])

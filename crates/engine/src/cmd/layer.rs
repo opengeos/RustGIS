@@ -3564,11 +3564,17 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         if rustgis_data::vpc::is_cloud_path(path)
             && let Some(opened) = super::reads::take::<Opened>(s, &in_place_key(path, lidar_crs_text(p), None))
         {
-            if !opened.current(path) {
-                return Err(format!("{path}: it changed while it was being opened: add it again"));
+            // Its own error first; an opening that took no stamp (a folder that can't be listed)
+            // can't be told current, and is made again here, as before.
+            let current = opened.current(path);
+            let Opened { stamp, source, whole, .. } = opened;
+            let source = source.map_err(|e| e.with_context(path))?;
+            if stamp.is_some() {
+                if !current {
+                    return Err(format!("{path}: it changed while it was being opened: add it again"));
+                }
+                return add_source_read(s, p, Origin::Path(path), Some(source), whole, None);
             }
-            let Opened { source, whole, .. } = opened;
-            return add_source_read(s, p, Origin::Path(path), Some(source.map_err(|e| e.with_context(path))?), whole, None);
         }
         return add_source(s, p, Origin::Path(path), None);
     }
@@ -4267,6 +4273,9 @@ pub(crate) struct Opened {
     /// Shapefile's `.dbf`, `.prj` and `.cpg`) as it was opened: an opening of files changed since
     /// isn't taken, as its features' places, boxes and fields are those of what they held then.
     stamp: Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>,
+    /// A virtual point cloud's tile files as its list named them when it was opened: they are
+    /// looked at again, not the list read again, when the opening is taken on the window thread.
+    tiles: Vec<std::path::PathBuf>,
     source: Result<Box<dyn rustgis_data::source::FeatureSource>, rustgis_data::DataError>,
     /// Its features read whole, when Add Data loads the file instead of keeping it in place (it
     /// holds few enough, and `"stream"` isn't given), so the window doesn't wait for that read.
@@ -4277,12 +4286,12 @@ pub(crate) struct Opened {
 impl Opened {
     /// Whether `path` (and the files it reads) is as it was when it was opened.
     fn current(&self, path: &str) -> bool {
-        self.stamp.is_some() && self.stamp == file_stamp(path)
+        self.stamp.is_some() && self.stamp == stamp_with(path, &self.tiles)
     }
 
     /// Opens a file where the command runs (the command line, Python, or no opening made ahead).
     fn here(open: impl FnOnce() -> rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>) -> Self {
-        Self { stamp: None, source: open(), whole: None }
+        Self { stamp: None, tiles: Vec::new(), source: open(), whole: None }
     }
 
     /// Opens `path` on the read thread, and reads its features whole there too when `may_load`
@@ -4293,13 +4302,13 @@ impl Opened {
         may_load: bool,
         open: impl FnOnce() -> rustgis_data::Result<Box<dyn rustgis_data::source::FeatureSource>>,
     ) -> Self {
-        let stamp = file_stamp(path);
+        let (stamp, tiles) = stamped(path);
         let source = open();
         let whole = match &source {
             Ok(src) if may_load && !streams_by_count(src.info().count) => Some(rustgis_data::source::split::materialize(src.as_ref())),
             _ => None,
         };
-        Self { stamp, source, whole }
+        Self { stamp, tiles, source, whole }
     }
 }
 
@@ -4404,6 +4413,18 @@ fn keep_chosen(src: &mut dyn rustgis_data::source::FeatureSource, fields: Option
 /// `None` when the folder can't be listed or another can't be looked at.
 #[cfg(not(target_arch = "wasm32"))]
 fn file_stamp(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
+    let mut stamp = file_stamp_beside(path)?;
+    let path = Path::new(path);
+    if rustgis_data::vpc::is_vpc_name(&path.to_string_lossy()) {
+        stamp.extend(rustgis_data::vpc::tile_stamps(&rustgis_data::vpc::tile_paths(path)?));
+    }
+    stamp.sort();
+    Some(stamp)
+}
+
+/// [`file_stamp`] of the file and those beside it of its name, without a list's tiles.
+#[cfg(not(target_arch = "wasm32"))]
+fn file_stamp_beside(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
     let path = Path::new(path);
     let stem = path.file_stem()?.to_str()?;
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -4422,9 +4443,26 @@ fn file_stamp(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::ti
             Err(_) => return None,
         }
     }
-    if rustgis_data::vpc::is_vpc_name(&path.to_string_lossy()) {
-        stamp.extend(rustgis_data::vpc::tile_stamps(path)?);
+    Some(stamp)
+}
+
+/// [`file_stamp`] taken on the read thread, with a virtual point cloud's tile files as its list
+/// names them ([`Opened::tiles`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn stamped(path: &str) -> (Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>, Vec<std::path::PathBuf>) {
+    let tiles = if rustgis_data::vpc::is_vpc_name(path) { rustgis_data::vpc::tile_paths(Path::new(path)) } else { Some(Vec::new()) };
+    match tiles {
+        Some(tiles) => (stamp_with(path, &tiles), tiles),
+        None => (None, Vec::new()),
     }
+}
+
+/// [`file_stamp`] with a virtual point cloud's tiles as `tiles` names them, without reading its
+/// list again: a list changed since changes its own stamp.
+#[cfg(not(target_arch = "wasm32"))]
+fn stamp_with(path: &str, tiles: &[std::path::PathBuf]) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
+    let mut stamp = file_stamp_beside(path)?;
+    stamp.extend(rustgis_data::vpc::tile_stamps(tiles));
     stamp.sort();
     Some(stamp)
 }
@@ -4464,10 +4502,10 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
         // A "fields" that isn't a list is refused by add_data, not here.
         let (path, fields, q) = (path.to_string(), chosen_fields(p).ok()?, p.clone());
         return Some(super::reads::ahead(NAME, in_place_key(&path, None, None), move || {
-            let stamp = file_stamp(&path);
+            let (stamp, tiles) = stamped(&path);
             let mut source = rustgis_data::source::open_path(Path::new(&path), None);
             let whole = source.as_mut().ok().and_then(|src| copied_read(src.as_mut(), fields.as_deref(), &q));
-            Opened { stamp, source, whole }
+            Opened { stamp, tiles, source, whole }
         }));
     }
     if is_geojson(path)
@@ -4492,13 +4530,13 @@ fn in_place_ahead(p: &Value, path: &str) -> Option<super::reads::ReadWork> {
         let key = in_place_key(path, text, None);
         let (path, q) = (path.to_string(), p.clone());
         return Some(super::reads::ahead(NAME, key, move || {
-            let stamp = file_stamp(&path);
+            let (stamp, tiles) = stamped(&path);
             let source = rustgis_data::source::open_path_with_lidar_crs(Path::new(&path), None, &[], crs);
             // Read whole here when Add Data copies it: with `"stream": false`, or as an engineering
             // drawing, which is always copied ([`streams_source`]).
             let copy = |src: &dyn rustgis_data::source::FeatureSource| streams_source(src, &q).is_some_and(|(stream, _)| !stream);
             let whole = source.as_ref().ok().filter(|src| copy(src.as_ref())).map(|src| rustgis_data::source::materialize(src.as_ref()));
-            Opened { stamp, source, whole }
+            Opened { stamp, tiles, source, whole }
         }));
     }
     if !lower.ends_with(".shp") {

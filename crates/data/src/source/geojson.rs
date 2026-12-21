@@ -117,6 +117,8 @@ struct Scan {
     paced_to: u64,
     /// Cancel was pressed: the scan stops.
     stopped: bool,
+    /// A feature names a LAS or LAZ file among its assets ([`crate::vpc::NAMES_POINT_CLOUDS`]).
+    names_point_clouds: bool,
 }
 
 /// Features between looks at Cancel (and progress counts) while a file is scanned or converted.
@@ -139,6 +141,7 @@ impl Scan {
     /// One element of `"features"`, read from `len` bytes at `offset` (with the comma and
     /// whitespace before it).
     fn feature(&mut self, f: &Json, offset: u64, len: u64) {
+        self.names_point_clouds |= crate::vpc::names_point_cloud(f);
         // Other values than objects are kept as features without geometry or values, as when
         // read whole, so features have the same ids both ways.
         // Every feature's properties count in the schema, those with unreadable geometry too.
@@ -294,12 +297,8 @@ impl GeoJsonSource {
         let mut notes = crate::loss::Notes::new();
         members.report(scan.skipped, &mut notes);
         // A virtual point cloud's list under another name is read as its tiles' outlines, and said.
-        if let Some(place) = scan.places.first() {
-            file.rewind()?;
-            let (mut pos, mut buf) = (0u64, Vec::new());
-            if read_place(&mut BufReader::new(&mut file), &mut pos, &mut buf, place).is_some_and(|f| crate::vpc::names_point_cloud(&f)) {
-                notes.push(crate::loss::Note::plain(crate::vpc::NAMES_POINT_CLOUDS));
-            }
+        if scan.names_point_clouds {
+            notes.push(crate::loss::Note::plain(crate::vpc::NAMES_POINT_CLOUDS));
         }
         let reproject = Reproject::known(declared_crs(&rest, &mut notes)?);
         // The declaration may come after the features, so only now can each be tried: those with
