@@ -7842,9 +7842,20 @@ fn read_zip_layers_budget(
 /// [`read_zip_layers_with_encoding`] of the zip `file` on this computer, read from the file a member
 /// at a time, so the archive isn't held in memory: its Shapefiles' `.shp` and `.dbf` as they inflate,
 /// its other members whole as [`read_zip_layers`] reads them.
+/// Its members are read from the file more than once (a Shapefile's `.dbf` twice, each checked
+/// against its checksum): a file that changes while it is read (its size or time) is refused rather
+/// than read as a mix of two archives.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_zip_layers_file(file_name: &str, file: &std::fs::File, opts: &CsvOptions, encoding: Option<&str>) -> Result<Vec<LayerRead>> {
-    read_zip_source(file_name, file, opts, &mut csv_memory_budget(), encoding)
+    let stamp = || file.metadata().ok().map(|m| (m.len(), m.modified().ok()));
+    let before = stamp();
+    let reads = read_zip_source(file_name, file, opts, &mut csv_memory_budget(), encoding)?;
+    if stamp() != before {
+        return Err(DataError::Format(format!(
+            "{file_name}: the archive changed while it was read; add it again once nothing is writing to it"
+        )));
+    }
+    Ok(reads)
 }
 
 /// The layers of the zip `archive` ([`read_zip_layers_budget`]). A Shapefile's `.shp` and `.dbf`
@@ -7946,9 +7957,17 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let inflated = std::cell::Cell::new(crate::zip::MAX_TOTAL);
     let inflate = |entry: &crate::zip::Entry| {
         let mut left = inflated.get();
-        let bytes = crate::zip::inflate(&mut archive.reader(), entry, &mut left).map_err(archive_error);
+        let bytes = crate::zip::inflate(archive.reader(), entry, &mut left).map_err(archive_error);
         inflated.set(left);
         bytes
+    };
+    // A member the read leaves unused is still checked whole (its size and checksum), as when every
+    // member was inflated whole, without holding it.
+    let check = |entry: &crate::zip::Entry| {
+        let mut left = inflated.get();
+        let checked = crate::zip::check(archive.reader(), entry, &mut left).map_err(archive_error);
+        inflated.set(left);
+        checked
     };
     if let Some(encoding) = encoding
         && entries.iter().flatten().any(|e| ext_of(&e.name) == "dbf")
@@ -8005,7 +8024,9 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         if out.len() >= MAX_ZIP_LAYERS {
             skipped.push(format!("{n} (past the {MAX_ZIP_LAYERS}-layer limit)"));
             // Its `.dbf` goes with it, as a read one's does: it isn't a table of its own.
-            let _ = take(&mut entries, &stem(&n), "dbf");
+            if let Some(dbf) = take(&mut entries, &stem(&n), "dbf") {
+                check(&dbf)?;
+            }
             continue;
         }
         let base = stem(&n);
@@ -8014,7 +8035,11 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             skipped.push(format!("{n} (no .dbf beside it)"));
             continue;
         };
-        let Some(shp) = take(&mut entries, &base, "shp") else { continue };
+        // Never so: the `.shp` named is this stem's only one, as the names were checked above.
+        let Some(shp) = take(&mut entries, &base, "shp") else {
+            skipped.push(format!("{n} (no .shp beside it)"));
+            continue;
+        };
         let shx = take_whole(&mut entries, &base, "shx")?;
         let prj = take_whole(&mut entries, &base, "prj")?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let cpg = take_whole(&mut entries, &base, "cpg")?;
@@ -8074,6 +8099,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     for entry in others {
         let n = entry.name.clone();
         if ext_of(&n) == "mid" {
+            check(&entry)?;
             skipped.push(format!("{n} (no .mif beside it)"));
             continue;
         }
@@ -8197,6 +8223,12 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             Err(DataError::Cancelled) => return Err(DataError::Cancelled),
             Err(e) => skipped.push(format!("{n} ({e})")),
         }
+    }
+    // The members no layer used (a `.shx`, `.prj` or `.cpg` without its `.shp`, a `.shp` without
+    // its `.dbf` or past the layer limit) are checked as the others were.
+    for entry in entries.iter().flatten() {
+        crate::progress::check()?;
+        check(entry)?;
     }
     // At most this many skipped members are named; the rest are counted.
     const NAMED_SKIPPED: usize = 20;
@@ -8481,9 +8513,11 @@ struct ZipShapefile<R> {
 /// and `.dbf` are never held whole, only its `.shx` (8 bytes a shape), `.prj` and `.cpg`. The
 /// `.dbf` is inflated twice: a first pass counts what [`dbf_reader`] finds in a whole file (its text
 /// that isn't valid in its encoding, its records marked deleted) and checks it is whole, then it is
-/// read. The `.shp` is checked once read. `advise` is given the `.dbf`'s language driver for its
-/// advisory notes. A damaged member is the archive's error (the outer `Err`, said as a zip's member is);
-/// anything else is the layer's (the inner one).
+/// read. Unless the read is cancelled, both are checked whole once it ends, whether it gave a
+/// layer or not: the `.shp`, and the `.dbf` as the second pass read it, so both passes read the
+/// bytes its directory's checksum names. `advise` is given the `.dbf`'s language driver for its
+/// advisory notes. A damaged member is the archive's error (the outer `Err`, said as a zip's member
+/// is); anything else is the layer's (the inner one).
 fn read_zip_shapefile<R: std::io::Read + std::io::Seek>(
     parts: ZipShapefile<R>,
     name: &str,
@@ -8492,18 +8526,39 @@ fn read_zip_shapefile<R: std::io::Read + std::io::Seek>(
     advise: impl FnOnce(u8),
 ) -> std::result::Result<Result<(Dataset, ReadReport)>, String> {
     let ZipShapefile { mut shp, shx, mut dbf, prj, cpg } = parts;
+    let read = zip_shapefile_passes(&mut shp, shx, &mut dbf, prj, cpg, name, crs, override_name, advise)?;
+    if !matches!(read, Err(DataError::Cancelled)) {
+        dbf.finish()?;
+        shp.finish()?;
+    }
+    Ok(read)
+}
+
+/// [`read_zip_shapefile`]'s two passes over the `.dbf`, and its read of the `.shp` with the second.
+#[expect(clippy::too_many_arguments, reason = "the members of a zipped Shapefile, and how its layer is read")]
+fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
+    shp: &mut crate::zip::Member<R>,
+    shx: Option<Vec<u8>>,
+    dbf: &mut crate::zip::Member<R>,
+    prj: Option<String>,
+    cpg: Option<Vec<u8>>,
+    name: &str,
+    crs: Option<Crs>,
+    override_name: Option<&str>,
+    advise: impl FnOnce(u8),
+) -> std::result::Result<Result<(Dataset, ReadReport)>, String> {
     // A read error of a damaged member is the archive's.
     let fault = |m: &crate::zip::Member<R>| m.fault().map(str::to_string);
     let dbf_error = |e: std::io::Error| DataError::Format(format!("{name}: the .dbf: {e}"));
-    let mut head = match read_upto(&mut dbf, 32) {
+    let mut head = match read_upto(dbf, 32) {
         Ok(head) => head,
-        Err(e) => return fault(&dbf).map_or_else(|| Ok(Err(dbf_error(e))), Err),
+        Err(e) => return fault(dbf).map_or_else(|| Ok(Err(dbf_error(e))), Err),
     };
     let header_len = usize::from(u16::from_le_bytes([head.get(8).copied().unwrap_or(0), head.get(9).copied().unwrap_or(0)]));
     if header_len > head.len() {
-        match read_upto(&mut dbf, header_len - head.len()) {
+        match read_upto(dbf, header_len - head.len()) {
             Ok(rest) => head.extend(rest),
-            Err(e) => return fault(&dbf).map_or_else(|| Ok(Err(dbf_error(e))), Err),
+            Err(e) => return fault(dbf).map_or_else(|| Ok(Err(dbf_error(e))), Err),
         }
     }
     advise(head.get(29).copied().unwrap_or(0));
@@ -8520,13 +8575,24 @@ fn read_zip_shapefile<R: std::io::Read + std::io::Seek>(
     let (record_len, records) = (le(10, false), le(4, true));
     let mut rows = Records::new(count.row_len, count.rows);
     let mut marks = Records::new(usize::try_from(record_len).unwrap_or(0), usize::try_from(records).unwrap_or(usize::MAX));
-    let mut deleted = Vec::new();
+    // The positions of the records marked deleted, held within what a file read whole may take, as
+    // a whole `.dbf`'s are (`take_deleted`): past it, or past what can be had, the layer is refused.
+    let room = usize::try_from(max_bytes()).unwrap_or(usize::MAX) / size_of::<usize>();
+    let (mut deleted, mut too_many) = (Vec::<usize>::new(), false);
     let mut feed = |piece: &[u8], count: &mut crate::dbf::NotUtf8| {
         rows.feed(piece, &mut |_, row| count.row(row, &encoding));
         marks.feed(piece, &mut |k, record| {
-            if record.first() == Some(&b'*') {
-                deleted.push(k);
+            if record.first() != Some(&b'*') || too_many {
+                return;
             }
+            if deleted.len() == deleted.capacity() {
+                let more = deleted.len().max(64).min(room.saturating_sub(deleted.len()));
+                if more == 0 || deleted.try_reserve_exact(more).is_err() {
+                    too_many = true;
+                    return;
+                }
+            }
+            deleted.push(k);
         });
     };
     feed(head.get(header_len..).unwrap_or_default(), &mut count);
@@ -8535,33 +8601,36 @@ fn read_zip_shapefile<R: std::io::Read + std::io::Seek>(
         if let Err(e) = crate::progress::check() {
             return Ok(Err(e));
         }
-        match std::io::Read::read(&mut dbf, &mut piece) {
+        match std::io::Read::read(dbf, &mut piece) {
             Ok(0) => break,
             Ok(n) => feed(piece.get(..n).unwrap_or_default(), &mut count),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return fault(&dbf).map_or_else(|| Ok(Err(dbf_error(e))), Err),
+            Err(e) => return fault(dbf).map_or_else(|| Ok(Err(dbf_error(e))), Err),
         }
     }
     drop(feed);
     drop(piece);
     dbf.finish()?;
+    if too_many {
+        return Ok(Err(DataError::Format(format!("{name}: the Shapefile's deleted records are too large"))));
+    }
     let (names, not_utf8) = count.finish();
     notes.extend(crate::dbf::not_utf8_names_note(&names, encoding.name()));
     let (date_columns, decimals) = patch_dbf_header(&mut head);
     // The second pass, from the start.
     let read = (|| {
-        std::io::Seek::rewind(&mut dbf)?;
+        dbf.start_again();
         // Only whole records, as `take_deleted` looks at them.
         let whole = dbf.size().saturating_sub(header_len as u64).checked_div(record_len).unwrap_or(0);
         let records = Some((header_len as u64, record_len, records.min(whole)));
-        let source = Patched { inner: &mut dbf, head, records, at: 0 };
+        let source = Patched { inner: &mut *dbf, head, records, at: 0 };
         let dbf_read = dbf_open(source, encoding, notes, not_utf8, deleted, &date_columns, decimals, name)?;
         let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
-        let mut shp_head = read_upto(&mut shp, 100)?;
+        let mut shp_head = read_upto(shp, 100)?;
         let orig_header: Option<[u8; 100]> = shp_head.get(..100).and_then(|h| h.try_into().ok());
         let actual_shp_len = usize::try_from(shp.size()).unwrap_or(usize::MAX);
         let stale_header = patch_shp_header_length(&mut shp_head, actual_shp_len);
-        let source = Patched { inner: &mut shp, head: shp_head, records: None, at: 0 };
+        let source = Patched { inner: &mut *shp, head: shp_head, records: None, at: 0 };
         let shapes = match shx {
             Some(shx) => shapefile::ShapeReader::with_shx(source, std::io::Cursor::new(shx)),
             None => shapefile::ShapeReader::new(source),
@@ -8579,11 +8648,8 @@ fn read_zip_shapefile<R: std::io::Read + std::io::Seek>(
             override_name,
         )
     })();
-    if let Some(fault) = fault(&dbf).or_else(|| fault(&shp)) {
+    if let Some(fault) = fault(dbf).or_else(|| fault(shp)) {
         return Err(fault);
-    }
-    if read.is_ok() {
-        shp.finish()?;
     }
     Ok(read)
 }
@@ -16794,6 +16860,94 @@ mod tests {
         assert!(e.contains("p.shp is too large: it expands to 1536 MiB"), "{e}");
         let e = read_zip("p.zip", &claiming(&[("p.shp", 0x2000_0000), ("p.dbf", 0x3000_0000)])).unwrap_err().to_string();
         assert!(e.contains("p.dbf is too large: it expands to") && e.contains("left to expand from this archive"), "{e}");
+    }
+
+    /// A zipped Shapefile read as its members inflate is checked and bounded as when they were held
+    /// whole: a `.shx` whose offsets run backwards reads as its files do (the `.shp` held whole once,
+    /// not inflated again for each shape), the records marked deleted are held within what a file
+    /// read whole may take, and a member is checked whole whatever the read makes of it: a `.shp`
+    /// whose `.dbf` can't be read, and members no layer uses.
+    #[test]
+    fn a_zipped_shapefile_is_checked_and_bounded_as_when_held_whole() {
+        let mut ds = Dataset::new("p", GeometryType::Point, vec![Field::new("owner", FieldType::Text)]);
+        for i in 0..5000 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![Value::Text(format!("owner {i}"))]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shp = dir.path().join("p.shp");
+        write_path(&ds, &shp).unwrap();
+        // The files beside the Shapefile, some replaced, and others added.
+        let members = |with: &[(&str, Vec<u8>)]| -> Vec<(String, Vec<u8>)> {
+            let mut files: Vec<(String, Vec<u8>)> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .map(|p| (p.file_name().unwrap().to_string_lossy().into_owned(), std::fs::read(p).unwrap()))
+                .filter(|(n, _)| !with.iter().any(|(w, _)| w == n))
+                .collect();
+            files.extend(with.iter().map(|(n, b)| (n.to_string(), b.clone())));
+            files.sort();
+            files
+        };
+        // The zip of `files` with the checksum its central directory gives `name` wrong.
+        let wrong_crc = |files: &[(String, Vec<u8>)], name: &str| {
+            let mut zip = crate::zip::write(files).unwrap();
+            let mut at = 0;
+            while let Some(i) = zip.get(at..).and_then(|z| z.windows(4).position(|w| w == b"PK\x01\x02")).map(|i| at + i) {
+                let len = usize::from(u16::from_le_bytes([zip[i + 28], zip[i + 29]]));
+                if zip[i + 46..i + 46 + len] == *name.as_bytes() {
+                    zip[i + 16] ^= 1;
+                }
+                at = i + 46;
+            }
+            zip
+        };
+        let from_file = |zip: &[u8]| {
+            let archive = dir.path().join("p.zip.part");
+            std::fs::write(&archive, zip).unwrap();
+            let file = std::fs::File::open(&archive).unwrap();
+            let read = read_zip_layers_file("p.zip", &file, &CsvOptions::default(), None);
+            std::fs::remove_file(&archive).unwrap();
+            read
+        };
+        // A `.shx` whose offsets run backwards: the shapes in its order, each with its record.
+        let shx = std::fs::read(shp.with_extension("shx")).unwrap();
+        let mut backwards = shx[..100].to_vec();
+        backwards.extend(shx[100..].as_chunks::<8>().0.iter().rev().flatten());
+        std::fs::write(shp.with_extension("shx"), &backwards).unwrap();
+        let (plain, _) = read_shapefile_in(&shp, "p", None).unwrap();
+        assert_eq!(plain.features.geometry(0), Some(&Geometry::Point(Coord::new(4999.0, 1.0))));
+        let zip = crate::zip::write(&members(&[])).unwrap();
+        for read in [from_file(&zip).unwrap(), read_zip_layers("p.zip", &zip, &CsvOptions::default()).unwrap()] {
+            let [LayerRead { mut dataset, .. }] = <[LayerRead; 1]>::try_from(read).ok().unwrap();
+            dataset.source.clone_from(&plain.source);
+            assert_eq!(dataset, plain);
+        }
+        std::fs::write(shp.with_extension("shx"), &shx).unwrap();
+        // 600 records marked deleted: their positions take 4800 bytes.
+        let mut dbf = std::fs::read(shp.with_extension("dbf")).unwrap();
+        let (header, record) = (usize::from(u16::from_le_bytes([dbf[8], dbf[9]])), usize::from(u16::from_le_bytes([dbf[10], dbf[11]])));
+        for k in 0..600 {
+            dbf[header + k * record] = b'*';
+        }
+        let zip = crate::zip::write(&members(&[("p.dbf", dbf.clone())])).unwrap();
+        let e = with_max_bytes(4096, || from_file(&zip)).err().unwrap().to_string();
+        assert!(e.contains("p: the Shapefile's deleted records are too large"), "{e}");
+        assert_eq!(from_file(&zip).unwrap()[0].dataset.features.len(), 4400);
+        // A `.shp` whose `.dbf` can't be read is still checked.
+        let files = members(&[("p.dbf", Vec::new())]);
+        let skipped = from_file(&crate::zip::write(&files).unwrap()).err().unwrap().to_string();
+        assert!(skipped.contains("p.shp") && !skipped.contains("checksum"), "{skipped}");
+        let damaged = from_file(&wrong_crc(&files, "p.shp")).err().unwrap().to_string();
+        assert!(damaged.contains("p.shp is damaged (checksum mismatch)"), "{damaged}");
+        // Members no layer uses: a `.mid` without its `.mif`, a `.shx` without its `.shp`.
+        let files = members(&[("lone.mid", b"1,2\n".to_vec()), ("lone.shx", shx[..100].to_vec())]);
+        assert_eq!(from_file(&crate::zip::write(&files).unwrap()).unwrap().len(), 1);
+        for name in ["lone.mid", "lone.shx"] {
+            let zip = wrong_crc(&files, name);
+            for e in [from_file(&zip).err().unwrap(), read_zip_layers("p.zip", &zip, &CsvOptions::default()).err().unwrap()] {
+                assert!(e.to_string().contains(&format!("{name} is damaged (checksum mismatch)")), "{e}");
+            }
+        }
     }
 
     /// A Shapefile reads the same from a zip, its members read as they inflate, as from its files:

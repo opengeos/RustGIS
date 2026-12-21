@@ -13632,6 +13632,19 @@ fn files_read_whole_take_the_size_read_into_memory() {
             assert!(rustgis_data::io::with_max_bytes(size, || s.run(command, &params)).is_ok(), "{command} {path}");
         }
     }
+    // A zip, though read from its file a member at a time, is refused past the same size, as when
+    // it was read whole.
+    let zip = dir.join("places.zip");
+    let geojson = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8.5,47.4]}}]}"#;
+    std::fs::write(&zip, rustgis_data::zip::write(&[("places.geojson".into(), geojson.to_vec())]).unwrap()).unwrap();
+    let (path, size) = (zip.display().to_string(), std::fs::metadata(&zip).unwrap().len());
+    let mut s = new_session(Project::default());
+    let params = json!({"path": path});
+    let e = rustgis_data::io::with_max_bytes(size - 1, || s.run("layer.addData", &params).unwrap_err());
+    assert_eq!(e, rustgis_data::io::file_size_error(&path, size - 1));
+    // (At its own size the member's reader would take its budget from that limit too.)
+    let added = s.run("layer.addData", &params);
+    assert!(added.is_ok(), "{added:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

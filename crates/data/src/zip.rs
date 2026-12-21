@@ -694,17 +694,31 @@ pub(crate) fn entries(src: &mut (impl std::io::Read + Seek), mut want: impl FnMu
         .collect()
 }
 
-/// `entry` of `src` inflated whole, as [`read_matching`] inflates a member: refused before it is
-/// inflated past [`MAX_ENTRY`] or what is left of `budget` (which it then takes from), and checked
-/// as it checks one.
-pub(crate) fn inflate(src: &mut (impl std::io::Read + Seek), entry: &Entry, budget: &mut usize) -> Result<Vec<u8>, String> {
+/// `entry` of `src` inflated whole, as [`read_matching`] inflates a member: refused before anything
+/// is read when it would expand past [`MAX_ENTRY`] or what is left of `budget` (which it then takes
+/// from), or its method or sizes are wrong, and checked as it checks one. Its compressed bytes are
+/// taken through a [`Member`], a window at a time, so only what it expands to is held.
+pub(crate) fn inflate(src: impl std::io::Read + Seek, entry: &Entry, budget: &mut usize) -> Result<Vec<u8>, String> {
+    use std::io::Read;
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
     check_expands(entry, size, *budget)?;
-    let csize = usize::try_from(entry.csize).map_err(|_| format!("{} is damaged", entry.name))?;
-    let body = read_at(src, entry.data_at, csize).ok_or_else(|| "not a zip archive (or a damaged one)".to_string())?;
-    let data = inflated(&entry.name, entry.method, &body, size, entry.crc)?;
-    *budget -= data.len();
+    let mut member = Member::new(src, entry.clone())?;
+    let mut data = Vec::new();
+    data.try_reserve_exact(size).map_err(|_| format!("{} is too large to read (not enough memory)", entry.name))?;
+    if let Err(e) = member.read_to_end(&mut data) {
+        return Err(member.fault().map_or_else(|| format!("{}: {e}", entry.name), str::to_string));
+    }
+    member.finish()?;
+    *budget -= size;
     Ok(data)
+}
+
+/// Checks `entry` of `src` is whole (its size and checksum) without holding it, a window at a time:
+/// for a member the read doesn't use, which reading the archive whole checked too. It takes what the
+/// member expands to from `budget`, as [`inflate`] does.
+pub(crate) fn check(src: impl std::io::Read + Seek, entry: &Entry, budget: &mut usize) -> Result<(), String> {
+    expands_within(entry, budget)?;
+    Member::new(src, entry.clone())?.finish()
 }
 
 /// Takes what `entry` says it expands to from `budget`, refused as [`inflate`] refuses it: for a
@@ -735,11 +749,15 @@ fn check_expands(entry: &Entry, size: usize, budget: usize) -> Result<(), String
 const WINDOW: usize = 64 << 10;
 
 /// A member of an archive ([`entries`]) read as a stream from `src` (stored or deflated), inflated a
-/// window at a time as it is read, so it is never held whole. It seeks: within the window it holds,
-/// forward by inflating up to the place, and back before the window by starting again from the
-/// member's start. A seek takes effect only at the next read, so a reader that returns to an earlier
-/// place before each jump forward (as `shapefile`'s returns to its header after each shape) costs
-/// nothing. Its checksum is checked once it has been inflated to its end ([`Member::finish`]
+/// window at a time as it is read, so it is never held whole while it is read in order. It seeks:
+/// within the window it holds, and forward by inflating up to the place. A read before the window
+/// means the member is read out of order (a `.shx` whose offsets don't ascend): rather than inflate
+/// it again from its start for each such read, it is inflated once more from its start and held
+/// whole from then on (within what its directory says it expands to, which the caller has counted),
+/// so it is never inflated more than twice. A seek takes effect only at the next read, so a reader
+/// that returns to an earlier place before each jump forward (as `shapefile`'s returns to its header
+/// after each shape) costs nothing. [`Member::start_again`] reads it again from its start, a window
+/// at a time. Its checksum is checked once it has been inflated to its end ([`Member::finish`]
 /// inflates what is left); one that doesn't match, inflates to another size than its directory says
 /// or can't be inflated is said as [`read_matching`] says it, by its name, in the read's error and in
 /// [`Member::finish`].
@@ -760,6 +778,8 @@ pub(crate) struct Member<R> {
     crc: u32,
     /// The deflated stream's end has been reached.
     ended: bool,
+    /// It is read out of order, so held whole once inflated again.
+    whole: bool,
     /// What is wrong with the member, once found.
     fault: Option<String>,
 }
@@ -784,6 +804,7 @@ impl<R: std::io::Read + Seek> Member<R> {
             inflater,
             crc: u32::MAX,
             ended: false,
+            whole: false,
             fault: None,
         })
     }
@@ -796,6 +817,14 @@ impl<R: std::io::Read + Seek> Member<R> {
     /// What is wrong with the member, found while it was read.
     pub(crate) fn fault(&self) -> Option<&str> {
         self.fault.as_deref()
+    }
+
+    /// Reads it again from its start, a window at a time, its checksum counted again: what is read
+    /// after is checked against its directory as the first read was.
+    pub(crate) fn start_again(&mut self) {
+        self.restart();
+        // A member held whole lets it go.
+        (self.want, self.whole, self.win) = (0, false, Vec::new());
     }
 
     /// Inflates what is left of the member, checking it is whole: its size and checksum.
@@ -835,20 +864,25 @@ impl<R: std::io::Read + Seek> Member<R> {
         }
     }
 
-    /// Replaces the window with the next bytes of the member, up to [`WINDOW`]; at its end checks
-    /// it is whole.
+    /// Replaces the window with the next bytes of the member, up to [`WINDOW`] (all that is left
+    /// once it is held whole); at its end checks it is whole.
     fn refill(&mut self) -> std::io::Result<()> {
         use miniz_oxide::{MZError, MZFlush, MZStatus};
         let start = self.end();
-        let room = usize::try_from(self.entry.size - start).unwrap_or(usize::MAX).min(WINDOW);
+        let room = usize::try_from(self.entry.size - start).unwrap_or(usize::MAX).min(if self.whole { usize::MAX } else { WINDOW });
         self.win.clear();
+        if self.win.try_reserve_exact(room).is_err() {
+            return Err(self.failed("is too large to hold to be read out of order (not enough memory)"));
+        }
         self.win.resize(room, 0);
         self.win_at = start;
         let mut filled = 0;
         while filled < room {
             if self.inflater.is_none() {
-                let Some(bytes) = read_at(&mut self.src, self.entry.data_at + start, room) else { return Err(self.failed("is damaged")) };
-                self.win.copy_from_slice(&bytes);
+                let at = self.entry.data_at + start;
+                if self.src.seek(SeekFrom::Start(at)).and_then(|_| self.src.read_exact(&mut self.win)).is_err() {
+                    return Err(self.failed("is damaged"));
+                }
                 filled = room;
                 break;
             }
@@ -925,6 +959,7 @@ impl<R: std::io::Read + Seek> std::io::Read for Member<R> {
         }
         if self.want < self.win_at {
             self.restart();
+            self.whole = true;
         }
         while self.want >= self.end() {
             if self.end() >= self.entry.size {
@@ -1043,20 +1078,32 @@ mod tests {
         let archive = write(&[("t".into(), text.clone()), ("n".into(), noise.clone()), ("e".into(), Vec::new())]).unwrap();
         let found = entries(&mut Cursor::new(archive.as_slice()), |_| true).unwrap();
         assert_eq!((found[0].method, found[1].method), (8, 0));
+        let mut budget = MAX_TOTAL;
         for (entry, data) in found.iter().zip([&text, &noise, &Vec::new()]) {
             let mut member = Member::new(Cursor::new(archive.as_slice()), entry.clone()).unwrap();
             let mut all = Vec::new();
             member.read_to_end(&mut all).unwrap();
             assert_eq!(&all, data, "{}", entry.name);
+            assert!(member.win.len() <= WINDOW, "{}", entry.name);
+            // Read out of order, it is inflated once more and held whole, not again for each read.
             for at in [10, 140_000, 5, 70_000, 65_530, data.len().saturating_sub(3)].into_iter().filter(|at| at + 3 <= data.len()) {
                 member.seek(SeekFrom::Start(at as u64)).unwrap();
                 let mut three = [0; 3];
                 member.read_exact(&mut three).unwrap();
                 assert_eq!(&three, &data[at..at + 3], "{} at {at}", entry.name);
+                assert!(member.whole && member.win_at == 0 && member.win.len() == data.len(), "{} at {at}", entry.name);
             }
             assert_eq!(member.seek(SeekFrom::End(0)).unwrap(), data.len() as u64);
             assert_eq!(member.read(&mut [0; 4]).unwrap(), 0);
             assert!(member.finish().is_ok() && member.fault().is_none());
+            // Read again from its start, a window at a time, and checked again.
+            member.start_again();
+            let mut again = Vec::new();
+            member.read_to_end(&mut again).unwrap();
+            assert!(&again == data && !member.whole && member.win.len() <= WINDOW, "{}", entry.name);
+            assert!(member.finish().is_ok());
+            // Inflated whole, through the same reader.
+            assert_eq!(&inflate(Cursor::new(archive.as_slice()), entry, &mut budget).unwrap(), data);
         }
         let read = |archive: &[u8], entry: &Entry| {
             let mut member = Member::new(Cursor::new(archive), entry.clone()).unwrap();
@@ -1084,6 +1131,13 @@ mod tests {
         empty.crc ^= 1;
         assert_eq!(read(&archive, &empty).1, Err("e is damaged (checksum mismatch)".into()));
         assert!(Member::new(Cursor::new(archive.as_slice()), Entry { size: 1, ..found[1].clone() }).is_err());
+        // A stored member whose sizes differ is refused before its body is read, whole or checked.
+        let mismatched = Entry { size: 1, ..found[1].clone() };
+        assert_eq!(inflate(Cursor::new(archive.as_slice()), &mismatched, &mut budget), Err("n is damaged (wrong size)".into()));
+        assert_eq!(check(Cursor::new(archive.as_slice()), &mismatched, &mut budget), Err("n is damaged (wrong size)".into()));
+        // A damaged member read whole says so as a member read as a stream does.
+        assert!(inflate(Cursor::new(flipped.as_slice()), t, &mut budget).is_err_and(|e| e.starts_with("t is damaged")));
+        assert_eq!(check(Cursor::new(archive.as_slice()), &wrong, &mut budget), Err("t is damaged (checksum mismatch)".into()));
     }
 
     #[test]
