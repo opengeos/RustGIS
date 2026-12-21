@@ -2181,5 +2181,48 @@ fn a_saved_conversion_that_fails_to_open_in_place_says_so_once() {
         // The next pass has nothing more to say of it.
         cli.notice_landed_rasters();
         assert_eq!(cli.notices_since(mark).iter().filter(|n| n.text.contains("Survey:")).count(), 1, "{:?}", cli.notices_since(mark));
+
+        // A window, its frames taking what lands off them, says it too, once.
+        let mut w = window();
+        let mark = w.notice_mark();
+        w.run("project.open", &json!({"path": project})).unwrap();
+        for _ in 0..3 {
+            let mut copy = w.map().layers[0].source.clone().unwrap();
+            let _ = copy.wait_open(std::time::Duration::from_secs(60));
+            w.notice_landed_rasters();
+        }
+        let source = w.map().layers[0].source.as_ref().unwrap();
+        assert!(!source.is_open() && !source.is_pending() && source.error.is_some(), "{:?}", source.error);
+        let notices = w.notices_since(mark);
+        let said: Vec<_> = notices.iter().filter(|n| n.text.contains("Survey")).map(|n| n.loss()).collect();
+        assert_eq!(said, [Some(rustgis_engine::data::loss::LossCode::DroppedUnreadableLayer)], "{notices:?}");
+    }
+}
+
+/// A layer converted from an address, its saved conversion gone, says once that it can't be read,
+/// in place and in a window alike (#5113).
+#[test]
+fn a_conversion_of_an_address_that_cannot_be_made_again_is_said_once() {
+    let f = Fixture::new("gone-conversion-of-address");
+    let project = not_kept_project(&f, false, false);
+    // No GDAL driver reads it, so nothing is asked of a server.
+    let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+    *value.pointer_mut("/maps/0/layers/0/source/gdal/path").unwrap() = json!("nothing://removed.gdb");
+    std::fs::write(&project, serde_json::to_vec(&value).unwrap()).unwrap();
+    std::fs::remove_file(f.file("converted.fgb")).unwrap();
+
+    for mut s in [session(), window()] {
+        let mark = s.notice_mark();
+        s.run("project.open", &json!({"path": project})).unwrap();
+        for _ in 0..3 {
+            let mut copy = s.map().layers[0].source.clone().unwrap();
+            let _ = copy.wait_open(std::time::Duration::from_secs(60));
+            s.notice_landed_rasters();
+        }
+        let source = s.map().layers[0].source.as_ref().unwrap();
+        assert!(!source.is_open() && !source.is_pending() && source.error.is_some(), "{:?}", source.error);
+        let notices = s.notices_since(mark);
+        let said: Vec<_> = notices.iter().filter(|n| n.text.contains("Survey")).map(|n| n.loss()).collect();
+        assert_eq!(said, [Some(rustgis_engine::data::loss::LossCode::DroppedUnreadableLayer)], "{notices:?}");
     }
 }

@@ -1748,6 +1748,15 @@ impl SourceLayer {
         p.filter(|p| crate::paths::is_local(p))
     }
 
+    /// Whether this layer shows a conversion of an original that is not a local file
+    /// ([`SourceLayer::linked_file`]): a GDAL dataset or a DuckDB file's table at an address.
+    pub fn converted_from_address(&self) -> bool {
+        self.embedded.is_none()
+            && !self.is_database()
+            && self.linked_file().is_none()
+            && (self.gdal.is_some() || self.duckdb.as_ref().is_some_and(|d| d.sql.is_none() && d.table.is_some()))
+    }
+
     /// A read failure with the linked file and the repair action, when it has a local source.
     /// The caller supplies the layer's current name, which can differ from the file's name.
     pub fn read_error(&self) -> Option<String> {

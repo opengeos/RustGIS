@@ -4073,15 +4073,22 @@ impl Session {
         let mut not_utf8 = Vec::new();
         let mut converted = Vec::new();
         let mut source_errors = notice_text::SourceFailures::default();
+        let mut address_errors = notice_text::SourceFailures::default();
         for map in &mut self.project.maps {
             for layer in &mut map.layers {
-                // Only a source with a local file is said here; others keep their error for their own reports.
+                // Only a source with a local file, or converted from an address, is said here; others
+                // keep their error for their own reports.
                 if let Some(source) = &mut layer.source
                     && source.linked_file().is_some()
                     && let Some(error) = source.error_unsaid()
                     && let Some(path) = source.linked_file()
                 {
                     source_errors.push(&error, format!("{}: {path}", layer.name));
+                }
+                if let Some(source) = layer.source.as_mut().filter(|source| source.converted_from_address())
+                    && let Some(error) = source.error_unsaid()
+                {
+                    address_errors.push(&error, layer.name.clone());
                 }
                 // Values in date fields that weren't dates, once for a layer read in place.
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
@@ -4147,7 +4154,7 @@ impl Session {
                 None => self.notify_text(note, false),
             }
         }
-        for message in source_errors.notices(true) {
+        for message in source_errors.notices(true).chain(address_errors.notices(false)) {
             // The layers stay without their data, so `--strict` stops on it like the other kinds;
             // Warning matches the other `dropped.unreadable-layer` notices because the project
             // still opens and the affected layer is listed under Needs attention (#4792).

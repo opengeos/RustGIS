@@ -2287,8 +2287,12 @@ impl Project {
                             Err(e) => {
                                 log::warn!("{}: {e}", l.name);
                                 // The session already reports errors that name a local file.
-                                if l.source.as_ref().is_some_and(|src| src.linked_file().is_none()) {
+                                if let Some(src) = l.source.as_mut().filter(|src| src.linked_file().is_none()) {
                                     unread_vectors.add(1, &l.name);
+                                    // Said with the open: the session's pass has nothing more to say of it.
+                                    if src.converted_from_address() {
+                                        let _ = src.error_unsaid();
+                                    }
                                 }
                             }
                         }
