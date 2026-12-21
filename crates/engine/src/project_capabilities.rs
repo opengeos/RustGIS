@@ -6089,7 +6089,7 @@ mod tests {
             (&["layout-element-shadow"], "layout.addElement", json!({"kind": "rectangle", "shadow": {}})),
             (&["layout-element-shadow", "layout-ellipse-shadow"], "layout.addElement", json!({"kind": "circle", "shadow": {}})),
             (
-                &["layout-element-shadow", "layout-frame-picture-text-shadow"],
+                &["layout-element-background", "layout-element-shadow", "layout-frame-picture-text-shadow"],
                 "layout.addElement",
                 json!({"kind": "text", "background": {}, "shadow": {}}),
             ),

@@ -887,3 +887,34 @@ fn a_frames_shadow_is_a_picture_in_its_svg_group() {
     let (plain, cast) = (svg(false), svg(true));
     assert_eq!(cast.matches("<image").count(), plain.matches("<image").count() + 1);
 }
+
+/// A polygon frame's thick border casts its shadow out to the tip of a sharp corner's miter, which
+/// reaches past where a square corner's would (#3458).
+#[test]
+fn a_polygon_frames_sharp_border_corner_casts_its_shadow() {
+    let mut l = frame_layout(Coord::new(0.0, 0.0), FrameShape::Polygon(vec![(0.5, 0.0), (0.77, 1.0), (0.23, 1.0)]), NO_BORDER, 80.0);
+    let frame = l.first_frame().unwrap();
+    let e = l.element_mut(frame).unwrap();
+    e.y = 30.0;
+    if let ElementKind::MapFrame { border_color, border_width, .. } = &mut e.kind {
+        (*border_color, *border_width) = (Rgba::rgb(0, 0, 0), 20.0);
+    }
+    e.shadow = Some(rustgis_map::layout::Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 1.0 });
+    let maps = [area_map(vec![vec![square((0.0, 0.0), 1.0)]])];
+    let k = 96.0 / 25.4;
+    let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (130.0 * k) as u32).unwrap();
+    let crate::shadow::Cast::Shadow { pixmap, x, y } = element_shadow((&l, &maps), l.element(frame).unwrap(), k, (page, k)) else {
+        panic!("no shadow")
+    };
+    // The top corner is at (50, 30) mm; its miter, half the 20-point width over the sine of half its
+    // 30° angle, about 38 points (10 mm), reaches up to about 20 mm. At 23 mm the border still covers
+    // the middle, past the 3.7 mm a square corner's miter reaches.
+    let (cx, cy) = ((50.0 * k).round() as i32 - x, (23.0 * k).round() as i32 - y);
+    let alpha = u32::try_from(cx)
+        .ok()
+        .zip(u32::try_from(cy).ok())
+        .filter(|(c, r)| *c < pixmap.width() && *r < pixmap.height())
+        .and_then(|(c, r)| pixmap.pixel(c, r))
+        .map_or(0, |p| p.alpha());
+    assert!(alpha > 200, "the shadow at {cx}, {cy} of a {} × {} picture: {alpha}", pixmap.width(), pixmap.height());
+}

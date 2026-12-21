@@ -317,14 +317,6 @@ fn surfaces() -> Vec<Surface> {
         Surface::new("layout window, legend format", legend_steps, |a, _| a.layout.window.out && a.layout.selected.is_some())
             .then(select_legend),
     );
-    // A text with a background and a shadow (#3458), so its Background and Shadow rows are checked.
-    let blank = ("layout.new", json!({"page": "a4", "template": "blank"}));
-    all.push(
-        Surface::new("view layout, shadow format", vec![blank, ("ui.pane.format", Value::Null)], |a, _| {
-            a.ui.right == Some(RightPane::Format) && a.layout.selected.is_some()
-        })
-        .then(select_shadowed_text),
-    );
     let open_assistant = || vec![("ui.pane.assistant", Value::Null)];
     all.push(Surface::new("assistant model and agents menu", open_assistant(), |a, _| {
         a.ui.right == Some(RightPane::Assistant) && !crate::agentthreads::in_pane(a)

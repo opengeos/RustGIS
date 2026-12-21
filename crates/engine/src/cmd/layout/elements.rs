@@ -2171,7 +2171,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a rectangle takes no \"angle\" (it reads layout, kind, x, y, w, h, background, rotation, fill, outline, color, width, radius, dash)"
+            "layout.addElement: a rectangle takes no \"angle\" (it reads layout, kind, x, y, w, h, background, rotation, fill, outline, color, width, radius, dash, shadow)"
         );
 
         // A picture's file is not read for a call that is refused anyway.

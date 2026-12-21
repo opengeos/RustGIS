@@ -1502,6 +1502,16 @@ fn draw_shadow(pm: &mut Canvas, page: (&Layout, &[Map]), e: &rustgis_map::layout
     }
 }
 
+/// How far past a stroked path's corner its miter may reach, in half widths: tiny-skia's default
+/// miter limit, which [`Stroke::default`] strokes with.
+const MITER_LIMIT: f64 = 4.0;
+
+/// How far an outline `width` points wide reaches past a box with square corners, in points: half
+/// its width, √2 times as far out at a corner, where its miter's tip is.
+fn square_miter(width: f64) -> f64 {
+    width.max(0.0) / 2.0 * std::f64::consts::SQRT_2
+}
+
 /// What an element casts its shadow from (#3458), as the page draws it.
 enum Caster<'a> {
     /// A rectangle (with its corner radius) or an ellipse (none): its fill and outline.
@@ -1515,7 +1525,9 @@ enum Caster<'a> {
 }
 
 /// What element `e` casts its shadow from, the box (mm) it lies in, how far outside that box its
-/// outline reaches (points) and how far it is turned (degrees clockwise, about the box's centre).
+/// outline reaches (points: half its width, √2 times as far at a square corner's miter, 4 times,
+/// tiny-skia's miter limit, along a frame's polygon or rings, whose corners may be sharp) and how far
+/// it is turned (degrees clockwise, about the box's centre).
 /// `None` when it draws nothing to cast from: a clear fill and no outline that shows, a picture not
 /// read, a frame without its map.
 fn caster<'a>(
@@ -1528,11 +1540,11 @@ fn caster<'a>(
     match &e.kind {
         ElementKind::Rectangle { fill, outline, width, dash, radius } => {
             let shape = Caster::Shape { fill: *fill, outline: *outline, width: *width, dash: dash.as_ref(), radius: Some(*radius) };
-            (fill.0[3] > 0 || (*width > 0.0 && outline.0[3] > 0)).then_some((shape, own, width.max(0.0), turn))
+            (fill.0[3] > 0 || (*width > 0.0 && outline.0[3] > 0)).then_some((shape, own, square_miter(*width), turn))
         }
         ElementKind::Ellipse { fill, outline, width, dash } => {
             let shape = Caster::Shape { fill: *fill, outline: *outline, width: *width, dash: dash.as_ref(), radius: None };
-            (fill.0[3] > 0 || (*width > 0.0 && outline.0[3] > 0)).then_some((shape, own, width.max(0.0), turn))
+            (fill.0[3] > 0 || (*width > 0.0 && outline.0[3] > 0)).then_some((shape, own, square_miter(*width), turn))
         }
         ElementKind::MapFrame { map, center, scale, bearing, pitch, shape, border_color, border_width, .. } => {
             // Without its map it draws a placeholder, and casts nothing.
@@ -1549,14 +1561,15 @@ fn caster<'a>(
                 _ => None,
             };
             let border = (*border_width > 0.0 && border_color.0[3] > 0).then_some((*border_color, *border_width));
-            Some((Caster::Frame { rings, shape, border }, own, border.map_or(0.0, |b| b.1), 0.0))
+            let reach = border.map_or(0.0, |b| b.1.max(0.0) / 2.0 * MITER_LIMIT);
+            Some((Caster::Frame { rings, shape, border }, own, reach, 0.0))
         }
         ElementKind::Picture { image, .. } => Some((Caster::Picture(crate::picture::decoded(image)?), own, 0.0, turn)),
         ElementKind::Text { .. } => {
             let b = e.background?;
             let shows = b.fill.0[3] > 0 || (b.width > 0.0 && b.outline.0[3] > 0);
             let area = drawn_background_box(layout, maps, e, sk);
-            shows.then_some((Caster::Background(b), area, b.width.max(0.0), e.rotation()))
+            shows.then_some((Caster::Background(b), area, square_miter(b.width), e.rotation()))
         }
         _ => None,
     }
@@ -1628,7 +1641,7 @@ pub(crate) fn element_shadow(
         return Cast::Nothing;
     }
     // What draws nothing to cast from casts nothing, however large.
-    let Some((caster, (ax, ay, aw, ah), width, degrees)) = caster(page, e, sk) else { return Cast::Nothing };
+    let Some((caster, (ax, ay, aw, ah), outline_reach, degrees)) = caster(page, e, sk) else { return Cast::Nothing };
     // The box it is drawn in and the page's part, in `sk` pixels from the page's corner.
     let (ex, ey, ew, eh) = (ax * sk, ay * sk, (aw * sk).max(1.0), (ah * sk).max(1.0));
     let to_sk = sk / k;
@@ -1644,12 +1657,11 @@ pub(crate) fn element_shadow(
     let fold = |f: fn(f64, f64) -> f64, pick: fn(&(f64, f64)) -> f64, start: f64| corners.iter().map(pick).fold(start, f);
     let (bx0, by0) = (fold(f64::min, |c| c.0, f64::INFINITY), fold(f64::min, |c| c.1, f64::INFINITY));
     let (bx1, by1) = (fold(f64::max, |c| c.0, f64::NEG_INFINITY), fold(f64::max, |c| c.1, f64::NEG_INFINITY));
-    // Its picture: the box, its outline's half width and a pixel round it, and as far again as the
+    // Its picture: the box, its outline's reach and a pixel round it, and as far again as the
     // offset moves the shadow and its blur spreads it, so all of it that falls on the page is on it.
     // No further past the page's part than that reach either: what is drawn beyond it casts
     // nothing onto it, so a large element is worked out only round the part of it that shows.
-    // The outline's half width reaches √2 times as far out at a square corner, where its miter's tip is.
-    let reach = width * ppp / 2.0 * std::f64::consts::SQRT_2 + 4.0 + (s.dx.abs().max(s.dy.abs()) + 2.0 * s.blur) * sk;
+    let reach = outline_reach * ppp + 4.0 + (s.dx.abs().max(s.dy.abs()) + 2.0 * s.blur) * sk;
     let (tx0, ty0) = ((bx0 - reach).max(px0 - reach).floor(), (by0 - reach).max(py0 - reach).floor());
     let (tx1, ty1) = ((bx1 + reach).min(px1 + reach).ceil(), (by1 + reach).min(py1 + reach).ceil());
     // Nothing of it reaches the page's part.
