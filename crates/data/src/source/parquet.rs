@@ -1219,10 +1219,11 @@ impl ParquetSource {
         let (mut unread_dates, mut rounded_dates) = (Vec::new(), Vec::new());
         let mut skipped = 0;
         // The null geometries of the groups a complete read passed over by their statistics.
-        let passed_over: Vec<usize> = if complete_extent && self.covering.is_none() {
-            (0..md.num_row_groups()).filter(|g| !groups.contains(g)).collect()
-        } else {
-            Vec::new()
+        let passed_over: Vec<usize> = match native {
+            Some(e) if complete_extent && self.covering.is_none() && !keep_unlocated => {
+                (0..md.num_row_groups()).filter(|&g| passes_over(g, &e)).collect()
+            }
+            _ => Vec::new(),
         };
         let mut unlocated: usize = passed_over
             .iter()
@@ -2922,7 +2923,6 @@ fn read_column<T: PqType>(r: &mut ColumnReaderImpl<T>, take: &[bool], max_def: i
     read_column_with(r, take, max_def, &Pace { watch: None }, None, &mut |_| Ok(()))
 }
 
-/// Forgets the longest skip this thread has made, for tests.
 /// A GeoParquet of one GEOMETRY (or GEOGRAPHY) column with no `geo` metadata, a row group a list of
 /// geometries (`None` for a null), each group's statistics giving its own box (xmin, xmax, ymin,
 /// ymax) from `boxes` (none for `None`) and its types as points, for tests.
@@ -2979,6 +2979,7 @@ pub(crate) fn with_native_boxes(bytes: &[u8], col: usize, boxes: &[Option<[f64; 
     out
 }
 
+/// Forgets the longest skip this thread has made, for tests.
 #[cfg(test)]
 pub(crate) fn reset_largest_skip() {
     LARGEST_SKIP.with(|largest| largest.set(0));
