@@ -12984,6 +12984,7 @@ fn subset<'a>(ds: &'a Dataset, selection: SelectedSubset) -> Result<Cow<'a, Data
             let mut sub = Dataset::new(ds.name.clone(), ds.geometry_type, ds.fields.clone());
             sub.crs = ds.crs;
             sub.crs_incomplete = ds.crs_incomplete;
+            sub.polygon_on_left = ds.polygon_on_left;
             sub.windowed = ds.windowed;
             crate::control::check()?;
             let mut features = Vec::new();

@@ -680,6 +680,12 @@ impl<'a> Bridge<'a> {
             shown_in: None,
             polygon_on_left: l.dataset.polygon_on_left,
         };
+        // Counted as held, before a system asked for moves them (#1354).
+        let left_rings: usize = if ds.polygon_on_left {
+            (0..ds.features.len()).filter_map(|i| ds.features.geometry(i)).map(|g| g.pole_loop_rings()).sum()
+        } else {
+            0
+        };
         let mut member = None;
         if let Some(crs) = target {
             // Only a system `host.addLayer` can read back is named, so a round trip works.
@@ -760,8 +766,8 @@ impl<'a> Bridge<'a> {
         }
         // GeoJSON doesn't say the polygons lie on the left of their rings (#1354): a layer the
         // plugin returns reads its rings around a pole as their smaller side.
-        if ds.polygon_on_left {
-            let rings: usize = (0..ds.features.len()).filter_map(|i| ds.features.geometry(i)).map(|g| g.pole_loop_rings()).sum();
+        {
+            let rings = left_rings;
             if rings > 0 {
                 self.s.notify_loss(
                     rustgis_data::loss::LossCode::DroppedRingSide,
