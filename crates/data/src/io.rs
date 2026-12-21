@@ -15910,16 +15910,20 @@ mod tests {
     fn zip_delimited_members_share_retained_budget() {
         let text = format!("id,n\n{}", "A,1\n".repeat(4096));
         let gzip = gzip_csv(text.as_bytes());
-        let mut left = 1 << 20;
-        read_delimited_bytes_budget("a.csv.gz", &gzip, &CsvOptions::default(), &mut left).unwrap();
-        let cost = (1 << 20) - left;
         for second in ["b.csv.gz", "b.csv"] {
             let bytes = if second.ends_with(".gz") { gzip.clone() } else { text.as_bytes().to_vec() };
             let zip = crate::zip::write(&[("a.csv.gz".into(), gzip.clone()), (second.into(), bytes)]).unwrap();
-            let limited = read_zip_budget("tables.zip", &zip, None, &mut (cost * 7 / 4)).unwrap();
+            let read = |budget: usize| read_zip_budget("tables.zip", &zip, None, &mut { budget });
+            // The least budget that reads a table: its values while they are read, then what it keeps.
+            let (mut lo, mut hi) = (0usize, 1usize << 20);
+            while hi - lo > 1 {
+                let mid = lo + (hi - lo) / 2;
+                if read(mid).is_ok() { hi = mid } else { lo = mid }
+            }
+            let limited = read(hi).unwrap();
             assert_eq!(limited.len(), 1);
             assert!(limited[0].1.messages.iter().any(|m| m.contains(second) && m.contains("memory budget")));
-            let clean = read_zip_budget("tables.zip", &zip, None, &mut (cost * 3)).unwrap();
+            let clean = read(1 << 20).unwrap();
             assert_eq!(clean.len(), 2);
             assert!(clean.iter().all(|(_, report)| report.messages.is_empty()));
         }

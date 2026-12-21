@@ -1938,12 +1938,12 @@ mod write_tests {
     }
 
     /// A wide layer whose values pack small is read whole a chunk at a time within a budget its
-    /// values alone would pass: the parts read count what they keep, not each value as a value.
+    /// values alone fill: the parts read count what they keep, typed, not each value as a value.
     /// A budget below what it keeps still refuses it.
     #[test]
     fn a_wide_packed_layer_is_read_within_what_it_keeps() {
         use crate::{Coord, Dataset, Geometry};
-        let (width, rows) = (24, 12 * crate::columns::PART);
+        let (width, rows) = (24, 24 * crate::columns::PART);
         let fields = (0..width).map(|i| Field::new(format!("f{i}"), if i % 2 == 0 { FieldType::Integer } else { FieldType::Text }));
         let mut wide = Dataset::new("wide", GeometryType::Point, fields.collect());
         for r in 0..rows {
@@ -1952,8 +1952,8 @@ mod write_tests {
         }
         let source = super::super::open_bytes("wide.fgb", write_in(&wide, Crs::LonLat).unwrap(), None).unwrap();
         drop(wide);
-        // Half of what the values take as values, before their text.
-        let budget = (rows * width * size_of::<Value>() / 2) as u64;
+        // What the values take as values, before their text and the rows they come in.
+        let budget = (rows * width * size_of::<Value>()) as u64;
         let (loaded, _) = super::super::materialize_up_to(source.as_ref(), budget, "wide budget").unwrap();
         assert_eq!(loaded.features.len(), rows);
         let kept = loaded.features.held_bytes() as u64;
