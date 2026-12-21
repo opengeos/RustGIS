@@ -2993,7 +2993,7 @@ fn with_native_stats(bytes: &[u8], col: usize, boxes: &[Option<[f64; 4]>], types
             let mut t = t.clone();
             t.sort_unstable();
             t.dedup();
-            let stats = GeospatialStatistics::new(bbox, Some(t));
+            let stats = GeospatialStatistics::new(bbox, (!t.is_empty()).then_some(t));
             columns[col] = columns[col].clone().into_builder().set_geo_statistics(Box::new(stats)).build().unwrap();
             group.clone().into_builder().set_column_metadata(columns).build().unwrap()
         })
@@ -3471,7 +3471,8 @@ fn whole_group(g: usize, rows: i64, cap: usize) -> Result<usize> {
 /// values, with points that have no place in longitude/latitude or with other geometries, which
 /// would be lost without a word. The geometry of every
 /// row group is read (it has no bbox covering) but of those whose geometry column's statistics
-/// give a box that misses the extent, then the vectors of those holding points in the
+/// give a box that misses the extent and say it holds points alone, without Z or M (those are
+/// checked by their statistics, not their rows), then the vectors of those holding points in the
 /// extent: at most `max_groups` of them and `max_points` points, or an error saying how many the
 /// extent needs. Fails with [`remote::NEED`] until the bytes it needs are fetched (run it with
 /// [`remote::drive`]).
@@ -3504,10 +3505,23 @@ fn read_vectors_with(file: &Arc<Remote>, extent: &Extent, column: &str, limits: 
         c.path().string().starts_with(&prefix) && c.max_rep_level() == 1 && matches!(c.physical_type(), Physical::FLOAT | Physical::DOUBLE)
     })
     .ok_or_else(|| DataError::Format(format!("GeoParquet: no list column '{column}' of numbers")))?;
-    // The row groups whose own statistics' box meets the extent, or that have none.
+    // Each row group's geometry types by its statistics, where they give them: points alone, without
+    // Z or M (ISO WKB type 1), or the file is refused, as a read of its rows would be.
+    let types = |g: usize| md.row_group(g).columns().get(geom).and_then(|c| c.geo_statistics()).and_then(|s| s.geospatial_types());
+    if let Some(t) = (0..md.num_row_groups()).filter_map(types).flatten().find(|&&t| t != 1) {
+        let what = if t % 1000 == 1 {
+            "points with Z or M values, which RustGIS doesn't keep"
+        } else {
+            "geometries that aren't single points, which aren't read here"
+        };
+        return Err(DataError::Format(format!("GeoParquet: its statistics say it holds {what}")));
+    }
+    // The row groups whose own statistics' box meets the extent, or that have none or don't say
+    // they hold points alone.
     let within = geometry.reproject.extent_from_lonlat(extent);
+    let points = |g: usize| types(g).is_some_and(|t| !t.is_empty());
     let groups: Vec<usize> = (0..md.num_row_groups())
-        .filter(|&g| within.is_none_or(|e| native_box(md, g, geom, geography).is_none_or(|b| b.meets(&e))))
+        .filter(|&g| within.is_none_or(|e| !points(g) || native_box(md, g, geom, geography).is_none_or(|b| b.meets(&e))))
         .collect();
     if groups.iter().map(|&g| chunks_size(md, g, &[geom])).sum::<u64>() > remote::READ_BUDGET {
         return Err(DataError::Format("GeoParquet: its geometry is too large to read in place".into()));
@@ -5320,6 +5334,44 @@ mod tests {
         let v = read(3).unwrap();
         assert_eq!(v.points, [(1.0, 1.0), (2.0, 2.0), (3.0, 3.0)]);
         assert_eq!((v.dims, v.values.len()), (2, 6));
+    }
+
+    /// A vector read passes over a row group outside the extent only when its statistics say it
+    /// holds points alone, and refuses a file whose statistics say it holds anything else, as a
+    /// read of its rows would.
+    #[test]
+    fn read_vectors_checks_the_groups_it_passes_over_by_their_types() {
+        use arrow_array::types::Float32Type;
+        use arrow_array::{ArrayRef, BinaryArray, ListArray, RecordBatch};
+        use arrow_schema::{DataType, Field as AField, Schema};
+        use rustgis_geom::Coord;
+        let far = crate::Geometry::Line(vec![vec![Coord::new(20.0, 20.0), Coord::new(21.0, 21.0)]]);
+        let rows = [crate::Geometry::Point(Coord::new(1.0, 1.0)), crate::Geometry::Point(Coord::new(2.0, 2.0)), far];
+        let geometry: ArrayRef = Arc::new(BinaryArray::from_iter_values(rows.iter().map(crate::wkb::encode)));
+        let embedding: ArrayRef =
+            Arc::new(ListArray::from_iter_primitive::<Float32Type, _, _>((0..3).map(|i| Some(vec![Some(i as f32), Some(1.0)]))));
+        let item = Arc::new(AField::new("item", DataType::Float32, true));
+        let schema = Arc::new(Schema::new(vec![
+            AField::new("geometry", DataType::Binary, false),
+            AField::new("embedding", DataType::List(item), true),
+        ]));
+        let batch = RecordBatch::try_new(schema.clone(), vec![geometry, embedding]).unwrap();
+        let props = parquet::file::properties::WriterProperties::builder().set_max_row_group_row_count(Some(2)).build();
+        let mut bytes = Vec::new();
+        let mut writer = ::parquet::arrow::ArrowWriter::try_new(&mut bytes, schema, Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.close().unwrap();
+        let boxes = [Some([1.0, 2.0, 1.0, 2.0]), Some([20.0, 21.0, 20.0, 21.0])];
+        let near = Extent::new(0.0, 0.0, 3.0, 3.0);
+        let read = |url: &'static str, types: &[Vec<i32>]| {
+            remote::testing::serve(url, with_native_stats(&bytes, 0, &boxes, types));
+            remote::drive_blocking(remote::file(url), Arc::new(move || read_vectors(&remote::file(url), &near, "embedding", 10, 10)))
+        };
+        let error = read("https://test.example/vectors-line-typed.parquet", &[vec![1], vec![5]]).unwrap_err().to_string();
+        assert!(error.contains("its statistics say it holds geometries that aren't single points"), "{error}");
+        // Without types the far group is read, and its line refuses the file.
+        let error = read("https://test.example/vectors-untyped.parquet", &[vec![1], vec![]]).unwrap_err().to_string();
+        assert!(error.contains("1 of its geometries aren't single points"), "{error}");
     }
 
     /// The layout `delta_stream` reads agrees with a real writer's: the count and the end of the
