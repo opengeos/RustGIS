@@ -285,8 +285,9 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
             separator = separator_of(line);
             let cells = split_cells(line, separator);
             let named: Vec<Column> = cells.iter().map(|c| column_of(c)).collect();
-            // A header is a first line that names columns; a first line of text that names none is a data line.
-            if cells.first().is_some_and(|c| number(c).is_none()) && named.iter().any(|k| *k != Column::Other) {
+            // A header is a first line of names, some of which are columns; a line with a number in it, or one that names none, is
+            // a data line (`x,2,3,4` is a row to skip and count, not a header with no columns).
+            if cells.iter().all(|c| number(c).is_none()) && named.iter().any(|k| *k != Column::Other) {
                 // A header: columns by name. A `.points` header must name the four that matter.
                 // The names this reader has no use for, but a `.points` file's own offsets, which it documents as ignored.
                 let unread: Vec<String> = cells
@@ -1113,6 +1114,19 @@ mod tests {
             assert!(l.crs.is_some_and(|c| c.epsg() == 0), "{format:?}");
             assert!(l.notes.iter().all(|n| !n.text.contains("skipped")), "{format:?}: {:?}", l.notes);
         }
+    }
+
+    #[test]
+    fn a_first_row_that_starts_with_a_name_like_word_is_a_row_not_a_header() {
+        // `x,2,3,4` has a number in it: it is a data line that can't be read, skipped and counted, and the file is read.
+        let l = read("x,2,3,4\n1,2,3,4\n5,6,7,8\n", None).unwrap();
+        assert_eq!(l.points, vec![pt(1.0, 2.0, 3.0, 4.0, true), pt(5.0, 6.0, 7.0, 8.0, true)]);
+        assert!(l.notes.iter().any(|n| n.text.contains("1 row(s) skipped") && n.text.contains("line 1")), "{:?}", l.notes);
+        let l = read("lat,2,3,4,1\n1,2,3,4\n", None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        // A real header, and the file whose only row is the unreadable one.
+        assert_eq!(read("sourceX,sourceY,mapX,mapY\n1,2,3,4\n", None).unwrap().points.len(), 1);
+        assert!(read("x,2,3,4\n", None).unwrap_err().contains("no row could be read"));
     }
 
     #[test]
