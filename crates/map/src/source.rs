@@ -2894,6 +2894,9 @@ impl SourceLayer {
                 Ok(())
             }
             Err(e) => {
+                // A saved conversion that failed to open (or was cancelled) isn't shown: its note
+                // goes with it.
+                self.conversion_fallback = None;
                 self.error = Some(e.clone());
                 Err(e)
             }
@@ -3013,8 +3016,12 @@ impl SourceLayer {
         self.conversion_info.as_ref().or_else(|| self.handle.as_deref().map(|h| h.info()))
     }
 
-    /// Takes the original-read failure once, only when a saved conversion opened instead.
+    /// Takes the original-read failure once, only when a saved conversion opened instead: kept
+    /// while that conversion still opens off the frame.
     pub fn take_conversion_fallback(&mut self) -> Option<String> {
+        if self.opening.is_some() {
+            return None;
+        }
         let note = self.conversion_fallback.take()?;
         // A conversion made again off the frame: said by the first copy of the layer only.
         let said = self.conversion_notes_said.take();
@@ -4904,7 +4911,25 @@ mod tests {
         let dir = Dir::new("5113-saved-conversion");
         let saved = dir.0.join("survey.fgb");
         rustgis_data::io::write_path(&ds, &saved).unwrap();
-        let original = dir.0.join("removed.gpkg").display().to_string();
+        let (mut live, open, note) = failed_reconversion_over(&saved);
+        let (mut page, mut later) = (live.clone(), live.clone());
+        open.run();
+        page.wait_open(std::time::Duration::from_secs(60)).unwrap();
+        drop(page);
+        for (source, said) in [(&mut live, Some(note.as_str())), (&mut later, None)] {
+            source.wait_open(std::time::Duration::from_secs(60)).unwrap();
+            assert!(source.is_open() && source.error.is_none(), "{:?}", source.error);
+            assert_eq!(source.path.as_deref(), saved.to_str());
+            assert_eq!(source.take_conversion_fallback().as_deref(), said);
+        }
+    }
+
+    /// A GDAL layer showing `saved` waiting for its conversion made again off the frame, which
+    /// fails as its original is gone; the open that makes it; and the note the layer shows `saved`
+    /// with ([`super::SourceLayer::reconvert_off_frame`], without GDAL).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn failed_reconversion_over(saved: &std::path::Path) -> (super::SourceLayer, super::LocalOpen, String) {
+        let original = saved.with_file_name("removed.gpkg").display().to_string();
         let failure = format!("{original}: no such file");
         let reconverted = super::Reconverted::default();
         let landing = reconverted.clone();
@@ -4921,16 +4946,42 @@ mod tests {
             }),
             Some(reconverted),
         );
-        let (mut page, mut later) = (live.clone(), live.clone());
-        open.run();
-        page.wait_open(std::time::Duration::from_secs(60)).unwrap();
-        drop(page);
-        let note = format!("re-reading {original} failed ({failure}); showing the saved conversion");
-        for (source, said) in [(&mut live, Some(note.as_str())), (&mut later, None)] {
-            source.wait_open(std::time::Duration::from_secs(60)).unwrap();
-            assert!(source.is_open() && source.error.is_none(), "{:?}", source.error);
-            assert_eq!(source.path.as_deref(), saved.to_str());
-            assert_eq!(source.take_conversion_fallback().as_deref(), said);
+        (live, open, format!("re-reading {original} failed ({failure}); showing the saved conversion"))
+    }
+
+    /// The saved conversion a failed conversion made again falls back to is said only once it
+    /// has opened: not while its date scan runs, and not at all when that scan is cancelled or
+    /// the saved file can't be read (#5113).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_saved_conversion_is_said_only_once_it_has_opened() {
+        use rustgis_data::{Dataset, Field, FieldType, GeometryType, Value};
+        let dir = Dir::new("5113-saved-not-opened");
+        // A date field: the saved FlatGeobuf opens with a scan off the frame.
+        let mut ds = Dataset::new("survey", GeometryType::Point, vec![Field::new("issued", FieldType::Date)]);
+        ds.push(
+            Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(8.0, 48.0))),
+            vec![Value::parse("2026-03-05", FieldType::Date)],
+        );
+        let dated = dir.0.join("dated.fgb");
+        std::fs::write(&dated, rustgis_data::source::fgb::write(&ds).unwrap()).unwrap();
+        let broken = dir.0.join("broken.fgb");
+        std::fs::write(&broken, b"not a FlatGeobuf").unwrap();
+        for (saved, cancel, opens) in [(&dated, true, false), (&broken, false, false), (&dated, false, true)] {
+            let (mut live, open, note) = failed_reconversion_over(saved);
+            open.run();
+            let _ = live.open();
+            if saved == &dated {
+                assert!(live.is_pending());
+                assert_eq!(live.take_conversion_fallback(), None, "said before the saved conversion opened");
+            }
+            if cancel {
+                live.cancel_opening();
+            }
+            let opened = live.wait_open(std::time::Duration::from_secs(60));
+            assert_eq!(opened.is_ok(), opens, "{opened:?}");
+            assert_eq!(live.take_conversion_fallback(), opens.then_some(note));
+            assert_eq!(live.take_conversion_fallback(), None);
         }
     }
 
