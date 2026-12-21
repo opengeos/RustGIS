@@ -1715,7 +1715,7 @@ fn marker_hash_and_arrow_lines_read_back_as_written() {
     let (back, report) = round_trip(&l);
     assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
     assert_eq!(back.line_strokes.len(), 3, "{:?}", back.line_strokes);
-    let [a, h, m] = &back.line_strokes[..] else { unreachable!() };
+    let [a, h, m] = &back.line_strokes[..] else { panic!("{:?}", back.line_strokes) };
     // The arrow: filled in its stroke's colour, outlined as wide as the stroke.
     let got = a.arrow.unwrap();
     assert_eq!((got.heads, got.half, got.curved, got.per_segment, got.outline), (arrow.heads, arrow.half, false, false, arrow.outline));
@@ -1740,6 +1740,33 @@ fn marker_hash_and_arrow_lines_read_back_as_written() {
     assert!(close(m.offset, 2.0) && close(m.width.unwrap(), 0.5) && m.level == Some(2), "{m:?}");
     // Written again, the same.
     assert_eq!(write_style(&back).unwrap().text, written.text);
+    // A marker smaller than a point is written at a point, as RustGIS draws it, and said.
+    l.line_strokes = vec![LineStroke { markers: Some(LineMarkers { size: 0.25, ..markers }), ..LineStroke::default() }];
+    let written = write_style(&l).unwrap();
+    assert!(
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("markers smaller than a point"))
+    );
+    let (back, _) = round_trip(&l);
+    assert!(close(back.line_strokes[0].markers.unwrap().size, MIN_MARKER_SIZE));
+    // An image along a line is written as a circle, said.
+    l.line_strokes = vec![LineStroke {
+        markers: Some(LineMarkers { mark: LineMark::Marker(Marker::Picture(Default::default())), ..markers }),
+        ..LineStroke::default()
+    }];
+    let written = write_style(&l).unwrap();
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("its image markers")));
+    // Hash marks of no width draw nothing, in QGIS too.
+    l.line_strokes = vec![LineStroke { width: Some(0.0), markers: Some(hash), ..LineStroke::default() }];
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("<Option name=\"line_style\" type=\"QString\" value=\"no\"/>"), "{}", written.text);
+    let (back, _) = round_trip(&l);
+    assert!(back.line_strokes.iter().all(|st| st.markers.is_none()), "{:?}", back.line_strokes);
+    // An arrow and markers on one stroke: both, the arrow under the markers, at the stroke's level.
+    l.line_strokes = vec![LineStroke { level: Some(3), arrow: Some(arrow), markers: Some(markers), ..LineStroke::default() }];
+    let (back, _) = round_trip(&l);
+    let [a, m] = &back.line_strokes[..] else { panic!("{:?}", back.line_strokes) };
+    assert!(a.arrow.is_some() && a.markers.is_none() && m.markers.is_some() && m.arrow.is_none());
+    assert_eq!((a.level, m.level), (Some(3), Some(3)));
 }
 
 /// Gradient and shapeburst fills read back as written: their colours and stops, how they run,

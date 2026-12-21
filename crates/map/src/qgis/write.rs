@@ -630,16 +630,30 @@ fn marks_along(st: &LineStroke, m: LineMarkers, s: &Symbol, pass: u8, said: &mut
             props.push(("hash_angle", num(f64::from(m.angle))));
             // (A hash mark is drawn with square-cut ends.)
             let line = LineStroke { color: Some(c), width: Some(w), cap: LineCap::Butt, ..LineStroke::default() };
-            let inner = SymbolLayer { class: "SimpleLine", pass: 0, props: simple_line(&line, s), inner: None };
+            let mut line = simple_line(&line, s);
+            // RustGIS draws no hash mark of no width (QGIS would draw a hairline).
+            if w <= 0.0 {
+                for (name, value) in &mut line {
+                    if *name == "line_style" {
+                        *value = "no".into();
+                    }
+                }
+            }
+            let inner = SymbolLayer { class: "SimpleLine", pass: 0, props: line, inner: None };
             SymbolLayer { class: "HashLine", pass, props, inner: Some(symbol_xml("line", &[inner], 8)) }
         }
         LineMark::Marker(shape) => {
             let outline = m.outline.filter(|o| o.a() > 0 && w > 0.0);
+            // RustGIS draws a marker along a line no smaller than a point (one of no size too).
+            let size = if m.size.is_finite() { m.size.max(0.0) } else { 0.0 };
+            if size < MIN_MARKER_SIZE && (c.a() > 0 || outline.is_some()) {
+                said.approximated(SMALLEST);
+            }
             let mark = Symbol {
                 fill: c,
                 stroke: outline.unwrap_or(Rgba::TRANSPARENT),
                 stroke_width: if outline.is_some() { w } else { 0.0 },
-                size: m.size,
+                size: size.max(MIN_MARKER_SIZE),
                 marker: shape,
             };
             let mut inner = marker_layer(&mark, said);
@@ -855,7 +869,8 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
             FillPattern::Shapeburst { color2, stops, discrete, distance, blur, ignore_rings } => {
                 let mut props = ramp(c, color2, &stops, discrete);
                 props.push(("use_whole_shape", if distance.is_none() { "1" } else { "0" }.into()));
-                props.push(("max_distance", mm(distance.unwrap_or(5.0 * 96.0 / 25.4))));
+                // (Over the whole shape, QGIS's default depth: 5 mm.)
+                props.push(("max_distance", distance.map_or_else(|| "5".into(), mm)));
                 props.push(("distance_unit", "MM".into()));
                 props.push(("blur_radius", blur.to_string()));
                 props.push(("ignore_rings", if ignore_rings { "1" } else { "0" }.into()));
