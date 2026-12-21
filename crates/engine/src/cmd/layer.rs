@@ -3860,12 +3860,14 @@ fn is_city_model_path(path: &str) -> bool {
 #[cfg(not(target_arch = "wasm32"))]
 fn read_layers_file(p: &Value, path: &str) -> LayersRead {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
-    // A zip is read from its file a member at a time, never held whole, within the size a zip was
-    // read within when it was held (`max_bytes`, as `read_archive`; the reader refuses past it by
-    // the size it starts reading, so the archive admitted is the one read), and its members within what a
-    // zip may expand to (`rustgis_data::zip::MAX_TOTAL`). Its rows aren't held to the whole-read
-    // budget yet (#4678).
-    if path.to_ascii_lowercase().ends_with(".zip") {
+    // A zip past what its record hashes (`provenance::DIGEST_MAX`) is read from its file a member
+    // at a time, never held whole, within the size a zip was read within when it was held
+    // (`max_bytes`, as `read_archive`; the reader refuses past it by the size it starts reading, so
+    // the archive admitted is the one read), and its members within what a zip may expand to
+    // (`rustgis_data::zip::MAX_TOTAL`). Its rows aren't held to the whole-read budget yet (#4678).
+    // A smaller one is read whole below, so its record keeps the digest of the bytes read.
+    let streamed = || std::fs::metadata(path).is_ok_and(|m| m.len() > rustgis_data::provenance::DIGEST_MAX as u64);
+    if path.to_ascii_lowercase().ends_with(".zip") && streamed() {
         let file = rustgis_data::provenance::open(path).map_err(|e| file_io_error(path, e))?;
         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
         let crs = crs.map(rustgis_data::raster::Crs::parse_coded).transpose()?;
@@ -3875,6 +3877,11 @@ fn read_layers_file(p: &Value, path: &str) -> LayersRead {
     }
     let (full, bytes) = read_archive(path)?;
     let reads = match crs {
+        _ if full.to_ascii_lowercase().ends_with(".zip") => {
+            let crs = crs.map(rustgis_data::raster::Crs::parse_coded).transpose()?;
+            rustgis_data::io::read_zip_layers_with_encoding(&full, &bytes, &zip_options(p, crs)?, dbf_encoding(p)?.as_deref())
+                .map_err(|e| e.to_string())?
+        }
         Some(text) if rustgis_data::io::is_city_model(&full, &bytes) => {
             city_reads(&full, &bytes, Some(rustgis_data::raster::Crs::parse_coded(text)?))?
         }

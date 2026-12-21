@@ -526,14 +526,13 @@ fn read_within_detail(
         let data_at = add(&[local, 30, lnl, lxl]).ok_or_else(bad)?;
         let body = bytes.get(data_at..add(&[data_at, csize]).ok_or_else(bad)?).ok_or_else(bad)?;
         if usize_ > each || usize_ > budget {
-            // Its expanded size, and the bound it passed: the archive's budget left (which follows
-            // the computer's memory where the caller's does) or the most one member may hold.
-            let bound = each.min(budget);
+            // Its expanded size, and the bound it passed: the most one member may hold, or else the
+            // archive's budget left (which follows the computer's memory where the caller's does).
+            let (bound, what) = if usize_ > each { (each, "a member may expand to") } else { (budget, "left to expand from this archive") };
             let msg = format!(
-                "{name} is too large: it expands to {}, past the {} {}",
+                "{name} is too large: it expands to {}, past the {} {what}",
                 crate::io::size_said(usize_ as u64, true),
-                crate::io::size_said(bound as u64, false),
-                if budget < each { "left to expand from this archive" } else { "a member may expand to" }
+                crate::io::size_said(bound as u64, false)
             );
             if usize_ > budget && usize_ <= each && initial_budget < MAX_TOTAL {
                 return Err(ZipFailure::Budget(msg));
@@ -705,10 +704,9 @@ pub(crate) fn inflate(src: impl std::io::Read + Seek, entry: &Entry, budget: &mu
     check_expands(entry, size, *budget)?;
     let mut member = Member::new(src, entry.clone())?;
     let mut data = Vec::new();
-    // Reserved no larger than the compressed bytes could expand to (deflate's best is about 1032:1),
-    // not what the directory claims; `read_to_end` grows it if need be. A stored member's sizes
-    // match, as `Member::new` checked.
-    let could = usize::try_from(entry.csize).unwrap_or(usize::MAX).saturating_mul(1032).saturating_add(WINDOW);
+    // Reserved no larger than the compressed bytes could expand to, not what the directory claims;
+    // `read_to_end` grows it if need be.
+    let could = usize::try_from(could_expand_to(entry)).unwrap_or(usize::MAX);
     data.try_reserve_exact(size.min(could)).map_err(|_| format!("{} is too large to read (not enough memory)", entry.name))?;
     if let Err(e) = member.read_to_end(&mut data) {
         return Err(member.fault().map_or_else(|| format!("{}: {e}", entry.name), str::to_string));
@@ -740,7 +738,7 @@ pub(crate) fn expands_within(entry: &Entry, budget: &mut usize) -> Result<(), St
 fn check_expands(entry: &Entry, size: usize, budget: usize) -> Result<(), String> {
     if size > MAX_ENTRY || size > budget {
         let (bound, what) =
-            if budget < MAX_ENTRY { (budget, "left to expand from this archive") } else { (MAX_ENTRY, "a member may expand to") };
+            if size > MAX_ENTRY { (MAX_ENTRY, "a member may expand to") } else { (budget, "left to expand from this archive") };
         return Err(format!(
             "{} is too large: it expands to {}, past the {} {what}",
             entry.name,
@@ -753,6 +751,12 @@ fn check_expands(entry: &Entry, size: usize, budget: usize) -> Result<(), String
 
 /// The most a [`Member`] keeps inflated at once, and takes from the archive at a time.
 const WINDOW: usize = 64 << 10;
+
+/// The most `entry`'s compressed bytes could expand to: deflate's best is about 1032:1 (a window
+/// to spare); a stored member is its bytes (`Member::new` refuses one whose sizes differ).
+fn could_expand_to(entry: &Entry) -> u64 {
+    if entry.method == 0 { entry.csize } else { entry.csize.saturating_mul(1032).saturating_add(WINDOW as u64) }
+}
 
 /// A member of an archive ([`entries`]) read as a stream from `src` (stored or deflated), inflated a
 /// window at a time as it is read, so it is never held whole while it is read in order. It seeks:
@@ -876,6 +880,11 @@ impl<R: std::io::Read + Seek> Member<R> {
         use miniz_oxide::{MZError, MZFlush, MZStatus};
         let start = self.end();
         let room = usize::try_from(self.entry.size - start).unwrap_or(usize::MAX).min(if self.whole { usize::MAX } else { WINDOW });
+        // Held whole, it is first held to what its compressed bytes could expand to: a directory
+        // that says more is wrong, refused before that much is set aside.
+        if self.whole && self.entry.size > could_expand_to(&self.entry) {
+            return Err(self.failed("is damaged (wrong size)"));
+        }
         self.win.clear();
         if self.win.try_reserve_exact(room).is_err() {
             return Err(self.failed("is too large to hold to be read out of order (not enough memory)"));
@@ -1141,6 +1150,14 @@ mod tests {
         let mismatched = Entry { size: 1, ..found[1].clone() };
         assert_eq!(inflate(Cursor::new(archive.as_slice()), &mismatched, &mut budget), Err("n is damaged (wrong size)".into()));
         assert_eq!(check(Cursor::new(archive.as_slice()), &mismatched, &mut budget), Err("n is damaged (wrong size)".into()));
+        // One read out of order whose directory says it expands to more than its compressed bytes
+        // could is refused before it is held whole, not set aside at the size it claims.
+        let mut huge = Member::new(Cursor::new(archive.as_slice()), Entry { size: could_expand_to(t) + 1, ..t.clone() }).unwrap();
+        huge.seek(SeekFrom::Start(70_000)).unwrap();
+        huge.read_exact(&mut [0; 3]).unwrap();
+        huge.seek(SeekFrom::Start(5)).unwrap();
+        assert_eq!(huge.read_exact(&mut [0; 3]).map_err(|e| e.to_string()), Err("t is damaged (wrong size)".into()));
+        assert!(huge.win.capacity() <= WINDOW && huge.finish().is_err());
         // A damaged member read whole says so as a member read as a stream does.
         assert!(inflate(Cursor::new(flipped.as_slice()), t, &mut budget).is_err_and(|e| e.starts_with("t is damaged")));
         assert_eq!(check(Cursor::new(archive.as_slice()), &wrong, &mut budget), Err("t is damaged (checksum mismatch)".into()));
