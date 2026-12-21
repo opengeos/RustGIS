@@ -1869,6 +1869,10 @@ pub(super) fn active_properties_in<'a, 'i>(node: Node<'a, 'i>, tag: &str) -> Vec
 /// A data-defined property's expression: a field's (`type` 2) quoted, or the expression's own
 /// (`type` 3); `None` for a fixed value or text too long to read.
 pub(super) fn property_text(property: Node) -> Option<String> {
+    property_text_within(property, rustgis_data::query::MAX_LEN - 32)
+}
+
+fn property_text_within(property: Node, max: usize) -> Option<String> {
     let named = |name: &str| {
         property.children().find(|c| c.has_tag_name("Option") && c.attribute("name") == Some(name)).and_then(|o| o.attribute("value"))
     };
@@ -1877,7 +1881,7 @@ pub(super) fn property_text(property: Node) -> Option<String> {
         Some("3") => super::expr::rustgis_scales(named("expression")?.trim()),
         _ => return None,
     };
-    Some(text).filter(|t| !t.is_empty() && t != "\"\"" && t.chars().count() <= rustgis_data::query::MAX_LEN - 32)
+    Some(text).filter(|t| !t.is_empty() && t != "\"\"" && t.chars().count() <= max)
 }
 
 /// Takes the data-defined property `name` of a symbol layer (its settings `p`) of a `kind`
@@ -1905,7 +1909,8 @@ fn by_expression(
             unscaled(&text, k).unwrap_or_else(|| format!("({text}) * {}", (k * 1e6).round() / 1e6))
         }
     };
-    let Some(text) = property_text(property) else { return false };
+    // Allow the export's millimetre factor through so `unscaled` can strip it before enforcing `MAX_LEN`.
+    let Some(text) = property_text_within(property, rustgis_data::query::MAX_LEN + 32) else { return false };
     let (slot, text) = match name {
         "size" if marker => (&mut by.size, sized("size", text, report)),
         "fillColor" if marker || fill => (&mut by.fill, text),
@@ -1915,6 +1920,9 @@ fn by_expression(
         "angle" if marker => (&mut by.angle, text),
         _ => return false,
     };
+    if text.chars().count() > rustgis_data::query::MAX_LEN {
+        return false;
+    }
     match slot {
         Some(had) if *had != text => {
             report.approximated(layer, "symbol layers with different data-defined settings, drawn with the first's")

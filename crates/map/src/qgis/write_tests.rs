@@ -1863,7 +1863,7 @@ fn data_defined_settings_read_back_as_written() {
             None => assert_eq!(back.marker_rotation, l.marker_rotation, "{}", written.text),
             Some(e) => {
                 let field = if ccw { "-\"heading\"" } else { "\"heading\"" };
-                assert_eq!(back.symbol_by.angle.as_deref(), Some(format!("coalesce(({e}), {field})").as_str()), "{}", written.text);
+                assert_eq!(back.symbol_by.angle.as_deref(), Some(format!("coalesce(to_real({e}), {field})").as_str()), "{}", written.text);
             }
         }
     }
@@ -1948,4 +1948,83 @@ fn data_defined_settings_read_back_as_written() {
         let (back, _) = round_trip(&l);
         assert_eq!(back.symbol_by, l.symbol_by, "{g:?}");
     }
+    // A polygon of no fill of its own that an expression fills is written solid with a transparent
+    // base colour, so QGIS paints the expression's colour and draws nothing where it gives null.
+    let mut l = layer(GeometryType::Polygon);
+    let mut s = Symbol::default_for(GeometryType::Polygon, 0);
+    s.fill = Rgba::TRANSPARENT;
+    l.renderer = Renderer::Single(s);
+    l.symbol_by.fill = by.fill.clone();
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    assert!(written.text.contains("name=\"style\" type=\"QString\" value=\"solid\""), "{}", written.text);
+    assert!(written.text.contains("name=\"color\" type=\"QString\" value=\"0,0,0,0\""), "{}", written.text);
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+    assert_eq!(back.symbol_by.fill, by.fill);
+    assert_eq!(back.renderer.base_symbol().fill, Rgba::TRANSPARENT);
+    // A switched-off stacked "all other values" painted by an expression is noted, not omitted silently.
+    let mut l = layer(GeometryType::Polygon);
+    let none_poly = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..Symbol::default_for(GeometryType::Polygon, 0) };
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), Symbol::default_for(GeometryType::Polygon, 0))],
+        other: none_poly,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![FillLayer { color: Some(Rgba::TRANSPARENT), ..FillLayer::default() }],
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: true,
+    };
+    l.symbol_by.fill = by.fill.clone();
+    let said = codes(&write_style(&l).unwrap()).into_iter().map(|(c, t)| (c, t.to_string())).collect::<Vec<_>>();
+    assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("on a polygon of several fills")), "{said:?}");
+    // A line or polygon layer holding marker_rotation (kept but not drawn) reports it as undrawn.
+    for g in [GeometryType::Polyline, GeometryType::Polygon] {
+        let mut l = layer(g);
+        l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+        let said = codes(&write_style(&l).unwrap()).into_iter().map(|(c, t)| (c, t.to_string())).collect::<Vec<_>>();
+        assert!(
+            said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport)
+                && t.starts_with("its angles from fields or expressions, kept but not drawn")),
+            "{g:?}: {said:?}"
+        );
+    }
+    // Fixed marks (`rotate: false`) do not receive field rotation; a turning mark with a static
+    // angle of its own notes that QGIS turns by the field alone.
+    let mut l = layer(GeometryType::Point);
+    let fixed_mark = LineStroke {
+        markers: Some(crate::symbology::LineMarkers { size: 10.0, rotate: false, ..crate::symbology::LineMarkers::default() }),
+        ..LineStroke::default()
+    };
+    let tilted_mark = LineStroke {
+        markers: Some(crate::symbology::LineMarkers { size: 8.0, angle: 30.0, rotate: true, ..crate::symbology::LineMarkers::default() }),
+        ..LineStroke::default()
+    };
+    l.line_strokes = vec![fixed_mark, tilted_mark];
+    l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+    let written = write_style(&l).unwrap();
+    assert_eq!(written.text.matches("data_defined_properties").count(), 2, "{}", written.text);
+    let said = codes(&written);
+    assert!(
+        said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("turned marks of an angle of their own")),
+        "{said:?}"
+    );
+    // A full-length size expression survives the millimetre wrapper on round-trip.
+    let mut l = layer(GeometryType::Point);
+    let max = rustgis_data::query::MAX_LEN;
+    let long = format!("1{} + 1", " ".repeat(max - 5));
+    assert_eq!(long.chars().count(), max);
+    l.symbol_by.size = Some(long.clone());
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.symbol_by.size.as_deref(), Some(long.as_str()));
 }
