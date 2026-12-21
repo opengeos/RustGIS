@@ -1034,6 +1034,40 @@ pub(crate) fn selectable_menu_row(ui: &mut Ui, icon: &str, label: &str, selected
     response
 }
 
+/// A row of a menu that closes on a pick: a dot before the current choice, and no fill of its own
+/// (a filled row is the one under the pointer or the keyboard). A menu that stays open has radio
+/// buttons instead.
+pub(crate) fn choice_row(ui: &mut Ui, selected: bool, label: impl Into<egui::WidgetText>) -> Response {
+    let label = label.into();
+    let text = label.text().to_string();
+    let response = ui.add(choice_button(ui, selected, label));
+    choice_info(ui, &response, selected, &text);
+    response
+}
+
+/// The button of [`choice_row`], for a row with more than a label. Give its response to
+/// [`choice_info`].
+pub(crate) fn choice_button<'a>(ui: &Ui, selected: bool, atoms: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    // As wide with no dot, so that the labels line up.
+    let dot = egui::Atom::paint(vec2(ui.spacing().icon_width, 0.0), move |ui, args| {
+        if selected {
+            ui.painter().circle_filled(args.rect.center(), CHOICE_DOT_R, args.fallback_text_color);
+        }
+    });
+    let mut atoms = atoms.into_atoms();
+    atoms.push_left(dot);
+    // Not `selected`, which fills the row.
+    egui::Button::new(atoms).frame(true).frame_when_inactive(false)
+}
+
+/// Tells screen readers that a [`choice_button`] named `text` is one of several choices.
+pub(crate) fn choice_info(ui: &Ui, response: &Response, selected: bool, text: &str) {
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, text));
+}
+
+/// The radius of the dot before a menu's current choice.
+const CHOICE_DOT_R: f32 = 3.2;
+
 /// A menu row with an icon that opens a submenu of `add`'s rows, at least [`SUBMENU_MIN_W`]
 /// wide: in a menu of [`menu_item`] rows, as tall as they are.
 pub fn submenu_row(ui: &mut Ui, icon: &str, label: &str, add: impl FnOnce(&mut Ui)) {
