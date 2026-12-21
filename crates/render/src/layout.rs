@@ -1526,7 +1526,8 @@ enum Caster<'a> {
 
 /// What element `e` casts its shadow from, the box (mm) it lies in, how far outside that box its
 /// outline reaches (points: half its width, √2 times as far at a square corner's miter, 4 times,
-/// tiny-skia's miter limit, along a frame's polygon or rings, whose corners may be sharp) and how far
+/// tiny-skia's miter limit, along a polygon frame's or a layer-shaped frame's border, whose corners
+/// may be sharp) and how far
 /// it is turned (degrees clockwise, about the box's centre).
 /// `None` when it draws nothing to cast from: a clear fill and no outline that shows, a picture not
 /// read, a frame without its map.
@@ -1561,7 +1562,9 @@ fn caster<'a>(
                 _ => None,
             };
             let border = (*border_width > 0.0 && border_color.0[3] > 0).then_some((*border_color, *border_width));
-            let reach = border.map_or(0.0, |b| b.1.max(0.0) / 2.0 * MITER_LIMIT);
+            // A polygon's or polygons' corners can be sharp; a box's, a circle's or an ellipse's can't.
+            let sharp = matches!(shape, FrameShape::Polygon(_) | FrameShape::Layer { .. });
+            let reach = border.map_or(0.0, |b| if sharp { b.1.max(0.0) / 2.0 * MITER_LIMIT } else { square_miter(b.1) });
             Some((Caster::Frame { rings, shape, border }, own, reach, 0.0))
         }
         ElementKind::Picture { image, .. } => Some((Caster::Picture(crate::picture::decoded(image)?), own, 0.0, turn)),
@@ -1588,6 +1591,8 @@ fn draw_caster(c: &mut Canvas, caster: &Caster, r: Rect, (sk, ppp): (f64, f64), 
                 (None, FrameShape::Layer { .. }) => Drawn::Shape(&FrameShape::Rectangle),
                 (None, shape) => Drawn::Shape(shape),
             };
+            // On whole pixels, as the page places the frame.
+            let r = Rect::from_xywh(r.x().round(), r.y().round(), r.width(), r.height()).unwrap_or(r);
             // Its shape only: the page shows round a round or shaped frame.
             let path = shape_path(drawn, r);
             if let Some(p) = &path {
