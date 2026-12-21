@@ -6,14 +6,14 @@
 # A value over its limit fails CI. Limits only come down: when a change lowers a value, run
 # `cargo xtask memory --update` and commit this file with it.
 load_mib = 125.00
-join_added_mib = 30.00
+join_added_mib = 25.00
 calculate_added_mib = 25.00
-export_added_mib = 45.00
+export_added_mib = 35.00
 export_filtered_added_mib = 25.00
 edits_2_added_mib = 20.00
-edits_24_added_mib = 25.00
-edits_32_added_mib = 25.00
-save_added_mib = 25.00
+edits_24_added_mib = 20.00
+edits_32_added_mib = 20.00
+save_added_mib = 20.00
 publish_geojson_added_mib = 85.00
 project_open_embedded_added_mib = 20.00
-edits_growth_mib = 20.00
+edits_growth_mib = 10.00

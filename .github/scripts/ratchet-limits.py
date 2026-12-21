@@ -15,7 +15,7 @@ failure prints for that change, such as
 `<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->`. The line names the file, the
 limit and the value it was approved at, so a later push that raises the limit further, or another
 limit, needs its own approval. A removed limit is approved the same
-way (`... memory-limits.txt save_added_mib removed -->`), as is a deleted file. A maintainer here is the
+way (`... memory-limits.txt save removed -->`), as is a deleted file. A maintainer here is the
 repository's owner, a member of its organization or a collaborator, as GitHub labels the message;
 the pull request's author may be that maintainer: the override is a deliberate, recorded decision.
 
