@@ -616,12 +616,13 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             None => app.session.notify(crate::i18n::fmt("'{text}' isn't a scale: type one such as 1:12,345", &[("text", &text)]), true),
         }
     }
-    let presets = ui.add(egui::Button::new("▾").small().frame(false)).on_hover_text(tl!("Common scales"));
+    let presets = ui
+        .add(egui::Button::new("▾").small().frame(false))
+        .on_hover_text(tl!("Scale list (set the scales in Settings › Zoom › Scale List)"));
     egui::Popup::menu(&presets).show(|ui| {
-        for s in
-            [5_000.0, 25_000.0, 100_000.0, 500_000.0, 1_000_000.0, 5_000_000.0, 10_000_000.0, 25_000_000.0, 50_000_000.0, 100_000_000.0]
-        {
-            if ui.selectable_label(false, format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
+        // The list set in Settings, or the default; the map's scale, when it is one of them, is marked.
+        for s in crate::scalelistui::scales(app).to_vec() {
+            if ui.selectable_label((scale / s - 1.0).abs() < 1e-6, format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
                 let _ = app.run("map.setScale", json!({"scale": s}));
                 ui.close();
             }
