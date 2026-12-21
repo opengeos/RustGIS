@@ -2300,7 +2300,8 @@ fn normalize_proj4(p: &str) -> Option<String> {
 }
 
 /// Resolves a `<spatialrefsys>` element (or an element containing one):
-/// 1. `<authid>` when it is a known authority code (`EPSG:…`, `ESRI:…`, `OGC:CRS84`);
+/// 1. `<authid>` when it is a known authority code (`EPSG:…`, `ESRI:…`, `OGC:CRS84`), still noting
+///    a vertical system dropped from any accompanying `<wkt>` (`dropped.vertical-crs`);
 /// 2. `<wkt>` (preferred) via [`rustgis_data::raster::wkt::read_wkt_noted`], which also says a
 ///    compound system's vertical part, or one after the text's own, isn't kept. A WKT whose root names an
 ///    EPSG authority is read as that code, the rule `read_wkt` keeps for every caller (GeoTIFF,
@@ -2326,7 +2327,9 @@ fn resolve_srs(node: Node) -> Option<ResolvedSrs> {
         if a.contains(':') && !a.contains('[') && !a.starts_with('+') {
             match Crs::parse(a) {
                 Ok(_) => {
-                    return Some(ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, notes: Vec::new() });
+                    // A compound or trailing vertical system in `<wkt>` isn't kept by the code either (#4859).
+                    let notes = wkt_text.and_then(wkt::vertical_note).into_iter().collect();
+                    return Some(ResolvedSrs { crs: Some(a.to_string()), authid: Some(a.to_string()), error: None, notes });
                 }
                 Err(e) => authid_err = Some(format!("authid '{a}': {e}")),
             }

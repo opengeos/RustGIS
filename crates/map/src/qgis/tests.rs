@@ -6556,24 +6556,29 @@ fn embedded_crs_prefers_wkt_falls_back_to_proj4_and_reports_errors() {
 
 /// Issue #4859: an embedded WKT naming a vertical system for heights, a compound system's or one
 /// written after the horizontal system, is read as its horizontal system with a
-/// `dropped.vertical-crs` note beside any other; a system without one gives no such note.
+/// `dropped.vertical-crs` note beside any other (also on an accepted `<authid>` and on another
+/// body's compound system); a system without one gives no such note.
 #[test]
 fn embedded_crs_says_its_vertical_system_is_dropped() {
     use rustgis_data::raster::{Crs, wkt::to_wkt};
     let utm = to_wkt(Crs::Epsg(32631)).unwrap();
     let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
     let unshifted = r#"GEOGCS["g",DATUM["Unheard_Of",SPHEROID["Clarke 1880",6378249.145,293.465]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
-    let srs = |wkt: &str| format!("<srs><spatialrefsys><authid>USER:100001</authid><wkt>{wkt}</wkt></spatialrefsys></srs>");
+    let mars = r#"GEOGCS["Mars_2015_Ocentric",DATUM["D_Mars_2015",SPHEROID["Mars_2015",3396190.0,0]],PRIMEM["Reference_Meridian",0.0],UNIT["Degree",0.0174532925199433]]"#;
+    let srs = |authid: &str, wkt: &str| format!("<srs><spatialrefsys><authid>{authid}</authid><wkt>{wkt}</wkt></spatialrefsys></srs>");
     let layers = [
-        format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#),
-        format!("{utm},{vert_cs}"),
-        format!(r#"COMPD_CS["g + NAVD88 height",{unshifted},{vert_cs}]"#),
-        utm.clone(),
+        ("USER:100001", format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#)),
+        ("USER:100001", format!("{utm},{vert_cs}")),
+        ("USER:100001", format!(r#"COMPD_CS["g + NAVD88 height",{unshifted},{vert_cs}]"#)),
+        ("USER:100001", utm.clone()),
+        ("EPSG:32631", format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#)),
+        ("EPSG:32631", utm.clone()),
+        ("USER:100002", format!(r#"COMPD_CS["Mars + NAVD88 height",{mars},{vert_cs}]"#)),
     ]
     .iter()
     .enumerate()
-    .map(|(i, wkt)| {
-        format!(r#"<maplayer type="raster"><id>l{i}</id><layername>L{i}</layername><provider>gdal</provider><datasource>{i}.asc</datasource>{}</maplayer>"#, srs(wkt))
+    .map(|(i, (authid, wkt))| {
+        format!(r#"<maplayer type="raster"><id>l{i}</id><layername>L{i}</layername><provider>gdal</provider><datasource>{i}.asc</datasource>{}</maplayer>"#, srs(authid, wkt))
     })
     .collect::<String>();
     let qgs = format!(
@@ -6585,9 +6590,11 @@ fn embedded_crs_says_its_vertical_system_is_dropped() {
     let vertical = Some(LossCode::DroppedVerticalCrs);
     assert_eq!(codes(&project.crs_notes), vec![vertical], "{:?}", project.crs_notes);
     assert!(project.crs_notes.iter().all(|n| n.contains("('NAVD88 height')")), "{:?}", project.crs_notes);
-    let [compound, trailing, custom, clean] = &project.layers[..] else { panic!("{:?}", project.layers) };
+    let [compound, trailing, custom, clean, authid_compound, authid_clean, planetary] = &project.layers[..] else {
+        panic!("{:?}", project.layers)
+    };
     // The horizontal system is kept, read as before.
-    for l in [compound, trailing, clean] {
+    for l in [compound, trailing, clean, authid_compound, authid_clean] {
         assert_eq!(l.crs.as_deref(), Some("EPSG:32631"), "{}", l.name);
         assert_eq!(l.crs_error, None, "{}", l.name);
     }
@@ -6597,6 +6604,12 @@ fn embedded_crs_says_its_vertical_system_is_dropped() {
     // Beside another loss, each keeps its own code.
     assert_eq!(codes(&custom.crs_notes), vec![Some(LossCode::ApproximatedDatum), vertical]);
     assert!(clean.crs_notes.is_empty(), "{:?}", clean.crs_notes);
+    // An accepted authid with a compound WKT still notes the dropped vertical system; clean none.
+    assert_eq!(codes(&authid_compound.crs_notes), vec![vertical], "{:?}", authid_compound.crs_notes);
+    assert!(authid_clean.crs_notes.is_empty(), "{:?}", authid_clean.crs_notes);
+    // Another body's compound system keeps its single vertical note without duplicating the body note.
+    assert!(planetary.crs.is_some() && planetary.crs_error.is_none(), "{planetary:?}");
+    assert_eq!(codes(&planetary.crs_notes), vec![vertical], "{:?}", planetary.crs_notes);
 }
 
 #[test]

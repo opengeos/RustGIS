@@ -364,6 +364,11 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
     // The view the project was saved with, in degrees: the area a WCS coverage is asked for (none
     // when the map couldn't take the project's coordinate system, which the view is in).
     let view = if projected { coverage_view(s, &project, degrees) } else { None };
+    // Notes in `report` whose loss code was already notified to the session by `layer.addData`
+    // (such as an ASCII grid given a custom compound WKT via `crs`), keyed by `(layer, loss, text)`
+    // with the count already notified so `notify_report_skipping` avoids emitting a duplicate notice
+    // while `out["notes"]` still keeps the layer's entry.
+    let mut already_notified: std::collections::HashMap<(String, LossCode, String), usize> = std::collections::HashMap::new();
     let tree_layers = project.layers.iter().enumerate().rev().map(|(i, l)| (Some(i), l));
     // Layers done of the project's: what each layer's add reads counts nothing of its own.
     rustgis_data::progress::begin(project.layers.len() + usize::from(project.main_annotations.is_some()));
@@ -371,6 +376,13 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
         let tiles = s.map().tiles.len();
+        let vertical_losses_before = s.losses_given().iter().find(|(c, _)| *c == LossCode::DroppedVerticalCrs).map_or(0, |(_, n)| *n);
+        let vertical_notes_before: std::collections::HashMap<String, usize> = report
+            .notes
+            .iter()
+            .filter(|n| n.layer == layer.name && n.loss == Some(LossCode::DroppedVerticalCrs))
+            .map(|n| (n.text.clone(), n.count))
+            .collect();
         // The tiles a web tile layer landed on the map as, when it is one.
         let mut landed_on = None;
         let result = rustgis_data::progress::without_counting(|| {
@@ -382,6 +394,18 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
                     .map(|name| name.map(|name| (name, None)))
             }
         });
+        if layer.kind != "annotation"
+            && matches!(result, Ok(Some(_)))
+            && s.losses_given().iter().find(|(c, _)| *c == LossCode::DroppedVerticalCrs).map_or(0, |(_, n)| *n) > vertical_losses_before
+        {
+            for note in report.notes.iter().filter(|n| n.layer == layer.name && n.loss == Some(LossCode::DroppedVerticalCrs)) {
+                let added_count = note.count.saturating_sub(vertical_notes_before.get(&note.text).copied().unwrap_or(0));
+                if added_count > 0 {
+                    *already_notified.entry((note.layer.clone(), LossCode::DroppedVerticalCrs, note.text.clone())).or_default() +=
+                        added_count;
+                }
+            }
+        }
         // A layer whose read was cancelled ends the import: what it added goes with it.
         if let Err(e) = &result
             && e.contains(&rustgis_data::DataError::Cancelled.to_string())
@@ -446,7 +470,7 @@ fn import_project(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
-    notify_report(s, &report);
+    notify_report_skipping(s, &report, &already_notified);
     let mut answer = json!({"map": name, "layers": added, "notes": notes});
     if !layouts.is_empty() {
         answer["layouts"] = json!(layouts);
@@ -712,23 +736,20 @@ fn add_styled_layer(
             // one can't be seen, and the layer is added as before.
             let needs_crs =
                 !cfg!(target_arch = "wasm32") && (is_dxf || ((is_ascii || is_shp) && !rustgis_data::raster::has_prj(file_path)));
+            let mut crs_notes_to_report: Option<Vec<rustgis_data::loss::Note>> = None;
             if needs_crs {
                 if let Some(layer_crs) = layer.crs.as_deref() {
                     q["crs"] = json!(layer_crs);
                     // `read_ascii` already reports datum losses from `crs` via `r.lost`; for a
                     // Shapefile or DXF the definition's own note says them, WKT or PROJ. A vertical
-                    // system dropped is said here for a grid too, unless `crs` still names it (a
-                    // custom system keeps its whole text) and the grid's reading says it (#4859).
-                    if is_ascii {
-                        let vertical: Vec<_> = if rustgis_data::raster::wkt::vertical_note(layer_crs).is_some() {
-                            Vec::new()
-                        } else {
-                            layer.crs_notes.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).cloned().collect()
-                        };
-                        report_crs_note(report, name, "its coordinate system", &vertical);
+                    // system dropped is kept in the returned import report for a grid too (#4859);
+                    // when `read_ascii` also notifies the session (a custom compound WKT keeps its
+                    // whole text), `import_project` skips the duplicate session notice.
+                    crs_notes_to_report = Some(if is_ascii {
+                        layer.crs_notes.iter().filter(|n| n.loss == Some(LossCode::DroppedVerticalCrs)).cloned().collect()
                     } else {
-                        report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
-                    }
+                        layer.crs_notes.clone()
+                    });
                 } else if let Some(err) = layer.crs_error.as_deref()
                     && file_path.is_file()
                 {
@@ -743,6 +764,9 @@ fn add_styled_layer(
                 }
             }
             s.run_part("layer.addData", &q)?;
+            if let Some(notes) = crs_notes_to_report {
+                report_crs_note(report, name, "its coordinate system", &notes);
+            }
         }
         Source::Csv { path, x, y, wkt, crs } => {
             let mut q = json!({"path": path, "name": name, "qgisStyle": false});
@@ -1342,7 +1366,12 @@ fn add_annotations(
         None => project_crs,
     };
     let transformer = match crs.map(|c| rustgis_data::raster::crs::Crs::parse(c).and_then(|c| c.transformer())) {
-        Some(Ok(t)) => Some(t),
+        Some(Ok(t)) => {
+            if layer.crs.is_some() {
+                report_crs_note(report, name, "its coordinate system", &layer.crs_notes);
+            }
+            Some(t)
+        }
         Some(Err(_)) if layer.annotations.is_empty() => None,
         Some(Err(e)) => {
             let what = if layer.annotations.len() == 1 {
@@ -3070,6 +3099,12 @@ fn note_json(n: &qgis::Note) -> Value {
 /// The returned report serves CLI and Python callers; the app also needs every coalesced
 /// approximation and omission in its Messages pane. Report bounds and groups these notes.
 fn notify_report(s: &mut Session, report: &Report) {
+    notify_report_skipping(s, report, &std::collections::HashMap::new());
+}
+
+/// [`notify_report`], skipping counts of `(layer, loss, text)` that a layer reader already
+/// notified to the session so the same loss isn't announced twice while staying in `report`.
+fn notify_report_skipping(s: &mut Session, report: &Report, skip: &std::collections::HashMap<(String, LossCode, String), usize>) {
     let bounded = |text: &str, limit| {
         let mut chars = text.chars();
         let mut text: String = chars.by_ref().take(limit).collect();
@@ -3078,12 +3113,21 @@ fn notify_report(s: &mut Session, report: &Report) {
         }
         text
     };
+    let pending: Vec<(&qgis::Note, usize)> = report
+        .notes
+        .iter()
+        .filter_map(|note| {
+            let already = note.loss.and_then(|code| skip.get(&(note.layer.clone(), code, note.text.clone())).copied()).unwrap_or(0);
+            let count = note.count.saturating_sub(already);
+            (count > 0).then_some((note, count))
+        })
+        .collect();
     // A notice is about one kind of note and one loss code, so a note that reports a loss never
     // shares a notice with a plain one (or with another code's): plain notes first, then each
     // code in the order its first note came.
     let mut groups: Vec<(NoteKind, Option<LossCode>)> = Vec::new();
     for kind in [NoteKind::Approximated, NoteKind::Skipped] {
-        for note in report.notes.iter().filter(|note| note.kind == kind) {
+        for (note, _) in pending.iter().filter(|(note, _)| note.kind == kind) {
             if !groups.contains(&(kind, note.loss)) {
                 groups.push((kind, note.loss));
             }
@@ -3095,8 +3139,8 @@ fn notify_report(s: &mut Session, report: &Report) {
         None => s.notify_text(text, false),
     };
     for (kind, loss) in groups {
-        let notes: Vec<_> = report.notes.iter().filter(|note| note.kind == kind && note.loss == loss).collect();
-        let Some(first) = notes.first() else { continue };
+        let notes: Vec<_> = pending.iter().filter(|(note, _)| note.kind == kind && note.loss == loss).collect();
+        let Some(&(first, first_count)) = notes.first() else { continue };
         if notes.len() == 1 {
             let template = match kind {
                 NoteKind::Approximated => "QGIS import, {layer}: {detail} (drawn differently; count {count})",
@@ -3110,7 +3154,7 @@ fn notify_report(s: &mut Session, report: &Report) {
                     [
                         ("layer", bounded(if first.layer.is_empty() { "project" } else { &first.layer }, 80).into()),
                         ("detail", bounded(&first.text, 320).into()),
-                        ("count", first.count.to_string().into()),
+                        ("count", first_count.to_string().into()),
                     ],
                 ),
             );
@@ -3118,17 +3162,17 @@ fn notify_report(s: &mut Session, report: &Report) {
         }
         // One notification per kind across layers. The command result retains the complete
         // report; the app gets a bounded sample and the total, including notes beyond the sample.
-        let count = notes.iter().fold(0usize, |count, note| count.saturating_add(note.count));
-        let layers = notes.iter().map(|note| &note.layer).collect::<std::collections::HashSet<_>>().len();
+        let count = notes.iter().fold(0usize, |count, (_, c)| count.saturating_add(*c));
+        let layers = notes.iter().map(|(note, _)| &note.layer).collect::<std::collections::HashSet<_>>().len();
         let mut samples = notes
             .iter()
             .take(8)
-            .map(|note| {
+            .map(|(note, c)| {
                 format!(
                     "{}: {} (count {})",
                     bounded(if note.layer.is_empty() { "project" } else { &note.layer }, 80),
                     bounded(&note.text, 320),
-                    note.count
+                    c
                 )
             })
             .collect::<Vec<_>>()
@@ -4595,8 +4639,9 @@ mod tests {
 
     /// Issue #4859: a layer's or the project's embedded WKT naming a vertical system for heights
     /// is imported as its horizontal system, with one `dropped.vertical-crs` notice per system: for
-    /// an ASCII grid without a `.prj` and a DXF, and for a custom compound system whose kept
-    /// text still names the heights. A system without heights gives none.
+    /// an ASCII grid without a `.prj`, a DXF, annotation layers (including `main-annotation-layer`),
+    /// and a custom compound system whose kept text still names the heights (reported in `out["notes"]`
+    /// without duplicating the session notice). A system without heights gives none.
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
     fn qgis_import_says_an_embedded_vertical_system_is_dropped() {
@@ -4613,11 +4658,12 @@ mod tests {
         let utm = rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::Epsg(32631)).unwrap();
         let vert_cs = r#"VERT_CS["NAVD88 height",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["metre",1],AXIS["Up",UP]]"#;
         let custom = r#"PROJCS["Custom TM",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",3.5],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",500000],PARAMETER["false_northing",0],UNIT["metre",1]]"#;
+        let custom_compound = format!(r#"COMPD_CS["Custom + NAVD88 height",{custom},{vert_cs}]"#);
         let vertical = LossCode::DroppedVerticalCrs.spec().id;
         for (wkt, said) in [
             (format!(r#"COMPD_CS["UTM 31N + NAVD88 height",{utm},{vert_cs}]"#), true),
             (format!("{utm},{vert_cs}"), true),
-            (format!(r#"COMPD_CS["Custom + NAVD88 height",{custom},{vert_cs}]"#), true),
+            (custom_compound.clone(), true),
             (utm.clone(), false),
             (custom.to_string(), false),
         ] {
@@ -4626,19 +4672,35 @@ mod tests {
                 r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>USER:100000</authid><wkt>{wkt}</wkt></spatialrefsys></projectCrs><projectlayers>
                 <maplayer type="raster"><id>g</id><layername>Grid</layername><provider>gdal</provider><datasource>./dem.asc</datasource>{srs}</maplayer>
                 <maplayer type="vector"><id>d</id><layername>Lines</layername><provider>ogr</provider><datasource>./lines.dxf</datasource>{srs}</maplayer>
-                </projectlayers></qgis>"#
+                <maplayer type="annotation"><id>a</id><layername>Notes</layername>{srs}<items><item type="pointtext" text="note" x="500000" y="5000000"/></items></maplayer>
+                </projectlayers><main-annotation-layer>{srs}<items><item type="pointtext" text="main" x="500000" y="5000000"/></items></main-annotation-layer></qgis>"#
             );
             let mut s = Session::new(crate::Project::default());
             let out = s.run("project.importQgis", &json!({"text": qgs, "dir": dir.display().to_string()})).unwrap();
-            assert_eq!(out["layers"], json!(["Lines", "Grid"]), "{out}");
+            assert_eq!(out["layers"], json!(["Notes", "Lines", "Grid", "Annotations"]), "{out}");
             let notes = out["notes"].as_array().unwrap();
-            for layer in ["", "Grid", "Lines"] {
+            for layer in ["", "Grid", "Lines", "Notes", "Annotations"] {
                 let n = notes.iter().filter(|n| n["layer"] == layer && n["loss"] == vertical).count();
                 assert_eq!(n, usize::from(said), "{layer} {wkt}: {out}");
             }
             let given = s.losses_given().iter().any(|(code, _)| *code == LossCode::DroppedVerticalCrs);
             assert_eq!(given, said, "{wkt}: {:?}", s.losses_given());
         }
+
+        // A lone ASCII grid with a custom compound WKT keeps its returned `Grid` note without
+        // emitting a duplicate session notice (the grid reader already notified the session).
+        let lone_qgs = format!(
+            r#"<qgis version="3.40.0"><projectCrs><spatialrefsys><authid>EPSG:32631</authid></spatialrefsys></projectCrs><projectlayers>
+            <maplayer type="raster"><id>g</id><layername>Grid</layername><provider>gdal</provider><datasource>./dem.asc</datasource>
+            <srs><spatialrefsys><authid>USER:100001</authid><wkt>{custom_compound}</wkt></spatialrefsys></srs></maplayer>
+            </projectlayers></qgis>"#
+        );
+        let mut s = Session::new(crate::Project::default());
+        let out = s.run("project.importQgis", &json!({"text": lone_qgs, "dir": dir.display().to_string()})).unwrap();
+        let grid_notes = out["notes"].as_array().unwrap().iter().filter(|n| n["layer"] == "Grid" && n["loss"] == vertical).count();
+        assert_eq!(grid_notes, 1, "{out}");
+        let session_count = s.losses_given().iter().find(|(code, _)| *code == LossCode::DroppedVerticalCrs).map_or(0, |(_, n)| *n);
+        assert_eq!(session_count, 1, "must not duplicate session notice: {:?}", s.losses_given());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
