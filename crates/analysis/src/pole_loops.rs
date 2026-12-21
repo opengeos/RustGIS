@@ -79,6 +79,11 @@ fn read_polygon(rings: &[Vec<Coord>], outer_side: LoopSide, hole_side: LoopSide)
 /// ±180°, so a hole written past 180° lies where the loop it cuts does. `None` for a loop with no
 /// side to read, or a ring whose coordinates aren't all finite.
 fn region(ring: &[Coord], side: LoopSide) -> Option<MultiPolygon<f64>> {
+    // A latitude past ±90° is kept as it was, for the tool to refuse as it refuses the layer read
+    // whole, rather than clipped away at the pole.
+    if ring.iter().any(|c| c.y.abs() > 90.0) {
+        return None;
+    }
     let gc = |c: &Coord| GC { x: c.x, y: c.y };
     let north = match pole_loop(ring, side) {
         // A ring with a coordinate that isn't finite encloses nothing that can be told: its polygon
@@ -208,6 +213,10 @@ mod tests {
         // notice says a ring of its polygon has no side to read.
         let cap = parallel(80.0, 0.0, 30.0, 12);
         assert_eq!(read_geometry(&Geometry::Polygon(vec![vec![cap, parallel(0.3, 0.0, -30.0, 12)]]), false), None);
+        // A hole past 90° in a loop: left as it is, for the tool to refuse.
+        let cap = parallel(80.0, 0.0, 30.0, 12);
+        let past = vec![c(10.0, 85.0), c(12.0, 92.0), c(14.0, 85.0), c(10.0, 85.0)];
+        assert_eq!(read_geometry(&Geometry::Polygon(vec![vec![cap, past]]), false), None);
         // Wound more than MAX_LOOP_TURNS times: left as it is.
         assert_eq!(read_geometry(&Geometry::Polygon(vec![vec![parallel(80.0, 0.0, 30.0, 12 * 17)]]), false), None);
     }
