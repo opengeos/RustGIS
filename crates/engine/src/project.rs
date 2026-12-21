@@ -184,6 +184,7 @@ pub const CAPABILITIES: &[&str] = &[
     DBF_ENCODING,
     LIDAR_CRS_OVERRIDE,
     PARQUET_COLUMNS,
+    PARQUET_GEOMETRY_COLUMN,
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -326,6 +327,9 @@ pub(crate) const LIDAR_CRS_OVERRIDE: &str = "lidar-crs-override";
 /// A GeoParquet layer reading nested columns as fields (`SourceLayer::columns`, #3889): an older
 /// reader would open it without them and save it so.
 pub(crate) const PARQUET_COLUMNS: &str = "parquet-columns";
+/// A GeoParquet layer reading a geometry column it names (`SourceLayer::table`, `"layer"`): an
+/// older reader would open the file's main geometry column instead and save it so.
+pub(crate) const PARQUET_GEOMETRY_COLUMN: &str = "parquet-geometry-column";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// Line widths from a numeric field (`Layer::size_by` on a line layer, #3684): an older reader

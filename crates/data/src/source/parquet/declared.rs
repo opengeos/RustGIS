@@ -64,6 +64,13 @@ impl Column {
     /// primary one, else one with a native type (one of the usual names first, else the first in
     /// the file, saying which when there are several), else a binary one with a usual name.
     pub(super) fn find(md: &ParquetMetaData) -> Result<Column> {
+        Self::find_chosen(md, None)
+    }
+
+    /// [`Column::find`], or the geometry column `chosen` names (one of [`geometry_columns`], as
+    /// `"layer"` picks one): its own coordinate system, types and covering are read, and the file's
+    /// other geometry columns are left out as they are for the main one.
+    pub(super) fn find_chosen(md: &ParquetMetaData, chosen: Option<&str>) -> Result<Column> {
         let schema = md.file_metadata().schema_descr();
         let mut notes = Notes::new();
         let geo_text = key(md, "geo");
@@ -107,6 +114,22 @@ impl Column {
                 (found.0, found.1, plain_bbox)
             }
         };
+        // A column chosen by name: a plain `bbox` struct stays the main column's.
+        let (leaf, name, plain_bbox) = match chosen {
+            Some(chosen) if chosen != name => {
+                let listed = listed(md, geo.as_ref());
+                let leaf = listed.iter().find(|(_, c)| c == chosen).map(|&(i, _)| i).ok_or_else(|| {
+                    let names: Vec<String> = geometry_columns(md).iter().map(|c| format!("'{}'", clip(c))).collect();
+                    DataError::Format(format!("no geometry column '{}': its geometry columns are {}", clip(chosen), names.join(", ")))
+                })?;
+                (leaf, chosen, false)
+            }
+            _ => (leaf, name, plain_bbox),
+        };
+        // Chosen by name, nothing needs saying of which column is read.
+        if chosen.is_some() {
+            notes = Notes::new();
+        }
         let native = native(schema.column(leaf).logical_type_ref());
         let name = name.to_string();
         let mut column =
@@ -459,6 +482,33 @@ impl Said {
 }
 
 /// The column with the first of the usual names, among columns with their leaf index.
+/// The top-level binary columns the `geo` metadata declares geometry or whose native type is one,
+/// with their leaf index, in the file's order.
+fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
+    let schema = md.file_metadata().schema_descr();
+    let declared = geo.and_then(|g| g.get("columns")).and_then(Value::as_object);
+    (0..schema.num_columns())
+        .filter_map(|i| {
+            let c = schema.columns().get(i)?;
+            let top = c.path().parts().len() == 1 && c.max_rep_level() == 0 && c.physical_type() == Physical::BYTE_ARRAY;
+            let geometry = declared.is_some_and(|d| d.contains_key(c.name())) || native(c.logical_type_ref()).is_some();
+            (top && geometry).then(|| (i, c.name().to_string()))
+        })
+        .collect()
+}
+
+/// The geometry columns of a file, which open as layers of their own (`"layer"`): the one read
+/// when none is named first ([`Column::find`]), then the others the `geo` metadata declares or
+/// whose native type is one, in the file's order. Empty for a file with no geometry column, or one
+/// whose main column can't be read.
+pub(super) fn geometry_columns(md: &ParquetMetaData) -> Vec<String> {
+    let Ok(main) = Column::find(md) else { return Vec::new() };
+    let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok()).filter(Value::is_object);
+    let mut out = vec![main.name.clone()];
+    out.extend(listed(md, geo.as_ref()).into_iter().map(|(_, c)| c).filter(|c| *c != main.name));
+    out
+}
+
 fn usual<'a>(among: &[(usize, &'a str)]) -> Option<(usize, &'a str)> {
     USUAL_NAMES.iter().find_map(|n| among.iter().copied().find(|(_, c)| c == n))
 }
@@ -587,6 +637,45 @@ mod tests {
 
     fn utm16() -> Value {
         projjson(Crs::from_epsg(26916).unwrap()).unwrap()
+    }
+
+    /// Each geometry column of a file is a layer of its own (`"layer"`): the main one first, read
+    /// when none is named, each read with its own system, the others left out as for the main one.
+    #[test]
+    fn each_geometry_column_is_a_layer_of_its_own() {
+        let columns = [("geometry", geometry(Some("EPSG:26916"))), ("centroid", geometry(None))];
+        let bytes = file(&columns, DEGREES, &[]);
+        let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(bytes.clone())).unwrap();
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
+        let open = |layer: Option<&str>| super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", layer);
+        let said = |s: &dyn FeatureSource| s.info().notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+        for main in [None, Some("t")] {
+            let s = open(main).unwrap();
+            assert_eq!((s.info().name.as_str(), s.coord_crs()), ("t", Crs::from_epsg(26916).unwrap()));
+            assert!(
+                said(s.as_ref()).iter().any(|t| t.contains("2 geometry columns") && t.contains("'geometry' is read")),
+                "{:?}",
+                said(s.as_ref())
+            );
+            assert!(said(s.as_ref()).iter().any(|t| t.contains("centroid (geometry)")), "{:?}", said(s.as_ref()));
+        }
+        let s = open(Some("centroid")).unwrap();
+        assert_eq!((s.info().name.as_str(), s.coord_crs()), ("t (centroid)", Crs::LonLat));
+        let batch = s.read(&Request { extent: None, limit: 10, own: None }).unwrap();
+        assert_eq!(batch.features[0].geometry, Some(Geometry::Point(DEGREES)));
+        assert!(!said(s.as_ref()).iter().any(|t| t.contains("geometry columns")), "{:?}", said(s.as_ref()));
+        assert!(said(s.as_ref()).iter().any(|t| t.contains("geometry (geometry)")), "{:?}", said(s.as_ref()));
+        let s = open(Some("geometry")).unwrap();
+        assert_eq!(s.info().name, "t (geometry)");
+        let e = open(Some("nope")).err().unwrap().to_string();
+        assert!(e.contains("no geometry column 'nope': its geometry columns are 'geometry', 'centroid'"), "{e}");
+        // A file of one geometry column lists it alone, and its file name is that layer.
+        let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
+        let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(one.clone())).unwrap();
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry"]);
+        let s = super::super::open_any_shared(crate::source::Shared(Arc::new(one)), "t", Some("t")).unwrap();
+        assert_eq!(s.info().name, "t");
+        assert_eq!(said(s.as_ref()), Vec::<String>::new());
     }
 
     #[test]

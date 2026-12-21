@@ -182,8 +182,14 @@ pub struct ParquetSource {
 
 impl ParquetSource {
     pub fn open_path(path: &Path, name: &str) -> Result<Self> {
+        Self::open_path_chosen(path, name, None)
+    }
+
+    /// [`ParquetSource::open_path`], reading the geometry column `chosen` names
+    /// ([`geometry_columns`]).
+    fn open_path_chosen(path: &Path, name: &str, chosen: Option<&str>) -> Result<Self> {
         let file = crate::provenance::open(path)?;
-        let mut source = Self::new(Arc::new(SerializedFileReader::new(file).map_err(err)?), name, None)?;
+        let mut source = Self::new_chosen(Arc::new(SerializedFileReader::new(file).map_err(err)?), name, None, chosen)?;
         source.path = Some(Attributed::File(path.to_path_buf()));
         Ok(source)
     }
@@ -395,8 +401,9 @@ impl ParquetSource {
 
 /// Opens a Parquet file: a GeoParquet as a layer's source, and one with no geometry column at all
 /// as a standalone table's ([`ParquetTable`], #3539).
-pub fn open_any_path(path: &Path, name: &str) -> Result<Box<dyn FeatureSource>> {
-    match ParquetSource::open_path(path, name) {
+/// `layer` names a geometry column to read ([`geometry_columns`]); left out, the main one.
+pub fn open_any_path(path: &Path, name: &str, layer: Option<&str>) -> Result<Box<dyn FeatureSource>> {
+    match ParquetSource::open_path_chosen(path, name, layer) {
         Err(e) if declared::no_geometry(&e) => {
             let reader = SerializedFileReader::new(crate::provenance::open(path)?).map_err(err)?;
             Ok(Box::new(ParquetTable::new(Arc::new(reader), name, Some(path))))
@@ -406,14 +413,22 @@ pub fn open_any_path(path: &Path, name: &str) -> Result<Box<dyn FeatureSource>> 
 }
 
 /// [`open_any_path`], for a file held in memory.
-pub fn open_any_shared(bytes: super::Shared, name: &str) -> Result<Box<dyn FeatureSource>> {
-    match ParquetSource::open_shared(bytes.clone(), name) {
+pub fn open_any_shared(bytes: super::Shared, name: &str, layer: Option<&str>) -> Result<Box<dyn FeatureSource>> {
+    let reader = SerializedFileReader::new(Bytes::from_owner(bytes.clone())).map_err(err);
+    match reader.and_then(|reader| ParquetSource::new_chosen(Arc::new(reader), name, None, layer)) {
         Err(e) if declared::no_geometry(&e) => {
             let reader = SerializedFileReader::new(Bytes::from_owner(bytes)).map_err(err)?;
             Ok(Box::new(ParquetTable::new(Arc::new(reader), name, None)))
         }
         opened => Ok(Box::new(opened?)),
     }
+}
+
+/// The geometry columns of a Parquet file, which open as layers of their own (`"layer"`): the main
+/// one first. Empty for a table with no geometry column.
+pub fn geometry_columns(path: &Path) -> Result<Vec<String>> {
+    let reader = SerializedFileReader::new(crate::provenance::open(path)?).map_err(err)?;
+    Ok(declared::geometry_columns(reader.metadata()))
 }
 
 /// What opening a Parquet table by its web address as a layer says: it is read whole instead,
@@ -462,10 +477,23 @@ impl ParquetSource {
     /// Opens a GeoParquet from its geometry column's native type and its `geo` metadata (column,
     /// types, bbox and coordinate system), noting Z or M values (which reading drops).
     fn new(reader: Arc<dyn FileReader>, name: &str, remote: Option<Arc<Remote>>) -> Result<Self> {
+        Self::new_chosen(reader, name, remote, None)
+    }
+
+    /// [`ParquetSource::new`], reading the geometry column `chosen` names ([`geometry_columns`]),
+    /// as a layer named after the file and the column. A name that is the file's own and no
+    /// column's (what `info.fileLayers` listed for a file of one geometry column) is the main one.
+    fn new_chosen(reader: Arc<dyn FileReader>, name: &str, remote: Option<Arc<Remote>>, chosen: Option<&str>) -> Result<Self> {
         let md = reader.metadata();
         validate_chunks(md)?;
         let schema = md.file_metadata().schema_descr();
-        let column = declared::Column::find(md)?;
+        let chosen = chosen.filter(|c| *c != name || declared::geometry_columns(md).iter().any(|g| g == c));
+        let column = declared::Column::find_chosen(md, chosen)?;
+        let name = match chosen {
+            Some(_) => format!("{name} ({})", column.name),
+            None => name.to_string(),
+        };
+        let name = name.as_str();
         let (primary, geom_col) = (column.name.clone(), column.leaf);
         // Top-level leaf columns by name (nested ones are left out of the fields).
         let top = |i: usize| -> Option<String> {

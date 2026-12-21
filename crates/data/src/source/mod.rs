@@ -1024,7 +1024,7 @@ pub fn open_path_with_lidar_crs(
 ) -> Result<Box<dyn FeatureSource>> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => parquet::open_any_path(path, &name),
+        "parquet" | "geoparquet" => parquet::open_any_path(path, &name, layer),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_path(path, &name)?)),
         "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path_with_crs(path, &name, lidar_crs)?)),
         "vpc" => Ok(Box::new(lidar::LidarSource::open_vpc(path, &name, lidar_crs)?)),
@@ -1075,7 +1075,7 @@ pub fn open_shared_with_lidar_crs(
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let bytes = Shared(bytes);
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name),
+        "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name, layer),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_shared(bytes, &name)?)),
         "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes_with_crs(bytes.as_ref(), &name, lidar_crs)?)),
         "vpc" => Err(DataError::Format(crate::vpc::NEEDS_ITS_TILES.into())),
@@ -1554,6 +1554,11 @@ pub fn layers(path: &Path) -> Result<Vec<String>> {
     match ext(path).as_str() {
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => gpkg::layers(path),
+        // A file of several geometry columns lists them, each a layer of its own.
+        "parquet" | "geoparquet" => match parquet::geometry_columns(path)? {
+            columns if columns.len() > 1 => Ok(columns),
+            _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
+        },
         _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
     }
 }
