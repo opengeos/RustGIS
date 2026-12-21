@@ -299,6 +299,13 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
                 if format == Format::Points && named.first() != Some(&Column::X) {
                     return Err(format!("line {n}: a QGIS points file's header starts with mapX"));
                 }
+                // QGIS's order without its residual column is read as a CSV when nothing says otherwise: said, with the way out.
+                if format == Format::Csv && named.first() == Some(&Column::X) && cells.iter().any(|c| c.eq_ignore_ascii_case("enable")) {
+                    notes.push(Note::loss(
+                        LossCode::AssumedPointsFormat,
+                        "the header starts with mapX, as a QGIS points file's does, but has no residual column: it is read as a CSV, with sourceY as the row (read it as format points for QGIS's reading)",
+                    ));
+                }
                 // The names this reader has no use for, but a `.points` file's own offsets (derived from its fit and rewritten on
                 // save, documented as ignored); a CSV's column of that name may hold data.
                 let unread: Vec<String> = cells
@@ -739,6 +746,22 @@ mod tests {
     fn a_points_header_without_its_residual_column_is_points_when_asked() {
         let t = "#CRS: EPSG:4326\nmapX,mapY,sourceX,sourceY,enable\n1,2,3,-4,1\n";
         assert_eq!(read(t, Some(Format::Points)).unwrap().points[0].row, 4.0);
+    }
+
+    #[test]
+    fn a_qgis_order_header_without_residual_read_as_csv_says_so() {
+        let t = "mapX,mapY,sourceX,sourceY,enable\n1,2,3,-4,1\n";
+        let l = read(t, None).unwrap();
+        assert_eq!(l.points[0].row, -4.0);
+        assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("no residual column")), "{:?}", l.notes);
+        // Asked as points, or with its residual column, or in CSV's own order: nothing said.
+        for (t, f) in [
+            (t, Some(Format::Points)),
+            ("mapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n1,2,3,-4,1,0,0,0\n", None),
+            ("sourceX,sourceY,mapX,mapY\n3,4,1,2\n", None),
+        ] {
+            assert!(read(t, f).unwrap().notes.iter().all(|n| !n.text.contains("no residual column")), "{t}");
+        }
     }
 
     #[test]
