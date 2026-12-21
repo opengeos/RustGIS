@@ -1330,6 +1330,9 @@ pub struct Session {
     cog_headers_seen: u64,
     /// Last loaded DEM and block extent validated for each live map; no pixel buffers retained.
     terrain_blocks_checked: std::collections::HashMap<u64, cmd::terrain_blocks::Checked>,
+    /// The maps whose saved block's DEM the last open left to be read after it showed, with the
+    /// DEM layer and its read (`cmd::terrain_blocks::opened_with_dems_unread`, #4383).
+    terrain_blocks_opening: std::collections::HashMap<u64, (u64, u64)>,
     /// Layer whose attribute table is open.
     pub table_layer: Option<u32>,
     /// The standalone table shown in the attribute table instead of a layer, by its id.
@@ -2085,6 +2088,7 @@ impl Session {
             offers_grid_downloads: false,
             cog_headers_seen: 0,
             terrain_blocks_checked: Default::default(),
+            terrain_blocks_opening: Default::default(),
             table_layer: None,
             table_standalone: None,
             clipboard: None,

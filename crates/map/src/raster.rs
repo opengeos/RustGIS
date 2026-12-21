@@ -1051,6 +1051,15 @@ impl RasterLayer {
     /// [`RasterLayer::reload`] natively). What it can't start (no address, an address that isn't a
     /// tile layer's, no reader here) is the caller's to say.
     fn begin_in_place_read(&mut self) -> Result<(), String> {
+        self.begin_in_place_read_or_whole(false)
+    }
+
+    /// [`RasterLayer::begin_in_place_read`]; with `whole`, a large tiled GeoTIFF on this computer
+    /// whose in-place read fails on its own (not a read asked to stop) is read whole instead, off
+    /// the window ([`read_whole_off_frame`]), as a waited read falls back to reading it whole
+    /// ([`RasterLayer::reload`]): so a project the desktop opens needn't wait for such a file to
+    /// have it (#4383). It lands as fallen back ([`RasterLayer::land_read`]), no longer tiled.
+    fn begin_in_place_read_or_whole(&mut self, whole: bool) -> Result<(), String> {
         use rustgis_data::source::remote;
         let still = remote::current_still();
         remote::check_still(&still)?;
@@ -1065,6 +1074,33 @@ impl RasterLayer {
             return Err(format!("{address}: can't be read in place here"));
         };
         let fetch = self.fetch_address().map_or(address, std::borrow::Cow::into_owned);
+        #[cfg(not(target_arch = "wasm32"))]
+        if whole && self.tiled && self.embedded.is_none() {
+            let (path, scaled, undef_kept) = (fetch.clone(), self.scaled, self.undef_kept);
+            self.start_overview(
+                |done| {
+                    // Taken here, under the read's own Cancel ([`RasterLayer::start_overview`]): the
+                    // reader answers on a thread of its own.
+                    let context = WholeContext::current();
+                    reader(
+                        &fetch,
+                        Box::new(move |result| match result {
+                            Err(_) if WholeRead::stopped(&(context.probe.clone(), context.still.clone())).is_none() => {
+                                // A file found tiled has no subdataset, coordinate system or
+                                // placement of its own ([`reads_in_place_here`]).
+                                let fell_back: OverviewRead = Box::new(move |read| done(read.map(|(r, _)| (r, true))));
+                                queue_whole_read(context, path, None, None, None, None, undef_kept, scaled, None, fell_back);
+                            }
+                            other => done(other.map(|raster| (raster, false))),
+                        }),
+                    )
+                },
+                None,
+            );
+            return Ok(());
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = whole;
         self.start_overview(|done| reader(&fetch, Box::new(|result| done(result.map(|raster| (raster, false))))), None);
         Ok(())
     }
@@ -1188,9 +1224,9 @@ impl RasterLayer {
         // A large tiled GeoTIFF on this computer is read in place, as a web address's is (#2761):
         // asked each time it is read where the read is waited for (the probe reads the file's
         // header), as the file may have been written again since; a read that isn't waited for
-        // keeps what was found. Only a waited read has the fallback to a whole read below when
-        // the in-place read fails, so an opened project reads such a file waited, as it opens
-        // (`defers_at_open` in the engine).
+        // keeps what was found (a window's open finds it as the project is read, `defers_at_open`
+        // in the engine). A waited read falls back to a whole read below when the in-place read
+        // fails; one not waited for, off the window ([`RasterLayer::begin_in_place_read_or_whole`]).
         if wait {
             self.tiled = reads_in_place_here(self);
         }
@@ -1198,7 +1234,8 @@ impl RasterLayer {
         // asked to (as a file is read), else landing later, as always in the browser. A local
         // file whose overview can't be read so after all is read whole, as it was added.
         if self.reads_in_place() {
-            let read = self.begin_in_place_read();
+            // Not waited for, a tiled file whose in-place read fails is read whole off the window.
+            let read = self.begin_in_place_read_or_whole(!wait);
             #[cfg(not(target_arch = "wasm32"))]
             let read = match read {
                 Ok(()) if wait => self.wait_for_read(Instant::now() + rustgis_data::raster::IN_PLACE_WAIT),
@@ -1298,23 +1335,30 @@ impl RasterLayer {
             // captured: the reader's thread isn't, so it keeps its own and the landing hands them on.
             let inputs = rustgis_data::provenance::active().then(ReadInputs::new);
             let sink = inputs.as_ref().map(|r| r.files.clone());
-            self.start_overview(|done| read_whole_off_frame(path, subdataset, crs, placement, undef_kept, scaled, sink, done), None);
+            self.start_overview(|done| read_whole_off_frame(path, None, subdataset, crs, placement, undef_kept, scaled, sink, done), None);
             self.read_inputs = inputs;
+            return Ok(());
+        }
+        // A raster the project holds, not waited for (#4383): decoded off the window as a file is,
+        // with the same Cancel; it reads no file, so nothing is kept for the session log.
+        #[cfg(not(target_arch = "wasm32"))]
+        if !wait && let Some(bytes) = self.embedded.clone() {
+            let held = HeldFile { bytes, exif: self.scan_exif, named: self.file_name.is_some() };
+            let name = self.file_name.clone().unwrap_or_else(|| "raster.tif".to_string());
+            let (subdataset, crs, placement, scaled) = (self.subdataset.clone(), self.crs.clone(), self.scan_placement(), self.scaled);
+            self.start_overview(|done| read_whole_off_frame(name, Some(held), subdataset, crs, placement, false, scaled, None, done), None);
             return Ok(());
         }
         // A scan goes back where it was laid (a GeoTIFF opened `as` a scan is one again).
         let r = if let Some(bytes) = &self.embedded {
-            rustgis_data::raster::read_shared_page_with_crs(
+            read_held(
                 self.file_name.as_deref().unwrap_or("raster.tif"),
                 bytes.clone(),
                 self.subdataset.as_deref(),
-                self.placement.is_none(),
                 self.crs.as_deref(),
+                self.scan_placement(),
+                self.scan_exif,
             )
-            .and_then(|r| match (self.scan_placement(), self.scan_exif) {
-                (None, Some(mapping)) => r.with_scan_mapping(mapping),
-                (placement, _) => placed(r, placement),
-            })
         } else if let Some(p) = &self.path {
             self.read_placed(p, self.subdataset.as_deref(), true)
         } else {
@@ -1523,7 +1567,15 @@ impl RasterLayer {
 
     fn land_read(&mut self, result: Result<OpenedRaster, String>) {
         if self.overview_progress.take().is_some_and(|p| p.cancelled.load(Ordering::Relaxed)) {
-            let recovery = if self.in_place { "Add the remote address again" } else { "Use Reload Data" };
+            // A raster the project holds has no file for Reload Data to read: the project has it,
+            // and opening the project again decodes it (#4383).
+            let recovery = if self.in_place {
+                "Add the remote address again"
+            } else if self.embedded.is_some() {
+                "Open the project again"
+            } else {
+                "Use Reload Data"
+            };
             self.fail(format!("Reading the raster overview was cancelled. {recovery} to read it again."));
             return;
         }
@@ -2466,15 +2518,37 @@ fn read_placed(
     Ok(r)
 }
 
+/// A raster the project holds, `bytes` of a file named `name`, decoded as [`RasterLayer::reload`]
+/// decodes it: waited for, or off the window as its project opens ([`read_whole_off_frame`]). A
+/// scan goes back where it was laid, or in the pixel order its `exif` gives.
+fn read_held(
+    name: &str,
+    bytes: Arc<Vec<u8>>,
+    subdataset: Option<&str>,
+    crs: Option<&str>,
+    placement: Option<ScanPlacement>,
+    exif: Option<rustgis_data::raster::ScanExif>,
+) -> rustgis_data::Result<Raster> {
+    rustgis_data::raster::read_shared_page_with_crs(name, bytes, subdataset, placement.is_none(), crs).and_then(|r| {
+        match (placement, exif) {
+            (None, Some(mapping)) => r.with_scan_mapping(mapping),
+            (placement, _) => placed(r, placement),
+        }
+    })
+}
+
 /// Reads a layer's file whole, as [`RasterLayer::reload`] reads it, off the window
 /// ([`RasterLayer::begin_reload`]), answering `done` there: under the caller's progress (its
 /// Cancel) and open guard (#4005). Queued for one of at most [`WHOLE_READERS`] threads, however
 /// many files a project has. A read asked to stop as it waits (Cancel, its project replaced) is
 /// answered so when a reader next looks at the queue, without being read. A thread the system
 /// refuses, with none left to read the queue, or a read that panics, answers with an error.
+/// `held` is a raster the project holds (#4383): its bytes decoded as [`read_held`] decodes them,
+/// named by `path` (its file's own name), and no file read for the session log.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_whole_off_frame(
     path: String,
+    held: Option<HeldFile>,
     subdataset: Option<String>,
     crs: Option<String>,
     placement: Option<ScanPlacement>,
@@ -2483,8 +2557,60 @@ fn read_whole_off_frame(
     inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
     done: OverviewRead,
 ) {
-    let (probe, still, guard) =
-        (rustgis_data::progress::current(), rustgis_data::source::remote::current_still(), rustgis_data::open_guard::current());
+    let context = WholeContext::current();
+    queue_whole_read(context, path, held, subdataset, crs, placement, undef_kept, scaled, inputs, done);
+}
+
+/// What a whole read off the window runs under: the caller's progress (its Cancel), whether its
+/// project is still the one open, and its open guard. Taken where the read is asked for, so a read
+/// asked for later from another thread (a tiled file's in-place read that failed, #4383) runs
+/// under the same.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone)]
+struct WholeContext {
+    probe: Option<Arc<dyn rustgis_data::progress::Probe>>,
+    still: Option<rustgis_data::source::remote::Still>,
+    guard: Option<rustgis_data::open_guard::Guard>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl WholeContext {
+    /// This thread's.
+    fn current() -> Self {
+        Self {
+            probe: rustgis_data::progress::current(),
+            still: rustgis_data::source::remote::current_still(),
+            guard: rustgis_data::open_guard::current(),
+        }
+    }
+}
+
+/// A raster the project holds, to be decoded off the window ([`read_whole_off_frame`]).
+#[cfg(not(target_arch = "wasm32"))]
+struct HeldFile {
+    bytes: Arc<Vec<u8>>,
+    /// [`RasterLayer::scan_exif`].
+    exif: Option<rustgis_data::raster::ScanExif>,
+    /// Whether the layer keeps its file's own name ([`RasterLayer::file_name`]), which names a
+    /// failed read as a waited read names it.
+    named: bool,
+}
+
+/// [`read_whole_off_frame`] under `context`.
+#[cfg(not(target_arch = "wasm32"))]
+fn queue_whole_read(
+    context: WholeContext,
+    path: String,
+    held: Option<HeldFile>,
+    subdataset: Option<String>,
+    crs: Option<String>,
+    placement: Option<ScanPlacement>,
+    undef_kept: bool,
+    scaled: bool,
+    inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
+    done: OverviewRead,
+) {
+    let WholeContext { probe, still, guard } = context;
     // The read's Cancel, as its decoder and the turn's holder ask it, is also its project replaced:
     // a read whose project went stops and gives its turn up as a cancelled one does.
     let probe = match still.clone() {
@@ -2498,6 +2624,7 @@ fn read_whole_off_frame(
         reads.queue.push_back(WholeRead {
             id,
             path,
+            held,
             subdataset,
             crs,
             placement,
@@ -2573,6 +2700,8 @@ impl rustgis_data::progress::Probe for StillStop {
 struct WholeRead {
     id: u64,
     path: String,
+    /// The bytes of a raster the project holds, read rather than `path` ([`read_held`]).
+    held: Option<HeldFile>,
     subdataset: Option<String>,
     crs: Option<String>,
     placement: Option<ScanPlacement>,
@@ -2627,11 +2756,22 @@ impl WholeRead {
                 // Observed on this thread, which the command that began the read doesn't capture:
                 // kept whether the read succeeds or not, as what it opened is true either way.
                 let capture = self.inputs.is_some().then(rustgis_data::provenance::Capture::start);
-                let read = read_placed(&self.path, self.subdataset.as_deref(), self.crs.as_deref(), self.placement, true, self.undef_kept);
+                let read = match &self.held {
+                    Some(held) => read_held(
+                        &self.path,
+                        held.bytes.clone(),
+                        self.subdataset.as_deref(),
+                        self.crs.as_deref(),
+                        self.placement,
+                        held.exif,
+                    ),
+                    None => read_placed(&self.path, self.subdataset.as_deref(), self.crs.as_deref(), self.placement, true, self.undef_kept),
+                };
                 if let (Some(capture), Some(sink)) = (&capture, &self.inputs) {
                     *sink.lock().unwrap_or_else(|e| e.into_inner()) = capture.inputs();
                 }
-                let mut r = read.map_err(|e| read_error(&e, Some(&self.path)))?;
+                let named = self.held.as_ref().is_none_or(|held| held.named);
+                let mut r = read.map_err(|e| read_error(&e, named.then_some(self.path.as_str())))?;
                 // Scaled holding the turn; once is all it takes, so landing it doesn't scale it again.
                 physical_units(&mut r, self.scaled);
                 Ok((r, false))
