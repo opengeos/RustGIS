@@ -250,9 +250,11 @@ pub(super) fn quadrant_reach(width: f64, height: f64) -> f64 {
     }
 }
 
-/// At least [`quadrant_reach`], and more for a box around another: the reach of the boxes an index
-/// of them looks at, which may be wider (or infinite) where a box's is not.
-pub(super) fn quadrant_reach_at_most(width: f64, height: f64) -> f64 {
+/// A bound on [`quadrant_reach`] that grows with the box: at least it for every box, and no smaller
+/// for a box around another, so an index of boxes can ask it of the boxes around several. Unlike
+/// [`quadrant_reach`], an infinite span gives an infinite reach on purpose: a box rounded outward
+/// to infinity still reaches every place its finite box did.
+pub(super) fn quadrant_reach_bound(width: f64, height: f64) -> f64 {
     let span = width.min(height);
     if span > 0.0 { span * 0.05 } else { 0.0 }
 }

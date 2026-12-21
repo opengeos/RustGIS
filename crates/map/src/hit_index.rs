@@ -128,18 +128,18 @@ impl Cache {
     /// it isn't ready, or when none is made for them.
     fn tree(&self, boxes: &Arc<Vec<Extent>>) -> Option<Arc<DrawnBoxes>> {
         let n = boxes.len();
+        let mut s = self.lock();
+        let of = Arc::downgrade(boxes);
+        if !Weak::ptr_eq(&s.of, &of) {
+            // Other boxes: what was made, or is being packed, for the old ones goes.
+            *s = State { of, tickets: s.tickets, ..State::default() };
+        }
         #[cfg(test)]
         if OFF_FOR_TESTS.with(std::cell::Cell::get) {
             return None;
         }
         if n < MIN_ROWS || u32::try_from(n).is_err() {
             return None;
-        }
-        let mut s = self.lock();
-        let of = Arc::downgrade(boxes);
-        if !Weak::ptr_eq(&s.of, &of) {
-            // Other boxes: what was made, or is being packed, for the old ones goes.
-            *s = State { of, tickets: s.tickets, ..State::default() };
         }
         if let Some(tree) = &s.tree {
             return Some(Arc::clone(tree));

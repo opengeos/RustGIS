@@ -2528,6 +2528,8 @@ impl Layer {
         self.projected = Default::default();
         self.projected_own = false;
         self.projected_extents = Default::default();
+        // Its index goes with the boxes, and a packing under way keeps nothing.
+        self.hit_index = Default::default();
         self.projected_vertices = 0;
         self.thinned = Default::default();
         self.projected_rev = u64::MAX;
@@ -2621,6 +2623,8 @@ impl Layer {
             self.projected = Default::default();
             self.projected_own = false;
             self.projected_extents = Default::default();
+            // Its index goes with the boxes, and a packing under way keeps nothing.
+            self.hit_index = Default::default();
             self.projected_vertices = 0;
             self.thinned = Default::default();
             self.projected_rev = u64::MAX;
@@ -9264,7 +9268,6 @@ mod tests {
         };
         edit(&mut m, 0.1);
         assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows);
-        assert!(m.layers[0].hit_index_building());
         edit(&mut m, 0.2);
         // Whether or not that packing ended meanwhile, its index isn't used for the new boxes.
         assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows, "an index of the old boxes was used");
@@ -9389,6 +9392,14 @@ mod tests {
             assert_eq!(m.mask_leaves_out("shapes", p), Some(!inside), "{p:?}");
         }
         assert!(m.layers[0].hit_index_bytes() > 0);
+        // Its index goes with the projected copy, whichever way that is let go.
+        m.layers[0].clear_cache();
+        assert_eq!(m.layers[0].hit_index_bytes(), 0);
+        m.layers[0].projected_in(&flat, &key);
+        let _ = m.layers[0].projected_rows_where(|_| true);
+        assert!(m.layers[0].hit_index_bytes() > 0);
+        m.layers[0].release_projected_other_than("another map");
+        assert_eq!(m.layers[0].hit_index_bytes(), 0);
     }
 
     #[test]

@@ -3117,7 +3117,7 @@ fn snap_excluding(
         let (boxes, shapes) = (l.projected_extents(), l.projected_cache());
         // The rows whose kept box may be within reach, through the layer's index, ascending.
         let near = |e: &Extent| {
-            let quadrant = if sn.quadrant { snap_derived::quadrant_reach_at_most(e.width(), e.height()) } else { 0.0 };
+            let quadrant = if sn.quadrant { snap_derived::quadrant_reach_bound(e.width(), e.height()) } else { 0.0 };
             e.padded(0.0, tol + quadrant).contains(m)
         };
         for row in l.projected_rows_where(near) {
