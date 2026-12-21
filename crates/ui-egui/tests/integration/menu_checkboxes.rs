@@ -245,3 +245,51 @@ fn display_filters_keeps_its_menu_open_on_a_click_in_its_list() {
         assert!(!egui::Popup::is_any_open(&h.ctx), "a click outside closes the menu (held: {held})");
     }
 }
+
+/// The time bar's Layers menu: a layer's date field is a "Field: …" submenu whose pick keeps the
+/// menu open (#4529); a dropdown's list closed it.
+#[test]
+fn the_time_bars_field_choice_takes_a_pick() {
+    for held in [true, false] {
+        // Two all-date fields; `time.bind` with no field binds `then`, the first by key order.
+        let text = json!({"type": "FeatureCollection", "features": [{
+            "type": "Feature", "geometry": {"type": "Point", "coordinates": [0, 0]},
+            "properties": {"when": "2025-01-01", "then": "2024-06-01"}
+        }]})
+        .to_string();
+        let mut app = empty_app();
+        let (dataset, _) = read_geojson(&text, "Events").unwrap();
+        app.session.map_mut().add_dataset(dataset);
+        app.run("time.bind", json!({"layer": "Events"})).unwrap();
+        let field = |app: &RustGisApp| app.session.map().layer_by_name("Events").unwrap().time.as_ref().unwrap().field.clone();
+        assert_eq!(field(&app), "then", "time.bind binds the first date field");
+        let mut h = harness(app);
+        click(&mut h, "Layers (1)");
+        let row = h.query_all_by_label_contains("Field: then").next().expect("the Field row").rect().center();
+        h.event(egui::Event::PointerMoved(row));
+        h.step();
+        h.event(button(row, true));
+        h.step();
+        h.event(button(row, false));
+        h.run();
+        let at = h
+            .query_all_by_label_contains("when")
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("when")))
+            .expect("the when row")
+            .rect()
+            .center();
+        h.event(egui::Event::PointerMoved(at));
+        h.step();
+        if held {
+            h.event(button(at, true));
+            h.step();
+            h.step();
+            h.event(button(at, false));
+        } else {
+            h.input_mut().events.extend([button(at, true), button(at, false)]);
+        }
+        h.run();
+        assert_eq!(field(h.state()), "when", "held: {held}");
+        assert!(h.query_by_label_contains("Field: when").is_some(), "the Layers menu is shown (held: {held})");
+    }
+}
