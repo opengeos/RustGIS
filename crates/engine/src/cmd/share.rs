@@ -1044,6 +1044,13 @@ pub(crate) fn write_layer(
         return Err(format!("{path}: {e}"));
     }
     let parquet = matches!(ext.as_str(), "parquet" | "geoparquet");
+    // A definition query that reads `@row_number` picks rows by their place in the layer, so a
+    // GeoParquet keeps the layer's order on every path, which the export says.
+    let row_order_kept = parquet
+        && layout.spatial_order()
+        && ds.geometry_type != rustgis_data::GeometryType::None
+        && rustgis_data::export::spatial_order_kept_by(query);
+    let layout = if row_order_kept { ParquetLayout { spatial_order: Some(false), ..layout } } else { layout };
     // Whether a CSV has coordinate columns: a streamed layer that declares no type takes its
     // first geometry's, which the chunks written say.
     let mut csv_points = ds.geometry_type == rustgis_data::GeometryType::Point;
@@ -1118,17 +1125,6 @@ pub(crate) fn write_layer(
                 layer.name
             )));
         }
-        if parquet
-            && chunks.is_none()
-            && layout.spatial_order()
-            && layer.geometry_type != rustgis_data::GeometryType::None
-            && rustgis_data::export::spatial_order_kept_by(query)
-        {
-            format_notes.push(Note::plain(format!(
-                "{path}: {}: the rows are in the layer's order, not reordered by location, as the definition query reads @row_number",
-                layer.name
-            )));
-        }
         (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
     } else {
         let mut format_notes =
@@ -1194,6 +1190,12 @@ pub(crate) fn write_layer(
     let mut said = rustgis_data::loss::Notes::new();
     said.extend(rustgis_data::io::left_out_note(path, &ext, left_out));
     said.extend(format_notes);
+    if row_order_kept {
+        said.push(Note::plain(format!(
+            "{path}: {}: the rows are in the layer's order, not reordered by location, as the definition query reads @row_number",
+            ds.name
+        )));
+    }
     // A table without geometry is written as plain Parquet, which has no GeoParquet version.
     if parquet && ds.geometry_type == rustgis_data::GeometryType::None && layout != ParquetLayout::default() {
         said.push(Note::plain(format!(
