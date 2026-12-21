@@ -3,7 +3,7 @@
 
 use super::*;
 use base64::Engine as _;
-use rustgis_map::layout::{Background, Shadow};
+use rustgis_map::layout::{Background, PictureClip, Shadow};
 
 /// 3 mm right and down, hard-edged, black at half.
 const SHADOW: Shadow = Shadow { dx: 3.0, dy: 3.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 0.5 };
@@ -44,7 +44,7 @@ fn grey(pm: &Pixmap, (x, y): (f64, f64)) -> u8 {
 /// beside its clear half, where its box's shadow would be (#3458).
 #[test]
 fn a_picture_casts_its_shadow_where_it_is_opaque() {
-    let picture = || ElementKind::Picture { image: half_clear(), source: None };
+    let picture = || ElementKind::Picture { image: half_clear(), source: None, clip: PictureClip::Rectangle, radius: 0.0 };
     let (plain, cast) = (png(&page_with(picture(), None, false)), png(&page_with(picture(), None, true)));
     // The opaque half is (10, 10) to (30, 30) mm; its shadow (13, 13) to (33, 33).
     for at in [(31.5, 20.0), (20.0, 31.5)] {
@@ -57,7 +57,7 @@ fn a_picture_casts_its_shadow_where_it_is_opaque() {
         assert_eq!(grey(&cast, at), 255, "{at:?}");
     }
     // A picture not read draws its placeholder and casts nothing.
-    let unread = || ElementKind::Picture { image: String::new(), source: Some("gone.png".into()) };
+    let unread = || ElementKind::Picture { image: String::new(), source: Some("gone.png".into()), clip: PictureClip::Rectangle, radius: 0.0 };
     assert!(png(&page_with(unread(), None, true)).data() == png(&page_with(unread(), None, false)).data());
 }
 
@@ -93,7 +93,7 @@ fn a_text_or_pictures_shadow_is_an_image_under_it_in_an_svg() {
     let cast = group(&svg(&page_with(text(), boxed, true)));
     let (image, rect) = (cast.find("<image"), cast.find("<rect"));
     assert!(image.zip(rect).is_some_and(|(i, r)| i < r), "the shadow first: {cast}");
-    let picture = || ElementKind::Picture { image: half_clear(), source: None };
+    let picture = || ElementKind::Picture { image: half_clear(), source: None, clip: PictureClip::Rectangle, radius: 0.0 };
     let images = |shadow| group(&svg(&page_with(picture(), None, shadow))).matches("<image").count();
     assert_eq!((images(false), images(true)), (1, 2));
 }

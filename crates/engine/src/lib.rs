@@ -988,6 +988,9 @@ struct PutAside {
     /// the previous project mustn't land in the next one.
     pending: Vec<PendingRun>,
     file_outputs: Vec<cmd::gp::PendingFile>,
+    /// The DEMs its open left to be read after it showed (#4383): a block off one, dropped when it
+    /// lands after a rollback, is dropped as the open would have dropped it.
+    terrain_blocks_opening: std::collections::HashMap<u64, (u64, u64)>,
     #[cfg(feature = "geolibre")]
     started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
     plugin_runs: Vec<cmd::gp::StartedRun>,
@@ -1330,6 +1333,9 @@ pub struct Session {
     cog_headers_seen: u64,
     /// Last loaded DEM and block extent validated for each live map; no pixel buffers retained.
     terrain_blocks_checked: std::collections::HashMap<u64, cmd::terrain_blocks::Checked>,
+    /// The maps whose saved block's DEM the last open left to be read after it showed, with the
+    /// DEM layer and its read (`cmd::terrain_blocks::opened_with_dems_unread`, #4383).
+    terrain_blocks_opening: std::collections::HashMap<u64, (u64, u64)>,
     /// Layer whose attribute table is open.
     pub table_layer: Option<u32>,
     /// The standalone table shown in the attribute table instead of a layer, by its id.
@@ -1492,8 +1498,8 @@ pub struct Session {
     #[cfg(test)]
     pub(crate) download_cap: Option<usize>,
     /// Exercises the web app's GeoLibre runs left to the app by plugin commands
-    /// ([`cmd::plugins::geolibre_runs`]) in native engine tests.
-    #[cfg(test)]
+    /// ([`cmd::plugins::geolibre_runs`]) and the assistant in native tests.
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
     pub(crate) geolibre_runs_left: bool,
     /// Asynchronous runs started and not yet complete: (id, job, resolved params, start time).
     #[cfg(feature = "geolibre")]
@@ -2085,6 +2091,7 @@ impl Session {
             offers_grid_downloads: false,
             cog_headers_seen: 0,
             terrain_blocks_checked: Default::default(),
+            terrain_blocks_opening: Default::default(),
             table_layer: None,
             table_standalone: None,
             clipboard: None,
@@ -2185,7 +2192,7 @@ impl Session {
             queue_gp_files: false,
             #[cfg(test)]
             download_cap: None,
-            #[cfg(test)]
+            #[cfg(any(test, all(feature = "testing", debug_assertions)))]
             geolibre_runs_left: false,
             request_only: false,
             attempt: Default::default(),
@@ -2418,6 +2425,14 @@ impl Session {
     #[doc(hidden)]
     pub fn set_cubes_with_callbacks(&mut self, on: bool) {
         self.cubes_with_callbacks = on;
+    }
+
+    /// Tests in other crates: GeoLibre runs are left to the app's runner, as in the web app
+    /// (#3890). Only in a test build.
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
+    #[doc(hidden)]
+    pub fn set_geolibre_runs_left(&mut self, on: bool) {
+        self.geolibre_runs_left = on;
     }
 
     /// Runs a command as [`Session::run`] does, except that the downloads `layer.addUrl` would
@@ -3848,6 +3863,7 @@ impl Session {
             model_run: self.model_run.take(),
             pending: take(&mut self.pending),
             file_outputs: take(&mut self.file_outputs),
+            terrain_blocks_opening: take(&mut self.terrain_blocks_opening),
             #[cfg(feature = "geolibre")]
             started: take(&mut self.started),
             plugin_runs: take(&mut self.plugin_runs),
@@ -3912,6 +3928,7 @@ impl Session {
             model_run,
             pending,
             file_outputs,
+            terrain_blocks_opening,
             #[cfg(feature = "geolibre")]
             started,
             plugin_runs,
@@ -3951,6 +3968,7 @@ impl Session {
         (self.path, self.model_run, self.style_view) = (path, model_run, style_view);
         self.opened_package = opened_package;
         self.file_identity = file_identity;
+        self.terrain_blocks_opening = terrain_blocks_opening;
         // The replacement's summaries being read for plugin commands stop: its project is gone.
         self.url_waits.stop_every_summary();
         (self.pending, self.plugin_runs, self.plugin_retries, self.url_waits) = (pending, plugin_runs, plugin_retries, url_waits);
@@ -5398,7 +5416,9 @@ impl Session {
     /// Forgets undo/redo and extent history and marks the project clean (after new/open, or a
     /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
     pub fn clear_history(&mut self) {
-        let replaced = self.take_project_state();
+        let mut replaced = self.take_project_state();
+        // So are the DEMs its open left to be read after it showed (#4383).
+        self.terrain_blocks_opening = std::mem::take(&mut replaced.terrain_blocks_opening);
         // The layers still opening are the project's own, which stays. The opens said without
         // their layer go with the history that could bring one back.
         #[cfg(not(target_arch = "wasm32"))]

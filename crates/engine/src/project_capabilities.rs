@@ -852,6 +852,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("slope-percent", command_uses_percent_slope),
     ("terrain-method", command_uses_terrain_method),
     ("layer-credit", command_sets_layer_credit),
+    (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
     ("layout-element-background", command_uses_element_background),
@@ -864,6 +865,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-ink", command_uses_element_ink),
     ("layout-element-wrap", command_uses_element_wrap),
     ("layout-text-block", command_uses_text_block),
+    ("layout-text-justify", command_justifies_text),
     ("layout-chart-data", command_uses_chart_data),
     ("layout-chart-look", command_uses_chart_look),
     ("layout-chart-classes", command_uses_chart_classes),
@@ -978,6 +980,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-ellipse-shadow", command_shadows_ellipse),
     (super::FRAME_PICTURE_TEXT_SHADOW, command_shadows_frame_picture_text),
     (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
+    ("layout-picture-clip", command_clips_picture),
 ];
 
 /// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
@@ -1101,6 +1104,18 @@ fn command_colours_light(id: &str, params: &Value) -> bool {
             ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(settings, k).is_ok_and(|c| c.is_some()))
         }),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_light)),
+        _ => false,
+    }
+}
+
+/// A saved `attention.exclude`, `attention.include`, `attention.exclusions`, or
+/// `attention.features` with `"excluded": true`: an older reader has no such command or ignores
+/// `"excluded"`, so tasks or scripts holding them require `attention-exclusions`.
+fn command_uses_attention_exclusions(id: &str, params: &Value) -> bool {
+    match id {
+        "attention.exclude" | "attention.include" | "attention.exclusions" => true,
+        "attention.features" => params.get("excluded").and_then(Value::as_bool) == Some(true),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_attention_exclusions)),
         _ => false,
     }
 }
@@ -2323,6 +2338,42 @@ fn command_uses_text_block(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether a layout element is a justified text (#5198): an older reader would ignore `justify`
+/// and draw its lines at the left, unspread, and save it again without it.
+fn justifies(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.text_justifies()
+}
+
+/// A layout command that justifies a text (#5198): `"align": "justify"`, in any case, which an
+/// older reader refuses as an unknown alignment; any other alignment, or `null`, keeps a text as an
+/// older reader draws it. The key is read here alone, so `"justify"` given to a kind that refuses
+/// it counts too: an over-count that asks for the capability sooner, never a missing one.
+fn command_justifies_text(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => {
+            params.get("align").and_then(Value::as_str).is_some_and(|a| a.trim().eq_ignore_ascii_case("justify"))
+        }
+        // A text written as a list (`{"Text": ["…", 9, …, true]}`), which serde reads too, names
+        // none of its fields, so a layout that may hold one is read whatever its keys.
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_if(id, params, |text| text.contains("\"justify\"") || may_hold_listed_text(text))
+                .is_some_and(|l| l.elements.iter().any(justifies))
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_justifies_text)),
+        _ => false,
+    }
+}
+
+/// Whether a layout's text may hold a text element written as a list of its fields' values in
+/// order, `"Text": [`, which reads as one written with their names (#5198).
+fn may_hold_listed_text(text: &str) -> bool {
+    text.match_indices("\"Text\"").any(|(i, key)| {
+        text.get(i + key.len()..)
+            .and_then(|rest| rest.trim_start().strip_prefix(':'))
+            .is_some_and(|rest| rest.trim_start().starts_with('['))
+    })
+}
+
 /// Whether a layout element is a chart grouped, ordered, cut or gathered as an older reader's
 /// can't be (#2487): it would draw a bar per feature, the 20 largest.
 fn charts_data(e: &rustgis_map::layout::Element) -> bool {
@@ -2945,6 +2996,28 @@ fn command_shadows_element(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether a layout element is a picture cut to a shape (#5200), or one that keeps a rounded
+/// clip's radius while it is a rectangle: an older reader would draw it whole in its box and save
+/// it again without its shape or its radius.
+fn clipped_pictures(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.picture_clip().is_some_and(|(clip, radius)| clip != rustgis_map::layout::PictureClip::Rectangle || radius > 0.0)
+}
+
+/// Whether a command cuts a picture to a shape (#5200): a `clip` given to `layout.addElement` or
+/// `layout.update` (only a picture takes one; an older reader may not refuse it) other than
+/// "rectangle" alone, which draws as before, or a layout brought in with a cut picture.
+fn command_clips_picture(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("clip").filter(|v| !v.is_null()).is_some_and(|clip| {
+            let rectangle = clip.as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("rectangle"));
+            !rectangle || params.get("radius").is_some_and(|r| !r.is_null())
+        }),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"clip\"", "\"radius\""], clipped_pictures),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_clips_picture)),
+        _ => false,
+    }
+}
+
 /// Whether a layout element is an ellipse with a soft shadow (#3458): a reader whose rectangles
 /// alone cast one would drop it.
 fn ellipse_shadow(e: &rustgis_map::layout::Element) -> bool {
@@ -3129,11 +3202,16 @@ fn imported_layout_uses(id: &str, params: &Value, keys: &[&str], uses: fn(&rustg
 /// both decoded inline `data` and the parsed layout are shared across predicates and bounded by
 /// `OpenedReads`.
 fn imported_layout(id: &str, params: &Value, keys: &[&str]) -> Option<Rc<rustgis_map::layout::Layout>> {
+    imported_layout_if(id, params, |text| keys.iter().any(|key| text.contains(key)))
+}
+
+/// [`imported_layout`], read when `named` finds what the feature needs in its text.
+fn imported_layout_if(id: &str, params: &Value, named: impl Fn(&str) -> bool) -> Option<Rc<rustgis_map::layout::Layout>> {
     let (cache_key, text) = imported_layout_text(id, params)?;
     if text.len() as u64 > crate::cmd::layout::MAX_LAYOUT {
         return None;
     }
-    if !(keys.iter().any(|key| text.contains(key)) || may_hide_a_key(&text)) {
+    if !(named(&text) || may_hide_a_key(&text)) {
         return None;
     }
     if let Some(ref digest) = cache_key
@@ -3858,6 +3936,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.glow.is_some(), "layer-glow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
+        // Exclusions from Needs attention: an older reader would drop them on saving.
+        (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
         (scan_exif(layer), "scan-exif"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
@@ -3914,6 +3994,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
     let mut oriented = false;
+    let mut exclusions = false;
     let mut snap_modes = false;
     let mut classes_off = false;
     let mut fill_levels = false;
@@ -4046,6 +4127,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
+        exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         oriented |= map.layers.iter().any(scan_exif);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
@@ -4098,6 +4180,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
         (credit, "layer-credit"),
+        (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
         (oriented, "scan-exif"),
         (class_order, UNIQUE_KEEP_ORDER),
@@ -4293,6 +4376,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(|e| e.kind.ink().is_some()), "layout-element-ink"),
         (elements().any(wraps), "layout-element-wrap"),
         (elements().any(text_blocks), "layout-text-block"),
+        (elements().any(justifies), "layout-text-justify"),
         (elements().any(charts_data), "layout-chart-data"),
         (elements().any(charts_look), "layout-chart-look"),
         (elements().any(charts_classes), "layout-chart-classes"),
@@ -4350,6 +4434,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
         (elements().any(pictures_with_files), "layout-picture-source"),
+        (elements().any(clipped_pictures), "layout-picture-clip"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
         (layouts.iter().any(|l| l.day_first_date), "layout-day-first-date"),
@@ -5828,6 +5913,7 @@ mod tests {
             (&["layout-element-ink"], "layout.import", json!({"text": ink_layout})),
             (&["layout-element-wrap"], "layout.addElement", json!({"kind": "text", "wrap": true})),
             (&["layout-text-block"], "layout.update", json!({"element": 1, "lineSpacing": 1.5})),
+            (&["layout-text-justify"], "layout.update", json!({"element": 1, "align": "justify"})),
             (&["layout-chart-data"], "layout.addElement", json!({"kind": "chart", "group": "Region"})),
             (&["layout-chart-look"], "layout.update", json!({"element": 1, "values": true})),
             (&["layout-chart-classes"], "layout.update", json!({"element": 1, "classes": true})),
@@ -5889,6 +5975,12 @@ mod tests {
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "circle"})),
+            (&["layout-picture-clip"], "layout.addElement", json!({"kind": "picture", "image": "iVBORw0KGgo=", "clip": "rounded"})),
+            (&[], "layout.update", json!({"element": 1, "clip": "rectangle"})),
+            (&[], "layout.update", json!({"element": 1, "clip": " Rectangle "})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "rectangle", "radius": 2})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "star"})),
             (&[crate::project::LIDAR_CRS_OVERRIDE], "layer.addData", json!({"path": "survey.las", "crs": "EPSG:31980"})),
             (&[crate::project::DBF_ENCODING], "layer.addData", json!({"path": "places.shp", "encoding": 932})),
             (&[crate::project::PARQUET_COLUMNS], "layer.addUrl", json!({"url": "https://x.org/a.parquet", "columns": ["names.primary"]})),
@@ -6153,6 +6245,17 @@ mod tests {
             (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
             (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
             (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
+            // Needs attention exclusions: commands and `"excluded": true` on `attention.features`.
+            (
+                &["attention-exclusions"],
+                "attention.exclude",
+                json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer", "reason": "ok"}),
+            ),
+            (&["attention-exclusions"], "attention.include", json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer"})),
+            (&["attention-exclusions"], "attention.exclusions", json!({})),
+            (&["attention-exclusions"], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": true})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": false})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {
@@ -7525,6 +7628,67 @@ mod tests {
                 let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
                 let expected: Vec<Value> = if required { vec![json!("layout-picture-source")] } else { vec![] };
                 assert_eq!(requires, expected, "{id} {params}");
+            }
+        }
+    }
+
+    /// A justified text is required where it is saved (#5198), so an older reader refuses the
+    /// project instead of drawing its lines unspread and saving it again without it; so is a saved
+    /// command that justifies one. Another alignment, null or a value refused need nothing.
+    #[test]
+    fn text_justify_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::ElementKind;
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_text_justify.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-element-wrap", "layout-text-justify"]));
+        let reread = Project::from_json(&saved.to_string()).unwrap();
+        assert!(reread.layouts[0].elements[1].kind.text_justifies());
+        assert!(!reread.layouts[0].elements[2].kind.text_justifies());
+        let mut clean = fixture;
+        for e in &mut clean.layouts[0].elements {
+            if let ElementKind::Text { text, size, color, bold, .. } = &e.kind {
+                e.kind = ElementKind::text(text.clone(), *size, *color, *bold);
+            }
+        }
+        let base = serde_json::to_value(&clean).unwrap();
+        assert!(base.get("requires").is_none() && !base["layouts"].to_string().contains("justify"), "a plain text needs nothing");
+        // A text written as a list of its fields' values, unnamed, reads as the named one does.
+        let listed = |justify: bool| {
+            let mut layout = saved["layouts"][0].clone();
+            let named = layout["elements"][1]["kind"]["Text"].clone();
+            let align = serde_json::to_value(rustgis_map::layout::TextAlign::default()).unwrap();
+            layout["elements"][1]["kind"]["Text"] = json!([named["text"], named["size"], named["color"], false, false, align, justify]);
+            // As `layout.import` reads it: from its text (a JSON value refuses a list for a variant).
+            let text = layout.to_string();
+            let read: rustgis_map::layout::Layout = serde_json::from_str(&text).unwrap();
+            assert_eq!(read.elements[1].kind.text_justifies(), justify);
+            assert!(!text.contains("justify"));
+            text
+        };
+        for (id, params, required) in [
+            ("layout.import", json!({"text": listed(true)}), true),
+            ("report.existingTemplate", json!({"text": listed(true)}), true),
+            ("layout.import", json!({"text": listed(false)}), false),
+            ("layout.addElement", json!({"kind": "text", "align": "justify"}), true),
+            ("layout.addElement", json!({"kind": "dynamicText", "align": " JUSTIFY "}), true),
+            ("layout.update", json!({"element": 2, "align": "justify"}), true),
+            ("layout.update", json!({"element": 2, "align": "center"}), false),
+            ("layout.update", json!({"element": 2, "align": null}), false),
+            ("layout.update", json!({"element": 2, "align": true}), false),
+            ("layout.update", json!({"element": 2, "align": "justified"}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+            ("layout.import", json!({"text": base["layouts"][0].to_string()}), false),
+        ] {
+            let script = format!("{id}= {params}");
+            for value in [
+                json!([{"name": "Task", "steps": [{"title": "Text", "command": id, "params": params}]}]),
+                json!([{"name": "Script", "steps": [{"title": "Text", "command": "script.run", "params": {"script": script}}]}]),
+            ] {
+                let mut document = base.clone();
+                document["tasks"] = value;
+                let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+                let requires = saved.get("requires").and_then(Value::as_array).cloned().unwrap_or_default();
+                assert_eq!(requires.contains(&json!("layout-text-justify")), required, "{id} {params}");
             }
         }
     }
