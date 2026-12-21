@@ -99,6 +99,8 @@ pub struct Workflow {
     georef_crs_replace: Option<(Option<(u64, u64)>, CrsChange)>,
     /// The points a file gave while the table holds typed ones: wait for the user's Replace, Add or Cancel.
     georef_loaded: Option<georefpoints::Loaded>,
+    /// The table a Load Points… picker was opened for, until its answer comes: another table by then ends the load.
+    georef_load_for: Option<(Option<(u64, u64)>, Option<(u64, u64)>)>,
     /// The recorded owner last found absent from the project, so its answer is forgotten once per removal.
     georef_gone: Option<(u64, u64)>,
     /// The image point of a Georeference pick that waits for its map click: where it was clicked, column, row.
@@ -202,6 +204,8 @@ impl Workflow {
 /// Drops questions for a gone raster or another owner.
 /// Keeps a fresh CRS question for a gone owner only while its map is active.
 pub(crate) fn forget_gone_georef_question(app: &mut RustGisApp) {
+    // A file waiting for its answer is dropped too, so it doesn't make a picker's unrelated answer look like a second question.
+    georefpoints::drop_stale(app);
     if app.workflow.georef_replace.is_some_and(|key| raster_of(app.session.map(), key).is_none()) {
         app.workflow.georef_replace = None;
     }

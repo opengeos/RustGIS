@@ -51,6 +51,8 @@ fn label_of(id: &str) -> Option<String> {
 /// Load Points…: the picker of the shell (the desktop's answers a path, the browser's and the phone's the bytes),
 /// else the system's dialog.
 pub(super) fn load(app: &mut RustGisApp) {
+    // The answer belongs to the table the picker was opened for, whatever happens while it is open.
+    app.workflow.georef_load_for = Some(table_key(app));
     if let Some(open) = &app.services.open_async {
         open("georefPoints");
         return;
@@ -61,6 +63,15 @@ pub(super) fn load(app: &mut RustGisApp) {
     }
 }
 
+/// The table a load is for: whose points it holds and the raster the section works on, as instance ids, so another
+/// layer, a project replaced or a raster removed is another table.
+type TableKey = (Option<(u64, u64)>, Option<(u64, u64)>);
+
+fn table_key(app: &RustGisApp) -> TableKey {
+    let map = app.session.map();
+    (app.workflow.georef_owner, georef_active_raster(app).map(|l| (map.instance_id(), l.instance_id())))
+}
+
 /// A file the desktop's picker chose.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_path(app: &mut RustGisApp, path: &str) {
@@ -69,12 +80,25 @@ pub(crate) fn open_path(app: &mut RustGisApp, path: &str) {
 
 /// A file the browser's or the phone's picker read: the problems are said, as the engine's are.
 pub(crate) fn picked(app: &mut RustGisApp, name: &str, bytes: &[u8]) -> Result<Value, String> {
+    // An answer with no name is a cancelled picker: nothing waits for it any more.
+    if name.is_empty() {
+        app.workflow.georef_load_for = None;
+        return Ok(Value::Null);
+    }
     received(app, name, text_of(name, bytes));
     Ok(Value::Null)
 }
 
 /// The text of the file `name`, read in the table or offered first when the table holds typed points.
 fn received(app: &mut RustGisApp, name: &str, text: Result<String, String>) {
+    // The table the picker was opened for is gone or another one now: the file isn't put in this one.
+    if app.workflow.georef_load_for.take().is_some_and(|key| key != table_key(app)) {
+        app.session.say(Note::loss(
+            LossCode::DroppedFeature,
+            crate::i18n::fmt("{file} wasn't loaded: the points it was for changed", &[("file", name)]),
+        ));
+        return;
+    }
     match text.and_then(|text| read_file(app, name, &text)) {
         Ok(loaded) if has_typed_points(&app.workflow) => {
             if let Some(waiting) = app.workflow.georef_loaded.replace(loaded) {
@@ -208,6 +232,18 @@ pub(crate) fn ask_about(app: &mut RustGisApp, file: &str, rows: Vec<(bool, [Stri
         Some(Loaded { file: file.to_string(), rows, crs, transform: None, target_size: None, owner: app.workflow.georef_owner });
 }
 
+/// Ends the question waiting when its table changed: the file isn't loaded, and that is said.
+pub(super) fn drop_stale(app: &mut RustGisApp) {
+    if stale(app)
+        && let Some(loaded) = app.workflow.georef_loaded.take()
+    {
+        app.session.say(Note::loss(
+            LossCode::DroppedFeature,
+            crate::i18n::fmt("{file} wasn't loaded: the points it was for changed", &[("file", &loaded.file)]),
+        ));
+    }
+}
+
 /// Whether the question waiting belongs to a table that is no longer there: another layer's, or one whose raster was
 /// removed or its project replaced while it waited.
 fn stale(app: &RustGisApp) -> bool {
@@ -217,15 +253,7 @@ fn stale(app: &RustGisApp) -> bool {
 
 /// Asks what to do with the typed points when a file's arrive: Replace, Add or Cancel.
 pub fn confirm_georef_load(app: &mut RustGisApp, ctx: &egui::Context) {
-    if stale(app) {
-        // Its table changed while it waited: the file isn't loaded, and that is said.
-        if let Some(loaded) = app.workflow.georef_loaded.take() {
-            app.session.say(Note::loss(
-                LossCode::DroppedFeature,
-                crate::i18n::fmt("{file} wasn't loaded: the points it was for changed", &[("file", &loaded.file)]),
-            ));
-        }
-    }
+    drop_stale(app);
     let Some(loaded) = &app.workflow.georef_loaded else { return };
     // One question at a time: this one waits while another about the table is up.
     if app.workflow.georef_replace.is_some() || app.workflow.georef_crs_replace.is_some() {
@@ -271,18 +299,12 @@ pub fn confirm_georef_load(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
-/// The file of the layer the section works on and its size in the file's own pixels: those of the overview a reduced
-/// read stands for, else what the file's grid gives back for the whole picture (a turned scan has its sides swapped).
+/// The file of the layer the section works on and its size in the file's own pixels ([`Raster::file_size`]).
 fn file_size(app: &RustGisApp) -> Option<(String, (u64, u64))> {
     let raster = georef_active_raster(app)?.raster.as_ref()?;
     let name = file_name(raster.path.as_deref()?);
-    let r = raster.data.as_ref()?;
-    if let Some((w, h)) = r.overview {
-        return Some((name, (u64::from(w), u64::from(h))));
-    }
-    let ((x0, y0), (x1, y1)) = (r.file_position(0.0, 0.0), r.file_position(f64::from(r.width), f64::from(r.height)));
-    let side = |a: f64, b: f64| (a - b).abs().round() as u64;
-    Some((name, (side(x1, x0), side(y1, y0))))
+    let (w, h) = raster.data.as_ref()?.file_size();
+    Some((name, (u64::from(w), u64::from(h))))
 }
 
 /// A file name as an IRI path: what isn't a letter, a digit or one of `-._~` as `%` and its byte.
@@ -316,61 +338,103 @@ pub(super) fn save(app: &mut RustGisApp, format: &'static str) {
     };
     let choice = GEOREF_CHOICES.iter().find(|(label, _)| *label == app.workflow.transform).map_or("", |(_, id)| *id);
     let transform = georef_transform(choice, app.workflow.georef.iter().filter(|r| r.0).count());
-    let mut p = json!({"points": pts, "crs": crate::georefcrs::code(georef_entry_crs(app)), "format": format});
+    // A system built from a definition goes as that definition: its code is a PROJ string without the units or axes.
+    let crs = georef_entry_crs(app);
+    let crs_text = if crs.epsg() == 0 {
+        rustgis_engine::data::raster::wkt::to_wkt(crs).unwrap_or_else(|| crate::georefcrs::code(crs))
+    } else {
+        crate::georefcrs::code(crs)
+    };
+    let mut p = json!({"points": pts, "crs": crs_text, "format": format});
     if let Some(t) = transform {
         p["transform"] = json!(t);
     }
     if format == "iiif" {
+        // What an annotation can't be made without is said before a file is asked for.
+        if !app.workflow.georef.iter().any(|r| r.0) {
+            app.workflow.error = Some(tl!("No point is switched on: an IIIF annotation can't hold the points that are off").to_string());
+            return;
+        }
         // A layer with a file whose pixels aren't read yet has a file to name: it is asked to wait, not told it has none.
         let unread = georef_active_raster(app).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.path.is_some() && r.data.is_none());
         if unread && target(app).is_none() {
             app.workflow.error = Some(tl!("The layer's pixels aren't read yet").to_string());
             return;
         }
-        p["target"] = target(app).unwrap_or(Value::Null);
+        match target(app) {
+            Some(t) => p["target"] = t,
+            None => {
+                app.workflow.error = Some(tl!("An IIIF annotation names the layer's file: this layer has none").to_string());
+                return;
+            }
+        }
     }
-    let text = match app.session.run("raster.gcpWrite", &p) {
-        Ok(a) => match a["text"].as_str() {
-            Some(text) => text.to_string(),
-            None => return app.workflow.error = Some(tl!("The engine gave no text to save").to_string()),
-        },
-        Err(e) => return (app.workflow.result, app.workflow.error) = (None, Some(e)),
-    };
     let ext = match format {
         "iiif" => "json",
         other => other,
     };
     let layer = if app.workflow.layer.is_empty() { "control points" } else { app.workflow.layer.as_str() };
     let name = format!("{layer}.{ext}");
-    let n = pts.len();
-    let written = match &app.services.download {
-        Some(download) => download(&name, std::sync::Arc::new(text.into_bytes())).map(|()| name),
-        None => write_to_picked(&name, ext, &text),
-    };
+    // The browser and the phone download the file as it is made.
+    if let Some(download) = &app.services.download {
+        let Some((text, n)) = make(&mut app.session, &p, &mut app.workflow) else { return };
+        let written = download(&name, std::sync::Arc::new(text.into_bytes())).map(|()| name);
+        saved(app, written, n);
+        return;
+    }
+    // On the desktop the file is chosen first, with the picker that doesn't hold the window: cancelling it says nothing of a
+    // file that was never written. In a test the picker answers at once.
+    let _ = app.ask_save(&name, &[ext], tl!("Control points"), move |app, path| {
+        if let Some(path) = path {
+            let named = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
+            let path = if named { path } else { format!("{path}.{ext}") };
+            if let Some((text, n)) = make(&mut app.session, &p, &mut app.workflow) {
+                let written = write_file(&path, &text).map(|()| path);
+                saved(app, written, n);
+            }
+        }
+        Ok(Value::Null)
+    });
+}
+
+/// The file's text and how many points it holds, asked of the engine; its error is the pane's.
+fn make(session: &mut rustgis_engine::Session, p: &Value, workflow: &mut Workflow) -> Option<(String, u64)> {
+    match session.run("raster.gcpWrite", p) {
+        Ok(answer) => match answer["text"].as_str() {
+            // The points the file holds: an IIIF annotation leaves out those switched off.
+            Some(text) => Some((text.to_string(), answer["count"].as_u64().unwrap_or(0))),
+            None => {
+                workflow.error = Some(tl!("The engine gave no text to save").to_string());
+                None
+            }
+        },
+        Err(e) => {
+            (workflow.result, workflow.error) = (None, Some(e));
+            None
+        }
+    }
+}
+
+/// What a save says once the file is written, or why it isn't.
+fn saved(app: &mut RustGisApp, written: Result<String, String>, n: u64) {
     match written {
-        Ok(name) if !name.is_empty() => {
+        Ok(name) => {
             app.workflow.error = None;
             app.session
                 .notify(crate::i18n::fmt("Saved {n} points to {file}", &[("n", &n.to_string()), ("file", &file_name(&name))]), false);
         }
-        Ok(_) => {}
         Err(e) => (app.workflow.result, app.workflow.error) = (None, Some(e)),
     }
 }
 
-/// The file the system's dialog picks (empty name: cancelled), with `ext` when it names none.
-fn write_to_picked(name: &str, ext: &str, text: &str) -> Result<String, String> {
+fn write_file(path: &str, text: &str) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let Some(path) = crate::dialogs::pick_save(name, &[ext], tl!("Control points")) else { return Ok(String::new()) };
-        let named = std::path::Path::new(&path).extension().is_some_and(|e| e.eq_ignore_ascii_case(ext));
-        let path = if named { path } else { format!("{path}.{ext}") };
-        std::fs::write(&path, text).map_err(|e| crate::i18n::fmt("{path}: {error}", &[("path", &path), ("error", &e.to_string())]))?;
-        Ok(path)
+        std::fs::write(path, text).map_err(|e| crate::i18n::fmt("{path}: {error}", &[("path", path), ("error", &e.to_string())]))
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (name, ext, text);
+        let _ = (path, text);
         Err(tl!("This browser can't save the file").to_string())
     }
 }
@@ -473,6 +537,11 @@ mod tests {
             load(&mut other);
             assert_eq!(other.workflow.georef, table, "{format} {name}");
         }
+        // Cancelling the dialog says nothing of a file that was never written.
+        let mark = app.session.notice_mark();
+        crate::dialogs::PICKED.with(|c| *c.borrow_mut() = None);
+        save(&mut app, "points");
+        assert!(app.session.notices_since(mark).is_empty() && app.workflow.error.is_none(), "{:?}", app.session.notices_since(mark));
         // A name with another extension still gets the format's.
         let dotted = file("scan.v2", b"");
         std::fs::remove_file(&dotted).unwrap();
@@ -531,8 +600,9 @@ mod tests {
     fn layer_with_file(app: &mut RustGisApp, path: &str, size: (u32, u32), overview: Option<(u32, u32)>) {
         use rustgis_engine::data::raster::{ColorHint, GeoTransform, Raster};
         let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let name = std::path::Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("scan");
         let mut r = Raster::new(
-            "scan",
+            name,
             size.0,
             size.1,
             vec![vec![0.0; (size.0 * size.1) as usize]],
@@ -544,7 +614,7 @@ mod tests {
         )
         .unwrap();
         r.overview = overview;
-        let id = app.session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, path));
+        let id = app.session.map_mut().add_raster(name, rustgis_engine::map::RasterLayer::from_path(r, path));
         app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
     }
 
@@ -665,5 +735,66 @@ mod tests {
                 .iter()
                 .any(|n| n.text.contains("one.csv wasn't loaded") && n.loss() == Some(LossCode::DroppedFeature))
         );
+    }
+
+    /// Save to IIIF says the points the file holds (those switched off are left out), and is refused before a file is
+    /// asked for when it can't be made.
+    #[test]
+    fn saving_iiif_says_the_points_the_file_holds() {
+        let mut app = RustGisApp::with_sample();
+        layer_with_file(&mut app, "/maps/a.tif", (30, 20), None);
+        app.workflow.georef =
+            vec![typed(), (false, ["3", "4", "-3.5", "40.5"].map(String::from)), (true, ["5", "6", "-3.4", "40.6"].map(String::from))];
+        let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = got.clone();
+        app.services.download = Some(Box::new(move |name, bytes| {
+            *seen.borrow_mut() = Some((name.to_string(), bytes.to_vec()));
+            Ok(())
+        }));
+        let mark = app.session.notice_mark();
+        save(&mut app, "iiif");
+        assert!(
+            app.session.notices_since(mark).iter().any(|n| n.text == "Saved 2 points to a.json"),
+            "{:?}",
+            app.session.notices_since(mark)
+        );
+        let (_, bytes) = got.borrow_mut().take().expect("a download");
+        let v: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(v["body"]["features"].as_array().map(Vec::len), Some(2));
+        // With none switched on there is nothing to write: said, and no file asked for or offered.
+        app.workflow.georef.iter_mut().for_each(|r| r.0 = false);
+        save(&mut app, "iiif");
+        assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("No point is switched on")) && got.borrow().is_none());
+    }
+
+    /// An answer belongs to the table the picker was opened for: another layer, by the time it comes, is another table and
+    /// the file isn't put in it; and a question waiting for a table that changed doesn't linger to block another answer.
+    #[test]
+    fn an_answer_goes_to_the_table_its_picker_was_opened_for() {
+        let mut app = RustGisApp::with_sample();
+        layer_with_file(&mut app, "/maps/a.tif", (30, 20), None);
+        app.workflow.georef_load_for = Some(table_key(&app));
+        layer_with_file(&mut app, "/maps/b.tif", (30, 20), None);
+        let mark = app.session.notice_mark();
+        app.open_picked(&format!("{}p.csv", crate::GCP_PICK), b"#CRS: EPSG:4326\n1,2,3,4\n").unwrap();
+        assert!(app.workflow.georef.is_empty() && app.workflow.georef_load_for.is_none());
+        assert!(
+            app.session
+                .notices_since(mark)
+                .iter()
+                .any(|n| n.text.contains("p.csv wasn't loaded") && n.loss() == Some(LossCode::DroppedFeature))
+        );
+        // The same table: it is put in. A cancelled picker clears what waited for it.
+        app.workflow.georef_load_for = Some(table_key(&app));
+        app.open_picked(&format!("{}p.csv", crate::GCP_PICK), b"#CRS: EPSG:4326\n1,2,3,4\n").unwrap();
+        assert_eq!(app.workflow.georef.len(), 1);
+        app.workflow.georef_load_for = Some(table_key(&app));
+        app.open_picked(crate::GCP_PICK, &[]).unwrap();
+        assert!(app.workflow.georef_load_for.is_none());
+        // A waiting question whose table changed is dropped by the same call that drops the other questions.
+        ask_about(&mut app, "q.points", vec![typed()]);
+        app.workflow.georef_owner = Some((9, 9));
+        crate::analysispane::forget_gone_georef_question(&mut app);
+        assert!(app.workflow.georef_loaded.is_none() && !app.workflow.georef_asking());
     }
 }

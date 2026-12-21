@@ -17,6 +17,9 @@ pub const MAX_POINTS: usize = 1000;
 /// The largest text read: a file of a thousand points is a few hundred kilobytes.
 pub const MAX_BYTES: usize = 8 << 20;
 
+/// The largest IIIF annotation read: it is parsed whole, so it is bounded closer than the line-read tables.
+pub const MAX_IIIF_BYTES: usize = 2 << 20;
+
 const IIIF_GEOREF_CONTEXT: &str = "http://iiif.io/api/extension/georef/1/context.json";
 const IIIF_PRESENTATION_CONTEXT: &str = "http://iiif.io/api/presentation/3/context.json";
 const POINTS_HEADER: &str = "mapX,mapY,sourceX,sourceY,enable,dX,dY,residual";
@@ -157,12 +160,14 @@ fn flag(cell: &str) -> Option<bool> {
 }
 
 /// The system a `#CRS:` line or a CSV comment gives: an EPSG code, `EPSG:n`, or WKT.
-fn crs_of(text: &str) -> Result<Crs, String> {
+/// With the note a definition given as text keeps (a shift it can't apply, a datum with no conversion).
+fn crs_of(text: &str) -> Result<(Crs, Option<Note>), String> {
     let t = text.trim();
     if t.is_empty() {
         return Err("the system is empty".into());
     }
-    Crs::parse(t)
+    let crs = Crs::parse(t)?;
+    Ok((crs, crate::raster::wkt::typed_crs_note(t, crs).map(|note| note.prefixed("#CRS"))))
 }
 
 /// What a column is, by its name.
@@ -187,10 +192,16 @@ fn column_of(name: &str) -> Column {
     }
 }
 
+/// A cell without the double quotes a spreadsheet puts around it.
+fn unquote(cell: &str) -> &str {
+    let cell = cell.trim();
+    cell.strip_prefix('"').and_then(|c| c.strip_suffix('"')).unwrap_or(cell)
+}
+
 fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
     match separator {
-        Some(c) => line.split(c).map(str::trim).collect(),
-        None => line.split_whitespace().collect(),
+        Some(c) => line.split(c).map(unquote).collect(),
+        None => line.split_whitespace().map(unquote).collect(),
     }
 }
 
@@ -217,7 +228,9 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
         if let Some(rest) = line.strip_prefix("#CRS:") {
             // An empty line says no system: the points are then read in the table's, as with no line at all.
             if !rest.trim().is_empty() {
-                crs = Some(crs_of(rest).map_err(|e| format!("line {n}: the system of the file can't be read: {e}"))?);
+                let (system, note) = crs_of(rest).map_err(|e| format!("line {n}: the system of the file can't be read: {e}"))?;
+                crs = Some(system);
+                notes.extend(note);
             }
             continue;
         }
@@ -227,9 +240,10 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
         if columns.is_none() {
             separator = separator_of(line);
             let cells = split_cells(line, separator);
-            if cells.first().is_some_and(|c| number(c).is_none()) {
+            let named: Vec<Column> = cells.iter().map(|c| column_of(c)).collect();
+            // A header is a first line that names columns; a first line of text that names none is a data line.
+            if cells.first().is_some_and(|c| number(c).is_none()) && named.iter().any(|k| *k != Column::Other) {
                 // A header: columns by name. A `.points` header must name the four that matter.
-                let named: Vec<Column> = cells.iter().map(|c| column_of(c)).collect();
                 // The names this reader has no use for, but a `.points` file's own offsets, which it documents as ignored.
                 let unread: Vec<String> = cells
                     .iter()
@@ -321,6 +335,14 @@ fn row_of(columns: &[Column], cells: &[&str], qgis: bool) -> Result<Point, Strin
 }
 
 fn read_iiif(text: &str) -> Result<Loaded, String> {
+    // A tree is built of the whole text: an annotation of 1000 points is a few hundred kilobytes, and more than this
+    // would make millions of nodes before the point limit is looked at.
+    if text.len() > MAX_IIIF_BYTES {
+        return Err(format!(
+            "an IIIF annotation of {MAX_POINTS} points is a few hundred kilobytes: this one is larger than {} MB",
+            MAX_IIIF_BYTES >> 20
+        ));
+    }
     let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("the file isn't JSON: {e}"))?;
     if v.is_array() {
         return Err("the file holds a list: give one Georeference Annotation per file".into());
@@ -389,7 +411,8 @@ fn read_iiif(text: &str) -> Result<Loaded, String> {
             }
         },
     };
-    if v["target"]["selector"].is_object() || v["target"]["source"].is_object() {
+    // A SpecificResource target always has a `source`: only a selector, at the target or in its source, is a mask.
+    if v["target"]["selector"].is_object() || v["target"]["source"]["selector"].is_object() {
         notes.push(Note::loss(LossCode::DroppedValue, "the annotation's resource mask (its selector) isn't used"));
     }
     // The image the annotation was made for: a Canvas target has its size, a SpecificResource's source may.
@@ -440,7 +463,13 @@ pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
             Ok((s, transformation_note(".points file", out.transformation)))
         }
         Format::Csv => {
-            let mut s = format!("#CRS: {}\nsourceX,sourceY,mapX,mapY,enable\n", out.crs.code());
+            // A system built from a definition is written as that definition (its units, axes and datum are in it); an
+            // ordinary one as its code.
+            let system = match out.crs {
+                Crs::Custom(_) => crate::raster::wkt::to_wkt(out.crs).unwrap_or_else(|| out.crs.code()),
+                _ => out.crs.code(),
+            };
+            let mut s = format!("#CRS: {system}\nsourceX,sourceY,mapX,mapY,enable\n");
             for p in out.points {
                 s.push_str(&format!("{},{},{},{},{}\n", p.col, p.row, p.x, p.y, u8::from(p.on)));
             }
@@ -637,7 +666,6 @@ mod tests {
             "#CRS:",
             "#CRS: nonsense\n1,2,3,4",
             "#CRS: EPSG:4326\nmapX,mapY\n1,2",
-            "a,b,c,d\n1,2,3,4",
             "1,2,3,nan\n",
             "1,2,3,inf\n",
             "1e999,2,3,4\n",
@@ -817,11 +845,56 @@ mod tests {
         assert!(note.text.contains("c0, c1, c2, c3, c4, and 35 more") && note.text.len() < 200, "{}", note.text);
         // A header naming a needed column twice is refused: one of them would be lost.
         assert!(read("sourceX,sourceY,mapX,mapY,x\n1,2,3,4,5\n", None).unwrap_err().contains("twice"));
+        // A SpecificResource target has a source whatever: only a selector is a mask.
+        let feature = r#"{"type":"Feature","properties":{"resourceCoords":[1,2]},"geometry":{"type":"Point","coordinates":[10,20]}}"#;
+        let annotation = |target: &str| {
+            format!(
+                r#"{{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"motivation":"georeferencing","target":{target},"body":{{"type":"FeatureCollection","features":[{feature}]}}}}"#
+            )
+        };
+        let no_mask = annotation(r#"{"type":"SpecificResource","source":{"id":"x"}}"#);
+        assert!(read(&no_mask, None).unwrap().notes.iter().all(|n| !n.text.contains("resource mask")));
+        let mask = annotation(r#"{"type":"SpecificResource","source":{"id":"x"},"selector":{"type":"SvgSelector"}}"#);
+        assert!(read(&mask, None).unwrap().notes.iter().any(|n| n.text.contains("resource mask")));
+        let in_source = annotation(r#"{"type":"SpecificResource","source":{"id":"x","selector":{"type":"SvgSelector"}}}"#);
+        assert!(read(&in_source, None).unwrap().notes.iter().any(|n| n.text.contains("resource mask")));
+        // An annotation is parsed whole, so one over the IIIF limit is refused before it is.
+        let big = format!("{{\"x\":\"{}\"}}", "a".repeat(MAX_IIIF_BYTES));
+        assert!(read(&big, Some(Format::Iiif)).unwrap_err().contains("larger than 2 MB"));
+        // A first line that names no column is a data line: it is skipped and counted like any other that can't be read.
+        let l = read("N/A,2,3,4\n1,2,3,4\n", None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        assert!(l.notes.iter().any(|n| n.text.contains("1 row(s) skipped") && n.text.contains("line 1")), "{:?}", l.notes);
+        assert!(read("a,b,c,d\n1,2,3,4\n", Some(Format::Points)).is_err(), "a QGIS file has its header");
+        assert!(read("a,b,c,d\n", None).is_err(), "no point to read");
+        // A header with some of its columns named but not all is still refused.
+        assert!(read("sourceX,sourceY,mapX,foo\n1,2,3,4\n", None).unwrap_err().contains("doesn't name"));
+        // A spreadsheet's double quotes are not part of a name or a number.
+        let l = read("\"sourceX\",\"sourceY\",\"mapX\",\"mapY\"\n\"1\",\"2\",\"3\",\"4\"\n", None).unwrap();
+        assert_eq!(l.points, vec![pt(1.0, 2.0, 3.0, 4.0, true)]);
         // How many points the IIIF writer wrote as active, switched off as they were.
         let pts = [pt(1.0, 2.0, 3.0, 4.0, false), pt(2.0, 3.0, 4.0, 5.0, false), pt(3.0, 4.0, 5.0, 6.0, true)];
         let target = Target { id: "file:a.tif", width: 10, height: 10 };
         let (_, notes) = write(Format::Iiif, &out(&pts, Crs::LonLat, Some(target))).unwrap();
         assert!(notes.iter().any(|n| n.text.starts_with("2 point(s) switched off")), "{notes:?}");
+    }
+
+    #[test]
+    fn a_systems_definition_is_written_and_its_notes_are_kept() {
+        // A system built from a definition is written as that definition, which reads back as a system of its own.
+        let utm = Crs::parse("+proj=utm +zone=33 +datum=WGS84").unwrap();
+        let pts = [pt(1.0, 2.0, 500_000.0, 5_000_000.0, true)];
+        let (text, _) = write(Format::Csv, &Out { transformation: None, ..out(&pts, utm, None) }).unwrap();
+        assert!(text.lines().next().unwrap().contains('['), "{}", text.lines().next().unwrap());
+        let back = read(&text, None).unwrap().crs;
+        assert!(back.is_some_and(|c| c.epsg() == 0), "{back:?}");
+        // An ordinary system keeps its code.
+        let (text, _) = write(Format::Csv, &Out { transformation: None, ..out(&pts, Crs::Epsg(32633), None) }).unwrap();
+        assert!(text.starts_with("#CRS: EPSG:32633\n"));
+        // What a definition keeps to say (a datum with no conversion) is said when it is read.
+        let bound = crate::raster::wkt::tests::BOUND_BY_A_GRID;
+        let l = read(&format!("#CRS: {bound}\n1,2,3,4\n"), None).unwrap();
+        assert!(l.notes.iter().any(|n| n.text.starts_with("#CRS: ")), "{:?}", l.notes);
     }
 
     #[test]

@@ -1701,7 +1701,12 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     let pts = gcps(p)?;
     let format = ps(p, "format").ok_or("format is required: points, iiif or csv")?;
     let format = gcp_file::Format::parse(format).ok_or_else(|| format!("unknown format '{format}': give points, iiif or csv"))?;
-    let crs = Crs::parse(ps(p, "crs").ok_or("crs is required: the system of x and y")?)?;
+    // The system as a typed definition is read with the note it keeps (a shift it can't apply, a datum with no conversion).
+    let (crs, crs_note) = crs_param_read(p, "crs")?;
+    let crs = crs.ok_or("crs is required: the system of x and y")?;
+    if let Some(note) = crs_note {
+        s.say(note);
+    }
     let transform = ps(p, "transform");
     let target = match p.get("target") {
         None | Some(Value::Null) => None,
@@ -1718,8 +1723,8 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     let points: Vec<gcp_file::Point> = pts.iter().map(|g| gcp_file::Point { col: g.col, row: g.row, x: g.x, y: g.y, on: g.on }).collect();
     let kind = transform.map(|t| Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))).transpose()?;
     // The residuals are the fit's, where one can be made: a file without them says 0, as QGIS does with no fit.
-    // A spline's fit is cubic in the points it uses (Check Fit makes it on a thread of its own): past the size its
-    // leave-one-out takes, the file says 0 and the answer says so, rather than hold the window.
+    // A spline's fit is cubic in the points it uses (Check Fit makes it on a thread of its own): past 250 of them the file
+    // says 0 and the answer says so, rather than hold the window on a fit of this size.
     let too_big = kind == Some(Kind::Spline) && pts.iter().filter(|g| g.on).count() > georef::MAX_SPLINE_LEAVE_ONE_OUT;
     if too_big && format == gcp_file::Format::Points {
         s.say(rustgis_data::loss::Note::loss(
@@ -1763,7 +1768,9 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     for note in notes {
         s.say(note);
     }
-    Ok(json!({"text": text, "format": format.id(), "count": points.len()}))
+    // The points the file holds: IIIF leaves out those switched off.
+    let written = if format == gcp_file::Format::Iiif { points.iter().filter(|g| g.on).count() } else { points.len() };
+    Ok(json!({"text": text, "format": format.id(), "count": written}))
 }
 
 fn compare_answer(pts: &[Gcp]) -> CmdResult {

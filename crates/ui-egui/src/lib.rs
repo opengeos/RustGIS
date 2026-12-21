@@ -3753,8 +3753,7 @@ impl RustGisApp {
             return shortcutfile::picked(self, bytes);
         }
         if let Some(name) = name.strip_prefix(GCP_PICK) {
-            // An answer with no name is a cancelled picker.
-            return if name.is_empty() { Ok(Value::Null) } else { analysispane::georef_points_picked(self, name, bytes) };
+            return analysispane::georef_points_picked(self, name, bytes);
         }
         if let Some(name) = name.strip_prefix(SCRIPT_PICK) {
             // An answer with no name is a cancelled picker.
