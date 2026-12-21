@@ -395,18 +395,22 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 
-    /// No value in a column that takes no null is named with its count, the file left as it is.
+    /// No value, or one past its width, in a column that takes no null is named and counted
+    /// once, the file left as it is.
     #[test]
     fn no_value_in_a_required_column_is_named() {
         let dir = tempfile::tempdir().unwrap();
         let path = written_fixture(dir.path(), None, true, "");
-        let (mut ds, sync) = read(&path);
+        let (ds, sync) = read(&path);
         let n = ds.field_index("n").unwrap();
-        ds.features.set_value(2, n, Value::Null);
         let bytes = std::fs::read(&path).unwrap();
-        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
-        assert!(e.contains("can't hold") && e.contains("n (1)"), "{e}");
-        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        for value in [Value::Null, Value::Int(i64::from(i32::MAX) + 1)] {
+            let mut ds = ds.clone();
+            ds.features.set_value(2, n, value);
+            let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+            assert!(e.contains("can't hold") && e.contains("n (1)"), "{e}");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
     }
 
     /// A file whose `geo` metadata says rings wind counterclockwise refuses a layer with a ring

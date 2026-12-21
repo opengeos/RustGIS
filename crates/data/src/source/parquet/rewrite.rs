@@ -239,6 +239,15 @@ impl Form {
                 let mut col =
                     rg.next_column().map_err(err)?.ok_or_else(|| DataError::Format("GeoParquet: the schema ended early".into()))?;
                 let missed = std::cell::Cell::new(0usize);
+                // A null in a column that takes none, counted once here.
+                if max_def == 0 {
+                    let nulls = match leaf {
+                        Leaf::Geometry => rows.clone().filter(|&r| ds.features.geometry(r).is_none()).count(),
+                        Leaf::Corner(_) => boxes.iter().filter(|b| b.is_none()).count(),
+                        Leaf::Field(f, _) => rows.clone().filter(|&r| ds.features.value(r, f).is_null()).count(),
+                    };
+                    missed.set(nulls);
+                }
                 // The present values and their definition levels: a null is level 0, which a
                 // column that takes no null can't hold.
                 macro_rules! put {
@@ -252,11 +261,9 @@ impl Form {
                                 }
                                 None if max_def > 0 => defs.push(0),
                                 // A column that takes no null still needs a value in each row: the
-                                // file isn't kept, as the count refuses it.
-                                None => {
-                                    vals.push(Default::default());
-                                    missed.set(missed.get() + 1);
-                                }
+                                // file isn't kept, as the count refuses it (nulls counted below,
+                                // values that don't fit by `fit`).
+                                None => vals.push(Default::default()),
                             }
                         }
                         let defs = (max_def > 0).then_some(defs.as_slice());

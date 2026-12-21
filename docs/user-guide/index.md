@@ -685,8 +685,12 @@ written, when:
   several geometry types;
 - the layer's fields aren't the file's (one added, removed, renamed or of another type), or its
   coordinate system was changed since it was read;
+- a column is compressed differently in different row groups;
 - a value doesn't fit its column (a whole number past a 32-bit column, a number a single-precision
-  column rounds): the message names each column and how many values.
+  column rounds, no value in a column that takes none): the message names each column and how
+  many values;
+- its `geo` metadata says polygon rings wind counterclockwise and a polygon of the layer winds the
+  other way: the message says how many.
 
 Export Features writes a new file in any of these cases. The new file is written beside the old,
 checked, and renamed over it under the same lock as for a Shapefile; cancellation or failure
