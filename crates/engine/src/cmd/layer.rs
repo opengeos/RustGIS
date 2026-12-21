@@ -8913,6 +8913,16 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
     // A GrADS read with "ctl" has no area (its "bbox" is refused above), and its "where" and
     // "cellSize" are said ignored when it is read ([`super::raster::grads_ctl`]).
     let vector_area = if given.is_some() { None } else { vector_url_extent(p, url)? };
+    // A window of a cloud-optimised GeoTIFF, read as a raster (opengeos/RustGIS#1204), or a box of a
+    // grid. A `false` box is no box, as with a range ([`asks_rows`]).
+    let window = p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+    // A GrADS descriptor's address with a box: only the rows of its data file that hold the box. Its
+    // data file isn't a GRIB file, so a `"bytes"` range is refused with what else the box doesn't read.
+    if window && is_grads_address(url) {
+        let settled = grads_box_settled(s, p, url, None, public)?;
+        dbf_encoding_ignored(s, encoding.as_deref());
+        return add_url_box(s, p, url, &settled);
+    }
     // A byte range of a GRIB file (`"bytes"`, #2428): only that range is downloaded, and read as
     // the file. The browser refuses it ([`byte_range`]).
     // With a box (`"bbox"`, #3055), only the record's headers and the rows of the box. A `false`
@@ -8964,17 +8974,8 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         asked["url"] = json!(url);
         return s.request_url(&asked);
     }
-    // A window of a cloud-optimised GeoTIFF, read as a raster (opengeos/RustGIS#1204). A `false`
-    // box is no box, as with a range ([`asks_rows`]).
-    let window = p.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
     if !window && given.is_none() && p.get("cellSize").is_some_and(|v| !v.is_null()) {
         return Err(format!("{url}: \"cellSize\" goes with \"bbox\": give a box, or leave it out"));
-    }
-    // A GrADS descriptor's address with a box: only the rows of its data file that hold the box.
-    if window && is_grads_address(url) {
-        let settled = grads_box_settled(s, p, url, None, public)?;
-        dbf_encoding_ignored(s, encoding.as_deref());
-        return add_url_box(s, p, url, &settled);
     }
     if window {
         window_checks(p, url, scan)?;
@@ -9275,9 +9276,10 @@ pub fn byte_range(p: &Value, url: &str) -> Result<Option<(u64, u64)>, String> {
 }
 
 /// Whether `p` asks for the rows of a box of a GRIB record (`"bytes"` with `"bbox"`, #3055): both
-/// given, neither `false` (a `false` box is no box).
+/// given, neither `false` (a `false` box is no box). Not a GrADS grid's box, which refuses `"bytes"`
+/// ([`asks_grads_box`]).
 pub fn asks_rows(p: &Value) -> bool {
-    ["bytes", "bbox"].iter().all(|k| p.get(*k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)))
+    !asks_grads_box(p) && ["bytes", "bbox"].iter().all(|k| p.get(*k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)))
 }
 
 /// The address a range is downloaded from: `url` with the range the fetchers send as `Range`
@@ -9390,11 +9392,13 @@ pub fn asks_grads_box(p: &Value) -> bool {
 /// [`read_grads_box_until`] needs, on any thread. `public`: the address may reach only the internet.
 fn grads_box_settled(s: &Session, p: &Value, url: &str, seen: Option<[f64; 4]>, public: bool) -> Result<WindowAsked, String> {
     use crate::render::rustgis_tiles::{address::Reach, cache};
-    // What a box of a grid doesn't read: no coarser levels, scan or tiles, and one variable.
+    // What a box of a grid doesn't read: no coarser levels, scan or tiles, one variable, and none of
+    // the keys of a GRIB file, a table, a PDF or a coverage.
     let unread: Vec<&str> = WINDOW_UNREAD
         .iter()
         .copied()
         .chain(["cellSize", "as", "whole", "cog", "cube", "scaled", "allPages"])
+        .chain(["bytes", "format", "pdfLayers", "fields", "columns", "coverageCrs"])
         .filter(|k| p.get(*k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false)))
         .collect();
     if !unread.is_empty() {
@@ -9441,31 +9445,41 @@ fn grads_box_plan(
 }
 
 /// The box of a GrADS grid read from `run`, its rows ([`grads_box_plan`]), made the layer the
-/// project keeps, as a GeoTIFF of the box, as a window is ([`CogWindow`]). `whole` says why the
-/// data file came whole instead.
+/// project keeps, as a GeoTIFF of the box, as a window is ([`CogWindow`]). `run` holds the rows at
+/// `within`, and `whole` says why the data file came whole instead. `go_on` (the app's Cancel) is
+/// looked at before the cells are read and before the GeoTIFF is written.
+///
+/// Memory: the box's grid (4 bytes a cell) beside `run`, which is freed before the GeoTIFF is
+/// written: at most the larger of `run` and the GeoTIFF, with one grid.
 fn grads_box_window(
     asked: &WindowAsked,
     g: &GradsBox,
     (d, plan): (&rustgis_data::raster::grads::Descriptor, &rustgis_data::raster::grads::BoxRows),
-    run: &[u8],
+    (run, within): (Vec<u8>, std::ops::Range<usize>),
     whole: Option<String>,
+    go_on: &dyn Fn() -> Result<(), String>,
 ) -> Result<CogWindow, String> {
     use rustgis_data::raster::grads;
     let named = |e: String| grads_failed(&asked.url, e);
     let file = url_file_name_parts(&asked.url).0;
     let stem = Path::new(&file).file_stem().and_then(|n| n.to_str()).filter(|n| !n.is_empty()).unwrap_or("grads").to_string();
-    let mut r = grads::read_box(d, &stem, plan, run, rustgis_data::raster::max_samples()).map_err(|e| named(e.to_string()))?;
+    go_on()?;
+    let octets = run.get(within).unwrap_or_default();
+    let fetched = octets.len();
+    let mut r = grads::read_box(d, &stem, plan, octets, rustgis_data::raster::max_samples()).map_err(|e| named(e.to_string()))?;
+    drop(run);
     if !g.undef {
         grads::keep_undef(&mut r);
     }
     let (rows, of) = plan.rows_of(d);
     let read = whole.unwrap_or_else(|| {
-        format!("{rows} of the grid's {of} rows were fetched by range ({} bytes of its data file) and cut to the box", run.len())
+        format!("{rows} of the grid's {of} rows were fetched by range ({fetched} bytes of its data file) and cut to the box")
     });
     let mut notes = vec![read.into()];
     if !plan.cut.is_empty() {
         notes.push(format!("the box reaches past the grid's {} edge(s): it is cut to the grid", plan.cut.join(", ")).into());
     }
+    go_on()?;
     let bytes = rustgis_data::raster::geotiff::write_all(&r).map_err(|e| named(e.to_string()))?;
     let name = asked.name.clone().unwrap_or_else(|| stem.clone());
     let layer = rustgis_map::RasterLayer::from_written(r, format!("{stem}.tif"), bytes);
@@ -9483,31 +9497,37 @@ fn grads_whole_failed(data_url: &str, name: &str, e: String) -> String {
 }
 
 /// [`grads_box_window`] from the whole data file `data`, downloaded because its server doesn't
-/// answer ranges: the box's rows are read where they lie in it, and that it came whole is said.
+/// answer ranges: the box's rows are read where they lie in it, a sequential record's marker checked
+/// first, and that it came whole is said.
 fn grads_box_whole(
     asked: &WindowAsked,
     g: &GradsBox,
     planned: (&rustgis_data::raster::grads::Descriptor, &rustgis_data::raster::grads::BoxRows),
     (data_url, name): (&str, &str),
-    data: &[u8],
+    data: Vec<u8>,
+    go_on: &dyn Fn() -> Result<(), String>,
 ) -> Result<CogWindow, String> {
-    if is_html_page(data) {
+    if is_html_page(&data) {
         return Err(grads_data_page(data_url, name));
     }
-    let plan = planned.1;
-    let len = usize::try_from(plan.last - plan.first + 1).unwrap_or(usize::MAX);
-    let run = usize::try_from(plan.first).ok().and_then(|a| data.get(a..)).unwrap_or_default();
+    let (d, plan) = planned;
+    let place = |at: u64| usize::try_from(at).unwrap_or(usize::MAX).min(data.len());
+    if let Some(at) = plan.marker {
+        let marker = data.get(place(at)..place(at.saturating_add(4))).unwrap_or_default();
+        d.check_marker(marker).map_err(|e| grads_failed(&asked.url, e.to_string()))?;
+    }
+    let within = place(plan.first)..place(plan.last.saturating_add(1));
     let note = format!(
         "{}, so its data file {name} was downloaded whole ({} bytes) and cut to the box",
         crate::render::rustgis_tiles::cache::NO_RANGES,
         data.len()
     );
-    grads_box_window(asked, g, planned, &run[..run.len().min(len)], Some(note))
+    grads_box_window(asked, g, planned, (data, within), Some(note), go_on)
 }
 
 /// Reads the rows of a box of a GrADS grid by its `.ctl` address ([`grads_box_settled`], #3888): the
 /// descriptor, then only the data file's rows that hold the box, in one range, cut to its columns
-/// ([`grads_box_window`]). A server that doesn't answer ranges has the data file downloaded whole
+/// ([`grads_box_window`]); of a sequential file, its record's marker before them, a range of 4 bytes. A server that doesn't answer ranges has the data file downloaded whole
 /// and cut to the same box, said once. The requests wait at most one
 /// [`cache::BLOCKING_TIMEOUT`] together; `stop` (the app's Cancel) is looked at before each.
 /// Needs no [`Session`].
@@ -9536,14 +9556,30 @@ fn read_grads_box_until(asked: &WindowAsked, g: &GradsBox, stop: &std::sync::ato
     let ctl = get(url, max, first).map_err(|e| grads_failed(url, cache::large_file_hint(e)))?;
     let here = ctl.origin.clone().without_anonymous();
     let (data_url, name, d, plan) = grads_box_plan(asked, here.url(), &ctl.bytes, g.public)?;
-    let ranged = ranged_address(&data_url, (plan.first, plan.last));
-    let len = usize::try_from(plan.last - plan.first + 1).unwrap_or(usize::MAX);
-    match get(&ranged, len, here.reach()).map_err(|e| range_failed(&ranged, e)) {
-        Ok(run) => grads_box_window(asked, g, (&d, &plan), &run.bytes, None),
+    let go_on = || if stopped() { Err(cog::STOPPED.to_string()) } else { Ok(()) };
+    let range = |(first, last): (u64, u64)| {
+        let ranged = ranged_address(&data_url, (first, last));
+        let len = usize::try_from(last - first + 1).unwrap_or(usize::MAX);
+        get(&ranged, len, here.reach()).map(|f| f.bytes).map_err(|e| range_failed(&ranged, e))
+    };
+    let run = match plan.marker.map(|at| range((at, at + 3))).transpose() {
+        Ok(marker) => {
+            if let Some(marker) = marker {
+                d.check_marker(&marker).map_err(|e| grads_failed(url, e.to_string()))?;
+            }
+            range((plan.first, plan.last))
+        }
+        Err(e) => Err(e),
+    };
+    match run {
+        Ok(run) => {
+            let within = 0..run.len();
+            grads_box_window(asked, g, (&d, &plan), (run, within), None, &go_on)
+        }
         Err(e) if e.contains(cache::NO_RANGES) => {
             let whole = get(&data_url, cache::MAX_DOWNLOAD, here.reach());
             let whole = whole.map_err(|e| grads_whole_failed(&data_url, &name, e))?;
-            grads_box_whole(asked, g, (&d, &plan), (&data_url, &name), &whole.bytes)
+            grads_box_whole(asked, g, (&d, &plan), (&data_url, &name), whole.bytes, &go_on)
         }
         Err(e) => Err(grads_data_failed(&data_url, &name, e)),
     }
@@ -10985,13 +11021,13 @@ pub fn window_asked(s: &Session, p: &Value) -> Result<WindowAsked, String> {
 /// was queued ([`crate::UrlRequest::view_asked`]).
 pub fn window_asked_in(s: &Session, p: &Value, seen: Option<[f64; 4]>) -> Result<WindowAsked, String> {
     let url = ps(p, "url").map(str::trim).filter(|u| !u.is_empty()).ok_or("url is required")?;
-    if asks_rows(p) {
-        let checked = web_address(url).and_then(|_| request_origin_for(s, p)).and_then(|(_, public)| rows_settled(s, p, url, seen, public));
-        return checked.map_err(|e| crate::sources::message_with_address(url, &e));
-    }
     if asks_grads_box(p) {
         let checked =
             web_address(url).and_then(|_| request_origin_for(s, p)).and_then(|(_, public)| grads_box_settled(s, p, url, seen, public));
+        return checked.map_err(|e| crate::sources::message_with_address(url, &e));
+    }
+    if asks_rows(p) {
+        let checked = web_address(url).and_then(|_| request_origin_for(s, p)).and_then(|(_, public)| rows_settled(s, p, url, seen, public));
         return checked.map_err(|e| crate::sources::message_with_address(url, &e));
     }
     let checked = web_address(url)
@@ -11480,8 +11516,9 @@ pub(crate) fn window_layer(asked: &WindowAsked, read: WindowRaster) -> Result<Co
 pub type WindowDone = Box<dyn FnOnce(Result<CogWindow, String>) + Send>;
 
 /// [`read_grads_box_until`] for a reader that can't wait (the browser): the same requests, each
-/// with callbacks, the descriptor reaching no further than `ceiling`; once `stop` is set it asks
-/// for nothing more and ends with [`cog::STOPPED`].
+/// with callbacks, the descriptor reaching no further than `ceiling`, and the box made a layer on a
+/// later turn of the host ([`on_turn`]), so a Cancel already waiting is heard before that work, which
+/// holds the turn. Once `stop` is set it asks for nothing more and ends with [`cog::STOPPED`].
 ///
 /// [`cog::STOPPED`]: crate::render::rustgis_tiles::cog::STOPPED
 #[cfg(any(target_arch = "wasm32", test))]
@@ -11492,48 +11529,139 @@ fn read_grads_box_async(
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     done: WindowDone,
 ) {
-    use crate::render::rustgis_tiles::{address::Reach, cache, cog};
-    // The request's own `Still` (a download's Cancel), carried to each request it starts later.
-    let still = cache::current_still();
-    let get = std::sync::Arc::new(move |u: &str, max: usize, reach: Reach, then: cache::FetchedDone| {
+    use crate::render::rustgis_tiles::{address::Reach, cache};
+    let shown = window_shown(&asked.url).to_string();
+    let run = WindowRun { asked, scheduler: crate::cooperative::current(), stop, still: cache::current_still(), shown };
+    let first = if g.public { Reach::Public } else { ceiling };
+    let max = usize::try_from(rustgis_data::raster::grads::MAX_DESCRIPTOR_BYTES).unwrap_or(usize::MAX);
+    let url = run.asked.url.clone();
+    let get = grads_get(&run, &g);
+    get(
+        &url,
+        max,
+        first,
+        Box::new(move |r| {
+            let ctl = match r {
+                Ok(ctl) => ctl,
+                Err(e) => return done(Err(grads_failed(&run.asked.url, e))),
+            };
+            let here = ctl.origin.clone().without_anonymous();
+            match grads_box_plan(&run.asked, here.url(), &ctl.bytes, g.public) {
+                Ok((data_url, name, d, plan)) => GradsRead { run, g, d, plan, data_url, name, reach: here.reach(), done }.marker(),
+                Err(e) => done(Err(e)),
+            }
+        }),
+    );
+}
+
+/// How [`read_grads_box_async`] asks for an address: at most so many bytes, reaching no further than
+/// given, with the read's own `Still`; nothing once it is stopped.
+#[cfg(any(target_arch = "wasm32", test))]
+fn grads_get(
+    run: &WindowRun,
+    g: &GradsBox,
+) -> impl Fn(&str, usize, crate::render::rustgis_tiles::address::Reach, crate::render::rustgis_tiles::cache::FetchedDone) + use<> {
+    use crate::render::rustgis_tiles::{cache, cog};
+    let (still, stop, anonymous) = (run.still.clone(), run.stop.clone(), g.anonymous);
+    move |u, max, reach, then| {
         if stop.load(std::sync::atomic::Ordering::Relaxed) {
             return then(Err(cog::STOPPED.to_string()));
         }
-        let at = crate::service_logins::fetch_url(g.anonymous, u);
+        let at = crate::service_logins::fetch_url(anonymous, u);
         cache::with_optional_still(still.clone(), || cache::download_limited_reaching_with_origin(&at, max, None, reach, then));
-    });
-    let first = if g.public { Reach::Public } else { ceiling };
-    let max = usize::try_from(rustgis_data::raster::grads::MAX_DESCRIPTOR_BYTES).unwrap_or(usize::MAX);
-    let (next, url) = (get.clone(), asked.url.clone());
-    let on_ctl: cache::FetchedDone = Box::new(move |r| {
-        let ctl = match r {
-            Ok(ctl) => ctl,
-            Err(e) => return done(Err(grads_failed(&asked.url, e))),
-        };
-        let here = ctl.origin.clone().without_anonymous();
-        let (data_url, name, d, plan) = match grads_box_plan(&asked, here.url(), &ctl.bytes, g.public) {
-            Ok(planned) => planned,
-            Err(e) => return done(Err(e)),
-        };
-        let (ranged, reach, again) = (ranged_address(&data_url, (plan.first, plan.last)), here.reach(), next.clone());
-        let (len, at) = (usize::try_from(plan.last - plan.first + 1).unwrap_or(usize::MAX), ranged.clone());
-        let on_run: cache::FetchedDone = Box::new(move |r| match r.map_err(|e| range_failed(&ranged, e)) {
-            Ok(run) => done(grads_box_window(&asked, &g, (&d, &plan), &run.bytes, None)),
-            Err(e) if e.contains(cache::NO_RANGES) => {
-                let whole_at = data_url.clone();
-                let on_whole: cache::FetchedDone = Box::new(move |r| {
-                    done(match r {
-                        Ok(whole) => grads_box_whole(&asked, &g, (&d, &plan), (&data_url, &name), &whole.bytes),
-                        Err(e) => Err(grads_whole_failed(&data_url, &name, e)),
-                    })
-                });
-                again(&whole_at, cache::MAX_DOWNLOAD, reach, on_whole);
+    }
+}
+
+/// A box of a GrADS grid being read by [`read_grads_box_async`], its descriptor in: each step asks
+/// for what comes next, as [`read_grads_box_until`] does.
+#[cfg(any(target_arch = "wasm32", test))]
+struct GradsRead {
+    run: WindowRun,
+    g: GradsBox,
+    d: rustgis_data::raster::grads::Descriptor,
+    plan: rustgis_data::raster::grads::BoxRows,
+    data_url: String,
+    name: String,
+    reach: crate::render::rustgis_tiles::address::Reach,
+    done: WindowDone,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl GradsRead {
+    /// A sequential file's record's marker, checked, then the rows.
+    fn marker(self) {
+        let Some(at) = self.plan.marker else { return self.rows() };
+        self.range((at, at + 3), |read, marker| match read.d.check_marker(&marker) {
+            Ok(()) => read.rows(),
+            Err(e) => {
+                let e = grads_failed(&read.run.asked.url, e.to_string());
+                (read.done)(Err(e));
             }
-            Err(e) => done(Err(grads_data_failed(&data_url, &name, e))),
         });
-        next(&at, len, reach, on_run);
-    });
-    get(&url, max, first, on_ctl);
+    }
+
+    fn rows(self) {
+        let rows = (self.plan.first, self.plan.last);
+        self.range(rows, |read, run| {
+            read.finish(move |read, go_on| {
+                let within = 0..run.len();
+                grads_box_window(&read.run.asked, &read.g, (&read.d, &read.plan), (run, within), None, go_on)
+            });
+        });
+    }
+
+    /// Asks for a range of the data file, given to `then`; from a server that doesn't answer
+    /// ranges, the whole file is asked for instead and cut to the box.
+    fn range(self, (first, last): (u64, u64), then: impl FnOnce(Self, Vec<u8>) + Send + 'static) {
+        let ranged = ranged_address(&self.data_url, (first, last));
+        let len = usize::try_from(last - first + 1).unwrap_or(usize::MAX);
+        let get = grads_get(&self.run, &self.g);
+        get(
+            &ranged.clone(),
+            len,
+            self.reach,
+            Box::new(move |r| match r.map_err(|e| range_failed(&ranged, e)) {
+                Ok(f) => then(self, f.bytes),
+                Err(e) if e.contains(crate::render::rustgis_tiles::cache::NO_RANGES) => self.whole(),
+                Err(e) => {
+                    let e = grads_data_failed(&self.data_url, &self.name, e);
+                    (self.done)(Err(e));
+                }
+            }),
+        );
+    }
+
+    fn whole(self) {
+        let get = grads_get(&self.run, &self.g);
+        let url = self.data_url.clone();
+        get(
+            &url,
+            crate::render::rustgis_tiles::cache::MAX_DOWNLOAD,
+            self.reach,
+            Box::new(move |r| match r {
+                Ok(whole) => self.finish(move |read, go_on| {
+                    let from = (read.data_url.as_str(), read.name.as_str());
+                    grads_box_whole(&read.run.asked, &read.g, (&read.d, &read.plan), from, whole.bytes, go_on)
+                }),
+                Err(e) => {
+                    let e = grads_whole_failed(&self.data_url, &self.name, e);
+                    (self.done)(Err(e));
+                }
+            }),
+        );
+    }
+
+    /// Makes the layer with `make` on a later turn of the host, unless the read was stopped by then.
+    fn finish(self, make: impl FnOnce(&Self, &dyn Fn() -> Result<(), String>) -> Result<CogWindow, String> + Send + 'static) {
+        let scheduler = self.run.scheduler.clone();
+        on_turn(
+            scheduler,
+            Box::new(move |turn| {
+                let made = turn.and_then(|()| make(&self, &|| self.run.go_on()));
+                (self.done)(made);
+            }),
+        );
+    }
 }
 
 /// [`read_cog_window_until`] for a reader that can't wait (the browser, #3881): the header, then
@@ -11731,7 +11859,7 @@ impl WindowRaster {
 
 /// Adds a window read by [`read_cog_window`] and says what it read. `p` is the command adding it
 /// (`layer.addUrl`, or `layer.addDownload` when the app read it off the frame).
-fn add_window(s: &mut Session, p: &Value, read: CogWindow) -> CmdResult {
+pub(crate) fn add_window(s: &mut Session, p: &Value, read: CogWindow) -> CmdResult {
     let CogWindow { name, layer, notes, answer } = read;
     let mut out = super::raster::add_file_raster(s, &name, layer, b(p, "zoom"), None)?;
     let added = s.active_layer.and_then(|id| s.map().layer(id)).map(|l| l.name.clone()).unwrap_or(name);

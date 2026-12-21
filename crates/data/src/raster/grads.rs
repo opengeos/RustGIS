@@ -290,9 +290,11 @@ impl Descriptor {
         if w.checked_mul(h).is_none_or(|n| n > max) {
             return Err(bad(format!("the grid is {w} × {h} cells, more than the {max} RustGIS holds in one raster")));
         }
-        // A longitude/latitude grid on the globe: centers within ±90°, and at most a turn around it.
+        // A longitude/latitude grid on the globe: centers within ±90° (but for the noise of adding
+        // up decimal steps, 90.00000000000001), and at most a turn around it.
+        const NOISE: f64 = 1e-9;
         let (south, north_center) = (self.y.start, self.y.start + self.y.step * (h - 1) as f64);
-        if south < -90.0 || north_center > 90.0 {
+        if south < -90.0 - NOISE || north_center > 90.0 + NOISE {
             return Err(bad(format!("YDEF puts its rows from {}° to {}°, off the globe (−90…90°)", shown(south), shown(north_center))));
         }
         let x_span = self.x.step * (w - 1) as f64;
@@ -623,17 +625,28 @@ impl Descriptor {
         let too_large = || bad("its sizes overflow");
         let first = self.vars.first().ok_or_else(|| bad("it has no variables"))?;
         let level = if self.zrev { first.grids - 1 } else { 0 };
-        let marker = if self.sequential { 4 } else { 0 };
         let row = (cw as u64).checked_mul(self.sample.size() as u64).ok_or_else(too_large)?;
-        let at = (level as u64)
+        let record = (level as u64)
             .checked_mul(self.grid_span().ok_or_else(too_large)?)
-            .and_then(|z| {
-                z.checked_add(self.file_header)?.checked_add(self.time_header)?.checked_add(self.grid_header)?.checked_add(marker)
-            })
+            .and_then(|z| z.checked_add(self.file_header)?.checked_add(self.time_header)?.checked_add(self.grid_header))
             .ok_or_else(too_large)?;
+        let marker = self.sequential.then_some(record);
+        let at = if self.sequential { record.checked_add(4).ok_or_else(too_large)? } else { record };
         let start = at.checked_add((f0 as u64).checked_mul(row).ok_or_else(too_large)?).ok_or_else(too_large)?;
         let end = at.checked_add((f1 as u64 + 1).checked_mul(row).ok_or_else(too_large)?).ok_or_else(too_large)?;
-        Ok(BoxRows { first: start, last: end - 1, rows: (r0, r1), cols: (c0, c1), cut })
+        Ok(BoxRows { first: start, last: end - 1, marker, rows: (r0, r1), cols: (c0, c1), cut })
+    }
+
+    /// Checks the marker a sequential record begins with, its first 4 octets, which gives the
+    /// record's length: a grid's own bytes, or the record isn't this grid's.
+    pub fn check_marker(&self, marker: &[u8]) -> Result<()> {
+        let grid = self.grid_bytes().ok_or_else(|| bad("its sizes overflow"))?;
+        let m: [u8; 4] = marker.try_into().map_err(|_| bad("its data file ends before the grid's record"))?;
+        let said = if self.big_endian { u32::from_be_bytes(m) } else { u32::from_le_bytes(m) };
+        if u64::from(said) != grid {
+            return Err(bad(format!("a sequential record's marker gives {said} bytes, not the grid's {grid}")));
+        }
+        Ok(())
     }
 }
 
@@ -734,6 +747,9 @@ pub struct BoxRows {
     pub first: u64,
     /// The run's last octet in the data file.
     pub last: u64,
+    /// Where the grid's record begins in a sequential file: the 4 octets of its marker, which
+    /// [`Descriptor::check_marker`] checks before the run is read.
+    pub marker: Option<u64>,
     rows: (usize, usize),
     cols: (usize, usize),
     /// The sides of the box past the grid's edges, where it is cut.
@@ -747,10 +763,42 @@ impl BoxRows {
     }
 }
 
+/// The cells of a box in `run`, its whole rows of `row` octets: each row's octets from `from`,
+/// `width` of them, one row after another, read where they lie.
+struct BoxCells<'a> {
+    run: &'a [u8],
+    row: usize,
+    from: usize,
+    width: usize,
+    /// How many of the box's octets were read.
+    at: usize,
+}
+
+impl Read for BoxCells<'_> {
+    fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+        let (line, done) = (self.at / self.width, self.at % self.width);
+        let begin = line * self.row + self.from;
+        let left = self.run.get(begin + done..begin + self.width).unwrap_or_default();
+        let n = left.len().min(into.len());
+        into[..n].copy_from_slice(&left[..n]);
+        self.at += n;
+        Ok(n)
+    }
+}
+
+impl Seek for BoxCells<'_> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let SeekFrom::Start(at) = to else { return Err(std::io::ErrorKind::Unsupported.into()) };
+        self.at = usize::try_from(at).map_err(|_| std::io::ErrorKind::InvalidInput)?;
+        Ok(at)
+    }
+}
+
 /// Reads the box's cells from `run`, the octets `b.first..=b.last` of the data file, as [`read`]
 /// reads the whole grid: the raster is the box's cells (its rows cut to the box's columns), with the
 /// notes a read of the grid has. The times the data file holds aren't known: TDEF's are said.
-/// Memory: the box's octets and its grid, besides `run`.
+/// Memory: the box's grid (4 bytes a cell, at most `max` cells, checked first) and one of its rows,
+/// besides `run`, whose octets are read where they lie.
 pub fn read_box(d: &Descriptor, name: &str, b: &BoxRows, run: &[u8], max: usize) -> Result<Raster> {
     let size = d.sample.size();
     let ((c0, c1), (r0, r1)) = (b.cols, b.rows);
@@ -764,11 +812,8 @@ pub fn read_box(d: &Descriptor, name: &str, b: &BoxRows, run: &[u8], max: usize)
             b.last
         )));
     }
-    let mut cells = Vec::new();
-    cells.try_reserve_exact((c1 - c0 + 1) * (r1 - r0 + 1) * size).map_err(|_| bad("the box is more than memory allows"))?;
-    for line in run.chunks_exact(row) {
-        cells.extend_from_slice(&line[c0 * size..(c1 + 1) * size]);
-    }
+    let cells = BoxCells { run, row, from: c0 * size, width: (c1 - c0 + 1) * size, at: 0 };
+    let len = (cells.width * (r1 - r0 + 1)) as u64;
     // The box as a grid of its own: one variable, level and time, nothing around it. Its first
     // column within −180…180°, so the box is placed where it was asked, whatever turn the file's
     // longitudes take.
@@ -789,7 +834,7 @@ pub fn read_box(d: &Descriptor, name: &str, b: &BoxRows, run: &[u8], max: usize)
         grid_trailer: 0,
         ..d.clone()
     };
-    let mut r = read(&sub, name, std::io::Cursor::new(&cells), cells.len() as u64, max)?;
+    let mut r = read(&sub, name, cells, len, max)?;
     if let Some(note) = left_out(d, d.times, "its descriptor gives") {
         r.lost.push(note);
     }
@@ -869,8 +914,7 @@ fn read(d: &Descriptor, name: &str, mut source: impl Read + Seek, len: u64, max:
     let (w, h) = (d.x.count, d.y.count);
     let x_span = d.x.step * (w - 1) as f64;
     let too_large = || bad("its sizes overflow");
-    let (grid, span, time) =
-        (d.grid_bytes().ok_or_else(too_large)?, d.grid_span().ok_or_else(too_large)?, d.time_span().ok_or_else(too_large)?);
+    let (span, time) = (d.grid_span().ok_or_else(too_large)?, d.time_span().ok_or_else(too_large)?);
     // Times are whole blocks after the file's header; what is left past the last isn't read.
     let body = len.saturating_sub(d.file_header);
     let held = body / time;
@@ -892,10 +936,7 @@ fn read(d: &Descriptor, name: &str, mut source: impl Read + Seek, len: u64, max:
     if d.sequential {
         let mut m = [0u8; 4];
         source.read_exact(&mut m)?;
-        let said = if d.big_endian { u32::from_be_bytes(m) } else { u32::from_le_bytes(m) };
-        if u64::from(said) != grid {
-            return Err(bad(format!("a sequential record's marker gives {said} bytes, not the grid's {grid}")));
-        }
+        d.check_marker(&m)?;
     }
     let mut data = super::filled(w, h, 0f32)?;
     let row_bytes = w * d.sample.size();
@@ -1382,5 +1423,56 @@ mod tests {
         assert!(pack(Vec::new(), &vec![b'*'; MAX_DESCRIPTOR_BYTES as usize + 1]).is_err());
         let short = pack(vec![1, 2, 3], RAIN.as_bytes()).unwrap();
         assert!(torn(&short).contains("fewer than the"), "{}", torn(&short));
+    }
+
+    /// A box whose northern rows end at 90° is read though adding up the steps from its own south
+    /// gives 90.00000000000001; a grid off the globe is still refused.
+    #[test]
+    fn a_box_up_to_the_pole_is_read() {
+        let ctl = |y: &str| {
+            format!(
+                "DSET ^p.bin\nOPTIONS little_endian\nUNDEF -9\nXDEF 4 LINEAR 10 0.1\nYDEF {y}\nZDEF 1 LEVELS 1\n\
+                 TDEF 1 LINEAR 00Z01Jan2026 1dy\nVARS 1\nv 0 99 cells\nENDVARS\n"
+            )
+        };
+        let d = Descriptor::parse(&ctl("1801 LINEAR -90 0.1")).unwrap();
+        let b = d.box_rows([10.0, -89.85, 10.1, 90.0]).unwrap();
+        let run = vec![0u8; (b.last - b.first + 1) as usize];
+        let r = read_box(&d, "p", &b, &run, 1 << 20).unwrap();
+        assert_eq!((r.width, r.height), (2, 1799));
+        assert!(Descriptor::parse(&ctl("1802 LINEAR -90 0.1")).unwrap().check_size(1 << 20).is_err());
+    }
+
+    /// A box is held to the most cells before its grid is made, counting the box's, not the whole
+    /// grid's; its octets are read where they lie, whatever the buffer.
+    #[test]
+    fn a_box_is_held_to_the_most_cells() {
+        let ctl = "DSET ^p.bin\nUNDEF 255\nXDEF 6 LINEAR 10.5 1\nYDEF 5 LINEAR 20.5 1\nZDEF 1 LEVELS 1\n\
+            TDEF 1 LINEAR 00Z01Jan2026 1dy\nVARS 1\nv 0 -1,40,1 cells\nENDVARS\n";
+        let d = Descriptor::parse(ctl).unwrap();
+        let b = d.box_rows([12.0, 21.0, 14.0, 24.0]).unwrap();
+        let run: Vec<u8> = (b.first..=b.last).map(|i| i as u8).collect();
+        assert_eq!(read_box(&d, "p", &b, &run, 6).unwrap().bands[0].data, [20.0, 21.0, 14.0, 15.0, 8.0, 9.0]);
+        assert!(read_box(&d, "p", &b, &run, 5).unwrap_err().to_string().contains("more than the 5"));
+        let mut cells = BoxCells { run: &run, row: 6, from: 2, width: 2, at: 0 };
+        let (mut three, mut rest) = ([0u8; 3], Vec::new());
+        cells.read_exact(&mut three).unwrap();
+        cells.read_to_end(&mut rest).unwrap();
+        assert_eq!((three, rest.as_slice()), ([8, 9, 14], [15, 20, 21].as_slice()));
+    }
+
+    /// The marker of a sequential record is where a box's plan puts it, and one that doesn't give the
+    /// grid's length is refused.
+    #[test]
+    fn a_box_of_a_sequential_file_checks_its_marker() {
+        let ctl = "DSET ^p.bin\nOPTIONS sequential big_endian zrev\nFILEHEADER 3\nUNDEF -9\nXDEF 2 LINEAR 10 1\n\
+            YDEF 2 LINEAR 20 1\nZDEF 2 LEVELS 1000 500\nTDEF 1 LINEAR 00Z01Jan2026 1dy\nVARS 1\nv 2 99 cells\nENDVARS\n";
+        let d = Descriptor::parse(ctl).unwrap();
+        // The second level: past the header and the first record (16 octets and its two markers).
+        let b = d.box_rows([9.6, 19.6, 10.4, 20.4]).unwrap();
+        assert_eq!((b.marker, b.first, b.last), (Some(27), 31, 38));
+        d.check_marker(&16u32.to_be_bytes()).unwrap();
+        assert!(d.check_marker(&12u32.to_be_bytes()).unwrap_err().to_string().contains("marker gives 12 bytes, not the grid's 16"));
+        assert!(d.check_marker(&[0, 0]).is_err());
     }
 }

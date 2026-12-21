@@ -808,3 +808,135 @@ fn a_box_of_a_grads_grid_past_360_degrees_is_placed_where_asked() {
     let r = s.run("layer.addUrl", &json!({"url": format!("{base}/w/W.ctl"), "bbox": [5, 0, 10, 1]})).unwrap();
     assert_eq!(box_cells(&s, &r), (vec![4.0, 5.0], [4.5, 0.0, 12.5, 1.0]));
 }
+
+/// [`boxed`]'s grid as a sequential file of one time: its record between two markers, the leading
+/// one giving `marker` bytes.
+fn boxed_sequential(marker: u32) -> (Vec<u8>, Vec<u8>) {
+    let (ctl, data) = boxed(false);
+    let ctl = String::from_utf8(ctl).unwrap().replace("UNDEF", "OPTIONS sequential\nUNDEF").replace("TDEF 2", "TDEF 1");
+    let record = data[..120].iter().copied();
+    (ctl.into_bytes(), marker.to_le_bytes().into_iter().chain(record).chain(120u32.to_le_bytes()).collect())
+}
+
+/// A box of a sequential file's grid checks its record's leading marker, by its own range or in the
+/// file downloaded whole, before the rows are read as the grid's (#3888).
+#[test]
+fn a_box_of_a_sequential_grads_address_checks_its_marker() {
+    for ranges in [true, false] {
+        for marker in [120, 116] {
+            let (ctl, data) = boxed_sequential(marker);
+            let files = vec![("/b/G.ctl".into(), ctl), ("/b/G.bin".into(), data)];
+            let (base, asked) = if ranges {
+                serve_ranged_files(files)
+            } else {
+                let (base, _) = serve_files(files);
+                (base, Default::default())
+            };
+            let mut s = Session::new(Project::default());
+            let r = s.run("layer.addUrl", &json!({"url": format!("{base}/b/G.ctl"), "bbox": [12.2, 21.5, 14.0, 23.0]}));
+            let mut want = vec![("/b/G.ctl".to_string(), String::new()), ("/b/G.bin".to_string(), "0-3".to_string())];
+            if marker == 120 {
+                assert_eq!(box_cells(&s, &r.unwrap()), (vec![22.0, 23.0, 12.0, 13.0], [12.0, 21.0, 14.0, 23.0]));
+                want.push(("/b/G.bin".to_string(), "28-75".to_string()));
+            } else {
+                let e = r.unwrap_err();
+                assert!(e.contains("marker gives 116 bytes, not the grid's 120"), "{e}");
+                assert!(s.map().layers.is_empty());
+            }
+            if ranges {
+                assert_eq!(*asked.lock().unwrap(), want);
+            }
+        }
+    }
+}
+
+/// A box of a GrADS grid refuses the keys of other kinds of file, a GRIB byte range too, before
+/// anything is fetched, however it is asked for.
+#[test]
+fn a_box_of_a_grads_address_refuses_what_it_does_not_read() {
+    let (ctl, data) = boxed(false);
+    let (base, asked) = serve_ranged_files(vec![("/b/G.ctl".into(), ctl), ("/b/G.bin".into(), data)]);
+    let mut s = Session::new(Project::default());
+    let values = [
+        ("bytes", json!([0, 99])),
+        ("format", json!("image/tiff")),
+        ("pdfLayers", json!(["a"])),
+        ("fields", json!(["a"])),
+        ("columns", json!(["a"])),
+        ("coverageCrs", json!("EPSG:4326")),
+    ];
+    for (key, value) in values {
+        let mut p = json!({"url": format!("{base}/b/G.ctl"), "bbox": [12.2, 21.5, 14.0, 23.0]});
+        p[key] = value;
+        let refused = format!("a GrADS grid (\"bbox\" with a .ctl address) don't read {key}: leave it out");
+        let e = s.run("layer.addUrl", &p).unwrap_err();
+        // A Parquet file's keys are refused for any other address by the command itself.
+        let parquet = ["fields", "columns"].contains(&key) && e.contains(&format!("\"{key}\"")) && e.contains("Parquet");
+        assert!(parquet || e.contains(&refused), "{key}: {e}");
+        let e = crate::cmd::layer::window_asked(&s, &p).err().unwrap();
+        assert!(e.contains(&refused), "{key}: {e}");
+    }
+    assert!(asked.lock().unwrap().is_empty());
+}
+
+/// Read with callbacks, as in the browser, a box is the same grid with the same notes as read by
+/// waiting, by range and from the whole file; the grid is made on a later turn of the page, and a
+/// Cancel before that turn stops it.
+#[test]
+fn a_box_of_a_grads_address_is_read_with_callbacks() {
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering::Relaxed},
+    };
+    let turns: Arc<Mutex<std::collections::VecDeque<crate::cooperative::Resume>>> = Arc::default();
+    let put = turns.clone();
+    let _scheduler = crate::cooperative::scoped(move |resume| put.lock().unwrap().push_back(resume));
+    let read = |url: &str, cancel: bool| {
+        let s = Session::new(Project::default());
+        let w = crate::cmd::layer::window_asked(&s, &json!({"url": url, "bbox": [12.2, 21.5, 14.0, 23.0]})).unwrap();
+        let ceiling = crate::render::rustgis_tiles::cog::window_ceiling(w.address());
+        let (stop, (tx, rx)) = (Arc::new(AtomicBool::new(false)), std::sync::mpsc::channel());
+        crate::cmd::layer::read_cog_window_async(w, ceiling, stop.clone(), Box::new(move |r| tx.send(r).unwrap_or_default()));
+        let mut ran = 0;
+        for _ in 0..6000 {
+            if let Ok(r) = rx.try_recv() {
+                return (r, ran);
+            }
+            let next = turns.lock().unwrap().pop_front();
+            if let Some(turn) = next {
+                stop.store(cancel, Relaxed);
+                ran += 1;
+                turn(Ok(()));
+            } else if let Ok(r) = rx.recv_timeout(std::time::Duration::from_millis(5)) {
+                // test-wait: the test server answers on its own thread; its answer schedules a turn
+                return (r, ran);
+            }
+        }
+        panic!("the box never came");
+    };
+    let texts_since = |s: &Session, mark: u64| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+    let waited = |url: &str| {
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let r = s.run("layer.addUrl", &json!({"url": url, "bbox": [12.2, 21.5, 14.0, 23.0]})).unwrap();
+        (box_cells(&s, &r), texts_since(&s, mark))
+    };
+    for (ranges, sequential) in [(true, false), (true, true), (false, false), (false, true)] {
+        let (ctl, data) = if sequential { boxed_sequential(120) } else { boxed(false) };
+        let files = vec![("/b/G.ctl".into(), ctl), ("/b/G.bin".into(), data)];
+        let base = if ranges { serve_ranged_files(files).0 } else { serve_files(files).0 };
+        let url = format!("{base}/b/G.ctl");
+        let (window, ran) = read(&url, false);
+        assert_eq!(ran, 1);
+        let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
+        let r = crate::cmd::layer::add_window(&mut s, &json!({}), window.unwrap()).unwrap();
+        assert_eq!((box_cells(&s, &r), texts_since(&s, mark)), waited(&url));
+        let stopped = read(&url, true).0.err().unwrap();
+        assert!(stopped.contains(crate::render::rustgis_tiles::cog::STOPPED), "{stopped}");
+    }
+    let (ctl, data) = boxed_sequential(116);
+    let (base, _) = serve_ranged_files(vec![("/b/G.ctl".into(), ctl), ("/b/G.bin".into(), data)]);
+    let e = read(&format!("{base}/b/G.ctl"), false).0.err().unwrap();
+    assert!(e.contains("marker gives 116 bytes, not the grid's 120"), "{e}");
+}
