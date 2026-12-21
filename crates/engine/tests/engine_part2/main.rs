@@ -205,7 +205,8 @@ fn exporting_features_refuses_to_replace_an_existing_geopackage() {
 }
 
 /// `geoparquet` writes GeoParquet 2.0, which reads back as the layer, without the bbox column
-/// unless `covering` keeps it; both are refused for another format, and a version not written.
+/// unless `covering` keeps it; a layer without geometry says they don't apply; both are refused
+/// for another format, and a version not written.
 #[test]
 fn a_layer_exports_as_geoparquet_2() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-geoparquet2-{}", std::process::id()));
@@ -227,6 +228,21 @@ fn a_layer_exports_as_geoparquet_2() {
         let back = rustgis_engine::data::source::parquet::ParquetSource::open_path(&path, name).unwrap();
         assert_eq!(back.info().count, Some(count as u64), "{name}");
         assert!(back.info().notes.is_empty(), "{name}: {:?}", back.info().notes);
+    }
+    // A layer without geometry is written as plain Parquet, which says the options don't apply.
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    let mut table = Dataset::new("no places", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+    table.push(None, vec![rustgis_data::Value::Int(1)]);
+    rustgis_engine::cmd::layer::add_dataset(&mut s, table);
+    for (name, version, expected) in [("table2.parquet", Some("2.0"), 1), ("table.parquet", None, 0)] {
+        let mut p = json!({"layer": "no places", "path": dir.join(name)});
+        if let Some(v) = version {
+            p["geoparquet"] = json!(v);
+        }
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &p).unwrap();
+        let said = s.notices_since(mark).iter().filter(|n| n.text.contains("written as plain Parquet")).count();
+        assert_eq!(said, expected, "{name}: {:?}", s.notices_since(mark));
     }
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");

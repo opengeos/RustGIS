@@ -1173,6 +1173,12 @@ pub(crate) fn write_layer(
     let mut said = rustgis_data::loss::Notes::new();
     said.extend(rustgis_data::io::left_out_note(path, &ext, left_out));
     said.extend(format_notes);
+    // A table without geometry is written as plain Parquet, which has no GeoParquet version.
+    if parquet && ds.geometry_type == rustgis_data::GeometryType::None && layout != ParquetLayout::default() {
+        said.push(Note::plain(format!(
+            "{path}: the layer has no geometry, so it was written as plain Parquet: geoparquet and covering don't apply"
+        )));
+    }
     if skipped > 0 {
         said.push(super::whole::unread_note(path, skipped));
     }
