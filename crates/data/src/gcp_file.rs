@@ -528,7 +528,7 @@ pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
                 .filter(|text| text.contains('['))
                 .or_else(|| crate::raster::wkt::to_wkt(out.crs))
                 .ok_or_else(|| format!("{} can't be written as WKT, which a points file holds", out.crs.label()))?;
-            let mut s = format!("#CRS: {wkt}\n{POINTS_HEADER}\n");
+            let mut s = format!("#CRS: {}\n{POINTS_HEADER}\n", one_line(&wkt));
             for (i, p) in out.points.iter().enumerate() {
                 let (dx, dy) = out.residuals.get(i).copied().flatten().unwrap_or((0.0, 0.0));
                 s.push_str(&format!("{},{},{},{},{},{},{},{}\n", p.x, p.y, p.col, -p.row, u8::from(p.on), dx, dy, dx.hypot(dy)));
@@ -538,7 +538,7 @@ pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
         Format::Csv => {
             // A system built from a definition is written as the definition it was read from (its units, axes and datum
             // are in it; a PROJ string for one that has no other); an ordinary one as its code.
-            let system = out.crs.definition_or_code();
+            let system = one_line(&out.crs.definition_or_code());
             let mut s = format!("#CRS: {system}\nsourceX,sourceY,mapX,mapY,enable\n");
             for p in out.points {
                 s.push_str(&format!("{},{},{},{},{}\n", p.col, p.row, p.x, p.y, u8::from(p.on)));
@@ -547,6 +547,12 @@ pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
         }
         Format::Iiif => write_iiif(out),
     }
+}
+
+/// A definition on one line, as `#CRS:` holds it: the lines of a pasted WKT joined by a space (whitespace between its
+/// tokens has no meaning).
+fn one_line(definition: &str) -> String {
+    definition.lines().map(str::trim).filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" ")
 }
 
 /// What a format that holds no transformation says of the one chosen: the points are written, it is not.
@@ -1090,6 +1096,23 @@ mod tests {
         let utm = Crs::parse("+proj=utm +zone=33 +datum=WGS84").unwrap();
         let (text, _) = write(Format::Points, &Out { transformation: None, ..out(&pts, utm, None) }).unwrap();
         assert!(text.lines().next().unwrap().contains('['), "{}", text.lines().next().unwrap());
+    }
+
+    #[test]
+    fn a_definition_with_line_breaks_is_written_on_one_line() {
+        // A WKT pasted from a file that breaks its lines: the `#CRS:` line holds it whole and the file reads back.
+        let broken = crate::raster::wkt::tests::BOUND_BY_A_GRID.replace(",", ",\n  ");
+        let grid = Crs::parse(&broken).unwrap();
+        let pts = [pt(1.0, 2.0, 500_000.0, 5_000_000.0, true)];
+        for format in [Format::Csv, Format::Points] {
+            let (text, _) = write(format, &Out { transformation: None, ..out(&pts, grid, None) }).unwrap();
+            let first = text.lines().next().unwrap();
+            assert!(first.starts_with("#CRS: ") && first.contains("TARGETCRS") && !first.contains('\n'), "{format:?}: {first}");
+            let l = read(&text, Some(format)).unwrap();
+            assert_eq!(l.points.len(), 1, "{format:?}");
+            assert!(l.crs.is_some_and(|c| c.epsg() == 0), "{format:?}");
+            assert!(l.notes.iter().all(|n| !n.text.contains("skipped")), "{format:?}: {:?}", l.notes);
+        }
     }
 
     #[test]

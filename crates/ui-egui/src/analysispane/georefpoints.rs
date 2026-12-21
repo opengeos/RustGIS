@@ -55,16 +55,21 @@ const MAX_LOADS: usize = 8;
 /// Load Points…: the picker of the shell (the desktop's answers a path, the browser's and the phone's the bytes), else
 /// the system's dialog. The request carries an id, and its answer is put in the table it was opened for.
 pub(super) fn load(app: &mut RustGisApp) {
-    let id = begin(app);
-    if let Some(open) = &app.services.open_async {
-        open(&format!("georefPoints:{id}"));
+    if app.services.open_async.is_some() {
+        let id = begin(app);
+        if let Some(open) = &app.services.open_async {
+            open(&format!("georefPoints:{id}"));
+        }
         return;
     }
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(path) = crate::dialogs::pick_open(crate::GCP_FILE_EXTENSIONS, tl!("Control points")) {
-        open_path(app, &id.to_string(), &path);
-    } else {
-        cancelled(app, &id.to_string());
+    {
+        let id = begin(app);
+        if let Some(path) = crate::dialogs::pick_open(crate::GCP_FILE_EXTENSIONS, tl!("Control points")) {
+            open_path(app, &id.to_string(), &path);
+        } else {
+            cancelled(app, &id.to_string());
+        }
     }
 }
 
