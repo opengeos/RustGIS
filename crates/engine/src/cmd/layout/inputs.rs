@@ -361,7 +361,12 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
             );
             let lists = [legend_layer_order(input, l, *frame, p)?, legend_column_breaks(input, l, *frame, p)?];
             let classed = classes.0.is_some() || classes.1.is_some() || classes.2.is_some();
-            if names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classed {
+            let others =
+                names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classes.0.is_some() || classes.1.is_some();
+            if !others && classes.2.as_ref().is_some_and(Vec::is_empty) {
+                // Headings taken off name no layer: no map to read, so one deleted since doesn't block it.
+                inputs.state = json!({"headings": []});
+            } else if others || classed {
                 legend_inputs(&mut inputs, frame_map(input, l, *frame)?, names, lists, labels, classes);
             }
         }

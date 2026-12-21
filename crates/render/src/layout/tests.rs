@@ -55,12 +55,12 @@ fn measured<T>(rows: &[LegendRow], (scale, size): (f64, f32), with: impl FnOnce(
 
 /// [`flow`] of `rows` measured at `at` ([`measured`]).
 fn flow_at(rows: &[LegendRow], columns: usize, limit: f32, at: (f64, f32)) -> (Vec<usize>, bool) {
-    measured(rows, at, |m| flow(m, columns, limit))
+    measured(rows, at, |m| flow(m, columns, limit, limit))
 }
 
 /// [`balanced`] of `rows` measured at `at` ([`measured`]).
 fn balanced_at(rows: &[LegendRow], columns: usize, at: (f64, f32)) -> (Vec<usize>, f32) {
-    measured(rows, at, |m| balanced(m, columns))
+    measured(rows, at, |m| balanced(m, columns, f32::INFINITY))
 }
 
 /// [`widest`] of `rows` measured at `at` ([`measured`]).

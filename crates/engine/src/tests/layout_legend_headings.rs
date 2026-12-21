@@ -163,29 +163,44 @@ fn a_name_gone_stale_is_kept_and_does_not_block_taking_a_heading_off() {
     assert!(err.to_string().contains("no layer 'Lemuria'"), "{err}");
 }
 
-/// Renamed onto a name another heading names, a layer stays under the first heading only, which is
-/// said; renamed while another layer keeps its old name, its place is copied, unless the headings
-/// would pass their limit of names, which is said.
+/// The notices since `mark` that speak of a rename.
+fn renames_said(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().filter(|n| n.text.contains("renamed")).map(|n| n.text.clone()).collect()
+}
+
+/// Renamed onto a name another layer bears, a layer's places under headings are dropped, as its
+/// class labels are, and said; a heading left naming nothing is taken off, and said, so taking
+/// another heading off still works. Renamed while another layer keeps its old name, its place is
+/// copied, unless the headings would pass their limit of names, which is said.
 #[test]
-fn a_renamed_layer_meeting_another_heading_or_the_limit_is_said() {
+fn a_renamed_layer_meeting_another_layer_or_the_limit_is_said() {
     let (mut s, legend) = laid_out();
-    let given = json!([{"text": "Water", "layers": ["Rivers"]}, {"text": "Towns", "layers": ["Cities"]}]);
+    let given = json!([
+        {"text": "Water", "layers": ["Rivers"]},
+        {"text": "Towns", "layers": ["Cities"]},
+        {"text": "Land", "layers": ["Countries"]}
+    ]);
     s.run("layout.update", &json!({"element": legend, "headings": given})).unwrap();
     let cities = s.map().layer_by_name("Cities").unwrap().id;
     let mark = s.notice_mark();
     s.run("layer.rename", &json!({"layer": cities, "name": "Rivers"})).unwrap();
-    assert_eq!(headings(&s, legend), json!([{"text": "Water", "layers": ["Rivers"]}, {"text": "Towns"}]));
-    let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("renamed")).collect();
+    assert_eq!(headings(&s, legend), json!([{"text": "Water", "layers": ["Rivers"]}, {"text": "Land", "layers": ["Countries"]}]));
     assert_eq!(
-        notices,
+        renames_said(&s, mark),
         [
-            "'Cities', renamed 'Rivers', was named by two headings in 1 legend(s) and stays under the first only: a legend puts a layer or class under one heading"
+            "'Cities', renamed 'Rivers', lost its place under its heading in 1 legend(s): another layer is called 'Rivers' or a heading names it already, and a legend's headings name layers by name",
+            "'Cities', renamed 'Rivers', left 1 legend heading(s) naming nothing, so they were taken off"
         ]
     );
+    let lossy = |n: &crate::Notice| !n.text.contains("renamed") || n.loss() == Some(rustgis_data::loss::LossCode::DroppedLegendSetting);
+    assert!(s.notices_since(mark).iter().all(lossy), "{:?}", s.notices_since(mark));
+    // The Format pane's Remove sends the rest: it goes through.
+    s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Water", "layers": ["Rivers"]}]})).unwrap();
     // Two layers called Rivers now: renaming one copies the other's place beside it.
     s.run("layer.rename", &json!({"layer": cities, "name": "Streams"})).unwrap();
     assert_eq!(headings(&s, legend)[0], json!({"text": "Water", "layers": ["Rivers", "Streams"]}));
     s.run("layer.rename", &json!({"layer": cities, "name": "Rivers"})).unwrap();
+    assert_eq!(headings(&s, legend)[0], json!({"text": "Water", "layers": ["Rivers"]}));
     // At the limit, no copy, and that is said.
     let mut names: Vec<String> = (1..rustgis_map::layout::MAX_LEGEND_LABELS).map(|i| format!("x{i}")).collect();
     names.insert(0, "Rivers".into());
@@ -194,13 +209,92 @@ fn a_renamed_layer_meeting_another_heading_or_the_limit_is_said() {
     let mark = s.notice_mark();
     s.run("layer.rename", &json!({"layer": cities, "name": "Streams"})).unwrap();
     assert_eq!(headings(&s, legend)[0]["layers"], json!(names));
-    let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("renamed")).collect();
     assert_eq!(
-        notices,
+        renames_said(&s, mark),
         [
             "'Rivers', renamed 'Streams', did not get its place under a heading in 1 legend(s): the legend's headings would pass their limit of 1000 layers and classes"
         ]
     );
+}
+
+/// A heading's classes of a layer under two spellings of its name all follow a rename; onto a name
+/// a heading names already, they are dropped and said; a removed layer's heading naming nothing
+/// else goes, and that is said.
+#[test]
+fn a_renamed_layers_classes_follow_under_every_spelling_or_are_said() {
+    let (mut s, legend) = laid_out();
+    let mut both = over("Old World", &[]);
+    both.classes.insert("Countries".into(), vec!["Asia".into()]);
+    both.classes.insert("countries".into(), vec!["Europe".into(), "Asia".into()]);
+    set_headings(&mut s, legend, vec![both.clone(), over("Water", &["Rivers"])]);
+    let countries = s.map().layer_by_name("Countries").unwrap().id;
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": countries, "name": "Lands"})).unwrap();
+    assert_eq!(headings(&s, legend)[0], json!({"text": "Old World", "classes": {"Lands": ["Asia", "Europe"]}}));
+    assert!(renames_said(&s, mark).is_empty(), "{:?}", s.notices_since(mark));
+    // A heading names the new name already (a layer gone from the map): the classes are dropped.
+    set_headings(&mut s, legend, vec![both, over("Water", &["Rivers"]), over("Elsewhere", &["Realms"])]);
+    s.run("layer.rename", &json!({"layer": countries, "name": "Countries"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer": countries, "name": "Realms"})).unwrap();
+    assert_eq!(headings(&s, legend), json!([{"text": "Water", "layers": ["Rivers"]}, {"text": "Elsewhere", "layers": ["Realms"]}]));
+    assert_eq!(
+        renames_said(&s, mark),
+        [
+            "'Countries', renamed 'Realms', lost its place under its heading in 1 legend(s): another layer is called 'Realms' or a heading names it already, and a legend's headings name layers by name",
+            "'Countries', renamed 'Realms', left 1 legend heading(s) naming nothing, so they were taken off"
+        ]
+    );
+    // Removed, a layer's heading that named nothing else goes, and that is said.
+    let rivers = s.map().layer_by_name("Rivers").unwrap().id;
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer": rivers})).unwrap();
+    assert_eq!(headings(&s, legend), json!([{"text": "Elsewhere", "layers": ["Realms"]}]));
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("heading")).collect();
+    assert_eq!(said, ["'Rivers', removed, left 1 legend heading(s) naming nothing, so they were taken off"]);
+}
+
+/// Headings taken off name no layer: with the legend's map gone, the command's inputs and the
+/// command itself still go through.
+#[test]
+fn headings_are_taken_off_a_legend_whose_map_is_gone() {
+    let (mut s, legend) = laid_out();
+    s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Water", "layers": ["Rivers"]}]})).unwrap();
+    for e in &mut s.project.layouts[0].elements {
+        if let rustgis_map::layout::ElementKind::MapFrame { map, .. } = &mut e.kind {
+            *map = "Gone".into();
+        }
+    }
+    let p = json!({"element": legend, "headings": []});
+    let spec = crate::cmd::all().into_iter().find(|c| c.id == "layout.update").unwrap();
+    let inputs = spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
+    assert_eq!(inputs.state["selectors"]["headings"], json!([]));
+    assert!(inputs.layers.is_empty(), "{:?}", inputs.layers);
+    s.run("layout.update", &p).unwrap();
+    assert_eq!(headings(&s, legend), Value::Null);
+}
+
+/// A legend with headings says what they name that it doesn't show on any change, a move too;
+/// one without says nothing of headings.
+#[test]
+fn a_legend_with_headings_says_what_they_cannot_show_on_any_change() {
+    let (mut s, legend) = laid_out();
+    s.run("layout.update", &json!({"element": legend, "exclude": ["Rivers"]})).unwrap();
+    s.notices.clear();
+    s.run("layout.update", &json!({"element": legend, "x": 12})).unwrap();
+    assert!(said(&s).is_empty(), "{:?}", s.notices);
+    s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Water", "layers": ["Rivers"]}]})).unwrap();
+    for change in [json!({"x": 20}), json!({"name": "Key"}), json!({"color": "#336699"})] {
+        s.notices.clear();
+        let mut p = change.clone();
+        p["element"] = json!(legend);
+        s.run("layout.update", &p).unwrap();
+        assert_eq!(
+            said(&s),
+            ["the legend's headings name what it doesn't show under them, so they leave it out: \"Water\": layer 'Rivers'"],
+            "{change}"
+        );
+    }
 }
 
 /// The layers the headings name are inputs of the command that gives them: what an approval binds.

@@ -1345,6 +1345,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let excluding =
         matches!(&e.kind, ElementKind::Legend { .. }) && (p.get("exclude").is_some_and(|v| !v.is_null()) || b(p, "allClasses").is_some());
     let fit = tells_legend_fit(&e.kind, p);
+    // A legend with headings says on any change what they name that it doesn't show (#5196).
+    let headed = matches!(&e.kind, ElementKind::Legend { headings, .. } if !headings.is_empty());
     // `null` included: it gives a text size or the header back.
     let tells_table_fit = TABLE_FIT_KEYS.iter().any(|k| p.get(*k).is_some());
     let grid_keys = [GRID_OPTION_KEYS, &["index"]].concat();
@@ -1371,6 +1373,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     if fit {
         say_legend_fit(s, li, id);
+    } else if headed {
+        say_legend_headings(s, li, id);
     }
     if excluding {
         say_raster_keys(s, li, id);

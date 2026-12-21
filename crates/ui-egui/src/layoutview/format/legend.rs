@@ -119,10 +119,12 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     ui.end_row();
     let input_label = ui.label(tl!("One row"));
     let mut one = *one_row;
+    // Headings (#5196) lay the legend's blocks in its columns, so the command refuses one row beside them.
     if ui
-        .checkbox(&mut one, "")
+        .add_enabled(headings.is_empty(), egui::Checkbox::new(&mut one, ""))
         .labelled_by(input_label.id)
         .on_hover_text(tl!("Every entry side by side in one row, the layers' names over their classes"))
+        .on_disabled_hover_text(tl!("Take the legend's headings off first: they lay out its columns"))
         .changed()
     {
         update(app, one_row_change((*columns, *fit), broken, one));
@@ -463,7 +465,7 @@ pub(super) fn legend_layers(
     // The layers a legend lists: a checkbox for each vector layer of its frame's map, each raster
     // drawn by classes (#1679) and each WMS or WMTS layer with a legend, ticked when listed. Names
     // gone from the map drop out of the list as it's written back.
-    if let ElementKind::Legend { frame, exclude, layer_order, column_breaks, one_row, columns, fit, .. } = &e.kind {
+    if let ElementKind::Legend { frame, exclude, layer_order, column_breaks, one_row, columns, fit, headings, .. } = &e.kind {
         let frame_map = layout.element(*frame).and_then(|f| match &f.kind {
             ElementKind::MapFrame { map, .. } => Some(map),
             _ => None,
@@ -519,7 +521,12 @@ pub(super) fn legend_layers(
                             on,
                             name: crate::i18n::fmt("{name} starts a column", &[("name", n.as_str())]),
                             hover: tl!("Starts a column"),
-                            disabled: break_mark(!left_out(n), first == Some(i), on, breaks_kept.len(), *one_row),
+                            // Headings (#5196) lay out the columns: the command refuses breaks beside them.
+                            disabled: if headings.is_empty() || on {
+                                break_mark(!left_out(n), first == Some(i), on, breaks_kept.len(), *one_row)
+                            } else {
+                                Some(tl!("Take the legend's headings off first: they lay out its columns").into())
+                            },
                         };
                         Row {
                             name: n.clone(),

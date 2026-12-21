@@ -125,11 +125,9 @@ pub(in crate::cmd::layout) fn say_raster_keys(s: &mut Session, li: usize, id: u3
 /// and, in columns, at a text size of its own or under a fit, which can stop fitting, when its box
 /// or what it lists changes. A move changes neither.
 pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) -> bool {
-    let ElementKind::Legend { columns, column_breaks, one_row, text_size, fit, headings, .. } = kind else { return false };
+    let ElementKind::Legend { columns, column_breaks, one_row, text_size, fit, .. } = kind else { return false };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    // A legend with headings says again what they name that it doesn't show (#5196).
-    let watched = !headings.is_empty()
-        || *columns > 1
+    let watched = *columns > 1
         || *one_row
         || !column_breaks.is_empty()
         || *text_size != rustgis_map::layout::LEGEND_TEXT_PT
@@ -170,6 +168,17 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
 /// ([`crate::render::layout::legend_fitted_mm`]), in the room its wrapped title leaves, so it says
 /// nothing when the page draws it whole and what it tried when it can't.
 pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32) {
+    say_legend(s, li, id, true);
+}
+
+/// What a legend's headings name that it doesn't show under them (#5196), alone: said whenever a
+/// legend with headings is changed, which [`tells_legend_fit`] needn't cover.
+pub(in crate::cmd::layout) fn say_legend_headings(s: &mut Session, li: usize, id: u32) {
+    say_legend(s, li, id, false);
+}
+
+/// [`say_legend_fit`], or with `whole` false its headings' notice alone.
+fn say_legend(s: &mut Session, li: usize, id: u32, whole: bool) {
     let Some(l) = s.project.layouts.get(li) else { return };
     let Some(e) = l.element(id) else { return };
     let ElementKind::Legend {
@@ -237,7 +246,9 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     let found = shown
         .and_then(|(name, center, scale)| Some((s.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
     let Some((map, center, scale)) = found else {
-        s.warn("the legend's frame shows no map of this project, so the legend lists nothing");
+        if whole {
+            s.warn("the legend's frame shows no map of this project, so the legend lists nothing");
+        }
         return;
     };
     let at = crate::render::layout::frame_render_scale(map, center, scale);
@@ -282,6 +293,9 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
             said.push_str(&format!("; and {more} more"));
         }
         s.warn(format!("the legend's headings name what it doesn't show under them, so they leave it out: {said}"));
+    }
+    if !whole {
+        return;
     }
     let Some((drawn, verdict)) = measured else {
         s.warn("a layer's source couldn't be read through, so the legend's fit in its box wasn't checked; exporting says why");

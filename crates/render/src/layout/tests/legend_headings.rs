@@ -138,9 +138,90 @@ fn a_block_stays_whole_in_a_column_unless_taller_than_one() {
     let sizes = RowSizes::of(&rows, &sides, 1.0, o.look());
     let m = Measured::new(&rows, &sides, &sizes);
     // # A, pts, c0 | # B, pts, c1, c2, c3: not # B at the foot of the first column.
-    assert_eq!(balanced(m, 2).0, [0, 3]);
+    assert_eq!(balanced(m, 2, f32::INFINITY).0, [0, 3]);
     // In columns too short for block B, it flows on: its heading stays with its layer's name and
     // first class.
-    let (starts, fits) = flow(m, 3, LEGEND_ROW * 3.5);
+    let (starts, fits) = flow(m, 3, LEGEND_ROW * 3.5, LEGEND_ROW * 3.5);
     assert_eq!((starts, fits), (vec![0, 3, 6], true));
+}
+
+/// The rows of `map`'s legend under `headings` with `o`, measured at their size.
+fn measured_rows<'a>(map: &'a Map, o: &LegendOptions<'a>, headings: &'a [LegendHeading]) -> (Vec<LegendRow<'a>>, Vec<f32>, RowSizes) {
+    let (rows, ..) = legend_rows_headed(map, None, o, headings);
+    let sides = symbol_sides(&rows, 1e6);
+    let sizes = RowSizes::of(&rows, &sides, 1.0, o.look());
+    (rows, sides, sizes)
+}
+
+/// Balanced in two columns of a box 200 points high, a block that fits in one stays whole: the
+/// height tried to balance them isn't what a column holds.
+#[test]
+fn a_block_that_fits_the_room_stays_whole_when_balanced() {
+    let map = rows_map(6);
+    let o = LegendOptions { hide_other: true, ..opts(true) };
+    let headings = [heading("H", &[], ("pts", &["c0", "c1", "c2", "c3"]))];
+    let (rows, sides, sizes) = measured_rows(&map, &o, &headings);
+    assert_eq!(rows.len(), 6);
+    let m = Measured::new(&rows, &sides, &sizes);
+    assert!(m.heights.iter().sum::<f32>() < 200.0, "{:?}", m.heights);
+    let (starts, tallest) = balanced(m, 2, 200.0);
+    assert_eq!((starts, drawn_starts(m, 2, tallest, 200.0)), (vec![0], vec![0]));
+    // Taller than the room, it flows on, its heading with the layer's name and first class.
+    assert_eq!(drawn_starts(m, 2, balanced(m, 2, 50.0).1, 50.0), [0, 3]);
+}
+
+/// A heading naming a layer and every class of it shows the layer: nothing is said.
+#[test]
+fn a_heading_naming_a_layer_and_all_its_classes_says_nothing() {
+    let map = rows_map(6);
+    let o = LegendOptions { hide_other: true, ..opts(true) };
+    let headings = [heading("All", &["pts"], ("pts", &["c0", "c1", "c2", "c3"]))];
+    let (rows, unshown) = rows_of(&map, &o, &headings);
+    assert_eq!((rows, unshown), (["# All", "head pts", "c0", "c1", "c2", "c3"].map(String::from).to_vec(), Vec::<String>::new()));
+}
+
+/// Nested sizes make one row: a heading naming one of their labels takes the row, and says nothing.
+#[test]
+fn a_heading_naming_nested_sizes_takes_their_row() {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, Value};
+    let mut map = Map::new("m");
+    let mut d = Dataset::new("towns", GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+    for n in [1.0, 9.0] {
+        d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![Value::Float(n)]);
+    }
+    let id = map.add_dataset(d);
+    let base = rustgis_map::Symbol { size: 6.0, ..rustgis_map::Symbol::default_for(GeometryType::Point, 0) };
+    let l = map.layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Proportional { field: "n".into(), base, min_size: 10.0, max_size: 60.0, min: 1.0, max: 9.0 };
+    let sized: Vec<String> = l.with_size_legend(l.renderer.legend()).into_iter().filter(|e| e.sized).map(|e| e.label).collect();
+    assert!(sized.len() > 1, "{sized:?}");
+    let headings = [heading("Sizes", &[], ("towns", &[sized[0].as_str()]))];
+    let nested = LegendOptions { sizes: rustgis_map::layout::LegendSizes::Nested, ..opts(true) };
+    let (rows, _, unshown) = legend_rows_headed(&map, None, &nested, &headings);
+    let heading_at = rows.iter().position(|r| matches!(r, LegendRow::Heading(_)));
+    let sizes_at = rows.iter().position(|r| matches!(r, LegendRow::Sizes(..)));
+    assert!(heading_at.is_some() && heading_at < sizes_at, "{heading_at:?} {sizes_at:?}");
+    assert!(unshown.is_empty(), "{unshown:?}");
+}
+
+/// A heading is drawn only with room for the first entry under it, a layer's name with its row.
+#[test]
+fn a_heading_without_room_for_its_first_entry_is_not_drawn() {
+    let map = rows_map(6);
+    let o = LegendOptions { hide_other: true, ..opts(true) };
+    let headings = [heading("H", &["pts"], ("", &[]))];
+    let (rows, sides, sizes) = measured_rows(&map, &o, &headings);
+    let heights = Measured::new(&rows, &sides, &sizes).heights.to_vec();
+    let h = |room: f32| {
+        LINES_DRAWN.set(Some(Vec::new()));
+        let mut pm = Pixmap::new(300, 300).unwrap();
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 300.0, room).unwrap();
+            legend_headed(c, r, &map, (("", ""), 1, LegendFit::Manual, &headings), None, o, INK, 1.0);
+        });
+        LINES_DRAWN.take().unwrap_or_default().into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+    };
+    let [heading, name, class] = [0, 1, 2].map(|i| heights[i]);
+    assert_eq!(h(heading + name + class * 0.5), Vec::<String>::new());
+    assert_eq!(h(heading + name + class), ["H", "pts", "c0"]);
 }

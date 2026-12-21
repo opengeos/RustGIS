@@ -3067,7 +3067,8 @@ fn legend_headings_save_only_when_set_and_load_into_range() {
         let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"].clone();
         (saved, repairs.elements_adjusted, repairs.elements_cut)
     };
-    let many: Vec<serde_json::Value> = (0..=MAX_LEGEND_HEADINGS).map(|i| json!({"text": format!("h{i}")})).collect();
+    let many: Vec<serde_json::Value> =
+        (0..=MAX_LEGEND_HEADINGS).map(|i| json!({"text": format!("h{i}"), "layers": [format!("l{i}")]})).collect();
     let names: Vec<String> = (0..=MAX_LEGEND_LABELS).map(|i| format!("l{i:05}")).collect();
     // (what the file holds, the headings kept, adjusted, cut: a cut element counts as adjusted too)
     let cases = [
@@ -3079,9 +3080,22 @@ fn legend_headings_save_only_when_set_and_load_into_range() {
             1,
             0,
         ),
-        (json!([{"text": "A", "extra": 1}]), json!([{"text": "A"}]), 1, 0),
-        (json!([{"text": "  "}, {"text": "B", "classes": {"b": []}}]), json!([{"text": "B"}]), 1, 1),
-        (json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS + 1)}]), json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS)}]), 1, 1),
+        (json!([{"text": "A", "layers": ["a"], "extra": 1}]), json!([{"text": "A", "layers": ["a"]}]), 1, 0),
+        (
+            json!([{"text": "  ", "layers": ["a"]}, {"text": "B", "layers": ["b"], "classes": {"b": []}}]),
+            json!([{"text": "B", "layers": ["b"]}]),
+            1,
+            1,
+        ),
+        (
+            json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS + 1), "layers": ["a"]}]),
+            json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS), "layers": ["a"]}]),
+            1,
+            1,
+        ),
+        // Blank once cut to its length, a text goes with its heading; so does a heading naming nothing.
+        (json!([{"text": format!("{}X", " ".repeat(MAX_LEGEND_HEADING_CHARS)), "layers": ["a"]}]), json!(null), 1, 1),
+        (json!([{"text": "N"}, {"text": "M", "layers": [], "classes": {"b": []}}]), json!(null), 1, 1),
         // Named twice, by one heading or two, a layer or class stays where it is named first.
         (
             json!([{"text": "A", "layers": ["a", "A"], "classes": {"b": ["x", "x"]}}, {"text": "B", "layers": ["a", "c"], "classes": {"B": ["x", "y"]}}]),
@@ -3098,8 +3112,15 @@ fn legend_headings_save_only_when_set_and_load_into_range() {
     assert_eq!((saved["headings"].as_array().unwrap().len(), cut), (MAX_LEGEND_HEADINGS, 1));
     let (saved, _, cut) = load(json!([{"text": "A", "layers": names}]), json!({}));
     assert_eq!((saved["headings"][0]["layers"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
-    let (saved, adjusted, _) = load(json!([{"text": "A"}]), json!({"one_row": true, "column_breaks": ["a"]}));
+    let (saved, adjusted, _) = load(json!([{"text": "A", "layers": ["a"]}]), json!({"one_row": true, "column_breaks": ["a"]}));
     assert_eq!((saved.get("one_row"), saved.get("column_breaks"), adjusted), (None, None, 1));
+    // Beside headings, one row goes before it could set the columns and the fit.
+    let row = json!({"one_row": true, "columns": 3, "fit": "adjustColumns"});
+    let (saved, adjusted, _) = load(json!([{"text": "A", "layers": ["a"]}]), row.clone());
+    assert_eq!((saved.get("one_row"), &saved["columns"], &saved["fit"], adjusted), (None, &json!(3), &json!("adjustColumns"), 1));
+    // Without headings, one row still sets them.
+    let (saved, ..) = load(json!(null), row);
+    assert_eq!((&saved["one_row"], saved.get("columns"), saved.get("fit")), (&json!(true), None, None));
 }
 
 /// A frame shaped by a layer's polygons (#3457) is saved by the layer's name, its filter and its

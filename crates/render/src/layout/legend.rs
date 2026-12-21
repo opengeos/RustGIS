@@ -648,10 +648,13 @@ impl<'m, 'a> Measured<'m, 'a> {
 /// starts at, and whether they all fit. A layer's name stays with the row under it; a row taller
 /// than `limit` has a column to itself, and the last column takes what is left. Rows with a
 /// [`LegendRow::Break`] among them are in the columns those open, whatever `columns` says; they
-/// fit when none of those is taller than `limit`.
-pub(super) fn flow(m: Measured, columns: usize, limit: f32) -> (Vec<usize>, bool) {
+/// fit when none of those is taller than `limit`. A heading's block stays whole when it is no
+/// taller than a column can hold, `capacity` points (#5196), which can be more than `limit`: the
+/// height [`balanced`] tries, or the room.
+pub(super) fn flow(m: Measured, columns: usize, limit: f32, capacity: f32) -> (Vec<usize>, bool) {
     // A thousandth of a row's slack, as the rows have when drawn.
-    let limit = limit + LEGEND_ROW * m.size * 1e-3;
+    let slack = LEGEND_ROW * m.size * 1e-3;
+    let (limit, capacity) = (limit + slack, capacity + slack);
     let rows = m.rows;
     if broken(rows) {
         // The one at the first row opens none: the first column starts there anyway.
@@ -664,7 +667,7 @@ pub(super) fn flow(m: Measured, columns: usize, limit: f32) -> (Vec<usize>, bool
     while i < rows.len() {
         let end = match rows[i] {
             LegendRow::Head(_) => (i + 2).min(rows.len()),
-            LegendRow::Heading(_) => block_part(m, i, limit),
+            LegendRow::Heading(_) => block_part(m, i, capacity),
             _ => i + 1,
         };
         let part: f32 = m.heights.get(i..end).unwrap_or_default().iter().copied().sum();
@@ -680,12 +683,12 @@ pub(super) fn flow(m: Measured, columns: usize, limit: f32) -> (Vec<usize>, bool
 }
 
 /// Where the rows `m` that go into a column together from the heading at `i` end (#5196): its whole
-/// block when that is no taller than `limit`; else the heading with the first entry under it (a
-/// layer's name with the row under that), the rest flowing on as rows do.
-fn block_part(m: Measured, i: usize, limit: f32) -> usize {
+/// block when that is no taller than a column holds, `capacity`; else the heading with the first
+/// entry under it (a layer's name with the row under that), the rest flowing on as rows do.
+fn block_part(m: Measured, i: usize, capacity: f32) -> usize {
     let rows = m.rows;
     let block_end = rows.iter().skip(i + 1).position(|row| matches!(row, LegendRow::Heading(_))).map_or(rows.len(), |k| i + 1 + k);
-    if m.heights.get(i..block_end).unwrap_or_default().iter().sum::<f32>() <= limit {
+    if m.heights.get(i..block_end).unwrap_or_default().iter().sum::<f32>() <= capacity {
         return block_end;
     }
     let first = if matches!(rows.get(i + 1), Some(LegendRow::Head(_))) { i + 3 } else { i + 2 };
@@ -698,19 +701,20 @@ fn broken(rows: &[LegendRow]) -> bool {
 }
 
 /// The rows `m` laid into at most `columns` columns as evenly as they go: where each starts
-/// ([`flow`]), and the height of the tallest, in points.
-pub(super) fn balanced(m: Measured, columns: usize) -> (Vec<usize>, f32) {
+/// ([`flow`]), and the height of the tallest, in points. A heading's block no taller than a column
+/// holds, `capacity` points (the room, or without one [`f32::INFINITY`]), stays whole (#5196).
+pub(super) fn balanced(m: Measured, columns: usize, capacity: f32) -> (Vec<usize>, f32) {
     let total: f32 = m.heights.iter().copied().sum();
     let (mut low, mut high) = (total / columns as f32, total);
     for _ in 0..24 {
         let middle = (low + high) / 2.0;
-        if flow(m, columns, middle).1 {
+        if flow(m, columns, middle, capacity).1 {
             high = middle;
         } else {
             low = middle;
         }
     }
-    let starts = flow(m, columns, high).0;
+    let starts = flow(m, columns, high, capacity).0;
     let tallest = m.parts(&starts).map(|part| part.heights.iter().copied().sum()).fold(0.0f32, f32::max);
     (starts, tallest)
 }
@@ -1203,7 +1207,7 @@ impl Trials<'_, '_> {
         let size = legend_size(pt);
         let sizes = self.take(size);
         let m = Measured::new(self.rows, self.sides, &sizes);
-        let tallest = balanced(m, columns).1;
+        let tallest = balanced(m, columns, self.room.1).1;
         let starts = drawn_starts(m, columns, tallest, self.room.1);
         let width = across(m, &starts);
         self.sizes.push(sizes);
@@ -1326,7 +1330,7 @@ fn largest_fitting(text_size: f64, mut try_at: impl FnMut(f64) -> (Fitted, bool)
 /// even as they go when that is no taller than `room_h` points, the `tallest` of those even columns
 /// ([`balanced`]); else each filled in turn to `room_h`, the last rows left out ([`flow`]).
 pub(super) fn drawn_starts(m: Measured, columns: usize, tallest: f32, room_h: f32) -> Vec<usize> {
-    flow(m, columns, tallest.min(room_h)).0
+    flow(m, columns, tallest.min(room_h), room_h).0
 }
 
 /// How wide the rows `m` are in the columns starting at `starts`, side by side with their gaps, in
@@ -1377,7 +1381,8 @@ pub(super) fn measure(m: Measured, columns: usize) -> (f32, f32) {
             n.push(columns);
         }
     });
-    let (starts, height) = balanced(m, columns);
+    // Measured without a box, a heading's block is never split.
+    let (starts, height) = balanced(m, columns, f32::INFINITY);
     (across(m, &starts), height)
 }
 
@@ -1577,6 +1582,8 @@ pub(super) fn legend_rows_headed<'a>(
         if !headings.is_empty() {
             // The labels the layer gives its class rows, in their order, before the legend's own.
             blocks.classes = entries.iter().filter(|e| !(nested && e.sized)).map(|e| e.label.clone()).collect();
+            // Nested, its sizes make one row: it goes under the heading that names one of them.
+            blocks.sizes = entries.iter().filter(|e| nested && e.sized).map(|e| e.label.clone()).collect();
         }
         if opts.names {
             // A one-symbol layer counts beside its name over its diagram's rows too; a classed
@@ -1661,6 +1668,8 @@ struct Blocks<'h> {
     item: usize,
     layer: String,
     classes: std::collections::VecDeque<String>,
+    /// The labels of the sizes the item's nested sizes row ([`LegendRow::Sizes`]) shows.
+    sizes: Vec<String>,
     /// What a row under each heading shows of what it names: the block, the layer's name in lower
     /// case, and the class.
     hits: std::collections::HashSet<(usize, String, Option<String>)>,
@@ -1673,6 +1682,7 @@ impl<'h> Blocks<'h> {
         self.item += 1;
         layer.clone_into(&mut self.layer);
         self.classes.clear();
+        self.sizes.clear();
     }
 
     /// Tags the rows of the item that are not yet: a class by its label, under the heading that
@@ -1683,16 +1693,28 @@ impl<'h> Blocks<'h> {
         }
         let lower = self.layer.to_ascii_lowercase();
         let of_layer = self.headings.iter().position(|h| h.layers.iter().any(|n| n.eq_ignore_ascii_case(&self.layer))).map_or(0, |k| k + 1);
+        let names = |h: &LegendHeading, c: &String| h.classes.iter().any(|(n, cs)| n.eq_ignore_ascii_case(&self.layer) && cs.contains(c));
         for row in rows.get(self.tags.len()..).unwrap_or_default() {
             let class = matches!(row, LegendRow::Class(..)).then(|| self.classes.pop_front()).flatten();
-            let of_class = class.as_ref().and_then(|c| {
-                let named = |h: &LegendHeading| h.classes.iter().any(|(n, cs)| n.eq_ignore_ascii_case(&self.layer) && cs.contains(c));
-                self.headings.iter().position(named).map(|k| k + 1)
-            });
+            let of_class = match row {
+                LegendRow::Class(..) => class.as_ref().and_then(|c| self.headings.iter().position(|h| names(h, c))),
+                LegendRow::Sizes(..) => self.headings.iter().position(|h| self.sizes.iter().any(|c| names(h, c))),
+                _ => None,
+            }
+            .map(|k| k + 1);
             let block = match (row, of_class) {
                 (LegendRow::Head(_), _) => NAME_ROW,
                 (_, Some(block)) => {
-                    self.hits.insert((block, lower.clone(), class));
+                    // The sizes row shows each size its heading names.
+                    let heading = block.checked_sub(1).and_then(|k| self.headings.get(k));
+                    let shown = self.sizes.iter().filter(|c| matches!(row, LegendRow::Sizes(..)) && heading.is_some_and(|h| names(h, c)));
+                    for c in class.into_iter().chain(shown.cloned()) {
+                        self.hits.insert((block, lower.clone(), Some(c)));
+                    }
+                    // A layer its own heading names, its classes under it, shows there too.
+                    if block == of_layer {
+                        self.hits.insert((of_layer, lower.clone(), None));
+                    }
                     block
                 }
                 _ => {
@@ -1853,7 +1875,7 @@ pub(super) fn legend_headed(
             let columns = legend_columns_in_range(columns);
             let sizes = RowSizes::of(&rows, &sides, opts.size, opts.look());
             let m = Measured::new(&rows, &sides, &sizes);
-            let starts = drawn_starts(m, columns, balanced(m, columns).1, room_h);
+            let starts = drawn_starts(m, columns, balanced(m, columns, room_h).1, room_h);
             (opts, columns, sizes, starts, None)
         }
         _ => {
@@ -1970,6 +1992,21 @@ pub(super) fn legend_column(
             && y + height + next_height * ppp > r.bottom() + line * 1e-3
         {
             break;
+        }
+        // A heading (#5196) only with room for the first entry under it: a layer's name with the row
+        // under that.
+        if let LegendRow::Heading(_) = row {
+            let mut ahead = rows.clone().map(|(((next, &h), _), _)| (next, h));
+            let first = match ahead.next() {
+                Some((LegendRow::Head(_), h)) => {
+                    h + ahead.next().filter(|(next, _)| matches!(next, LegendRow::Class(..) | LegendRow::Sizes(..))).map_or(0.0, |(_, h)| h)
+                }
+                Some((_, h)) => h,
+                None => 0.0,
+            };
+            if y + height + first * ppp > r.bottom() + line * 1e-3 {
+                break;
+            }
         }
         // An entry given more than it takes, as in one row, is drawn at its own height in the
         // middle of it. Its patch and first line stay there; its further lines go under them.

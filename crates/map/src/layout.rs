@@ -1110,8 +1110,13 @@ impl Layout {
                     column_breaks.truncate(MAX_LEGEND_COLUMNS - 1);
                     cut |= column_breaks.len() < broken;
                     *columns = legend_columns_in_range(*columns);
-                    // One row sets the columns: what the commands refuse beside it goes.
-                    if *one_row {
+                    // Headings lay their blocks in the columns (#5196): what the commands refuse
+                    // beside them goes, before one row could set the columns and fit.
+                    if !headings.is_empty() {
+                        *one_row = false;
+                        column_breaks.clear();
+                    } else if *one_row {
+                        // One row sets the columns: what the commands refuse beside it goes.
                         *columns = 1;
                         column_breaks.clear();
                         *fit = match *fit {
@@ -1119,12 +1124,6 @@ impl Layout {
                             LegendFit::AdjustColumnsAndSize => LegendFit::AdjustSize,
                             kept => kept,
                         };
-                    }
-                    // Headings lay their blocks in the columns (#5196): what the commands refuse
-                    // beside them goes.
-                    if !headings.is_empty() {
-                        *one_row = false;
-                        column_breaks.clear();
                     }
                     // The same for the names labelled; a label is cut to its length, and a blank
                     // one shows the name, as it would without.

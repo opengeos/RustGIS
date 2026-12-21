@@ -890,9 +890,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     or changed, what a heading names that the legend doesn't show under it (a layer left out, a
     class hidden or not drawn in the frame) is said; a later change to the map alone says nothing,
     and a heading with nothing under it isn't drawn. `[]` takes them off; the Format pane lists
-    them, with their names on hover, and takes one off with **Remove**. They follow a renamed
-    layer: renamed onto a name another heading names, it stays under the first, which is said. A
-    project or layout file with such a legend lists it in its `requires`.
+    them, with their names on hover, and takes one off with **Remove**; while a legend has
+    headings, **One row** and the column marks are off. They follow a renamed layer as its class
+    labels do: renamed onto the name of another layer, or one a heading names already, its places
+    under headings are dropped, which is said; a heading left naming nothing, by a rename or a
+    layer removed, is taken off, which is said too. A project or layout file with such a legend
+    lists it in its `requires`; one whose heading names nothing, or a layer or class twice, is
+    brought into range on opening.
   - **Text size** (`"textSize"`, 4 to 100 points, 9 by default; a size outside that range is
     refused): the size of its layers' names. Its class labels and subtitle are drawn at 17/18 of
     it (8.5 points at the default 9). Its title, rows, indents and the
