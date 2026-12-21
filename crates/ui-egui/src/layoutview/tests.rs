@@ -3703,6 +3703,35 @@ fn a_legends_class_has_a_patch_colour_and_a_reset() {
     assert_eq!(patches(&h), serde_json::Value::Null);
     assert_eq!(h.state().session.undo_depth(), depth + 1);
     assert!(h.query_by_label(&reset).is_none());
+    // Size-by rows also get a patch colour button (#3735).
+    {
+        let cities = h.state_mut().session.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
+        let field = cities
+            .dataset
+            .fields
+            .iter()
+            .find(|f| matches!(f.ty, rustgis_engine::data::FieldType::Double | rustgis_engine::data::FieldType::Integer))
+            .unwrap()
+            .name
+            .clone();
+        cities.size_by = Some(rustgis_engine::map::symbol_by::SizeBy {
+            field,
+            min: 0.0,
+            max: 100.0,
+            min_size: 4.0,
+            max_size: 16.0,
+            scaling: Default::default(),
+        });
+    }
+    h.run_steps(2);
+    h.get_by_label("Show the labels of Cities").click();
+    h.run_steps(3);
+    let cities = h.state().session.map().layers.iter().find(|l| l.name == "Cities").unwrap();
+    let sized = rustgis_engine::render::layout::class_row_labels(cities);
+    assert!(!sized.is_empty(), "expected size-by rows");
+    for c in &sized {
+        assert!(h.query_by_label(&format!("Patch colour of {c} in Cities")).is_some(), "{c}");
+    }
 }
 
 /// What the box labelled `label` holds.

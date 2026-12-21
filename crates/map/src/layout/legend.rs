@@ -260,7 +260,7 @@ impl PatchForm {
 
 /// A legend's own patch for a layer or one of its classes (#3735): colours and a width over its
 /// symbol's, each left out to keep the symbol's, and for a line or polygon row the form it is
-/// drawn in. Markers stay the symbol's.
+/// drawn in. A point marker keeps its shape and size.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct LegendPatch {
     /// An area's or a point's fill.

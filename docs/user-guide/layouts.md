@@ -880,13 +880,15 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     point's), `"outline"` (a line's colour, an area's or a point's outline), `"width"` (of the line
     or outline, 0 to 20 points) and, for a line or polygon layer, `"shape"`: `"box"` or `"line"`
     draws the row as a polygon's patch or a line's zigzag (a line drawn as a box is clear inside
-    unless given a fill). Each key left out keeps the symbol's, and the marker stays the symbol's.
+    unless given a fill). Each key left out keeps the symbol's, and a point marker keeps its shape
+    and size.
     A patched row is drawn plain: the layer's stacked strokes and fills, with their dashes and
     hatches, aren't drawn in it. In a block of nested sizes a patched marker takes the patch too,
     and one whose patch gives a width gets no edge in the legend's ink. `{"<layer>": {…}}` gives one patch to all of a layer's rows, and
     `{"<layer>": {"<class label>": {…}}}` one to a class, named as in `"classLabels"`. A layer's
     patch replaces what it had, a class's that class's; a class's patch on a layer of one patch
-    gives that patch to its other classes, each its own from then on. A layer's or class's `null`
+    keeps the layer patch's keys it doesn't give (rather than the symbol's) and gives that patch to
+    its other classes, each its own from then on. A layer's or class's `null`
     or `{}` gives back its symbol (as does a layer's object of only `null`s for the patch's keys:
     a class labelled `fill`, `outline`, `width` or `shape` is given its patch as an object), and
     `{}` every layer's. A layer or class it can't find is refused, and so is a

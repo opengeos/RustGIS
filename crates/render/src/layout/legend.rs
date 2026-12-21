@@ -1383,6 +1383,20 @@ pub fn class_row_labels(l: &rustgis_map::Layer) -> Vec<String> {
     entries.into_iter().map(|e| e.label).collect()
 }
 
+/// The symbols of a layer's class rows (its classes, size-by rows, classified raster classes and
+/// diagram categories, without its missing-value row), in the same order as [`class_row_labels`],
+/// for the Format pane's patch colour buttons (#3735).
+pub fn class_row_symbols(l: &rustgis_map::Layer) -> Vec<(String, rustgis_map::Symbol)> {
+    if !legend_lists(l) {
+        return Vec::new();
+    }
+    let mut entries = every_class(l);
+    if let Some(d) = &l.diagram {
+        entries.extend(d.legend(l.geometry_type()));
+    }
+    entries.into_iter().map(|e| (e.label, e.symbol)).collect()
+}
+
 /// The rows of the legend of a frame's map. With `drawn` (from [`shown_legends`]) it shows what the
 /// frame draws: only the layers listed there, with their classes. Without, every class of every
 /// visible layer. `opts` leaves out `<all other values>`, the classes it hides and the layers it

@@ -12,7 +12,7 @@ use rustgis_engine::map::layout::{
     Layout, LegendFit, LegendLevel, LegendPatch, LegendPatchShape, LegendSizes, MAX_LEGEND_COLUMNS,
 };
 use rustgis_engine::map::{Drawn, Rgba};
-use rustgis_engine::render::layout::{class_row_labels, legend_lists, legend_place, legend_wrap_room_mm};
+use rustgis_engine::render::layout::{class_row_labels, class_row_symbols, legend_lists, legend_place, legend_wrap_room_mm};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -680,7 +680,7 @@ impl PatchSymbols {
         PatchSymbols {
             line: l.geometry_type() == rustgis_engine::data::GeometryType::Polyline,
             one: l.renderer.symbol_for(&l.dataset, 0),
-            classes: l.renderer.legend().into_iter().map(|en| (en.label, en.symbol)).collect(),
+            classes: class_row_symbols(l),
         }
     }
 }
