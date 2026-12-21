@@ -33,14 +33,14 @@ fn fixture() -> (tempfile::TempDir, Session, PathBuf, PathBuf) {
 }
 
 /// Whether the process's cached header of `path` is still `retained`, the one read before the
-/// command: nothing read the archive again before the command landed. Read without waiting or
-/// reading it again: a test sharing the process that empties the cache (a login's change,
-/// another archive's reload, #5222) leaves no header there, and none read anew either.
+/// command: nothing read the archive again before the command landed. Peeks without starting a
+/// read: a test sharing the process that empties the cache (a login's change, another archive's
+/// reload, #5222) leaves the entry absent, while any re-read in flight, failed or replaced fails.
 fn no_new_reading(retained: &Arc<pmtiles::Info>, path: &std::path::Path) -> bool {
-    match pmtiles::info(path.to_str().unwrap()) {
-        Ok(Some(info)) => Arc::ptr_eq(retained, &info),
-        Ok(None) => true,
-        Err(_) => false,
+    match pmtiles::peek_info(path.to_str().unwrap()) {
+        pmtiles::CachedInfo::Ready(info) => Arc::ptr_eq(retained, &info),
+        pmtiles::CachedInfo::Absent => true,
+        pmtiles::CachedInfo::Loading | pmtiles::CachedInfo::Failed(_) => false,
     }
 }
 
