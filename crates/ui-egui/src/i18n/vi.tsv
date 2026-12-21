@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Cảnh phẳng có tâ
 A GeoLens server's datasets, read as features.	Các tập dữ liệu của một máy chủ GeoLens, được đọc thành đối tượng.
 A globe scene.	Cảnh quả địa cầu.
 A hidden class leaves its features unlabelled.	Các đối tượng thuộc lớp nhãn bị ẩn sẽ không được gán nhãn.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	Nếu không, JPEG có vị trí GPS được đọc như ảnh gắn thẻ địa lý: hãy chọn mục này cho bản đồ hoặc sơ đồ cần đặt bằng Nắn chỉnh địa lý.
 A key comes from {url}	Khóa lấy từ {url}
 A key entered now will be kept for this session only.	Khóa nhập bây giờ sẽ chỉ được giữ trong phiên này.
 A key map and up to six detail maps, each numbered on it.	Một bản đồ chỉ dẫn và tối đa sáu bản đồ chi tiết, mỗi bản đồ được đánh số trên đó.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Một hộp chọn Lưu thành đang mở rồ
 A saved key could not be read. A key entered now will be kept for this session only.	Không thể đọc khóa đã lưu. Khóa nhập bây giờ sẽ chỉ được giữ trong phiên này.
 A search area holds at most {n} shapes: Clear it to start again	Vùng tìm kiếm chứa tối đa {n} hình: hãy Xóa để bắt đầu lại
 A service import or refresh is already running.	Đang nhập hoặc làm mới một dịch vụ.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Dịch vụ chỉ gửi một số lượng đối tượng giới hạn mỗi lần: đọc phần còn lại theo từng trang, vẽ như dịch vụ vẽ.
 A service's layers stay in their service group.	Các lớp của một dịch vụ được giữ trong nhóm dịch vụ của chúng.
 a sign-in is already open: finish it in its window, or close that window	một lần đăng nhập đã được mở: hãy hoàn tất trong cửa sổ của nó, hoặc đóng cửa sổ đó
 a sign-in is already under way	một lần đăng nhập đang diễn ra
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Mở sổ tay RustGIS hoặc Jupyter.
 open a standalone table first	hãy mở một bảng độc lập trước
 Open an attribute table first.	Hãy mở một bảng thuộc tính trước.
 Open an offline area to edit.	Mở một khu vực ngoại tuyến để chỉnh sửa.
+Open as a scan (a picture with no coordinates)	Mở dưới dạng bản quét (ảnh không có tọa độ)
 Open Attribute Table	Mở bảng thuộc tính
 Open browser again	Mở lại trình duyệt
 Open Custom Template	Mở mẫu tùy chỉnh
@@ -4461,6 +4464,7 @@ Read about a tool	Đã đọc về một công cụ
 Read and write files on this computer	Đọc và ghi tệp trên máy tính này
 Read Connection File	Đọc tệp kết nối
 Read error	Lỗi đọc
+Read every page (up to the limit)	Đọc mọi trang (đến giới hạn)
 Read failed	Đọc thất bại
 Read features	Đã đọc đối tượng
 Read features of {layer}	Đã đọc đối tượng của {layer}

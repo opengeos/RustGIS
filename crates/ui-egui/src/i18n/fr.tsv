@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Une scène plane centr
 A GeoLens server's datasets, read as features.	Les jeux de données d'un serveur GeoLens, lus comme des entités.
 A globe scene.	Une scène globe.
 A hidden class leaves its features unlabelled.	Une classe masquée laisse ses entités sans étiquette.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	Sinon, un JPEG avec une position GPS est lu comme une photo géolocalisée : cochez ceci pour une carte ou un plan à placer avec Géoréférencer.
 A key comes from {url}	Une clé provient de {url}
 A key entered now will be kept for this session only.	Une clé saisie maintenant sera conservée pour cette session uniquement.
 A key map and up to six detail maps, each numbered on it.	Une carte de repérage et jusqu'à six cartes de détail, chacune numérotée sur celle-ci.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Un sélecteur Enregistrer sous est déjà ouve
 A saved key could not be read. A key entered now will be kept for this session only.	Une clé enregistrée n'a pas pu être lue. Une clé saisie maintenant ne sera conservée que pour cette session.
 A search area holds at most {n} shapes: Clear it to start again	Une zone de recherche contient au plus {n} formes : effacez-la pour recommencer
 A service import or refresh is already running.	Une importation ou une actualisation de service est déjà en cours.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Un service envoie un nombre limité d’entités à la fois : lire le reste page par page, dessiné comme le service le dessine.
 A service's layers stay in their service group.	Les couches d'un service restent dans le groupe de leur service.
 a sign-in is already open: finish it in its window, or close that window	une connexion est déjà ouverte : terminez-la dans sa fenêtre, ou fermez cette fenêtre
 a sign-in is already under way	une connexion est déjà en cours
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Ouvrir un bloc-notes RustGIS ou Jupyter.
 open a standalone table first	ouvrez d'abord une table autonome
 Open an attribute table first.	Ouvrez d'abord une table attributaire.
 Open an offline area to edit.	Ouvrir une zone hors connexion à modifier.
+Open as a scan (a picture with no coordinates)	Ouvrir comme scan (une image sans coordonnées)
 Open Attribute Table	Ouvrir la table attributaire
 Open browser again	Rouvrir le navigateur
 Open Custom Template	Ouvrir un modèle personnalisé
@@ -4461,6 +4464,7 @@ Read about a tool	A lu la documentation d'un outil
 Read and write files on this computer	Lire et écrire des fichiers sur cet ordinateur
 Read Connection File	Lire un fichier de connexion
 Read error	Erreur de lecture
+Read every page (up to the limit)	Lire toutes les pages (jusqu’à la limite)
 Read failed	Échec de la lecture
 Read features	A lu des entités
 Read features of {layer}	A lu des entités de {layer}

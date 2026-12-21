@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Płaska scena wyśrodk
 A GeoLens server's datasets, read as features.	Zbiory danych serwera GeoLens, odczytane jako obiekty.
 A globe scene.	Scena globusa.
 A hidden class leaves its features unlabelled.	Ukryta klasa pozostawia swoje obiekty bez etykiet.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	JPEG z pozycją GPS jest inaczej czytany jako zdjęcie z geotagiem: zaznacz to dla mapy lub planu, który chcesz umieścić narzędziem Georeferencja.
 A key comes from {url}	Klucz pochodzi z {url}
 A key entered now will be kept for this session only.	Klucz wpisany teraz zostanie zachowany tylko na tę sesję.
 A key map and up to six detail maps, each numbered on it.	Mapa przeglądowa i do sześciu map szczegółowych, każda ponumerowana na niej.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Okno „Zapisz jako” jest już otwarte.
 A saved key could not be read. A key entered now will be kept for this session only.	Nie udało się odczytać zapisanego klucza. Klucz podany teraz będzie trzymany tylko w tej sesji.
 A search area holds at most {n} shapes: Clear it to start again	Obszar wyszukiwania mieści co najwyżej {n} kształtów: wyczyść go, aby zacząć od nowa
 A service import or refresh is already running.	Import lub odświeżanie usługi już trwa.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Usługa wysyła naraz ograniczoną liczbę obiektów: czytaj resztę strona po stronie, rysowaną tak, jak rysuje ją usługa.
 A service's layers stay in their service group.	Warstwy usługi pozostają w jej grupie.
 a sign-in is already open: finish it in its window, or close that window	logowanie jest już otwarte: dokończ je w jego oknie albo zamknij to okno
 a sign-in is already under way	logowanie już trwa
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Otwórz notatnik RustGIS albo Jupyter.
 open a standalone table first	najpierw otwórz samodzielną tabelę
 Open an attribute table first.	Najpierw otwórz tabelę atrybutów.
 Open an offline area to edit.	Otwórz obszar offline do edycji.
+Open as a scan (a picture with no coordinates)	Otwórz jako skan (obraz bez współrzędnych)
 Open Attribute Table	Otwórz tabelę atrybutów
 Open browser again	Otwórz przeglądarkę ponownie
 Open Custom Template	Otwórz szablon własny
@@ -4461,6 +4464,7 @@ Read about a tool	Przeczytano opis narzędzia
 Read and write files on this computer	Czytaj i zapisuj pliki na tym komputerze
 Read Connection File	Wczytaj plik połączenia
 Read error	Błąd odczytu
+Read every page (up to the limit)	Czytaj wszystkie strony (do limitu)
 Read failed	Odczyt nie powiódł się
 Read features	Odczytano obiekty
 Read features of {layer}	Odczytano obiekty z {layer}

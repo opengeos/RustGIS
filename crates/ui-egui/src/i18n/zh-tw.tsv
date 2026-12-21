@@ -114,6 +114,7 @@ A flat scene centred on the view (azimuthal equidistant).	以檢視為中心的�
 A GeoLens server's datasets, read as features.	GeoLens 伺服器的資料集，以圖徵讀取。
 A globe scene.	地球儀場景。
 A hidden class leaves its features unlabelled.	隱藏的標註類不會為其圖徵新增標註。
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	帶 GPS 位置的 JPEG 預設會當作有地理標記的照片讀取：若是要用地理坐標參考放置的地圖或圖面，請勾選此項。
 A key comes from {url}	金鑰來自 {url}
 A key entered now will be kept for this session only.	現在輸入的金鑰只會在本次工作階段中保留。
 A key map and up to six detail maps, each numbered on it.	一幅索引圖和最多六幅詳圖，每幅詳圖都在索引圖上編號。
@@ -197,6 +198,7 @@ A Save As picker is already open.	已有一個「另存新檔」選擇器開啟�
 A saved key could not be read. A key entered now will be kept for this session only.	無法讀取已儲存的金鑰。現在輸入的金鑰僅在本次工作階段中保留。
 A search area holds at most {n} shapes: Clear it to start again	搜尋區域最多容納 {n} 個形狀：清除後重新開始
 A service import or refresh is already running.	服務匯入或重新整理已在進行中。
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	服務一次只傳送有限數量的圖徵：逐頁讀取其餘部分，依服務的繪製方式繪製。
 A service's layers stay in their service group.	服務的圖層保留在其服務群組中。
 a sign-in is already open: finish it in its window, or close that window	已有一個登入視窗開啟：請在該視窗中完成，或關閉該視窗
 a sign-in is already under way	登入已在進行中
@@ -3954,6 +3956,7 @@ Open a RustGIS or Jupyter notebook.	開啟 RustGIS 或 Jupyter 筆記本。
 open a standalone table first	請先開啟獨立表
 Open an attribute table first.	請先開啟屬性表。
 Open an offline area to edit.	開啟要編輯的離線區域。
+Open as a scan (a picture with no coordinates)	以掃描圖開啟（沒有坐標的圖片）
 Open Attribute Table	開啟屬性表
 Open browser again	重新開啟瀏覽器
 Open Custom Template	開啟自訂範本
@@ -4469,6 +4472,7 @@ Read about a tool	閱讀了工具說明
 Read and write files on this computer	讀寫此電腦上的檔案
 Read Connection File	讀取連線檔案
 Read error	讀取錯誤
+Read every page (up to the limit)	讀取所有頁面（不超過上限）
 Read failed	讀取失敗
 Read features	讀取了圖徵
 Read features of {layer}	讀取了 {layer} 的圖徵

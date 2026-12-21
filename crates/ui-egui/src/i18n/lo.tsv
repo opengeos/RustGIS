@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	ສາກພື້ນ�
 A GeoLens server's datasets, read as features.	ຊຸດຂໍ້ມູນຂອງເຊີບເວີ GeoLens, ອ່ານເປັນຟີເຈີ.
 A globe scene.	ສາກໜ່ວຍໂລກ.
 A hidden class leaves its features unlabelled.	ຊັ້ນຂໍ້ມູນທີ່ເຊື່ອງໄວ້ຈະບໍ່ມີປ້າຍກຳກັບ.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	ຖ້າບໍ່ດັ່ງນັ້ນ JPEG ທີ່ມີຕຳແໜ່ງ GPS ຈະຖືກອ່ານເປັນຮູບທີ່ມີປ້າຍທາງພູມສາດ: ໝາຍອັນນີ້ສຳລັບແຜນທີ່ ຫຼື ແຜນຜັງທີ່ຈະວາງດ້ວຍການກຳນົດພິກັດທາງພູມສາດ.
 A key comes from {url}	ກະແຈມາຈາກ {url}
 A key entered now will be kept for this session only.	ກະແຈທີ່ປ້ອນຕອນນີ້ຈະຖືກເກັບໄວ້ສຳລັບເຊດຊັນນີ້ເທົ່ານັ້ນ.
 A key map and up to six detail maps, each numbered on it.	ແຜນທີ່ຫຼັກ ແລະ ແຜນທີ່ລາຍລະອຽດສູງສຸດຫົກແຜ່ນ, ແຕ່ລະແຜ່ນມີໝາຍເລກຢູ່ເທິງມັນ.
@@ -196,6 +197,7 @@ A Save As picker is already open.	ຕົວເລືອກ “ບັນທຶກ
 A saved key could not be read. A key entered now will be kept for this session only.	ບໍ່ສາມາດອ່ານຄີທີ່ບັນທຶກໄວ້. ຄີທີ່ປ້ອນຕອນນີ້ຈະຖືກເກັບໄວ້ສະເພາະຮອບການໃຊ້ນີ້ເທົ່ານັ້ນ.
 A search area holds at most {n} shapes: Clear it to start again	ພື້ນທີ່ຄົ້ນຫາມີຮູບຮ່າງໄດ້ຫຼາຍສຸດ {n} ຮູບ: ລຶບລ້າງເພື່ອເລີ່ມໃໝ່
 A service import or refresh is already running.	ກຳລັງນຳເຂົ້າ ຫຼື ໂຫຼດຂໍ້ມູນບໍລິການຄືນໃໝ່ຢູ່ແລ້ວ.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	ບໍລິການສົ່ງຈຳນວນວັດຖຸຈຳກັດໃນແຕ່ລະເທື່ອ: ອ່ານສ່ວນທີ່ເຫຼືອເທື່ອລະໜ້າ, ແຕ້ມຕາມທີ່ບໍລິການແຕ້ມ.
 A service's layers stay in their service group.	ຊັ້ນຂໍ້ມູນຂອງບໍລິການຈະຢູ່ໃນກຸ່ມບໍລິການນັ້ນໆ.
 a sign-in is already open: finish it in its window, or close that window	ມີການເຂົ້າສູ່ລະບົບເປີດຢູ່ແລ້ວ: ເຮັດໃຫ້ສຳເລັດໃນໜ້າຕ່າງຂອງມັນ, ຫຼື ປິດໜ້າຕ່າງນັ້ນ
 a sign-in is already under way	ການເຂົ້າສູ່ລະບົບກຳລັງດຳເນີນຢູ່ແລ້ວ
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	ເປີດໂນ້ດບຸກ RustGIS �
 open a standalone table first	ເປີດຕາຕະລາງອິດສະຫຼະກ່ອນ
 Open an attribute table first.	ເປີດຕາຕະລາງຄຸນລັກສະນະກ່ອນ.
 Open an offline area to edit.	ເປີດພື້ນທີ່ອອບລາຍນ໌ເພື່ອແກ້ໄຂ.
+Open as a scan (a picture with no coordinates)	ເປີດເປັນຮູບສະແກນ (ຮູບທີ່ບໍ່ມີພິກັດ)
 Open Attribute Table	ເປີດຕາຕະລາງຄຸນລັກສະນະ
 Open browser again	ເປີດບຣາວເຊີອີກຄັ້ງ
 Open Custom Template	ເປີດແມ່ແບບກຳນົດເອງ
@@ -4461,6 +4464,7 @@ Read about a tool	ອ່ານກ່ຽວກັບເຄື່ອງມືແ�
 Read and write files on this computer	ອ່ານ ແລະ ຂຽນໄຟລ໌ໃນຄອມພິວເຕີເຄື່ອງນີ້
 Read Connection File	ອ່ານໄຟລ໌ການເຊື່ອມຕໍ່
 Read error	ເກີດຂໍ້ຜິດພາດໃນການອ່ານ
+Read every page (up to the limit)	ອ່ານທຸກໜ້າ (ຮອດຂີດຈຳກັດ)
 Read failed	ການອ່ານລົ້ມເຫຼວ
 Read features	ອ່ານຟີເຈີແລ້ວ
 Read features of {layer}	ອ່ານຟີເຈີຂອງ {layer} ແລ້ວ

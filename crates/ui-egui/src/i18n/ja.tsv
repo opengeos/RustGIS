@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	ビューを中心と�
 A GeoLens server's datasets, read as features.	GeoLens サーバーのデータセットを、フィーチャとして読み込みます。
 A globe scene.	地球儀シーン。
 A hidden class leaves its features unlabelled.	非表示のクラスに属するフィーチャにはラベルが付きません。
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	GPS 位置付きの JPEG は通常ジオタグ付き写真として読み込まれます: ジオリファレンスで配置する地図や図面ではこれをオンにします。
 A key comes from {url}	キーは {url} から取得されます
 A key entered now will be kept for this session only.	ここで入力したキーは、このセッションの間だけ保持されます。
 A key map and up to six detail maps, each numbered on it.	索引図と最大 6 つの詳細図。詳細図にはそれぞれ索引図上の番号が付きます。
@@ -196,6 +197,7 @@ A Save As picker is already open.	[名前を付けて保存] ピッカーはす�
 A saved key could not be read. A key entered now will be kept for this session only.	保存したキーを読み取れませんでした。今入力したキーはこのセッションの間だけ保持されます。
 A search area holds at most {n} shapes: Clear it to start again	検索範囲に含められる図形は最大 {n} 個です: クリアしてやり直してください
 A service import or refresh is already running.	サービスのインポートまたは更新が既に進行中です。
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	サービスは一度に限られた数のフィーチャしか送りません: 残りをページごとに読み込み、サービスが描くとおりに描画します。
 A service's layers stay in their service group.	サービスのレイヤーはそのサービス グループ内に留まります。
 a sign-in is already open: finish it in its window, or close that window	サインインは既に開いています: そのウィンドウで完了するか、ウィンドウを閉じてください
 a sign-in is already under way	サインインは既に進行中です
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	RustGIS または Jupyter のノートブッ
 open a standalone table first	先にスタンドアロン テーブルを開いてください
 Open an attribute table first.	先に属性テーブルを開いてください。
 Open an offline area to edit.	編集するオフライン エリアを開きます。
+Open as a scan (a picture with no coordinates)	スキャンとして開く (座標のない画像)
 Open Attribute Table	属性テーブルを開く
 Open browser again	ブラウザーを再度開く
 Open Custom Template	カスタム テンプレートを開く
@@ -4461,6 +4464,7 @@ Read about a tool	ツールについて読みました
 Read and write files on this computer	このコンピューター上のファイルの読み書き
 Read Connection File	接続ファイルの読み込み
 Read error	読み込みエラー
+Read every page (up to the limit)	すべてのページを読み込む (上限まで)
 Read failed	読み込みに失敗しました
 Read features	フィーチャを読み取りました
 Read features of {layer}	{layer} のフィーチャを読み取りました

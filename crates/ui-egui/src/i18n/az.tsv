@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Görünüşün mərkə
 A GeoLens server's datasets, read as features.	GeoLens serverinin məlumat dəstləri, obyekt kimi oxunur.
 A globe scene.	Qlobus səhnəsi.
 A hidden class leaves its features unlabelled.	Gizli sinfin obyektləri etiketsiz qalır.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	GPS mövqeyi olan JPEG əks halda coğrafi etiketli foto kimi oxunur: Georeferensiya ilə yerləşdiriləcək xəritə və ya plan üçün bunu işarələyin.
 A key comes from {url}	Açar {url} ünvanından gəlir
 A key entered now will be kept for this session only.	İndi daxil edilən açar yalnız bu sessiya üçün saxlanılacaq.
 A key map and up to six detail maps, each numbered on it.	İcmal xəritəsi və hər biri onun üzərində nömrələnmiş altıya qədər detal xəritəsi.
@@ -196,6 +197,7 @@ A Save As picker is already open.	«Fərqli saxla» seçicisi artıq açıqdır.
 A saved key could not be read. A key entered now will be kept for this session only.	Saxlanmış açar oxuna bilmədi. İndi daxil edilən açar yalnız bu sessiya üçün saxlanılacaq.
 A search area holds at most {n} shapes: Clear it to start again	Axtarış ərazisi ən çox {n} fiqur saxlayır: yenidən başlamaq üçün onu təmizləyin
 A service import or refresh is already running.	Xidmətin idxalı və ya yenilənməsi artıq davam edir.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Xidmət bir dəfəyə məhdud sayda obyekt göndərir: qalanını səhifə-səhifə oxu, xidmətin çəkdiyi kimi çəkilir.
 A service's layers stay in their service group.	Xidmətin layları öz xidmət qrupunda qalır.
 a sign-in is already open: finish it in its window, or close that window	giriş artıq açıqdır: onu öz pəncərəsində bitirin və ya həmin pəncərəni bağlayın
 a sign-in is already under way	giriş artıq davam edir
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	RustGIS və ya Jupyter bloknotunu açın.
 open a standalone table first	əvvəlcə müstəqil cədvəl açın
 Open an attribute table first.	Əvvəlcə atribut cədvəli açın.
 Open an offline area to edit.	Redaktə üçün oflayn ərazi açın.
+Open as a scan (a picture with no coordinates)	Skan kimi aç (koordinatsız şəkil)
 Open Attribute Table	Atribut cədvəlini aç
 Open browser again	Brauzeri yenidən aç
 Open Custom Template	Fərdi şablonu aç
@@ -4461,6 +4464,7 @@ Read about a tool	Alət haqqında oxudu
 Read and write files on this computer	Bu kompüterdəki faylları oxumaq və yazmaq
 Read Connection File	Bağlantı faylını oxu
 Read error	Oxuma xətası
+Read every page (up to the limit)	Bütün səhifələri oxu (limitə qədər)
 Read failed	Oxunuş uğursuz oldu
 Read features	Obyektləri oxudu
 Read features of {layer}	{layer} obyektlərini oxudu

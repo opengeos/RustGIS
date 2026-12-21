@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Una escena plana centr
 A GeoLens server's datasets, read as features.	Los conjuntos de datos de un servidor GeoLens, leídos como entidades.
 A globe scene.	Una escena de globo.
 A hidden class leaves its features unlabelled.	Una clase oculta deja sus entidades sin etiquetar.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	De lo contrario, un JPEG con posición GPS se lee como foto geoetiquetada: marca esto para un mapa o plano que quieras colocar con Georreferenciar.
 A key comes from {url}	Una clave procede de {url}
 A key entered now will be kept for this session only.	Una clave introducida ahora se conservará solo durante esta sesión.
 A key map and up to six detail maps, each numbered on it.	Un mapa índice y hasta seis mapas de detalle, cada uno numerado en él.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Ya hay un selector de «Guardar como» abierto
 A saved key could not be read. A key entered now will be kept for this session only.	No se pudo leer una clave guardada. Una clave introducida ahora se conservará solo durante esta sesión.
 A search area holds at most {n} shapes: Clear it to start again	Un área de búsqueda contiene como máximo {n} formas: bórrela para empezar de nuevo
 A service import or refresh is already running.	Ya hay una importación o actualización de servicio en curso.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Un servicio envía un número limitado de entidades a la vez: lee el resto página a página, dibujado como lo dibuja el servicio.
 A service's layers stay in their service group.	Las capas de un servicio permanecen en su grupo de servicio.
 a sign-in is already open: finish it in its window, or close that window	ya hay un inicio de sesión abierto: termínelo en su ventana o cierre esa ventana
 a sign-in is already under way	ya hay un inicio de sesión en curso
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Abrir un cuaderno de RustGIS o de Jupyter.
 open a standalone table first	abra primero una tabla independiente
 Open an attribute table first.	Abra primero una tabla de atributos.
 Open an offline area to edit.	Abrir un área sin conexión para editarla.
+Open as a scan (a picture with no coordinates)	Abrir como escaneo (una imagen sin coordenadas)
 Open Attribute Table	Abrir tabla de atributos
 Open browser again	Abrir el navegador de nuevo
 Open Custom Template	Abrir plantilla personalizada
@@ -4461,6 +4464,7 @@ Read about a tool	Leyó la documentación de una herramienta
 Read and write files on this computer	Leer y escribir archivos en este equipo
 Read Connection File	Leer archivo de conexión
 Read error	Error de lectura
+Read every page (up to the limit)	Leer todas las páginas (hasta el límite)
 Read failed	Error de lectura
 Read features	Leyó entidades
 Read features of {layer}	Leyó entidades de {layer}

@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Görünümün ortasın
 A GeoLens server's datasets, read as features.	Bir GeoLens sunucusunun veri kümeleri, detay olarak okunur.
 A globe scene.	Bir küre sahnesi.
 A hidden class leaves its features unlabelled.	Gizli bir sınıfın detayları etiketsiz kalır.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	GPS konumu olan bir JPEG aksi halde coğrafi etiketli fotoğraf olarak okunur: Coğrafi Referanslama ile yerleştirilecek bir harita veya plan için bunu işaretleyin.
 A key comes from {url}	Bir anahtar {url} adresinden gelir
 A key entered now will be kept for this session only.	Şimdi girilen bir anahtar yalnızca bu oturum için tutulur.
 A key map and up to six detail maps, each numbered on it.	Bir genel bakış haritası ve her biri üzerinde numaralandırılmış en fazla altı ayrıntı haritası.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Bir Farklı Kaydet seçicisi zaten açık.
 A saved key could not be read. A key entered now will be kept for this session only.	Kayıtlı bir anahtar okunamadı. Şimdi girilen anahtar yalnızca bu oturum için saklanacak.
 A search area holds at most {n} shapes: Clear it to start again	Bir arama alanı en fazla {n} şekil içerir: yeniden başlamak için Temizle'ye basın
 A service import or refresh is already running.	Bir servis içe aktarma veya yenileme işlemi zaten sürüyor.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Bir servis aynı anda sınırlı sayıda nesne gönderir: kalanını sayfa sayfa oku, servisin çizdiği gibi çizilir.
 A service's layers stay in their service group.	Bir servisin katmanları kendi servis grubunda kalır.
 a sign-in is already open: finish it in its window, or close that window	bir oturum açma zaten açık: onu kendi penceresinde bitirin veya o pencereyi kapatın
 a sign-in is already under way	bir oturum açma zaten sürüyor
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Bir RustGIS veya Jupyter not defteri aç.
 open a standalone table first	önce bağımsız bir tablo açın
 Open an attribute table first.	Önce bir öznitelik tablosu açın.
 Open an offline area to edit.	Düzenlemek için bir çevrimdışı alan aç.
+Open as a scan (a picture with no coordinates)	Tarama olarak aç (koordinatı olmayan bir resim)
 Open Attribute Table	Öznitelik Tablosunu Aç
 Open browser again	Tarayıcıyı yeniden aç
 Open Custom Template	Özel Şablon Aç
@@ -4461,6 +4464,7 @@ Read about a tool	Bir araç hakkında okudu
 Read and write files on this computer	Bu bilgisayardaki dosyaları okuma ve yazma
 Read Connection File	Bağlantı Dosyasını Oku
 Read error	Okuma hatası
+Read every page (up to the limit)	Tüm sayfaları oku (sınıra kadar)
 Read failed	Okuma başarısız oldu
 Read features	Detayları okudu
 Read features of {layer}	{layer} detaylarını okudu

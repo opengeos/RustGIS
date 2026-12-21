@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	یک صحنهٔ تخت
 A GeoLens server's datasets, read as features.	مجموعه‌داده‌های یک سرور GeoLens، خوانده‌شده به‌صورت عنصر.
 A globe scene.	یک صحنه کره‌ای.
 A hidden class leaves its features unlabelled.	عناصر کلاس پنهان بدون برچسب می‌مانند.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	در غیر این صورت، فایل JPEG دارای موقعیت GPS به‌صورت عکس برچسب‌دار جغرافیایی خوانده می‌شود: برای نقشه یا پلانی که باید با زمین‌مرجع‌دهی جای‌گذاری شود این را علامت بزنید.
 A key comes from {url}	کلید از {url} می‌آید
 A key entered now will be kept for this session only.	کلیدی که اکنون وارد شود فقط برای این نشست نگه داشته می‌شود.
 A key map and up to six detail maps, each numbered on it.	یک نقشه راهنما و حداکثر شش نقشه جزئیات که هرکدام روی آن شماره‌گذاری شده‌اند.
@@ -196,6 +197,7 @@ A Save As picker is already open.	یک انتخابگر «ذخیره به‌عن
 A saved key could not be read. A key entered now will be kept for this session only.	یک کلید ذخیره‌شده خوانده نشد. کلیدی که اکنون وارد شود فقط برای همین نشست نگه داشته می‌شود.
 A search area holds at most {n} shapes: Clear it to start again	پهنه جستجو حداکثر {n} شکل را نگه می‌دارد: برای شروع دوباره آن را پاک کنید
 A service import or refresh is already running.	واردسازی یا تازه‌سازی سرویس در حال اجراست
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	هر سرویس در هر بار تعداد محدودی عارضه می‌فرستد: بقیه را صفحه به صفحه بخوانید، همان‌طور که سرویس ترسیم می‌کند ترسیم می‌شود.
 A service's layers stay in their service group.	لایه‌های یک سرویس در گروه سرویس خود می‌مانند.
 a sign-in is already open: finish it in its window, or close that window	یک ورود از قبل باز است: آن را در پنجره‌اش به پایان برسانید یا آن پنجره را ببندید
 a sign-in is already under way	یک ورود از قبل در جریان است
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	بازکردن یک Notebook از RustGIS ی
 open a standalone table first	ابتدا یک جدول مستقل باز کنید
 Open an attribute table first.	ابتدا یک جدول ویژگی‌ها باز کنید.
 Open an offline area to edit.	بازکردن یک پهنه آفلاین برای ویرایش.
+Open as a scan (a picture with no coordinates)	باز کردن به‌صورت اسکن (تصویری بدون مختصات)
 Open Attribute Table	باز کردن جدول ویژگی‌ها
 Open browser again	بازکردن دوباره مرورگر
 Open Custom Template	بازکردن قالب سفارشی
@@ -4461,6 +4464,7 @@ Read about a tool	درباره یک ابزار خواند
 Read and write files on this computer	خواندن و نوشتن فایل‌ها روی این رایانه
 Read Connection File	خواندن فایل اتصال
 Read error	خطای خواندن
+Read every page (up to the limit)	خواندن همه صفحه‌ها (تا سقف مجاز)
 Read failed	خواندن ناموفق بود
 Read features	عناصر را خواند
 Read features of {layer}	عناصر {layer} را خواند

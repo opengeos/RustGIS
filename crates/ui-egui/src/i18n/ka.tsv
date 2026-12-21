@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	ბრტყელი 
 A GeoLens server's datasets, read as features.	GeoLens სერვერის მონაცემთა ნაკრებები, წაკითხული ობიექტებად.
 A globe scene.	გლობუსის სცენა.
 A hidden class leaves its features unlabelled.	დამალული კლასის ობიექტები წარწერების გარეშე რჩება.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	GPS მდებარეობის მქონე JPEG სხვა შემთხვევაში იკითხება როგორც გეოტეგიანი ფოტო: მონიშნეთ ეს რუკისთვის ან გეგმისთვის, რომელიც გეორეფერენცირებით უნდა განთავსდეს.
 A key comes from {url}	გასაღები მოდის {url}-დან
 A key entered now will be kept for this session only.	ახლა შეყვანილი გასაღები შეინახება მხოლოდ ამ სესიისთვის.
 A key map and up to six detail maps, each numbered on it.	მიმოხილვითი რუკა და ექვსამდე დეტალური რუკა, თითოეული მასზე დანომრილი.
@@ -196,6 +197,7 @@ A Save As picker is already open.	ამრჩევი „შენახვა
 A saved key could not be read. A key entered now will be kept for this session only.	შენახული გასაღების წაკითხვა ვერ მოხერხდა. ახლა შეყვანილი გასაღები შეინახება მხოლოდ ამ სესიისთვის.
 A search area holds at most {n} shapes: Clear it to start again	ძიების არეალი შეიცავს მაქსიმუმ {n} ფიგურას: თავიდან დასაწყებად გაასუფთავეთ
 A service import or refresh is already running.	სერვისის იმპორტი ან განახლება უკვე მიმდინარეობს.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	სერვისი ერთდროულად შეზღუდული რაოდენობის ობიექტს აგზავნის: დანარჩენი გვერდ-გვერდ წაიკითხეთ, დახატული ისე, როგორც სერვისი ხატავს.
 A service's layers stay in their service group.	სერვისის ფენები რჩება თავიანთი სერვისის ჯგუფში.
 a sign-in is already open: finish it in its window, or close that window	შესვლა უკვე ღიაა: დაასრულეთ ის მის ფანჯარაში ან დახურეთ ეს ფანჯარა
 a sign-in is already under way	შესვლა უკვე მიმდინარეობს
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	RustGIS-ის ან Jupyter-ის რვ�
 open a standalone table first	ჯერ გახსენით დამოუკიდებელი ცხრილი
 Open an attribute table first.	ჯერ გახსენით ატრიბუტების ცხრილი.
 Open an offline area to edit.	ოფლაინ არეალის გახსნა სარედაქტიროდ.
+Open as a scan (a picture with no coordinates)	გახსნა სკანად (სურათი კოორდინატების გარეშე)
 Open Attribute Table	ატრიბუტების ცხრილის გახსნა
 Open browser again	ბრაუზერის ხელახლა გახსნა
 Open Custom Template	მორგებული შაბლონის გახსნა
@@ -4461,6 +4464,7 @@ Read about a tool	ხელსაწყოს შესახებ წაიკ
 Read and write files on this computer	ფაილების წაკითხვა და ჩაწერა ამ კომპიუტერში
 Read Connection File	კავშირის ფაილის წაკითხვა
 Read error	წაკითხვის შეცდომა
+Read every page (up to the limit)	ყველა გვერდის წაკითხვა (ლიმიტამდე)
 Read failed	წაკითხვა ვერ მოხერხდა
 Read features	ობიექტები წაიკითხა
 Read features of {layer}	წაიკითხა {layer}-ის ობიექტები

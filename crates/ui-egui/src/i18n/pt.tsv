@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Uma cena plana centrad
 A GeoLens server's datasets, read as features.	Os conjuntos de dados de um servidor GeoLens, lidos como feições.
 A globe scene.	Uma cena de globo.
 A hidden class leaves its features unlabelled.	Uma classe oculta deixa suas feições sem rótulos.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	Caso contrário, um JPEG com posição GPS é lido como foto com geotag: marque isto para um mapa ou planta a posicionar com Georreferenciar.
 A key comes from {url}	Uma chave vem de {url}
 A key entered now will be kept for this session only.	Uma chave inserida agora será mantida apenas nesta sessão.
 A key map and up to six detail maps, each numbered on it.	Um mapa-chave e até seis mapas de detalhe, cada um numerado nele.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Já há um seletor de «Salvar como» aberto.
 A saved key could not be read. A key entered now will be kept for this session only.	Não foi possível ler uma chave salva. Uma chave inserida agora será mantida apenas durante esta sessão.
 A search area holds at most {n} shapes: Clear it to start again	Uma área de pesquisa comporta no máximo {n} formas: Limpe-a para recomeçar
 A service import or refresh is already running.	Já está em curso uma importação ou atualização de serviço.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Um serviço envia um número limitado de feições por vez: leia o restante página por página, desenhado como o serviço desenha.
 A service's layers stay in their service group.	As camadas de um serviço permanecem no grupo do serviço.
 a sign-in is already open: finish it in its window, or close that window	um login já está aberto: conclua-o na janela dele ou feche essa janela
 a sign-in is already under way	um login já está em andamento
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Abrir um notebook do RustGIS ou do Jupyter.
 open a standalone table first	abra primeiro uma tabela independente
 Open an attribute table first.	Abra uma tabela de atributos primeiro.
 Open an offline area to edit.	Abrir uma área offline para editar.
+Open as a scan (a picture with no coordinates)	Abrir como digitalização (uma imagem sem coordenadas)
 Open Attribute Table	Abrir tabela de atributos
 Open browser again	Abrir o navegador novamente
 Open Custom Template	Abrir modelo personalizado
@@ -4461,6 +4464,7 @@ Read about a tool	Leu sobre uma ferramenta
 Read and write files on this computer	Ler e gravar arquivos neste computador
 Read Connection File	Ler arquivo de conexão
 Read error	Erro de leitura
+Read every page (up to the limit)	Ler todas as páginas (até o limite)
 Read failed	Falha na leitura
 Read features	Leu feições
 Read features of {layer}	Leu feições de {layer}

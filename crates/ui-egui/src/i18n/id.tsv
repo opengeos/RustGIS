@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Scene datar yang berpu
 A GeoLens server's datasets, read as features.	Dataset dari server GeoLens, dibaca sebagai fitur.
 A globe scene.	Scene globe.
 A hidden class leaves its features unlabelled.	Kelas yang disembunyikan membuat fiturnya tidak berlabel.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	Jika tidak, JPEG dengan posisi GPS dibaca sebagai foto bergeotag: centang ini untuk peta atau denah yang akan ditempatkan dengan Georeferensi.
 A key comes from {url}	Kunci berasal dari {url}
 A key entered now will be kept for this session only.	Kunci yang dimasukkan sekarang hanya disimpan untuk sesi ini.
 A key map and up to six detail maps, each numbered on it.	Peta kunci dan hingga enam peta detail, masing-masing diberi nomor di atasnya.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Pemilih Simpan Sebagai sudah terbuka.
 A saved key could not be read. A key entered now will be kept for this session only.	Kunci yang disimpan tidak dapat dibaca. Kunci yang dimasukkan sekarang hanya disimpan untuk sesi ini.
 A search area holds at most {n} shapes: Clear it to start again	Area pencarian memuat paling banyak {n} bentuk: Hapus untuk memulai lagi
 A service import or refresh is already running.	Impor atau penyegaran layanan sedang berjalan.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Layanan mengirim fitur dalam jumlah terbatas sekaligus: baca sisanya halaman demi halaman, digambar seperti layanan menggambarnya.
 A service's layers stay in their service group.	Layer suatu layanan tetap berada di grup layanannya.
 a sign-in is already open: finish it in its window, or close that window	proses masuk sudah terbuka: selesaikan di jendelanya, atau tutup jendela itu
 a sign-in is already under way	proses masuk sudah berjalan
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Buka notebook RustGIS atau Jupyter.
 open a standalone table first	buka tabel mandiri terlebih dahulu
 Open an attribute table first.	Buka tabel atribut terlebih dahulu.
 Open an offline area to edit.	Buka area offline untuk disunting.
+Open as a scan (a picture with no coordinates)	Buka sebagai pindaian (gambar tanpa koordinat)
 Open Attribute Table	Buka Tabel Atribut
 Open browser again	Buka browser lagi
 Open Custom Template	Buka Templat Kustom
@@ -4461,6 +4464,7 @@ Read about a tool	Membaca tentang alat
 Read and write files on this computer	Membaca dan menulis file di komputer ini
 Read Connection File	Baca File Koneksi
 Read error	Galat baca
+Read every page (up to the limit)	Baca semua halaman (hingga batas)
 Read failed	Pembacaan gagal
 Read features	Membaca fitur
 Read features of {layer}	Membaca fitur {layer}

@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Плоская сце�
 A GeoLens server's datasets, read as features.	Наборы данных сервера GeoLens, прочитанные как объекты.
 A globe scene.	Сцена-глобус.
 A hidden class leaves its features unlabelled.	Объекты скрытого класса остаются без подписей.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	Иначе JPEG с GPS-координатами читается как фото с геометкой: отметьте это для карты или плана, который нужно разместить через «Привязка».
 A key comes from {url}	Ключ получен из {url}
 A key entered now will be kept for this session only.	Введённый сейчас ключ будет храниться только в этом сеансе.
 A key map and up to six detail maps, each numbered on it.	Обзорная карта и до шести детальных карт, каждая пронумерована на ней.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Диалог «Сохранить как» у�
 A saved key could not be read. A key entered now will be kept for this session only.	Не удалось прочитать сохранённый ключ. Введённый сейчас ключ будет храниться только в течение этого сеанса.
 A search area holds at most {n} shapes: Clear it to start again	Область поиска вмещает не более {n} фигур: очистите её, чтобы начать заново
 A service import or refresh is already running.	Импорт или обновление сервиса уже выполняется.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Сервис отдаёт ограниченное число объектов за раз: остальные читаются страница за страницей и рисуются так, как их рисует сервис.
 A service's layers stay in their service group.	Слои сервиса остаются в группе своего сервиса.
 a sign-in is already open: finish it in its window, or close that window	вход уже открыт: завершите его в его окне или закройте это окно
 a sign-in is already under way	вход уже выполняется
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Открыть блокнот RustGIS или
 open a standalone table first	сначала откройте отдельную таблицу
 Open an attribute table first.	Сначала откройте таблицу атрибутов.
 Open an offline area to edit.	Открыть автономную область для редактирования.
+Open as a scan (a picture with no coordinates)	Открыть как скан (изображение без координат)
 Open Attribute Table	Открыть таблицу атрибутов
 Open browser again	Открыть браузер снова
 Open Custom Template	Открыть пользовательский шаблон
@@ -4461,6 +4464,7 @@ Read about a tool	Прочитал об инструменте
 Read and write files on this computer	Читать и записывать файлы на этом компьютере
 Read Connection File	Прочитать файл подключения
 Read error	Ошибка чтения
+Read every page (up to the limit)	Читать все страницы (до предела)
 Read failed	Ошибка чтения
 Read features	Прочитал объекты
 Read features of {layer}	Прочитал объекты слоя {layer}

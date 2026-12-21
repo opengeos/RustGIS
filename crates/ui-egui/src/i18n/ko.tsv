@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	뷰를 중심으로 �
 A GeoLens server's datasets, read as features.	GeoLens 서버의 데이터세트를 피처로 읽습니다.
 A globe scene.	지구본 장면.
 A hidden class leaves its features unlabelled.	숨긴 클래스의 피처에는 라벨이 표시되지 않습니다.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	GPS 위치가 있는 JPEG는 기본적으로 지오태그 사진으로 읽힙니다. 지오레퍼런스로 배치할 지도나 도면이면 이 항목을 선택하세요.
 A key comes from {url}	키는 {url}에서 받습니다
 A key entered now will be kept for this session only.	지금 입력한 키는 이 세션 동안만 유지됩니다.
 A key map and up to six detail maps, each numbered on it.	색인도와 최대 6개의 상세도. 각 상세도는 색인도에 번호로 표시됩니다.
@@ -196,6 +197,7 @@ A Save As picker is already open.	다른 이름으로 저장 선택기가 이미
 A saved key could not be read. A key entered now will be kept for this session only.	저장된 키를 읽을 수 없습니다. 지금 입력한 키는 이 세션 동안만 유지됩니다.
 A search area holds at most {n} shapes: Clear it to start again	검색 영역에는 도형을 최대 {n}개까지 담을 수 있습니다. 지우고 다시 시작하세요
 A service import or refresh is already running.	서비스 가져오기 또는 새로 고침이 이미 진행 중입니다.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	서비스는 한 번에 제한된 수의 피처만 보냅니다. 나머지는 페이지별로 읽고 서비스가 그리는 대로 그립니다.
 A service's layers stay in their service group.	서비스의 레이어는 해당 서비스 그룹 안에 유지됩니다.
 a sign-in is already open: finish it in its window, or close that window	로그인 창이 이미 열려 있습니다: 해당 창에서 완료하거나 창을 닫으세요
 a sign-in is already under way	로그인이 이미 진행 중입니다
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	RustGIS 또는 Jupyter 노트북을 엽니�
 open a standalone table first	먼저 독립 테이블을 여세요
 Open an attribute table first.	먼저 속성 테이블을 여세요.
 Open an offline area to edit.	편집할 오프라인 영역을 엽니다.
+Open as a scan (a picture with no coordinates)	스캔으로 열기(좌표 없는 그림)
 Open Attribute Table	속성 테이블 열기
 Open browser again	브라우저 다시 열기
 Open Custom Template	사용자 지정 템플릿 열기
@@ -4461,6 +4464,7 @@ Read about a tool	도구 설명을 읽었습니다
 Read and write files on this computer	이 컴퓨터의 파일 읽기 및 쓰기
 Read Connection File	연결 파일 읽기
 Read error	읽기 오류
+Read every page (up to the limit)	모든 페이지 읽기(한도까지)
 Read failed	읽기 실패
 Read features	피처를 읽었습니다
 Read features of {layer}	{layer}의 피처를 읽었습니다

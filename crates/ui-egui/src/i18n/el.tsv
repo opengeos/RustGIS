@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Μια επίπεδη 
 A GeoLens server's datasets, read as features.	Τα σύνολα δεδομένων ενός διακομιστή GeoLens, διαβασμένα ως οντότητες.
 A globe scene.	Μια σκηνή υδρογείου.
 A hidden class leaves its features unlabelled.	Μια κρυφή κλάση αφήνει τις οντότητές της χωρίς ετικέτες.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	Διαφορετικά, ένα JPEG με θέση GPS διαβάζεται ως φωτογραφία με γεωετικέτα: επιλέξτε το για χάρτη ή σχέδιο που θα τοποθετηθεί με Γεωαναφορά.
 A key comes from {url}	Ένα κλειδί προέρχεται από {url}
 A key entered now will be kept for this session only.	Ένα κλειδί που εισάγεται τώρα θα διατηρηθεί μόνο για αυτή τη συνεδρία.
 A key map and up to six detail maps, each numbered on it.	Ένας χάρτης-κλειδί και έως έξι χάρτες λεπτομέρειας, ο καθένας αριθμημένος πάνω του.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Ένας επιλογέας «Αποθήκευ
 A saved key could not be read. A key entered now will be kept for this session only.	Δεν ήταν δυνατή η ανάγνωση ενός αποθηκευμένου κλειδιού. Ένα κλειδί που θα εισαγάγετε τώρα θα διατηρηθεί μόνο για αυτήν την περίοδο λειτουργίας.
 A search area holds at most {n} shapes: Clear it to start again	Μια περιοχή αναζήτησης χωράει το πολύ {n} σχήματα: κάντε Απαλοιφή για να ξεκινήσετε ξανά
 A service import or refresh is already running.	Εκτελείται ήδη μια εισαγωγή ή ανανέωση υπηρεσίας.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Μια υπηρεσία στέλνει περιορισμένο αριθμό στοιχείων κάθε φορά: διαβάστε τα υπόλοιπα σελίδα προς σελίδα, σχεδιασμένα όπως τα σχεδιάζει η υπηρεσία.
 A service's layers stay in their service group.	Τα επίπεδα μιας υπηρεσίας παραμένουν στην ομάδα της υπηρεσίας τους.
 a sign-in is already open: finish it in its window, or close that window	μια σύνδεση είναι ήδη ανοιχτή: ολοκληρώστε την στο παράθυρό της ή κλείστε εκείνο το παράθυρο
 a sign-in is already under way	μια σύνδεση είναι ήδη σε εξέλιξη
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Ανοίγει ένα σημειωματάρ
 open a standalone table first	ανοίξτε πρώτα έναν αυτόνομο πίνακα
 Open an attribute table first.	Ανοίξτε πρώτα έναν πίνακα γνωρισμάτων.
 Open an offline area to edit.	Ανοίξτε μια περιοχή εκτός σύνδεσης για επεξεργασία.
+Open as a scan (a picture with no coordinates)	Άνοιγμα ως σάρωση (εικόνα χωρίς συντεταγμένες)
 Open Attribute Table	Άνοιγμα πίνακα γνωρισμάτων
 Open browser again	Νέο άνοιγμα προγράμματος περιήγησης
 Open Custom Template	Άνοιγμα προσαρμοσμένου προτύπου
@@ -4461,6 +4464,7 @@ Read about a tool	Διάβασε για ένα εργαλείο
 Read and write files on this computer	Ανάγνωση και εγγραφή αρχείων σε αυτόν τον υπολογιστή
 Read Connection File	Ανάγνωση αρχείου σύνδεσης
 Read error	Σφάλμα ανάγνωσης
+Read every page (up to the limit)	Ανάγνωση όλων των σελίδων (έως το όριο)
 Read failed	Η ανάγνωση απέτυχε
 Read features	Διάβασε οντότητες
 Read features of {layer}	Διάβασε οντότητες του {layer}

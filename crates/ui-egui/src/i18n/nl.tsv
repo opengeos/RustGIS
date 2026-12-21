@@ -113,6 +113,7 @@ A flat scene centred on the view (azimuthal equidistant).	Een vlakke scène gece
 A GeoLens server's datasets, read as features.	De datasets van een GeoLens-server, gelezen als objecten.
 A globe scene.	Een wereldbolscène.
 A hidden class leaves its features unlabelled.	Een verborgen klasse laat haar objecten zonder label.
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	Een JPEG met een gps-positie wordt anders gelezen als foto met geotag: vink dit aan voor een kaart of plattegrond die u met Georefereren wilt plaatsen.
 A key comes from {url}	Een sleutel is te krijgen via {url}
 A key entered now will be kept for this session only.	Een sleutel die je nu invoert, wordt alleen voor deze sessie bewaard.
 A key map and up to six detail maps, each numbered on it.	Een overzichtskaart en tot zes detailkaarten, elk daarop genummerd.
@@ -196,6 +197,7 @@ A Save As picker is already open.	Er is al een kiezer voor Opslaan als geopend.
 A saved key could not be read. A key entered now will be kept for this session only.	Een opgeslagen sleutel kon niet worden gelezen. Een sleutel die je nu invoert, wordt alleen voor deze sessie bewaard.
 A search area holds at most {n} shapes: Clear it to start again	Een zoekgebied bevat hoogstens {n} vormen: wis het om opnieuw te beginnen
 A service import or refresh is already running.	Er wordt al een service geïmporteerd of vernieuwd.
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	Een service stuurt een beperkt aantal objecten tegelijk: lees de rest pagina voor pagina, getekend zoals de service ze tekent.
 A service's layers stay in their service group.	De lagen van een service blijven in hun servicegroep.
 a sign-in is already open: finish it in its window, or close that window	er is al een aanmelding geopend: voltooi die in haar venster, of sluit dat venster
 a sign-in is already under way	er is al een aanmelding bezig
@@ -3946,6 +3948,7 @@ Open a RustGIS or Jupyter notebook.	Een RustGIS- of Jupyter-notebook openen.
 open a standalone table first	open eerst een zelfstandige tabel
 Open an attribute table first.	Open eerst een attributentabel.
 Open an offline area to edit.	Een offline gebied openen om te bewerken.
+Open as a scan (a picture with no coordinates)	Openen als scan (een afbeelding zonder coördinaten)
 Open Attribute Table	Attributentabel openen
 Open browser again	Browser opnieuw openen
 Open Custom Template	Aangepast sjabloon openen
@@ -4461,6 +4464,7 @@ Read about a tool	Over een gereedschap gelezen
 Read and write files on this computer	Bestanden op deze computer lezen en schrijven
 Read Connection File	Verbindingsbestand lezen
 Read error	Leesfout
+Read every page (up to the limit)	Elke pagina lezen (tot de limiet)
 Read failed	Lezen mislukt
 Read features	Objecten gelezen
 Read features of {layer}	Objecten van {layer} gelezen

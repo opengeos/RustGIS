@@ -114,6 +114,7 @@ A flat scene centred on the view (azimuthal equidistant).	দৃশ্যকে 
 A GeoLens server's datasets, read as features.	একটি GeoLens সার্ভারের ডেটাসেট, ফিচার হিসেবে পড়া।
 A globe scene.	একটি গ্লোব দৃশ্য।
 A hidden class leaves its features unlabelled.	লুকানো শ্রেণির ফিচারগুলোতে লেবেল দেখানো হয় না।
+A JPEG with a GPS position is otherwise read as a geotagged photo: tick this for a map or plan to place with Georeference.	GPS অবস্থানসহ JPEG অন্যথায় জিওট্যাগ করা ছবি হিসেবে পড়া হয়: জিওরেফারেন্স দিয়ে বসানোর মতো মানচিত্র বা নকশার জন্য এটিতে টিক দিন।
 A key comes from {url}	একটি কী {url} থেকে আসে
 A key entered now will be kept for this session only.	এখন দেওয়া key শুধু এই সেশনের জন্য রাখা হবে।
 A key map and up to six detail maps, each numbered on it.	একটি key map এবং সর্বোচ্চ ছয়টি বিস্তারিত মানচিত্র, প্রতিটি তাতে নম্বর দেওয়া।
@@ -201,6 +202,7 @@ A Save As picker is already open.	“নাম দিয়ে সংরক্�
 A saved key could not be read. A key entered now will be kept for this session only.	সংরক্ষিত একটি key পড়া যায়নি। এখন দেওয়া key শুধু এই সেশনের জন্য রাখা হবে।
 A search area holds at most {n} shapes: Clear it to start again	একটি অনুসন্ধান এলাকায় সর্বোচ্চ {n}টি আকৃতি থাকে: আবার শুরু করতে মুছে ফেলুন
 A service import or refresh is already running.	একটি service import বা refresh ইতিমধ্যেই চলছে।
+A service sends a limited number of features at once: read the rest page by page, drawn as the service draws them.	একটি সার্ভিস একবারে সীমিত সংখ্যক ফিচার পাঠায়: বাকিগুলো পৃষ্ঠা ধরে ধরে পড়ুন, সার্ভিস যেভাবে আঁকে সেভাবে আঁকা হবে।
 A service's layers stay in their service group.	একটি service-এর layer-গুলো সেই service-এর group-এই থাকে।
 a sign-in is already open: finish it in its window, or close that window	একটি সাইন-ইন ইতিমধ্যে খোলা আছে: এর উইন্ডোতে এটি শেষ করুন, অথবা সেই উইন্ডো বন্ধ করুন
 a sign-in is already under way	একটি সাইন-ইন ইতিমধ্যে চলছে
@@ -631,7 +633,7 @@ Area	ক্ষেত্রফল
 Area (optional)	এলাকা (ঐচ্ছিক)
 Area cannot be measured: ring winds beyond one whole surface · Perimeter {perimeter}	এলাকা মাপা যায় না: রিং একটি পূর্ণ পৃষ্ঠের বাইরে ঘোরে · পরিধি {perimeter}
 Area of use	ব্যবহারের এলাকা
-area of use	Box\tসীমানা বাক্স
+area of use	ব্যবহারের এলাকা
 Area of use on a flat map	সমতল মানচিত্রে ব্যবহারের এলাকা
 Area of use on a globe	গ্লোবে ব্যবহারের এলাকা
 Area of use: longitude {w}° to {e}°, latitude {s}° to {n}°	ব্যবহারের এলাকা: দ্রাঘিমাংশ {w}° থেকে {e}°, অক্ষাংশ {s}° থেকে {n}°
@@ -824,6 +826,7 @@ Bound to the time slider	সময় স্লাইডারের সঙ্�
 Boundaries…	সীমানা…
 Bounding\nGeometry	সীমানা নির্ধারণের\nজ্যামিতি
 Box	বাক্স
+area of use	Box	সীমানা বাক্স
 Box (west, south, east, north)	বাক্স (পশ্চিম, দক্ষিণ, পূর্ব, উত্তর)
 Box Construction	বাক্স নির্মাণ
 Brazil	ব্রাজিল
