@@ -1045,8 +1045,20 @@ pub(in crate::cmd::layout) fn legend_patches(
                         if !had && !listed.iter().any(|x| x == class) {
                             return Err(not_listed(name, class, &listed));
                         }
+                        // Over a layer's one patch, a class's keeps the keys it doesn't give.
                         let patch = match c {
-                            Value::Object(c) => Some(given_patch(map, name, c)?),
+                            Value::Object(c) => {
+                                let g = given_patch(map, name, c)?;
+                                Some(match spread {
+                                    Some(p) if !g.is_empty() => LegendPatch {
+                                        fill: g.fill.or(p.fill),
+                                        outline: g.outline.or(p.outline),
+                                        width: g.width.or(p.width),
+                                        shape: g.shape.or(p.shape),
+                                    },
+                                    _ => g,
+                                })
+                            }
                             _ => None,
                         };
                         classes.push((class.clone(), patch));

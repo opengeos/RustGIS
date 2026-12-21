@@ -56,11 +56,17 @@ fn a_layer_or_class_gets_a_patch_of_its_own_and_its_symbol_again() {
     assert_eq!(now["Countries"]["classes"]["Africa"], json!({"fill": rgba("#112233")}));
     assert_eq!(now["Countries"]["classes"]["Europe"], json!({"fill": rgba("#010203")}));
     assert_eq!(now["Countries"]["classes"].get("Asia"), None);
+    // A class's patch over a layer's keeps the keys it doesn't give.
+    patch(&mut s, legend, json!({"Countries": {"outline": "#FFFFFF", "width": 2}}));
+    patch(&mut s, legend, json!({"Countries": {"Africa": {"fill": "#112233"}}}));
+    let now = patches(&s, legend);
+    assert_eq!(now["Countries"]["classes"]["Africa"], json!({"fill": rgba("#112233"), "outline": rgba("#FFFFFF"), "width": 2.0}));
+    assert_eq!(now["Countries"]["classes"]["Europe"], json!({"outline": rgba("#FFFFFF"), "width": 2.0}));
     // A class's `{}` takes away its own alone.
     patch(&mut s, legend, json!({"Countries": {"Europe": {}}}));
     let now = patches(&s, legend);
     assert_eq!(now["Countries"]["classes"].get("Europe"), None);
-    assert_eq!(now["Countries"]["classes"]["Africa"], json!({"fill": rgba("#112233")}));
+    assert_eq!(now["Countries"]["classes"]["Asia"], json!({"outline": rgba("#FFFFFF"), "width": 2.0}));
     // A layer's null or {}, a patch that changes nothing, and {} for all give back the symbols.
     for all in [json!({"Countries": null}), json!({"Countries": {}}), json!({"Countries": {"fill": null}}), json!({})] {
         patch(&mut s, legend, all.clone());
