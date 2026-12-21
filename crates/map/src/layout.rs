@@ -1058,6 +1058,7 @@ impl Layout {
                     show_layer_names,
                     class_labels,
                     hidden_classes,
+                    headings,
                     show_counts,
                     subtitle,
                     sizes,
@@ -1085,6 +1086,7 @@ impl Layout {
                         .map(|w| w.clamp(*LEGEND_WRAP_RANGE.start(), *LEGEND_WRAP_RANGE.end()));
                     cut |= class_labels.clamp();
                     cut |= hidden_classes.clamp();
+                    cut |= headings.clamp();
                     *text_size = layout_text_in_range(*text_size, LEGEND_TEXT_PT);
                     // A file's unknown name or wrong kind of value is read as a marker: back to the
                     // default.
@@ -1117,6 +1119,12 @@ impl Layout {
                             LegendFit::AdjustColumnsAndSize => LegendFit::AdjustSize,
                             kept => kept,
                         };
+                    }
+                    // Headings lay their blocks in the columns (#5196): what the commands refuse
+                    // beside them goes.
+                    if !headings.is_empty() {
+                        *one_row = false;
+                        column_breaks.clear();
                     }
                     // The same for the names labelled; a label is cut to its length, and a blank
                     // one shows the name, as it would without.

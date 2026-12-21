@@ -424,8 +424,8 @@ pub(in crate::cmd::layout) fn element_selectors(kind: &ElementKind) -> Option<Va
         ElementKind::Chart { frame, layer, field, label, group, stack, .. } => {
             json!({"frame":frame,"layer":layer,"field":field,"label":label,"group":group,"stack":stack})
         }
-        ElementKind::Legend { frame, exclude, layer_order, column_breaks, labels, class_labels, hidden_classes, .. } => {
-            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels,"hiddenClasses":hidden_classes})
+        ElementKind::Legend { frame, exclude, layer_order, column_breaks, labels, class_labels, hidden_classes, headings, .. } => {
+            json!({"frame":frame,"exclude":exclude,"layerOrder":layer_order,"columnBreaks":column_breaks,"labels":labels,"classLabels":class_labels,"hiddenClasses":hidden_classes,"headings":headings})
         }
         ElementKind::Colorbar { frame, layer, .. } => json!({"frame":frame,"layer":layer}),
         ElementKind::Profile(p) => json!({"frame":p.frame,"layer":p.layer,"section":p.section}),

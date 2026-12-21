@@ -143,6 +143,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
         labels: &LABELS,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &[],
         show_counts,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -155,7 +156,7 @@ fn asked(all_classes: bool, show_no_data: bool, show_counts: bool) -> LegendAske
 
 /// The text of each row of the legend `asked`, or `None` when it can't be read.
 fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
-    asked_rows(map, 1e6, asked, |rows| {
+    asked_rows(map, 1e6, asked, |rows, _| {
         rows.iter()
             .map(|r| match r {
                 LegendRow::Head(n) => n.to_string(),
@@ -165,6 +166,7 @@ fn texts(map: &mut Map, asked: &LegendAsked) -> Option<Vec<String>> {
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
+                LegendRow::Heading(h) => format!("# {h}"),
             })
             .collect()
     })
@@ -442,6 +444,7 @@ fn counts_page(all_classes: bool) -> rustgis_map::layout::Layout {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            headings: Default::default(),
             show_counts: rustgis_map::layout::FeatureCounts::from_shown(true),
             subtitle: Default::default(),
             sizes: Default::default(),

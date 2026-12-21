@@ -11523,10 +11523,38 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                 labels,
                 class_labels,
                 hidden_classes,
+                headings,
                 ..
             } = &mut e.kind
                 && frames.contains(frame)
             {
+                // What its headings name (#5196) goes the same way as its order: copied beside the old
+                // name, renamed with it, or dropped with the layer.
+                for h in &mut headings.list {
+                    let classes = h.classes.iter().filter(|(n, _)| n.eq_ignore_ascii_case(old)).map(|(_, c)| c.clone()).next();
+                    match new {
+                        Some(_) if copy && shared => {}
+                        Some(n) if copy => {
+                            copy_listed(&mut h.layers, old, n);
+                            if !h.classes.keys().any(|k| k.eq_ignore_ascii_case(n)) {
+                                h.classes.extend(classes.map(|c| (n.to_string(), c)));
+                            }
+                        }
+                        Some(n) => {
+                            rename_listed(&mut h.layers, old, n);
+                            h.classes.retain(|k, _| !k.eq_ignore_ascii_case(old));
+                            if let Some(c) = classes {
+                                let into = h.classes.entry(n.to_string()).or_default();
+                                let add: Vec<String> = c.into_iter().filter(|c| !into.contains(c)).collect();
+                                into.extend(add);
+                            }
+                        }
+                        None => {
+                            h.layers.retain(|x| !x.eq_ignore_ascii_case(old));
+                            h.classes.retain(|k, _| !k.eq_ignore_ascii_case(old));
+                        }
+                    }
+                }
                 // Its label (#1654), moved off the old name — or copied when another layer still
                 // bears it (#4142) — onto the new one unless another layer bears that name, whose
                 // label (or none) the renamed layer then shares, or copying would push the legend

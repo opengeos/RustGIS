@@ -789,6 +789,15 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             _ => None,
         }
     };
+    // And its headings (#5196), the list given in place of its own.
+    let new_headings = {
+        let l = s.project.layouts.get(li).ok_or("no layout")?;
+        match l.element(id).map(|e| &e.kind) {
+            Some(ElementKind::Legend { frame, .. }) => legend_headings(s, (l, *frame), p)?,
+            _ if p.get("headings").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_HEADINGS.into()),
+            _ => None,
+        }
+    };
     // Its background (#2257): the keys given over those it has, or none with null.
     let new_background = {
         let e = s.project.layouts.get(li).and_then(|l| l.element(id)).ok_or_else(|| format!("no element {id}"))?;
@@ -895,12 +904,17 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     if new_one_row.is_some() && !is_legend {
         return Err(ONLY_LEGEND_ONE_ROW.into());
     }
-    if let Some(ElementKind::Legend { column_breaks, one_row, columns, fit, .. }) = kind_of {
+    if let Some(ElementKind::Legend { column_breaks, one_row, columns, fit, headings, .. }) = kind_of {
         columns_set_elsewhere(
             new_one_row.unwrap_or(*one_row),
             (new_breaks.as_deref().unwrap_or(column_breaks), new_breaks.is_some()),
             (new_columns.unwrap_or(*columns), new_columns.is_some()),
             (new_fit.unwrap_or(*fit), new_fit.is_some()),
+        )?;
+        headings_beside_breaks(
+            new_headings.as_ref().map_or(!headings.is_empty(), |h| !h.is_empty()),
+            new_one_row.unwrap_or(*one_row),
+            new_breaks.as_deref().unwrap_or(column_breaks),
         )?;
     }
     // A picture's new image, or its file read again, before anything changes; refused before any
@@ -1097,6 +1111,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             show_layer_names,
             class_labels,
             hidden_classes,
+            headings,
             show_counts,
             subtitle,
             sizes,
@@ -1143,6 +1158,9 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
             }
             if let Some(given) = new_hidden_classes {
                 *hidden_classes = given;
+            }
+            if let Some(list) = new_headings {
+                headings.list = list;
             }
             if let Some(names) = new_exclude {
                 *exclude = names;
