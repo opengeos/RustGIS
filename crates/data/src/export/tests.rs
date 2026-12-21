@@ -254,6 +254,7 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                         lonlat_extent: Some(lonlat_extent),
                         declaration_changes: written.declaration_changes,
                         read_notes: src.info().notes.clone(),
+                        written_geometry: Some(whole.geometry_type),
                         ..Default::default()
                     };
                     assert_eq!(streamed, expected, "{what}");
@@ -301,6 +302,7 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                     unheld_yes_no: if ext == "gpkg" { crate::io::unheld_yes_no(&whole) } else { Vec::new() },
                     written_values: if ext == "fgb" { crate::io::written_values(whole.features.rows(), &whole.fields) } else { Vec::new() },
                     date_messages: Vec::new(),
+                    written_geometry: Some(whole.geometry_type),
                     ..Default::default()
                 };
                 assert_eq!(streamed, expected, "{what}");
@@ -339,6 +341,7 @@ fn projected_shapefile_export_reports_the_same_extent_and_losses_in_chunks() {
             unplaced: 1,
             not_utf8_in: src.text_encoding(),
             lonlat_extent: Some(extent),
+            written_geometry: Some(GeometryType::Point),
             ..Default::default()
         }
     );
