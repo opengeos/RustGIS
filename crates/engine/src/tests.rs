@@ -36,6 +36,9 @@ mod add_sql_ahead;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/deferred_own_passwords.rs"]
+mod deferred_own_passwords;
 #[cfg(all(feature = "geolibre", not(target_arch = "wasm32")))]
 #[path = "tests/geolibre_left.rs"]
 mod geolibre_left;
@@ -175,6 +178,8 @@ mod browser_exports;
 mod crs_block;
 #[path = "tests/held_layers.rs"]
 mod held_layers;
+#[path = "tests/polygon_on_left.rs"]
+mod polygon_on_left;
 
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/engineering_crs.rs"]
@@ -220,6 +225,9 @@ mod tiled_files;
 #[path = "tests/layout_pictures.rs"]
 mod layout_pictures;
 
+#[path = "tests/layout_picture_clip.rs"]
+mod layout_picture_clip;
+
 #[path = "tests/layout_anchor.rs"]
 mod layout_anchor;
 
@@ -253,6 +261,8 @@ mod layer_credit;
 mod layout_credits;
 #[path = "tests/layout_page_scale.rs"]
 mod layout_page_scale;
+#[path = "tests/layout_publication_sources.rs"]
+mod layout_publication_sources;
 #[path = "tests/map_credits.rs"]
 mod map_credits;
 
@@ -273,8 +283,13 @@ mod layout_legend_class_labels;
 #[path = "tests/layout_legend_frame.rs"]
 mod layout_legend_frame;
 
+#[path = "tests/layout_legend_headings.rs"]
+mod layout_legend_headings;
 #[path = "tests/layout_legend_hidden_classes.rs"]
 mod layout_legend_hidden_classes;
+
+#[path = "tests/layout_legend_patches.rs"]
+mod layout_legend_patches;
 
 #[path = "tests/layout_legend_order.rs"]
 mod layout_legend_order;
@@ -366,6 +381,7 @@ fn plugin_store_turn() -> std::sync::MutexGuard<'static, ()> {
 
 static NO_CLASS_LABELS: rustgis_map::layout::ClassLabels = rustgis_map::layout::ClassLabels::NONE;
 static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
+static NO_PATCHES: rustgis_map::layout::LegendPatches = rustgis_map::layout::LegendPatches::NONE;
 
 fn world() -> Session {
     isolate_plugins();
@@ -9393,6 +9409,8 @@ fn a_legend_titled_past_its_box_says_the_rows_the_wrapped_title_takes() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &[],
+        patches: &NO_PATCHES,
         show_counts: false,
         one_row: false,
         patch: (16.0, 9.0),
@@ -9444,6 +9462,8 @@ fn a_manual_legend_that_overflows_still_warns_and_a_fitted_one_does_not() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &[],
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -9506,6 +9526,8 @@ fn a_fit_that_cannot_make_a_legend_fit_says_so() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &[],
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -9595,6 +9617,8 @@ fn a_report_says_the_fitted_legends_on_its_layouts_that_no_longer_fit() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &[],
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -9670,6 +9694,8 @@ fn a_fitted_legend_that_no_longer_fits_says_so_at_export() {
         labels: &labels,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &[],
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -9881,7 +9907,7 @@ fn legend_notices_and_publications_are_as_before() {
     }
     let mut laid = Vec::new();
     let mut columns = Vec::new();
-    for p in [json!({}), json!({"style": "panel"}), json!({"profile": "thesis-half"})] {
+    for p in [json!({"sources": []}), json!({"style": "panel", "sources": []}), json!({"profile": "thesis-half", "sources": []})] {
         let mut s = world();
         let r = s.run("layout.publication", &p).unwrap();
         let layout = s.project.layouts.last().unwrap();
@@ -10006,7 +10032,14 @@ fn layout_colorbars_follow_a_raster() {
     // No raster yet: it follows the top visible one once there is one.
     let id = s.run("layout.addElement", &json!({"kind": "colorbar"})).unwrap()["element"].as_u64().unwrap() as u32;
     assert!(matches!(kind(&s, id), ElementKind::Colorbar { layer: None, ticks: 5, reverse: false, .. }), "{:?}", kind(&s, id));
-    assert!(s.run("layout.addElement", &json!({"kind": "colorbar", "layer": "Countries"})).is_err(), "a feature layer has no colour scale");
+    // A feature layer without Graduated Colors has no scale, and the refusal says what a colorbar shows (#5197).
+    let err = s.run("layout.addElement", &json!({"kind": "colorbar", "layer": "Lakes"})).unwrap_err();
+    assert_eq!(err, format!("'Lakes' is drawn by a single symbol: {}", rustgis_map::layout::COLORBAR_SHOWS));
+    // Countries is drawn by Graduated Colors: its colorbar shows its classes.
+    let classes =
+        s.run("layout.addElement", &json!({"kind": "colorbar", "layer": "Countries"})).unwrap()["element"].as_u64().unwrap() as u32;
+    assert!(matches!(kind(&s, classes), ElementKind::Colorbar { layer: Some(ref l), .. } if l == "Countries"), "{:?}", kind(&s, classes));
+    s.run("layout.removeElement", &json!({"element": classes})).unwrap();
     // A tick count out of range is refused, not held to 2 or 21; one in range says nothing.
     let count = s.project.layouts[0].elements.len();
     for ticks in [json!(100), json!(1e9), json!(0), json!(1), json!(3.6)] {
@@ -10045,8 +10078,7 @@ fn layout_colorbars_follow_a_raster() {
         k => panic!("{k:?}"),
     }
     // Edited: a bad value changes nothing.
-    for bad in [json!({"orientation": "diagonal"}), json!({"tickSide": "inside"}), json!({"layer": "Countries"}), json!({"layer": "nope"})]
-    {
+    for bad in [json!({"orientation": "diagonal"}), json!({"tickSide": "inside"}), json!({"layer": "Lakes"}), json!({"layer": "nope"})] {
         let mut p = bad.clone();
         p["element"] = json!(named);
         assert!(s.run("layout.update", &p).is_err(), "{bad}");
@@ -10922,7 +10954,7 @@ fn publication_surrounds_keep_off_the_data() {
     // No data in any corner: each in its own.
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": square("middle", (4.0, 4.0, 6.0, 6.0))})).unwrap();
-    let r = s.run("layout.publication", &json!({"extent": extent, "author": ""})).unwrap();
+    let r = s.run("layout.publication", &json!({"extent": extent, "author": "", "sources": []})).unwrap();
     let corners: Vec<_> = ["Locator", "North Arrow", "Legend Box", "Scale Box"].iter().map(|n| corner_of(&s, n)).collect();
     assert_eq!(corners, ["top left", "top right", "bottom left", "bottom right"], "{r}");
     assert!(r["warnings"].as_array().unwrap().is_empty() && r["moved"] == json!([]), "{r}");
@@ -10934,7 +10966,7 @@ fn publication_surrounds_keep_off_the_data() {
     // look covered (a closed port, never asked).
     s.map_mut().basemap = rustgis_map::Basemap::Ocean;
     s.map_mut().tiles.push(rustgis_map::TileLayer::new("Streets", rustgis_map::TileKind::Raster, "http://127.0.0.1:9/{z}/{x}/{y}.png"));
-    let r = s.run("layout.publication", &json!({"extent": extent, "author": ""})).unwrap();
+    let r = s.run("layout.publication", &json!({"extent": extent, "author": "", "sources": []})).unwrap();
     assert!(s.map().basemap == rustgis_map::Basemap::Ocean && s.map().label_lock.is_none() && s.map().tiles.len() == 1);
     assert_ne!(corner_of(&s, "Legend Box"), "bottom left", "{r}");
     s.map_mut().tiles.clear();
@@ -10948,14 +10980,14 @@ fn publication_surrounds_keep_off_the_data() {
     pale.run("layer.addData", &json!({"path": square("pale", (-20.0, -20.0, 5.0, 5.0))})).unwrap();
     pale.run("layer.color", &json!({"layer": "pale", "color": "#FAFAF5"})).unwrap();
     pale.run("layer.outline", &json!({"layer": "pale", "color": "#00000000", "width": 0})).unwrap();
-    let rp = pale.run("layout.publication", &json!({"extent": extent, "author": ""})).unwrap();
+    let rp = pale.run("layout.publication", &json!({"extent": extent, "author": "", "sources": []})).unwrap();
     assert_ne!(corner_of(&pale, "Legend Box"), "bottom left", "{rp}");
     s.run("layout.export", &json!({"path": dir.join("corner.png").display().to_string(), "dpi": 72})).unwrap();
     // Data everywhere (a context layer filling the frame): nowhere better, so nothing said and each
     // in its own corner.
     let mut s = Session::new(Project::default());
     s.run("layer.addData", &json!({"path": square("all", (-30.0, -30.0, 40.0, 40.0))})).unwrap();
-    let r = s.run("layout.publication", &json!({"extent": extent, "author": "", "decimal": ","})).unwrap();
+    let r = s.run("layout.publication", &json!({"extent": extent, "author": "", "sources": [], "decimal": ","})).unwrap();
     assert!(!r["warnings"].to_string().contains("on what the map shows") && r["moved"] == json!([]), "{r}");
     assert_eq!(corner_of(&s, "Legend Box"), "bottom left");
     // A decimal comma, set by the command and by layout.page; anything else refused.
@@ -14786,6 +14818,51 @@ fn plugin_settings_are_erased_by_uninstalling_the_plugin() {
     s.run("plugin.uninstall", &json!({"id": "eng-set-install"})).unwrap();
     assert!(!record.exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A plugin tool's layer parameters are given in the system their `crs` asks for, through the
+/// session's own inputs: the layer's own exactly, the map's after `map.projection`, and the
+/// default without one (#1934).
+#[test]
+fn plugin_tool_layer_inputs_take_a_crs() {
+    use crate::cmd::gp::plugin_start;
+    let mut s = world();
+    let mut m: Value = serde_json::from_str(&rustgis_plugins::testing::manifest("eng-tool-crs", &[])).unwrap();
+    m["tools"][0]["params"][0]["crs"] = json!("layer");
+    m["tools"][0]["params"].as_array_mut().unwrap().extend([
+        json!({"name": "onMap", "label": "On map", "kind": "layer", "crs": "map"}),
+        json!({"name": "plain", "label": "Plain", "kind": "layer"}),
+    ]);
+    let bytes =
+        rustgis_plugins::testing::zip_of(&[("plugin.json", m.to_string().as_bytes()), ("plugin.wasm", &rustgis_plugins::testing::wasm())]);
+    rustgis_plugins::load(rustgis_plugins::Package::from_zip(&bytes).unwrap(), "test").unwrap();
+    let text = r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"EPSG:32637"}},
+        "features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[500000.0,3320000.0]}}]}"#;
+    let (ds, _) = rustgis_data::io::read_geojson(text, "Mine").unwrap();
+    s.map_mut().add_dataset(ds);
+    let run = plugin_start(&mut s, "plugin:eng-tool-crs/m", &json!({"input": "Mine", "onMap": "Cities", "plain": "Cities"}));
+    // "Cities" asked for in the map's system and in longitude/latitude: refused, naming both.
+    let e = run.err().unwrap();
+    assert!(e.contains("'onMap' and 'plain'"), "{e}");
+    // On the globe, the map's system is Web Mercator.
+    let run = plugin_start(&mut s, "plugin:eng-tool-crs/m", &json!({"input": "Mine", "onMap": "Cities"})).unwrap();
+    let layers = &run.request()["layers"];
+    assert_eq!(layers["Mine"]["crs"]["properties"]["name"], "EPSG:32637");
+    assert_eq!(layers["Mine"]["features"][0]["geometry"]["coordinates"], json!([500000.0, 3320000.0]));
+    assert_eq!(layers["Cities"]["crs"]["properties"]["name"], "EPSG:3857");
+    // Then the map's projection; cities it can't place are refused, never dropped.
+    s.run("map.projection", &json!({"type": "EPSG:32637"})).unwrap();
+    let run = plugin_start(&mut s, "plugin:eng-tool-crs/m", &json!({"input": "Cities", "onMap": "Mine"})).unwrap();
+    assert_eq!(run.request()["layers"]["Mine"]["crs"]["properties"]["name"], "EPSG:32637");
+    s.run("map.projection", &json!({"type": "EPSG:32617"})).unwrap();
+    let e = plugin_start(&mut s, "plugin:eng-tool-crs/m", &json!({"input": "Mine", "onMap": "Cities"})).err().unwrap();
+    assert!(e.contains("onMap: crs:") && e.contains("can't be placed in"), "{e}");
+    // Without a crs: longitude/latitude with no member, as before.
+    let run = plugin_start(&mut s, "plugin:eng-tool-crs/m", &json!({"input": "Cities", "plain": "Mine"})).unwrap();
+    let mine = &run.request()["layers"]["Mine"];
+    assert!(mine.get("crs").is_none(), "{mine}");
+    assert!((mine["features"][0]["geometry"]["coordinates"][0].as_f64().unwrap() - 39.0).abs() < 1e-6, "{mine}");
+    rustgis_plugins::unload("eng-tool-crs");
 }
 
 #[test]
@@ -19359,6 +19436,163 @@ fn stac_download_writes_a_list_of_what_it_saved() {
     std::fs::write(dir.join("mine.json"), own).unwrap();
     let why = run(&mut s, &[json!({"url": format!("{base}/c.json")})], "mine.json").unwrap_err();
     assert!(why.contains("isn't a list") && std::fs::read_to_string(dir.join("mine.json")).unwrap() == own, "{why}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `stac.download` with `list` (#4763): a range item (`datetime: null`) keeps its `start_datetime`
+/// and `end_datetime`, and never invents an end when the item has none.
+#[test]
+fn stac_download_list_keeps_range_dates_when_datetime_is_null() {
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-list-range-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let full = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "range", "geometry": null,
+        "properties": {"datetime": null, "start_datetime": "2025-01-01T00:00:00Z", "end_datetime": "2025-01-31T23:59:59Z"},
+        "links": [],
+        "assets": {"data": {"href": "./range.tif", "type": "image/tiff", "roles": ["data"]}},
+    });
+    let open = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "open", "geometry": null,
+        "properties": {"datetime": null, "start_datetime": "2025-02-01T00:00:00Z"},
+        "links": [],
+        "assets": {"data": {"href": "./open.tif", "type": "image/tiff", "roles": ["data"]}},
+    });
+    let (base, _) = serve_files(vec![
+        ("/range.json".into(), full.to_string().into_bytes()),
+        ("/range.tif".into(), b"range".to_vec()),
+        ("/open.json".into(), open.to_string().into_bytes()),
+        ("/open.tif".into(), b"open".to_vec()),
+    ]);
+    let mut s = Session::new(Project::default());
+    let items = json!([{"url": format!("{base}/range.json")}, {"url": format!("{base}/open.json")}]);
+    s.run("stac.download", &json!({"items": items, "folder": dir, "list": "mosaic.json"})).unwrap();
+    let list: Value = serde_json::from_slice(&std::fs::read(dir.join("mosaic.json")).unwrap()).unwrap();
+    let features = list["features"].as_array().unwrap();
+    assert_eq!(features.len(), 2, "{list}");
+    assert_eq!(features[0]["properties"].get("datetime"), Some(&Value::Null), "{list}");
+    assert_eq!(features[0]["properties"]["start_datetime"], "2025-01-01T00:00:00Z", "{list}");
+    assert_eq!(features[0]["properties"]["end_datetime"], "2025-01-31T23:59:59Z", "{list}");
+    assert_eq!(features[1]["properties"].get("datetime"), Some(&Value::Null), "{list}");
+    assert_eq!(features[1]["properties"]["start_datetime"], "2025-02-01T00:00:00Z", "{list}");
+    assert!(features[1]["properties"].get("end_datetime").is_none(), "{list}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `stac.download` with `list` (#4763): an item at a STAC API `/collections/<c>/items/<id>` address
+/// keeps its `collection` field together with a `collection` link (without query or fragment).
+#[test]
+fn stac_download_list_links_collection_from_stac_api_address() {
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-list-coll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plain = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "tile1", "collection": "sentinel-2", "geometry": null,
+        "properties": {"datetime": "2025-03-01T00:00:00Z"},
+        "links": [],
+        "assets": {"data": {"href": "./tile1.tif", "type": "image/tiff", "roles": ["data"]}},
+    });
+    let encoded = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "tile 2", "collection": "my coll", "geometry": null,
+        "properties": {"datetime": "2025-03-02T00:00:00Z"},
+        "links": [],
+        "assets": {"data": {"href": "./tile2.tif", "type": "image/tiff", "roles": ["data"]}},
+    });
+    let (base, _) = serve_files(vec![
+        ("/v1/collections/sentinel-2/items/tile1?f=json".into(), plain.to_string().into_bytes()),
+        ("/v1/collections/sentinel-2/items/tile1.tif".into(), b"t1".to_vec()),
+        ("/v1/collections/my%20coll/items/tile%202".into(), encoded.to_string().into_bytes()),
+        ("/v1/collections/my%20coll/items/tile2.tif".into(), b"t2".to_vec()),
+    ]);
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let items = json!([
+        {"url": format!("{base}/v1/collections/sentinel-2/items/tile1?f=json#top")},
+        {"url": format!("{base}/v1/collections/my%20coll/items/tile%202")},
+    ]);
+    s.run("stac.download", &json!({"items": items, "folder": dir, "list": "mosaic.json"})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
+    let list: Value = serde_json::from_slice(&std::fs::read(dir.join("mosaic.json")).unwrap()).unwrap();
+    let features = list["features"].as_array().unwrap();
+    assert_eq!(features.len(), 2, "{list}");
+    assert_eq!(features[0]["collection"], "sentinel-2", "{list}");
+    assert_eq!(features[0]["links"], json!([{"rel": "collection", "href": format!("{base}/v1/collections/sentinel-2")}]), "{list}");
+    assert_eq!(features[1]["collection"], "my coll", "{list}");
+    assert_eq!(features[1]["links"], json!([{"rel": "collection", "href": format!("{base}/v1/collections/my%20coll")}]), "{list}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `stac.download` with `list` (#4763): an item whose address does not match STAC API layout
+/// (or names another collection) omits `collection` so the entry does not carry one without a link.
+#[test]
+fn stac_download_list_omits_collection_without_api_address() {
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-list-nocoll-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let plain = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "a", "collection": "sentinel-2", "geometry": null,
+        "properties": {"datetime": "2025-04-01T00:00:00Z"},
+        "links": [],
+        "assets": {"data": {"href": "./a.tif", "type": "image/tiff", "roles": ["data"]}},
+    });
+    let mismatch = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "b", "collection": "sentinel-2", "geometry": null,
+        "properties": {"datetime": "2025-04-02T00:00:00Z"},
+        "links": [],
+        "assets": {"data": {"href": "./b.tif", "type": "image/tiff", "roles": ["data"]}},
+    });
+    let (base, _) = serve_files(vec![
+        ("/a.json".into(), plain.to_string().into_bytes()),
+        ("/a.tif".into(), b"a".to_vec()),
+        ("/v1/collections/other/items/b".into(), mismatch.to_string().into_bytes()),
+        ("/v1/collections/other/items/b.tif".into(), b"b".to_vec()),
+    ]);
+    let mut s = Session::new(Project::default());
+    let items = json!([
+        {"url": format!("{base}/a.json")},
+        {"url": format!("{base}/v1/collections/other/items/b")},
+    ]);
+    let mark = s.notice_mark();
+    s.run("stac.download", &json!({"items": items, "folder": dir, "list": "mosaic.json"})).unwrap();
+    let notices = s.notices_since(mark);
+    let dropped: Vec<_> = notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::DroppedReference)).collect();
+    assert!(dropped.len() == 1 && dropped[0].text.contains("2 item(s)") && dropped[0].text.contains("mosaic.json"), "{notices:?}");
+    let list: Value = serde_json::from_slice(&std::fs::read(dir.join("mosaic.json")).unwrap()).unwrap();
+    let features = list["features"].as_array().unwrap();
+    let ids: Vec<_> = features.iter().map(|f| f["id"].as_str()).collect();
+    assert_eq!(ids, [Some("a"), Some("b")], "{list}");
+    for feature in features {
+        assert!(feature.get("collection").is_none(), "{feature}");
+        assert_eq!(feature["links"], json!([]), "{feature}");
+    }
+    // Without `list`, no list is written and no DroppedReference notice is emitted.
+    let mark = s.notice_mark();
+    s.run("stac.download", &json!({"items": items, "folder": dir})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// `stac.download` with `list` (#4763): an item with its own `datetime` stays unchanged, with no
+/// `start_datetime` or `end_datetime` added.
+#[test]
+fn stac_download_list_keeps_own_datetime_without_range_fields() {
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-list-own-dt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let item = json!({
+        "type": "Feature", "stac_version": "1.0.0", "id": "dated", "geometry": null,
+        "properties": {
+            "datetime": "2025-05-01T12:00:00Z",
+            "start_datetime": "2025-05-01T00:00:00Z",
+            "end_datetime": "2025-05-01T23:59:59Z",
+        },
+        "links": [],
+        "assets": {"data": {"href": "./dated.tif", "type": "image/tiff", "roles": ["data"]}},
+    });
+    let (base, _) = serve_files(vec![("/dated.json".into(), item.to_string().into_bytes()), ("/dated.tif".into(), b"d".to_vec())]);
+    let mut s = Session::new(Project::default());
+    s.run("stac.download", &json!({"items": [{"url": format!("{base}/dated.json")}], "folder": dir, "list": "mosaic.json"})).unwrap();
+    let list: Value = serde_json::from_slice(&std::fs::read(dir.join("mosaic.json")).unwrap()).unwrap();
+    let props = &list["features"][0]["properties"];
+    assert_eq!(props["datetime"], "2025-05-01T12:00:00Z", "{list}");
+    assert!(props.get("start_datetime").is_none(), "{list}");
+    assert!(props.get("end_datetime").is_none(), "{list}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -37975,6 +38209,60 @@ fn layer_commands_act_on_the_whole_layer_selection() {
     assert_eq!(names(&s).len(), 4);
 }
 
+#[test]
+fn graduated_colors_checks_the_automatic_class_count() {
+    use rustgis_map::Renderer;
+    let mut s = world();
+    let id = s.map().layer_by_name("Countries").unwrap().id;
+    let renderer = |s: &Session| s.map().layer(id).unwrap().renderer.clone();
+    let graduated = || json!({"layer": id, "type": "graduated", "field": "pop_est", "method": "equalInterval"});
+
+    s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "field": "pop_est", "method": "equalInterval", "classes": 3}))
+        .unwrap();
+    let before = renderer(&s);
+    for bad in [json!(20), json!(0), json!(2.6), json!(-1), json!("abc"), json!(false)] {
+        let error = format!("classes {bad}: Graduated Colors takes a whole number of classes from 1 to 12");
+        let mut p = graduated();
+        p["classes"] = bad;
+        assert_eq!(s.run("layer.symbology", &p), Err(error), "{p}");
+        assert_eq!(renderer(&s), before, "{p}");
+    }
+
+    // A refused automatic count is checked before walking the rows selected by the definition
+    // query. Manual bounds below still ignore the count instead of validating it up front.
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": "continent = 'Atlantis'"})).unwrap();
+    let mut refused = graduated();
+    refused["classes"] = json!(20);
+    assert_eq!(s.run("layer.symbology", &refused), Err("classes 20: Graduated Colors takes a whole number of classes from 1 to 12".into()));
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": ""})).unwrap();
+
+    for (asked, want) in [(Some(json!(1)), 1), (Some(json!(12)), 12), (Some(json!("5")), 5), (None, 5), (Some(Value::Null), 5)] {
+        let mut p = graduated();
+        if let Some(n) = asked {
+            p["classes"] = n;
+        }
+        s.run("layer.symbology", &p).unwrap();
+        let Renderer::Graduated { breaks, .. } = renderer(&s) else { panic!("{p}") };
+        assert_eq!(breaks.len(), want, "{p}");
+    }
+
+    let mark = s.notice_mark();
+    s.run(
+        "layer.symbology",
+        &json!({
+            "layer": id,
+            "type": "graduated",
+            "field": "pop_est",
+            "method": "manual",
+            "breaks": [10_000_000, 50_000_000],
+            "classes": 20
+        }),
+    )
+    .unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text == "Countries: classes ignored, the manual breaks make 3 classes"), "{notices:?}");
+}
+
 /// Manual classes on a layer read in place (#2497): its features are those of the last view read,
 /// so its range is unknown. The first class takes every value up to its bound and one more class
 /// every value past the last, whatever the view holds, and the classes are saved with the project.
@@ -38051,6 +38339,11 @@ fn manual_breaks_on_a_layer_read_in_place_are_open_at_both_ends() {
     assert_eq!((breaks.len(), breaks.get(..11), breaks.last(), min), (12, twelve.get(..11), Some(&OPEN_ABOVE), OPEN_BELOW));
     // Manual with no bounds to keep starts from the view's classes, open at both ends.
     s.run("layer.symbology", &json!({"layer": id, "type": "single"})).unwrap();
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": "height < 0"})).unwrap();
+    let refused =
+        s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "field": "height", "method": "manual", "classes": 20}));
+    assert_eq!(refused, Err("classes 20: Graduated Colors takes a whole number of classes from 1 to 12".into()));
+    s.run("layer.definitionQuery", &json!({"layer": id, "where": ""})).unwrap();
     s.run("layer.symbology", &json!({"layer": id, "type": "graduated", "field": "height", "method": "manual", "classes": 3})).unwrap();
     let (breaks, min, method) = classes(&s);
     assert_eq!((breaks.len(), breaks.last(), min, method), (3, Some(&OPEN_ABOVE), OPEN_BELOW, ClassMethod::Manual));
@@ -46241,6 +46534,7 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         bold: false,
         italic: false,
         align: TextAlign::Left,
+        justify: false,
         letter_spacing: 0.0,
         font: FontFamily::Sans,
         font_name: None,

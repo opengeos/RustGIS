@@ -34,7 +34,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     under Landscape): a frame and margin, the title and subtitle,
     the map, and a footer of two boxed columns (sources, and the cartographic reference; one
     with nothing in it is left out, the other taking the width) with a note and the authorship
-    under them. When the legend sits at the right of the map (its right edge in the frame's
+    under them. Without an explicit `"sources"` list, a sheet fills Sources with the distinct
+    credits of the visible layers (tile basemap and overlay attributions last) and warns about any
+    visible layer that has no credit (or whose tile metadata isn't read yet); pass `"sources": []`
+    to leave Sources empty. When the legend sits at the right of the map (its right edge in the frame's
     right tenth), starting between 45 % and 70 % of the frame's width, the right column starts
     where the legend does, unless its texts would then need a taller box. Text sizes follow the
     sheet's short side: an A3's are 1.41 times an A4's, an A0's four times. So do the legend's
@@ -717,7 +720,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     short fills each column in turn and leaves out the last rows (a **Fit**, below, can change
     that).
     A legend says when its box loses rows or closes its columns up when it is given `"columns"`,
-    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"hiddenClasses"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`, `"fallback"`, `"titleBold"`, `"layerNameBold"`,
+    `"textSize"` (`null` included), `"showNoData"`, `"labels"`, `"classLabels"`, `"hiddenClasses"`, `"headings"`, `"patches"`, `"fit"`, `"showLayerNames"`, `"showCounts"`, `"title"`, `"subtitle"`, `"sizes"`, `"patchWidth"`, `"patchHeight"`, `"wrapWidth"`, `"font"`, `"fallback"`, `"titleBold"`, `"layerNameBold"`,
     `"labelBold"`, `"titleSizeFactor"`, `"layerNameSizeFactor"` or `"labelSizeFactor"` (each of these six
     also when it is `null`), and,
     in columns, at a text size of its own or with a fit, when its box, the order of its layers or
@@ -872,6 +875,61 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     layer leaves out what the legend leaves out for that name. If the layer's label for a class
     changes later, the legend lists that class again. A project or layout file with such a legend lists it in its
     `requires`.
+  - **Headings** (`"headings"`): a list of headings, each starting a block of the layers and classes
+    it names, as a geological sheet groups its units by age:
+    `layout.update {"element": 3, "headings": [{"text": "Cenozoic", "classes": {"Geology": ["Q", "N"]}}, {"text": "Mesozoic", "layers": ["Intrusions"]}]}`.
+    A class is named as in `"hiddenClasses"`, by the label the layer shows for it, and goes under
+    the heading that names it rather than the one naming its layer; a layer's name is drawn over its
+    classes in each block that holds some. A point layer's nested sizes (`"sizes": "nested"`) make
+    one row, which stays together under the first heading that names one of them; a size named
+    under another heading is said as not shown. Within a block the rows keep the map's order, and what no
+    heading names stays first, before the first heading. A heading is bold and a little larger than
+    a layer's name (10.5 points at the default text size), in the layer names' colour, weight and
+    size factor. Blocks are laid in the legend's columns as rows are: a block isn't split across
+    columns unless it is taller than one. At most 100 headings of 200 characters each, naming 1000
+    layers and classes in all; a blank or longer text, a heading that names nothing, a layer the
+    map hasn't, a class its layer doesn't list, or a layer or class named twice is refused, and so
+    are headings beside `"oneRow"` or `"columnBreaks"`. A name the legend's headings hold already
+    is kept even once it no longer matches (its class gone with a change of the layer's style, or
+    its layer not in the map the frame now shows), so the rest can still be edited. When the legend is added,
+    or given what changes what it lists (`"headings"`, `"exclude"`, `"hiddenClasses"`,
+    `"allClasses"`, `"hideOther"`, `"showNoData"`, `"sizes"`) or what its fit is checked for, what a
+    heading names that the legend doesn't show under it (a layer left out, a class hidden or not
+    drawn in the frame; all of it when the frame shows no map of the project) is said; a move, a
+    change of its look or a later change to the map alone says nothing, and a heading with nothing
+    under it isn't drawn. `[]` takes them off; the Format pane lists
+    them, with their names on hover, and takes one off with **Remove**; while a legend has
+    headings, **One row** and the column marks are off. They follow a renamed layer as its class
+    labels do: renamed onto the name of another layer, or one a heading names already, its places
+    under headings are dropped, which is said; a heading left naming nothing, by a rename or a
+    layer removed, is taken off, which is said too. A project or layout file with such a legend
+    lists it in its `requires`; one whose heading names nothing, or a layer or class twice, is
+    brought into range on opening.
+  - **Patches** (`"patches"`, or the colour button beside a class in the Layers section): a patch
+    of the legend's own for a layer or a class, drawn in place of its symbol's colours while the map
+    keeps the symbol, a white outline on white paper say:
+    `layout.update {"element": 3, "patches": {"Study area": {"fill": "#8C8C8C", "outline": "#FFFFFF", "width": 2}}}`
+    gives the layer's row a grey box with a white outline. A patch takes `"fill"` (an area's or a
+    point's), `"outline"` (a line's colour, an area's or a point's outline), `"width"` (of the line
+    or outline, 0 to 20 points) and, for a line or polygon layer, `"shape"`: `"box"` or `"line"`
+    draws the row as a polygon's patch or a line's zigzag (a line drawn as a box is clear inside
+    unless given a fill). Each key left out keeps the symbol's, and a point marker keeps its shape
+    and size.
+    A patched row is drawn plain: the layer's stacked strokes and fills, with their dashes and
+    hatches, aren't drawn in it. In a block of nested sizes a patched marker takes the patch too,
+    and one whose patch gives a width gets no edge in the legend's ink. `{"<layer>": {…}}` gives one patch to all of a layer's rows, and
+    `{"<layer>": {"<class label>": {…}}}` one to a class, named as in `"classLabels"`. A layer's
+    patch replaces what it had, a class's that class's; a class's patch on a layer of one patch
+    keeps the layer patch's keys it doesn't give (rather than the symbol's) and gives that patch to
+    its other classes, each its own from then on. A layer's or class's `null`
+    or `{}` gives back its symbol (as does a layer's object of only `null`s for the patch's keys:
+    a class labelled `fill`, `outline`, `width` or `shape` is given its patch as an object), and
+    `{}` every layer's. A layer or class it can't find is refused, and so is a
+    shape for a point layer or a patch for a web layer, whose legend is its service's picture. In the
+    Format pane, the colour button sets the fill (a line's colour) of a class, or of a layer drawn
+    in one symbol, one undo step a press; **Reset** beside it gives back the symbol. The patches
+    follow a renamed layer as `"hiddenClasses"` does, and a project or layout file with them lists
+    them in its `requires`.
   - **Text size** (`"textSize"`, 4 to 100 points, 9 by default; a size outside that range is
     refused): the size of its layers' names. Its class labels and subtitle are drawn at 17/18 of
     it (8.5 points at the default 9). Its title, rows, indents and the
@@ -927,7 +985,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     list, beside the label the layer shows for it (also the box's hint while empty). Leaving a box
     sets that text, one undo step, and emptying it shows the original again, as `"labels"` and
     `"classLabels"` do. The box before a class's label leaves it out of the legend when unticked,
-    as `"hiddenClasses"` does, one undo step each.
+    as `"hiddenClasses"` does, one undo step each. The colour button beside it sets the colour of
+    its patch, as `"patches"` does.
   - **Layer order** (`"layerOrder"`, or ▲ and ▼ in the Layers section): a legend lists its layers as the
     map draws them, top first, unless it is given its own order:
     `layout.update {"element": 3, "layerOrder": ["Rivers", "Roads"]}` lists those layers first, in
@@ -974,7 +1033,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
 - **Colorbar**: the colour scale of a raster layer in the frame's map, as the map draws it (its
   stretch, colour ramp and enhancement): a gradient bar for a stretch or a tinted hillshade,
   steps labelled at their breaks for Classify, and a block per value for Unique Values and colour
-  tables. Its properties pick the **Layer** (unless one is picked, the top visible raster with a
+  tables. A vector layer drawn by **Graduated Colors**, when picked, shows a box per class, all
+  as wide, in its symbol's colours (a polygon's or a point's fill, a line's stroke), its breaks
+  at the boxes' edges with the layout's
+  decimal mark, and no number at an open first or last class, so that edge stays bare. Classes
+  switched off are left out, and adding or picking the layer says which (an edge where one was
+  left out shows both its neighbours' bounds); with every class off it draws an empty
+  placeholder and says so. A bound that isn't a number is left unwritten, and said. A layer
+  drawn with stacked strokes or fills (its own or a class's) is refused, saying why, as is any
+  other vector layer, and points drawn as bins or a heat map, with what a colorbar can show; a layer restyled so after it was picked draws an empty placeholder, which an export
+  says with the reason. Its properties pick the **Layer** (the
+  map's rasters and Graduated Colors layers; unless one is picked, the top visible raster with a
   colour scale, not drawn by classes: a legend lists a land cover's classes, and a colorbar
   added over a map with only such rasters draws an empty placeholder and says so), the
   **Title** (the units, such as `Elevation (m)`; the layer's name to start with; a title wider than the colorbar
@@ -993,6 +1062,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   renamed or removed (it is kept by name, like a table or chart frame's layer) until another is
   picked. From a command:
   `layout.addElement={"kind":"colorbar","layer":"DEM","title":"Elevation (m)","orientation":"vertical","ticks":3,"textSize":12,"decimals":1}`.
+  For a Graduated Colors layer: `layout.addElement={"kind":"colorbar","layer":"Countries","title":"Population"}`.
 - **Shapes**: **Rectangle**, **Circle**, **Ellipse** and **Line** add a shape in the middle of
   the page, to frame, highlight or divide parts of it. The Line menu starts a horizontal, vertical
   or diagonal line; turn it to any angle with its rotation handle or properties.
@@ -1096,11 +1166,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   title is checked against the page's map when the page is added with it, when it is changed or
   when the presentation is imported. The text, its size (2 to 400 points, as text graphics on the
   map), colour, bold, **Italic** (slanted, as water and ocean names are; the built-in fonts have
-  no italic face, so the letters are slanted 12°), **Alignment** (left, center or right within the
-  element) and **Letter spacing** in points (spaced-out names such as O C E A N O, or a negative
-  value to tighten) are the same form a text on the map has in the pane; Enter ends the text and
-  Shift+Enter starts a new line. Scripts set them with `italic`, `align` and `letterSpacing` on
-  `layout.addElement` and `layout.update`.
+  no italic face, so the letters are slanted 12°), **Alignment** (left, center, right or justify
+  within the element) and **Letter spacing** in points (spaced-out names such as O C E A N O, or
+  a negative value to tighten) are the same form a text on the map has in the pane, which offers
+  every alignment but justify; Enter ends the text and Shift+Enter starts a new line. Scripts set them with `italic`, `align` and
+  `letterSpacing` on `layout.addElement` and `layout.update`.
   A layout's text also takes a **Font**:
   Sans-serif (the default) or Serif, for a title or a classic atlas look. The serif is one installed
   on the computer (Georgia or Times New Roman on Windows and macOS, Noto, DejaVu or Liberation Serif
@@ -1134,6 +1204,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   commands, the Format pane and the export notice above say so. Scripts set `"wrap": true` on
   `layout.addElement` and `layout.update`. A project with a wrapped text needs this release or a
   later one to open.
+
+  - **Justify** (#5198), as a layout text's **Alignment**: with **Wrap to the box** on, each
+    line the wrap breaks off a paragraph is spread to the box's width by widening its spaces,
+    while a paragraph's last line, and a line without a space, stay at the left, as does a line
+    that a negative **Letter spacing** would push past the box once spread. Without the wrap no
+    line is spread, and `layout.addElement` and `layout.update` say so. Scripts set
+    `"align": "justify"`.
+
   Scripts give the family's name: `"font": "Garamond"`, with `"fallback": "serif"` if wanted;
   `labels.fonts` lists the installed families. The project keeps the name, never a file. A PDF
   sets its text in the letters' own outlines, so it shows the family wherever it is opened, and
@@ -1204,6 +1282,20 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   can't be opened by an older RustGIS, and a layout file with one lists it in its header. In the
   browser, which has no file paths, a picture is added from the file's contents and doesn't remember
   the file, and a script's `"path"` is refused before anything is read: give its `"image"`.
+  A picture's **Shape** in the **Format** pane cuts it to a **Circle** (the largest one centred in
+  its box), an **Ellipse** (filling its box) or a **Rounded rectangle**, whose **Corner radius** is
+  0 to 50 mm (3 mm to start with). **Rectangle**, the default, draws it as before: the whole image
+  fitted in its box. Cut to any other shape, the image covers the shape, centred and cut at its
+  edges, never stretched. Outside the shape the page shows through, and a PNG of the picture alone
+  is transparent there; a PDF or SVG cuts the image itself with a clip path rather than holding a
+  picture of it cut. A background follows the shape, grown by its padding, its fill under the
+  image and its outline drawn round the shape over it. A picture keeps its corner radius when its
+  shape changes, so going back to a rounded rectangle gives the same corners. Scripts give
+  `layout.addElement` and `layout.update` `"clip": "rectangle"`, `"circle"`, `"ellipse"` or
+  `"rounded"` and, with `"rounded"`, `"radius"` in millimetres; another name, or a radius that is
+  negative, not a number, or given with another shape, is refused, and `null` leaves each as it
+  is. Each change is one undo step. A project or layout file with a cut picture can't be opened by
+  an older RustGIS.
 - **Map Series**: one page per feature of an index layer; see [Map series](#map-series) for setup,
   page names, scales and a locator.
 - Click an element to select it, drag to move, drag its handles to resize, and edit it in the
@@ -1266,17 +1358,27 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `layout.update={"element":4,"background":{"fill":"#FFFFFFCC","radius":1,"padding":1.5}}`; the keys
   not given keep theirs, and `"background":null` removes it. `layout.addElement` takes it too. A
   map frame draws its own map and paper, so a background on one is refused.
-- **Shadow**: a rectangle or an ellipse can cast a soft shadow on what is under it, to lift a box,
-  a card or a badge off the page. The shadow is the shape's fill and outline (an ellipse's is
-  round), moved right and down, blurred, and drawn just under the shape, over what is lower on the
-  page; it moves, resizes, hides and turns with the shape, and still falls right and down on the
-  page when the shape is turned. Set it by command (there is no Shadow section in the Format pane yet):
+- **Shadow**: a rectangle, an ellipse, a map frame, a picture or a text with a background can cast
+  a soft shadow on what is under it, to lift a box, a card, an inset map or a badge off the page.
+  The shadow follows what the element draws: a rectangle's or an ellipse's fill and outline (an
+  ellipse's is round); a map frame's shape and border, so a circle, an ellipse, a polygon or a
+  frame shaped by a layer's polygons casts along its shape, not its box (one whose polygons can't
+  shape it is drawn as its rectangle and casts as one); a picture's opaque pixels, so a logo with a
+  clear background casts the shadow of the logo; and a text's background box, padding and rounded
+  corners included. A text casts one only with a background: its Shadow box is greyed until
+  **Background** is on, and taking the background away takes the shadow too, and says so. The
+  shadow is moved right and down, blurred, and drawn just under the element, over what is lower on
+  the page; it moves, resizes, hides and turns with the element, and still falls right and down on
+  the page when the element is turned. Turn on **Shadow** in the element's Format pane, then set
+  its **Offset across** and **Offset down**, its **Softness** (how far its edge spreads), its
+  **Color** and its **Opacity**; each change is one undo step. From a command:
   `layout.update={"element":4,"shadow":{"dx":1.5,"dy":2,"blur":3,"color":"#000000","opacity":0.35}}`,
   in millimetres (offsets -25 to 25, blur 0 to 12) and an opacity of 0 to 1; those are the defaults,
   which `"shadow":{}` gives a new shadow (one already there keeps its values), the keys not given
-  keep theirs, and `"shadow":null` removes it. A PNG export draws it at the export's resolution;
-  in a PDF or SVG it is a picture of up to 300 dpi under the shape, which stays a vector shape.
-  Other kinds refuse a shadow so far.
+  keep theirs, and `"shadow":null` removes it. `layout.addElement` takes it too, for a rectangle,
+  an ellipse, a circle, a picture, and a text given a background in the same call. A PNG export
+  draws it at the export's resolution; in a PDF or SVG it is a picture of up to 300 dpi under the
+  element, which stays as it was. Other kinds (a line, a legend, a scale bar…) refuse a shadow.
 - **Ink**: a legend, a colorbar, a table and a chart draw their text and lines in dark grey; turn on
   **Ink** in the Format pane and pick its colour to read them on a dark page or over imagery. It
   starts white when the colour shown at the element's centre is dark, and dark grey otherwise: that

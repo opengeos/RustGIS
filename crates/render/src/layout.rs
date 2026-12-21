@@ -844,14 +844,14 @@ fn draw_page(
         // whole page only: an element drawn alone is an SVG's picture of it, whose shadow the SVG
         // writes as a picture of its own.
         // A shape strokes its outline for its shadow and again for itself: one line, said once.
-        let _one_line = (element.is_none() && e.shadow.is_some() && e.kind.casts_shadow()).then(crate::approximations::OneLine::start);
+        let _one_line = (element.is_none() && e.shadow.is_some() && e.casts_shadow()).then(crate::approximations::OneLine::start);
         if element.is_none() {
-            draw_shadow(&mut pm, layout, e, k, bounds);
+            draw_shadow(&mut pm, (layout, &*maps), e, k, bounds);
         }
         // Its background under its content (#2257), on the whole page only: an element drawn
         // alone is an SVG's picture of it, whose background the SVG writes as a shape of its own.
         if element.is_none() {
-            draw_background(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())));
+            draw_background_part(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())), Part::Under);
         }
         let (x, y, ew, eh) =
             ((e.x * k - f64::from(bounds.x())) as f32, (e.y * k - f64::from(bounds.y())) as f32, (e.w * k) as f32, (e.h * k) as f32);
@@ -867,6 +867,7 @@ fn draw_page(
                 let page = (info, env);
                 let kept = (&mut *pending, wait_legends);
                 draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), (kept, reads), source_error)?;
+                draw_background_part(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())), Part::Over);
             }
             continue;
         }
@@ -1139,6 +1140,8 @@ fn draw_page(
                 show_layer_names,
                 class_labels,
                 hidden_classes,
+                headings,
+                patches,
                 show_counts,
                 subtitle,
                 sizes,
@@ -1185,6 +1188,7 @@ fn draw_page(
                         labels,
                         class_labels,
                         hidden_classes,
+                        patches,
                         counts: show_counts.shown().then(|| Counts {
                             env,
                             streamed: counted.iter().find(|(id, _)| *id == e.id).map_or(&[][..], |(_, c)| c.as_slice()),
@@ -1203,7 +1207,8 @@ fn draw_page(
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
-                    let (missing, fitted) = legend_missing(&mut pm, r, map, ((title, subtitle), *columns, *fit), drawn, opts, ink, ppp);
+                    let (missing, fitted) =
+                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, &headings.list), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -1221,8 +1226,7 @@ fn draw_page(
                 let scale = frame(*f)
                     .and_then(|fr| maps.get(fr.1))
                     .and_then(|m| rustgis_map::layout::colorbar_layer(m, layer.as_deref()))
-                    .and_then(|l| l.raster.as_ref())
-                    .and_then(rustgis_map::layout::color_scale);
+                    .and_then(rustgis_map::layout::colorbar_scale);
                 match scale {
                     Some(sc) => colorbar(
                         &mut pm,
@@ -1251,6 +1255,7 @@ fn draw_page(
                 bold,
                 italic,
                 align,
+                justify,
                 letter_spacing,
                 font,
                 font_name,
@@ -1264,42 +1269,44 @@ fn draw_page(
                 fill,
             } => {
                 let first = layout.first_frame().and_then(frame);
-                let style =
-                    text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing).with_block(*valign, *line_spacing);
-                // Its tokens filled in, then its case, then its wrap ([`drawn_text`]).
+                let style = text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
+                    .with_block(*valign, *line_spacing)
+                    .justified(*justify);
+                // Its tokens filled in, then its case, then its wrap, and the lines it spreads
+                // ([`drawn_lines`]).
                 let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
-                let s = drawn_text(s, *case, *wrap, e.w, *size, style);
+                let (s, spread) = drawn_lines(s, *case, *wrap, e.w, *size, style);
                 let look = TextLook { halo: *halo, outline: *outline, fill: *fill };
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, *size as f32, *color, look, style, ppp);
-                } else if let Some(area) = text_area(r, &s, *size as f32, style, ppp) {
+                    text_block(&mut pm, r, &s, &spread, *size as f32, *color, look, style, ppp);
+                } else if let Some(area) = text_area(r, &s, &spread, *size as f32, style, ppp) {
                     // Room for its halo and its outline, which may reach farther than the margin
                     // round its letters.
                     let halo_reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
                     let reach = halo_reach.max(look.outline_width() / 2.0) * 1.33 * ppp as f32;
                     let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, *size as f32, *color, look, style, ppp * k)
+                        text_block(c, r, &s, &spread, *size as f32, *color, look, style, ppp * k)
                     });
                 }
             }
-            ElementKind::Picture { image, source } => match crate::picture::decoded(image) {
-                Some(img) => {
-                    let (iw, ih) = (img.width() as f32, img.height() as f32);
-                    let s = (ew / iw).min(eh / ih);
-                    let (dw, dh) = (iw * s, ih * s);
-                    let t = Transform::from_row(s, 0.0, 0.0, s, x + (ew - dw) / 2.0, y + (eh - dh) / 2.0);
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        img.as_ref().as_ref(),
-                        &PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() },
-                        t,
-                        None,
-                    );
+            ElementKind::Picture { image, source, clip, radius } => {
+                let cut = (*clip, (*radius * k) as f32);
+                let drawn = match crate::picture::decoded(image) {
+                    // In its box as it is given, not as it is drawn at least a pixel across.
+                    Some(img) => draw_picture(&mut pm, (x, y, ew, eh), &img, cut),
+                    None => draw_cut_picture_box(&mut pm, r, source.as_deref(), ppp, cut),
+                };
+                if !drawn {
+                    let name = if e.name.trim().is_empty() { e.kind.code() } else { &e.name };
+                    crate::approximations::cut_picture_left_out(&format!("layout {:?}, {name} ({})", layout.name, e.id));
                 }
-                None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
-            },
+                // A cut picture's outline goes along its shape over its image (#5200), on the
+                // whole page only, as its background does.
+                if element.is_none() {
+                    draw_background_part(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())), Part::Over);
+                }
+            }
             ElementKind::Table {
                 frame: f,
                 layer,
@@ -1478,16 +1485,16 @@ fn draw_ellipse(
 /// it is a picture there, scaled up past that to the page's resolution (#3458).
 pub(crate) const SHADOW_RECORDED_K: f64 = 300.0 / 25.4;
 
-/// Draws the soft shadow element `e` casts (#3458), if it has one its kind draws, onto `pm` before
-/// the element ([`element_shadow`]), cut to the page (`bounds`, `k` pixels a millimetre). On a
+/// Draws the soft shadow element `e` casts (#3458), if it has one it draws, onto `pm` before the
+/// element ([`element_shadow`]), cut to the page (`bounds`, `k` pixels a millimetre). On a
 /// recording it is one picture, worked out at no more than [`SHADOW_RECORDED_K`]. Past what memory
 /// allows it is left out, and that is said.
-fn draw_shadow(pm: &mut Canvas, layout: &Layout, e: &rustgis_map::layout::Element, k: f64, bounds: tiny_skia::IntRect) {
-    if !e.shadow.is_some_and(|_| e.kind.casts_shadow()) {
+fn draw_shadow(pm: &mut Canvas, page: (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64, bounds: tiny_skia::IntRect) {
+    if !e.shadow.is_some_and(|_| e.casts_shadow()) {
         return;
     }
     let sk = if pm.is_recording() { k.min(SHADOW_RECORDED_K) } else { k };
-    match element_shadow(e, sk, (bounds, k)) {
+    match element_shadow(page, e, sk, (bounds, k)) {
         crate::shadow::Cast::Shadow { pixmap, x, y } => {
             let paint = PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() };
             let up = (k / sk) as f32;
@@ -1497,43 +1504,185 @@ fn draw_shadow(pm: &mut Canvas, layout: &Layout, e: &rustgis_map::layout::Elemen
         crate::shadow::Cast::Nothing => {}
         crate::shadow::Cast::NoMemory => {
             let name = if e.name.trim().is_empty() { e.kind.code() } else { &e.name };
-            crate::approximations::element_shadow_left_out(format!("layout {:?}, {name} ({})", layout.name, e.id));
+            crate::approximations::element_shadow_left_out(format!("layout {:?}, {name} ({})", page.0.name, e.id));
         }
     }
 }
 
-/// The soft shadow element `e` casts (#3458), worked out at `sk` pixels a millimetre on the part
-/// of the page `bounds` covers (`bounds` at `k` pixels a millimetre): its shape as it draws it (a
-/// rectangle's or an ellipse's fill and outline), turned with it, moved by the offset, blurred and
-/// tinted, cut to that part of the page. Its place is in `sk` pixels from the corner of `bounds`.
-/// Nothing when the element has no shadow or its kind draws none.
-pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds, k): (tiny_skia::IntRect, f64)) -> crate::shadow::Cast {
-    use crate::shadow::{Cast, Pad};
-    let Some(shadow) = e.shadow.filter(|_| e.kind.casts_shadow()) else { return Cast::Nothing };
-    // A rectangle's corner radius; none for an ellipse.
-    let (fill, outline, width, dash, radius) = match &e.kind {
-        ElementKind::Rectangle { fill, outline, width, dash, radius } => (*fill, *outline, *width, dash.as_ref(), Some(*radius)),
-        ElementKind::Ellipse { fill, outline, width, dash } => (*fill, *outline, *width, dash.as_ref(), None),
-        _ => return Cast::Nothing,
-    };
-    // A clear fill and no outline that shows draw nothing to cast from, however large.
-    if fill.0[3] == 0 && (width <= 0.0 || outline.0[3] == 0) {
-        return Cast::Nothing;
+/// How far past a stroked path's corner its miter may reach, in half widths: tiny-skia's default
+/// miter limit, which [`Stroke::default`] strokes with.
+const MITER_LIMIT: f64 = 4.0;
+
+/// How far an outline `width` points wide reaches past a box with square corners, in points: half
+/// its width, √2 times as far out at a corner, where its miter's tip is.
+fn square_miter(width: f64) -> f64 {
+    width.max(0.0) / 2.0 * std::f64::consts::SQRT_2
+}
+
+/// What an element casts its shadow from (#3458), as the page draws it.
+enum Caster<'a> {
+    /// A rectangle (with its corner radius) or an ellipse (none): its fill and outline.
+    Shape { fill: Rgba, outline: Rgba, width: f64, dash: Option<&'a rustgis_map::symbology::Dash>, radius: Option<f64> },
+    /// A map frame: its shape filled, and its border along it.
+    Frame { rings: Option<Vec<Vec<(f64, f64)>>>, shape: &'a FrameShape, border: Option<(Rgba, f64)> },
+    /// A picture's decoded image, cut to its shape (#5200) or scaled to fit its box and centred,
+    /// as the page places it.
+    Picture { img: std::sync::Arc<Pixmap>, clip: rustgis_map::layout::PictureClip, radius: f64 },
+    /// A text's background: its box, filled and outlined, its corners rounded.
+    Background(rustgis_map::layout::Background),
+}
+
+/// What element `e` casts its shadow from, the box (mm) it lies in, how far outside that box its
+/// outline reaches (points: half its width, √2 times as far at a square corner's miter, 4 times,
+/// tiny-skia's miter limit, along a polygon frame's or a layer-shaped frame's border, whose corners
+/// may be sharp) and how far it is turned (degrees clockwise, about the box's centre).
+/// `None` when it draws nothing to cast from: a clear fill and no outline that shows, a picture not
+/// read, a frame without its map.
+fn caster<'a>(
+    (layout, maps): (&Layout, &[Map]),
+    e: &'a rustgis_map::layout::Element,
+    sk: f64,
+) -> Option<(Caster<'a>, (f64, f64, f64, f64), f64, f64)> {
+    let own = (e.x, e.y, e.w, e.h);
+    let turn = turn_of(e).unwrap_or(0.0);
+    match &e.kind {
+        ElementKind::Rectangle { fill, outline, width, dash, radius } => {
+            let shape = Caster::Shape { fill: *fill, outline: *outline, width: *width, dash: dash.as_ref(), radius: Some(*radius) };
+            (fill.0[3] > 0 || (*width > 0.0 && outline.0[3] > 0)).then_some((shape, own, square_miter(*width), turn))
+        }
+        ElementKind::Ellipse { fill, outline, width, dash } => {
+            let shape = Caster::Shape { fill: *fill, outline: *outline, width: *width, dash: dash.as_ref(), radius: None };
+            (fill.0[3] > 0 || (*width > 0.0 && outline.0[3] > 0)).then_some((shape, own, square_miter(*width), turn))
+        }
+        ElementKind::MapFrame { map, center, scale, bearing, pitch, shape, border_color, border_width, .. } => {
+            // Without its map it draws a placeholder, and casts nothing.
+            let m = maps.get(map_index(maps, map)?)?;
+            // A frame shaped by a layer's polygons casts along their rings, as it is cut to them;
+            // when they can't shape it, it is drawn as its rectangle, and casts as one. The page's
+            // drawing of the frame says why.
+            let rings = match shape {
+                FrameShape::Layer { .. } => {
+                    let camera = frame_camera(m, *center, *scale, *bearing, *pitch);
+                    let view = View { width: e.w * PT_PER_MM, height: e.h * PT_PER_MM, pixels_per_point: 1.0, camera, sky: false };
+                    layer_rings(m, &view, shape, (e.w, e.h)).and_then(Result::ok)
+                }
+                _ => None,
+            };
+            let border = (*border_width > 0.0 && border_color.0[3] > 0).then_some((*border_color, *border_width));
+            // A polygon's or polygons' corners can be sharp; a box's, a circle's or an ellipse's can't.
+            let sharp = matches!(shape, FrameShape::Polygon(_) | FrameShape::Layer { .. });
+            let reach = border.map_or(0.0, |b| if sharp { b.1.max(0.0) / 2.0 * MITER_LIMIT } else { square_miter(b.1) });
+            Some((Caster::Frame { rings, shape, border }, own, reach, 0.0))
+        }
+        ElementKind::Picture { image, clip, radius, .. } => {
+            Some((Caster::Picture { img: crate::picture::decoded(image)?, clip: *clip, radius: *radius }, own, 0.0, turn))
+        }
+        ElementKind::Text { .. } => {
+            let b = e.background?;
+            let shows = b.fill.0[3] > 0 || (b.width > 0.0 && b.outline.0[3] > 0);
+            let area = drawn_background_box(layout, maps, e, sk);
+            shows.then_some((Caster::Background(b), area, square_miter(b.width), e.rotation()))
+        }
+        _ => None,
     }
+}
+
+/// Draws what `caster` casts from onto `c` in `r` (its box, `sk` pixels a millimetre) through `t`.
+fn draw_caster(c: &mut Canvas, caster: &Caster, r: Rect, (sk, ppp): (f64, f64), t: Transform) {
+    match caster {
+        Caster::Shape { fill, outline, width, dash, radius: Some(radius) } => {
+            draw_rectangle(c, r, (*fill, *outline, *width, *radius, *dash), ppp, t)
+        }
+        Caster::Shape { fill, outline, width, dash, radius: None } => draw_ellipse(c, r, (*fill, *outline, *width, *dash), ppp, t),
+        Caster::Frame { rings, shape, border } => {
+            let drawn = match (rings, shape) {
+                (Some(rings), _) => Drawn::Rings(rings),
+                (None, FrameShape::Layer { .. }) => Drawn::Shape(&FrameShape::Rectangle),
+                (None, shape) => Drawn::Shape(shape),
+            };
+            // Its shape only: the page shows round a round or shaped frame.
+            let path = shape_path(drawn, r);
+            if let Some(p) = &path {
+                c.fill_path(p, &paint(Rgba::rgb(0, 0, 0), 1.0), FillRule::Winding, t, None);
+            }
+            // Its border along its shape; polygons' rings have none along the box.
+            let edge = match drawn {
+                Drawn::Rings(rings) => rings_border(rings, r),
+                _ => path,
+            };
+            if let (Some(p), Some((color, width))) = (&edge, border) {
+                c.stroke_path(p, &paint(*color, 1.0), &Stroke { width: (*width * ppp) as f32, ..Stroke::default() }, t, None);
+            }
+        }
+        Caster::Picture { img, clip, radius } => {
+            let (iw, ih) = (img.width() as f32, img.height() as f32);
+            let quality = tiny_skia::FilterQuality::Bilinear;
+            if let Some((shape, path)) = picture::picture_clip_shape(r, *clip, (*radius * sk) as f32) {
+                let s = (shape.width() / iw).max(shape.height() / ih);
+                let (dw, dh) = (iw * s, ih * s);
+                let at =
+                    Transform::from_row(s, 0.0, 0.0, s, shape.x() + (shape.width() - dw) / 2.0, shape.y() + (shape.height() - dh) / 2.0);
+                let pattern = tiny_skia::Pattern::new(img.as_ref().as_ref(), tiny_skia::SpreadMode::Pad, quality, 1.0, at);
+                let paint = tiny_skia::Paint { shader: pattern, anti_alias: true, ..tiny_skia::Paint::default() };
+                c.fill_path(&path, &paint, FillRule::Winding, t, None);
+            } else {
+                let s = (r.width() / iw).min(r.height() / ih);
+                let (dw, dh) = (iw * s, ih * s);
+                let place = Transform::from_row(s, 0.0, 0.0, s, r.x() + (r.width() - dw) / 2.0, r.y() + (r.height() - dh) / 2.0);
+                let paint = PixmapPaint { quality, ..PixmapPaint::default() };
+                c.draw_pixmap(0, 0, img.as_ref().as_ref(), &paint, t.pre_concat(place), None);
+            }
+        }
+        Caster::Background(b) => {
+            let path = rounded_rect(r, (b.radius * sk) as f32).unwrap_or_else(|| PathBuilder::from_rect(r));
+            c.fill_path(&path, &paint(b.fill, 1.0), FillRule::Winding, t, None);
+            if b.width > 0.0 {
+                c.stroke_path(&path, &paint(b.outline, 1.0), &Stroke { width: (b.width * ppp) as f32, ..Stroke::default() }, t, None);
+            }
+        }
+    }
+}
+
+/// The soft shadow element `e` of `layout` casts (#3458), worked out at `sk` pixels a millimetre
+/// on the part of the page `bounds` covers (`bounds` at `k` pixels a millimetre): its shape as it
+/// draws it, turned with it, moved by the offset, blurred and tinted, cut to that part of the page.
+/// A rectangle's or an ellipse's fill and outline cast it, a map frame's shape and border, a
+/// picture's opaque pixels and a text's background. Its place is in `sk` pixels from the corner of
+/// `bounds`. Nothing when the element has no shadow or casts none.
+pub(crate) fn element_shadow(
+    page: (&Layout, &[Map]),
+    e: &rustgis_map::layout::Element,
+    sk: f64,
+    (bounds, k): (tiny_skia::IntRect, f64),
+) -> crate::shadow::Cast {
+    use crate::shadow::{Cast, Pad};
+    let Some(shadow) = e.shadow.filter(|_| e.casts_shadow()) else { return Cast::Nothing };
     let ppp = sk / PT_PER_MM;
     let s = shadow.drawn();
     // Unseen, it casts nothing, however large its picture would be.
     if s.opacity <= 0.0 || s.color.0[3] == 0 {
         return Cast::Nothing;
     }
-    // The element's box and the page's part, in `sk` pixels from the page's corner.
-    let (ex, ey, ew, eh) = (e.x * sk, e.y * sk, (e.w * sk).max(1.0), (e.h * sk).max(1.0));
+    // What draws nothing to cast from casts nothing, however large.
+    let Some((caster, (ax, ay, aw, ah), outline_reach, degrees)) = caster(page, e, sk) else { return Cast::Nothing };
+    // The box it is drawn in and the page's part, in `sk` pixels from the page's corner. A map
+    // frame's origin is rounded on the page's pixel grid (`k`), as `draw_page` places it, before
+    // converting to `sk`, so recorded output above 300 dpi stays aligned with the frame. Every
+    // caster but a picture clamps its size to a whole page pixel (`k`) before converting to `sk`,
+    // as `draw_page` does; a picture keeps its unclamped box, as `draw_picture` draws it.
     let to_sk = sk / k;
+    let (ex, ey) = match &caster {
+        Caster::Frame { .. } => ((ax * k).round() * to_sk, (ay * k).round() * to_sk),
+        _ => (ax * sk, ay * sk),
+    };
+    let (ew, eh) = match &caster {
+        Caster::Picture { .. } => (aw * sk, ah * sk),
+        _ => ((aw * k).max(1.0) * to_sk, (ah * k).max(1.0) * to_sk),
+    };
     let (px0, py0) = ((f64::from(bounds.x()) * to_sk).round(), (f64::from(bounds.y()) * to_sk).round());
     let (px1, py1) = (px0 + (f64::from(bounds.width()) * to_sk).round(), py0 + (f64::from(bounds.height()) * to_sk).round());
     // Its box turned about its centre, as the page turns it.
     let (cx, cy) = (ex + ew / 2.0, ey + eh / 2.0);
-    let degrees = turn_of(e).unwrap_or(0.0);
     let (sin, cos) = degrees.to_radians().sin_cos();
     let corners = [(ex, ey), (ex + ew, ey), (ex + ew, ey + eh), (ex, ey + eh)].map(|(x, y)| {
         let (dx, dy) = (x - cx, y - cy);
@@ -1542,12 +1691,11 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     let fold = |f: fn(f64, f64) -> f64, pick: fn(&(f64, f64)) -> f64, start: f64| corners.iter().map(pick).fold(start, f);
     let (bx0, by0) = (fold(f64::min, |c| c.0, f64::INFINITY), fold(f64::min, |c| c.1, f64::INFINITY));
     let (bx1, by1) = (fold(f64::max, |c| c.0, f64::NEG_INFINITY), fold(f64::max, |c| c.1, f64::NEG_INFINITY));
-    // Its picture: the box, its outline's half width and a pixel round it, and as far again as the
+    // Its picture: the box, its outline's reach and a pixel round it, and as far again as the
     // offset moves the shadow and its blur spreads it, so all of it that falls on the page is on it.
     // No further past the page's part than that reach either: what is drawn beyond it casts
     // nothing onto it, so a large element is worked out only round the part of it that shows.
-    // The outline's half width reaches √2 times as far out at a square corner, where its miter's tip is.
-    let reach = width.max(0.0) * ppp / 2.0 * std::f64::consts::SQRT_2 + 4.0 + (s.dx.abs().max(s.dy.abs()) + 2.0 * s.blur) * sk;
+    let reach = outline_reach * ppp + 4.0 + (s.dx.abs().max(s.dy.abs()) + 2.0 * s.blur) * sk;
     let (tx0, ty0) = ((bx0 - reach).max(px0 - reach).floor(), (by0 - reach).max(py0 - reach).floor());
     let (tx1, ty1) = ((bx1 + reach).min(px1 + reach).ceil(), (by1 + reach).min(py1 + reach).ceil());
     // Nothing of it reaches the page's part.
@@ -1567,10 +1715,7 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     let mut c = Canvas::from_pixmap(picture);
     let t = Transform::from_rotate_at(degrees as f32, cx as f32, cy as f32).post_translate(-tx0 as f32, -ty0 as f32);
     let Some(r) = Rect::from_xywh(ex as f32, ey as f32, ew as f32, eh as f32) else { return Cast::Nothing };
-    match radius {
-        Some(radius) => draw_rectangle(&mut c, r, (fill, outline, width, radius, dash), ppp, t),
-        None => draw_ellipse(&mut c, r, (fill, outline, width, dash), ppp, t),
-    }
+    draw_caster(&mut c, &caster, r, (sk, ppp), t);
     // What of the picture is off the page's part: what is drawn there casts onto it, cut to it.
     let off = |v: f64| v.max(0.0).min(f64::from(u32::MAX)) as u32;
     let pad = Pad { left: off(px0 - tx0), top: off(py0 - ty0), right: off(tx1 - px1), bottom: off(ty1 - py1) };
@@ -1580,10 +1725,46 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     }
 }
 
+/// Which part of an element's background is drawn: what goes under its content, or over it.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// Its fill, and its outline unless it goes over.
+    Under,
+    /// The outline of a picture cut to a shape (#5200), which goes along the shape over the image;
+    /// nothing for any other element.
+    Over,
+}
+
+/// The shape a picture cut to a shape (#5200) gives its background: its clip grown by the
+/// background's padding (rounded corners by as much), in `r`, its background's box grown
+/// by the padding (pixels, `k` a millimetre); none for any other element.
+pub(crate) fn picture_background_shape(e: &rustgis_map::layout::Element, r: Rect, k: f64) -> Option<tiny_skia::Path> {
+    let (clip, radius) = e.kind.picture_clip()?;
+    picture::picture_clip_shape(r, clip, (picture_background_corner(e, radius) * k) as f32).map(|(_, path)| path)
+}
+
+/// The radius, in millimetres, of the corners of a picture's background when the picture is cut
+/// to a rounded rectangle of `radius` (#5200): the clip's corners grown by the padding, so the
+/// ring keeps its width round them, or the background's own radius when that is larger. A clip
+/// with square corners keeps the background's own.
+pub(crate) fn picture_background_corner(e: &rustgis_map::layout::Element, radius: f64) -> f64 {
+    let (own, padding) = e.background.map_or((0.0, 0.0), |b| (b.radius, b.padding));
+    let clip = if radius > 0.0 { radius + padding } else { 0.0 };
+    own.max(clip)
+}
+
 /// An element's background (#2257): its box grown by the padding, at `k` pixels a millimetre from
 /// `origin` (pixels), filled, outlined when the outline has a width, its corners rounded, turned
-/// about the element's centre as the element is.
-fn draw_background(pm: &mut Canvas, (layout, maps): (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64, origin: (f64, f64)) {
+/// about the element's centre as the element is. A picture cut to a shape (#5200) has it along its
+/// shape, the fill under the image and the outline over it (`part`).
+fn draw_background_part(
+    pm: &mut Canvas,
+    (layout, maps): (&Layout, &[Map]),
+    e: &rustgis_map::layout::Element,
+    k: f64,
+    origin: (f64, f64),
+    part: Part,
+) {
     let Some(b) = e.background else { return };
     let (bx, by, bw, bh) = drawn_background_box(layout, maps, e, k);
     let Some(r) =
@@ -1592,9 +1773,16 @@ fn draw_background(pm: &mut Canvas, (layout, maps): (&Layout, &[Map]), e: &rustg
         return;
     };
     let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
-    let path = rounded_rect(r, (b.radius * k) as f32).unwrap_or_else(|| PathBuilder::from_rect(r));
-    pm.fill_path(&path, &paint(b.fill, 1.0), FillRule::Winding, turn, None);
-    if b.width > 0.0 {
+    let shaped = picture_background_shape(e, r, k);
+    if part == Part::Over && shaped.is_none() {
+        return;
+    }
+    let over = shaped.is_some();
+    let path = shaped.unwrap_or_else(|| rounded_rect(r, (b.radius * k) as f32).unwrap_or_else(|| PathBuilder::from_rect(r)));
+    if part == Part::Under {
+        pm.fill_path(&path, &paint(b.fill, 1.0), FillRule::Winding, turn, None);
+    }
+    if b.width > 0.0 && (part == Part::Over) == over {
         let stroke = Stroke { width: (b.width * k / PT_PER_MM) as f32, ..Stroke::default() };
         pm.stroke_path(&path, &paint(b.outline, 1.0), &stroke, turn, None);
     }
@@ -1850,6 +2038,8 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            headings: Default::default(),
+            patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -1977,7 +2167,7 @@ pub(crate) fn picture_pin_pages() -> Vec<(Layout, Vec<Map>)> {
     let page = |pictures: &[(&str, (f64, f64, f64, f64))]| {
         let mut l = Layout::new("Pictures", 100.0, 80.0);
         for (image, at) in pictures {
-            l.add("Picture", *at, ElementKind::Picture { image: (*image).to_string(), source: None });
+            l.add("Picture", *at, ElementKind::picture((*image).to_string(), None));
         }
         l
     };
@@ -2045,6 +2235,10 @@ mod tests;
 #[cfg(test)]
 #[path = "layout/anchor_tests.rs"]
 mod anchor_tests;
+
+#[cfg(test)]
+#[path = "layout/picture_clip_tests.rs"]
+mod picture_clip_tests;
 
 #[cfg(test)]
 #[path = "layout/extent_tests.rs"]

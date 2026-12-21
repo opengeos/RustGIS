@@ -279,7 +279,7 @@ distances and areas, whatever system their layers are in. Some work in their fir
 coordinate system when it is a projected one, such as a UTM zone or a national grid: Summary
 Statistics, Pivot Table, Join Field, Select Layer By Attribute, Export Features, Merge, Polygon To
 Line, Split Line At Vertices, Feature Envelope To Polygon, Unsplit Line, Feature Vertices To
-Points, Check Geometry and Repair Geometry; the overlays Clip, Erase, Intersect, Identity, Union,
+Points, Check Geometry, Repair Geometry and Compare Repairs; the overlays Clip, Erase, Intersect, Identity, Union,
 Symmetrical Difference, Update, Split and Dissolve; Minimum Bounding Geometry (convex hull),
 Feature To Point and Summarize Within; Select Layer By Location and Spatial Join; Buffer,
 Simplify, Points Along Lines and Near; and IDW Interpolation, Kriging, Kernel Density, Zonal
@@ -416,10 +416,24 @@ around a pole spans their longitudes (a flat polygon with no area, for points on
 and the tool says how many hulls have no area), not the cap they
 enclose on the ground. For the same reason a polygon whose ring goes around a pole without reaching
 it (written all the way round a parallel, say, rather than cut at ±180° and closed along the pole)
-is another shape in these coordinates, a line along that parallel; the tools that read areas in
-the plane (the overlays, joins, containment, zone, buffer and distance tools, Dissolve, Feature To
-Point, Count Points and Tabulate Intersection) say how many such rings they read, and in which layers, and leave
-the data as it is. The globe draws a long edge along the great circle between its ends, so near
+would be another shape in these coordinates, a line along that parallel; the tools that read areas
+in the plane (the overlays, joins, containment, zone, buffer and distance tools, Dissolve, Feature
+To Point, Count Points and Tabulate Intersection) read it instead as the same polygon cut at ±180°
+and closed along the pole, so they give what they give for that polygon. Its inside is the smaller
+of its two sides, with its edges straight in longitude and latitude: a ring along 80° N, written
+either way round, is the Arctic cap north of it. Where the source says each polygon lies on the
+left of its rings (a GeoParquet file whose `geo` metadata gives `"orientation": "counterclockwise"`,
+or a SQL Server `geography` column, by its left-hand rule), the side on the ring's left is inside
+(the side on a hole's right is cut out), so a ring running west along 80° N is everything south of
+it; a project keeps that for such a layer, and needs this release or a later one to open. Only the
+tools read it so: the layer keeps the ring as it was read, and an export writes it back unchanged.
+No file RustGIS writes says the polygons lie on the left of their rings, so an export of such a
+layer with a ring around a pole says that it reads back as its smaller side (`dropped.ring-side`),
+as Merge does where only some of its inputs say so; Merge keeps it where all of them do.
+A ring whose two sides are each within 1% of half the Earth (one along the equator, or within about
+half a degree of it), or that winds around more than 16 times, could be either hemisphere, as a ring through both poles that winds beyond one
+whole surface could be either side; it is left as it is, a line in these coordinates, and the tools
+say how many such rings they read, and in which layers. The globe draws a long edge along the great circle between its ends, so near
 a pole it shows a little poleward of where the tools take it: about 850 m at the middle of a 10°
 edge along 88°N (as everywhere, the tools take an edge as straight on the map, not on the globe).
 Beyond 85.05°, the dangle check measures line ends about their pole (on WGS 84's curvature there,
@@ -531,6 +545,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | Unsplit Line | `unsplitLine` | Data Management › Features |
 | Check Geometry | `checkGeometry` | Data Management › Features |
 | Repair Geometry | `repairGeometry` | Data Management › Features |
+| Compare Repairs | `compareRepairs` | Data Management › Features |
 | XY Table To Point | `xyTableToPoint` | Data Management › Features |
 | Calculate Geometry Attributes | `calculateGeometry` | Data Management › Features |
 | Simplify | `simplify` | Cartography › Generalization |
@@ -736,15 +751,18 @@ the input layers, temporary geometry on active workers and polygon-overlay scrat
 on the WGS 84 ellipsoid, independently of the map's display projection. Holes are subtracted
 regardless of ring winding, and multipart measurements are summed. Ring directions are
 normalized in continuous longitude space, so non-polar regions larger than half the Earth
-keep their full area and small antimeridian crossings stay small. Rings winding around a pole
-use the smaller polar region in either direction; reversing a ring does not select its global
-complement. Edges follow the shortest geodesics between vertices. The output fields remain
+keep their full area and small antimeridian crossings stay small. A ring that loops around a pole
+without being cut at ±180° encloses its smaller side, its edges straight in longitude and latitude,
+as the tools that read areas take it (above), or the side on its left where the source says so;
+reversing such a ring does not select its global complement, except where the source says its
+polygons lie on the left of their rings, where reversing a ring takes its other side. Edges follow the shortest geodesics between vertices. The output fields remain
 `area_km2`, `perimeter_km` and `length_km`; point coordinates are unchanged. A point layer gets
 `point_x` and `point_y`: longitude and latitude, or x and y in the projected system the layer is
 held in (see above). A feature with a place that can't be given in longitude/latitude, or lies
 beyond the poles (a latitude past ±90°), isn't measured, and a notice counts them.
 A ring through both poles can wind beyond one whole surface and bound no single
-region. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
+region, and a ring looping around a pole whose two sides are each within 1% of half the Earth, or
+that winds around it more than 16 times, has no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
 and features, before changing any fields. The attribute table's Calculate Geometry does the
 same for its chosen rows. Spatial Join's Largest overlap refuses affected selected target or
 join features before writing output. Ordinary polar caps and whole-world rectangles remain
@@ -754,15 +772,16 @@ The same WGS 84 measure backs the attribute table's **Calculate Geometry** (`edi
 unless it is given a projected `epsg`, where it is planar and differs: see [Editing](editing.md)), the
 [expressions](expressions.md#values)' `$area`, `$perimeter` and `$length`, the map's
 **Measure** tools on the Earth, and every network tool's edge and route lengths, so all of these
-read the same number for the same geometry, with one exception. A polygon ring with a full-turn
+read the same number for the same geometry. A polygon ring with a full-turn
 edge (-180° to 180° along a parallel that the ring reaches down one meridian and leaves back up
 the other, with the ring's turns leaving it closed around the globe), such as a globe-wide band, is
 measured along its parallels and meridians on the ellipsoid by all of them, its perimeter counting
 each whole parallel; a 180° to -180° edge anywhere else is a seam along the antimeridian (a
-polygon split there), measured as the meridian it runs along. A ring winding around a pole is
-measured as the region it traces by the attribute table
-and the Measure tools (a ring that goes all the way round at 60° N gives the larger region),
-while **Calculate Geometry Attributes** gives the smaller polar cap. On the Moon or another body, the Measure tools measure on
+polygon split there), measured as the meridian it runs along. A ring that loops around a pole
+without being cut at ±180° is measured by all of them as its smaller side (a ring that goes all the
+way round at 60° N gives the Arctic cap north of it, as one at 60° S gives the Antarctic), or the
+side on its left where the source says each polygon lies there, and has no area where its two sides
+are each within 1% of half the Earth. On the Moon or another body, the Measure tools measure on
 that body's sphere. **Mensuration Tools** (`raster.measure`) measure distances, areas and perimeters
 the same way, on the ellipsoid on the Earth and on the body's sphere elsewhere. A distance along the
 surface spaces its height samples along the path on the sphere and takes each step's ground run
@@ -1859,6 +1878,38 @@ its work bounded and its memory asked of the browser first, as in Clip and Disso
 
 ```text
 gp.run={"tool":"repairGeometry","params":{"input":"Parcels"}}
+```
+
+### Comparing the rules
+
+**Compare Repairs** (`compareRepairs`) shows, before anything is repaired, which features the two
+rules of Repair Geometry would repair differently, and by how much. It changes nothing: it writes a
+table, `<input>_repairs_compared` unless you name it, with one row per invalid feature (only the
+selected ones when some are selected) and no geometry. Valid features have no row. Fields starting
+`smh_` are for Shells Minus Holes, those starting `eo_` for Even-Odd:
+
+| Field | What it holds |
+| --- | --- |
+| `feature` | The input feature's id |
+| `smh_repairs`, `eo_repairs` | What Repair Geometry would write in `repairs` under that rule |
+| `smh_area_m2`, `eo_area_m2` | The repaired feature's area on the ground in square metres (0 when it would be written without geometry) |
+| `smh_parts`, `eo_parts` | Its parts |
+| `smh_holes`, `eo_holes` | Its holes |
+| `eo_added_m2` | Area the Even-Odd result covers and the Shells Minus Holes result doesn't |
+| `eo_removed_m2` | Area the Shells Minus Holes result covers and the Even-Odd result doesn't |
+| `differ` | Whether the two results differ |
+
+Areas are measured on the WGS 84 ellipsoid whatever system the layer is held in, and are empty for
+lines and points, which both rules repair the same way. A feature that Repair Geometry would leave
+unchanged under a rule (`too_complex` or `repair_failed`) has that rule's area, parts and holes
+empty, and `differ` empty too; a layer whose places can't be given in longitude/latitude, such as a
+local engineering drawing, has no areas. The messages say how many features are invalid and how
+many the rules would repair differently, and count each kind of empty value. The AI Assistant can
+read the table, suggest a rule for the layer and say what it will change before it runs Repair
+Geometry.
+
+```text
+gp.run={"tool":"compareRepairs","params":{"input":"Parcels"}}
 ```
 
 ## GeoLibre tools

@@ -3044,6 +3044,135 @@ fn legend_hidden_classes_save_only_when_set_and_load_into_range() {
     assert_eq!((saved["a"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
 }
 
+/// A legend's headings (#5196) save only when set; a hand-edited file's are brought into range and
+/// counted, and never fail the read; beside them, column breaks and one row go.
+#[test]
+fn legend_headings_save_only_when_set_and_load_into_range() {
+    use serde_json::json;
+    let plain = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false}}"#;
+    let set = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"headings":[{"text":"H","layers":["a"]}]}}"#;
+    for (text, headed) in [(plain, false), (set, true)] {
+        let k: ElementKind = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_string(&k).unwrap(), text);
+        assert_eq!(k.legend_has_headings(), headed);
+    }
+    let load = |given: serde_json::Value, more: serde_json::Value| {
+        let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
+            "kind": {"MapFrame": {"map": "M", "center": {"x": 0, "y": 0}, "scale": 1e6}}});
+        let mut kind = json!({"frame": 1, "title": "L", "all_classes": false, "hide_other": false, "headings": given});
+        kind.as_object_mut().unwrap().extend(more.as_object().cloned().unwrap_or_default());
+        let legend = json!({"id": 2, "name": "l", "x": 0, "y": 0, "w": 50, "h": 50, "kind": {"Legend": kind}});
+        let mut l: Layout = serde_json::from_value(json!({"name": "x", "width": 297, "height": 210, "elements": [frame, legend]})).unwrap();
+        let repairs = l.clamp();
+        let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"].clone();
+        (saved, repairs.elements_adjusted, repairs.elements_cut)
+    };
+    let many: Vec<serde_json::Value> =
+        (0..=MAX_LEGEND_HEADINGS).map(|i| json!({"text": format!("h{i}"), "layers": [format!("l{i}")]})).collect();
+    let names: Vec<String> = (0..=MAX_LEGEND_LABELS).map(|i| format!("l{i:05}")).collect();
+    // (what the file holds, the headings kept, adjusted, cut: a cut element counts as adjusted too)
+    let cases = [
+        (json!(7), json!(null), 1, 0),
+        (json!(null), json!(null), 0, 0),
+        (
+            json!([{"text": "A", "layers": ["a", 3], "classes": {"b": ["x"], "c": "y"}}, 5, {"layers": ["z"]}]),
+            json!([{"text": "A", "layers": ["a"], "classes": {"b": ["x"]}}]),
+            1,
+            0,
+        ),
+        (json!([{"text": "A", "layers": ["a"], "extra": 1}]), json!([{"text": "A", "layers": ["a"]}]), 1, 0),
+        (
+            json!([{"text": "  ", "layers": ["a"]}, {"text": "B", "layers": ["b"], "classes": {"b": []}}]),
+            json!([{"text": "B", "layers": ["b"]}]),
+            1,
+            1,
+        ),
+        (
+            json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS + 1), "layers": ["a"]}]),
+            json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS), "layers": ["a"]}]),
+            1,
+            1,
+        ),
+        // Blank once cut to its length, a text goes with its heading; so does a heading naming nothing.
+        (json!([{"text": format!("{}X", " ".repeat(MAX_LEGEND_HEADING_CHARS)), "layers": ["a"]}]), json!(null), 1, 1),
+        (json!([{"text": "N"}, {"text": "M", "layers": [], "classes": {"b": []}}]), json!(null), 1, 1),
+        // Named twice, by one heading or two, a layer or class stays where it is named first.
+        (
+            json!([{"text": "A", "layers": ["a", "A"], "classes": {"b": ["x", "x"]}}, {"text": "B", "layers": ["a", "c"], "classes": {"B": ["x", "y"]}}]),
+            json!([{"text": "A", "layers": ["a"], "classes": {"b": ["x"]}}, {"text": "B", "layers": ["c"], "classes": {"B": ["y"]}}]),
+            1,
+            1,
+        ),
+    ];
+    for (given, kept, adjusted, cut) in cases {
+        let (saved, a, c) = load(given.clone(), json!({}));
+        assert_eq!((saved["headings"].clone(), a, c), (kept, adjusted, cut), "{given}");
+    }
+    let (saved, _, cut) = load(json!(many), json!({}));
+    assert_eq!((saved["headings"].as_array().unwrap().len(), cut), (MAX_LEGEND_HEADINGS, 1));
+    let (saved, _, cut) = load(json!([{"text": "A", "layers": names}]), json!({}));
+    assert_eq!((saved["headings"][0]["layers"].as_array().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
+    let (saved, adjusted, _) = load(json!([{"text": "A", "layers": ["a"]}]), json!({"one_row": true, "column_breaks": ["a"]}));
+    assert_eq!((saved.get("one_row"), saved.get("column_breaks"), adjusted), (None, None, 1));
+    // Beside headings, one row goes before it could set the columns and the fit.
+    let row = json!({"one_row": true, "columns": 3, "fit": "adjustColumns"});
+    let (saved, adjusted, _) = load(json!([{"text": "A", "layers": ["a"]}]), row.clone());
+    assert_eq!((saved.get("one_row"), &saved["columns"], &saved["fit"], adjusted), (None, &json!(3), &json!("adjustColumns"), 1));
+    // Without headings, one row still sets them.
+    let (saved, ..) = load(json!(null), row);
+    assert_eq!((&saved["one_row"], saved.get("columns"), saved.get("fit")), (&json!(true), None, None));
+}
+
+/// A legend's own patches (#3735) save only when set; a hand-edited file's are brought into range
+/// and counted, and never fail the read.
+#[test]
+fn legend_patches_save_only_when_set_and_load_into_range() {
+    use serde_json::json;
+    let plain = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false}}"#;
+    let set = r#"{"Legend":{"frame":1,"title":"L","all_classes":false,"hide_other":false,"patches":{"a":{"layer":{"fill":[140,140,140,255],"width":2.0,"shape":"box"}},"b":{"classes":{"x":{"outline":[255,255,255,255]}}}}}}"#;
+    for (text, patched) in [(plain, false), (set, true)] {
+        let k: ElementKind = serde_json::from_str(text).unwrap();
+        assert_eq!(serde_json::to_string(&k).unwrap(), text);
+        assert_eq!(k.legend_has_patches(), patched);
+    }
+    // (what the file holds, what is kept, adjusted, cut: a cut element counts as adjusted too)
+    let cases = [
+        (json!(7), json!(null), 1, 0),
+        (json!(null), json!(null), 0, 0),
+        // What can't be read goes, the rest stays.
+        (
+            json!({"a": {"layer": {"fill": "#8C8C8C", "outline": 3, "shape": "oval", "dash": 1}}}),
+            json!({"a": {"layer": {"fill": [140, 140, 140, 255]}}}),
+            1,
+            0,
+        ),
+        (json!({"a": {"layer": {"width": 99}}}), json!({"a": {"layer": {"width": 20.0}}}), 1, 0),
+        (json!({"a": {"layer": {"width": -1}}}), json!({"a": {"layer": {"width": 0.0}}}), 1, 0),
+        (json!({"a": {"neither": {}}, "b": 3}), json!(null), 1, 0),
+        // A patch that changes nothing, and a layer left with none, go.
+        (json!({"a": {"layer": {}}}), json!(null), 1, 0),
+        (json!({"a": {"classes": {"x": {}}}}), json!(null), 1, 0),
+        (json!({"A": {"layer": {"width": 1}}, "a": {"layer": {"width": 2}}}), json!({"A": {"layer": {"width": 1.0}}}), 1, 1),
+    ];
+    let load = |given: &serde_json::Value| {
+        let frame = json!({"id": 1, "name": "f", "x": 0, "y": 0, "w": 100, "h": 100,
+            "kind": {"MapFrame": {"map": "M", "center": {"x": 0, "y": 0}, "scale": 1e6}}});
+        let legend = json!({"id": 2, "name": "l", "x": 0, "y": 0, "w": 50, "h": 50,
+            "kind": {"Legend": {"frame": 1, "title": "L", "all_classes": false, "hide_other": false, "patches": given}}});
+        let mut l: Layout = serde_json::from_value(json!({"name": "x", "width": 297, "height": 210, "elements": [frame, legend]})).unwrap();
+        let repairs = l.clamp();
+        let saved = serde_json::to_value(&l.element(2).unwrap().kind).unwrap()["Legend"]["patches"].clone();
+        (saved, repairs.elements_adjusted, repairs.elements_cut)
+    };
+    for (given, kept, adjusted, cut) in cases {
+        assert_eq!(load(&given), (kept, adjusted, cut), "{given}");
+    }
+    let many: serde_json::Map<String, serde_json::Value> =
+        (0..=MAX_LEGEND_LABELS).map(|i| (format!("c{i:05}"), json!({"width": 1}))).collect();
+    let (saved, _, cut) = load(&json!({"a": {"classes": many}}));
+    assert_eq!((saved["a"]["classes"].as_object().unwrap().len(), cut), (MAX_LEGEND_LABELS, 1));
+}
+
 /// A frame shaped by a layer's polygons (#3457) is saved by the layer's name, its filter and its
 /// buffer, each left out when it has none, and its outline is its box until it is drawn.
 #[test]
@@ -3079,6 +3208,21 @@ fn a_shadow_read_out_of_range_or_on_another_kind_is_repaired_and_counted() {
     assert_eq!(kept.elements[0].shadow, Some(Shadow::default()));
     let mut clean: Layout = serde_json::from_str(&page("null")).unwrap();
     assert!(clean.clamp().is_empty());
+}
+
+/// A text casts a shadow only with a background, a map frame and a picture always (#3458): read
+/// from a file, a text's shadow with a background is kept, and goes without one.
+#[test]
+fn a_texts_shadow_is_kept_only_with_a_background() {
+    let page = r#"{"name":"x","width":297,"height":210,"elements":[
+        {"id":1,"name":"boxed","x":0,"y":0,"w":50,"h":10,"kind":{"Text":{"text":"T","size":12,"color":[0,0,0,255]}},"background":{"fill":[255,255,255,255]},"shadow":{}},
+        {"id":2,"name":"bare","x":0,"y":20,"w":50,"h":10,"kind":{"Text":{"text":"T","size":12,"color":[0,0,0,255]}},"shadow":{}},
+        {"id":3,"name":"pic","x":0,"y":40,"w":50,"h":10,"kind":{"Picture":{"image":""}},"shadow":{}}]}"#;
+    let mut l: Layout = serde_json::from_str(page).unwrap();
+    assert_eq!(l.clamp().elements_adjusted, 1, "only the bare text's goes");
+    let shadows: Vec<_> = l.elements.iter().map(|e| e.shadow.is_some()).collect();
+    assert_eq!(shadows, [true, false, true]);
+    assert!(l.elements[0].casts_shadow() && !l.elements[1].casts_shadow() && l.elements[2].casts_shadow());
 }
 
 /// A grid's damaged halo is said once, as a halo, not as an adjusted element too; a file's `grids`
