@@ -580,6 +580,61 @@ impl Descriptor {
         let grids = self.vars.iter().try_fold(0u64, |n, v| n.checked_add(v.grids as u64))?;
         grids.checked_mul(self.grid_span()?)?.checked_add(self.time_header)?.checked_add(self.time_trailer)
     }
+
+    /// The grid's edges as [`read`] places them: west, south, east and north in degrees, its
+    /// longitudes moved to −180…180° as the read moves them.
+    pub fn edges(&self) -> [f64; 4] {
+        let turn = if self.x.start >= 180.0 { 360.0 } else { 0.0 };
+        let (west, south) = (self.x.start - self.x.step / 2.0 - turn, self.y.start - self.y.step / 2.0);
+        [west, south, west + self.x.step * self.x.count as f64, south + self.y.step * self.y.count as f64]
+    }
+
+    /// The rows of the box `[west, south, east, north]` (degrees, in the grid's longitudes:
+    /// [`Descriptor::edges`]) in the first variable's first level at the first time, as [`read`]
+    /// reads that grid: the box snapped outwards onto the grid's cells, and its whole rows, which are
+    /// one run of octets of the data file. A box past the grid's edges is cut at them (said by
+    /// [`BoxRows::cut`]); one outside the grid is refused.
+    pub fn box_rows(&self, [bw, bs, be, bn]: [f64; 4]) -> Result<BoxRows> {
+        const TOL: f64 = 1e-9;
+        let [w, s, e, n] = self.edges();
+        if !(be > w + TOL && bw < e - TOL && bn > s + TOL && bs < n - TOL) {
+            return Err(bad(format!(
+                "the box is outside its grid (west {}°, south {}°, east {}°, north {}°)",
+                shown(w),
+                shown(s),
+                shown(e),
+                shown(n)
+            )));
+        }
+        let (cw, ch) = (self.x.count, self.y.count);
+        // Cells the box takes any of, counted from the west and from the north.
+        let from = |a: f64, step: f64, count: usize| (((a / step) + TOL).floor().max(0.0) as usize).min(count - 1);
+        let to = |b: f64, step: f64, first: usize, count: usize| (((b / step) - TOL).ceil() as usize).clamp(first + 1, count) - 1;
+        let c0 = from(bw.max(w) - w, self.x.step, cw);
+        let c1 = to(be.min(e) - w, self.x.step, c0, cw);
+        let r0 = from(n - bn.min(n), self.y.step, ch);
+        let r1 = to(n - bs.max(s), self.y.step, r0, ch);
+        let cut = [("west", bw < w - TOL), ("east", be > e + TOL), ("south", bs < s - TOL), ("north", bn > n + TOL)]
+            .into_iter()
+            .filter_map(|(side, past)| past.then_some(side))
+            .collect();
+        // The file's rows run north first with `yrev`, else south first.
+        let (f0, f1) = if self.yrev { (r0, r1) } else { (ch - 1 - r1, ch - 1 - r0) };
+        let too_large = || bad("its sizes overflow");
+        let first = self.vars.first().ok_or_else(|| bad("it has no variables"))?;
+        let level = if self.zrev { first.grids - 1 } else { 0 };
+        let marker = if self.sequential { 4 } else { 0 };
+        let row = (cw as u64).checked_mul(self.sample.size() as u64).ok_or_else(too_large)?;
+        let at = (level as u64)
+            .checked_mul(self.grid_span().ok_or_else(too_large)?)
+            .and_then(|z| {
+                z.checked_add(self.file_header)?.checked_add(self.time_header)?.checked_add(self.grid_header)?.checked_add(marker)
+            })
+            .ok_or_else(too_large)?;
+        let start = at.checked_add((f0 as u64).checked_mul(row).ok_or_else(too_large)?).ok_or_else(too_large)?;
+        let end = at.checked_add((f1 as u64 + 1).checked_mul(row).ok_or_else(too_large)?).ok_or_else(too_large)?;
+        Ok(BoxRows { first: start, last: end - 1, rows: (r0, r1), cols: (c0, c1), cut })
+    }
 }
 
 /// Reads the descriptor at `path` and the first variable's first level at the first time from
@@ -671,6 +726,76 @@ pub fn read_given_file(text: &str, path: &Path) -> Result<Raster> {
     Ok(r)
 }
 
+/// The rows of a box of a grid ([`Descriptor::box_rows`]): the run of octets of the data file that
+/// holds them, and the box's rows (north first) and columns, both ends included.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxRows {
+    /// The run's first octet in the data file.
+    pub first: u64,
+    /// The run's last octet in the data file.
+    pub last: u64,
+    rows: (usize, usize),
+    cols: (usize, usize),
+    /// The sides of the box past the grid's edges, where it is cut.
+    pub cut: Vec<&'static str>,
+}
+
+impl BoxRows {
+    /// The box's rows, and the grid's.
+    pub fn rows_of(&self, d: &Descriptor) -> (usize, usize) {
+        (self.rows.1 - self.rows.0 + 1, d.y.count)
+    }
+}
+
+/// Reads the box's cells from `run`, the octets `b.first..=b.last` of the data file, as [`read`]
+/// reads the whole grid: the raster is the box's cells (its rows cut to the box's columns), with the
+/// notes a read of the grid has. The times the data file holds aren't known: TDEF's are said.
+/// Memory: the box's octets and its grid, besides `run`.
+pub fn read_box(d: &Descriptor, name: &str, b: &BoxRows, run: &[u8], max: usize) -> Result<Raster> {
+    let size = d.sample.size();
+    let ((c0, c1), (r0, r1)) = (b.cols, b.rows);
+    let row = d.x.count * size;
+    if run.len() as u64 != b.last - b.first + 1 || run.len() != (r1 - r0 + 1) * row {
+        return Err(bad(format!(
+            "its data file holds {} octets of the {} the box's rows take (octets {} to {})",
+            run.len(),
+            b.last - b.first + 1,
+            b.first,
+            b.last
+        )));
+    }
+    let mut cells = Vec::new();
+    cells.try_reserve_exact((c1 - c0 + 1) * (r1 - r0 + 1) * size).map_err(|_| bad("the box is more than memory allows"))?;
+    for line in run.chunks_exact(row) {
+        cells.extend_from_slice(&line[c0 * size..(c1 + 1) * size]);
+    }
+    // The box as a grid of its own: one variable, level and time, nothing around it. Its first
+    // column within −180…180°, so the box is placed where it was asked, whatever turn the file's
+    // longitudes take.
+    let first = d.vars.first().ok_or_else(|| bad("it has no variables"))?;
+    let start = (d.x.start + c0 as f64 * d.x.step + 180.0).rem_euclid(360.0) - 180.0;
+    let sub = Descriptor {
+        x: Axis { start, step: d.x.step, count: c1 - c0 + 1 },
+        y: Axis { start: d.y.start + (d.y.count - 1 - r1) as f64 * d.y.step, step: d.y.step, count: r1 - r0 + 1 },
+        levels: 1,
+        times: 1,
+        vars: vec![Variable { name: first.name.clone(), grids: 1 }],
+        zrev: false,
+        sequential: false,
+        file_header: 0,
+        time_header: 0,
+        time_trailer: 0,
+        grid_header: 0,
+        grid_trailer: 0,
+        ..d.clone()
+    };
+    let mut r = read(&sub, name, std::io::Cursor::new(&cells), cells.len() as u64, max)?;
+    if let Some(note) = left_out(d, d.times, "its descriptor gives") {
+        r.lost.push(note);
+    }
+    Ok(r)
+}
+
 /// How the notice counting a grid's cells equal to `UNDEF` ends: they are no data, as
 /// [`read_file`] and [`read_pack`] read them, or kept as values ([`keep_undef`]).
 const UNDEF_NO_DATA: &str = ", read as no data";
@@ -712,6 +837,30 @@ pub fn undef_kept_in(r: &Raster) -> bool {
 /// A degree value for a notice, without the noise of its binary sum (359.95000000000005).
 fn shown(v: f64) -> f64 {
     (v * 1e9).round() / 1e9
+}
+
+/// What else the file holds past the first variable's first level at the first time, which a
+/// read leaves out: its variables, levels and `held` times, as `whose` says them.
+fn left_out(d: &Descriptor, held: u64, whose: &str) -> Option<crate::loss::Note> {
+    let first = d.vars.first()?;
+    let mut held_too = Vec::new();
+    if d.vars.len() > 1 {
+        let names: Vec<&str> = d.vars.iter().take(20).map(|v| v.name.as_str()).collect();
+        let more = if d.vars.len() > 20 { ", …" } else { "" };
+        held_too.push(format!("{} variables ({}{more})", d.vars.len(), names.join(", ")));
+    }
+    if first.grids > 1 {
+        held_too.push(format!("{} levels of {}", first.grids, first.name));
+    }
+    if held > 1 {
+        held_too.push(format!("{held} times"));
+    }
+    (!held_too.is_empty()).then(|| {
+        crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedFeature,
+            format!("only {}'s first level at the first time is read: {whose} {}", first.name, held_too.join(", ")),
+        )
+    })
 }
 
 /// [`read_file`] from the data file's reader `source` of `len` bytes, holding at most `max` cells.
@@ -804,24 +953,8 @@ fn read(d: &Descriptor, name: &str, mut source: impl Read + Seek, len: u64, max:
         let text = format!("the data file has {rest} bytes past its last whole time, which aren't read");
         r.lost.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text));
     }
-    // What else the file holds, which this read leaves out.
-    let mut held_too = Vec::new();
-    if d.vars.len() > 1 {
-        let names: Vec<&str> = d.vars.iter().take(20).map(|v| v.name.as_str()).collect();
-        let more = if d.vars.len() > 20 { ", …" } else { "" };
-        held_too.push(format!("{} variables ({}{more})", d.vars.len(), names.join(", ")));
-    }
-    if first.grids > 1 {
-        held_too.push(format!("{} levels of {}", first.grids, first.name));
-    }
-    if held > 1 {
-        held_too.push(format!("{held} times"));
-    }
-    if !held_too.is_empty() {
-        r.lost.push(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!("only {}'s first level at the first time is read: the file holds {}", first.name, held_too.join(", ")),
-        ));
+    if let Some(note) = left_out(d, held, "the file holds") {
+        r.lost.push(note);
     }
     match undefs {
         0 => {}
