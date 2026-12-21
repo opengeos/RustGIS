@@ -166,7 +166,12 @@ impl Session {
             CmdError::new(message, layer.map(|id| Subject::Layer { id }), outcome)
         });
         if let Err(error) = &result {
-            let file = params.get("path").and_then(Value::as_str).and_then(Failed::file_of).map(|name| Self::redacted(&name).into_string());
+            // Add Data from bytes or text is given the file's name rather than its path.
+            let file = ["path", "fileName"]
+                .iter()
+                .find_map(|key| params.get(*key).and_then(Value::as_str))
+                .and_then(Failed::file_of)
+                .map(|name| Self::redacted(&name).into_string());
             let tool = attempt.tool.or_else(|| {
                 let name = (id == "gp.run").then(|| params.get("tool").and_then(Value::as_str)).flatten()?;
                 crate::cmd::gp::resolve_tool(name).map(|spec| spec.name.to_string())
