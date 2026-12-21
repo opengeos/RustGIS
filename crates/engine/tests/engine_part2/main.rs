@@ -205,7 +205,8 @@ fn exporting_features_refuses_to_replace_an_existing_geopackage() {
 }
 
 /// `geoparquet` writes GeoParquet 2.0, which reads back as the layer, without the bbox column
-/// unless `covering` keeps it; both are refused for another format, and a version not written.
+/// unless `covering` keeps it; a layer read in place keeps its order, which the export says unless
+/// `spatialOrder` is off; the options are refused for another format, and a version not written.
 #[test]
 fn a_layer_exports_as_geoparquet_2() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-geoparquet2-{}", std::process::id()));
@@ -228,10 +229,27 @@ fn a_layer_exports_as_geoparquet_2() {
         assert_eq!(back.info().count, Some(count as u64), "{name}");
         assert!(back.info().notes.is_empty(), "{name}: {:?}", back.info().notes);
     }
+    // A layer read in place is written in the order it is read, which the export says.
+    s.run("layer.addData", &json!({"path": dir.join("plain.parquet"), "stream": true})).unwrap();
+    let streamed = s.map().layer(s.active_layer.unwrap()).unwrap();
+    assert!(streamed.is_streamed());
+    let streamed = streamed.name.clone();
+    let said = |s: &Session, mark: u64| s.notices_since(mark).iter().filter(|n| n.text.contains("not reordered by location")).count();
+    for (order, expected) in [(None, 1), (Some(false), 0)] {
+        let mut p = json!({"layer": streamed, "path": dir.join("streamed.parquet"), "geoparquet": "2.0"});
+        if let Some(o) = order {
+            p["spatialOrder"] = json!(o);
+        }
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &p).unwrap();
+        assert_eq!(said(&s, mark), expected, "{order:?}: {:?}", s.notices_since(mark));
+        std::fs::remove_file(dir.join("streamed.parquet")).unwrap();
+    }
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");
     assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));
     assert!(refused(json!({"layer": "Cities", "path": geojson, "covering": false})).contains("for a GeoParquet"));
+    assert!(refused(json!({"layer": "Cities", "path": geojson, "spatialOrder": true})).contains("for a GeoParquet"));
     let parquet = dir.join("cities.parquet");
     assert!(refused(json!({"layer": "Cities", "path": parquet, "geoparquet": "3.0"})).contains("unknown geoparquet '3.0'"));
     assert!(refused(json!({"layer": "Cities", "path": parquet, "covering": "yes"})).contains("covering must be true or false"));

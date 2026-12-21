@@ -561,7 +561,7 @@ pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_
 pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
 
 /// The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
-const PARQUET_KEYS: [&str; 2] = ["geoparquet", "covering"];
+const PARQUET_KEYS: [&str; 3] = ["geoparquet", "covering", "spatialOrder"];
 
 /// The preference the default raster style (`raster.setDefaultStyle`) is kept under.
 const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
@@ -8615,6 +8615,7 @@ impl RustGisApp {
                     "tableName": p.get("tableName").cloned(),
                     "geoparquet": p.get("geoparquet").cloned(),
                     "covering": p.get("covering").cloned(),
+                    "spatialOrder": p.get("spatialOrder").cloned(),
                 });
                 if gpkg.mode != rustgis_engine::data::io::GpkgMode::NewFile {
                     let base = base.clone();

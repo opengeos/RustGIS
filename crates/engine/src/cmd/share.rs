@@ -69,7 +69,7 @@ pub fn commands() -> Vec<C> {
             .export("Export Features", layer_work)
             .view()
             .when(need_layer)
-            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the system the layer was read in, else EPSG:4326), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)"} Applies the layer's definition query and reports how many features it leaves out."#),
+            .params(r#"{"layer"?, "path": "*.geojson|*.csv|*.fgb|*.gpkg|*.parquet|*.shp|*.zip|*.kml|*.kmz|*.gpx", "crs"?: "EPSG:… (or WKT) for a GeoPackage, Shapefile or FlatGeobuf, EPSG:… for a GeoParquet (default: the system the layer was read in, else EPSG:4326), or for a CSV's coordinate columns, x and y in a projected one (default: EPSG:4326)", "mode"?: "newFile (default: refuses an existing file) | addTable | replaceTable, for a GeoPackage", "tableName"?: "the GeoPackage table (default: the layer's name)", "geoparquet"?: "1.1 (default, read by more programs) | 2.0 (Parquet's own geometry type, whose row-group statistics let readers skip the parts of the file outside an area), for a GeoParquet", "covering"?: "true to keep the bbox column with each row's box, false to leave it out, for a GeoParquet (default: kept in 1.1, left out in 2.0)", "spatialOrder"?: "true to write the rows reordered by location (a Hilbert curve through their boxes' centres), so reads of an area skip more of the file, false to keep the layer's order, for a GeoParquet (default: reordered in 2.0, kept in 1.1; a layer read in place keeps its order)"} Applies the layer's definition query and reports how many features it leaves out."#),
         C::new("share.exportTable", "Export Table", "Publish › Output", |s, p| super::exports::write_here(s, p, "share.exportTable")).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .export("Export Table", table_work)
         .params(
@@ -79,9 +79,10 @@ pub fn commands() -> Vec<C> {
     ]
 }
 
-/// How a GeoParquet export is laid out, from `geoparquet` (its version, "1.1" or "2.0") and
-/// `covering` (whether it keeps the bbox column), which only a GeoParquet (extension `ext`) takes;
-/// the front end checks a request with them before asking for a file.
+/// How a GeoParquet export is laid out, from `geoparquet` (its version, "1.1" or "2.0"),
+/// `covering` (whether it keeps the bbox column) and `spatialOrder` (whether its rows are
+/// reordered by location), which only a GeoParquet (extension `ext`) takes; the front end checks a
+/// request with them before asking for a file.
 pub fn parquet_layout(p: &Value, ext: &str) -> Result<ParquetLayout, String> {
     use rustgis_data::source::parquet::GeoParquetVersion;
     let given = |key: &str| p.get(key).filter(|v| !v.is_null());
@@ -95,10 +96,11 @@ pub fn parquet_layout(p: &Value, ext: &str) -> Result<ParquetLayout, String> {
         },
     };
     let covering = given("covering").map(|v| v.as_bool().ok_or("covering must be true or false")).transpose()?;
-    if !matches!(ext, "parquet" | "geoparquet") && (given("geoparquet").is_some() || covering.is_some()) {
-        return Err("geoparquet and covering are for a GeoParquet (.parquet) export".into());
+    let spatial_order = given("spatialOrder").map(|v| v.as_bool().ok_or("spatialOrder must be true or false")).transpose()?;
+    if !matches!(ext, "parquet" | "geoparquet") && (given("geoparquet").is_some() || covering.is_some() || spatial_order.is_some()) {
+        return Err("geoparquet, covering and spatialOrder are for a GeoParquet (.parquet) export".into());
     }
-    Ok(ParquetLayout { version, covering })
+    Ok(ParquetLayout { version, covering, spatial_order })
 }
 
 /// A GeoPackage export's table, from `mode` and `tableName`, which only a GeoPackage (extension
@@ -1108,6 +1110,14 @@ pub(crate) fn write_layer(
         // their values.
         format_notes.extend(e.text.notes(&ds.fields, path));
         format_notes.extend(e.format_notes);
+        // A layer read in place is written as its source gives it, a chunk at a time, so its rows
+        // can't be reordered without holding them all.
+        if parquet && chunks.is_some() && layout.spatial_order() && layer.geometry_type != rustgis_data::GeometryType::None {
+            format_notes.push(Note::plain(format!(
+                "{path}: {}: the rows are in the order the layer is read in place, not reordered by location",
+                layer.name
+            )));
+        }
         (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
     } else {
         let mut format_notes =

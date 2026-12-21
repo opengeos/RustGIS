@@ -146,7 +146,9 @@ pub fn write_source_filtered(
 }
 
 /// As [`write_source_filtered`], streaming an in-memory `Dataset` in bounded chunks so a
-/// definition query filters rows while writing instead of cloning the dataset.
+/// definition query filters rows while writing instead of cloning the dataset. A GeoParquet in
+/// spatial order ([`ParquetLayout::spatial_order`]) takes the rows in Hilbert order
+/// ([`crate::hilbert::order`], 8 bytes a row).
 pub fn write_dataset_filtered(
     ds: &Dataset,
     path: &Path,
@@ -155,7 +157,11 @@ pub fn write_dataset_filtered(
     layout: ParquetLayout,
     definition_query: Option<&str>,
 ) -> Result<(Exported, Option<GpkgWritten>)> {
-    let src = DatasetChunkSource::new(ds);
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut src = DatasetChunkSource::new(ds);
+    if matches!(ext.as_str(), "parquet" | "geoparquet") && layout.spatial_order() && ds.geometry_type != GeometryType::None {
+        src.order = Some(crate::hilbert::order(&ds.features)?);
+    }
     write_source_filtered(&src, ds, path, crs, gpkg, layout, definition_query)
 }
 
@@ -164,6 +170,8 @@ pub fn write_dataset_filtered(
 struct DatasetChunkSource<'a> {
     ds: &'a Dataset,
     info: crate::source::SourceInfo,
+    /// The order the rows are given in, as their indexes (`None`: as they are held).
+    order: Option<Vec<usize>>,
 }
 
 impl<'a> DatasetChunkSource<'a> {
@@ -180,7 +188,7 @@ impl<'a> DatasetChunkSource<'a> {
             notes: crate::loss::Notes::new(),
             zm_dropped: false,
         };
-        Self { ds, info }
+        Self { ds, info, order: None }
     }
 }
 
@@ -217,7 +225,11 @@ impl FeatureSource for DatasetChunkSource<'_> {
         let limit = bytes.clamp(1, MAX_CHUNK_BYTES);
         let mut chunk = Vec::new();
         let mut held = 0usize;
-        for row in self.ds.features.rows() {
+        let rows: Box<dyn Iterator<Item = crate::RowRef<'_>>> = match &self.order {
+            Some(order) => Box::new(order.iter().filter_map(|&i| self.ds.features.row(i))),
+            None => Box::new(self.ds.features.rows()),
+        };
+        for row in rows {
             crate::progress::step(1)?;
             let feature = row.to_feature();
             held = held.saturating_add(crate::source::chunk_memory::feature_bytes(&feature));

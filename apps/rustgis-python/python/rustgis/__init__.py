@@ -438,6 +438,7 @@ class Layer:
         table_name: Optional[str] = None,
         geoparquet: Optional[str] = None,
         covering: Optional[bool] = None,
+        spatial_order: Optional[bool] = None,
     ) -> Any:
         """Writes the layer's features to a file (``share.exportLayer``).
 
@@ -459,6 +460,9 @@ class Layer:
                 skip the parts of the file outside an area).
             covering: For a GeoParquet: whether to keep the ``bbox`` column with each row's
                 box (kept in 1.1 and left out in 2.0 when left out).
+            spatial_order: For a GeoParquet: whether to write the rows reordered by location, so
+                reads of an area skip more of the file (reordered in 2.0 and kept in 1.1 when
+                left out; a layer read in place keeps its order).
         """
         params: Dict[str, Any] = {"layer": self.id, "path": os.fspath(path)}
         if crs is not None:
@@ -471,6 +475,8 @@ class Layer:
             params["geoparquet"] = geoparquet
         if covering is not None:
             params["covering"] = covering
+        if spatial_order is not None:
+            params["spatialOrder"] = spatial_order
         return self.session.run("share.exportLayer", params)
 
     def __eq__(self, other: object) -> bool:
