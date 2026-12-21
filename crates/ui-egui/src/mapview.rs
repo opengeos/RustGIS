@@ -11233,10 +11233,15 @@ mod tests {
         let zoomed = h.state().session.map().camera.res / 2.0;
         h.state_mut().run("map.zoomIn", json!({})).unwrap();
         // The frame that starts the next drape (the exact frame, drawn off the UI thread too, can
-        // land in any later one).
+        // land in any later one). A drape the resting map began (`warm`) is let go first: the
+        // next starts once it has stopped, a frame or more later (#5220), the last drape standing
+        // in meanwhile. It can't land while the mesh slot is held.
         h.step();
         assert!(h.state().map.drape_painted, "the last drape stands in");
-        assert!(h.state_mut().map.tilt_drape.pending(), "the next is drawn off the UI thread");
+        while !h.state().map.tilt_drape.busy() {
+            step(&mut h, "the next is drawn off the UI thread");
+            assert!(h.state().map.drape_painted, "the last drape stands in");
+        }
         drop(held);
         while h.state().map.key.is_none_or(|k| k.draft || k.cam.2 != (zoomed * 1000.0) as i64) || h.state().map.drawing() {
             step(&mut h, "the zoomed frame did not arrive");

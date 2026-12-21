@@ -32,6 +32,18 @@ fn fixture() -> (tempfile::TempDir, Session, PathBuf, PathBuf) {
     (root, session, original, replacement)
 }
 
+/// Whether the process's cached header of `path` is still `retained`, the one read before the
+/// command: nothing read the archive again before the command landed. Read without waiting or
+/// reading it again: a test sharing the process that empties the cache (a login's change,
+/// another archive's reload, #5222) leaves no header there, and none read anew either.
+fn no_new_reading(retained: &Arc<pmtiles::Info>, path: &std::path::Path) -> bool {
+    match pmtiles::info(path.to_str().unwrap()) {
+        Ok(Some(info)) => Arc::ptr_eq(retained, &info),
+        Ok(None) => true,
+        Err(_) => false,
+    }
+}
+
 fn command(id: u64, name: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"run_command","arguments":{"command":name,"params":params}}})
 }
@@ -256,7 +268,7 @@ fn direct_allowed_archive_reload_keeps_its_scoped_owner_without_a_permit() {
     assert!(grant.pending().is_empty());
     let done = worker(relay.take_archive_read().unwrap());
     assert!(rx.try_recv().is_err());
-    assert!(Arc::ptr_eq(&retained, &pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap()));
+    assert!(no_new_reading(&retained, &original));
     finish(&relay, &mut s, done);
     let answer = reply(&rx);
     assert_eq!(answer["result"]["isError"], false, "{answer}");
@@ -371,7 +383,7 @@ fn batch_reload_holds_observer_and_later_requests_until_real_landing() {
     assert_eq!(relay.poll(&mut s), 0);
     let done = worker(relay.take_archive_read().unwrap());
     assert_eq!(s.map().tiles[0].error.as_deref(), Some("Observer must not see the retained error"));
-    assert!(Arc::ptr_eq(&retained, &pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap()));
+    assert!(no_new_reading(&retained, &original));
     let (_, later) = queue(&relay, &grant, json!({"jsonrpc":"2.0","id":9,"method":"ping"}));
     assert_eq!(relay.poll(&mut s), 0);
     assert!(later.try_recv().is_err());
@@ -439,7 +451,7 @@ fn padded_archive_commands_use_the_worker_and_keep_admission_and_landing_boundar
             assert!(rx.try_recv().is_err());
             assert_eq!(s.undo_depth(), depth);
             assert_eq!(s.map().tiles[0].url, original.to_str().unwrap());
-            assert!(Arc::ptr_eq(&retained, &pmtiles::info_blocking(original.to_str().unwrap(), Duration::from_secs(10)).unwrap()));
+            assert!(no_new_reading(&retained, &original));
             finish(&relay, &mut s, done);
             let answer = reply(&rx);
             assert_eq!(answer["result"]["isError"], false, "{answer}");
