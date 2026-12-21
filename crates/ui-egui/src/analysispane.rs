@@ -52,9 +52,10 @@ pub use georefpoints::confirm_georef_load;
 pub(crate) use georefpoints::open_path as georef_points_path;
 pub(crate) use georefpoints::picked as georef_points_picked;
 
-/// A table the points are in: whose they are and the raster the section works on, as (map, layer) instance ids, so another
-/// layer, a project replaced or a raster removed is another table.
-type GeorefTable = (Option<(u64, u64)>, Option<(u64, u64)>);
+/// A table the points are in: whose they are, the raster the section works on, as (map, layer) instance ids, and the map
+/// itself (one with no raster has no other identity), so another layer, a project replaced or a raster removed is another
+/// table.
+type GeorefTable = (Option<(u64, u64)>, Option<(u64, u64)>, u64);
 
 /// The Georeference table: whether each point is used, and its column, row, x and y as typed.
 type GeorefRows = Vec<(bool, [String; 4])>;

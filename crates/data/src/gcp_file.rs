@@ -106,10 +106,12 @@ pub fn detect(text: &str) -> Format {
     if t.starts_with('{') || t.starts_with('[') {
         return Format::Iiif;
     }
-    // QGIS's header names the fit's offsets; a CSV that only lists mapX first isn't taken for it.
-    // Its quotes (a spreadsheet's) aren't part of the names.
-    let header = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.replace('"', "").to_ascii_lowercase());
-    if header.is_some_and(|h| h.starts_with("mapx") && h.contains("residual")) {
+    // QGIS's header names the fit's offsets: a column called exactly `residual`; a CSV that only lists mapX first, or has
+    // a column that holds the word, isn't taken for it. The names are the reader's own (a spreadsheet's quotes aren't part).
+    let header = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#'));
+    let names: Vec<String> =
+        header.map(|l| split_cells(l, separator_of(l)).iter().map(|c| c.to_ascii_lowercase()).collect()).unwrap_or_default();
+    if names.first().is_some_and(|c| c == "mapx") && names.iter().any(|c| c == "residual") {
         return Format::Points;
     }
     Format::Csv
@@ -290,7 +292,8 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
         }
         let columns = columns.as_deref().unwrap_or(&[]);
         let cells = split_cells(line, separator);
-        if cells.len() > columns.len() {
+        // A trailing separator's empty cell leaves nothing out.
+        if cells.len() > columns.len() && cells.iter().skip(columns.len()).any(|c| !c.trim().is_empty()) {
             extra_cells += 1;
         }
         match row_of(columns, &cells, format == Format::Points) {
@@ -949,6 +952,20 @@ mod tests {
         assert_eq!(l.points.len(), 1);
         assert!(l.notes.iter().all(|n| !n.text.contains("more cells")), "{:?}", l.notes);
         assert!(l.notes.iter().any(|n| n.text.contains("note, long")), "the unread column is named whole: {:?}", l.notes);
+    }
+
+    #[test]
+    fn a_column_that_holds_the_word_residual_is_not_qgis_and_a_blank_trailing_cell_is_no_extra() {
+        // `residual_note` isn't the `residual` column: the file is CSV, and its sourceY keeps its sign.
+        let t = "\"mapX\",\"mapY\",\"sourceX\",\"sourceY\",\"residual_note\"\n1,2,3,4,ok\n";
+        assert_eq!(detect(t), Format::Csv);
+        assert!(read(t, None).unwrap().points.iter().all(|p| p.row == 4.0));
+        assert_eq!(detect("mapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n1,2,3,-4,1,0,0,0\n"), Format::Points);
+        // A blank cell past the header leaves nothing out; one with text does.
+        let l = read("sourceX,sourceY,mapX,mapY\n1,2,3,4,\n", None).unwrap();
+        assert!(l.notes.iter().all(|n| !n.text.contains("more cells")), "{:?}", l.notes);
+        let l = read("sourceX,sourceY,mapX,mapY\n1,2,3,4,5\n", None).unwrap();
+        assert!(l.notes.iter().any(|n| n.text.contains("1 row(s) have more cells")), "{:?}", l.notes);
     }
 
     #[test]

@@ -562,6 +562,12 @@ pub const SCRIPT_FILE_MAX_BYTES: usize = 1024 * 1024;
 /// The largest control point file Load Points… reads: what the engine takes, so a shell refuses a larger one before it reads it.
 pub const GCP_FILE_MAX_BYTES: usize = rustgis_engine::data::gcp_file::MAX_BYTES;
 
+/// The notice for a control point file over [`GCP_FILE_MAX_BYTES`], as every shell says it.
+pub fn gcp_file_too_large(file: &str) -> String {
+    let mb = (GCP_FILE_MAX_BYTES >> 20).to_string();
+    i18n::fmt("{file} is larger than {mb} MB", &[("file", file), ("mb", &mb)])
+}
+
 /// Maximum portable shortcut document size: saved overrides plus room for version metadata.
 pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_PREF_ENVELOPE_BYTES + 100;
 

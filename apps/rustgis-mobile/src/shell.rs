@@ -306,10 +306,7 @@ impl<P: Phone> App<P> {
                     i18n::fmt("{name} wasn't opened: a shortcut file is at most {limit} bytes.", &[("name", &name), ("limit", &limit)])
                 }
                 Problem::ScriptTooLarge { name } => i18n::fmt("{file} is larger than 1 MB", &[("file", &name)]),
-                Problem::GcpTooLarge { name } => {
-                    let mb = (rustgis_ui_egui::GCP_FILE_MAX_BYTES >> 20).to_string();
-                    i18n::fmt("{file} is larger than {mb} MB", &[("file", &name), ("mb", &mb)])
-                }
+                Problem::GcpTooLarge { name } => rustgis_ui_egui::gcp_file_too_large(&name),
                 Problem::MarkerTooLarge => rustgis_ui_egui::marker_file_too_large().to_string(),
                 Problem::PicturesTooLarge { names } => {
                     let n = names.len();

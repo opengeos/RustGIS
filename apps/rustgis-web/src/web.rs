@@ -531,8 +531,7 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: b
             continue;
         }
         if mark.starts_with(rustgis_ui_egui::GCP_PICK) && size > rustgis_ui_egui::GCP_FILE_MAX_BYTES as f64 {
-            let mb = (rustgis_ui_egui::GCP_FILE_MAX_BYTES >> 20).to_string();
-            let text = rustgis_ui_egui::i18n::fmt("{file} is larger than {mb} MB", &[("file", &name), ("mb", &mb)]);
+            let text = rustgis_ui_egui::gcp_file_too_large(&name);
             notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
             continue;
         }

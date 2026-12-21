@@ -17,6 +17,8 @@ pub(super) struct Loaded {
     target_size: Option<(u64, u64)>,
     /// Whose table the question was asked of ([`Workflow::georef_owner`]): another table ends it.
     owner: Option<(u64, u64)>,
+    /// The map it was asked on: another map, a project replaced too, ends it even with no raster to tell them by.
+    map: u64,
 }
 
 fn file_name(path: &str) -> String {
@@ -27,8 +29,7 @@ fn file_name(path: &str) -> String {
 /// it isn't UTF-8.
 fn text_of(name: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > rustgis_engine::data::gcp_file::MAX_BYTES {
-        let mb = (crate::GCP_FILE_MAX_BYTES >> 20).to_string();
-        return Err(crate::i18n::fmt("{file} is larger than {mb} MB", &[("file", name), ("mb", &mb)]));
+        return Err(crate::gcp_file_too_large(name));
     }
     std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| crate::i18n::fmt("{file} isn't UTF-8 text", &[("file", name)]))
 }
@@ -72,7 +73,7 @@ type TableKey = GeorefTable;
 
 fn table_key(app: &RustGisApp) -> TableKey {
     let map = app.session.map();
-    (app.workflow.georef_owner, georef_active_raster(app).map(|l| (map.instance_id(), l.instance_id())))
+    (app.workflow.georef_owner, georef_active_raster(app).map(|l| (map.instance_id(), l.instance_id())), map.instance_id())
 }
 
 /// A load request for the table now shown: its id, which the answer comes back with.
@@ -179,24 +180,38 @@ fn read_file(app: &mut RustGisApp, name: &str, text: &str) -> Result<Loaded, Str
     }
     let transform = answer["transformation"].as_str().and_then(label_of);
     let target_size = answer["target"]["width"].as_u64().zip(answer["target"]["height"].as_u64());
-    Ok(Loaded { file: name.to_string(), rows, crs, transform, target_size, owner: app.workflow.georef_owner })
+    Ok(Loaded {
+        file: name.to_string(),
+        rows,
+        crs,
+        transform,
+        target_size,
+        owner: app.workflow.georef_owner,
+        map: app.session.map().instance_id(),
+    })
 }
 
 /// Puts the file's points in the table: in place of the typed ones, or after them (`add`), in the table's system.
 fn apply(app: &mut RustGisApp, loaded: Loaded, add: bool) {
     let Loaded { file, rows, crs, transform, target_size, .. } = loaded;
     // An annotation made for an image of another size: its pixels are read as they are, and that is said.
-    if let (Some((w, h)), Some((_, (mw, mh)))) = (target_size, file_size(app))
-        && (w, h) != (mw, mh)
-    {
+    if let Some((w, h)) = target_size {
         let size = |w: u64, h: u64| format!("{w} × {h}");
-        app.session.say(Note::loss(
-            LossCode::AssumedImageSize,
-            crate::i18n::fmt(
+        let said = match file_size(app) {
+            Some((_, (mw, mh))) if (w, h) != (mw, mh) => Some(crate::i18n::fmt(
                 "{file} was made for an image of {theirs} pixels and this layer's file is {mine}: its pixel positions are read as they are",
                 &[("file", &file), ("theirs", &size(w, h)), ("mine", &size(mw, mh))],
-            ),
-        ));
+            )),
+            Some(_) => None,
+            // The layer's pixels aren't read, or it has no file: its size can't be compared, and that is said too.
+            None => Some(crate::i18n::fmt(
+                "{file} was made for an image of {theirs} pixels and this layer's file size isn't known: its pixel positions are read as they are",
+                &[("file", &file), ("theirs", &size(w, h))],
+            )),
+        };
+        if let Some(said) = said {
+            app.session.say(Note::loss(LossCode::AssumedImageSize, said));
+        }
     }
     if add {
         // The table keeps its own transformation: the file's isn't taken, and that is said.
@@ -261,8 +276,15 @@ fn apply(app: &mut RustGisApp, loaded: Loaded, add: bool) {
 #[cfg(test)]
 pub(crate) fn ask_about(app: &mut RustGisApp, file: &str, rows: Vec<(bool, [String; 4])>) {
     let crs = georef_entry_crs(app);
-    app.workflow.georef_loaded =
-        Some(Loaded { file: file.to_string(), rows, crs, transform: None, target_size: None, owner: app.workflow.georef_owner });
+    app.workflow.georef_loaded = Some(Loaded {
+        file: file.to_string(),
+        rows,
+        crs,
+        transform: None,
+        target_size: None,
+        owner: app.workflow.georef_owner,
+        map: app.session.map().instance_id(),
+    });
 }
 
 /// Ends the question waiting when its table changed: the file isn't loaded, and that is said.
@@ -281,7 +303,9 @@ pub(super) fn drop_stale(app: &mut RustGisApp) {
 /// removed or its project replaced while it waited.
 fn stale(app: &RustGisApp) -> bool {
     let Some(loaded) = &app.workflow.georef_loaded else { return false };
-    loaded.owner != app.workflow.georef_owner || loaded.owner.is_some_and(|key| raster_of(app.session.map(), key).is_none())
+    loaded.map != app.session.map().instance_id()
+        || loaded.owner != app.workflow.georef_owner
+        || loaded.owner.is_some_and(|key| raster_of(app.session.map(), key).is_none())
 }
 
 /// Asks what to do with the typed points when a file's arrive: Replace, Add or Cancel.
@@ -336,9 +360,16 @@ pub fn confirm_georef_load(app: &mut RustGisApp, ctx: &egui::Context) {
 fn file_size(app: &RustGisApp) -> Option<(String, (u64, u64))> {
     let raster = georef_active_raster(app)?.raster.as_ref()?;
     // A raster uploaded in the browser has no path but keeps the name of its file.
-    let name = raster.path.as_deref().map(file_name).or_else(|| raster.file_name.clone())?;
+    let name = raster.path.as_deref().map(path_name).or_else(|| raster.file_name.clone())?;
     let (w, h) = raster.data.as_ref()?.file_size();
     Some((name, (u64::from(w), u64::from(h))))
+}
+
+/// The name of a layer's file from its path: for a web address without its query and fragment (a signed address holds a token
+/// that must not reach a file the user shares), for a local path as it is (`#` and `?` are valid in a file name).
+fn path_name(path: &str) -> String {
+    let path = if path.contains("://") { path.split(['?', '#']).next().unwrap_or(path) } else { path };
+    file_name(path)
 }
 
 /// A file name as an IRI path: what isn't a letter, a digit or one of `-._~` as `%` and its byte.
@@ -489,7 +520,9 @@ fn saved(app: &mut RustGisApp, written: Result<String, String>, n: u64, offered:
 fn write_file(path: &str, text: &str) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::fs::write(path, text).map_err(|e| crate::i18n::fmt("{path}: {error}", &[("path", path), ("error", &e.to_string())]))
+        // Through a temporary file renamed into place, as the other writers: a failed write keeps the file that was there.
+        rustgis_engine::data::io::write_atomic(std::path::Path::new(path), text.as_bytes())
+            .map_err(|e| crate::i18n::fmt("{path}: {error}", &[("path", path), ("error", &e.to_string())]))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -952,5 +985,66 @@ mod tests {
         save(&mut app, "points");
         assert_eq!(app.workflow.error.as_deref(), Some("another workflow's"));
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("x.points")));
+    }
+
+    /// A table with no raster is still a table of its map: a project replaced while a request or a question waits ends it.
+    #[test]
+    fn a_table_with_no_raster_is_the_table_of_its_map() {
+        let mut app = RustGisApp::with_sample();
+        let id = begin(&mut app);
+        ask_about(&mut app, "q.points", vec![typed()]);
+        assert!(!stale(&app));
+        app.run("project.new", json!({})).unwrap();
+        assert!(stale(&app), "the question waited for another project");
+        let mark = app.session.notice_mark();
+        app.open_picked(&format!("{}{id}:p.csv", crate::GCP_PICK), b"#CRS: EPSG:4326\n1,2,3,4\n").unwrap();
+        assert!(app.workflow.georef.is_empty());
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("p.csv wasn't loaded: the points it was for changed")));
+    }
+
+    /// An annotation that names an image size says so when the layer's own size can't be compared either.
+    #[test]
+    fn an_annotation_for_a_layer_whose_size_isnt_known_says_so() {
+        let mut app = RustGisApp::with_sample();
+        layer_with_file(&mut app, "/maps/a.tif", (30, 20), None);
+        let id = app.session.map().layers.iter().find(|l| l.name == "a").unwrap().id;
+        app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().data = None;
+        let feature = r#"{"type":"Feature","properties":{"resourceCoords":[1,2]},"geometry":{"type":"Point","coordinates":[10,20]}}"#;
+        let text = format!(
+            r#"{{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"motivation":"georeferencing","target":{{"type":"Canvas","id":"x","width":600,"height":20}},"body":{{"type":"FeatureCollection","features":[{feature}]}}}}"#
+        );
+        let mark = app.session.notice_mark();
+        deliver(&mut app, "u.json", text.as_bytes()).unwrap();
+        assert!(
+            app.session
+                .notices_since(mark)
+                .iter()
+                .any(|n| n.text.contains("600 × 20") && n.text.contains("isn't known") && n.loss() == Some(LossCode::AssumedImageSize))
+        );
+    }
+
+    /// The name of a web address's file has no query or fragment (a signed address holds a token that mustn't reach a
+    /// shared file); a local name keeps its `#` and `?`.
+    #[test]
+    fn the_name_of_a_web_address_has_no_query() {
+        assert_eq!(path_name("https://host/maps/scan.tif?sig=abc&x=1#frag"), "scan.tif");
+        assert_eq!(path_name("s3://bucket/a/b.tif"), "b.tif");
+        assert_eq!(path_name("/maps/a#1.tif"), "a#1.tif");
+        let mut app = RustGisApp::with_sample();
+        layer_with_file(&mut app, "https://host/maps/my scan.tif?sig=secret", (30, 20), None);
+        let t = target(&app).unwrap();
+        assert_eq!(t["id"].as_str(), Some("file:my%20scan.tif"));
+        assert!(!t.to_string().contains("secret"));
+    }
+
+    /// A save over an existing file replaces it whole and leaves no temporary file beside it.
+    #[test]
+    fn a_save_over_a_file_replaces_it_whole() {
+        let path = file("over.txt", b"old old old");
+        write_file(&path, "new").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let dir = std::path::Path::new(&path).parent().unwrap();
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "no temporary file left");
+        assert!(write_file("/nonexistent-dir/x.txt", "n").is_err());
     }
 }
