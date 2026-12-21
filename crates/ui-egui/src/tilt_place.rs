@@ -134,8 +134,10 @@ pub(crate) struct Placer {
     max_buffer: u64,
     /// The mesh on the GPU, named by its `id`; let go with [`Placer::release`].
     sent: Mutex<Option<Sent>>,
-    /// A mesh couldn't be sent (the card ran out of memory): from then on the CPU places them.
-    failed: std::sync::atomic::AtomicBool,
+    /// The mesh that couldn't be sent (the card ran out of memory), by its `id` (0: none): the CPU
+    /// places that one, and the next mesh kept is tried on the GPU again, so one failed send
+    /// doesn't leave the card unused for the session.
+    failed: std::sync::atomic::AtomicU64,
 }
 
 struct Sent {
@@ -220,7 +222,11 @@ impl Placer {
     /// fit the device or its ground points don't match its vertices, for the CPU to place.
     pub(crate) fn shape(self: &Arc<Self>, ctx: &egui::Context, kept: ToPlace<'_>, rect: Rect, cam: &Camera) -> Option<egui::Shape> {
         let n = kept.mesh.vertices.len();
-        if self.failed.load(std::sync::atomic::Ordering::Relaxed) || !self.fits(kept.mesh) || kept.ground.len() != n || kept.up.len() != n {
+        if self.failed.load(std::sync::atomic::Ordering::Relaxed) == kept.id
+            || !self.fits(kept.mesh)
+            || kept.ground.len() != n
+            || kept.up.len() != n
+        {
             return None;
         }
         let callback = PlaceCallback {
@@ -348,7 +354,7 @@ impl CallbackTrait for PlaceCallback {
             let made = self.placer.send(device, self.id, &self.mesh, &self.ground, &self.up);
             let ran_out = ready(scope.pop()).flatten().is_some();
             if ran_out || made.is_none() {
-                self.placer.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.placer.failed.store(self.id, std::sync::atomic::Ordering::Relaxed);
                 self.ctx.request_repaint();
             } else {
                 *sent = made;
@@ -417,8 +423,9 @@ mod tests {
         // Ground points that don't match its vertices (it shouldn't happen): left to the CPU too.
         let short = Arc::new(vec![[0.0, 0.0]]);
         assert!(placer_now.shape(&ctx, ToPlace { ground: &short, ..kept() }, rect, &cam).is_none());
-        // One the card had no room for: so are the next.
-        placer_now.failed.store(true, std::sync::atomic::Ordering::Relaxed);
+        // One the card had no room for is left to the CPU; the next mesh kept is tried again.
+        placer_now.failed.store(1, std::sync::atomic::Ordering::Relaxed);
         assert!(placer_now.shape(&ctx, kept(), rect, &cam).is_none());
+        assert!(placer_now.shape(&ctx, ToPlace { id: 2, ..kept() }, rect, &cam).is_some());
     }
 }

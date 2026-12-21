@@ -80,7 +80,8 @@ struct Extruded {
     ground: Arc<Vec<[f32; 2]>>,
     #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop places a kept mesh for another camera"))]
     up: Arc<Vec<f32>>,
-    /// Which mesh this is while kept (counted up as each is kept): the GPU holds one at a time.
+    /// Which mesh this is while kept (counted up from 1 as each is kept): the GPU holds one at a time.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "only the desktop places a kept mesh on the GPU"))]
     id: u64,
 }
 
