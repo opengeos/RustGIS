@@ -3,17 +3,33 @@
 use super::*;
 
 /// What a chart's options given for another element are told.
-pub(in crate::cmd::layout) const ONLY_CHART_OPTIONS: &str = "only charts take a label, group, statistic, order, bars, other, stack, values, decimals, barColor, \
-     classes, labelAlign, mirror, max, hideLabels, barOutline, form or percent";
+pub(in crate::cmd::layout) const ONLY_CHART_OPTIONS: &str = "only charts take a label, group, statistic, order, bars, other, stack, field2, values, decimals, \
+     barColor, classes, labelAlign, mirror, max, hideLabels, barOutline, form, percent or endColors";
 
 /// The keys only a chart takes: what it draws, then how it draws it.
-pub(in crate::cmd::layout) const CHART_DATA_KEYS: [&str; 7] = ["label", "group", "statistic", "order", "bars", "other", "stack"];
+pub(in crate::cmd::layout) const CHART_DATA_KEYS: [&str; 8] = ["label", "group", "statistic", "order", "bars", "other", "stack", "field2"];
 /// What a chart is given that changes the room its title and key leave its bars, beside its size.
 pub(in crate::cmd::layout) const CHART_ROOM_KEYS: [&str; 6] = ["orientation", "title", "values", "decimals", "hideLabels", "percent"];
-pub(in crate::cmd::layout) const CHART_LOOK_KEYS: [&str; 11] =
-    ["values", "decimals", "barColor", "classes", "labelAlign", "mirror", "max", "hideLabels", "barOutline", "form", "percent"];
-/// The keys a chart drawn in another form than bars doesn't read (#2860): kept for its bars.
+pub(in crate::cmd::layout) const CHART_LOOK_KEYS: [&str; 12] = [
+    "values",
+    "decimals",
+    "barColor",
+    "classes",
+    "labelAlign",
+    "mirror",
+    "max",
+    "hideLabels",
+    "barOutline",
+    "form",
+    "percent",
+    "endColors",
+];
+/// The keys a chart drawn as a treemap doesn't read (#2860): kept for its bars.
 pub(in crate::cmd::layout) const BARS_ONLY_KEYS: [&str; 7] = ["order", "orientation", "labelAlign", "mirror", "max", "hideLabels", "stack"];
+/// The keys a chart drawn as a range doesn't read (#5314): kept for its bars. Its rows run across.
+pub(in crate::cmd::layout) const RANGE_UNREAD_KEYS: [&str; 6] = ["other", "orientation", "mirror", "stack", "classes", "barOutline"];
+/// The keys only a range reads (#5314): kept for one.
+pub(in crate::cmd::layout) const RANGE_ONLY_KEYS: [&str; 2] = ["field2", "endColors"];
 
 pub(in crate::cmd::layout) fn gives_chart_options(p: &Value) -> bool {
     gives_chart_data(p) || CHART_LOOK_KEYS.iter().any(|k| gives(p, k))
@@ -128,6 +144,8 @@ pub(in crate::cmd::layout) struct ChartOptions {
     pub(in crate::cmd::layout) bar_outline: Option<ChartOutline>,
     pub(in crate::cmd::layout) form: ChartForm,
     pub(in crate::cmd::layout) percent: bool,
+    pub(in crate::cmd::layout) field2: Option<String>,
+    pub(in crate::cmd::layout) end_colors: Option<[Rgba; 2]>,
 }
 
 impl Default for ChartOptions {
@@ -153,6 +171,8 @@ impl Default for ChartOptions {
             bar_outline: None,
             form: ChartForm::Bars,
             percent: false,
+            field2: None,
+            end_colors: None,
         }
     }
 }
@@ -179,6 +199,13 @@ pub(in crate::cmd::layout) fn chart_options(p: &Value, base: ChartOptions, ds: &
     let label = field("label", "label the bars with")?.unwrap_or(base.label);
     let group = field("group", "group by")?.unwrap_or(base.group);
     let stack = field("stack", "stack by")?.unwrap_or(base.stack);
+    // A range's second field (#5314) is a number, as its first is.
+    let field2 = field("field2", "draw each row to")?.unwrap_or(base.field2);
+    if let Some(f2) = field2.as_deref().filter(|_| gives(p, "field2"))
+        && ds.field_index(f2).and_then(|i| ds.fields.get(i)).is_some_and(|f| !f.ty.is_numeric())
+    {
+        return Err(format!("'{f2}' isn't a numeric field: a range draws each row to a number (field2)"));
+    }
     let statistic = match p.get("statistic").filter(|v| !v.is_null()) {
         None => base.statistic,
         Some(v) => v.as_str().and_then(StatKind::from_code).ok_or("statistic is count, sum, mean, min or max")?,
@@ -199,7 +226,7 @@ pub(in crate::cmd::layout) fn chart_options(p: &Value, base: ChartOptions, ds: &
         None => base.other,
         Some(v) => crate::cmd::bool_value(v).ok_or("other must be true or false")?,
     };
-    chart_look_options(p, ChartOptions { label, group, statistic, order, bars, other, stack, ..base })
+    chart_look_options(p, ChartOptions { label, group, statistic, order, bars, other, stack, field2, ..base })
 }
 
 /// The look options `p` gives a chart over `base` (#2487): none reads its layer, so a chart
@@ -279,7 +306,20 @@ pub(in crate::cmd::layout) fn chart_look_options(p: &Value, base: ChartOptions) 
         Some(_) => return Err("barOutline is an object of color and width (points, 0 for none), or null for none".into()),
     };
     // The shape it draws its bars' values as (#2860); whether it can take it is [`form_or_refuse`]'s.
-    let form = given_choice(p, "form", ChartForm::from_code, "\"bars\" or \"treemap\"")?.unwrap_or(base.form);
+    let form = given_choice(p, "form", ChartForm::from_code, "\"bars\", \"treemap\" or \"range\"")?.unwrap_or(base.form);
+    // A range's two end colours (#5314); null gives it back its own.
+    let end_colors = match p.get("endColors") {
+        None => base.end_colors,
+        Some(Value::Null) => None,
+        Some(v) => {
+            let bad = "endColors is two colours, [\"#RRGGBB\" or \"#RRGGBBAA\", …], or null for a range's own";
+            let colour = |c: &Value| c.as_str().and_then(Rgba::from_hex).ok_or(bad);
+            match v.as_array().map(Vec::as_slice) {
+                Some([a, b]) => Some([colour(a)?, colour(b)?]),
+                _ => return Err(bad.into()),
+            }
+        }
+    };
     // Its values written as shares of the whole (#2860 part 2); which forms read it is
     // [`unread_by_form`]'s to say.
     let percent = match p.get("percent").filter(|v| !v.is_null()) {
@@ -300,6 +340,7 @@ pub(in crate::cmd::layout) fn chart_look_options(p: &Value, base: ChartOptions) 
         bar_outline,
         form,
         percent,
+        end_colors,
         ..base
     })
 }
@@ -324,39 +365,57 @@ pub(in crate::cmd::layout) fn stack_or_refuse(p: &Value, o: &mut ChartOptions) -
 /// from before that it already couldn't take (`drawn`: false, from a hand-edited file) is left as
 /// stored, drawn as bars as before: its chart's notices say so.
 pub(in crate::cmd::layout) fn form_or_refuse(p: &Value, o: &mut ChartOptions, drawn: bool) -> Result<Option<String>, String> {
-    let Some(why) = rustgis_map::layout::chart_form_refusal(o.form, o.group.as_deref(), o.statistic) else { return Ok(None) };
+    let Some(why) = refusal(o) else { return Ok(None) };
     let form = o.form.code();
     if !gives(p, "form") && !drawn {
         return Ok(None);
     }
     if gives(p, "form") {
-        return Err(format!(
-            "the chart can't be drawn as a {form}: {why} (it takes a bar per feature, or grouped bars summing or counting)"
-        ));
+        let takes = match o.form {
+            ChartForm::Range => "it takes a field2 to draw each row to, and grouped, a sum, mean, least or greatest",
+            _ => "it takes a bar per feature, or grouped bars summing or counting",
+        };
+        return Err(format!("the chart can't be drawn as a {form}: {why} ({takes})"));
     }
     o.form = ChartForm::Bars;
     Ok(Some(format!("the chart is drawn as bars again, no longer as a {form}: {why}")))
 }
 
+/// What [`rustgis_map::layout::chart_form_refusal`] says of a chart of `o`.
+fn refusal(o: &ChartOptions) -> Option<&'static str> {
+    rustgis_map::layout::chart_form_refusal(o.form, o.group.as_deref(), o.statistic, o.field2.as_deref())
+}
+
 /// What a chart of `o` says of the keys `p` gives that its form doesn't read: a treemap has no
 /// order but the largest first, no orientation, mirror, maximum or stack, and its names are in its
-/// boxes (#2860). They are kept, for its bars; none for bars, nor for a stored form it can't take,
-/// which is drawn as bars and reads them.
+/// boxes (#2860); a range's rows run across, with no Other row, stack, colours by classes or
+/// outline (#5314). They are kept, for its bars; a range's own keys are kept for a range. None for
+/// bars given none of those, nor for a stored form it can't take, which is drawn as bars and reads
+/// them.
 pub(in crate::cmd::layout) fn unread_by_form(p: &Value, o: &ChartOptions) -> Option<String> {
-    let drawn =
-        if rustgis_map::layout::chart_form_refusal(o.form, o.group.as_deref(), o.statistic).is_some() { ChartForm::Bars } else { o.form };
+    let drawn = if refusal(o).is_some() { ChartForm::Bars } else { o.form };
     // Shares of the whole are written only on parts of a whole, and only with values on (#2860 part 2).
     let percent = o.percent && gives(p, "percent");
-    if drawn == ChartForm::Bars {
-        return percent
-            .then(|| "bars don't write their values as shares: percent is kept for when the chart is drawn as a treemap".to_string());
-    }
-    let unread: Vec<&str> = BARS_ONLY_KEYS.iter().copied().filter(|k| gives(p, k)).collect();
     let mut said = Vec::new();
+    let unread: &[&str] = match drawn {
+        ChartForm::Bars => &[],
+        ChartForm::Treemap => &BARS_ONLY_KEYS,
+        ChartForm::Range => &RANGE_UNREAD_KEYS,
+    };
+    let unread: Vec<&str> = unread.iter().copied().filter(|k| gives(p, k)).collect();
     if !unread.is_empty() {
         said.push(format!("a {} doesn't read {}: kept for when the chart is drawn as bars", drawn.code(), unread.join(", ")));
     }
-    if percent && !o.values {
+    let own: Vec<&str> = RANGE_ONLY_KEYS.iter().copied().filter(|k| drawn != ChartForm::Range && gives(p, k)).collect();
+    if !own.is_empty() {
+        said.push(format!("only a range reads {}: kept for when the chart is drawn as one", own.join(", ")));
+    }
+    if percent && !drawn.is_whole() {
+        said.push(format!(
+            "{} don't write their values as shares: percent is kept for when the chart is drawn as a treemap",
+            if drawn == ChartForm::Range { "a range's rows" } else { "bars" }
+        ));
+    } else if percent && !o.values {
         said.push("percent writes the values as shares only with values on: kept for when it has them".to_string());
     }
     (!said.is_empty()).then(|| said.join("; "))
@@ -367,6 +426,7 @@ fn form_shape(form: ChartForm) -> &'static str {
     match form {
         ChartForm::Bars => "bar",
         ChartForm::Treemap => "box",
+        ChartForm::Range => "row",
     }
 }
 
@@ -442,6 +502,8 @@ pub(in crate::cmd::layout) fn chart_update(
         bar_outline,
         form,
         percent,
+        field2,
+        end_colors,
         ..
     } = &e.kind
     else {
@@ -472,9 +534,11 @@ pub(in crate::cmd::layout) fn chart_update(
         bar_outline: *bar_outline,
         form: *form,
         percent: *percent,
+        field2: field2.clone(),
+        end_colors: *end_colors,
     };
     // Whether its stored form is drawn now: one that isn't (a hand-edited file) is left as it is.
-    let drawn = rustgis_map::layout::chart_form_refusal(*form, group.as_deref(), *statistic).is_none();
+    let drawn = refusal(&look).is_none();
     // Told only how to draw, it reads nothing of its layer, which may be gone.
     if checked.is_none() && !gives_chart_data(p) {
         let mut o = chart_look_options(p, look)?;
@@ -487,21 +551,28 @@ pub(in crate::cmd::layout) fn chart_update(
         None => (layer.as_str(), stored),
     };
     let ds = frame_dataset(s, l, *frame, layer).ok_or_else(|| format!("no feature layer '{layer}' in the frame's map"))?;
-    // On a new layer, a label, group or stack field it hasn't is let go, and said.
+    // On a new layer, a label, group, stack or second field it hasn't is let go, and said; so is a
+    // second field that isn't a number there (#5314).
     let mut said = Vec::new();
-    let mut keep = |name: &Option<String>, what: &str| {
+    let mut keep = |name: &Option<String>, what: &str, number: bool| {
         let n = name.as_deref()?;
-        let kept = ds.field_index(n).and_then(|i| ds.fields.get(i)).map(|f| f.name.clone());
+        let f = ds.field_index(n).and_then(|i| ds.fields.get(i));
+        let kept = f.filter(|f| !number || f.ty.is_numeric()).map(|f| f.name.clone());
         if kept.is_none() {
-            said.push(format!("{layer} has no field '{n}': the chart no longer {what}"));
+            let has = if f.is_some() { "a field" } else { "no field" };
+            said.push(format!(
+                "{layer} has {has} '{n}'{}: the chart no longer {what}",
+                if f.is_some() { " that isn't a number" } else { "" }
+            ));
         }
         kept
     };
-    // A label, group or stack the update itself sets or takes away isn't said to be lost.
+    // A label, group, stack or second field the update itself sets or takes away isn't said to be lost.
     let base = ChartOptions {
-        label: if gives(p, "label") { None } else { keep(label, "labels its bars with it") },
-        group: if gives(p, "group") { None } else { keep(group, "groups by it") },
-        stack: if gives(p, "stack") { None } else { keep(stack, "stacks by it") },
+        label: if gives(p, "label") { None } else { keep(label, "labels its bars with it", false) },
+        group: if gives(p, "group") { None } else { keep(group, "groups by it", false) },
+        stack: if gives(p, "stack") { None } else { keep(stack, "stacks by it", false) },
+        field2: if gives(p, "field2") { None } else { keep(field2, "draws its rows to it", true) },
         ..look
     };
     let mut o = chart_options(p, base, ds)?;
@@ -690,13 +761,26 @@ pub(in crate::cmd::layout) fn chart_losses(
     if data.too_many_values {
         return vec![format!("the chart is not drawn: its group or stack field {}", rustgis_map::layout::TOO_MANY_VALUES)];
     }
+    // Drawn as a range (#5314), its rows and their second field.
+    let range = kind.chart_form() == Some(ChartForm::Range);
+    let field2 = match kind {
+        ElementKind::Chart { field2: Some(f2), .. } if range => f2.as_str(),
+        _ => "",
+    };
     if data.left_out > 0 {
         let drawn = data.bars.len();
+        let other = if range { "" } else { ", \"other\": true gathers the rest in an Other bar" };
         said.push(format!(
-            "the chart draws {drawn} of {} bars: {} left out (\"bars\" draws up to {MAX_CHART_BARS}, \"other\": true gathers the rest in an Other bar)",
+            "the chart draws {drawn} of {} {}s: {} left out (\"bars\" draws up to {MAX_CHART_BARS}{other})",
             drawn + data.left_out,
+            if range { "row" } else { "bar" },
             data.left_out
         ));
+    }
+    if data.one_end > 0 {
+        let n = data.one_end;
+        let (plural, has) = if n == 1 { ("", "has") } else { ("s", "have") };
+        said.push(format!("{n} row{plural} of the chart left out: {has} a value in only one of {field} and {field2}"));
     }
     if data.out_of_range > 0 {
         let n = data.out_of_range;
@@ -706,9 +790,15 @@ pub(in crate::cmd::layout) fn chart_losses(
             if n == 1 { "its" } else { "their" }
         ));
     }
-    if data.no_number > 0 {
-        let n = data.no_number;
-        said.push(format!("{n} feature{} of {layer} with no number in {field} left out of the chart", if n == 1 { "" } else { "s" }));
+    // Not grouped, a range's feature with a number in neither field (#5314).
+    let neither = range && !matches!(kind, ElementKind::Chart { group: Some(_), .. });
+    for (n, field) in [
+        (data.no_number, if neither { format!("either {field} or {field2}") } else { field.to_string() }),
+        (data.no_number2, field2.to_string()),
+    ] {
+        if n > 0 {
+            said.push(format!("{n} feature{} of {layer} with no number in {field} left out of the chart", if n == 1 { "" } else { "s" }));
+        }
     }
     // Coloured by classes, the bars that keep the bar colour all the same.
     for (n, why) in [(data.mixed, "have several colours"), (data.unshown, "show no colour")] {
@@ -739,10 +829,24 @@ pub(in crate::cmd::layout) fn chart_losses(
     }
     // A form stored that it can't take (from a file: commands refuse it or turn it back) is drawn
     // as bars, and said (#2860).
-    if let ElementKind::Chart { form: stored, group, statistic, .. } = kind
-        && let Some(why) = rustgis_map::layout::chart_form_refusal(*stored, group.as_deref(), *statistic)
+    if let ElementKind::Chart { form: stored, group, statistic, field2, .. } = kind
+        && let Some(why) = rustgis_map::layout::chart_form_refusal(*stored, group.as_deref(), *statistic, field2.as_deref())
     {
         said.push(format!("the chart is drawn as bars, not as a {}: {why}", stored.code()));
+    }
+    // A range's maximum (#5314) ends its scale only above the start, its smallest value rounded down.
+    if let Some(max) = kind.chart_look().filter(|l| l.form == ChartForm::Range).and_then(|l| l.max) {
+        let all = || data.bars.iter().map(|(v, _)| *v).chain(data.ends.iter().copied()).filter(|v| v.is_finite());
+        let lo = all().fold(f64::INFINITY, f64::min);
+        let text = rustgis_map::layout::chart_value_text(max, None);
+        let n = data.bars.iter().zip(&data.ends).filter(|((a, _), b)| *a > max || **b > max).count();
+        if lo.is_finite() && max <= lo {
+            let lo = rustgis_map::layout::chart_value_text(lo, None);
+            said.push(format!("the chart's maximum of {text} isn't above its smallest value, {lo}: its scale ends at its rows' own"));
+        } else if n > 0 {
+            let (plural, run) = if n == 1 { ("", "runs") } else { ("s", "run") };
+            said.push(format!("{n} row{plural} of the chart {run} past its maximum of {text}: drawn to the end of its scale"));
+        }
     }
     if let Some(max) = kind.chart_look().filter(|l| l.form == ChartForm::Bars).and_then(|l| l.max) {
         // How far each bar reaches above zero, its stretches above it added up when stacked.

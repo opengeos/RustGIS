@@ -42,6 +42,7 @@ pub(super) fn chart_rows(
         bar_outline,
         form,
         percent,
+        field2,
         ..
     } = &e.kind
     else {
@@ -104,12 +105,13 @@ pub(super) fn chart_rows(
     }
     ui.end_row();
     // The shape it draws its values as (#2860): a form whose shapes add up to a whole is offered
-    // only where they do. The rows below that only bars read are hidden in another form.
+    // only where they do, and a range only with a second field (#5314), which commands give it. The
+    // rows below that only bars read are hidden in another form.
     let drawn = e.kind.chart_form().unwrap_or_default();
     let input_label = ui.label(tl!("Form"));
     let items: Vec<_> = ChartForm::ALL
         .into_iter()
-        .filter(|f| chart_form_refusal(*f, group.as_deref(), *statistic).is_none())
+        .filter(|f| chart_form_refusal(*f, group.as_deref(), *statistic, field2.as_deref()).is_none())
         // A stored form it can't take (from a file) is drawn as bars: Bars isn't marked, so picking
         // it stores what it draws.
         .map(|f| (tl!(f.label()).to_string(), f == drawn && f == *form, json!(f.code())))
