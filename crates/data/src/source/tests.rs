@@ -2863,6 +2863,9 @@ fn geoparquet_by_address_by_its_statistics() {
     // The footer, then one row group's geometry.
     let fetched = sent.load(std::sync::atomic::Ordering::Relaxed) - opened;
     assert!(fetched < bytes.len() / 8, "fetched {fetched} of {} bytes", bytes.len());
+    // Opening and reading together, footer included, take well under the whole file.
+    let total = sent.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(total < bytes.len() / 2, "sent {total} of {} bytes", bytes.len());
 
     boxes[7] = None;
     let url = "https://test.example/native-stats-unbounded.parquet";

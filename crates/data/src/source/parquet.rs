@@ -2721,19 +2721,28 @@ impl GroupBox {
 /// Row group `g`'s box by the statistics of its geometry column `col` (Parquet's GEOMETRY and
 /// GEOGRAPHY types), which bounds every geometry in it that isn't null or empty. `None` when they
 /// give no box, or one with a NaN bound or a minimum past its maximum: the group is then read. A
-/// geography's `xmin` past its `xmax` crosses the antimeridian.
+/// geography's `xmin` past its `xmax` crosses the antimeridian: a group of points alone is bounded
+/// on either side of it, but a line or polygon across it is tested by its box in plane, which spans
+/// every longitude, so a group that may hold one takes the whole width.
 fn native_box(md: &ParquetMetaData, g: usize, col: usize, geography: bool) -> Option<GroupBox> {
-    let b = md.row_groups().get(g)?.columns().get(col)?.geo_statistics()?.bounding_box()?;
+    let stats = md.row_groups().get(g)?.columns().get(col)?.geo_statistics()?;
+    let b = stats.bounding_box()?;
     let (x0, x1, y0, y1) = (b.get_xmin(), b.get_xmax(), b.get_ymin(), b.get_ymax());
     if [x0, x1, y0, y1].iter().any(|v| v.is_nan()) || y0 > y1 {
         return None;
     }
     let ranges = match x0 <= x1 {
         true => [Extent::new(x0, y0, x1, y1), Extent::EMPTY],
-        false if geography => [Extent::new(x0, y0, 180.0, y1), Extent::new(-180.0, y0, x1, y1)],
+        false if geography && points_alone(stats) => [Extent::new(x0, y0, 180.0, y1), Extent::new(-180.0, y0, x1, y1)],
+        false if geography => [Extent::new(-180.0, y0, 180.0, y1), Extent::EMPTY],
         false => return None,
     };
     ranges.iter().any(|r| !r.is_empty()).then_some(GroupBox(ranges))
+}
+
+/// Whether statistics say their column holds points alone (ISO WKB type 1, with or without Z or M).
+fn points_alone(stats: &parquet::geospatial::statistics::GeospatialStatistics) -> bool {
+    stats.geospatial_types().is_some_and(|t| !t.is_empty() && t.iter().all(|&c| c % 1000 == 1))
 }
 
 /// The union of every row group's box by the geometry column's own statistics ([`native_box`]),
@@ -2925,7 +2934,7 @@ fn read_column<T: PqType>(r: &mut ColumnReaderImpl<T>, take: &[bool], max_def: i
 
 /// A GeoParquet of one GEOMETRY (or GEOGRAPHY) column with no `geo` metadata, a row group a list of
 /// geometries (`None` for a null), each group's statistics giving its own box (xmin, xmax, ymin,
-/// ymax) from `boxes` (none for `None`) and its types as points, for tests.
+/// ymax) from `boxes` (none for `None`) and the types of its geometries, for tests.
 #[cfg(test)]
 pub(crate) fn native_test_file(groups: &[Vec<Option<crate::Geometry>>], geography: bool, boxes: &[Option<[f64; 4]>]) -> Vec<u8> {
     use parquet::basic::Repetition;
@@ -2950,7 +2959,14 @@ pub(crate) fn native_test_file(groups: &[Vec<Option<crate::Geometry>>], geograph
         group.close().unwrap();
     }
     let bytes = writer.into_inner().unwrap();
-    with_native_boxes(&bytes, 0, boxes)
+    let code = |g: &crate::Geometry| match g {
+        crate::Geometry::Point(_) => 1,
+        crate::Geometry::MultiPoint(_) => 4,
+        crate::Geometry::Line(_) => 5,
+        crate::Geometry::Polygon(_) => 6,
+    };
+    let types: Vec<Vec<i32>> = groups.iter().map(|rows| rows.iter().flatten().map(code).collect()).collect();
+    with_native_stats(&bytes, 0, boxes, &types)
 }
 
 /// `bytes`, a Parquet file, with the statistics of its column `col` in row group `g` giving the box
@@ -2958,16 +2974,26 @@ pub(crate) fn native_test_file(groups: &[Vec<Option<crate::Geometry>>], geograph
 /// footer written again, its data as it was.
 #[cfg(test)]
 pub(crate) fn with_native_boxes(bytes: &[u8], col: usize, boxes: &[Option<[f64; 4]>]) -> Vec<u8> {
+    with_native_stats(bytes, col, boxes, &vec![vec![1]; boxes.len()])
+}
+
+/// As [`with_native_boxes`], with the types `types[g]` (ISO WKB codes) for row group `g`.
+#[cfg(test)]
+fn with_native_stats(bytes: &[u8], col: usize, boxes: &[Option<[f64; 4]>], types: &[Vec<i32>]) -> Vec<u8> {
     use parquet::geospatial::{bounding_box::BoundingBox, statistics::GeospatialStatistics};
     let md = SerializedFileReader::new(Bytes::from(bytes.to_vec())).unwrap().metadata().clone();
     let groups = md
         .row_groups()
         .iter()
         .zip(boxes)
-        .map(|(group, b)| {
+        .zip(types)
+        .map(|((group, b), t)| {
             let mut columns = group.columns().to_vec();
             let bbox = b.map(|[x0, x1, y0, y1]| BoundingBox::new(x0, x1, y0, y1));
-            let stats = GeospatialStatistics::new(bbox, Some(vec![1]));
+            let mut t = t.clone();
+            t.sort_unstable();
+            t.dedup();
+            let stats = GeospatialStatistics::new(bbox, Some(t));
             columns[col] = columns[col].clone().into_builder().set_geo_statistics(Box::new(stats)).build().unwrap();
             group.clone().into_builder().set_column_metadata(columns).build().unwrap()
         })
@@ -5593,7 +5619,8 @@ mod tests {
     }
 
     /// A geography's box from 170° to -170° crosses the antimeridian: it meets either side of it,
-    /// not the longitudes between. A geometry's box in that order is unknown, and its group read.
+    /// not the longitudes between, for a group of points; one that may hold a line takes every
+    /// longitude. A geometry's box in that order is unknown, and its group read.
     #[test]
     fn a_geographys_box_may_cross_the_antimeridian() {
         let groups = vec![vec![point(175.0, 0.0), point(-175.0, 0.0), point(0.0, 0.0)]];
@@ -5607,5 +5634,9 @@ mod tests {
         let s = ParquetSource::open_bytes(native_test_file(&groups, false, &wrapped), "t").unwrap();
         assert_eq!(ids_in(&s, Extent::new(-1.0, -1.0, 1.0, 1.0)), [3]);
         assert!(!s.info().indexed);
+        // A line across it is tested by its box in plane, from -175° to 175°, as without statistics.
+        let line = Some(crate::Geometry::Line(vec![vec![crate::Coord::new(175.0, 0.0), crate::Coord::new(-175.0, 0.0)]]));
+        let s = ParquetSource::open_bytes(native_test_file(&[vec![line]], true, &[Some([175.0, -175.0, 0.0, 0.0])]), "t").unwrap();
+        assert_eq!(ids_in(&s, Extent::new(-1.0, -1.0, 1.0, 1.0)), [1]);
     }
 }
