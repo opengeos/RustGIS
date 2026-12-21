@@ -227,12 +227,18 @@ fn scan(line: &str, separators: &[char], mut found: impl FnMut(char, usize)) {
     }
 }
 
+/// The most cells a line is cut into: the rest of a longer line is one cell (which counts as extra cells, so the row is still
+/// said), so a hostile line costs a bounded vector, whatever the 8 MB of text holds.
+const MAX_CELLS: usize = 1024;
+
 /// The byte ranges of the cells of `line` cut at `separator` outside double quotes.
 fn cell_ranges(line: &str, separator: char) -> Vec<(usize, usize)> {
     let (mut cells, mut start) = (Vec::new(), 0);
     scan(line, &[separator], |ch, at| {
-        cells.push((start, at));
-        start = at + ch.len_utf8();
+        if cells.len() + 1 < MAX_CELLS {
+            cells.push((start, at));
+            start = at + ch.len_utf8();
+        }
     });
     cells.push((start, line.len()));
     cells
@@ -241,7 +247,7 @@ fn cell_ranges(line: &str, separator: char) -> Vec<(usize, usize)> {
 fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
     match separator {
         Some(c) => cell_ranges(line, c).into_iter().map(|(from, to)| unquote(&line[from..to])).collect(),
-        None => line.split_whitespace().map(unquote).collect(),
+        None => line.split_whitespace().map(unquote).take(MAX_CELLS).collect(),
     }
 }
 
@@ -1153,6 +1159,25 @@ mod tests {
         assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
         let l = read("sourceX,sourceY,mapX,mapY,residual\n1,2,3,4,0.5\n", None).unwrap();
         assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("residual") && n.text.contains("aren't read")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn a_line_is_cut_into_a_bounded_number_of_cells() {
+        // A row followed by thousands of separators is read, and the cells past the header are said once, as extra.
+        let long = format!("{},x", ",".repeat(5000));
+        let l = read(&format!("sourceX,sourceY,mapX,mapY\n1,2,3,4{long}\n5,6,7,8\n"), None).unwrap();
+        assert_eq!(l.points.len(), 2);
+        assert!(l.notes.iter().any(|n| n.text.contains("1 row(s) have more cells")), "{:?}", l.notes);
+        // The same with the whitespace separator.
+        let words = " 9".repeat(5000);
+        let l = read(&format!("sourceX sourceY mapX mapY\n1 2 3 4{words}\n5 6 7 8\n"), None).unwrap();
+        assert_eq!(l.points.len(), 2);
+        assert!(l.notes.iter().any(|n| n.text.contains("1 row(s) have more cells")), "{:?}", l.notes);
+        // A line of a million separators costs a bounded vector, not a million entries, and is read within a bound.
+        let started = std::time::Instant::now();
+        let l = read(&format!("sourceX,sourceY,mapX,mapY\n1,2,3,4\n{}x\n", ",".repeat(1 << 20)), None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed()); // test-wait: a bound on one pass, not a wait
     }
 
     #[test]
