@@ -2022,14 +2022,21 @@ fn reload_generic_gdal_layer_reports_selected_zm_loss_but_not_xy_or_other_famili
 
 /// A project of one layer, `Survey`, shown converted by GDAL or from a DuckDB file's table, whose
 /// original is gone and whose saved conversion is there but not kept (outside its program's cache).
-fn not_kept_project(f: &Fixture, duckdb: bool) -> std::path::PathBuf {
+/// A `dated` one is hidden, its saved FlatGeobuf with a date field (opened with a scan off the frame).
+fn not_kept_project(f: &Fixture, duckdb: bool, dated: bool) -> std::path::PathBuf {
     use rustgis_engine::{
         data::source::Family,
         map::source::{DuckdbOrigin, GdalOrigin, SourceLayer},
     };
     let original = f.file(if duckdb { "removed.duckdb" } else { "removed.gdb" });
     let converted = f.file(if duckdb { "converted.parquet" } else { "converted.fgb" });
-    io::write_path(&points(&["rank"], Some(8.0)), &converted).unwrap();
+    if dated {
+        let mut ds = Dataset::new("Points", GeometryType::Point, vec![Field::new("issued", FieldType::Date)]);
+        ds.push(Some(Geometry::Point(Coord::new(8.0, 48.0))), vec![Value::parse("2026-03-05", FieldType::Date)]);
+        std::fs::write(&converted, rustgis_engine::data::source::fgb::write(&ds).unwrap()).unwrap();
+    } else {
+        io::write_path(&points(&["rank"], Some(8.0)), &converted).unwrap();
+    }
     let handle = rustgis_engine::data::source::open_path(&converted, None).unwrap();
     let mut source = SourceLayer::from_path(converted.to_str().unwrap(), None, handle);
     if duckdb {
@@ -2045,7 +2052,8 @@ fn not_kept_project(f: &Fixture, duckdb: bool) -> std::path::PathBuf {
             Some(GdalOrigin { path: original.to_str().unwrap().into(), layer: "survey".into(), family: Some(Family::Points), crs: None });
     }
     let mut s = session();
-    s.map_mut().add_streamed("Survey", source);
+    let id = s.map_mut().add_streamed("Survey", source);
+    s.map_mut().layer_mut(id).unwrap().visible = !dated;
     let project = f.file("survey.rgis");
     s.run("project.saveAs", &json!({"path": project})).unwrap();
     project
@@ -2064,7 +2072,7 @@ fn saved_conversion_notices(s: &Session, mark: u64) -> Vec<String> {
 fn a_window_makes_conversions_not_kept_again_off_the_frame_and_shows_the_saved_ones() {
     for duckdb in [false, true] {
         let f = Fixture::new(if duckdb { "not-kept-duckdb" } else { "not-kept-gdal" });
-        let project = not_kept_project(&f, duckdb);
+        let project = not_kept_project(&f, duckdb, false);
         let mut cli = session();
         let cli_mark = cli.notice_mark();
         cli.run("project.open", &json!({"path": project})).unwrap();
@@ -2093,7 +2101,7 @@ fn a_window_makes_conversions_not_kept_again_off_the_frame_and_shows_the_saved_o
 #[test]
 fn cancelling_a_gdal_conversion_made_again_keeps_the_layer_as_saved() {
     let f = Fixture::new("not-kept-cancel");
-    let project = not_kept_project(&f, false);
+    let project = not_kept_project(&f, false, false);
     let mut w = window();
     let mark = w.notice_mark();
     w.run("project.open", &json!({"path": project})).unwrap();
@@ -2105,4 +2113,38 @@ fn cancelling_a_gdal_conversion_made_again_keeps_the_layer_as_saved() {
     assert_eq!((&source.path, &source.gdal), (&path, &gdal));
     w.notice_landed_rasters();
     assert!(saved_conversion_notices(&w, mark).is_empty());
+}
+
+/// A layer no window draws (hidden here) whose conversion made again fails takes its saved
+/// conversion as the window's frames go by, even when that one opens with a date scan off the
+/// frame: the layer opens, and the saved-conversion note is said once, in the command line's words
+/// (#5113).
+#[test]
+fn a_hidden_layer_opens_its_saved_conversion_when_its_conversion_made_again_fails() {
+    let f = Fixture::new("not-kept-hidden-dated");
+    let project = not_kept_project(&f, false, true);
+    let mut cli = session();
+    let cli_mark = cli.notice_mark();
+    cli.run("project.open", &json!({"path": project})).unwrap();
+    let said = saved_conversion_notices(&cli, cli_mark);
+    assert_eq!(said.len(), 1, "{:?}", cli.notices_since(cli_mark));
+
+    let mut w = window();
+    let mark = w.notice_mark();
+    w.run("project.open", &json!({"path": project})).unwrap();
+    assert!(!w.map().layers[0].visible);
+    // A copy sharing the layer's opening waits for it, so the next frame finds it landed.
+    let landed = |w: &Session| {
+        let mut copy = w.map().layers[0].source.clone().unwrap();
+        let _ = copy.wait_open(std::time::Duration::from_secs(60));
+    };
+    landed(&w);
+    // Takes the failed conversion: the saved one starts its date scan.
+    w.notice_landed_rasters();
+    landed(&w);
+    w.notice_landed_rasters();
+    w.notice_landed_rasters();
+    let source = w.map().layers[0].source.as_ref().unwrap();
+    assert!(source.is_open() && !source.is_pending(), "the hidden layer never opened its saved conversion: {:?}", source.error);
+    assert_eq!(saved_conversion_notices(&w, mark), said);
 }

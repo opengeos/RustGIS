@@ -2407,10 +2407,15 @@ impl SourceLayer {
 
     /// Whether a conversion made again off the frame ([`SourceLayer::reconvert_off_frame`]) has
     /// landed for this layer, or was cancelled, and waits to be taken by its next open
-    /// ([`SourceLayer::open_saved`]): a layer not drawn takes it so too.
+    /// ([`SourceLayer::open_saved`]): a layer not drawn takes it so too. So does the saved
+    /// conversion such a conversion failing falls back to, opened off the frame (a date scan).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn reconversion_landed(&self) -> bool {
-        let Some(slot) = self.opening.as_ref().filter(|slot| slot.reconverted.is_some() && self.handle.is_none()) else {
+        let Some(slot) = self
+            .opening
+            .as_ref()
+            .filter(|slot| (slot.reconverted.is_some() || self.conversion_fallback.is_some()) && self.handle.is_none())
+        else {
             return false;
         };
         let cancelled = slot.progress.as_ref().is_some_and(|p| p.cancelled.load(Ordering::Relaxed));
@@ -3014,6 +3019,12 @@ impl SourceLayer {
 
     pub fn info(&self) -> Option<&SourceInfo> {
         self.conversion_info.as_ref().or_else(|| self.handle.as_deref().map(|h| h.info()))
+    }
+
+    /// Whether the saved conversion this layer falls back to still opens off the frame, its note
+    /// kept until it has ([`SourceLayer::take_conversion_fallback`]).
+    pub fn saved_conversion_opening(&self) -> bool {
+        self.conversion_fallback.is_some() && self.opening.is_some()
     }
 
     /// Takes the original-read failure once, only when a saved conversion opened instead: kept

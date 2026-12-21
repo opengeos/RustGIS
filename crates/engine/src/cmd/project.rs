@@ -253,8 +253,16 @@ impl ConversionLoss {
 pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
     let mut fallback: Option<(usize, String, String)> = None;
     let mut said = Vec::new();
+    #[cfg(not(target_arch = "wasm32"))]
+    let in_place_wait = s.in_place_wait;
     for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
         let Some(source) = l.source.as_mut() else { continue };
+        // A saved conversion still opening (a date scan) is waited for where the session waits in
+        // place, so its note is said once it has opened, or goes with its failure (#5113).
+        #[cfg(not(target_arch = "wasm32"))]
+        if in_place_wait && source.saved_conversion_opening() {
+            let _ = source.wait_open_in_place(rustgis_data::raster::IN_PLACE_WAIT);
+        }
         if let Some(note) = source.take_conversion_fallback() {
             match &mut fallback {
                 Some((count, _, _)) => *count += 1,
