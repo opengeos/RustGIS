@@ -9447,7 +9447,8 @@ fn grads_box_plan(
 /// The box of a GrADS grid read from `run`, its rows ([`grads_box_plan`]), made the layer the
 /// project keeps, as a GeoTIFF of the box, as a window is ([`CogWindow`]). `run` holds the rows at
 /// `within`, and `whole` says why the data file came whole instead. `go_on` (the app's Cancel) is
-/// looked at before the cells are read and before the GeoTIFF is written.
+/// looked at before the cells are read and before the GeoTIFF is written, and the read looks at its
+/// own Cancel at each row. Writing the GeoTIFF is one step: a Cancel then is heard once it is made.
 ///
 /// Memory: the box's grid (4 bytes a cell) beside `run`, which is freed before the GeoTIFF is
 /// written: at most the larger of `run` and the GeoTIFF, with one grid.
@@ -9480,6 +9481,7 @@ fn grads_box_window(
         notes.push(format!("the box reaches past the grid's {} edge(s): it is cut to the grid", plan.cut.join(", ")).into());
     }
     go_on()?;
+    rustgis_data::progress::check().map_err(|e| named(e.to_string()))?;
     let bytes = rustgis_data::raster::geotiff::write_all(&r).map_err(|e| named(e.to_string()))?;
     let name = asked.name.clone().unwrap_or_else(|| stem.clone());
     let layer = rustgis_map::RasterLayer::from_written(r, format!("{stem}.tif"), bytes);

@@ -707,7 +707,7 @@ fn ctl_validates_columns_skips_bad_read_ahead_and_skips_unnamed_cog_probe() {
 
 /// A 6 × 5 grid of 4-byte floats over 10…16°E, 20…25°N at two times, its rows stored south first
 /// (north first with `yrev`): each cell holds its stored row × 10 + its column.
-fn boxed(yrev: bool) -> (Vec<u8>, Vec<u8>) {
+pub(super) fn boxed(yrev: bool) -> (Vec<u8>, Vec<u8>) {
     let options = if yrev { "OPTIONS yrev\n" } else { "" };
     let ctl = format!(
         "DSET ^G.bin\n{options}UNDEF -9\nXDEF 6 LINEAR 10.5 1\nYDEF 5 LINEAR 20.5 1\nZDEF 1 LEVELS 1\n\

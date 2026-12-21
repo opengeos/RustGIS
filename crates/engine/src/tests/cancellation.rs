@@ -374,22 +374,30 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     // A vector area read by address (`layer.addUrl` with a box) grows with the features in the
     // box. It is no read-ahead: the desktop reads it as a download, whose Cancel stops it, and
     // the command line waits for it here under the caller's progress. Network-bound, so it keeps
-    // first-check coverage only.
+    // first-check coverage only. So does a box of a GrADS grid by its `.ctl` address (#3888), which
+    // reads by a route of its own.
     if !boundaries && shard == 0 {
         use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
         let mut rows = Dataset::new("points", GeometryType::Point, Vec::new());
         rows.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), Vec::new());
         let (base, _) = serve_ranges(rustgis_data::source::fgb::write(&rows).unwrap());
-        let mut area = Session::new(Project::default());
-        let before = contents(&area.project);
-        let control = Control::cancelled_at_look(1);
-        let result = {
-            let _progress = rustgis_data::progress::install(Some(control.clone()));
-            area.run("layer.addUrl", &json!({"url": format!("{base}/points.fgb"), "bbox": [0, 0, 2, 2], "name": "Area"}))
-        };
-        assert!(result.as_ref().is_err_and(|e| e.contains("cancelled")), "a vector area read ran on after Cancel: {result:?}");
-        assert!(control.looked() > 0, "a vector area read never looks at Cancel");
-        assert!(contents(&area.project) == before, "a vector area read changed the project after Cancel");
+        let (ctl, data) = super::grads_url::boxed(false);
+        let (grads, _) = super::serve_ranged_files(vec![("/G.ctl".into(), ctl), ("/G.bin".into(), data)]);
+        for (what, url, bbox) in [
+            ("a vector area read", format!("{base}/points.fgb"), [0, 0, 2, 2]),
+            ("a GrADS box read", format!("{grads}/G.ctl"), [12, 21, 14, 23]),
+        ] {
+            let mut area = Session::new(Project::default());
+            let before = contents(&area.project);
+            let control = Control::cancelled_at_look(1);
+            let result = {
+                let _progress = rustgis_data::progress::install(Some(control.clone()));
+                area.run("layer.addUrl", &json!({"url": url, "bbox": bbox, "name": "Area"}))
+            };
+            assert!(result.as_ref().is_err_and(|e| e.contains("cancelled")), "{what} ran on after Cancel: {result:?}");
+            assert!(control.looked() > 0, "{what} never looks at Cancel");
+            assert!(contents(&area.project) == before, "{what} changed the project after Cancel");
+        }
     }
     // A Shapefile and a GeoJSON file read in place are opened on the same queue: the Shapefile's
     // records indexed, the GeoJSON file's features found, Cancel looked at as they go (#2446).
