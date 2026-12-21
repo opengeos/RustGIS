@@ -4380,7 +4380,10 @@ fn settings_tab(app: &mut RustGisApp, ui: &mut Ui) {
         worldview_menu(app, ui);
     });
     group(ui, "Start-up", |ui| start_project_menu(app, ui));
-    group(ui, "Zoom", |ui| point_scale_menu(app, ui));
+    group(ui, "Zoom", |ui| {
+        point_scale_menu(app, ui);
+        scale_list_menu(app, ui);
+    });
     group(ui, "Datum Grids", |ui| {
         col(ui, |ui| {
             let mut on = app.ui.download_grids;
@@ -4520,6 +4523,57 @@ fn point_scale_menu(app: &mut RustGisApp, ui: &mut Ui) {
             }
         }
         ui.data_mut(|data| data.insert_temp(draft, text));
+    });
+}
+
+/// The scales the status bar's scale drop-down offers (#2894).
+fn scale_list_menu(app: &mut RustGisApp, ui: &mut Ui) {
+    let custom = app.ui.scale_list.as_ref().map(Vec::len);
+    let state = match custom {
+        None => tl!("Default").to_string(),
+        Some(1) => tl!("1 scale").to_string(),
+        Some(n) => crate::i18n::fmt("{n} scales", &[("n", &n.to_string())]),
+    };
+    let label = format!("{}\n{}", tl!("Scale List"), state);
+    let tip = "The scales the status bar's scale drop-down offers, such as 1:500, 1:1,000 and 1:2,500 for detailed work. Kept for the next start; not saved with a project.";
+    big_form_menu(ui, app, "settings", &label, tip, move |ui, app| {
+        let draft = ui.scope_id().with("scale list");
+        let mut text =
+            ui.data(|data| data.get_temp::<String>(draft)).unwrap_or_else(|| crate::scalelistui::typed(crate::scalelistui::scales(app)));
+        // Sets the list (`null`: the default); an answer that is an error is said, and the menu stays.
+        let set = |ui: &mut Ui, app: &mut RustGisApp, scales: Value| match app.run("ui.scaleList", json!({"scales": scales})) {
+            Ok(_) => {
+                ui.data_mut(|data| data.remove::<String>(draft));
+                ui.close();
+                true
+            }
+            Err(e) => {
+                app.session.notify(e, true);
+                false
+            }
+        };
+        let label = ui.label(tl!("One scale a line, such as 1:1,000"));
+        egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut text).desired_width(160.0).desired_rows(6)).labelled_by(label.id);
+        });
+        let mut done = false;
+        ui.horizontal(|ui| {
+            if ui.button(tl!("Apply")).clicked() {
+                match crate::scalelistui::parse_typed(&text) {
+                    Ok(scales) => done = set(ui, app, json!(scales)),
+                    Err(piece) => {
+                        app.session
+                            .notify(crate::i18n::fmt("'{text}' isn't a scale: type one such as 1:12,345", &[("text", &piece)]), true);
+                    }
+                }
+            }
+            if !done && ui.add_enabled(custom.is_some(), egui::Button::new(tl!("Use Default"))).clicked() {
+                done = set(ui, app, Value::Null);
+            }
+        });
+        if !done {
+            ui.data_mut(|data| data.insert_temp(draft, text));
+        }
     });
 }
 
@@ -8860,6 +8914,38 @@ mod tests {
         assert!(after.min.y < before.min.y - 100.0, "the drag scrolled the list: {before:?} -> {after:?}");
         assert!(h.query_by_label("Radius").is_some(), "the menu stays after a drag");
         assert_eq!(cities_heat(&h).weight, None, "a drag picks nothing");
+    }
+
+    /// The Primary Symbology submenu, in a menu that closes on any click, scrolls a long field list
+    /// within the window, stays open on a press on its bar, and reaches its last field (#5182).
+    #[test]
+    fn a_long_graduated_colors_submenu_reaches_its_last_field() {
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(2400.0, 900.0));
+        let mut h = tab_harness(cities_sixty_fields(), feature_style_groups);
+        h.query_all_by_label_contains("Primary").next().unwrap().click();
+        h.run();
+        h.query_all_by_label_contains("Graduated Colors").next().unwrap().hover();
+        h.run_steps(3);
+        let r = h.get_by_label("n59").rect();
+        assert!(!window.contains_rect(r), "the last field starts out of the window: {r:?}");
+        // A press on the submenu's scroll bar keeps the whole menu open.
+        let row = h.get_by_label("n03").rect();
+        let bar = egui::pos2(row.max.x + 7.0, row.center().y);
+        h.event(egui::Event::PointerMoved(bar));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton { pos: bar, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+            h.run();
+        }
+        h.run_steps(2);
+        assert!(h.query_by_label("n59").is_some(), "a press on the submenu bar keeps the menu open");
+        h.get_by_label("n59").scroll_to_me();
+        h.run();
+        let r = h.get_by_label("n59").rect();
+        assert!(window.contains_rect(r), "the last field is in the window: {r:?}");
+        h.get_by_label("n59").click();
+        h.run_steps(3);
+        assert!(h.query_all_by_label_contains("Graduated Colors").next().is_none(), "the menu closes");
     }
 
     /// Two rasters, "DEM A" then "DEM B" (each added on top, so "DEM B" is listed first).

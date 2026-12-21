@@ -872,7 +872,7 @@ fn corpus_styles_write_back_the_same() {
         assert_eq!(once.text, twice.text, "{name}");
         checked += 1;
     }
-    assert!(checked >= 120, "{checked} corpus styles checked, {} said something left out: {skipped:?}", skipped.len());
+    assert!(checked >= 128, "{checked} corpus styles checked, {} said something left out: {skipped:?}", skipped.len());
 }
 
 fn near(a: f64, b: f64) -> bool {
@@ -1664,4 +1664,367 @@ fn label_settings_left_out_are_said() {
         "{:?}",
         codes(&poly_written)
     );
+}
+
+/// Markers and hash marks along a line, and arrows, read back as written: their places, interval,
+/// offsets, turning, marks and colours.
+#[test]
+fn marker_hash_and_arrow_lines_read_back_as_written() {
+    use crate::symbology::{ArrowHalf, ArrowHeads, LineArrow, LineMark, LineMarkers, Placements};
+    let mut l = layer(GeometryType::Polyline);
+    l.stroke_levels = true;
+    let base = Symbol { stroke: Rgba::rgb(10, 20, 30), stroke_width: 1.5, ..Symbol::default_for(GeometryType::Polyline, 0) };
+    l.renderer = Renderer::Single(base);
+    let markers = LineMarkers {
+        mark: LineMark::Marker(Marker::Triangle),
+        size: 6.0,
+        at: Placements::FIRST.with(Placements::LAST).with(Placements::MIDDLE),
+        interval: 20.0,
+        offset_along: 3.0,
+        rotate: false,
+        average_angle: 8.0,
+        angle: 30.0,
+        outline: Some(Rgba::rgb(0, 0, 0)),
+    };
+    let hash = LineMarkers { mark: LineMark::Hash, size: 9.0, angle: 45.0, outline: None, at: Placements::INTERVAL, ..markers };
+    let arrow = LineArrow {
+        start_width: 2.0,
+        end_width: 4.0,
+        head_length: 7.0,
+        head_thickness: 5.0,
+        heads: ArrowHeads::Both,
+        half: ArrowHalf::Left,
+        curved: false,
+        per_segment: false,
+        outline: Some(Rgba::rgb(200, 0, 0)),
+    };
+    l.line_strokes = vec![
+        LineStroke { color: Some(Rgba::rgb(0, 120, 0)), width: Some(1.0), level: Some(0), arrow: Some(arrow), ..LineStroke::default() },
+        LineStroke { width: Some(2.0), offset: -4.0, level: Some(1), markers: Some(hash), ..LineStroke::default() },
+        LineStroke {
+            color: Some(Rgba::rgb(0, 0, 200)),
+            width: Some(0.5),
+            offset: 2.0,
+            level: Some(2),
+            markers: Some(markers),
+            ..LineStroke::default()
+        },
+    ];
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+    assert_eq!(back.line_strokes.len(), 3, "{:?}", back.line_strokes);
+    let [a, h, m] = &back.line_strokes[..] else { panic!("{:?}", back.line_strokes) };
+    // The arrow: filled in its stroke's colour, outlined as wide as the stroke.
+    let got = a.arrow.unwrap();
+    assert_eq!((got.heads, got.half, got.curved, got.per_segment, got.outline), (arrow.heads, arrow.half, false, false, arrow.outline));
+    for (x, y) in [(got.start_width, 2.0), (got.end_width, 4.0), (got.head_length, 7.0), (got.head_thickness, 5.0)] {
+        assert!(close(x, y), "{got:?}");
+    }
+    assert_eq!(a.color, Some(Rgba::rgb(0, 120, 0)));
+    assert!(close(a.width.unwrap(), 1.0) && a.level == Some(0));
+    // The hash marks: in the symbol's line colour, which the stroke has none of its own of.
+    let got = h.markers.unwrap();
+    assert_eq!((got.mark, got.at, got.rotate), (LineMark::Hash, Placements::INTERVAL, false));
+    assert!(close(got.size, 9.0) && close(got.angle, 45.0) && close(got.interval, 20.0) && close(got.offset_along, 3.0), "{got:?}");
+    assert_eq!(h.color, Some(base.stroke));
+    assert!(close(h.offset, -4.0) && close(h.width.unwrap(), 2.0) && h.level == Some(1), "{h:?}");
+    // The markers.
+    let got = m.markers.unwrap();
+    assert_eq!((got.mark, got.at, got.outline, got.rotate), (markers.mark, markers.at, markers.outline, false));
+    for (x, y) in [(got.size, 6.0), (got.angle, 30.0), (got.interval, 20.0), (got.offset_along, 3.0), (got.average_angle, 8.0)] {
+        assert!(close(x, y), "{got:?}");
+    }
+    assert_eq!(m.color, Some(Rgba::rgb(0, 0, 200)));
+    assert!(close(m.offset, 2.0) && close(m.width.unwrap(), 0.5) && m.level == Some(2), "{m:?}");
+    // Written again, the same.
+    assert_eq!(write_style(&back).unwrap().text, written.text);
+    // A marker smaller than a point is written at a point, as RustGIS draws it, and said.
+    l.line_strokes = vec![LineStroke { markers: Some(LineMarkers { size: 0.25, ..markers }), ..LineStroke::default() }];
+    let written = write_style(&l).unwrap();
+    assert!(
+        codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("markers smaller than a point"))
+    );
+    let (back, _) = round_trip(&l);
+    assert!(close(back.line_strokes[0].markers.unwrap().size, MIN_MARKER_SIZE));
+    // An image along a line is written as a circle, said.
+    l.line_strokes = vec![LineStroke {
+        markers: Some(LineMarkers { mark: LineMark::Marker(Marker::Picture(Default::default())), ..markers }),
+        ..LineStroke::default()
+    }];
+    let written = write_style(&l).unwrap();
+    assert!(codes(&written).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("its image markers")));
+    // Hash marks of no width draw nothing, in QGIS too.
+    l.line_strokes = vec![LineStroke { width: Some(0.0), markers: Some(hash), ..LineStroke::default() }];
+    let written = write_style(&l).unwrap();
+    assert!(written.text.contains("<Option name=\"line_style\" type=\"QString\" value=\"no\"/>"), "{}", written.text);
+    let (back, _) = round_trip(&l);
+    assert!(back.line_strokes.iter().all(|st| st.markers.is_none()), "{:?}", back.line_strokes);
+    // An arrow and markers on one stroke: both, the arrow under the markers, at the stroke's level.
+    l.line_strokes = vec![LineStroke { level: Some(3), arrow: Some(arrow), markers: Some(markers), ..LineStroke::default() }];
+    let (back, _) = round_trip(&l);
+    let [a, m] = &back.line_strokes[..] else { panic!("{:?}", back.line_strokes) };
+    assert!(a.arrow.is_some() && a.markers.is_none() && m.markers.is_some() && m.arrow.is_none());
+    assert_eq!((a.level, m.level), (Some(3), Some(3)));
+}
+
+/// Gradient and shapeburst fills read back as written: their colours and stops, how they run,
+/// their points (the centroid too) and spread; a shapeburst's depth, blur and holes.
+#[test]
+fn gradient_and_shapeburst_fills_read_back_as_written() {
+    use crate::fills::{GradientPoint, GradientShape, Spread, Stop, Stops};
+    let mut l = layer(GeometryType::Polygon);
+    let stops = Stops::new([Stop { at: 0.25, color: Rgba::rgb(255, 0, 0) }, Stop { at: 0.6, color: Rgba::new(0, 255, 0, 128) }]);
+    let gradients = [
+        FillPattern::Gradient {
+            shape: GradientShape::Radial,
+            color2: Rgba::rgb(0, 0, 90),
+            stops,
+            discrete: true,
+            from: GradientPoint::CENTROID,
+            to: GradientPoint::At([0.9, 0.2]),
+            spread: Spread::Reflect,
+            angle: 30.0,
+            in_view: true,
+        },
+        FillPattern::Gradient {
+            shape: GradientShape::Conical,
+            color2: Rgba::rgb(9, 9, 9),
+            stops: Stops::default(),
+            discrete: false,
+            from: GradientPoint::At([0.1, 0.3]),
+            to: GradientPoint::CENTROID,
+            spread: Spread::Repeat,
+            angle: 0.0,
+            in_view: false,
+        },
+        FillPattern::Shapeburst { color2: Rgba::rgb(1, 2, 3), stops, discrete: false, distance: Some(12.0), blur: 4, ignore_rings: true },
+        FillPattern::Shapeburst {
+            color2: Rgba::rgb(4, 5, 6),
+            stops: Stops::default(),
+            discrete: false,
+            distance: None,
+            blur: 0,
+            ignore_rings: false,
+        },
+    ];
+    l.fill_layers = gradients.iter().map(|&pattern| FillLayer { level: None, color: Some(Rgba::rgb(250, 240, 0)), pattern }).collect();
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+    assert_eq!(back.fill_layers.len(), gradients.len());
+    for (b, want) in back.fill_layers.iter().zip(&gradients) {
+        assert_eq!(b.color, Some(Rgba::rgb(250, 240, 0)));
+        assert_eq!(&b.pattern, want, "{}", written.text);
+    }
+    assert_eq!(write_style(&back).unwrap().text, written.text);
+}
+
+/// Sizes, colours and angles from fields or expressions: on a plain marker, line and fill, read
+/// back as written (sizes turned into millimetres and back); a point's angle from a field, alone,
+/// with an expression and counterclockwise; a class switched off that only expressions paint.
+#[test]
+fn data_defined_settings_read_back_as_written() {
+    use crate::symbol_by::SymbolBy;
+    let by = SymbolBy {
+        // (Brackets in quoted text don't count where the size's factor is read back out.)
+        size: Some("case when \"k\" = ')(' then \"pop\" / 1000 else (2) end".into()),
+        fill: Some("case when \"kind\" = 'a' then '#ff0000' else '0,0,255,128' end".into()),
+        stroke: Some("'#123456'".into()),
+        stroke_width: Some("\"w\" * 2".into()),
+        angle: Some("\"dir\" + 90".into()),
+    };
+    for g in [GeometryType::Point, GeometryType::Polyline, GeometryType::Polygon] {
+        let mut l = layer(g);
+        l.symbol_by = match g {
+            GeometryType::Point => by.clone(),
+            GeometryType::Polyline => SymbolBy { stroke: by.stroke.clone(), stroke_width: by.stroke_width.clone(), ..SymbolBy::default() },
+            _ => SymbolBy { size: None, angle: None, ..by.clone() },
+        };
+        let written = write_style(&l).unwrap();
+        assert!(written.notes.is_empty(), "{g:?}: {:?}", codes(&written));
+        let (back, report) = round_trip(&l);
+        assert!(report.notes.is_empty(), "{g:?}: {:?}\n{}", report.notes, written.text);
+        assert_eq!(back.symbol_by, l.symbol_by, "{g:?}: {}", written.text);
+        assert_eq!(write_style(&back).unwrap().text, written.text);
+    }
+    // A point's angle from a field: alone, counterclockwise, and where an expression gives none.
+    for (ccw, expression) in [(false, None), (true, None), (false, Some("\"dir\" + 90")), (true, Some("\"dir\" + 90"))] {
+        let mut l = layer(GeometryType::Point);
+        l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: ccw });
+        l.symbol_by.angle = expression.map(str::to_string);
+        let written = write_style(&l).unwrap();
+        assert!(written.notes.is_empty(), "{:?}", codes(&written));
+        let (back, report) = round_trip(&l);
+        assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+        match expression {
+            None => assert_eq!(back.marker_rotation, l.marker_rotation, "{}", written.text),
+            Some(e) => {
+                let field = if ccw { "-\"heading\"" } else { "\"heading\"" };
+                assert_eq!(back.symbol_by.angle.as_deref(), Some(format!("coalesce(to_real({e}), {field})").as_str()), "{}", written.text);
+            }
+        }
+    }
+    // Several marks turn by a field as a whole; their colours by expression aren't held yet.
+    let mut l = layer(GeometryType::Point);
+    let mark = |size: f32| LineStroke {
+        markers: Some(crate::symbology::LineMarkers { size, ..crate::symbology::LineMarkers::default() }),
+        ..LineStroke::default()
+    };
+    l.line_strokes = vec![mark(12.0), mark(6.0)];
+    l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+    assert_eq!(back.marker_rotation, l.marker_rotation);
+    l.symbol_by.fill = by.fill.clone();
+    let written = write_style(&l).unwrap();
+    let said = codes(&written);
+    assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("on a marker of several marks")), "{said:?}");
+    assert!(!written.text.contains("data_defined_properties"), "{}", written.text);
+    // A line's size and angle aren't drawn: said.
+    let mut l = layer(GeometryType::Polyline);
+    l.symbol_by = by.clone();
+    let said = codes(&write_style(&l).unwrap()).into_iter().map(|(c, t)| (c, t.to_string())).collect::<Vec<_>>();
+    assert!(
+        said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport)
+            && t.starts_with("its sizes, fill colours and angles from fields or expressions, kept but not drawn")),
+        "{said:?}"
+    );
+    // A class switched off that draws nothing of its own, painted by an expression: switched on.
+    let mut l = layer(GeometryType::Point);
+    let none = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..Symbol::default_for(GeometryType::Point, 0) };
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), none)],
+        other: Symbol::default_for(GeometryType::Point, 1),
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![],
+        expression: None,
+        keep_order: false,
+        off: ["a".to_string()].into_iter().collect(),
+        other_off: false,
+    };
+    l.symbol_by.fill = by.fill.clone();
+    // The rest switched off and drawing nothing of its own too: written, switched on.
+    if let Renderer::Unique { other, other_off, .. } = &mut l.renderer {
+        (*other, *other_off) = (none, true);
+    }
+    let written = write_style(&l).unwrap();
+    assert!(!written.text.contains("render=\"false\""), "{}", written.text);
+    assert_eq!(written.text.matches("<category value=\"\"").count(), 1, "{}", written.text);
+    let said = codes(&written);
+    assert!(said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("classes switched off")), "{said:?}");
+    let (back, _) = round_trip(&l);
+    assert_eq!(back.symbol_by.fill, by.fill);
+    // An outline of no colour of its own that an expression colours is drawn; one of no width of
+    // its own that an expression widens too, as a hairline where it gives none (said).
+    for g in [GeometryType::Point, GeometryType::Polygon] {
+        let mut l = layer(g);
+        let mut s = Symbol::default_for(g, 0);
+        s.stroke = Rgba::TRANSPARENT;
+        l.renderer = Renderer::Single(s);
+        l.symbol_by.stroke = by.stroke.clone();
+        let written = write_style(&l).unwrap();
+        assert!(written.notes.is_empty(), "{g:?}: {:?}", codes(&written));
+        assert!(written.text.contains("name=\"outline_style\" type=\"QString\" value=\"solid\""), "{g:?}: {}", written.text);
+        s.stroke_width = 0.0;
+        l.renderer = Renderer::Single(s);
+        l.symbol_by.stroke_width = by.stroke_width.clone();
+        let written = write_style(&l).unwrap();
+        let said = codes(&written);
+        assert!(
+            said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("outlines of no width")),
+            "{said:?}"
+        );
+        let (back, _) = round_trip(&l);
+        assert_eq!(back.symbol_by, l.symbol_by, "{g:?}");
+    }
+    // A polygon of no fill of its own that an expression fills is written solid with a transparent
+    // base colour, so QGIS paints the expression's colour and draws nothing where it gives null.
+    let mut l = layer(GeometryType::Polygon);
+    let mut s = Symbol::default_for(GeometryType::Polygon, 0);
+    s.fill = Rgba::TRANSPARENT;
+    l.renderer = Renderer::Single(s);
+    l.symbol_by.fill = by.fill.clone();
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    assert!(written.text.contains("name=\"style\" type=\"QString\" value=\"solid\""), "{}", written.text);
+    assert!(written.text.contains("name=\"color\" type=\"QString\" value=\"0,0,0,0\""), "{}", written.text);
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}\n{}", report.notes, written.text);
+    assert_eq!(back.symbol_by.fill, by.fill);
+    assert_eq!(back.renderer.base_symbol().fill, Rgba::TRANSPARENT);
+    // A switched-off stacked "all other values" painted by an expression is noted, not omitted silently.
+    let mut l = layer(GeometryType::Polygon);
+    let none_poly = Symbol { fill: Rgba::TRANSPARENT, stroke: Rgba::TRANSPARENT, ..Symbol::default_for(GeometryType::Polygon, 0) };
+    l.renderer = Renderer::Unique {
+        field: "k".into(),
+        classes: vec![("a".into(), Symbol::default_for(GeometryType::Polygon, 0))],
+        other: none_poly,
+        ramp: Default::default(),
+        class_labels: Default::default(),
+        other_label: None,
+        class_strokes: Default::default(),
+        other_strokes: vec![],
+        class_fills: Default::default(),
+        other_fills: vec![FillLayer { color: Some(Rgba::TRANSPARENT), ..FillLayer::default() }],
+        expression: None,
+        keep_order: false,
+        off: Default::default(),
+        other_off: true,
+    };
+    l.symbol_by.fill = by.fill.clone();
+    let said = codes(&write_style(&l).unwrap()).into_iter().map(|(c, t)| (c, t.to_string())).collect::<Vec<_>>();
+    assert!(said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("on a polygon of several fills")), "{said:?}");
+    // A line or polygon layer holding marker_rotation (kept but not drawn) reports it as undrawn.
+    for g in [GeometryType::Polyline, GeometryType::Polygon] {
+        let mut l = layer(g);
+        l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+        let said = codes(&write_style(&l).unwrap()).into_iter().map(|(c, t)| (c, t.to_string())).collect::<Vec<_>>();
+        assert!(
+            said.iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport)
+                && t.starts_with("its angles from fields or expressions, kept but not drawn")),
+            "{g:?}: {said:?}"
+        );
+    }
+    // Fixed marks (`rotate: false`) do not receive field rotation; a turning mark with a static
+    // angle of its own notes that QGIS turns by the field alone.
+    let mut l = layer(GeometryType::Point);
+    let fixed_mark = LineStroke {
+        markers: Some(crate::symbology::LineMarkers { size: 10.0, rotate: false, ..crate::symbology::LineMarkers::default() }),
+        ..LineStroke::default()
+    };
+    let tilted_mark = LineStroke {
+        markers: Some(crate::symbology::LineMarkers { size: 8.0, angle: 30.0, rotate: true, ..crate::symbology::LineMarkers::default() }),
+        ..LineStroke::default()
+    };
+    l.line_strokes = vec![fixed_mark, tilted_mark];
+    l.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+    let written = write_style(&l).unwrap();
+    assert_eq!(written.text.matches("data_defined_properties").count(), 2, "{}", written.text);
+    let said = codes(&written);
+    assert!(
+        said.iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.starts_with("turned marks of an angle of their own")),
+        "{said:?}"
+    );
+    // A full-length size expression survives the millimetre wrapper on round-trip.
+    let mut l = layer(GeometryType::Point);
+    let max = rustgis_data::query::MAX_LEN;
+    let long = format!("1{} + 1", " ".repeat(max - 5));
+    assert_eq!(long.chars().count(), max);
+    l.symbol_by.size = Some(long.clone());
+    let written = write_style(&l).unwrap();
+    assert!(written.notes.is_empty(), "{:?}", codes(&written));
+    let (back, report) = round_trip(&l);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.symbol_by.size.as_deref(), Some(long.as_str()));
 }

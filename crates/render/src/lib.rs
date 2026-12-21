@@ -432,6 +432,7 @@ use rustgis_geom::{Coord, Extent, extent_to_merc, lonlat_to_merc};
 use rustgis_map::globe::{V3, densify};
 use rustgis_map::label_by::{LabelRank, Rank};
 use rustgis_map::layout::TextAlign;
+use rustgis_map::source::f32_box;
 use rustgis_map::{Camera, Globe, LabelPlacement, LineMark, LineStroke, Map, Marker, Rgba, Symbol};
 pub use text::{covers_quietly, halo_reach};
 /// The image type pages and maps are drawn into.
@@ -3093,19 +3094,6 @@ fn visit_draw(
     };
     let result = source.visit_draw_chunks(rows, fields, COMPLETE_CHUNK_BYTES, visit)?;
     if matches!(read, Some(ViewRead::Sample(_))) { Ok(result) } else { complete_batch(result) }
-}
-
-/// `e` rounded outward to f32, as an index of boxes keeps them.
-fn f32_box(e: &Extent) -> [f32; 4] {
-    let down = |v: f64| {
-        let f = v as f32;
-        if f64::from(f) > v { f.next_down() } else { f }
-    };
-    let up = |v: f64| {
-        let f = v as f32;
-        if f64::from(f) < v { f.next_up() } else { f }
-    };
-    [down(e.min_x), down(e.min_y), up(e.max_x), up(e.max_y)]
 }
 
 fn complete_batch(result: rustgis_data::source::Batch) -> rustgis_data::Result<rustgis_data::source::Batch> {
@@ -6338,8 +6326,14 @@ fn render_frame_attempt(
     let mut layer_label_bytes = 0;
     // Kept only as drawn in full so far: tiles still to come, to draw, or to ask for again after
     // a failure are drawn again rather than restored as they stood.
+    // Elevation tiles that failed are asked for again too.
     let complete = |t: &tiles::TileOutput| {
-        !t.pending && t.errors.is_empty() && t.partial.is_empty() && t.pending_in_place.is_empty() && rustgis_tiles::lacking().is_none()
+        !t.pending
+            && t.errors.is_empty()
+            && t.elevation.iter().all(|(_, _, gaps)| gaps.failed == 0)
+            && t.partial.is_empty()
+            && t.pending_in_place.is_empty()
+            && rustgis_tiles::lacking().is_none()
     };
 
     // Basemap.
@@ -10800,6 +10794,10 @@ fn render_frame_attempt(
             }
         }
     }
+    // Elevation tiles in view that drew nothing leave a hillshade or color relief flat (#3282).
+    for (index, name, gaps) in &tile_out.elevation {
+        approximations::elevation_gaps(*index, name, gaps);
+    }
     // A frame can reuse its basemap after the previous frame's notices have been read.
     for (index, text) in tile_out.repairs {
         let key = format!("tile settings: {}:{index}: {text}", map.instance_id());
@@ -14416,6 +14414,8 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
     // Elevation tiles that couldn't be read are the last pass's to count (a tile on its way in an
     // earlier one may fail too), unless a frame before this one said them already.
     let terrain_tiles_said = approximations::terrain_tiles_kept();
+    // So are a tile layer's elevation tiles that drew nothing; those said before this frame stay.
+    let elevation_gaps_said = approximations::elevation_gaps_kept();
     let mut r = render_cpu(map, view, true, record, failed_source, env)?;
     if NO_TILE_WAIT.with(std::cell::Cell::get) {
         return Some(r);
@@ -14444,6 +14444,7 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
         if !terrain_tiles_said {
             approximations::forget_terrain_tiles();
         }
+        approximations::forget_elevation_gaps_but(&elevation_gaps_said);
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
     Some(r)

@@ -851,7 +851,7 @@ fn draw_page(
         // Its background under its content (#2257), on the whole page only: an element drawn
         // alone is an SVG's picture of it, whose background the SVG writes as a shape of its own.
         if element.is_none() {
-            draw_background(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())));
+            draw_background_part(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())), Part::Under);
         }
         let (x, y, ew, eh) =
             ((e.x * k - f64::from(bounds.x())) as f32, (e.y * k - f64::from(bounds.y())) as f32, (e.w * k) as f32, (e.h * k) as f32);
@@ -867,6 +867,7 @@ fn draw_page(
                 let page = (info, env);
                 let kept = (&mut *pending, wait_legends);
                 draw_turned(&mut pm, layout, e, degrees, maps, page, k, bounds, record.as_deref_mut(), (kept, reads), source_error)?;
+                draw_background_part(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())), Part::Over);
             }
             continue;
         }
@@ -1253,6 +1254,7 @@ fn draw_page(
                 bold,
                 italic,
                 align,
+                justify,
                 letter_spacing,
                 font,
                 font_name,
@@ -1266,42 +1268,44 @@ fn draw_page(
                 fill,
             } => {
                 let first = layout.first_frame().and_then(frame);
-                let style =
-                    text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing).with_block(*valign, *line_spacing);
-                // Its tokens filled in, then its case, then its wrap ([`drawn_text`]).
+                let style = text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
+                    .with_block(*valign, *line_spacing)
+                    .justified(*justify);
+                // Its tokens filled in, then its case, then its wrap, and the lines it spreads
+                // ([`drawn_lines`]).
                 let s = expand(t, layout, info, first.and_then(|f| maps.get(f.1).map(|m| (m, f.2))));
-                let s = drawn_text(s, *case, *wrap, e.w, *size, style);
+                let (s, spread) = drawn_lines(s, *case, *wrap, e.w, *size, style);
                 let look = TextLook { halo: *halo, outline: *outline, fill: *fill };
                 if *rotation == 0.0 {
-                    text_block(&mut pm, r, &s, *size as f32, *color, look, style, ppp);
-                } else if let Some(area) = text_area(r, &s, *size as f32, style, ppp) {
+                    text_block(&mut pm, r, &s, &spread, *size as f32, *color, look, style, ppp);
+                } else if let Some(area) = text_area(r, &s, &spread, *size as f32, style, ppp) {
                     // Room for its halo and its outline, which may reach farther than the margin
                     // round its letters.
                     let halo_reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
                     let reach = halo_reach.max(look.outline_width() / 2.0) * 1.33 * ppp as f32;
                     let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {
-                        text_block(c, r, &s, *size as f32, *color, look, style, ppp * k)
+                        text_block(c, r, &s, &spread, *size as f32, *color, look, style, ppp * k)
                     });
                 }
             }
-            ElementKind::Picture { image, source } => match crate::picture::decoded(image) {
-                Some(img) => {
-                    let (iw, ih) = (img.width() as f32, img.height() as f32);
-                    let s = (ew / iw).min(eh / ih);
-                    let (dw, dh) = (iw * s, ih * s);
-                    let t = Transform::from_row(s, 0.0, 0.0, s, x + (ew - dw) / 2.0, y + (eh - dh) / 2.0);
-                    pm.draw_pixmap(
-                        0,
-                        0,
-                        img.as_ref().as_ref(),
-                        &PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..PixmapPaint::default() },
-                        t,
-                        None,
-                    );
+            ElementKind::Picture { image, source, clip, radius } => {
+                let cut = (*clip, (*radius * k) as f32);
+                let drawn = match crate::picture::decoded(image) {
+                    // In its box as it is given, not as it is drawn at least a pixel across.
+                    Some(img) => draw_picture(&mut pm, (x, y, ew, eh), &img, cut),
+                    None => draw_cut_picture_box(&mut pm, r, source.as_deref(), ppp, cut),
+                };
+                if !drawn {
+                    let name = if e.name.trim().is_empty() { e.kind.code() } else { &e.name };
+                    crate::approximations::cut_picture_left_out(&format!("layout {:?}, {name} ({})", layout.name, e.id));
                 }
-                None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
-            },
+                // A cut picture's outline goes along its shape over its image (#5200), on the
+                // whole page only, as its background does.
+                if element.is_none() {
+                    draw_background_part(&mut pm, (layout, &*maps), e, k, (f64::from(bounds.x()), f64::from(bounds.y())), Part::Over);
+                }
+            }
             ElementKind::Table {
                 frame: f,
                 layer,
@@ -1582,10 +1586,46 @@ pub(crate) fn element_shadow(e: &rustgis_map::layout::Element, sk: f64, (bounds,
     }
 }
 
+/// Which part of an element's background is drawn: what goes under its content, or over it.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// Its fill, and its outline unless it goes over.
+    Under,
+    /// The outline of a picture cut to a shape (#5200), which goes along the shape over the image;
+    /// nothing for any other element.
+    Over,
+}
+
+/// The shape a picture cut to a shape (#5200) gives its background: its clip grown by the
+/// background's padding (rounded corners by as much), in `r`, its background's box grown
+/// by the padding (pixels, `k` a millimetre); none for any other element.
+pub(crate) fn picture_background_shape(e: &rustgis_map::layout::Element, r: Rect, k: f64) -> Option<tiny_skia::Path> {
+    let (clip, radius) = e.kind.picture_clip()?;
+    picture::picture_clip_shape(r, clip, (picture_background_corner(e, radius) * k) as f32).map(|(_, path)| path)
+}
+
+/// The radius, in millimetres, of the corners of a picture's background when the picture is cut
+/// to a rounded rectangle of `radius` (#5200): the clip's corners grown by the padding, so the
+/// ring keeps its width round them, or the background's own radius when that is larger. A clip
+/// with square corners keeps the background's own.
+pub(crate) fn picture_background_corner(e: &rustgis_map::layout::Element, radius: f64) -> f64 {
+    let (own, padding) = e.background.map_or((0.0, 0.0), |b| (b.radius, b.padding));
+    let clip = if radius > 0.0 { radius + padding } else { 0.0 };
+    own.max(clip)
+}
+
 /// An element's background (#2257): its box grown by the padding, at `k` pixels a millimetre from
 /// `origin` (pixels), filled, outlined when the outline has a width, its corners rounded, turned
-/// about the element's centre as the element is.
-fn draw_background(pm: &mut Canvas, (layout, maps): (&Layout, &[Map]), e: &rustgis_map::layout::Element, k: f64, origin: (f64, f64)) {
+/// about the element's centre as the element is. A picture cut to a shape (#5200) has it along its
+/// shape, the fill under the image and the outline over it (`part`).
+fn draw_background_part(
+    pm: &mut Canvas,
+    (layout, maps): (&Layout, &[Map]),
+    e: &rustgis_map::layout::Element,
+    k: f64,
+    origin: (f64, f64),
+    part: Part,
+) {
     let Some(b) = e.background else { return };
     let (bx, by, bw, bh) = drawn_background_box(layout, maps, e, k);
     let Some(r) =
@@ -1594,9 +1634,16 @@ fn draw_background(pm: &mut Canvas, (layout, maps): (&Layout, &[Map]), e: &rustg
         return;
     };
     let turn = Transform::from_rotate_at(e.rotation() as f32, r.x() + r.width() / 2.0, r.y() + r.height() / 2.0);
-    let path = rounded_rect(r, (b.radius * k) as f32).unwrap_or_else(|| PathBuilder::from_rect(r));
-    pm.fill_path(&path, &paint(b.fill, 1.0), FillRule::Winding, turn, None);
-    if b.width > 0.0 {
+    let shaped = picture_background_shape(e, r, k);
+    if part == Part::Over && shaped.is_none() {
+        return;
+    }
+    let over = shaped.is_some();
+    let path = shaped.unwrap_or_else(|| rounded_rect(r, (b.radius * k) as f32).unwrap_or_else(|| PathBuilder::from_rect(r)));
+    if part == Part::Under {
+        pm.fill_path(&path, &paint(b.fill, 1.0), FillRule::Winding, turn, None);
+    }
+    if b.width > 0.0 && (part == Part::Over) == over {
         let stroke = Stroke { width: (b.width * k / PT_PER_MM) as f32, ..Stroke::default() };
         pm.stroke_path(&path, &paint(b.outline, 1.0), &stroke, turn, None);
     }
@@ -1980,7 +2027,7 @@ pub(crate) fn picture_pin_pages() -> Vec<(Layout, Vec<Map>)> {
     let page = |pictures: &[(&str, (f64, f64, f64, f64))]| {
         let mut l = Layout::new("Pictures", 100.0, 80.0);
         for (image, at) in pictures {
-            l.add("Picture", *at, ElementKind::Picture { image: (*image).to_string(), source: None });
+            l.add("Picture", *at, ElementKind::picture((*image).to_string(), None));
         }
         l
     };
@@ -2048,6 +2095,10 @@ mod tests;
 #[cfg(test)]
 #[path = "layout/anchor_tests.rs"]
 mod anchor_tests;
+
+#[cfg(test)]
+#[path = "layout/picture_clip_tests.rs"]
+mod picture_clip_tests;
 
 #[cfg(test)]
 #[path = "layout/extent_tests.rs"]

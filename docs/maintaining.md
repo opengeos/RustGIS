@@ -360,6 +360,13 @@ reader ignores the keys; giving the defaults (`"top"`, `1`, `"none"`, as the com
 `"1"` too) or `null` needs nothing. A saved `layout.import` whose `text` has such a text once read
 into range requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+Projects with a justified layout text (`justify` on a text element, #5198) require
+`layout-text-justify`, so an older reader refuses them instead of drawing its lines at the left and
+saving it again without it. Saved `layout.addElement` and `layout.update` commands with
+`"align": "justify"` require it too, since an older reader refuses the alignment; any other
+alignment needs nothing. A saved `layout.import` whose `text` has a justified text requires it as
+well, and a layout file (`.rgislayout`) with one lists it in its header.
+
 Projects with a layout chart grouped by a field, or with a statistic, an order or a number of bars
 other than the defaults, or with an Other bar (`group`, `statistic`, `order`, `bars`, `other` on a
 chart element) require `layout-chart-data`, so an older reader refuses them instead of drawing a
@@ -812,6 +819,14 @@ picture), and `null` needs nothing. A saved `layout.import` or `report.existingT
 `text` has such a picture requires it as well, and a layout file (`.rgislayout`) with one lists it
 in its header. A source that is blank, an address, over 4096 bytes, without a file name, or holding
 control or direction characters isn't kept, so it needs nothing.
+
+Projects with a layout picture cut to a shape (`clip` other than `rectangle` on a picture element),
+or with a rectangle picture that keeps a `radius` above 0, require `layout-picture-clip`, so an
+older reader refuses them instead of drawing the whole image in its box and saving it again
+without its shape or radius (#5200). A saved `layout.addElement` or `layout.update` that gives a
+`clip` other than `"rectangle"` on its own (`null` doesn't) requires it too, as does a saved
+`layout.import`, `report.existingTemplate` or script step whose layout has such a picture, and a
+layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a scale bar that has subdivisions, divisions before zero, labels below, a unit
 label of its own or placed elsewhere, decimals or a fit other than the defaults
