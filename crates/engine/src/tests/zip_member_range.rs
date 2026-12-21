@@ -710,14 +710,19 @@ fn a_window_of_a_zip_stops_on_cancel() {
 #[test]
 fn a_window_of_a_zip_needs_ranges() {
     let (archive, _) = zipped_cog(false);
-    let zipped = serve(archive.clone(), false);
+    let zipped = serve(archive, false);
     let mut s = world();
     let url = format!("{}/scenes.zip", zipped.base);
     let e = s.run("layer.addUrl", &json!({"url": url, "layer": "d/scene.tif", "bbox": BOX})).unwrap_err();
     assert_eq!(e, format!("{url}: the server doesn't answer byte-range requests: leave out \"bbox\" to read the whole member"));
     assert!(s.map().layer_by_name("scene").is_none());
-    let sent = zipped.sent.load(Ordering::SeqCst);
-    assert!(sent < archive.len(), "{sent} of {} octets", archive.len());
+    // Not downloaded whole: only the archive's last octets were asked for, never the whole file.
+    // (What the server wrote doesn't say what was read: the system takes the rest of a refused
+    // answer into its buffers until the connection closes, all of it on a busy machine (#5216).
+    // That the answer is read no further than asked is the fetch's own check, `take` in
+    // `rustgis_tiles::cache`.)
+    let asked = zipped.ranges.lock().unwrap().clone();
+    assert_eq!(asked, [format!("-{}", rustgis_data::zip_range::TAIL)]);
 }
 
 /// A member's GeoTIFF whose tiles lie past its own octets (cut short in the zip) is refused, not
