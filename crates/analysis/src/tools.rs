@@ -13545,6 +13545,7 @@ mod tests {
             let m = Map([caps, classes, pt].into_iter().map(|d| (d.name.clone(), d)).collect());
             let mut said = Vec::new();
             let mut out = Vec::new();
+            let mut failed = 0;
             for (tool, params) in [
                 ("spatialJoin", serde_json::json!({"target": "pts", "join": "caps"})),
                 ("clip", serde_json::json!({"input": "pts", "clip": "caps"})),
@@ -13578,6 +13579,7 @@ mod tests {
                     Err(e) => {
                         assert!(!about(&e), "{e}");
                         out.push(format!("{tool}: {e}"));
+                        failed += 1;
                     }
                 }
             }
@@ -13585,14 +13587,47 @@ mod tests {
             // number equal to itself).
             let kept = m.dataset("caps").and_then(|d| d.features.geometry(0)).cloned();
             assert_eq!(format!("{kept:?}"), format!("{:?}", Some(Geometry::Polygon(polys))));
-            (out, said)
+            (out, said, failed)
         };
         for (case, looped, cut) in cases {
-            let (read, said) = run(looped);
+            let (read, said, failed) = run(looped);
             assert!(said.is_empty(), "{case}: {said:?}");
-            let (expected, _) = run(cut);
+            // Every tool runs, but where a coordinate is missing, which a tool may refuse alike.
+            assert!(failed == 0 || case == "a coordinate missing", "{case}: {read:?}");
+            let (expected, _, _) = run(cut);
             assert_eq!(read, expected, "{case}");
         }
+    }
+
+    /// Merge keeps the flag that its inputs' polygons lie on the left of their rings where all of
+    /// them say so, and says where some do and others don't, as their loops then read as their
+    /// smaller side (#1354).
+    #[test]
+    fn merge_keeps_or_says_the_side_on_the_left() {
+        let layer = |name: &str, left: bool| {
+            let mut ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+            ring.push(Coord::new(0.0, 80.0));
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = left;
+            ds
+        };
+        let m = Map([layer("a", true), layer("b", true), layer("c", false)].into_iter().map(|d| (d.name.clone(), d)).collect());
+        let merged = |inputs: &[&str]| crate::run("merge", &m, &serde_json::json!({"inputs": inputs, "attributes": true})).unwrap();
+        let both = merged(&["a", "b"]);
+        assert!(both.losses.is_empty(), "{:?}", both.losses);
+        assert!(matches!(&both.output, Output::Layer(d) if d.polygon_on_left));
+        let mixed = merged(&["a", "c"]);
+        assert!(matches!(&mixed.output, Output::Layer(d) if !d.polygon_on_left));
+        assert_eq!(mixed.losses.len(), 1, "{:?}", mixed.losses);
+        assert_eq!(mixed.losses[0].code, rustgis_data::loss::LossCode::DroppedRingSide);
+        assert!(
+            mixed.losses[0].text.contains("the sources of a say") && mixed.losses[0].text.contains("1 ring(s)"),
+            "{}",
+            mixed.losses[0].text
+        );
+        let neither = merged(&["c"]);
+        assert!(neither.losses.is_empty() && matches!(&neither.output, Output::Layer(d) if !d.polygon_on_left));
     }
 
     #[test]
@@ -16300,19 +16335,24 @@ mod tests {
             (-170.0, -60.0),
         ]);
         let hole = ring(&[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)]);
-        // GeographicLib 2.1 WGS84 Polygon.Compute: unsigned for the band, signed absolute for caps.
+        // GeographicLib 2.1 WGS84 Polygon.Compute: unsigned for the band and the dateline cell.
+        let cut_cap = [(-180.0, 80.0), (180.0, 80.0), (180.0, 90.0), (-180.0, 90.0), (-180.0, 80.0)].map(|(x, y)| Coord::new(x, y));
+        let cap_80_km2 = rustgis_geom::wgs84_ring_perimeter_area_m2(&cut_cap).1 / 1e6;
+        assert!((cap_80_km2 - 3_909_000.0).abs() < 10_000.0, "{cap_80_km2}");
         let cases = [
             ("large", vec![band, hole], 435312377.1122553 - 12308.778361469453, 61868.48818267019 + 443.77091724830194),
+            // Loops around a pole (#1354): the cap beyond the parallel, edges straight in longitude
+            // and latitude, as the same ring cut at ±180° and closed along the pole measures.
             (
                 "north",
                 vec![ring(&[(-135.0, 80.0), (-45.0, 80.0), (45.0, 80.0), (135.0, 80.0), (-135.0, 80.0)])],
-                2507270.031169875,
+                cap_80_km2,
                 6301.599963614222,
             ),
             (
                 "south",
                 vec![ring(&[(-135.0, -80.0), (-45.0, -80.0), (45.0, -80.0), (135.0, -80.0), (-135.0, -80.0)])],
-                2507270.031169875,
+                cap_80_km2,
                 6301.599963614222,
             ),
             (

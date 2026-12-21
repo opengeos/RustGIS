@@ -280,6 +280,43 @@ mod engineering_tests;
 mod unplaced_out_tests;
 
 #[cfg(test)]
+mod ring_side_tests {
+    use super::*;
+    use rustgis_geom::Coord;
+
+    /// An export of a layer whose source says its polygons lie on the left of their rings says that
+    /// its rings around a pole read back as their smaller side; nothing for a layer without the
+    /// flag, or with it but no such ring (#1354).
+    #[test]
+    fn an_export_says_the_side_on_the_left_is_not_kept() {
+        let layer = |name: &str, lat: f64, left: bool| {
+            let mut ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| Coord::new(*x, lat)).collect();
+            ring.push(Coord::new(0.0, lat));
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = left;
+            ds
+        };
+        let caps = layer("caps", 80.0, true);
+        let extent = caps.extent();
+        assert_eq!(
+            export_notes([(&caps, extent)], "out.gpkg", raster::Crs::LonLat),
+            [loss::Note::loss(
+                loss::LossCode::DroppedRingSide,
+                "out.gpkg: the source of caps says its polygons lie on the left of their rings, which the file doesn't keep: 1 ring(s) going around a pole will read back as their smaller side"
+            )]
+        );
+        assert!(export_notes([(&layer("plain", 80.0, false), extent)], "out.gpkg", raster::Crs::LonLat).is_empty());
+        let mut square = Dataset::new("square", GeometryType::Polygon, vec![]);
+        let ring = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+        square.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        square.polygon_on_left = true;
+        let extent = square.extent();
+        assert!(export_notes([(&square, extent)], "out.gpkg", raster::Crs::LonLat).is_empty());
+    }
+}
+
+#[cfg(test)]
 mod io_text_tests {
     use super::*;
 
@@ -1474,7 +1511,37 @@ pub fn export_notes<'a>(
     if crs == raster::Crs::WebMercator {
         notes.extend(web_mercator_note(&layers, target));
     }
+    notes.extend(ring_side_note(layers.iter().map(|(ds, _)| *ds), target));
     notes
+}
+
+/// What an export says of layers whose source says their polygons lie on the left of their rings
+/// ([`Dataset::polygon_on_left`]), which no file RustGIS writes keeps: their rings that loop around
+/// a pole, read back as their smaller side. `None` where no such ring is written.
+fn ring_side_note<'a>(layers: impl Iterator<Item = &'a Dataset>, target: &str) -> Option<loss::Note> {
+    let (mut rings, mut names) = (0usize, Vec::new());
+    for ds in layers.filter(|ds| ds.polygon_on_left && ds.geometry_type == GeometryType::Polygon) {
+        let looping = (0..ds.features.len())
+            .filter_map(|i| ds.features.geometry(i))
+            .map(|g| match g {
+                Geometry::Polygon(polys) => polys.iter().flatten().filter(|r| rustgis_geom::ring_pole_turns(r) != 0).count(),
+                _ => 0,
+            })
+            .sum::<usize>();
+        if looping > 0 {
+            rings += looping;
+            names.push(ds.name.as_str());
+        }
+    }
+    (rings > 0).then(|| {
+        loss::Note::loss(
+            loss::LossCode::DroppedRingSide,
+            format!(
+                "{target}: the source of {} says its polygons lie on the left of their rings, which the file doesn't keep: {rings} ring(s) going around a pole will read back as their smaller side",
+                names.join(", ")
+            ),
+        )
+    })
 }
 
 /// What an export in Web Mercator says of the layers it writes past 85.05° north or south, where

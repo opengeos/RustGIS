@@ -873,9 +873,10 @@ pub fn run(id: &str, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, 
     // A bug in a tool must not take the app down.
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         in_plane(inputs, || {
+            // The latitudes checked as they were read, before a loop is read as its area.
+            validate_pole_inputs(spec, inputs, &p)?;
             let read = LoopsRead::of(spec, inputs, &p)?;
             let inputs: &dyn Inputs = &read;
-            validate_pole_inputs(spec, inputs, &p)?;
             let result = match source_of(spec) {
                 Some((_, runner)) => runner(spec, inputs, &p),
                 None => (spec.run)(inputs, &p),
@@ -935,11 +936,13 @@ struct LoopsRead<'a> {
     inner: &'a dyn Inputs,
     /// Whether the tool reads areas in the analysis plane, so its loops are read.
     active: bool,
-    /// The layers read anew, by the name the tool gave, in lowercase.
+    /// The layers read anew, by the name the tool gave, in ASCII lowercase, as layer names are
+    /// matched.
     read: Vec<(String, Dataset)>,
-    /// The rings around a pole left in the pieces of the layer read a piece at a time, and their
-    /// features ([`Inputs::pieces_pole_loops`]): those with no side to read.
-    pieced_loops: std::cell::Cell<Option<(usize, usize)>>,
+    /// The rings around a pole left in the pieces of each layer read a piece at a time, and their
+    /// features ([`Inputs::pieces_pole_loops`]): those with no side to read. By layer name, in
+    /// ASCII lowercase.
+    pieced_loops: std::cell::RefCell<Vec<(String, (usize, usize))>>,
 }
 
 impl<'a> LoopsRead<'a> {
@@ -955,7 +958,7 @@ impl<'a> LoopsRead<'a> {
                 .filter(|param| matches!(param.kind, ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::VectorLayer))
                 .filter_map(|param| p.get(param.name).and_then(Value::as_str));
             for name in names {
-                let key = name.to_lowercase();
+                let key = name.to_ascii_lowercase();
                 if read.iter().any(|(k, _)| *k == key) {
                     continue;
                 }
@@ -967,13 +970,13 @@ impl<'a> LoopsRead<'a> {
                 }
             }
         }
-        Ok(LoopsRead { inner, active, read, pieced_loops: std::cell::Cell::new(None) })
+        Ok(LoopsRead { inner, active, read, pieced_loops: std::cell::RefCell::new(Vec::new()) })
     }
 }
 
 impl Inputs for LoopsRead<'_> {
     fn dataset(&self, layer: &str) -> Option<&Dataset> {
-        let key = layer.to_lowercase();
+        let key = layer.to_ascii_lowercase();
         match self.read.iter().find(|(k, _)| *k == key) {
             Some((_, ds)) => Some(ds),
             None => self.inner.dataset(layer),
@@ -1011,14 +1014,19 @@ impl Inputs for LoopsRead<'_> {
             visit(piece)
         });
         if done.is_some() {
-            self.pieced_loops.set(Some((rings, features)));
+            let key = layer.to_ascii_lowercase();
+            let mut counts = self.pieced_loops.borrow_mut();
+            counts.retain(|(k, _)| *k != key);
+            counts.push((key, (rings, features)));
         }
         done
     }
     fn pieces_pole_loops(&self, layer: &str) -> Option<(usize, usize)> {
         // What the pieces this read left around a pole; the inputs' own count, of the pieces as
         // they were, where none were read here.
-        self.inner.pieces_pole_loops(layer).map(|own| self.pieced_loops.get().unwrap_or(own))
+        let key = layer.to_ascii_lowercase();
+        let read = self.pieced_loops.borrow().iter().find(|(k, _)| *k == key).map(|(_, counts)| *counts);
+        self.inner.pieces_pole_loops(layer).map(|own| read.unwrap_or(own))
     }
     fn raster(&self, layer: &str) -> Option<RasterInput<'_>> {
         self.inner.raster(layer)
@@ -1240,9 +1248,9 @@ pub fn run_resolved(
         let params = tool.resolve_params(params)?;
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             in_plane(inputs, || {
+                validate_pole_inputs(tool.spec, inputs, &params)?;
                 let read = LoopsRead::of(tool.spec, inputs, &params)?;
                 let inputs: &dyn Inputs = &read;
-                validate_pole_inputs(tool.spec, inputs, &params)?;
                 let result = match tool.runner {
                     Some(runner) => runner(tool.spec, inputs, &params),
                     None => (tool.spec.run)(inputs, &params),

@@ -427,8 +427,11 @@ or a SQL Server `geography` column, by its left-hand rule), the side on the ring
 (the side on a hole's right is cut out), so a ring running west along 80° N is everything south of
 it; a project keeps that for such a layer, and needs this release or a later one to open. Only the
 tools read it so: the layer keeps the ring as it was read, and an export writes it back unchanged.
+No file RustGIS writes says the polygons lie on the left of their rings, so an export of such a
+layer with a ring around a pole says that it reads back as its smaller side (`dropped.ring-side`),
+as Merge does where only some of its inputs say so; Merge keeps it where all of them do.
 A ring whose two sides are each within 1% of half the Earth (one along the equator, or within about
-half a degree of it) could be either hemisphere, as a ring through both poles that winds beyond one
+half a degree of it), or that winds around more than 16 times, could be either hemisphere, as a ring through both poles that winds beyond one
 whole surface could be either side; it is left as it is, a line in these coordinates, and the tools
 say how many such rings they read, and in which layers. The globe draws a long edge along the great circle between its ends, so near
 a pole it shows a little poleward of where the tools take it: about 850 m at the middle of a 10°
@@ -750,14 +753,15 @@ normalized in continuous longitude space, so non-polar regions larger than half 
 keep their full area and small antimeridian crossings stay small. A ring that loops around a pole
 without being cut at ±180° encloses its smaller side, its edges straight in longitude and latitude,
 as the tools that read areas take it (above), or the side on its left where the source says so;
-reversing such a ring does not select its global complement. Edges follow the shortest geodesics between vertices. The output fields remain
+reversing such a ring does not select its global complement, except where the source says its
+polygons lie on the left of their rings, where reversing a ring takes its other side. Edges follow the shortest geodesics between vertices. The output fields remain
 `area_km2`, `perimeter_km` and `length_km`; point coordinates are unchanged. A point layer gets
 `point_x` and `point_y`: longitude and latitude, or x and y in the projected system the layer is
 held in (see above). A feature with a place that can't be given in longitude/latitude, or lies
 beyond the poles (a latitude past ±90°), isn't measured, and a notice counts them.
 A ring through both poles can wind beyond one whole surface and bound no single
-region, and a ring looping around a pole whose two sides are each within 1% of half the Earth has
-no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
+region, and a ring looping around a pole whose two sides are each within 1% of half the Earth, or
+that winds around it more than 16 times, has no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
 and features, before changing any fields. The attribute table's Calculate Geometry does the
 same for its chosen rows. Spatial Join's Largest overlap refuses affected selected target or
 join features before writing output. Ordinary polar caps and whole-world rectangles remain

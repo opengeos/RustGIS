@@ -11064,15 +11064,14 @@ mod clip_read_tests {
     }
 
     /// What the run checks in a layer's rows before and after a tool is checked in the pieces Clip
-    /// reads too: a latitude past 90° is refused, a ring around a pole with no side to read (one
-    /// along 0.3° N) is said, in the words for the layer read whole, and one that is read (along
+    /// reads too: a latitude past 90° is refused, a ring around a pole that isn't read (one wound
+    /// seventeen times round) is said, in the words for the layer read whole, and one that is read (along
     /// 80° N, #1354) is read alike, saying nothing.
     #[test]
     fn clip_in_pieces_checks_the_rows_a_run_checks() {
         let line = |c: &[(f64, f64)]| c.iter().map(|&(x, y)| Coord::new(x, y)).collect::<Vec<_>>();
         let mut mask = Dataset::new("Mask", GeometryType::Polygon, vec![]);
         mask.push(Some(Geometry::Polygon(vec![vec![line(&[(0.0, 75.0), (20.0, 75.0), (20.0, 85.0), (0.0, 85.0), (0.0, 75.0)])]])), vec![]);
-        mask.push(Some(Geometry::Polygon(vec![vec![line(&[(0.0, -5.0), (20.0, -5.0), (20.0, 5.0), (0.0, 5.0), (0.0, -5.0)])]])), vec![]);
         let mut past = Dataset::new("Roads", GeometryType::Polyline, vec![]);
         past.push_next(Some(Geometry::Line(vec![line(&[(0.5, 79.5), (0.5, 80.5)])])), vec![]);
         past.push_next(Some(Geometry::Line(vec![line(&[(0.5, 79.5), (0.5, 90.25)])])), vec![]);
@@ -11082,10 +11081,10 @@ mod clip_read_tests {
             vec![],
         );
         let mut read = around.clone();
-        around.push_next(
-            Some(Geometry::Polygon(vec![vec![line(&[(0.0, 0.3), (90.0, 0.3), (180.0, 0.3), (-90.0, 0.3), (0.0, 0.3)])]])),
-            vec![],
-        );
+        // Seventeen times round 80° N, more than a ring is read for.
+        let mut wound: Vec<Coord> = (0..4 * 17).map(|i| Coord::new(f64::from(i % 4) * 90.0 - 90.0, 80.0)).collect();
+        wound.push(Coord::new(-90.0, 80.0));
+        around.push_next(Some(Geometry::Polygon(vec![vec![wound]])), vec![]);
         read.push_next(
             Some(Geometry::Polygon(vec![vec![line(&[(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)])]])),
             vec![],

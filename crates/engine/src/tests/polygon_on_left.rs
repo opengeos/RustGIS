@@ -22,8 +22,16 @@ fn area_and_equator(p: Project) -> (f64, bool) {
     pts.push(Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 0.0))), vec![]);
     s.map_mut().add_dataset(pts);
     s.run("gp.run", &json!({"tool": "calculateGeometry", "params": {"input": "Caps", "output": "Measured"}})).unwrap();
-    let measured = &s.map().layer_by_name("Measured").unwrap().dataset;
+    // Calculate Geometry Attributes adds its fields to the layer itself, or to the output named.
+    let measured = &s.map().layer_by_name("Measured").or_else(|| s.map().layer_by_name("Caps")).unwrap().dataset;
     let area = measured.features.value(0, measured.field_index("area_km2").unwrap()).as_f64().unwrap();
+    // The attribute table's Calculate Geometry reads the same side.
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    let table = json!({"layer": "Caps", "field": "a", "create": true, "property": "area", "unit": "km2", "scope": "all"});
+    s.run("edit.calculateGeometry", &table).unwrap();
+    let caps = &s.map().layer_by_name("Caps").unwrap().dataset;
+    let in_table = caps.value(0, caps.field_index("a").unwrap()).as_f64().unwrap();
+    assert!((in_table / area - 1.0).abs() < 1e-9, "{in_table} vs {area}");
     s.run("gp.run", &json!({"tool": "spatialJoin", "params": {"target": "pts", "join": "Caps", "output": "Joined"}})).unwrap();
     let joined = &s.map().layer_by_name("Joined").unwrap().dataset;
     let count = joined.field_index("join_count").map(|f| joined.features.value(0, f).as_f64().unwrap_or(0.0));

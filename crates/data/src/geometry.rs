@@ -22,8 +22,7 @@ pub fn ambiguous_area_message<G: std::borrow::Borrow<Geometry>>(geometries: impl
 }
 
 /// Why a ring has no single enclosed area ([`Geometry::ambiguous_area_rings`]).
-pub const AMBIGUOUS_WHY: &str =
-    "a ring through both poles winds beyond one whole surface, or one around a pole has two sides each within 1% of half the Earth";
+pub const AMBIGUOUS_WHY: &str = "a ring through both poles winds beyond one whole surface, or one around a pole has two sides each within 1% of half the Earth or winds around it more than 16 times";
 
 /// [`ambiguous_area_message`] for rings and features already counted.
 pub(crate) fn ambiguous_area_counted(rings: usize, features: usize) -> Option<String> {
