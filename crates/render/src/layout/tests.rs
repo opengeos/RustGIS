@@ -16,6 +16,7 @@ mod legend_frame;
 mod legend_halo;
 mod legend_hidden;
 mod legend_levels;
+mod legend_own_patch;
 mod legend_patch;
 mod legend_patch_shape;
 mod legend_row;
@@ -782,6 +783,7 @@ fn an_ink_colours_legends_colorbars_tables_and_charts() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -1059,6 +1061,7 @@ fn layout_no_data_legend_follows_the_frame() {
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: None,
             sizes: Default::default(),
             patch: Default::default(),
@@ -1070,7 +1073,7 @@ fn layout_no_data_legend_follows_the_frame() {
         legend_rows(map, drawn.as_deref(), &opts)
             .into_iter()
             .filter_map(|r| match r {
-                LegendRow::Class(_, e) if e.label == "No data" => Some(e.symbol),
+                LegendRow::Class(_, e, _) if e.label == "No data" => Some(e.symbol),
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -1136,6 +1139,7 @@ fn layout_text_clipping_uses_ink_and_visibility() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -1178,6 +1182,7 @@ impl Drop for ShortLegendWait {
 static NO_LABELS: BTreeMap<String, String> = BTreeMap::new();
 static NO_CLASS_LABELS: rustgis_map::layout::ClassLabels = rustgis_map::layout::ClassLabels::NONE;
 static NO_HIDDEN_CLASSES: rustgis_map::layout::HiddenClasses = rustgis_map::layout::HiddenClasses::NONE;
+static NO_PATCHES: rustgis_map::layout::LegendPatches = rustgis_map::layout::LegendPatches::NONE;
 
 fn legend_page(url: &str) -> (Layout, Vec<Map>) {
     let (mut page, mut maps) = vector_page();
@@ -1204,6 +1209,7 @@ fn legend_page(url: &str) -> (Layout, Vec<Map>) {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -1329,6 +1335,7 @@ fn an_svg_export_gives_up_on_held_legends_at_one_deadline() {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -1404,6 +1411,7 @@ fn a_legend_says_from_the_lookup_that_draws_it_whether_a_picture_is_missing() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -1751,6 +1759,7 @@ fn a_web_layers_legend_is_its_services_picture() {
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: None,
             sizes: Default::default(),
             patch: Default::default(),
@@ -1802,6 +1811,7 @@ fn a_web_layers_legend_is_its_services_picture() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -1831,7 +1841,7 @@ fn a_web_layers_legend_is_its_services_picture() {
         .iter()
         .filter_map(|r| match r {
             LegendRow::Head(n) => Some(n.to_string()),
-            LegendRow::Plain(_, name) => Some(name.to_string()),
+            LegendRow::Plain(_, name, _) => Some(name.to_string()),
             _ => None,
         })
         .collect();
@@ -2188,6 +2198,7 @@ fn a_legends_rows_go_into_columns() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -2304,6 +2315,7 @@ fn a_layers_name_stays_with_its_class_only_in_columns() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -2349,6 +2361,7 @@ fn a_legends_columns_hold_large_point_symbols() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -2439,6 +2452,7 @@ fn opts(names: bool) -> LegendOptions<'static> {
         text_size,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -2564,7 +2578,7 @@ fn legend_columns_never_draw_over_each_other() {
 fn row_kinds(rows: &[LegendRow]) -> Vec<String> {
     rows.iter()
         .map(|row| match row {
-            LegendRow::Plain(_, name) => format!("Plain({name})"),
+            LegendRow::Plain(_, name, _) => format!("Plain({name})"),
             LegendRow::Head(_) => "Head".into(),
             LegendRow::Class(..) => "Class".into(),
             LegendRow::Picture(_) => "Picture".into(),
@@ -2606,7 +2620,7 @@ fn layer_names_can_be_left_off_a_legend() {
     let labels = BTreeMap::from([("Parks".to_string(), "Green space".to_string())]);
     for names in [true, false] {
         let rows = legend_rows(&map, None, &LegendOptions { labels: &labels, ..opts(names) });
-        assert!(rows.iter().any(|row| matches!(row, LegendRow::Plain(_, name) if name == "Green space")), "names {names}");
+        assert!(rows.iter().any(|row| matches!(row, LegendRow::Plain(_, name, _) if name == "Green space")), "names {names}");
     }
     // Measured as drawn: two rows less in one column, the picture's height the same either way.
     let height = |layer_names: bool| {
@@ -2623,6 +2637,7 @@ fn layer_names_can_be_left_off_a_legend() {
             labels: &NO_LABELS,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             show_counts: false,
             sizes: Default::default(),
             patch: (16.0, 9.0),
@@ -2736,6 +2751,7 @@ fn fit_page(map: Map, (w, h): (f64, f64), (columns, fit): (usize, LegendFit), (t
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
             sizes: Default::default(),
@@ -2772,6 +2788,7 @@ fn a_legends_fit_is_the_same_at_every_resolution() {
         labels: &NO_LABELS,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -2821,6 +2838,7 @@ fn a_fitted_legend_exports_as_a_manual_legend_of_its_fitted_size() {
         labels: &NO_LABELS,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -3160,6 +3178,7 @@ fn a_legend_measured_in_its_own_columns_lays_out_only_those() {
         labels: &NO_LABELS,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         show_counts: false,
         sizes: Default::default(),
         patch: (16.0, 9.0),
@@ -3224,6 +3243,7 @@ fn a_legend_shows_a_layers_label() {
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: None,
             sizes: Default::default(),
             patch: Default::default(),
@@ -3236,7 +3256,7 @@ fn a_legend_shows_a_layers_label() {
             .iter()
             .filter_map(|r| match r {
                 LegendRow::Head(n) => Some(n.to_string()),
-                LegendRow::Plain(_, n) => Some(n.to_string()),
+                LegendRow::Plain(_, n, _) => Some(n.to_string()),
                 _ => None,
             })
             .collect()
@@ -3271,6 +3291,7 @@ fn a_legend_shows_a_layers_label() {
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: None,
             sizes: Default::default(),
             patch: Default::default(),
@@ -3338,6 +3359,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: None,
             sizes: Default::default(),
             patch: Default::default(),
@@ -3388,6 +3410,7 @@ fn legends_leave_out_what_the_frame_does_not_draw() {
                     text_size: 9.0,
                     class_labels: &NO_CLASS_LABELS,
                     hidden_classes: &NO_HIDDEN_CLASSES,
+                    patches: &NO_PATCHES,
                     counts: None,
                     sizes: Default::default(),
                     patch: Default::default(),
@@ -4155,6 +4178,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -4167,8 +4191,8 @@ fn a_legend_lists_a_classified_rasters_classes() {
         rows.iter()
             .map(|r| match r {
                 LegendRow::Head(name) => format!("[{name}]"),
-                LegendRow::Class(_, en) => en.label.clone(),
-                LegendRow::Plain(_, name) => format!("plain {name}"),
+                LegendRow::Class(_, en, _) => en.label.clone(),
+                LegendRow::Plain(_, name, _) => format!("plain {name}"),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
@@ -4194,7 +4218,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
         .collect();
     let swatches: Vec<Rgba> = legend_rows(&map, None, &opts)
         .iter()
-        .filter_map(|r| if let LegendRow::Class(_, en) = r { Some(en.symbol.fill) } else { None })
+        .filter_map(|r| if let LegendRow::Class(_, en, _) = r { Some(en.symbol.fill) } else { None })
         .collect();
     assert_eq!(swatches, pane);
     // Sized by its rows: its name and five classes.
@@ -6042,6 +6066,7 @@ fn a_legends_title_lines_past_its_box_are_left_out_and_said() {
             labels: BTreeMap::new(),
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             color: None,
             text_size: rustgis_map::layout::LEGEND_TEXT_PT,
             fit: LegendFit::Manual,
@@ -6117,6 +6142,7 @@ fn a_legends_subtitle_is_checked_under_its_wrapped_title() {
             labels: BTreeMap::new(),
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             color: None,
             text_size: rustgis_map::layout::LEGEND_TEXT_PT,
             fit: LegendFit::Manual,
@@ -6174,6 +6200,7 @@ fn a_legends_wrapped_title_leaves_its_subtitle_room_in_the_box() {
             labels: BTreeMap::new(),
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             color: None,
             text_size: rustgis_map::layout::LEGEND_TEXT_PT,
             fit: LegendFit::Manual,
@@ -6247,6 +6274,7 @@ fn a_transparent_legends_title_is_not_lost_text() {
             labels: BTreeMap::new(),
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            patches: Default::default(),
             color,
             text_size: 9.0,
             fit: LegendFit::Manual,
@@ -9384,6 +9412,7 @@ fn point_legend(map: &Map) -> Pixmap {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -9414,6 +9443,7 @@ fn recorded_legend(map: &Map, side: u32) -> Pixmap {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -9653,6 +9683,7 @@ fn a_legend_grows_to_hold_a_large_point() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -9709,6 +9740,7 @@ fn a_legends_text_size_scales_its_rows_but_not_its_point_symbols() {
         text_size: 18.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -10160,6 +10192,7 @@ fn a_recorded_point_is_cut_at_its_box() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -10308,6 +10341,7 @@ fn an_oversized_point_stays_in_its_row() {
             text_size: 9.0,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: None,
             sizes: Default::default(),
             patch: Default::default(),
@@ -10358,6 +10392,7 @@ fn a_see_through_point_larger_than_the_canvas_covers_it_from_off_its_edge() {
         text_size: 9.0,
         class_labels: &NO_CLASS_LABELS,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         sizes: Default::default(),
         patch: Default::default(),
@@ -10749,7 +10784,7 @@ fn a_legend_labels_a_layers_classes_itself() {
     use rustgis_map::layout::ClassLabels;
     let mut map = rows_map(4);
     let labels_of = |rows: &[LegendRow]| -> Vec<String> {
-        rows.iter().filter_map(|r| if let LegendRow::Class(_, e) = r { Some(e.label.clone()) } else { None }).collect()
+        rows.iter().filter_map(|r| if let LegendRow::Class(_, e, _) = r { Some(e.label.clone()) } else { None }).collect()
     };
     let listed = ClassLabels::NONE;
     let opts = |class_labels, hide_other| LegendOptions {
@@ -10763,6 +10798,7 @@ fn a_legend_labels_a_layers_classes_itself() {
         labels: &NO_LABELS,
         class_labels,
         hidden_classes: &NO_HIDDEN_CLASSES,
+        patches: &NO_PATCHES,
         counts: None,
         scale: 1e6,
         size: 1.0,
@@ -10831,6 +10867,7 @@ fn a_legend_labels_a_layers_classes_itself() {
             labels: &NO_LABELS,
             class_labels,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             show_counts: false,
             sizes: Default::default(),
             patch: (16.0, 9.0),
@@ -10879,6 +10916,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
             labels: &NO_LABELS,
             class_labels: &NO_CLASS_LABELS,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: None,
             scale: 1e6,
             size: 1.0,
@@ -10893,7 +10931,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
         legend_rows(map, None, &opts)
             .iter()
             .map(|r| match r {
-                LegendRow::Plain(l, _) => l.name.clone(),
+                LegendRow::Plain(l, _, _) => l.name.clone(),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 _ => "other".into(),
@@ -10964,6 +11002,7 @@ fn a_legend_counts_the_features_of_each_row() {
             labels: &NO_LABELS,
             class_labels: own,
             hidden_classes: &NO_HIDDEN_CLASSES,
+            patches: &NO_PATCHES,
             counts: counted.then_some(Counts { env: &env, streamed: &[], framed: false }),
             scale: 1e6,
             size: 1.0,
@@ -10979,8 +11018,8 @@ fn a_legend_counts_the_features_of_each_row() {
             .iter()
             .map(|r| match r {
                 LegendRow::Head(n) => n.to_string(),
-                LegendRow::Plain(_, n) => n.to_string(),
-                LegendRow::Class(_, e) => e.label.clone(),
+                LegendRow::Plain(_, n, _) => n.to_string(),
+                LegendRow::Class(_, e, _) => e.label.clone(),
                 LegendRow::Picture(_) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
