@@ -1039,8 +1039,9 @@ mod tests {
         // A cell of only a doubled quote is an empty quoted text; the next cell is not swallowed.
         let l = read("sourceX,sourceY,mapX,mapY,name\n1,2,3,4,\"\"\"\"\n5,6,7,8,x\n", None).unwrap();
         assert_eq!(l.points.len(), 2);
-        // One pass: a line of a million spaces and quotes is read in a blink, not quadratically.
-        let long = format!("sourceX,sourceY,mapX,mapY\n1,2,3,4\n{}\n", " \"".repeat(1 << 20));
+        // One pass: a cell of a million spaces and then a million quotes (what made the old walk re-read the spaces at each
+        // quote) is read in a blink, not quadratically.
+        let long = format!("sourceX,sourceY,mapX,mapY\n1,2,3,4\n{}{}\n", " ".repeat(1 << 20), "\"".repeat(1 << 20));
         let started = std::time::Instant::now();
         let l = read(&long, None).unwrap();
         assert_eq!(l.points.len(), 1);

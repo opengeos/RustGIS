@@ -13519,6 +13519,30 @@ fn a_spline_too_big_to_fit_here_writes_zero_residuals_and_says_so() {
     assert!(said(&s, small).iter().all(|t| !t.contains("aren't written")) && said(&s, small).len() == 1, "{:?}", said(&s, small));
 }
 
+/// #5207: a point the fit can't take through has no residual: a `.points` file writes it as 0 and says how many; a clean fit
+/// says nothing of the kind.
+#[test]
+fn a_point_with_no_residual_is_written_as_zero_and_said() {
+    let mut s = world();
+    // A strong perspective (x = c / (1 + c/2), y = r / (1 + c/2)): four points fit it exactly, and a point off the fit, at
+    // x = 2 where the inverse has its horizon, can't be taken to a pixel.
+    let clean = json!([[0.0, 0.0, 0.0, 0.0], [2.0, 0.0, 1.0, 0.0], [0.0, -2.0, 0.0, 2.0], [2.0, -2.0, 1.0, 1.0]]);
+    let mark = s.notice_mark();
+    s.run("raster.gcpWrite", &json!({"points": clean, "crs": "EPSG:4326", "format": "points", "transform": "projective"})).unwrap();
+    assert!(s.notices_since(mark).iter().all(|n| !n.text.contains("no residual")), "{:?}", s.notices_since(mark));
+    let horizon =
+        json!([[0.0, 0.0, 0.0, 0.0], [2.0, 0.0, 1.0, 0.0], [0.0, -2.0, 0.0, 2.0], [2.0, -2.0, 1.0, 1.0], [1.0, -1.0, 2.0, 1.0, 0]]);
+    let mark = s.notice_mark();
+    let w =
+        s.run("raster.gcpWrite", &json!({"points": horizon, "crs": "EPSG:4326", "format": "points", "transform": "projective"})).unwrap();
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.text.contains("1 point(s) have no residual") && n.loss().is_some()),
+        "{:?}",
+        s.notices_since(mark)
+    );
+    assert!(w["text"].as_str().unwrap().lines().last().unwrap().ends_with(",0,0,0"));
+}
+
 /// #4714: a warp made ahead on a thread (the desktop app, with Cancel) lands the layer the command
 /// makes here, bit for bit and with what it says besides; a Cancel stops it before a layer is added;
 /// a request that writes a file is made where the command runs.

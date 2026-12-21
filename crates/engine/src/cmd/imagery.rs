@@ -1739,7 +1739,17 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     // Only a `.points` file holds them: the other formats don't fit anything.
     let residuals: Vec<Option<(f64, f64)>> =
         match kind.filter(|_| !too_big && format == gcp_file::Format::Points).map(|k| georef::assess(k, &pts, false)) {
-            Some(Ok(r)) => r.residuals.iter().map(|x| x.map(|x| x.pixels)).collect(),
+            Some(Ok(r)) => {
+                // A point the fit can't take through (a position on its horizon) has no residual: it is written as 0, said.
+                let missing = r.residuals.iter().filter(|x| x.is_none()).count();
+                if missing > 0 {
+                    s.say(rustgis_data::loss::Note::loss(
+                        LossCode::DroppedValue,
+                        format!("{missing} point(s) have no residual this fit can give: they are written as 0"),
+                    ));
+                }
+                r.residuals.iter().map(|x| x.map(|x| x.pixels)).collect()
+            }
             Some(Err(e)) => {
                 if format == gcp_file::Format::Points {
                     s.say(rustgis_data::loss::Note::loss(
