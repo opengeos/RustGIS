@@ -19236,10 +19236,12 @@ fn stac_download_writes_a_virtual_point_cloud() {
     let dir = std::env::temp_dir().join(format!("rustgis-stac-vpc-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let mut files = Vec::new();
-    for (id, points) in [("a", vec![(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)]), ("b", vec![(10.5, 50.5, 320.0, 2)])] {
+    for (id, key, points) in
+        [("a", "pointcloud", vec![(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)]), ("b", "data", vec![(10.5, 50.5, 320.0, 2)])]
+    {
         let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
             "properties": {"datetime": "2025-01-01T00:00:00Z", "pc:count": points.len()}, "links": [],
-            "assets": {"pointcloud": {"href": format!("./{id}.las"), "type": "application/vnd.las", "roles": ["data"]}}});
+            "assets": {key: {"href": format!("./{id}.las"), "type": "application/vnd.las", "roles": ["data"]}}});
         files.push((format!("/{id}.json"), item.to_string().into_bytes()));
         files.push((format!("/{id}.las"), las_bytes(&points)));
     }
@@ -19253,6 +19255,7 @@ fn stac_download_writes_a_virtual_point_cloud() {
     for (feature, count) in list["features"].as_array().unwrap().iter().zip([2, 1]) {
         let assets = feature["assets"].as_object().unwrap();
         assert!(assets.len() == 1 && assets["data"]["href"].as_str().is_some_and(|h| h.ends_with(".las")), "{feature}");
+        assert_eq!(assets["data"]["roles"], json!(["data"]), "{feature}");
         assert_eq!(feature["properties"]["pc:count"], count, "{feature}");
     }
     // The list is one layer of both tiles' points, read in place.

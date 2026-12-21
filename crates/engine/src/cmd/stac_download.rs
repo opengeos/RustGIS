@@ -446,11 +446,10 @@ mod desktop {
     }
 
     /// An entry whose one asset is under its own key, as the item named it, with that asset under
-    /// `data` instead.
+    /// `data` instead and the `data` role set.
     fn as_data_asset(mut entry: Value) -> Value {
         if let Some(assets) = entry.get_mut("assets").and_then(Value::as_object_mut)
             && let Some(key) = assets.keys().next().cloned()
-            && key != "data"
             && let Some(mut asset) = assets.remove(&key)
         {
             asset["roles"] = json!(["data"]);
