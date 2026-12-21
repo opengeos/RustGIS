@@ -202,7 +202,7 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         if let Some(fresh) = field(app, resp, "notes", v, &page.notes) {
             app.docs.notes = fresh;
         }
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let input_label = ui.label(tl!("Seconds"));
             let resp = ui
                 .add(egui::DragValue::new(&mut app.docs.seconds).update_while_editing(false).range(0.5..=3600.0).speed(0.5))
@@ -246,10 +246,13 @@ pub fn presentation(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         }
     });
     ui.horizontal(|ui| {
+        // The field leaves the button its width, whatever the language.
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let button = crate::widgets::text_w(ui, tl!("Video"), font) + 2.0 * ui.spacing().button_padding.x + ui.spacing().item_spacing.x;
         ui.add(
             egui::TextEdit::singleline(&mut app.docs.video_source)
                 .hint_text(tl!("Video file or URL"))
-                .desired_width(ui.available_width() - 60.0),
+                .desired_width((ui.available_width() - button).max(0.0)),
         );
         if ui.button(tl!("Video")).clicked() {
             let source = app.docs.video_source.trim().to_string();
