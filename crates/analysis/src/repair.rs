@@ -710,7 +710,9 @@ fn by_parity(parts: &[Vec<Vec<Coord>>], crossing: &[(usize, usize)], room: Room)
 /// adds to or takes from the other's with it (#2003). Bounded as a rebuild is: the work charge
 /// ([`OVERLAY_COST`] a vertex against [`validity::MAX_WORK`]), the browser asked by `has_room` for
 /// the overlay's memory first, coordinates the overlay's grid can hold, and natively a panic in the
-/// overlay caught.
+/// overlay caught. It is one long step with no Cancel check inside: one overlay of up to
+/// `MAX_WORK / OVERLAY_COST` vertices, which the work charge keeps short; its caller looks at Cancel
+/// between features.
 pub(crate) fn difference(a: &Geometry, b: &Geometry, has_room: &dyn Fn(u64) -> bool) -> Result<Vec<Vec<Vec<Coord>>>, Kept> {
     let (Geometry::Polygon(a), Geometry::Polygon(b)) = (a, b) else { return Err(Kept::Failed) };
     let coords = a.iter().chain(b).flatten().map(Vec::len).fold(0usize, usize::saturating_add);

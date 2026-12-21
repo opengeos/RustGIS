@@ -177,9 +177,8 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     if no_difference > 0 {
         messages.push(format!(
-            "{TOOL}: what one rule's result adds to the other's couldn't be found for {}: too complex, or the overlay failed; eo_added_m2 and eo_removed_m2 are empty for {}, and differ too unless their parts or holes differ",
-            features(no_difference),
-            if no_difference == 1 { "it" } else { "them" }
+            "{TOOL}: what one rule's result adds to or takes from the other's couldn't all be found for {}: too complex, or the overlay failed; eo_added_m2 or eo_removed_m2 is empty where it wasn't found, and differ is empty unless the area that was found or the parts or holes show a difference",
+            features(no_difference)
         ));
     }
     if unmeasured > 0 {
