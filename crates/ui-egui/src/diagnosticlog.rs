@@ -721,7 +721,7 @@ fn geometry_row(
             state.excluding = Some(Excluding::for_row(row, ExcludeTarget::Row));
         }
     });
-    if asking == Some(ExcludeTarget::Row) {
+    if finger.is_none() && asking == Some(ExcludeTarget::Row) {
         let limit = attention::exclusions::MAX_FINGERPRINTS;
         let these = if row.count() == 1 {
             tl!("Exclude this one").to_string()
@@ -820,7 +820,7 @@ fn geometry_row(
                         buttons(ui);
                     });
                 }
-                if asking == Some(target) {
+                if finger.is_none() && asking == Some(target) {
                     let go = [(tl!("Exclude").to_string(), ExcludeScope::Features)];
                     if let Some((_, reason)) = reason_form(ui, state, &go) {
                         let params =

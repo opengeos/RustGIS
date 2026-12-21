@@ -260,9 +260,10 @@ impl Exclusions {
     }
 
     /// How many unusable entries came from a read and haven't been reported yet
-    /// ([`Exclusions::clear_unread`]).
+    /// ([`Exclusions::clear_unread`]). Disarmed duplicates written by this version after an
+    /// Include stay inactive without re-triggering a read-loss notice on every reopen.
     pub fn unread(&self) -> usize {
-        if self.table.unread { self.table.kept.len() } else { 0 }
+        if self.table.unread { self.table.kept.iter().filter(|e| !is_disarmed_duplicate(e)).count() } else { 0 }
     }
 
     /// Marks the unread unusable entries reported while keeping them for saving.
@@ -411,6 +412,11 @@ fn value_bytes(root: &Value) -> usize {
         }
     }
     total
+}
+
+/// Whether `entry` was marked inactive by [`disarm_unshadowed_duplicates`] after an Include.
+fn is_disarmed_duplicate(entry: &Value) -> bool {
+    entry.as_object().is_some_and(|obj| obj.get("ignored").and_then(Value::as_str) == Some("duplicate"))
 }
 
 /// Marks any preserved entry that was only rejected as a duplicate and is no longer shadowed by
@@ -626,7 +632,7 @@ impl<'de> Deserialize<'de> for Exclusions {
         }
         features.sort_unstable_by_key(Excluded::key);
         t.features = features;
-        t.unread = !t.kept.is_empty();
+        t.unread = t.kept.iter().any(|e| !is_disarmed_duplicate(e));
         compact(&mut t);
         Ok(Self { table: Arc::new(t) })
     }
@@ -797,6 +803,7 @@ mod tests {
         let reopened: Exclusions = serde_json::from_value(resaved).unwrap();
         assert_eq!(reopened.layer_reason(Kind::GeometryInvalid), None);
         assert_eq!(reopened.reason(Kind::GeometryInvalid, fp(1)), None);
+        assert_eq!(reopened.unread(), 0, "disarmed duplicates emit no repeat dropped.exclusion notice on reopen");
         assert_eq!(reopened.unused().len(), 2);
         assert_eq!(reopened.unused()[0]["reason"], "layer second");
         assert_eq!(reopened.unused()[1]["reason"], "second");
