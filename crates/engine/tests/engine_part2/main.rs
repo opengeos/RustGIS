@@ -206,7 +206,8 @@ fn exporting_features_refuses_to_replace_an_existing_geopackage() {
 
 /// `geoparquet` writes GeoParquet 2.0, which reads back as the layer, without the bbox column
 /// unless `covering` keeps it; a layer read in place, or through a query reading `@row_number`, keeps
-/// its order, which the export says unless `spatialOrder` is off; the options are refused for another format, and a version not written.
+/// its order, which the export says unless `spatialOrder` is off; a layer without geometry says the
+/// options don't apply; they are refused for another format, and a version not written.
 #[test]
 fn a_layer_exports_as_geoparquet_2() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-geoparquet2-{}", std::process::id()));
@@ -251,6 +252,25 @@ fn a_layer_exports_as_geoparquet_2() {
     s.run("share.exportLayer", &json!({"layer": "Cities", "path": dir.join("numbered.parquet"), "geoparquet": "2.0"})).unwrap();
     assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
     s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": ""})).unwrap();
+    // A layer without geometry is written as plain Parquet, which says the options don't apply.
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    let mut table = Dataset::new("no places", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
+    table.push(None, vec![rustgis_data::Value::Int(1)]);
+    rustgis_engine::cmd::layer::add_dataset(&mut s, table);
+    for (name, key, expected) in [
+        ("table2.parquet", Some(("geoparquet", json!("2.0"))), 1),
+        ("table3.parquet", Some(("spatialOrder", json!(true))), 1),
+        ("table.parquet", None, 0),
+    ] {
+        let mut p = json!({"layer": "no places", "path": dir.join(name)});
+        if let Some((k, v)) = key {
+            p[k] = v;
+        }
+        let mark = s.notice_mark();
+        s.run("share.exportLayer", &p).unwrap();
+        let plain = s.notices_since(mark).iter().filter(|n| n.text.contains("written as plain Parquet")).count();
+        assert_eq!(plain, expected, "{name}: {:?}", s.notices_since(mark));
+    }
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");
     assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));

@@ -3502,6 +3502,16 @@ fn free_name(fields: &[Field], base: &str) -> String {
     (1..).map(|i| format!("{base}_{i}")).find(|n| !taken(n)).unwrap_or_else(|| base.to_string())
 }
 
+/// The ISO WKB code of a geometry's type as written (see [`wkb_type_name`]), without Z or M.
+fn wkb_type_code(g: &crate::Geometry) -> i32 {
+    match g {
+        crate::Geometry::Point(_) => 1,
+        crate::Geometry::MultiPoint(_) => 4,
+        crate::Geometry::Line(_) => 5,
+        crate::Geometry::Polygon(_) => 6,
+    }
+}
+
 /// The GeoParquet name of a geometry's type, as WKB encodes it.
 fn wkb_type_name(g: &crate::Geometry) -> &'static str {
     match g {
@@ -4144,7 +4154,7 @@ impl GroupWriter<'_> {
 
 /// A row group's statistics of its geometry column (Parquet's GEOMETRY type): the box of its
 /// geometries that aren't empty, and the ISO WKB codes of the types of all of them, as written
-/// ([`wkb_type_name`]), without Z or M, which RustGIS doesn't write. Set on the column as it is
+/// ([`wkb_type_code`]), without Z or M, which RustGIS doesn't write. Set on the column as it is
 /// closed: the `parquet` crate leaves them to an accumulator built only with its `geospatial`
 /// feature or registered once for the whole process, which whatever writes a GEOMETRY column first
 /// would fix.
@@ -4154,12 +4164,7 @@ fn geo_statistics(rows: &dyn GroupRows) -> parquet::geospatial::statistics::Geos
     let mut types: Vec<i32> = Vec::new();
     for g in (0..rows.len()).filter_map(|i| rows.geometry(i)) {
         extent = extent.union(&g.extent());
-        let code = match g {
-            crate::Geometry::Point(_) => 1,
-            crate::Geometry::MultiPoint(_) => 4,
-            crate::Geometry::Line(_) => 5,
-            crate::Geometry::Polygon(_) => 6,
-        };
+        let code = wkb_type_code(g);
         if !types.contains(&code) {
             types.push(code);
         }
@@ -5432,11 +5437,13 @@ mod tests {
         let point = |id, x: f64| Feature::new(id, Some(Geometry::Point(Coord::new(x, x + 1.0))), Vec::new());
         let line = Feature::new(3, Some(Geometry::Line(vec![vec![Coord::new(5.0, 6.0), Coord::new(7.0, 9.0)]])), Vec::new());
         let empty = Feature::new(4, Some(Geometry::MultiPoint(Vec::new())), Vec::new());
+        let ring = vec![Coord::new(5.5, 6.5), Coord::new(6.0, 6.5), Coord::new(6.0, 7.0), Coord::new(5.5, 6.5)];
+        let polygon = Feature::new(7, Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
         let v2 = |covering| ParquetLayout { version: GeoParquetVersion::V2_0, covering, spatial_order: None };
         for (crs, layout) in [(Crs::LonLat, v2(None)), (utm, v2(None)), (Crs::LonLat, v2(Some(true)))] {
             let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &[], crs, Vec::new(), &mut |add| {
                 add(&[point(1, 1.0), point(2, 2.0)])?;
-                add(&[line.clone(), empty.clone(), Feature::new(5, None, Vec::new())])?;
+                add(&[line.clone(), empty.clone(), Feature::new(5, None, Vec::new()), polygon.clone()])?;
                 add(&[Feature::new(6, None, Vec::new())])
             })
             .unwrap();
@@ -5464,14 +5471,14 @@ mod tests {
             };
             let types = |g: usize| stats[g].as_ref().and_then(|s| s.geospatial_types()).cloned();
             assert_eq!((boxed(0), types(0)), (Some([1.0, 2.0, 2.0, 3.0]), Some(vec![1])));
-            assert_eq!((boxed(1), types(1)), (Some([5.0, 7.0, 6.0, 9.0]), Some(vec![4, 5])));
+            assert_eq!((boxed(1), types(1)), (Some([5.0, 7.0, 6.0, 9.0]), Some(vec![4, 5, 6])));
             assert_eq!((boxed(2), types(2)), (None, None));
             let back = ParquetSource::open_bytes(bytes, "back").unwrap();
             assert!(back.info().notes.is_empty(), "{:?}", back.info().notes);
             assert_eq!(back.coord_crs(), crs);
             let all = back.read(&Request { extent: None, limit: 10, own: None }).unwrap();
             // The empty multipoint is an unreadable row in a whole read, as in 1.1.
-            assert_eq!((all.features.len(), all.skipped), (5, 1));
+            assert_eq!((all.features.len(), all.skipped), (6, 1));
         }
     }
 
