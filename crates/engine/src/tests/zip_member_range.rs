@@ -705,8 +705,8 @@ fn a_window_of_a_zip_stops_on_cancel() {
     assert!(s.map().layer_by_name("scene").is_none());
 }
 
-/// A server that doesn't answer ranges can't give a window of a member: refused, saying so, the
-/// archive not downloaded whole.
+/// A server that doesn't answer ranges can't give a window of a member: refused, saying so, after
+/// asking for the archive's last octets alone.
 #[test]
 fn a_window_of_a_zip_needs_ranges() {
     let (archive, _) = zipped_cog(false);
@@ -716,11 +716,11 @@ fn a_window_of_a_zip_needs_ranges() {
     let e = s.run("layer.addUrl", &json!({"url": url, "layer": "d/scene.tif", "bbox": BOX})).unwrap_err();
     assert_eq!(e, format!("{url}: the server doesn't answer byte-range requests: leave out \"bbox\" to read the whole member"));
     assert!(s.map().layer_by_name("scene").is_none());
-    // Not downloaded whole: only the archive's last octets were asked for, never the whole file.
-    // (What the server wrote doesn't say what was read: the system takes the rest of a refused
-    // answer into its buffers until the connection closes, all of it on a busy machine (#5216).
-    // That the answer is read no further than asked is the fetch's own check, `take` in
-    // `rustgis_tiles::cache`.)
+    // Only the archive's last octets were asked for. The server answers 200 with the whole file, so
+    // this test can't show what was read (what the server wrote doesn't say: the system takes the
+    // rest of a refused answer into its buffers until the connection closes, all of it on a busy
+    // machine, #5216). That a whole answer is read no further than asked is checked in
+    // `rustgis_tiles::cache` (`the_last_bytes_answered_whole_read_no_further_than_asked`).
     let asked = zipped.ranges.lock().unwrap().clone();
     assert_eq!(asked, [format!("-{}", rustgis_data::zip_range::TAIL)]);
 }
