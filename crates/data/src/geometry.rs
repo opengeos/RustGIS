@@ -47,15 +47,15 @@ pub fn pole_loop_message(layers: &[&str], rings: usize, features: usize) -> Opti
         None => String::new(),
     };
     // Subject and object forms: "it goes … cut it", "they go … cut them".
-    let (rings_text, verb, is, its, winds, them, encloses) = if rings == 1 {
-        ("1 ring".to_string(), "goes", "isn't read as an area", "its", "it winds", "it", "it encloses")
+    let (rings_text, verb, is, them, encloses) = if rings == 1 {
+        ("1 ring".to_string(), "goes", "isn't read as an area", "it", "it encloses")
     } else {
-        (format!("{rings} rings"), "go", "aren't read as areas", "their", "they wind", "them", "they enclose")
+        (format!("{rings} rings"), "go", "aren't read as areas", "them", "they enclose")
     };
     let features_text = if features == 1 { "1 feature".to_string() } else { format!("{features} features") };
     let most = rustgis_geom::MAX_LOOP_TURNS;
     Some(format!(
-        "{names}: {rings_text} in {features_text} {verb} around a pole without reaching it, and {is}: {its} two sides are each within 1% of half the Earth, or {winds} around more than {most} times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where {encloses} no area (along one parallel, none at all); cut {them} at ±180° and close {them} along the pole on the side meant"
+        "{names}: {rings_text} in {features_text} {verb} around a pole without reaching it, and {is}: a ring of its polygon has two sides each within 1% of half the Earth, or winds around more than {most} times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where {encloses} no area (along one parallel, none at all); cut {them} at ±180° and close {them} along the pole on the side meant"
     ))
 }
 

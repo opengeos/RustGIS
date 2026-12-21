@@ -13390,7 +13390,7 @@ mod tests {
             let buffer = crate::run("buffer", &m, &serde_json::json!({"input": "loop", "distance": 10})).unwrap();
             [said(&sj), clip, said(&ftp), said(&dissolve), said(&buffer)]
         };
-        let note = "'loop': 1 ring in 1 feature goes around a pole without reaching it, and isn't read as an area: its two sides are each within 1% of half the Earth, or it winds around more than 16 times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where it encloses no area (along one parallel, none at all); cut it at ±180° and close it along the pole on the side meant";
+        let note = "'loop': 1 ring in 1 feature goes around a pole without reaching it, and isn't read as an area: a ring of its polygon has two sides each within 1% of half the Earth, or winds around more than 16 times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where it encloses no area (along one parallel, none at all); cut it at ±180° and close it along the pole on the side meant";
         for said in run_with_cap(ring(&lp)) {
             assert_eq!(said, [note]);
         }
@@ -13419,7 +13419,7 @@ mod tests {
         assert_eq!(
             said,
             [
-                "'loop': 2 rings in 2 features go around a pole without reaching it, and aren't read as areas: their two sides are each within 1% of half the Earth, or they wind around more than 16 times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where they enclose no area (along one parallel, none at all); cut them at ±180° and close them along the pole on the side meant"
+                "'loop': 2 rings in 2 features go around a pole without reaching it, and aren't read as areas: a ring of its polygon has two sides each within 1% of half the Earth, or winds around more than 16 times, so which side is inside can't be told; the analysis reads longitude and latitude as x and y, where they enclose no area (along one parallel, none at all); cut them at ±180° and close them along the pole on the side meant"
             ]
         );
         // Two layers with loops: one notice naming both, with their counts together.

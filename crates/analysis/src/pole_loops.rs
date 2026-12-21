@@ -204,6 +204,10 @@ mod tests {
         };
         assert!(!inside(175.0, 83.0) && !inside(-175.0, 83.0), "{read:?}");
         assert!(inside(0.0, 83.0) && inside(160.0, 83.0) && inside(-160.0, 83.0), "{read:?}");
+        // A readable cap with a hole that can't be read: the polygon is left as it was, and the
+        // notice says a ring of its polygon has no side to read.
+        let cap = parallel(80.0, 0.0, 30.0, 12);
+        assert_eq!(read_geometry(&Geometry::Polygon(vec![vec![cap, parallel(0.3, 0.0, -30.0, 12)]]), false), None);
         // Wound more than MAX_LOOP_TURNS times: left as it is.
         assert_eq!(read_geometry(&Geometry::Polygon(vec![vec![parallel(80.0, 0.0, 30.0, 12 * 17)]]), false), None);
     }

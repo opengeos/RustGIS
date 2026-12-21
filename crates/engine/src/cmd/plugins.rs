@@ -758,6 +758,21 @@ impl<'a> Bridge<'a> {
                 self.renames.add_geojson(&ds);
             }
         }
+        // GeoJSON doesn't say the polygons lie on the left of their rings (#1354): a layer the
+        // plugin returns reads its rings around a pole as their smaller side.
+        if ds.polygon_on_left {
+            let rings: usize = (0..ds.features.len()).filter_map(|i| ds.features.geometry(i)).map(|g| g.pole_loop_rings()).sum();
+            if rings > 0 {
+                self.s.notify_loss(
+                    rustgis_data::loss::LossCode::DroppedRingSide,
+                    format!(
+                        "host.features: the source of {} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole read as their smaller side in a layer the plugin adds from them",
+                        ds.name
+                    )
+                    .into(),
+                );
+            }
+        }
         Ok(gj)
     }
 
@@ -1595,6 +1610,35 @@ mod tests {
             assert_eq!(s.notices_since(mark).iter().filter(changed).count(), 1);
         }
         rustgis_plugins::unload("eng-rename");
+    }
+
+    /// A layer whose source says its polygons lie on the left of their rings, read by a plugin as
+    /// GeoJSON, which can't say so: its rings around a pole are said (#1354); not a layer without
+    /// the flag.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_plugin_reading_polygons_on_the_left_is_told_the_side_is_dropped() {
+        use rustgis_data::{Dataset, GeometryType};
+        let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-left", &[])).unwrap();
+        rustgis_plugins::load(pkg, "test").unwrap();
+        let plugin = rustgis_plugins::get("eng-left").unwrap();
+        let mut s = Session::new(crate::Project::default());
+        for (name, left) in [("Plain", false), ("Left", true)] {
+            let mut ring: Vec<rustgis_geom::Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| rustgis_geom::Coord::new(*x, 80.0)).collect();
+            ring.push(rustgis_geom::Coord::new(0.0, 80.0));
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = left;
+            crate::cmd::layer::add_dataset(&mut s, ds);
+        }
+        let dropped = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRingSide);
+        let mark = s.notice_mark();
+        Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Plain"})).unwrap();
+        assert_eq!(s.notices_since(mark).iter().filter(dropped).count(), 0);
+        Between { s: &mut s, plugin }.call("host.features", &json!({"layer": "Left"})).unwrap();
+        let notes: Vec<_> = s.notices_since(mark).iter().filter(dropped).collect();
+        assert!(notes.len() == 1 && notes[0].text.contains("Left") && notes[0].text.contains("1 ring(s)"), "{notes:?}");
+        rustgis_plugins::unload("eng-left");
     }
 
     /// A plugin's local engineering drawing (#1971) is added to a map of its own and read back in
