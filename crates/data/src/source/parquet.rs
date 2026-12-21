@@ -1039,13 +1039,18 @@ impl ParquetSource {
         // A complete read also checks groups that may hold rows without a box. Even a group
         // entirely outside the extent can contain a geometry-less row the tool must count, which
         // a declared covering's null boxes alone tell (the statistics' box leaves out empty
-        // geometries without saying whether there are any).
+        // geometries without saying whether there are any). Without a covering, a read that keeps
+        // those rows (Clip) reads every group; one that leaves them out passes over a group whose
+        // statistics' box misses the extent, counting its null geometries from its null count, and
+        // says that empty ones there go uncounted.
+        let passes_over =
+            |g: usize, e: &Extent| self.native_box(md, g).is_some_and(|b| !b.meets(e)) && column_nulls(md, g, self.geom_col).is_some();
         let mut groups: Vec<usize> = (0..md.num_row_groups())
             .filter(|&g| match (native, self.covering) {
                 (Some(e), Some(c)) if complete_extent => {
                     self.needs_geometry_filter(md, g) || !all_boxes(g, c) || group_extent(md, g, c).is_none_or(|ge| ge.intersects(&e))
                 }
-                (Some(_), None) if complete_extent => true,
+                (Some(e), None) if complete_extent => keep_unlocated || !passes_over(g, &e),
                 (Some(e), _) => self.group_meets(md, g, &e),
                 (None, _) => true,
             })
@@ -1213,7 +1218,18 @@ impl ParquetSource {
         }
         let (mut unread_dates, mut rounded_dates) = (Vec::new(), Vec::new());
         let mut skipped = 0;
-        let mut unlocated = 0usize;
+        // The null geometries of the groups a complete read passed over by their statistics.
+        let passed_over: Vec<usize> = if complete_extent && self.covering.is_none() {
+            (0..md.num_row_groups()).filter(|g| !groups.contains(g)).collect()
+        } else {
+            Vec::new()
+        };
+        let mut unlocated: usize = passed_over
+            .iter()
+            .filter_map(|&g| column_nulls(md, g, self.geom_col))
+            .fold(0u64, u64::saturating_add)
+            .try_into()
+            .unwrap_or(usize::MAX);
         // Features that kept only some of their parts: counted in a complete read, which keeps every
         // one, and by id for a sample, which may leave some out again.
         let mut part_kept = 0usize;
@@ -1509,6 +1525,15 @@ impl ParquetSource {
         let matched = (if late { sample.seen() } else { matched }).saturating_mul(thinned as u64);
         let mut notes = crate::loss::Notes::default();
         notes.extend(super::unlocated_area_note(unlocated));
+        if !passed_over.is_empty() {
+            let groups = match passed_over.len() {
+                1 => "1 row group outside the area was".to_string(),
+                n => format!("{n} row groups outside the area were"),
+            };
+            notes.push(crate::loss::Note::plain(format!(
+                "{groups} passed over by their statistics, which don't say whether they hold empty geometries: any there aren't counted among the features left out"
+            )));
+        }
         part_kept += sample.items.iter().filter(|f| in_part.contains(&f.id)).count();
         notes.extend(super::part_kept_note(part_kept));
         let complete = sample.complete() && thinned == 1;
@@ -5524,6 +5549,25 @@ mod tests {
         let s = ParquetSource::open_bytes(native_test_file(&nulls, false, &[Some([0.0, 0.0, 0.0, 0.0]), None]), "t").unwrap();
         assert!(s.info().indexed);
         assert_eq!(s.info().extent, Extent::new(0.0, 0.0, 0.0, 0.0));
+    }
+
+    /// An area read (a box of a file by its address) passes over a row group whose statistics' box
+    /// misses the area, counting its null geometries from its null count and saying that empty
+    /// ones there go uncounted; Clip's read, which keeps rows without a location, reads them all.
+    #[test]
+    fn an_area_read_passes_over_row_groups_by_their_statistics() {
+        use crate::loss::LossCode;
+        let groups = vec![vec![point(0.0, 0.0), point(1.0, 1.0)], vec![point(10.0, 10.0), None], vec![point(20.0, 20.0)]];
+        let boxes = [Some([0.0, 1.0, 0.0, 1.0]), Some([10.0, 10.0, 10.0, 10.0]), Some([20.0, 20.0, 20.0, 20.0])];
+        let s = ParquetSource::open_bytes(native_test_file(&groups, false, &boxes), "t").unwrap();
+        let area = Extent::new(-0.5, -0.5, 1.5, 1.5);
+        let (ds, report) = super::super::read_area(&s, area, None, false).unwrap();
+        assert_eq!(ds.features.len(), 2);
+        let said = |loss: Option<LossCode>, text: &str| report.messages.iter().any(|n| n.loss == loss && n.as_str().contains(text));
+        assert!(said(Some(LossCode::DroppedFeature), "1 feature without a location"), "{:?}", report.messages);
+        assert!(said(None, "2 row groups outside the area were passed over by their statistics"), "{:?}", report.messages);
+        let batch = s.read_complete_extent(&Request { extent: Some(area), ..Request::all() }).unwrap();
+        assert_eq!(batch.features.iter().map(|f| f.id).collect::<Vec<_>>(), [1, 2, 4]);
     }
 
     /// The statistics' box is preferred to a covering's, being the geometries' own; the covering
