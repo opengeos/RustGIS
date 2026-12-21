@@ -1097,7 +1097,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   when the presentation is imported. The text, its size (2 to 400 points, as text graphics on the
   map), colour, bold, **Italic** (slanted, as water and ocean names are; the built-in fonts have
   no italic face, so the letters are slanted 12°), **Alignment** (left, center or right within the
-  element) and **Letter spacing** in points (spaced-out names such as O C E A N O, or a negative
+  element; a layout's text can also be **Justify**: with **Wrap to the box** on, each line the
+  wrap breaks off a paragraph is spread to the box's width by widening its spaces, while a
+  paragraph's last line, and a line without a space, stay at the left; without the wrap no line is
+  spread, and `layout.addElement` and `layout.update` say so) and **Letter spacing** in points (spaced-out names such as O C E A N O, or a negative
   value to tighten) are the same form a text on the map has in the pane; Enter ends the text and
   Shift+Enter starts a new line. Scripts set them with `italic`, `align` and `letterSpacing` on
   `layout.addElement` and `layout.update`.

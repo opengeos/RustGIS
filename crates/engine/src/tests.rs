@@ -46085,6 +46085,7 @@ fn the_footer_lines_up_with_a_legend_at_the_right() {
         bold: false,
         italic: false,
         align: TextAlign::Left,
+        justify: false,
         letter_spacing: 0.0,
         font: FontFamily::Sans,
         font_name: None,
