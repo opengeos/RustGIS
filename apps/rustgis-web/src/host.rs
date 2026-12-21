@@ -354,7 +354,7 @@ mod tests {
         let project = plan(&raw[2..], 1, "project", false);
         assert_eq!(project.urls, [HostCommand::OpenProject { url: "https://example.org/p.rgis".into() }]);
 
-        for purpose in ["script", "shortcuts"] {
+        for purpose in ["script", "shortcuts", "georefPoints"] {
             let refused = plan(&raw, raw.len(), purpose, true);
             assert_eq!(refused.files, [(0, "a.geojson".to_string())], "{purpose}");
             assert!(refused.urls.is_empty(), "{purpose}");
@@ -549,6 +549,7 @@ mod tests {
         for (purpose, list) in [
             ("shortcuts", &["json", "rgisshortcuts"][..]),
             ("script", &["txt"]),
+            ("georefPoints", &["points", "json", "jsonld", "csv", "txt"]),
             ("shapefile", &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"]),
             ("qgisProject", &["qgs", "qgz"]),
             ("ramp", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"]),

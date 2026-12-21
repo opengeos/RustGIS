@@ -1,0 +1,806 @@
+//! Control point files (#5207): the text of QGIS's `.points`, an IIIF Georeference Annotation and a plain CSV/TXT,
+//! read into points and written from them. Pure text in, text out: the program picks the file, so the browser and
+//! the command line reach it as well.
+//!
+//! The `.points` layout is the one QGIS 4.4 wrote in three files (degrees, a projected system, a point switched
+//! off): `#CRS: ` and the target system as WKT, a header `mapX,mapY,sourceX,sourceY,enable,dX,dY,residual`, then a
+//! row each, `sourceY` being the row with its sign changed. The IIIF layout is the Georeferencing extension 1.0.
+
+use serde_json::{Value, json};
+
+use crate::loss::{LossCode, Note};
+use crate::raster::Crs;
+
+/// The most points a file gives or takes: what a fit takes.
+pub const MAX_POINTS: usize = 1000;
+
+/// The largest text read: a file of a thousand points is a few hundred kilobytes.
+pub const MAX_BYTES: usize = 8 << 20;
+
+const IIIF_GEOREF_CONTEXT: &str = "http://iiif.io/api/extension/georef/1/context.json";
+const IIIF_PRESENTATION_CONTEXT: &str = "http://iiif.io/api/presentation/3/context.json";
+const POINTS_HEADER: &str = "mapX,mapY,sourceX,sourceY,enable,dX,dY,residual";
+
+/// A file format.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    /// QGIS's `.points`.
+    Points,
+    /// An IIIF Georeference Annotation (JSON).
+    Iiif,
+    /// Plain CSV or TXT, with a header or four numbers a line.
+    Csv,
+}
+
+impl Format {
+    pub fn id(self) -> &'static str {
+        match self {
+            Format::Points => "points",
+            Format::Iiif => "iiif",
+            Format::Csv => "csv",
+        }
+    }
+
+    pub fn parse(text: &str) -> Option<Format> {
+        match text.trim().to_ascii_lowercase().as_str() {
+            "points" => Some(Format::Points),
+            "iiif" => Some(Format::Iiif),
+            "csv" => Some(Format::Csv),
+            _ => None,
+        }
+    }
+}
+
+/// A control point: a place in the image (column, row down) and where it belongs (x, y in the file's system),
+/// switched on or off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Point {
+    pub col: f64,
+    pub row: f64,
+    pub x: f64,
+    pub y: f64,
+    pub on: bool,
+}
+
+/// What a file gave.
+#[derive(Clone, Debug)]
+pub struct Loaded {
+    pub format: Format,
+    pub points: Vec<Point>,
+    /// The system of `x` and `y`, when the file says one (an IIIF annotation always does: WGS 84).
+    pub crs: Option<Crs>,
+    /// The transformation the file names, as `raster.gcpFit` calls it.
+    pub transformation: Option<String>,
+    /// The size in pixels of the image an IIIF annotation was made for, when it says.
+    pub target_size: Option<(u64, u64)>,
+    /// What was left out or changed on the way, one note each (a row skipped is a loss).
+    pub notes: Vec<Note>,
+}
+
+/// What a file is written from.
+#[derive(Clone, Debug)]
+pub struct Out<'a> {
+    pub points: &'a [Point],
+    /// Each point's offset in pixels from its fit, (columns, rows down), where a fit was made for these points.
+    pub residuals: &'a [Option<(f64, f64)>],
+    pub crs: Crs,
+    /// The transformation chosen, as `raster.gcpFit` calls it.
+    pub transformation: Option<&'a str>,
+    /// The image an IIIF annotation targets: its address and size.
+    pub target: Option<Target<'a>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Target<'a> {
+    pub id: &'a str,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The format a text is, by what it holds.
+pub fn detect(text: &str) -> Format {
+    let t = text.trim_start_matches('\u{feff}').trim_start();
+    if t.starts_with('{') || t.starts_with('[') {
+        return Format::Iiif;
+    }
+    // QGIS's header names the fit's offsets; a CSV that only lists mapX first isn't taken for it.
+    let header = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_ascii_lowercase);
+    if header.is_some_and(|h| h.starts_with("mapx") && h.contains("residual")) {
+        return Format::Points;
+    }
+    Format::Csv
+}
+
+/// Reads `text` as `format`, or as what it looks like. Refuses what is empty, too large, over the 1000 points a fit
+/// takes, or holds no point; says what it skipped.
+pub fn read(text: &str, format: Option<Format>) -> Result<Loaded, String> {
+    if text.len() > MAX_BYTES {
+        return Err(format!("the file is larger than {} MB", MAX_BYTES >> 20));
+    }
+    if text.contains('\0') {
+        return Err("the file isn't text".into());
+    }
+    if text.trim().is_empty() {
+        return Err("the file is empty".into());
+    }
+    let format = format.unwrap_or_else(|| detect(text));
+    let loaded = match format {
+        Format::Iiif => read_iiif(text)?,
+        Format::Points | Format::Csv => read_table(text, format)?,
+    };
+    if loaded.points.is_empty() {
+        return Err("the file holds no control point".into());
+    }
+    Ok(loaded)
+}
+
+fn too_many() -> String {
+    format!("the file holds more than {MAX_POINTS} points: a fit takes at most {MAX_POINTS}")
+}
+
+/// A cell as an error says it: cut, so a file of one huge cell doesn't put it whole in every message.
+fn shown(cell: &str) -> String {
+    let cut: String = cell.chars().take(32).collect();
+    if cut.len() < cell.len() { format!("{cut}…") } else { cut }
+}
+
+fn number(cell: &str) -> Option<f64> {
+    cell.trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn flag(cell: &str) -> Option<bool> {
+    match cell.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
+/// The system a `#CRS:` line or a CSV comment gives: an EPSG code, `EPSG:n`, or WKT.
+fn crs_of(text: &str) -> Result<Crs, String> {
+    let t = text.trim();
+    if t.is_empty() {
+        return Err("the system is empty".into());
+    }
+    Crs::parse(t)
+}
+
+/// What a column is, by its name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Column {
+    Col,
+    Row,
+    X,
+    Y,
+    On,
+    Other,
+}
+
+fn column_of(name: &str) -> Column {
+    match name.trim().to_ascii_lowercase().replace([' ', '_', '-'], "").as_str() {
+        "sourcex" | "pixelx" | "col" | "column" => Column::Col,
+        "sourcey" | "pixely" | "row" => Column::Row,
+        "mapx" | "x" | "east" | "easting" | "lon" | "lng" | "longitude" => Column::X,
+        "mapy" | "y" | "north" | "northing" | "lat" | "latitude" => Column::Y,
+        "enable" | "enabled" | "use" | "on" => Column::On,
+        _ => Column::Other,
+    }
+}
+
+fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
+    match separator {
+        Some(c) => line.split(c).map(str::trim).collect(),
+        None => line.split_whitespace().collect(),
+    }
+}
+
+/// The separator of a table's lines: tab, semicolon, comma, else whitespace.
+fn separator_of(line: &str) -> Option<char> {
+    ['\t', ';', ','].into_iter().find(|c| line.contains(*c))
+}
+
+fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
+    let mut crs = None;
+    let mut notes = Vec::new();
+    // Only the first few skipped rows are kept to be named: a file of nothing but bad rows costs a count, not a list.
+    let (mut skipped, mut first): (usize, Vec<(usize, String)>) = (0, Vec::new());
+    let mut extra_cells = 0usize;
+    let mut columns: Option<Vec<Column>> = None;
+    let mut separator = None;
+    let mut points = Vec::new();
+    let mut positive_source_y = false;
+    for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
+        let line = raw.trim();
+        let n = i + 1;
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#CRS:") {
+            // An empty line says no system: the points are then read in the table's, as with no line at all.
+            if !rest.trim().is_empty() {
+                crs = Some(crs_of(rest).map_err(|e| format!("line {n}: the system of the file can't be read: {e}"))?);
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+        if columns.is_none() {
+            separator = separator_of(line);
+            let cells = split_cells(line, separator);
+            if cells.first().is_some_and(|c| number(c).is_none()) {
+                // A header: columns by name. A `.points` header must name the four that matter.
+                let named: Vec<Column> = cells.iter().map(|c| column_of(c)).collect();
+                // The names this reader has no use for, but a `.points` file's own offsets, which it documents as ignored.
+                let unread: Vec<String> = cells
+                    .iter()
+                    .zip(&named)
+                    .filter(|(c, k)| {
+                        **k == Column::Other && !c.trim().is_empty() && !matches!(c.to_ascii_lowercase().as_str(), "dx" | "dy" | "residual")
+                    })
+                    .map(|(c, _)| shown(c))
+                    .collect();
+                if !unread.is_empty() {
+                    notes.push(Note::loss(LossCode::DroppedValue, format!("the column(s) {} aren't read", unread.join(", "))));
+                }
+                for needed in [Column::Col, Column::Row, Column::X, Column::Y] {
+                    if !named.contains(&needed) {
+                        return Err(format!("line {n}: the header doesn't name the column, row, x and y of a point"));
+                    }
+                    if named.iter().filter(|c| **c == needed).count() > 1 {
+                        return Err(format!("line {n}: the header names a column, row, x or y twice"));
+                    }
+                }
+                columns = Some(named);
+                continue;
+            }
+            if format == Format::Points {
+                return Err(format!("line {n}: a QGIS points file has the header {POINTS_HEADER} before its rows"));
+            }
+            // Four numbers a line, in the order of the header this file would have: column, row, x, y.
+            columns = Some(vec![Column::Col, Column::Row, Column::X, Column::Y, Column::On]);
+        }
+        let columns = columns.as_deref().unwrap_or(&[]);
+        let cells = split_cells(line, separator);
+        if cells.len() > columns.len() {
+            extra_cells += 1;
+        }
+        match row_of(columns, &cells, format == Format::Points) {
+            Ok((point, positive)) => {
+                if points.len() >= MAX_POINTS {
+                    return Err(too_many());
+                }
+                positive_source_y |= positive;
+                points.push(point);
+            }
+            Err(why) => {
+                skipped += 1;
+                if first.len() < 5 {
+                    first.push((n, why));
+                }
+            }
+        }
+    }
+    if positive_source_y {
+        notes.push(Note::plain("sourceY above 0 was read as a row above the image: QGIS writes it with the sign changed (below 0)"));
+    }
+    if skipped > 0 {
+        let named: Vec<String> = first.iter().map(|(n, why)| format!("line {n}: {why}")).collect();
+        let more = if skipped > first.len() { format!(", and {} more", skipped - first.len()) } else { String::new() };
+        notes.push(Note::loss(LossCode::DroppedFeature, format!("{skipped} row(s) skipped: {}{more}", named.join("; "))));
+    }
+    if extra_cells > 0 {
+        notes.push(Note::loss(
+            LossCode::DroppedValue,
+            format!("{extra_cells} row(s) have more cells than the header names: the extra cells were left out"),
+        ));
+    }
+    if let (true, Some((n, why))) = (points.is_empty(), first.first()) {
+        return Err(format!("no row could be read ({skipped} skipped; line {n}: {why})"));
+    }
+    Ok(Loaded { format, points, crs, transformation: None, target_size: None, notes })
+}
+
+/// One point from a row, and whether its `sourceY` was above 0 (in a `.points` file, where it is a row's sign changed).
+fn row_of(columns: &[Column], cells: &[&str], qgis: bool) -> Result<(Point, bool), String> {
+    let (mut col, mut row, mut x, mut y, mut on) = (None, None, None, None, true);
+    for (kind, cell) in columns.iter().zip(cells) {
+        match kind {
+            Column::Col => col = Some(number(cell).ok_or_else(|| format!("sourceX '{}' isn't a number", shown(cell)))?),
+            Column::Row => row = Some(number(cell).ok_or_else(|| format!("sourceY '{}' isn't a number", shown(cell)))?),
+            Column::X => x = Some(number(cell).ok_or_else(|| format!("mapX '{}' isn't a number", shown(cell)))?),
+            Column::Y => y = Some(number(cell).ok_or_else(|| format!("mapY '{}' isn't a number", shown(cell)))?),
+            // A blank switch (a spreadsheet's trailing comma) is the default, on, as `raster.gcpFit` takes a missing one.
+            Column::On if cell.trim().is_empty() => on = true,
+            Column::On => on = flag(cell).ok_or_else(|| format!("enable '{}' isn't 1 or 0", shown(cell)))?,
+            Column::Other => {}
+        }
+    }
+    let (Some(col), Some(row), Some(x), Some(y)) = (col, row, x, y) else {
+        return Err(format!("{} cells, fewer than the columns the point needs", cells.len()));
+    };
+    let positive = qgis && row > 0.0;
+    let row = if qgis { -row } else { row };
+    Ok((Point { col, row, x, y, on }, positive))
+}
+
+fn read_iiif(text: &str) -> Result<Loaded, String> {
+    let v: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| format!("the file isn't JSON: {e}"))?;
+    if v.is_array() {
+        return Err("the file holds a list: give one Georeference Annotation per file".into());
+    }
+    let mentions = |value: &Value, wanted: &str| match value {
+        Value::String(s) => s == wanted,
+        Value::Array(items) => items.iter().any(|i| i.as_str() == Some(wanted)),
+        _ => false,
+    };
+    if !mentions(&v["@context"], IIIF_GEOREF_CONTEXT) {
+        return Err(format!("not a Georeference Annotation: its @context doesn't name {IIIF_GEOREF_CONTEXT}"));
+    }
+    if !mentions(&v["motivation"], "georeferencing") {
+        return Err("not a Georeference Annotation: its motivation isn't georeferencing".into());
+    }
+    let body = &v["body"];
+    if body["type"].as_str() != Some("FeatureCollection") {
+        return Err("the annotation's body isn't a FeatureCollection".into());
+    }
+    let features = body["features"].as_array().ok_or("the annotation's body has no features")?;
+    let mut notes = Vec::new();
+    let mut points = Vec::with_capacity(features.len().min(MAX_POINTS + 1));
+    if features.len() > MAX_POINTS {
+        return Err(too_many());
+    }
+    let (mut skipped, mut first): (usize, Vec<String>) = (0, Vec::new());
+    for (i, f) in features.iter().enumerate() {
+        match feature_point(f) {
+            Ok(p) => points.push(p),
+            Err(why) => {
+                skipped += 1;
+                if first.len() < 5 {
+                    first.push(format!("feature {}: {why}", i + 1));
+                }
+            }
+        }
+    }
+    if skipped > 0 {
+        let more = if skipped > first.len() { format!(", and {} more", skipped - first.len()) } else { String::new() };
+        notes.push(Note::loss(LossCode::DroppedFeature, format!("{skipped} feature(s) skipped: {}{more}", first.join("; "))));
+    }
+    if let (true, Some(why)) = (points.is_empty(), first.first()) {
+        return Err(format!("no point could be read ({why})"));
+    }
+    if points.len() < 3 {
+        notes.push(Note::plain(format!("the annotation has {} point(s): the extension asks for at least three", points.len())));
+    }
+    let transformation = match body.get("transformation") {
+        None | Some(Value::Null) => None,
+        Some(t) => match (t["type"].as_str(), t["options"]["order"].as_u64()) {
+            (Some("polynomial"), Some(1)) => Some("affine".to_string()),
+            (Some("polynomial"), Some(2)) => Some("polynomial2".to_string()),
+            (Some("polynomial"), Some(3)) => Some("polynomial3".to_string()),
+            (Some("thinPlateSpline"), _) => Some("spline".to_string()),
+            _ => {
+                notes.push(Note::loss(
+                    LossCode::DroppedValue,
+                    format!("the transformation {} isn't one this program has: it was left out", t["type"]),
+                ));
+                None
+            }
+        },
+    };
+    if v["target"]["selector"].is_object() || v["target"]["source"].is_object() {
+        notes.push(Note::loss(LossCode::DroppedValue, "the annotation's resource mask (its selector) isn't used"));
+    }
+    // The image the annotation was made for: a Canvas target has its size, a SpecificResource's source may.
+    let size = |t: &Value| t["width"].as_u64().zip(t["height"].as_u64()).filter(|(w, h)| *w > 0 && *h > 0);
+    let target_size = size(&v["target"]).or_else(|| size(&v["target"]["source"]));
+    Ok(Loaded { format: Format::Iiif, points, crs: Some(Crs::LonLat), transformation, target_size, notes })
+}
+
+fn feature_point(f: &Value) -> Result<Point, String> {
+    if f["geometry"]["type"].as_str() != Some("Point") {
+        return Err("not a Point".into());
+    }
+    let at = f["geometry"]["coordinates"].as_array().filter(|a| a.len() >= 2).ok_or("coordinates aren't [lon, lat]")?;
+    let (lon, lat) = (at[0].as_f64().filter(|v| v.is_finite()), at[1].as_f64().filter(|v| v.is_finite()));
+    let (Some(lon), Some(lat)) = (lon, lat) else { return Err("coordinates aren't numbers".into()) };
+    if !(-180.0..=180.0).contains(&lon) || !(-90.0..=90.0).contains(&lat) {
+        return Err(format!("({lon}, {lat}) isn't a longitude and latitude"));
+    }
+    let px = f["properties"]["resourceCoords"].as_array().filter(|a| a.len() == 2).ok_or("resourceCoords isn't [x, y]")?;
+    let (col, row) = (px[0].as_f64().filter(|v| v.is_finite()), px[1].as_f64().filter(|v| v.is_finite()));
+    let (Some(col), Some(row)) = (col, row) else { return Err("resourceCoords aren't numbers".into()) };
+    Ok(Point { col, row, x: lon, y: lat, on: true })
+}
+
+/// Writes the points. `.points` and CSV need the system written; IIIF needs it to reach longitude and latitude.
+pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
+    if out.points.is_empty() {
+        return Err("there are no control points to save".into());
+    }
+    if out.points.len() > MAX_POINTS {
+        return Err(format!("{} points: a file takes at most {MAX_POINTS}", out.points.len()));
+    }
+    for (i, p) in out.points.iter().enumerate() {
+        if ![p.col, p.row, p.x, p.y].iter().all(|v| v.is_finite()) {
+            return Err(format!("point {}: a number isn't finite", i + 1));
+        }
+    }
+    match format {
+        Format::Points => {
+            let wkt = crate::raster::wkt::to_wkt(out.crs)
+                .ok_or_else(|| format!("{} can't be written as WKT, which a points file holds", out.crs.label()))?;
+            let mut s = format!("#CRS: {wkt}\n{POINTS_HEADER}\n");
+            for (i, p) in out.points.iter().enumerate() {
+                let (dx, dy) = out.residuals.get(i).copied().flatten().unwrap_or((0.0, 0.0));
+                s.push_str(&format!("{},{},{},{},{},{},{},{}\n", p.x, p.y, p.col, -p.row, u8::from(p.on), dx, dy, dx.hypot(dy)));
+            }
+            Ok((s, transformation_note(".points file", out.transformation)))
+        }
+        Format::Csv => {
+            let mut s = format!("#CRS: {}\nsourceX,sourceY,mapX,mapY,enable\n", out.crs.code());
+            for p in out.points {
+                s.push_str(&format!("{},{},{},{},{}\n", p.col, p.row, p.x, p.y, u8::from(p.on)));
+            }
+            Ok((s, transformation_note("CSV file", out.transformation)))
+        }
+        Format::Iiif => write_iiif(out),
+    }
+}
+
+/// What a format that holds no transformation says of the one chosen: the points are written, it is not.
+fn transformation_note(format: &str, transformation: Option<&str>) -> Vec<Note> {
+    match transformation {
+        Some(t) if !t.is_empty() => {
+            vec![Note::loss(LossCode::DroppedValue, format!("a {format} doesn't hold the transformation: {t} isn't written"))]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn write_iiif(out: &Out) -> Result<(String, Vec<Note>), String> {
+    let target = out.target.ok_or("an IIIF annotation targets an image: this layer has no file to name")?;
+    if out.crs == Crs::Engineering {
+        return Err("a local engineering system has no longitude and latitude, which an IIIF annotation holds".into());
+    }
+    let to_lonlat = out.crs.transformer().map_err(|e| format!("{} can't be taken to longitude and latitude: {e}", out.crs.label()))?;
+    let mut features = Vec::with_capacity(out.points.len());
+    for (i, p) in out.points.iter().enumerate() {
+        let at = if out.crs == Crs::LonLat {
+            Some(rustgis_geom::Coord::new(p.x, p.y))
+        } else {
+            to_lonlat.to_lonlat(rustgis_geom::Coord::new(p.x, p.y))
+        };
+        let at = at
+            .filter(|c| c.x.is_finite() && c.y.is_finite() && (-180.0..=180.0).contains(&c.x) && (-90.0..=90.0).contains(&c.y))
+            .ok_or_else(|| format!("point {} has no longitude and latitude in {}", i + 1, out.crs.label()))?;
+        features.push(json!({
+            "type": "Feature",
+            "properties": {"resourceCoords": [p.col, p.row]},
+            "geometry": {"type": "Point", "coordinates": [at.x, at.y]},
+        }));
+    }
+    let mut notes = Vec::new();
+    let off = out.points.iter().filter(|p| !p.on).count();
+    if off > 0 {
+        notes.push(Note::loss(
+            LossCode::DroppedValue,
+            format!("{off} point(s) switched off are written as the others: an IIIF annotation has no switch for a point"),
+        ));
+    }
+    let mut body = json!({"type": "FeatureCollection", "features": features});
+    match out.transformation {
+        Some("affine") => body["transformation"] = json!({"type": "polynomial", "options": {"order": 1}}),
+        Some("polynomial2") => body["transformation"] = json!({"type": "polynomial", "options": {"order": 2}}),
+        Some("polynomial3") => body["transformation"] = json!({"type": "polynomial", "options": {"order": 3}}),
+        Some("spline") => body["transformation"] = json!({"type": "thinPlateSpline"}),
+        Some(other) if !other.is_empty() => {
+            notes.push(Note::loss(LossCode::DroppedValue, format!("IIIF has no transformation called {other}: the annotation names none")));
+        }
+        _ => {}
+    }
+    let annotation = json!({
+        "@context": [IIIF_GEOREF_CONTEXT, IIIF_PRESENTATION_CONTEXT],
+        "type": "Annotation",
+        "motivation": "georeferencing",
+        "target": {"type": "Canvas", "id": target.id, "width": target.width, "height": target.height},
+        "body": body,
+    });
+    let text = serde_json::to_string_pretty(&annotation).map_err(|e| e.to_string())?;
+    Ok((text + "\n", notes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DEGREES: &str = include_str!("../tests/fixtures/gcp/qgis-degrees.points");
+    const ONE_OFF: &str = include_str!("../tests/fixtures/gcp/qgis-degrees-one-off.points");
+    const PROJECTED: &str = include_str!("../tests/fixtures/gcp/qgis-projected-9377.points");
+
+    fn pt(col: f64, row: f64, x: f64, y: f64, on: bool) -> Point {
+        Point { col, row, x, y, on }
+    }
+
+    fn sample() -> Vec<Point> {
+        vec![
+            pt(10.0, 20.0, -74.0, 4.5, true),
+            pt(300.5, 40.25, -73.0, 4.4, true),
+            pt(50.0, 400.0, -74.1, 3.9, false),
+            pt(320.0, 410.0, -72.9, 3.8, true),
+        ]
+    }
+
+    fn out<'a>(points: &'a [Point], crs: Crs, target: Option<Target<'a>>) -> Out<'a> {
+        Out { points, residuals: &[], crs, transformation: Some("affine"), target }
+    }
+
+    #[test]
+    fn reads_qgis_files_with_row_sign_flipped_and_switch() {
+        let l = read(DEGREES, None).unwrap();
+        assert_eq!(l.format, Format::Points);
+        assert_eq!(l.points.len(), 3);
+        assert!(l.points.iter().all(|p| p.on && p.row > 0.0));
+        assert_eq!(l.crs, Some(Crs::LonLat));
+        assert!(l.notes.is_empty());
+        assert!((l.points[0].x - -74.082_224_909_310_75).abs() < 1e-9, "mapX is x");
+        assert!((l.points[0].row - 78.947_368_421_052_63).abs() < 1e-9, "sourceY is the row, sign changed");
+
+        let off = read(ONE_OFF, None).unwrap();
+        assert_eq!((off.points.len(), off.points.iter().filter(|p| !p.on).count()), (5, 1));
+
+        let projected = read(PROJECTED, None).unwrap();
+        assert_eq!(projected.points.len(), 5);
+        assert_eq!(projected.crs.map(Crs::epsg), Some(9377));
+    }
+
+    #[test]
+    fn points_roundtrip_keeps_everything() {
+        let pts = sample();
+        let (text, notes) = write(Format::Points, &out(&pts, Crs::LonLat, None)).unwrap();
+        // The format holds no transformation: the one chosen is the one thing said.
+        assert!(notes.len() == 1 && notes[0].loss.is_some() && notes[0].text.contains("doesn't hold the transformation"), "{notes:?}");
+        assert!(write(Format::Points, &Out { transformation: None, ..out(&pts, Crs::LonLat, None) }).unwrap().1.is_empty());
+        let back = read(&text, None).unwrap();
+        assert_eq!(back.format, Format::Points);
+        assert_eq!(back.points, pts);
+        assert_eq!(back.crs, Some(Crs::LonLat));
+    }
+
+    #[test]
+    fn points_writes_residuals_and_zero_without_a_fit() {
+        let pts = sample();
+        let res = [Some((3.0, 4.0)), None, None, None];
+        let o = Out { residuals: &res, ..out(&pts, Crs::LonLat, None) };
+        let (text, _) = write(Format::Points, &o).unwrap();
+        let rows: Vec<&str> = text.lines().skip(2).collect();
+        assert!(rows[0].ends_with(",3,4,5"), "{}", rows[0]);
+        assert!(rows[1].ends_with(",0,0,0"), "{}", rows[1]);
+    }
+
+    #[test]
+    fn csv_roundtrip_and_headerless_forms() {
+        let pts = sample();
+        let (text, _) = write(Format::Csv, &out(&pts, Crs::Epsg(32618), None)).unwrap();
+        let back = read(&text, None).unwrap();
+        assert_eq!(back.points, pts);
+        assert_eq!(back.crs, Some(Crs::Epsg(32618)));
+        for sep in [",", ";", "\t", " "] {
+            let t = format!("# comment\n1{sep}2{sep}3{sep}4\n5{sep}6{sep}7{sep}8\n");
+            let l = read(&t, None).unwrap();
+            assert_eq!(l.points, vec![pt(1.0, 2.0, 3.0, 4.0, true), pt(5.0, 6.0, 7.0, 8.0, true)], "separator {sep:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_rows_are_counted_and_named() {
+        let l = read("sourceX,sourceY,mapX,mapY\n1,2,3,4\nx,2,3,4\n5,6\n7,8,9,10\n", None).unwrap();
+        assert_eq!(l.points.len(), 2);
+        let note = l.notes.iter().find(|n| n.loss.is_some()).expect("a loss note");
+        assert!(note.text.contains("2 row(s) skipped") && note.text.contains("line 3") && note.text.contains("line 4"), "{}", note.text);
+        assert!(read("sourceX,sourceY,mapX,mapY\n1,2,3,4\n", None).unwrap().notes.is_empty());
+    }
+
+    #[test]
+    fn positive_source_y_in_points_is_said() {
+        let t = "#CRS: EPSG:4326\nmapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n1,2,3,4,1,0,0,0\n";
+        let l = read(t, None).unwrap();
+        assert_eq!(l.points[0].row, -4.0);
+        assert!(l.notes.iter().any(|n| n.text.contains("sourceY above 0")));
+    }
+
+    #[test]
+    fn hostile_text_is_refused_not_a_panic() {
+        let big = "1,2,3,4\n".repeat(MAX_POINTS + 1);
+        let huge = " ".repeat(MAX_BYTES + 1);
+        let junk = [
+            "",
+            "   \n",
+            "\0",
+            "{",
+            "[]",
+            "{}",
+            "#CRS:",
+            "#CRS: nonsense\n1,2,3,4",
+            "#CRS: EPSG:4326\nmapX,mapY\n1,2",
+            "a,b,c,d\n1,2,3,4",
+            "1,2,3,nan\n",
+            "1,2,3,inf\n",
+            "1e999,2,3,4\n",
+            "\u{feff}",
+            "#only a comment",
+            &big,
+            &huge,
+            r#"{"@context":"x","motivation":"georeferencing"}"#,
+            r#"{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"motivation":"georeferencing","body":{"type":"FeatureCollection","features":[null,1,{}]}}"#,
+        ];
+        for text in junk {
+            for format in [None, Some(Format::Points), Some(Format::Iiif), Some(Format::Csv)] {
+                assert!(read(text, format).is_err(), "{:?} as {format:?}", &text[..text.len().min(30)]);
+            }
+        }
+    }
+
+    #[test]
+    fn write_refuses_what_it_cannot_hold() {
+        assert!(write(Format::Csv, &out(&[], Crs::LonLat, None)).is_err());
+        let many = vec![pt(0.0, 0.0, 0.0, 0.0, true); MAX_POINTS + 1];
+        assert!(write(Format::Points, &out(&many, Crs::LonLat, None)).is_err());
+        let nan = [pt(f64::NAN, 0.0, 0.0, 0.0, true)];
+        assert!(write(Format::Csv, &out(&nan, Crs::LonLat, None)).is_err());
+        let ok = sample();
+        assert!(write(Format::Iiif, &out(&ok, Crs::LonLat, None)).is_err(), "no target, no annotation");
+    }
+
+    #[test]
+    fn iiif_roundtrip_names_target_transformation_and_the_switch_loss() {
+        let pts = sample();
+        let target = Target { id: "file:map.tif", width: 640, height: 480 };
+        let (text, notes) = write(Format::Iiif, &out(&pts, Crs::LonLat, Some(target))).unwrap();
+        assert!(notes.iter().any(|n| n.loss.is_some() && n.text.contains("switched off")), "a switched-off point is a loss");
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["target"]["id"], "file:map.tif");
+        assert_eq!(v["target"]["width"], 640);
+        assert_eq!(v["body"]["transformation"]["options"]["order"], 1);
+        let back = read(&text, None).unwrap();
+        assert_eq!(back.format, Format::Iiif);
+        assert_eq!(back.transformation.as_deref(), Some("affine"));
+        assert_eq!(back.crs, Some(Crs::LonLat));
+        assert_eq!(back.points.len(), 4);
+        assert!(back.points.iter().all(|p| p.on), "IIIF has no switch");
+        assert_eq!((back.points[1].col, back.points[1].row, back.points[1].x, back.points[1].y), (300.5, 40.25, -73.0, 4.4));
+
+        let on: Vec<Point> = pts.iter().map(|p| Point { on: true, ..*p }).collect();
+        assert!(write(Format::Iiif, &out(&on, Crs::LonLat, Some(target))).unwrap().1.is_empty(), "clean input, no notice");
+    }
+
+    #[test]
+    fn iiif_projected_points_go_to_lonlat() {
+        // Web Mercator metres near (0, 0) degrees.
+        let pts = [pt(0.0, 0.0, 111_319.490_793, 110_579.0, true), pt(1.0, 1.0, 0.0, 0.0, true), pt(2.0, 0.0, 222_638.98, 0.0, true)];
+        let target = Target { id: "file:a.tif", width: 10, height: 10 };
+        let (text, _) = write(Format::Iiif, &out(&pts, Crs::WebMercator, Some(target))).unwrap();
+        let back = read(&text, None).unwrap();
+        assert!((back.points[0].x - 1.0).abs() < 1e-4 && (back.points[0].y - 0.993).abs() < 1e-2);
+        assert!(back.points[1].x.abs() < 1e-9);
+    }
+
+    #[test]
+    fn iiif_odd_transformation_and_mask_are_said() {
+        let t = r#"{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"type":"Annotation","motivation":"georeferencing",
+          "target":{"type":"SpecificResource","source":{"id":"x"},"selector":{"type":"SvgSelector"}},
+          "body":{"type":"FeatureCollection","transformation":{"type":"helmert"},"features":[
+            {"type":"Feature","properties":{"resourceCoords":[1,2]},"geometry":{"type":"Point","coordinates":[10,20]}},
+            {"type":"Feature","properties":{"resourceCoords":[3,4]},"geometry":{"type":"Point","coordinates":[999,20]}}]}}"#;
+        let l = read(t, None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        assert_eq!(l.transformation, None);
+        let said = |s: &str| l.notes.iter().any(|n| n.text.contains(s));
+        assert!(said("1 feature(s) skipped") && said("helmert") && said("resource mask") && said("at least three"));
+    }
+
+    #[test]
+    fn bad_rows_and_too_many_points_cost_a_count_not_a_list() {
+        // Only the first rows are named, the rest counted.
+        let text = format!("sourceX,sourceY,mapX,mapY\n1,2,3,4\n{}", "x,2,3,4\n".repeat(50));
+        let l = read(&text, None).unwrap();
+        let note = l.notes.iter().find(|n| n.loss.is_some()).unwrap();
+        assert!(note.text.starts_with("50 row(s) skipped") && note.text.contains("and 45 more"), "{}", note.text);
+        // A file past the limit is refused as the limit is reached, whatever follows.
+        let big = "1,2,3,4\n".repeat(MAX_POINTS) + "1,2,3,4\nnot a row\n";
+        assert!(read(&big, None).unwrap_err().contains("more than 1000 points"));
+        let at_limit = "1,2,3,4\n".repeat(MAX_POINTS);
+        assert_eq!(read(&at_limit, None).unwrap().points.len(), MAX_POINTS);
+        let feature = r#"{"type":"Feature","properties":{"resourceCoords":[1,2]},"geometry":{"type":"Point","coordinates":[10,20]}}"#;
+        let many = vec![feature; MAX_POINTS + 1].join(",");
+        let iiif = format!(
+            r#"{{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"motivation":"georeferencing","body":{{"type":"FeatureCollection","features":[{many}]}}}}"#
+        );
+        assert!(read(&iiif, None).unwrap_err().contains("more than 1000 points"));
+    }
+
+    #[test]
+    fn what_a_review_found_in_the_readers_and_the_writer() {
+        // A QGIS header is a `.points` file with or without its `#CRS:` line, past comments; a CSV that lists mapX first is not.
+        let rows = "-74.0,4.5,10,-20,1,0,0,0\n-73.0,4.4,300,-40,1,0,0,0\n";
+        for text in [
+            format!("mapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n{rows}"),
+            format!("# made by hand\n#CRS: EPSG:4326\nmapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n{rows}"),
+        ] {
+            let l = read(&text, None).unwrap();
+            assert_eq!((l.format, l.points[0].row), (Format::Points, 20.0), "{text}");
+        }
+        assert_eq!(detect("mapX,mapY,sourceX,sourceY\n1,2,3,4\n"), Format::Csv);
+        // `#CRS:` with nothing after it says no system.
+        let l = read("#CRS: \nmapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n1,2,3,-4,1,0,0,0\n", None).unwrap();
+        assert_eq!((l.crs, l.points.len()), (None, 1));
+        // The cells past the header's are left out, and said.
+        let l = read("sourceX,sourceY,mapX,mapY\n5,6,7,8,9,10\n1,2,3,4\n", None).unwrap();
+        assert_eq!(l.points.len(), 2);
+        assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("1 row(s) have more cells than the header names")));
+        assert!(read("sourceX,sourceY,mapX,mapY\n1,2,3,4\n", None).unwrap().notes.is_empty());
+        // An IIIF annotation says the size of the image it was made for.
+        let feature = r#"{"type":"Feature","properties":{"resourceCoords":[1,2]},"geometry":{"type":"Point","coordinates":[10,20]}}"#;
+        let annotation = |target: &str| {
+            format!(
+                r#"{{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"motivation":"georeferencing","target":{target},"body":{{"type":"FeatureCollection","features":[{feature}]}}}}"#
+            )
+        };
+        assert_eq!(
+            read(&annotation(r#"{"type":"Canvas","id":"x","width":640,"height":480}"#), None).unwrap().target_size,
+            Some((640, 480))
+        );
+        assert_eq!(
+            read(&annotation(r#"{"type":"SpecificResource","source":{"id":"x","width":10,"height":20}}"#), None).unwrap().target_size,
+            Some((10, 20))
+        );
+        assert_eq!(read(&annotation(r#"{"type":"Canvas","id":"x"}"#), None).unwrap().target_size, None);
+        // A local engineering system has no longitude and latitude to write.
+        let pts = [pt(0.0, 0.0, 100.0, 200.0, true)];
+        let target = Target { id: "file:a.tif", width: 10, height: 10 };
+        assert!(write(Format::Iiif, &out(&pts, Crs::Engineering, Some(target))).unwrap_err().contains("engineering"));
+    }
+
+    #[test]
+    fn a_huge_cell_is_not_echoed_whole() {
+        let cell = "x".repeat(1 << 20);
+        let text = format!("sourceX,sourceY,mapX,mapY\n1,2,3,4\n{cell},2,3,4\n");
+        let l = read(&text, None).unwrap();
+        let note = l.notes.iter().find(|n| n.loss.is_some()).unwrap();
+        assert!(note.text.len() < 400 && note.text.contains('…'), "{}", note.text.len());
+    }
+
+    #[test]
+    fn columns_the_reader_has_no_use_for_are_named() {
+        let l = read("sourceX,sourceY,mapX,mapY,name,note\n1,2,3,4,a,b\n", None).unwrap();
+        let note = l.notes.iter().find(|n| n.loss.is_some()).unwrap();
+        assert!(note.text.contains("name, note") && note.text.contains("aren't read"), "{}", note.text);
+        // A `.points` file's own offsets are documented as ignored: nothing to say.
+        let l = read(DEGREES, None).unwrap();
+        assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
+        // A blank switch, or the comma a spreadsheet leaves at the end of a line, is a point switched on; a header's trailing
+        // comma names no column.
+        let l = read("sourceX,sourceY,mapX,mapY,enable,\n1,2,3,4,,\n5,6,7,8,0,\n", None).unwrap();
+        assert_eq!(l.points.iter().map(|p| p.on).collect::<Vec<_>>(), [true, false]);
+        assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
+        assert_eq!(read("1,2,3,4,\n", None).unwrap().points.len(), 1);
+        // A header naming a needed column twice is refused: one of them would be lost.
+        assert!(read("sourceX,sourceY,mapX,mapY,x\n1,2,3,4,5\n", None).unwrap_err().contains("twice"));
+        // How many points the IIIF writer wrote as active, switched off as they were.
+        let pts = [pt(1.0, 2.0, 3.0, 4.0, false), pt(2.0, 3.0, 4.0, 5.0, false), pt(3.0, 4.0, 5.0, 6.0, true)];
+        let target = Target { id: "file:a.tif", width: 10, height: 10 };
+        let (_, notes) = write(Format::Iiif, &out(&pts, Crs::LonLat, Some(target))).unwrap();
+        assert!(notes.iter().any(|n| n.text.starts_with("2 point(s) switched off")), "{notes:?}");
+    }
+
+    #[test]
+    fn format_ids_and_detection() {
+        for f in [Format::Points, Format::Iiif, Format::Csv] {
+            assert_eq!(Format::parse(f.id()), Some(f));
+        }
+        assert_eq!(Format::parse("shp"), None);
+        assert_eq!(detect(DEGREES), Format::Points);
+        assert_eq!(detect("  {\"a\":1}"), Format::Iiif);
+        assert_eq!(detect("1,2,3,4"), Format::Csv);
+    }
+}
