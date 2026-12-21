@@ -540,24 +540,417 @@ fn read_within_detail(
             }
             return Err(ZipFailure::Member(msg));
         }
-        // Inflate no more than the entry says it holds (and the archive's budget allows).
-        let data = match method {
-            0 if csize != usize_ => return Err(ZipFailure::Member(format!("{name} is damaged (wrong size)"))),
-            0 => body.to_vec(),
-            8 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, usize_)
-                .map_err(|_| ZipFailure::Member(format!("{name} is damaged")))?,
-            m => return Err(ZipFailure::Member(format!("{name} uses an unsupported compression ({m})"))),
-        };
-        if data.len() != usize_ {
-            return Err(ZipFailure::Member(format!("{name} is damaged (wrong size)")));
-        }
+        let data = inflated(&name, method, body, usize_, crc).map_err(ZipFailure::Member)?;
         budget -= data.len();
-        if crc32(&data) as usize != crc {
-            return Err(ZipFailure::Member(format!("{name} is damaged (checksum mismatch)")));
-        }
         out.push((name, data));
     }
     Ok(out)
+}
+
+/// A member's `body` as it is stored (`method` 0) or deflated (8), inflated to no more than the
+/// `size` its directory gives and checked against its `crc`; what is wrong said by its `name`.
+fn inflated(name: &str, method: usize, body: &[u8], size: usize, crc: usize) -> Result<Vec<u8>, String> {
+    let data = match method {
+        0 if body.len() != size => return Err(format!("{name} is damaged (wrong size)")),
+        0 => body.to_vec(),
+        8 => miniz_oxide::inflate::decompress_to_vec_with_limit(body, size).map_err(|_| format!("{name} is damaged"))?,
+        m => return Err(format!("{name} uses an unsupported compression ({m})")),
+    };
+    if data.len() != size {
+        return Err(format!("{name} is damaged (wrong size)"));
+    }
+    if crc32(&data) as usize != crc {
+        return Err(format!("{name} is damaged (checksum mismatch)"));
+    }
+    Ok(data)
+}
+
+/// An archive the layers of a zip are read from, a piece at a time: its bytes, or on the desktop its
+/// file. Each reader seeks before it reads, so several may share one file.
+pub(crate) trait Source {
+    type Reader<'a>: std::io::Read + Seek
+    where
+        Self: 'a;
+    fn reader(&self) -> Self::Reader<'_>;
+}
+
+impl Source for [u8] {
+    type Reader<'a> = std::io::Cursor<&'a [u8]>;
+    fn reader(&self) -> Self::Reader<'_> {
+        std::io::Cursor::new(self)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Source for std::fs::File {
+    type Reader<'a> = &'a std::fs::File;
+    fn reader(&self) -> Self::Reader<'_> {
+        self
+    }
+}
+
+/// A member of an archive as its central directory describes it, found without inflating it
+/// ([`entries`]): [`Member`] reads it as a stream, [`inflate`] whole.
+#[derive(Clone, Debug)]
+pub(crate) struct Entry {
+    pub name: String,
+    method: usize,
+    crc: usize,
+    csize: u64,
+    /// What it inflates to, as the directory gives it.
+    pub size: u64,
+    /// Where its data starts in the archive.
+    data_at: u64,
+}
+
+/// `n` bytes of `src` from `at`; `None` past its end.
+fn read_at(src: &mut (impl std::io::Read + Seek), at: u64, n: usize) -> Option<Vec<u8>> {
+    src.seek(SeekFrom::Start(at)).ok()?;
+    let mut bytes = vec![0; n];
+    src.read_exact(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// Whether a valid ZIP64 locator sits just before the end record at `eocd` ([`zip64_end`]), read
+/// from `src`.
+fn zip64_end_in(src: &mut (impl std::io::Read + Seek), eocd: u64) -> bool {
+    let Some(locator) = eocd.checked_sub(20) else { return false };
+    let Some(l) = read_at(src, locator, 20) else { return false };
+    if u32_at(&l, 0) != Some(0x0706_4B50) || u32_at(&l, 4) != Some(0) || u32_at(&l, 16) != Some(1) {
+        return false;
+    }
+    let Some(record) = u64_at(&l, 8) else { return false };
+    let Some(r) = read_at(src, record as u64, 12) else { return false };
+    let Some(size) = u64_at(&r, 4) else { return false };
+    u32_at(&r, 0) == Some(0x0606_4B50) && size >= 44 && add(&[record, 12, size]).is_some_and(|end| end as u64 == locator)
+}
+
+/// The entries of the archive `src` whose names pass `want` (folders aren't offered), with nothing
+/// inflated: the directory [`read_matching`] reads, refused as it refuses it (not a zip or a
+/// damaged one, ZIP64, too many entries, an encrypted member), read from `src` a record at a time,
+/// so an archive on disk isn't read into memory. `want` sees each name in the directory's order.
+pub(crate) fn entries(src: &mut (impl std::io::Read + Seek), mut want: impl FnMut(&str) -> bool) -> Result<Vec<Entry>, String> {
+    use std::io::Read;
+    let bad = || "not a zip archive (or a damaged one)".to_string();
+    let len = src.seek(SeekFrom::End(0)).map_err(|_| bad())?;
+    // The ZIP end record is in the last 64 KiB + 22 bytes.
+    let tail_at = len.saturating_sub(65_557);
+    let tail = read_at(src, tail_at, usize::try_from(len - tail_at).map_err(|_| bad())?).ok_or_else(bad)?;
+    let at = (0..tail.len().saturating_sub(21)).rev().find(|&i| u32_at(&tail, i) == Some(0x0605_4B50)).ok_or_else(bad)?;
+    // ZIP64 puts its 20-byte locator immediately before the ordinary end record.
+    // Its count may be a sentinel even when all individual entries fit plain ZIP.
+    if zip64_end_in(src, tail_at + at as u64) || u32_at(&tail, at + 12) == Some(0xFFFF_FFFF) || u32_at(&tail, at + 16) == Some(0xFFFF_FFFF)
+    {
+        return Err("the archive uses ZIP64, which can't be read yet".into());
+    }
+    let count = u16_at(&tail, at + 10).ok_or_else(bad)?;
+    if count > MAX_ENTRIES {
+        return Err(format!("the archive holds {count} entries; at most {MAX_ENTRIES} can be read"));
+    }
+    let central = u32_at(&tail, at + 16).ok_or_else(bad)? as u64;
+    // Each wanted entry with where its local header is.
+    let mut wanted = Vec::new();
+    {
+        let mut dir = std::io::BufReader::new(&mut *src);
+        dir.seek(SeekFrom::Start(central)).map_err(|_| bad())?;
+        for _ in 0..count {
+            let mut h = [0u8; 46];
+            dir.read_exact(&mut h).map_err(|_| bad())?;
+            let field = |at: usize, wide: bool| if wide { u32_at(&h, at) } else { u16_at(&h, at) }.ok_or_else(bad);
+            if field(0, true)? != 0x0201_4B50 {
+                return Err(bad());
+            }
+            let (flags, method, crc, csize, size) =
+                (field(8, false)?, field(10, false)?, field(16, true)?, field(20, true)?, field(24, true)?);
+            let (nl, xl, cl, local) = (field(28, false)?, field(30, false)?, field(32, false)?, field(42, true)?);
+            let mut raw = vec![0; nl];
+            dir.read_exact(&mut raw).map_err(|_| bad())?;
+            dir.seek_relative((xl + cl) as i64).map_err(|_| bad())?;
+            let name = String::from_utf8_lossy(&raw).into_owned();
+            if name.ends_with('/') || !want(&name) {
+                continue;
+            }
+            // Say what's wrong first: an encrypted entry or a ZIP64 one isn't damaged data.
+            if flags & 1 != 0 {
+                return Err(format!("{name} is encrypted; its contents can't be read"));
+            }
+            if csize == 0xFFFF_FFFF || size == 0xFFFF_FFFF || local == 0xFFFF_FFFF {
+                return Err("the archive uses ZIP64, which can't be read yet".into());
+            }
+            wanted.push((Entry { name, method, crc, csize: csize as u64, size: size as u64, data_at: 0 }, local as u64));
+        }
+    }
+    wanted
+        .into_iter()
+        .map(|(mut entry, local)| {
+            let header = read_at(src, local, 30).ok_or_else(bad)?;
+            let (lnl, lxl) = (u16_at(&header, 26).ok_or_else(bad)?, u16_at(&header, 28).ok_or_else(bad)?);
+            entry.data_at = local + 30 + lnl as u64 + lxl as u64;
+            if entry.data_at.checked_add(entry.csize).is_none_or(|end| end > len) {
+                return Err(bad());
+            }
+            Ok(entry)
+        })
+        .collect()
+}
+
+/// `entry` of `src` inflated whole, as [`read_matching`] inflates a member: refused before it is
+/// inflated past [`MAX_ENTRY`] or what is left of `budget` (which it then takes from), and checked
+/// as it checks one.
+pub(crate) fn inflate(src: &mut (impl std::io::Read + Seek), entry: &Entry, budget: &mut usize) -> Result<Vec<u8>, String> {
+    let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
+    check_expands(entry, size, *budget)?;
+    let csize = usize::try_from(entry.csize).map_err(|_| format!("{} is damaged", entry.name))?;
+    let body = read_at(src, entry.data_at, csize).ok_or_else(|| "not a zip archive (or a damaged one)".to_string())?;
+    let data = inflated(&entry.name, entry.method, &body, size, entry.crc)?;
+    *budget -= data.len();
+    Ok(data)
+}
+
+/// Takes what `entry` says it expands to from `budget`, refused as [`inflate`] refuses it: for a
+/// [`Member`] read as a stream, which checks once read that it expanded to just that.
+pub(crate) fn expands_within(entry: &Entry, budget: &mut usize) -> Result<(), String> {
+    let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
+    check_expands(entry, size, *budget)?;
+    *budget -= size;
+    Ok(())
+}
+
+/// Refuses a member that expands past [`MAX_ENTRY`] or what is left of `budget`.
+fn check_expands(entry: &Entry, size: usize, budget: usize) -> Result<(), String> {
+    if size > MAX_ENTRY || size > budget {
+        let (bound, what) =
+            if budget < MAX_ENTRY { (budget, "left to expand from this archive") } else { (MAX_ENTRY, "a member may expand to") };
+        return Err(format!(
+            "{} is too large: it expands to {}, past the {} {what}",
+            entry.name,
+            crate::io::size_said(entry.size, true),
+            crate::io::size_said(bound as u64, false)
+        ));
+    }
+    Ok(())
+}
+
+/// The most a [`Member`] keeps inflated at once, and takes from the archive at a time.
+const WINDOW: usize = 64 << 10;
+
+/// A member of an archive ([`entries`]) read as a stream from `src` (stored or deflated), inflated a
+/// window at a time as it is read, so it is never held whole. It seeks: within the window it holds,
+/// forward by inflating up to the place, and back before the window by starting again from the
+/// member's start. A seek takes effect only at the next read, so a reader that returns to an earlier
+/// place before each jump forward (as `shapefile`'s returns to its header after each shape) costs
+/// nothing. Its checksum is checked once it has been inflated to its end ([`Member::finish`]
+/// inflates what is left); one that doesn't match, inflates to another size than its directory says
+/// or can't be inflated is said as [`read_matching`] says it, by its name, in the read's error and in
+/// [`Member::finish`].
+pub(crate) struct Member<R> {
+    src: R,
+    entry: Entry,
+    /// Where the next read starts, as asked.
+    want: u64,
+    /// The inflated bytes from `win_at`, the last ones inflated.
+    win: Vec<u8>,
+    win_at: u64,
+    /// The compressed bytes taken from the archive since the start, and those not yet inflated.
+    taken: u64,
+    input: Vec<u8>,
+    used: usize,
+    inflater: Option<Box<miniz_oxide::inflate::stream::InflateState>>,
+    /// The checksum of what has been inflated since the start.
+    crc: u32,
+    /// The deflated stream's end has been reached.
+    ended: bool,
+    /// What is wrong with the member, once found.
+    fault: Option<String>,
+}
+
+impl<R: std::io::Read + Seek> Member<R> {
+    pub(crate) fn new(src: R, entry: Entry) -> Result<Self, String> {
+        let inflater = match entry.method {
+            0 if entry.csize != entry.size => return Err(format!("{} is damaged (wrong size)", entry.name)),
+            0 => None,
+            8 => Some(miniz_oxide::inflate::stream::InflateState::new_boxed(miniz_oxide::DataFormat::Raw)),
+            m => return Err(format!("{} uses an unsupported compression ({m})", entry.name)),
+        };
+        Ok(Member {
+            src,
+            entry,
+            want: 0,
+            win: Vec::new(),
+            win_at: 0,
+            taken: 0,
+            input: Vec::new(),
+            used: 0,
+            inflater,
+            crc: u32::MAX,
+            ended: false,
+            fault: None,
+        })
+    }
+
+    /// What it inflates to, as the archive's directory says.
+    pub(crate) fn size(&self) -> u64 {
+        self.entry.size
+    }
+
+    /// What is wrong with the member, found while it was read.
+    pub(crate) fn fault(&self) -> Option<&str> {
+        self.fault.as_deref()
+    }
+
+    /// Inflates what is left of the member, checking it is whole: its size and checksum.
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        while self.fault.is_none() && self.end() < self.entry.size {
+            if self.refill().is_err() {
+                break;
+            }
+        }
+        // An empty member is never refilled: checked here.
+        if self.fault.is_none() && self.entry.size == 0 {
+            let _ = self.check_end();
+        }
+        match &self.fault {
+            Some(fault) => Err(fault.clone()),
+            None => Ok(()),
+        }
+    }
+
+    /// The place after the last byte inflated.
+    fn end(&self) -> u64 {
+        self.win_at + self.win.len() as u64
+    }
+
+    fn failed(&mut self, what: &str) -> std::io::Error {
+        let message = self.fault.get_or_insert_with(|| format!("{} {what}", self.entry.name)).clone();
+        std::io::Error::new(std::io::ErrorKind::InvalidData, message)
+    }
+
+    /// Starts again from the member's start.
+    fn restart(&mut self) {
+        self.win.clear();
+        (self.win_at, self.taken, self.used, self.crc, self.ended) = (0, 0, 0, u32::MAX, false);
+        self.input.clear();
+        if let Some(inflater) = &mut self.inflater {
+            inflater.reset(miniz_oxide::DataFormat::Raw);
+        }
+    }
+
+    /// Replaces the window with the next bytes of the member, up to [`WINDOW`]; at its end checks
+    /// it is whole.
+    fn refill(&mut self) -> std::io::Result<()> {
+        use miniz_oxide::{MZError, MZFlush, MZStatus};
+        let start = self.end();
+        let room = usize::try_from(self.entry.size - start).unwrap_or(usize::MAX).min(WINDOW);
+        self.win.clear();
+        self.win.resize(room, 0);
+        self.win_at = start;
+        let mut filled = 0;
+        while filled < room {
+            if self.inflater.is_none() {
+                let Some(bytes) = read_at(&mut self.src, self.entry.data_at + start, room) else { return Err(self.failed("is damaged")) };
+                self.win.copy_from_slice(&bytes);
+                filled = room;
+                break;
+            }
+            self.take_input()?;
+            let Some(inflater) = self.inflater.as_mut() else { break };
+            let input = self.input.get(self.used..).unwrap_or_default();
+            let out = self.win.get_mut(filled..).unwrap_or_default();
+            let result = miniz_oxide::inflate::stream::inflate(inflater, input, out, MZFlush::None);
+            self.used += result.bytes_consumed;
+            filled += result.bytes_written;
+            let stuck =
+                result.bytes_consumed == 0 && result.bytes_written == 0 && (self.used < self.input.len() || self.taken == self.entry.csize);
+            match result.status {
+                Ok(MZStatus::StreamEnd) => {
+                    self.ended = true;
+                    if filled < room {
+                        self.win.truncate(filled);
+                        return Err(self.failed("is damaged (wrong size)"));
+                    }
+                }
+                Ok(_) | Err(MZError::Buf) if !stuck => {}
+                _ => {
+                    self.win.truncate(filled);
+                    return Err(self.failed("is damaged"));
+                }
+            }
+        }
+        self.crc = crc32_update(self.crc, self.win.get(..filled).unwrap_or_default());
+        if self.end() == self.entry.size {
+            self.check_end()?;
+        }
+        Ok(())
+    }
+
+    /// The next compressed bytes from the archive, once those taken are inflated.
+    fn take_input(&mut self) -> std::io::Result<()> {
+        if self.used == self.input.len() && self.taken < self.entry.csize {
+            let n = usize::try_from(self.entry.csize - self.taken).unwrap_or(usize::MAX).min(WINDOW);
+            let Some(bytes) = read_at(&mut self.src, self.entry.data_at + self.taken, n) else { return Err(self.failed("is damaged")) };
+            (self.input, self.used, self.taken) = (bytes, 0, self.taken + n as u64);
+        }
+        Ok(())
+    }
+
+    /// At the member's end: the deflated stream ends there too, and the checksum matches.
+    fn check_end(&mut self) -> std::io::Result<()> {
+        use miniz_oxide::{MZFlush, MZStatus};
+        while !self.ended && self.inflater.is_some() {
+            self.take_input()?;
+            let mut more = [0u8; 1];
+            let Some(inflater) = self.inflater.as_mut() else { break };
+            let result =
+                miniz_oxide::inflate::stream::inflate(inflater, self.input.get(self.used..).unwrap_or_default(), &mut more, MZFlush::None);
+            self.used += result.bytes_consumed;
+            match result.status {
+                // More than its directory says.
+                _ if result.bytes_written > 0 => return Err(self.failed("is damaged")),
+                Ok(MZStatus::StreamEnd) => self.ended = true,
+                Ok(_) if result.bytes_consumed > 0 => {}
+                _ => return Err(self.failed("is damaged")),
+            }
+        }
+        if !self.crc as usize != self.entry.crc {
+            return Err(self.failed("is damaged (checksum mismatch)"));
+        }
+        Ok(())
+    }
+}
+
+impl<R: std::io::Read + Seek> std::io::Read for Member<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(fault) = &self.fault {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, fault.clone()));
+        }
+        if self.want < self.win_at {
+            self.restart();
+        }
+        while self.want >= self.end() {
+            if self.end() >= self.entry.size {
+                return Ok(0);
+            }
+            self.refill()?;
+        }
+        let from = usize::try_from(self.want - self.win_at).unwrap_or(usize::MAX);
+        let held = self.win.get(from..).unwrap_or_default();
+        let n = held.len().min(buf.len());
+        buf.get_mut(..n).unwrap_or_default().copy_from_slice(held.get(..n).unwrap_or_default());
+        self.want += n as u64;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Read + Seek> Seek for Member<R> {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        let place = match to {
+            SeekFrom::Start(n) => Some(n),
+            SeekFrom::End(k) => self.entry.size.checked_add_signed(k),
+            SeekFrom::Current(k) => self.want.checked_add_signed(k),
+        };
+        self.want = place.ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "a seek before the member's start"))?;
+        Ok(self.want)
+    }
 }
 
 #[cfg(test)]
@@ -632,6 +1025,65 @@ mod tests {
         }
         let entries: Vec<(String, Vec<u8>)> = whole.into_iter().enumerate().map(|(i, d)| (i.to_string(), d)).collect();
         assert_eq!(read(&write(&entries).unwrap()).unwrap(), entries);
+    }
+
+    /// A member read as a stream gives its bytes wherever it is sought, deflated (larger than the
+    /// window, so it starts again to go back) or stored, and says when it is damaged.
+    #[test]
+    fn members_read_as_streams_give_their_bytes_and_say_damage() {
+        use std::io::{Cursor, Read};
+        let text: Vec<u8> = (0..60_000u32).flat_map(|i| format!("{i} ").into_bytes()).collect();
+        let mut state = 9u32;
+        let noise: Vec<u8> = std::iter::repeat_with(|| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .take(150_000)
+        .collect();
+        let archive = write(&[("t".into(), text.clone()), ("n".into(), noise.clone()), ("e".into(), Vec::new())]).unwrap();
+        let found = entries(&mut Cursor::new(archive.as_slice()), |_| true).unwrap();
+        assert_eq!((found[0].method, found[1].method), (8, 0));
+        for (entry, data) in found.iter().zip([&text, &noise, &Vec::new()]) {
+            let mut member = Member::new(Cursor::new(archive.as_slice()), entry.clone()).unwrap();
+            let mut all = Vec::new();
+            member.read_to_end(&mut all).unwrap();
+            assert_eq!(&all, data, "{}", entry.name);
+            for at in [10, 140_000, 5, 70_000, 65_530, data.len().saturating_sub(3)].into_iter().filter(|at| at + 3 <= data.len()) {
+                member.seek(SeekFrom::Start(at as u64)).unwrap();
+                let mut three = [0; 3];
+                member.read_exact(&mut three).unwrap();
+                assert_eq!(&three, &data[at..at + 3], "{} at {at}", entry.name);
+            }
+            assert_eq!(member.seek(SeekFrom::End(0)).unwrap(), data.len() as u64);
+            assert_eq!(member.read(&mut [0; 4]).unwrap(), 0);
+            assert!(member.finish().is_ok() && member.fault().is_none());
+        }
+        let read = |archive: &[u8], entry: &Entry| {
+            let mut member = Member::new(Cursor::new(archive), entry.clone()).unwrap();
+            let read = member.read_to_end(&mut Vec::new()).map(|_| ()).map_err(|e| e.to_string());
+            (read, member.finish())
+        };
+        let t = &found[0];
+        let mut flipped = archive.clone();
+        flipped[t.data_at as usize + 1000] ^= 0x55;
+        let (whole, finished) = read(&flipped, t);
+        assert!(whole.as_ref().is_err_and(|e| e.starts_with("t is damaged")) && finished.is_err(), "{whole:?}");
+        let mut wrong = t.clone();
+        wrong.crc ^= 1;
+        assert_eq!(
+            read(&archive, &wrong),
+            (Err("t is damaged (checksum mismatch)".into()), Err("t is damaged (checksum mismatch)".into()))
+        );
+        let mut longer = t.clone();
+        longer.size += 10;
+        assert_eq!(read(&archive, &longer).1, Err("t is damaged (wrong size)".into()));
+        let mut shorter = t.clone();
+        shorter.size -= 10;
+        assert_eq!(read(&archive, &shorter).1, Err("t is damaged".into()));
+        let mut empty = found[2].clone();
+        empty.crc ^= 1;
+        assert_eq!(read(&archive, &empty).1, Err("e is damaged (checksum mismatch)".into()));
+        assert!(Member::new(Cursor::new(archive.as_slice()), Entry { size: 1, ..found[1].clone() }).is_err());
     }
 
     #[test]

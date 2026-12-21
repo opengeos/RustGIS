@@ -4,7 +4,8 @@
 //! It writes a generated point table (`ROWS` rows, 60 mixed fields) and a join table into a
 //! temporary directory and has the command line turn the point table into FlatGeobuf, whose reader
 //! peaks little above the table it reads (reading CSV briefly holds about twice the table, which
-//! would hide a later copy under the load's peak). Then it runs `rustgis-cli run` once per
+//! would hide a later copy under the load's peak), and into a zipped Shapefile for the scenario that
+//! reads one. Then it runs `rustgis-cli run` once per
 //! scenario, each in its own process under GNU `time` (`/usr/bin/time`, which reports the child's
 //! peak resident memory), and subtracts the peak of the scenario that only loads the table from
 //! each scenario's: what the workflow adds over loading, in MiB. That leaves out what every
@@ -161,6 +162,14 @@ fn scenarios(dir: &Path) -> Vec<Scenario> {
         name: "project_open_embedded",
         what: "open the saved project with its embedded table",
         cmds: vec![format!(r#"project.open={{"path":{}}}"#, path("saved.rgis"))],
+        save: false,
+    });
+    // The same table from a zipped Shapefile, read without the FlatGeobuf before it: the zip's
+    // members are read as they inflate, so it holds about what loading the table does.
+    scenarios.push(Scenario {
+        name: "load_zip",
+        what: "load the table from a zipped Shapefile",
+        cmds: vec![format!(r#"layer.addData={{"path":{},"name":"z"}}"#, path("rows.zip"))],
         save: false,
     });
     scenarios
@@ -592,14 +601,16 @@ fn measure(cli: &Path, dir: &Path) -> Result<Vec<(Scenario, u64)>, String> {
         .arg(format!(r#"layer.addData={{"path":{},"name":"rows"}}"#, quoted(&dir.join("rows.csv"))))
         .arg("--cmd")
         .arg(format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, quoted(&dir.join("rows.fgb"))))
+        .arg("--cmd")
+        .arg(format!(r#"share.exportLayer={{"layer":"rows","path":{}}}"#, quoted(&dir.join("rows.zip"))))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output()
         .map_err(|e| format!("{}: {e}", cli.display()))?;
     if !out.status.success() {
-        return Err(format!("writing rows.fgb failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!("writing rows.fgb and rows.zip failed ({}): {}", out.status, String::from_utf8_lossy(&out.stderr).trim()));
     }
-    echo_notices("rows.fgb", &out.stderr);
+    echo_notices("rows.fgb and rows.zip", &out.stderr);
     let mut out = Vec::new();
     for s in scenarios(dir) {
         let kib = peak_kib(cli, dir, &s)?;
