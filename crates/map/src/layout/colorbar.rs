@@ -146,17 +146,21 @@ pub fn color_scale(rl: &RasterLayer) -> Option<ColorScale> {
 }
 
 /// What a colorbar can show, said where a layer named for one can't be.
-pub const COLORBAR_SHOWS: &str =
-    "a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors";
+pub const COLORBAR_SHOWS: &str = "a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by \
+     Graduated Colors without stacked strokes or fills";
 
 /// Why a colorbar can't show `l`, named as its layer (#5197): `None` for a raster, or a vector
-/// layer drawn by Graduated Colors with classes ([`colorbar_shows`]); otherwise what draws it,
-/// and what a colorbar shows.
+/// layer drawn by Graduated Colors with classes and no symbol stack ([`colorbar_shows`]);
+/// otherwise what draws it (a stack of strokes or fills, whose colours a colorbar doesn't
+/// follow, [`stacked`]), and what a colorbar shows.
 pub fn colorbar_refusal(l: &Layer) -> Option<String> {
     use crate::symbology::Renderer;
     let drawn = match &l.renderer {
         _ if colorbar_shows(l) => return None,
         _ if l.geometry_type() == rustgis_data::GeometryType::None => "is a table, with nothing drawn",
+        Renderer::Graduated { breaks, .. } if !breaks.is_empty() && !l.bins_points() && stacked(l) => {
+            "is drawn by Graduated Colors with stacked strokes or fills, whose colours a colorbar doesn't follow"
+        }
         Renderer::Graduated { breaks, .. } if breaks.is_empty() => "is drawn by Graduated Colors with no classes",
         Renderer::Graduated { .. } => "is drawn as bins or a heat map",
         Renderer::Single(_) => "is drawn by a single symbol",
@@ -168,12 +172,32 @@ pub fn colorbar_refusal(l: &Layer) -> Option<String> {
 
 /// Whether a colorbar can show `l`, named as its layer: a raster, or a vector layer with
 /// geometry drawn by Graduated Colors with classes, its features drawn as such (not as bins or a
-/// heat map). [`colorbar_refusal`] says why not.
+/// heat map) and without a symbol stack ([`stacked`]), so each class shows its symbol's plain
+/// colour ([`class_colour`]). [`colorbar_refusal`] says why not.
 pub fn colorbar_shows(l: &Layer) -> bool {
     l.is_raster()
         || (l.geometry_type() != rustgis_data::GeometryType::None
             && !l.bins_points()
-            && matches!(&l.renderer, crate::symbology::Renderer::Graduated { breaks, .. } if !breaks.is_empty()))
+            && matches!(&l.renderer, crate::symbology::Renderer::Graduated { breaks, .. } if !breaks.is_empty())
+            && !stacked(l))
+}
+
+/// Whether vector layer `l` is drawn with a symbol stack for its geometry: a line's or point's
+/// strokes (`Layer::line_strokes`, or a Graduated Colors class's own), a polygon's fill layers
+/// (`Layer::fill_layers`, or a class's own). A class's empty stack is none, as the map draws it.
+fn stacked(l: &Layer) -> bool {
+    use crate::symbology::Renderer;
+    let (class_strokes, class_fills) = match &l.renderer {
+        Renderer::Graduated { class_strokes, class_fills, .. } => (Some(class_strokes), Some(class_fills)),
+        _ => (None, None),
+    };
+    match l.geometry_type() {
+        rustgis_data::GeometryType::Polyline | rustgis_data::GeometryType::Point => {
+            !l.line_strokes.is_empty() || class_strokes.is_some_and(|c| c.values().any(|s| !s.is_empty()))
+        }
+        rustgis_data::GeometryType::Polygon => !l.fill_layers.is_empty() || class_fills.is_some_and(|c| c.values().any(|f| !f.is_empty())),
+        rustgis_data::GeometryType::None => false,
+    }
 }
 
 /// The scale a colorbar shows for `l`: a raster's colour scale ([`color_scale`]), or a vector
@@ -186,7 +210,8 @@ pub fn colorbar_scale(l: &Layer) -> Option<ColorScale> {
 }
 
 /// A vector layer's Graduated Colors classes as a colorbar shows them (#5197): a box per class
-/// in its colour as the map draws it ([`class_colour`]), and its bounds at the boxes' edges, none
+/// in its symbol's plain colour ([`class_colour`]; a layer drawn with a symbol stack isn't shown,
+/// [`colorbar_shows`]), and its bounds at the boxes' edges, none
 /// at an open end ([`crate::symbology::OPEN_BELOW`], [`crate::symbology::OPEN_ABOVE`]) or where
 /// a bound isn't a number. A class without a symbol of its own takes the map's fallback, the
 /// first class's. The classes switched off are left out ([`colorbar_classes_off`] says which).
@@ -224,96 +249,15 @@ fn class_symbol(l: &Layer, i: usize) -> crate::symbology::Symbol {
     symbols.get(i).or_else(|| symbols.first()).copied().unwrap_or_else(|| crate::symbology::Symbol::default_for(l.geometry_type(), 0))
 }
 
-/// The colour Graduated Colors class `i` of `l` shows on the map: a line's stroke, a polygon's
-/// fill, a point's marks' fill. Only what draws something counts (a fill or stroke that shows a
-/// colour; a line's stroke of some width; a point's marks, the strokes with markers), as the map
-/// draws; with nothing left, the class's own colour. A stack of the layer's own (`fill_layers`,
-/// `line_strokes`) with a layer that follows the class (no colour of its own) shows the class's
-/// colour; one whose every layer has its own colour shows the same for every class, as the map
-/// does. A class's own stack shows its topmost solid fill (a line's topmost plain stroke, without
-/// markers or an arrow) in the order it is drawn ([`drawn_order`]), else its topmost layer: in its
-/// own colour, or the class's.
+/// The colour Graduated Colors class `i` of `l` shows on the map, drawn without a symbol stack
+/// (the only way a colorbar shows one, [`colorbar_shows`]): a line's stroke, a polygon's fill, a
+/// point's fill, as the map draws the class's plain symbol.
 fn class_colour(l: &Layer, i: usize) -> Rgba {
-    use crate::fills::FillPattern;
-    use crate::symbology::{LineStroke, Renderer};
     let symbol = class_symbol(l, i);
-    let (strokes, fills) = match &l.renderer {
-        Renderer::Graduated { class_strokes, class_fills, .. } => (class_strokes.get(&i), class_fills.get(&i)),
-        _ => (None, None),
-    };
-    let own_strokes = strokes.is_some_and(|s| !s.is_empty());
-    let stroke_stack = || drawn_order(own_or(strokes, &l.line_strokes), l.stroke_levels, |s| s.level);
     match l.geometry_type() {
-        rustgis_data::GeometryType::Polyline => {
-            // As the map draws a line's strokes: an arrow or markers whatever their width, in
-            // their colour or only their outline; a stroke only with a width and a colour that
-            // shows. Marks shown only by their outline show its colour.
-            let outline = |s: &LineStroke| {
-                let (_, w) = s.resolve(&symbol);
-                s.markers.and_then(|m| m.outline).or(s.arrow.and_then(|a| a.outline)).filter(|o| o.a() > 0 && w > 0.0)
-            };
-            let draws = |s: &&LineStroke| {
-                let (c, w) = s.resolve(&symbol);
-                let marked = s.markers.is_some() || s.arrow.is_some();
-                (c.a() > 0 && (marked || w > 0.0)) || (marked && outline(s).is_some())
-            };
-            let stack: Vec<&LineStroke> = stroke_stack().into_iter().filter(draws).collect();
-            let plain = |s: &&LineStroke| s.markers.is_none() && s.arrow.is_none();
-            let color = |s: &LineStroke| if s.resolve(&symbol).0.a() > 0 { s.color } else { outline(s) };
-            shown(&stack, own_strokes, plain, color).unwrap_or(symbol.stroke)
-        }
-        rustgis_data::GeometryType::Polygon => {
-            let own = fills.is_some_and(|f| !f.is_empty());
-            let stack = drawn_order(own_or(fills, &l.fill_layers), l.stroke_levels, |f| f.level);
-            // A fill shows its own colour (a gradient its first): one whose colour doesn't show
-            // gives the class's box none.
-            let stack: Vec<&crate::fills::FillLayer> =
-                stack.into_iter().filter(|f| f.draws(symbol.fill) && f.color.unwrap_or(symbol.fill).a() > 0).collect();
-            let solid = |f: &&crate::fills::FillLayer| matches!(f.pattern, FillPattern::Solid);
-            shown(&stack, own, solid, |f| f.color).unwrap_or(symbol.fill)
-        }
-        // A point's strokes with markers are its marks, filled in the stroke's colour, else the
-        // class's fill, and outlined in their outline where the stroke has a width
-        // (`point_marks` in rustgis-render; a size of 0 is drawn at its smallest); without any,
-        // its symbol's marker. Marks shown only by their outline show its colour.
-        rustgis_data::GeometryType::Point => {
-            let outline = |s: &LineStroke| {
-                let width = s.width.unwrap_or(symbol.stroke_width);
-                s.markers.and_then(|m| m.outline).filter(|o| o.a() > 0 && width > 0.0)
-            };
-            let filled = |s: &LineStroke| s.color.unwrap_or(symbol.fill).a() > 0;
-            let marks = |s: &&LineStroke| s.markers.is_some() && (filled(s) || outline(s).is_some());
-            let stack: Vec<&LineStroke> = stroke_stack().into_iter().filter(marks).collect();
-            let color = |s: &LineStroke| if filled(s) { s.color } else { outline(s) };
-            shown(&stack, own_strokes, |_| true, color).unwrap_or(symbol.fill)
-        }
-        rustgis_data::GeometryType::None => symbol.fill,
+        rustgis_data::GeometryType::Polyline => symbol.stroke,
+        rustgis_data::GeometryType::Polygon | rustgis_data::GeometryType::Point | rustgis_data::GeometryType::None => symbol.fill,
     }
-}
-
-/// The colour of its own a stack (bottom first) shows, `None` for the class's: a layer's stack
-/// shows its class's colour wherever one of its layers follows the class; a class's `own` stack
-/// shows its topmost `preferred` layer's (a solid fill, a plain stroke), else its topmost layer's.
-fn shown<T>(stack: &[&T], own: bool, preferred: impl Fn(&&T) -> bool, color: impl Fn(&T) -> Option<Rgba>) -> Option<Rgba> {
-    if !own && stack.iter().any(|t| color(t).is_none()) {
-        return None;
-    }
-    stack.iter().rev().find(|t| preferred(t)).or(stack.last()).and_then(|t| color(t))
-}
-
-/// A stack bottom first, as it is drawn: when the layer draws in levels (`Layer::stroke_levels`),
-/// by each one's level (its place in the stack when it has none), the stack's order among equals.
-fn drawn_order<T>(stack: &[T], levels: bool, level: impl Fn(&T) -> Option<u8>) -> Vec<&T> {
-    let mut drawn: Vec<(usize, &T)> = stack.iter().enumerate().map(|(i, t)| (level(t).map_or(i, usize::from), t)).collect();
-    if levels {
-        drawn.sort_by_key(|(at, _)| *at);
-    }
-    drawn.into_iter().map(|(_, t)| t).collect()
-}
-
-/// A class's own stack, unless it has none (or an empty one): then the layer's.
-fn own_or<'a, T>(stack: Option<&'a Vec<T>>, layer: &'a [T]) -> &'a [T] {
-    stack.filter(|s| !s.is_empty()).map_or(layer, Vec::as_slice)
 }
 
 /// What a colorbar of `l` says of its Graduated Colors classes switched off, which it leaves out

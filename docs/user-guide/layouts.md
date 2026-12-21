@@ -975,14 +975,14 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   stretch, colour ramp and enhancement): a gradient bar for a stretch or a tinted hillshade,
   steps labelled at their breaks for Classify, and a block per value for Unique Values and colour
   tables. A vector layer drawn by **Graduated Colors**, when picked, shows a box per class, all
-  as wide, in its colours as the map draws them (a polygon's or a point's fill, a line's stroke,
-  a class's own fills or strokes first), its breaks at the boxes' edges with the layout's
+  as wide, in its symbol's colours (a polygon's or a point's fill, a line's stroke), its breaks
+  at the boxes' edges with the layout's
   decimal mark, and no number at an open first or last class, so that edge stays bare. Classes
   switched off are left out, and adding or picking the layer says which (an edge where one was
   left out shows both its neighbours' bounds); with every class off it draws an empty
-  placeholder and says so. A bound that isn't a number is left unwritten, and said. Any other
-  vector layer, and points drawn as bins or a heat map, is refused, with the renderers a colorbar
-  can show; a layer restyled so after it was picked draws an empty placeholder, which an export
+  placeholder and says so. A bound that isn't a number is left unwritten, and said. A layer
+  drawn with stacked strokes or fills (its own or a class's) is refused, saying why, as is any
+  other vector layer, and points drawn as bins or a heat map, with what a colorbar can show; a layer restyled so after it was picked draws an empty placeholder, which an export
   says with the reason. Its properties pick the **Layer** (the
   map's rasters and Graduated Colors layers; unless one is picked, the top visible raster with a
   colour scale, not drawn by classes: a legend lists a land cover's classes, and a colorbar

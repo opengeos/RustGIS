@@ -162,7 +162,8 @@ fn left_out(s: &Session, mark: u64) -> Vec<String> {
 fn a_colorbar_takes_a_graduated_vector_layer_and_refuses_another_renderer_saying_why() {
     let (mut s, id) = barred();
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
-    let shows = "a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors";
+    let shows = "a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors \
+                 without stacked strokes or fills";
     let said = format!("'Countries' is drawn by Unique Values: {shows}");
     refused(&mut s, "layout.addElement", json!({"kind": "colorbar", "layer": "Countries"}), &said);
     refused(&mut s, "layout.update", json!({"element": id, "layer": "Countries"}), &said);
@@ -189,6 +190,20 @@ fn a_colorbar_takes_a_graduated_vector_layer_and_refuses_another_renderer_saying
     // Set back to none, it follows the top raster again.
     update(&mut s, id, json!({"layer": ""})).unwrap();
     assert_eq!(bar(&s, id)["layer"], Value::Null);
+}
+
+/// A Graduated Colors line layer drawn with stacked strokes is refused, saying why: a colorbar
+/// doesn't follow a stack's colours (#5197).
+#[test]
+fn a_colorbar_refuses_a_graduated_layer_drawn_with_stacked_strokes() {
+    let (mut s, _) = barred();
+    s.run("layer.symbology", &json!({"layer": "Rivers", "type": "graduated", "field": "scalerank", "classes": 4})).unwrap();
+    s.run("layout.addElement", &json!({"kind": "colorbar", "layer": "Rivers"})).unwrap();
+    s.run("layer.lineStrokes", &json!({"layer": "Rivers", "strokes": [{"width": 3}, {"width": 1}]})).unwrap();
+    let said = "'Rivers' is drawn by Graduated Colors with stacked strokes or fills, whose colours a colorbar doesn't follow: \
+                a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors \
+                without stacked strokes or fills";
+    refused(&mut s, "layout.addElement", json!({"kind": "colorbar", "layer": "Rivers"}), said);
 }
 
 #[test]
@@ -244,7 +259,8 @@ fn an_export_says_a_colorbar_whose_layer_was_restyled_draws_a_placeholder() {
     }
     s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
     let said = "the colorbar \"Colorbar\" draws an empty placeholder: 'Countries' is drawn by Unique Values: \
-                a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors";
+                a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors \
+                without stacked strokes or fills";
     for name in ["page.png", "page.pdf", "page.svg"] {
         assert_eq!(exported(&mut s, name), vec![said.to_string()], "{name}");
     }
