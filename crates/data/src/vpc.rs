@@ -29,9 +29,11 @@ pub const NAMES_POINT_CLOUDS: &str = "its features name LAS or LAZ files, as a v
 
 /// Whether a GeoJSON feature names a LAS or LAZ file among its `assets` ([`NAMES_POINT_CLOUDS`]).
 pub(crate) fn names_point_cloud(feature: &serde_json::Value) -> bool {
-    let href = |asset: &serde_json::Value| asset.get("href").and_then(serde_json::Value::as_str).map(str::to_string);
     feature.get("assets").and_then(serde_json::Value::as_object).is_some_and(|assets| {
-        assets.values().filter_map(href).any(|h| crate::lidar::is_lidar_name(h.split(['?', '#']).next().unwrap_or(&h)))
+        assets
+            .values()
+            .filter_map(|asset| asset.get("href").and_then(serde_json::Value::as_str))
+            .any(|h| crate::lidar::is_lidar_name(h.split(['?', '#']).next().unwrap_or(h)))
     })
 }
 
@@ -565,6 +567,8 @@ fn header_of(path: &Path) -> Result<(u64, bool, bool, Stamp)> {
 /// Opens a tile for its points, refusing one changed since its header was read: the list's fields
 /// and its share of the points were taken from that header.
 fn open_unchanged(path: &Path, stamp: Stamp) -> Result<std::fs::File> {
+    // Not a pipe, whose opening would wait with no Cancel; one swapped in after this look still can.
+    regular(path)?;
     let file = crate::provenance::open(path)?;
     if stamp_of(&file)? != stamp {
         return Err(DataError::Format("it changed while the list was read: open the list again".into()));

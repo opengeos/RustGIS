@@ -24,8 +24,9 @@ const MAX_VLR_BYTES: u64 = 1 << 20;
 
 /// The extensions read.
 pub fn is_lidar_name(name: &str) -> bool {
-    let l = name.to_ascii_lowercase();
-    l.ends_with(".las") || l.ends_with(".laz")
+    // Compared in place: a name can be as long as a hostile file makes it.
+    let tail = name.len().checked_sub(4).and_then(|at| name.as_bytes().get(at..));
+    tail.is_some_and(|t| t.eq_ignore_ascii_case(b".las") || t.eq_ignore_ascii_case(b".laz"))
 }
 
 /// Whether a point format's records hold colours.

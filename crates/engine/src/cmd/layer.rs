@@ -3564,17 +3564,15 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         if rustgis_data::vpc::is_cloud_path(path)
             && let Some(opened) = super::reads::take::<Opened>(s, &in_place_key(path, lidar_crs_text(p), None))
         {
-            // Its own error first; an opening that took no stamp (a folder that can't be listed)
-            // can't be told current, and is made again here, as before.
+            // Its own error first. An opening that took no stamp (a folder that can't be listed)
+            // can't be told current: it is taken as it was read, not read again here.
             let current = opened.current(path);
             let Opened { stamp, source, whole, .. } = opened;
             let source = source.map_err(|e| e.with_context(path))?;
-            if stamp.is_some() {
-                if !current {
-                    return Err(format!("{path}: it changed while it was being opened: add it again"));
-                }
-                return add_source_read(s, p, Origin::Path(path), Some(source), whole, None);
+            if stamp.is_some() && !current {
+                return Err(format!("{path}: it changed while it was being opened: add it again"));
             }
+            return add_source_read(s, p, Origin::Path(path), Some(source), whole, None);
         }
         return add_source(s, p, Origin::Path(path), None);
     }
@@ -4407,17 +4405,13 @@ fn keep_chosen(src: &mut dyn rustgis_data::source::FeatureSource, fields: Option
 
 /// The size and modification time (where the file system keeps one) of `path` and of the files
 /// beside it with the same name before the extension, in any case (a Shapefile's parts, or a
-/// GeoPackage's SQLite WAL/SHM/journal sidecars), by name; and of a virtual point cloud's tiles,
-/// by path.
+/// GeoPackage's SQLite WAL/SHM/journal sidecars), by name. A virtual point cloud's tiles are
+/// stamped with it by [`stamped`].
 /// One that names no file (a dangling link) is left out, as the opening can't read it either;
 /// `None` when the folder can't be listed or another can't be looked at.
 #[cfg(not(target_arch = "wasm32"))]
 fn file_stamp(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
     let mut stamp = file_stamp_beside(path)?;
-    let path = Path::new(path);
-    if rustgis_data::vpc::is_vpc_name(&path.to_string_lossy()) {
-        stamp.extend(rustgis_data::vpc::tile_stamps(&rustgis_data::vpc::tile_paths(path)?));
-    }
     stamp.sort();
     Some(stamp)
 }
@@ -4450,9 +4444,15 @@ fn file_stamp_beside(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<
 /// names them ([`Opened::tiles`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn stamped(path: &str) -> (Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>, Vec<std::path::PathBuf>) {
+    // The list's own stamp first: a list rewritten while its tiles are found changes it.
+    let Some(mut stamp) = file_stamp_beside(path) else { return (None, Vec::new()) };
     let tiles = if rustgis_data::vpc::is_vpc_name(path) { rustgis_data::vpc::tile_paths(Path::new(path)) } else { Some(Vec::new()) };
     match tiles {
-        Some(tiles) => (stamp_with(path, &tiles), tiles),
+        Some(tiles) => {
+            stamp.extend(rustgis_data::vpc::tile_stamps(&tiles));
+            stamp.sort();
+            (Some(stamp), tiles)
+        }
         None => (None, Vec::new()),
     }
 }
