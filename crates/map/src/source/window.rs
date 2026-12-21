@@ -877,6 +877,7 @@ mod tests {
             let id = map.add_streamed("weeks", super::super::SourceLayer::from_path("weeks.fgb", None, source));
             settle(&mut map, &extent);
             let layer = map.layer_mut(id).unwrap();
+            let rev_before = layer.replacement_revision();
             let rows = &layer.dataset.features;
             let row = (0..rows.len()).find(|&r| rows.value(r, 0) == Value::Int(1)).unwrap();
             layer.selection.push(row);
@@ -886,6 +887,23 @@ mod tests {
             let notes = layer.source.as_mut().unwrap().take_read_notes();
             let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
             assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "numbered: {numbered}");
+            assert_eq!(
+                layer.replacement_revision() != rev_before,
+                numbered,
+                "renumbered keyless view must bump replacement_revision: numbered={numbered}"
+            );
+            // Even without a selection, renumbering still bumps replacement_revision so open
+            // windowed Identify popups close instead of reusing an old fid (#5064).
+            let rev_after_first = layer.replacement_revision();
+            layer.selection.clear();
+            layer.definition_query = Some("week = 2".into());
+            settle(&mut map, &extent);
+            let layer = map.layer_mut(id).unwrap();
+            assert_eq!(
+                layer.replacement_revision() != rev_after_first,
+                numbered,
+                "renumbered keyless view without selection must still bump replacement_revision"
+            );
             // A second clearing, after the first notice was taken, is said again.
             let rows = &layer.dataset.features;
             if let Some(row) = (0..rows.len()).find(|&r| rows.value(r, 0) == Value::Int(1)) {
@@ -898,6 +916,103 @@ mod tests {
             let said = notes.iter().any(|n| n.text.contains("the selection was cleared"));
             assert_eq!((layer.selection.is_empty(), said), (numbered, numbered), "again, numbered: {numbered}");
         }
+    }
+
+    /// A selection made on the old rows while a renumbering read is pending cannot be restored
+    /// against the new rows' reused synthetic ids (#5106).
+    #[test]
+    fn a_pending_renumbering_read_lets_go_of_a_new_selection() {
+        use std::sync::{Condvar, Mutex};
+
+        struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl ReleaseOnDrop {
+            fn release(&self) {
+                let (lock, ready) = &*self.0;
+                *lock.lock().unwrap_or_else(|error| error.into_inner()) = true;
+                ready.notify_all();
+            }
+        }
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        struct Blocked {
+            inner: Box<dyn FeatureSource>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl FeatureSource for Blocked {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.inner.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                let (lock, ready) = &*self.gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = ready.wait(released).unwrap();
+                }
+                self.inner.read(req)
+            }
+        }
+        struct PendingNumbered {
+            whole: Box<dyn FeatureSource>,
+            gate: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl FeatureSource for PendingNumbered {
+            fn info(&self) -> &rustgis_data::source::SourceInfo {
+                self.whole.info()
+            }
+            fn read(&self, req: &Request) -> Result<Batch> {
+                self.whole.read(req)
+            }
+            fn narrowed(&self, _: &Expr, _: &[Field]) -> Option<rustgis_data::source::Narrowed> {
+                Some(rustgis_data::source::Narrowed {
+                    source: Box::new(Blocked { inner: points(|week| week == 1), gate: self.gate.clone() }),
+                    applied: Applied::Exactly,
+                })
+            }
+            fn numbers_rows(&self) -> bool {
+                true
+            }
+        }
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let release = ReleaseOnDrop(gate.clone());
+        let source = PendingNumbered { whole: points(|_| true), gate: gate.clone() };
+        let mut layer = crate::Layer::new_streamed(1, super::super::SourceLayer::from_path("weeks.fgb", None, Box::new(source)));
+        let extent = Extent::new(-10.0, -10.0, 10.0, 10.0);
+        assert!(!layer.sync_source(&extent, true));
+        let revision = layer.replacement_revision();
+        layer.definition_query = Some("week = 1".into());
+        assert!(layer.sync_source(&extent, false), "the replacement read must remain pending");
+        layer.selection.push(0);
+
+        // View-memory eviction can interrupt the pending renumbering read with an empty install,
+        // then park the selected ids for the replacement window. The empty install must not
+        // consume the renumbering boundary or say that these ids were dropped.
+        let mut selected: Vec<_> =
+            layer.selection.iter().filter_map(|row| layer.dataset.features.row(*row)).map(|feature| feature.id()).collect();
+        if let Some(source) = &mut layer.source {
+            selected.append(&mut source.saved_selection);
+            source.reset_window();
+        }
+        layer.install(Vec::new());
+        if let Some(source) = &mut layer.source {
+            source.saved_selection = selected;
+        }
+        assert_eq!(layer.replacement_revision(), revision, "empty install consumed the renumbering revision bump");
+        assert!(layer.sync_source(&extent, false), "the read after eviction must remain pending");
+
+        release.release();
+        assert!(!layer.sync_source(&extent, true));
+        assert_ne!(layer.replacement_revision(), revision, "the renumbered rows did not bump the replacement revision");
+        assert_eq!(layer.dataset.features.value(0, 0), &Value::Int(1));
+        let notes = layer.source.as_mut().unwrap().take_read_notes();
+        assert_eq!(
+            (layer.selection.clone(), notes.iter().filter(|note| note.text.contains("the selection was cleared")).count()),
+            (Vec::<usize>::new(), 1)
+        );
     }
 
     /// Each streamed layer added or taken away changes the others' shares: a window they still

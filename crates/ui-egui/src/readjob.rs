@@ -161,6 +161,12 @@ enum Completion {
     ImageGrid(u64),
     InfoChart(u64),
     DelimitedText(Box<crate::dialogs::CsvRetry>),
+    #[cfg(not(target_arch = "wasm32"))]
+    TaskStep {
+        task: String,
+        step: usize,
+        request: u64,
+    },
 }
 impl Completion {
     fn deliver(self, app: &mut RustGisApp, result: Landed) {
@@ -178,6 +184,8 @@ impl Completion {
             Self::InfoChart(request) => crate::infocharts::landed(app, request, result),
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
             Self::DelimitedText(retry) => crate::dialogs::csv_add_landed(app, *retry, result),
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::TaskStep { task, step, request } => crate::workspacepanes::task_step_ran(app, &task, step, request, result),
         }
     }
 }
@@ -273,6 +281,13 @@ pub(crate) fn run_delimited_text(app: &mut RustGisApp, p: Value, retry: crate::d
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn run_service(app: &mut RustGisApp, p: Value, name: &str, origin: Option<&str>) -> Result<Value, String> {
     run_presented(app, "service.add", p, None, Some((name.to_string(), origin.map(str::to_string))), None)
+}
+
+/// Runs one step from the Tasks pane off the window thread when it prepares SQL work, updating
+/// the pane's current step and message once it lands if that task and request still own it (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn run_task_step(app: &mut RustGisApp, p: Value, task: String, step: usize, request: u64) -> Result<Value, String> {
+    run_presented(app, "task.run", p, Some(Completion::TaskStep { task, step, request }), None, None)
 }
 
 /// Converts only the rows whose date interpretation the user previewed.
@@ -406,6 +421,7 @@ fn run_presented(
         None if archive.is_some() => archive.as_ref().map(|(_, tile)| tile.name.clone()).unwrap_or_default(),
         // A model by its name (one drawn but not yet named has none: see `called`).
         None if command == "model.run" => p.get("name").and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string(),
+        None if command == "task.run" => p.get("task").and_then(Value::as_str).map(str::trim).unwrap_or_default().to_string(),
         None if command == "service.add" => {
             p.get("name").or_else(|| p.get("layer")).and_then(Value::as_str).unwrap_or_default().to_string()
         }
@@ -589,6 +605,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (false, _) => what,
         (true, "script.run") => tl_raw!("Run Script"),
         (true, "model.run") => tl_raw!("Run Model"),
+        (true, "task.run") => tl_raw!("Run Task"),
+        (true, "layer.addSql") => tl_raw!("Add Data From SQL"),
         (true, "topology.validate") => tl_raw!("Error Inspector"),
         (true, "table.statistics") => tl_raw!("Column Statistics"),
         (true, "info.chart") => tl_raw!("Chart a Layer"),
@@ -1116,6 +1134,31 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
         Some(job) => Some(job.name),
         None => (!app.reads.waiting.is_empty()).then(|| crate::tl_raw!("A read")),
     }
+}
+
+/// Name of a queued or running background read/edit whose completion will append a step to the
+/// active task recording, if any.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    if let Some(job) = &app.reads.job
+        && job.gone.is_none()
+        && !job.control.is_cancelled()
+        && app.records_command(job.asked.command, &job.asked.params)
+    {
+        return Some(job.name);
+    }
+    // Always inspect queued edits until they are actually discarded (a gone/cancelled front job
+    // may still allow later queued edits to run on landing).
+    app.reads.waiting.iter().find_map(|asked| {
+        app.records_command(asked.command, &asked.params).then(|| {
+            asked
+                .ahead
+                .as_ref()
+                .map(|a| a.name)
+                .or_else(|| app.session.registry.get(asked.command).map(|s| s.label))
+                .unwrap_or_else(|| crate::tl_raw!("A read"))
+        })
+    })
 }
 
 /// The open project's revision an open compares as it lands: its state, the state last saved, and
@@ -4454,5 +4497,63 @@ mod tests {
         assert_eq!(dataset.value(1, 0).to_string(), "not a date");
         assert_eq!(app.session.undo_depth(), depth);
         assert!(app.session.notices.iter().any(|n| n.text.contains("changed after its date preview")));
+    }
+
+    /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is
+    /// running or queued, and succeeds once it lands with the step recorded (#5058).
+    #[test]
+    fn stop_recording_waits_for_running_and_queued_recorded_readjobs() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let calc = json!({"layer":"Countries", "field":"km2", "create":true, "property":"area", "unit":"km2", "scope":"all"});
+        assert_eq!(app.run_by_user("edit.calculateGeometry", calc).unwrap()["started"], "Calculate Geometry");
+        let err = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(err.contains("Calculate Geometry"), "unexpected error: {err}");
+        assert!(app.ws.recording.is_some(), "recording must stay open while edit.calculateGeometry is running");
+        landed(&mut app, 60);
+        let done = app.run("ui.taskRecord", json!({"name": "Recorded Area"})).unwrap();
+        assert_eq!(done["recording"], false);
+        let task = app.session.project.tasks.iter().find(|t| t.name == "Recorded Area").expect("task created");
+        assert!(task.steps.iter().any(|s| s.command == "edit.calculateGeometry"), "{:?}", task.steps);
+
+        // A non-mutating readjob (table.statistics) does not block Stop Recording by itself,
+        // while a mutating readjob queued behind it does.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert_eq!(
+            run(&mut app, "table.statistics", json!({"layer":"Countries", "field":"name"})).unwrap()["started"],
+            "Column Statistics"
+        );
+        assert!(recorded_running_name(&app).is_none(), "view-only readjob must not block stopping");
+        let add = json!({"layer":"Countries", "name":"note", "type":"text"});
+        assert_eq!(run(&mut app, "edit.addField", add).unwrap()["waiting"], 1);
+        assert_eq!(recorded_running_name(&app), Some("Add Field"));
+        let err = app.run("ui.taskRecord", json!({"name": "Queued"})).unwrap_err();
+        assert!(err.contains("Add Field"), "unexpected error: {err}");
+        landed(&mut app, 60);
+        let done = app.run("ui.taskRecord", json!({"name": "Recorded Field"})).unwrap();
+        assert_eq!(done["recording"], false);
+        let task = app.session.project.tasks.iter().find(|t| t.name == "Recorded Field").expect("task created");
+        assert!(task.steps.iter().any(|s| s.command == "edit.addField"), "{:?}", task.steps);
+
+        // Even at the 200-step limit, keep Stop Recording blocked while a mutating readjob is
+        // running so the pending edit cannot leak into a subsequent recording, matching
+        // `exportjob::recorded_running_name`.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let dummy = rustgis_engine::project::TaskStep {
+            title: "Step".into(),
+            instructions: String::new(),
+            command: "layer.color".into(),
+            params: json!({}),
+        };
+        app.ws.recording.as_mut().unwrap().resize(200, dummy);
+        let add2 = json!({"layer":"Countries", "name":"note2", "type":"text"});
+        assert_eq!(run(&mut app, "edit.addField", add2).unwrap()["started"], "Add Field");
+        assert_eq!(recorded_running_name(&app), Some("Add Field"));
+        let err = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap_err();
+        assert!(err.contains("Add Field"), "unexpected error: {err}");
+        landed(&mut app, 60);
+        let done = app.run("ui.taskRecord", json!({"name": "Full Task"})).unwrap();
+        assert_eq!(done["recording"], false);
     }
 }

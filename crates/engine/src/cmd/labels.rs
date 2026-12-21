@@ -502,8 +502,12 @@ impl Stamp {
             let _ = s;
             same_instance
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        let map_identity = super::gp::replayed_map_matches(s, self.map, now.map);
+        #[cfg(target_arch = "wasm32")]
+        let map_identity = self.map == now.map;
         self.opened == now.opened
-            && self.map == now.map
+            && map_identity
             && self.view == now.view
             && self.camera == now.camera
             && self.display == now.display
@@ -691,9 +695,17 @@ fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -
 pub fn commands() -> Vec<C> {
     vec![
         C::new("labels.lock", "Lock", "Labeling › Map Labeling", |s, p| {
-            let d = &mut s.map_mut().label_display;
+            let map = s.map_mut();
+            let d = &mut map.label_display;
             d.locked = b(p, "on").unwrap_or(!d.locked);
-            Ok(json!({"locked": d.locked}))
+            let locked = d.locked;
+            // Unlocked, the lock goes at once: a frame drawn without it (tilted, or on a copy of
+            // the map) would otherwise leave it to come back when Lock is turned on again (#4607).
+            if !locked {
+                map.label_lock = None;
+                map.label_lock_line_anchors.clear();
+            }
+            Ok(json!({"locked": locked}))
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
         .params(r#"{"on"?: bool}"#),
@@ -727,7 +739,7 @@ pub fn commands() -> Vec<C> {
         C::new("labels.convert", "Convert To Annotation", "Labeling › Map Labeling", convert).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(crate::OnACopy::UnlessItTouchesFiles)
             .read_ahead("Convert To Annotation", true, prepare_convert)
-            .inputs(super::Inputs::single_layer)
+            .inputs(super::whole::read_inputs)
         .when(need_feature_layer)
             .params(r#"{"layer"?, "name"?: string}"#),
         C::new("labels.scaleRange", "Label Visibility Range", "Labeling › Label Range", scale_range).roles(&[]).effects(crate::policy::Effects::NONE)
@@ -2065,6 +2077,8 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
     let stamp = recording.then(|| Stamp::of(s, id));
     #[cfg(not(target_arch = "wasm32"))]
     let map_instance = s.map().instance_id();
+    #[cfg(not(target_arch = "wasm32"))]
+    let worker_map = ahead.as_ref().map(|a| a.stamp.map);
     let (built, worker_created, approximated): (Result<Built, String>, Option<(u32, u64)>, Vec<(String, String)>) = match ahead {
         Some(made) => {
             if !made.stamp.same(&Stamp::of(s, id), s) || made.asked != given.name {
@@ -2134,7 +2148,7 @@ fn convert(s: &mut Session, p: &Value) -> CmdResult {
         if let (Some((worker_id, worker_instance)), Some(live_instance)) =
             (worker_created, s.map().layer(new_id).map(rustgis_map::Layer::instance_id))
         {
-            super::gp::bind_replayed_layer(s, map_instance, worker_id, worker_instance, new_id, live_instance);
+            super::gp::bind_replayed_layer(s, worker_map.unwrap_or(map_instance), worker_id, worker_instance, new_id, live_instance);
         }
         if let (Some(stamp), Some(built)) = (stamp, recorded_built) {
             let created_layer = s.map().layer(new_id).map(|l| (new_id, l.instance_id()));

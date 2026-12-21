@@ -245,11 +245,11 @@ A TIFF's internal transparency mask was left out, so masked pixels show their st
 
 ### `dropped.photo-position` { #dropped.photo-position }
 
-A picture's EXIF held a GPS position that was not used: the picture was read as a raster without coordinates.
+A picture's EXIF held a GPS position that was not used, or one that could not be read: the picture was read as a raster without coordinates.
 
-**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, and opening a project that holds it.
+**Where you see it:** adding a geotagged JPEG with `"as": "scan"`, adding a JPEG whose GPS position can't be read (out of range, or past what the photo reader accepts) so that it opens as a picture without coordinates, and opening a project that holds it.
 
-**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer; to place the picture itself, georeference it.
+**What to do:** To see where it was taken, add it without "as": "scan" and with no world file placing it, as a point in the photo layer (not when its position could not be read); to place the picture itself, georeference it.
 
 ### `dropped.over-limit` { #dropped.over-limit }
 
@@ -338,9 +338,9 @@ The PDF renderer could not draw some content, a mask or an annotation, so it was
 
 ### `dropped.placement` { #dropped.placement }
 
-A PDF page's coordinates were left out, because they are in a form RustGIS does not read (OGC /LGIDict): the page opens without them, or is placed by its ISO 32000 viewports alone.
+A PDF page's or world file's coordinates were left out, because the PDF stores them in a form RustGIS does not read (OGC /LGIDict), or the world file or its `.prj` could not be read or used, or differed from a GeoTIFF's own tags: the raster opens without them, or keeps its other coordinates.
 
-**What to do:** Export the map again as a PDF that stores its coordinates in an ISO 32000 viewport.
+**What to do:** For a PDF, export the map again with coordinates in an ISO 32000 viewport. For a world file, put a readable world file and matching .prj beside the image and add it again, or check which coordinates are right.
 
 ### `dropped.package-document` { #dropped.package-document }
 
@@ -358,9 +358,9 @@ An ArcGIS package held data outside the folders RustGIS opens (its commondata fo
 
 A layer's data couldn't be read (its file is missing or unreadable, or its source refused the read), so the layer is in the project without its data: maps, exports and tools leave it out until it is read. The layer and its link to the data are kept and saved unchanged.
 
-**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read as they are read with it, or whose tile layers' files are missing, one notice per kind naming the layers, and a layer linked to a local file whose read fails. A raster read after the project shows (in the background or in place) that fails says so with a notice of its own, without this code, and a tile archive that is there but damaged isn't checked as the project opens. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
+**Where you see it:** opening a project or importing maps whose vector or raster layers can't be read as they are read with it, or whose tile layers' files are missing, one notice per kind naming the layers, and a layer linked to a local file whose read fails. A raster read after the project shows (in the background or in place) that fails and leaves the layer out of the map also uses this code; an overview that fails or is cancelled while the layer still draws keeps an uncoded notice, and a tile archive that is there but damaged isn't checked as the project opens. A raster whose file is read, however it lands, as the other kind than its map (a local engineering drawing on a map with a place on the globe, or the other way round) isn't shown there, said with this code. `--strict` stops on it; `--allow dropped.unreadable-layer` lets a script go on without those layers.
 
-**What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source.
+**What to do:** Restore the file and open the project again, or point the layer at its data with Repair Data Source. A raster read as the other kind than its map: add it to a map of its own.
 
 ### `dropped.package-item` { #dropped.package-item }
 
@@ -426,11 +426,11 @@ A Shapefile had several spellings of a companion file and was read with just one
 
 ### `dropped.archived-sidecar` { #dropped.archived-sidecar }
 
-A file beside a GeoTIFF in a zip archive was not kept with the layer: its .aux.xml settings apply to this session only, or its world file or external overviews were not read.
+A file beside a GeoTIFF in a zip archive was not kept with the layer: its `.aux.xml` or world file applies to this session only, or its world file, `.prj` or external overviews were not used.
 
 **Where you see it:** adding a GeoTIFF member of a zip archive (`layer` naming the member) that has an `.aux.xml`, a world file or an `.ovr` beside it in the archive.
 
-**What to do:** Unzip the archive and add the GeoTIFF by itself, with its .aux.xml or world file beside it (external .ovr overviews aren't read for any GeoTIFF).
+**What to do:** Unzip the archive and add the GeoTIFF by itself, with a readable world file and .prj or .aux.xml beside it (external .ovr overviews aren't read for any GeoTIFF).
 
 ### `dropped.recovery-commands` { #dropped.recovery-commands }
 
@@ -476,6 +476,14 @@ Draw effects of an imported style were left out: the drop shadows and outer glow
 
 **What to do:** To draw one, set the layer's Shadow or Glow in RustGIS (its Effects); for an effect RustGIS has none of, change the source style to a drop shadow or an outer glow on its renderer.
 
+### `dropped.qgis-export` { #dropped.qgis-export }
+
+A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, sizes, colours and angles from fields or expressions, masks, points' hash marks, lines of markers and arrow lines), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).
+
+**Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
+
+**What to do:** Set what was left out again in QGIS after loading the style, or keep the layer's own look in a RustGIS project, which holds all of it.
+
 ### `dropped.arrow-line` { #dropped.arrow-line }
 
 Arrow lines of an imported style, or parts of them, were left out: an arrow line without its fill symbol, and the data-defined settings of an arrow line (its colours, widths, heads, offset and kinds), of its fill symbol, or of a line symbol holding an arrow line.
@@ -491,6 +499,14 @@ A relief preset held settings this version doesn't apply from a preset (a newer 
 **Where you see it:** applying a Shaded Relief preset (`raster.reliefPreset`), or removing one (`raster.saveReliefPreset` `"remove"`).
 
 **What to do:** Apply the preset in the RustGIS that saved it, or set those settings on the layer by hand where this version has them.
+
+### `dropped.relief-color` { #dropped.relief-color }
+
+A Shaded Relief's tones (its shadow, flat-ground and highlight colors) or its color ramp were left out because another way of coloring the relief replaced them: tones replace a color ramp, a color ramp or a light color replaces the tones, as a relief takes one of them, and another Symbology type than Shaded Relief replaces the tones with its own colors.
+
+**Where you see it:** giving a toned relief a color ramp or a light color (`raster.symbology`, or a color scheme with `layer.ramp`), giving tones to a relief that has a ramp (`raster.symbology`), choosing another Symbology type for a toned relief (`raster.symbology`), or applying a relief preset that holds tones to a layer with a color ramp (`raster.reliefPreset`), which leaves the tones out.
+
+**What to do:** Set the one that was left out again, keeping only one of the tones and a color ramp on the layer (Undo brings back what the layer held before the command); for a preset's tones, make the relief grey (`"grey": true` on `raster.symbology`) and apply the preset again.
 
 ### `dropped.legend-setting` { #dropped.legend-setting }
 
@@ -550,6 +566,22 @@ A label class's priority, which orders its labels where they compete, was remove
 
 **What to do:** Set the label class's priority field again, in the Labeling pane or with labels.placement, to a field of the layer.
 
+### `dropped.locked-label` { #dropped.locked-label }
+
+Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.
+
+**Where you see it:** taking Labeling > Lock while a labelled layer read for the view is still loading or failed to read, on a map drawn in the background.
+
+**What to do:** Turn Lock off and on once the layer has loaded.
+
+### `dropped.locked-tile-label` { #dropped.locked-tile-label }
+
+A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map that isn't tilted: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.
+
+**Where you see it:** in the map view, for the active map (not yet for the second map of a side-by-side view), when it is a flat Web Mercator map not tilted, for each tile layer drawn at an opacity above 0 that can draw labels: vector tiles, a vector tile archive or a map style whose style has a shown symbol layer, or is still loading, and an archive whose type isn't known yet. A layer is named when Lock takes its lock, or when it starts drawing while Lock holds (added, shown, raised from opacity 0, picked as the basemap, read at last after a failed read, or the view flattened), once for each lock while the map stays active (a map made active again names its layers again), whether or not any of its labels show yet. A layer renamed, or a dated one whose address the time slider changes, is named again. While Pause is on, tile labels are hidden by Pause, and the notice names them all the same. Not named: raster tiles, vector tiles drawn in shapes alone (layers a service named, or your own style layers without a symbol layer), or a style of pictures alone, such as a satellite basemap's. A style whose label layers take their data from a source the style doesn't have is still named, though it draws no labels: the style's own notice says what it left out. Labels already on screen can stay until the map next redraws; a tilted view places every label afresh, so it still shows them.
+
+**What to do:** Turn Lock off to see them again, and Pause too if it is on.
+
 ### `dropped.hidden-fill` { #dropped.hidden-fill }
 
 Fills that No Fill hid on a layer, which Restore Fill would have put back, were dropped: No Fill was turned off by a change that gives the layer new fills or symbols (a new symbology, a style applied, symbology pasted, or the fills edited), so what it hid no longer matches.
@@ -576,6 +608,35 @@ arrows drawn as the built-in arrow. `layout.update` refuses such an SVG when it 
 is a saved layout that holds one: a file written by another version, or edited by hand.
 
 **What to do:** Give the north arrow another SVG with layout.update and svg (or path, in the app and on the command line), or take it away with svg set to null (unlock the arrow first if it is locked) to keep the built-in arrow.
+
+### `dropped.style-picture` { #dropped.style-picture }
+
+A marker a QGIS style or project draws with a picture it names by file was drawn as a circle: for a call by the Assistant, an agent or a plugin, RustGIS reads only the pictures embedded in the style or project, since one it names by file may be anywhere and isn't among the files the call lists.
+
+**Where you see it:** Add Data's answer (its `qgisStyle` notes), or Import QGIS Style's or Import
+QGIS Project's answer, and the notice it gives, for a call by the Assistant, an MCP agent or a
+plugin, counting the markers drawn as circles. Your own call reads the pictures.
+
+**What to do:** Run Add Data, Import QGIS Style or Import QGIS Project yourself in RustGIS to read the pictures; or embed the pictures in the style or project.
+
+### `dropped.marker-picture` { #dropped.marker-picture }
+
+A marker of a QGIS style or project was drawn as a circle because the picture it names couldn't be read. For any caller, this can happen when RustGIS doesn't read its address, its file is missing or unreadable, the import has no folder for its relative name, it isn't a PNG, JPEG or SVG RustGIS reads, or it is past an import, image, pixel or memory limit.
+
+**Where you see it:** Add Data's answer (its `qgisStyle` notes), or Import QGIS Style's or Import
+QGIS Project's answer, and the notice it gives, whenever a named raster or SVG marker picture
+cannot be read. This includes pictures at web addresses or network shares, pictures inside a
+`.qgz`, relative names when the import has no folder, missing or unreadable files, images RustGIS
+does not read, and pictures past an import or image limit. A style supplied as `qgisStyleText`
+has no folder and reads only its embedded pictures, for every caller. Markers with no picture and
+markers whose picture comes from a field or expression are plain notes instead, because they do
+not name an unread picture. An empty `base64:` value also names no picture. Print layout shapes and
+lines take only a symbol's fill, stroke, width and dash (they do not draw marker layers or look up
+marker pictures), so a picture named inside a layout symbol gets a plain note instead. A raster
+layer does not use a vector style's symbols, so pictures named only by those symbols do not give
+this loss; the skipped note says that the symbols were left out.
+
+**What to do:** Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.
 
 ### `dropped.element` { #dropped.element }
 
@@ -863,6 +924,14 @@ Arrow lines of an imported style were drawn otherwise than QGIS draws them: widt
 
 **What to do:** Check the layer's arrow in RustGIS (its Symbology) and adjust it where the drawing matters.
 
+### `approximated.mark-offset` { #approximated.mark-offset }
+
+Marks of an imported style were put nearer than QGIS puts them: a point's or a marker line's mark offset (with the line's own offset) past the farthest RustGIS puts a mark, 10,000 points along a line or 100 points to its side, drawn at that, and one that doesn't read as a number, or offsets infinite both ways whose sum isn't a number, drawn at none.
+
+**Where you see it:** importing a QGIS project or style with marker offsets (`.qgs`, `.qgz`, `.qml`).
+
+**What to do:** Check the layer's markers in RustGIS (its Symbology) and move them where the drawing matters.
+
 ### `approximated.terrain-tiles` { #approximated.terrain-tiles }
 
 A 3D terrain's elevation tiles couldn't be read, with no coarser tile to stand in for them, so the ground they cover has no known height and was drawn at 0 m. A lake with a level of its own keeps it.
@@ -950,6 +1019,22 @@ A web style draws part of a layer's symbology differently from the map, such as 
 **Where you see it:** sharing a layer's MapLibre style (`share.webStyle`, a web layer) whose line widths by a field grow **By area**: the style's `line-width` grows in a straight line between the two values; or one whose label classes have a priority field, which the style doesn't hold.
 
 **What to do:** Set the layer's symbology to what the style can draw (for widths by a field, Scaling In a straight line, and no Width expression over them), then share or export the style again.
+
+### `approximated.qgis-export` { #approximated.qgis-export }
+
+An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, gradient and shapeburst fills written as their first colour, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
+
+**Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
+
+**What to do:** Check the layer in QGIS after loading the style, and set the part the notice names by hand there.
+
+### `approximated.qgis-import` { #approximated.qgis-import }
+
+A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't).
+
+**Where you see it:** importing a QGIS style (**Import QGIS Style…** in the Symbology pane, `style.importQgis`) or opening a QGIS project (`project.importQgis`) whose layers have a heat map, point clusters or displacement, or a 2.5D renderer.
+
+**What to do:** Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and shows its legend as the layer's point symbol, which can't be set).
 
 ### `approximated.service-style` { #approximated.service-style }
 
@@ -1053,7 +1138,7 @@ The output of a GeoLibre tool is taken to be in the coordinate system of the too
 
 The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.
 
-**Where you see it:** reading a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
+**Where you see it:** reading a GeoPackage table in the undefined Cartesian system (srs_id -1), or a GeoTIFF or a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
 
 **What to do:** If the coordinates are in another unit, or have a place on the globe, give the coordinate system ("crs" when adding the data, or Define Projection).
 

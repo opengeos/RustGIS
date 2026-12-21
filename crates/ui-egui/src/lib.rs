@@ -63,6 +63,7 @@ mod fontloading;
 mod geocodeui;
 mod geolibreui;
 mod geometrycalc;
+mod georefcrs;
 mod globe_drape;
 mod graphicformat;
 mod holdwatch;
@@ -164,6 +165,8 @@ mod threadsui;
 mod tilelayer;
 mod tilelegend;
 mod tilt_drape;
+#[cfg(not(target_arch = "wasm32"))]
+mod tilt_place;
 mod tilt_settle;
 mod timebar;
 mod uicmds;
@@ -745,9 +748,16 @@ impl WindowTurns {
     }
 }
 
-/// How many windows may be under way off the frame, being read or waiting for their turn: each
-/// holds a thread.
+/// How many off-frame window and whole-file download reads may be under way at once, being read or
+/// waiting for their turn: each holds a thread. Whole-file download workers leave at least 4 places
+/// free for COG window reads so downloads cannot crowd them out (#4965).
 const MAX_WINDOW_READS: usize = 16;
+
+/// Places under [`MAX_WINDOW_READS`] kept for COG window reads (#4965): a window read is refused
+/// outright when all places are taken, whereas whole-file downloads queue in
+/// [`UiState::page_queue`] until a place in their share is free.
+#[cfg(not(target_arch = "wasm32"))]
+const WINDOW_READS_KEPT_FOR_WINDOWS: usize = 4;
 
 /// How many Parquet tables may be read by range at once ([`TableRead`]): each may fetch up to
 /// `remote::READ_BUDGET` and decode what it fetched.
@@ -796,9 +806,13 @@ pub(crate) struct UnderWay {
     pub rows: Option<(u64, u64)>,
 }
 
+/// Value written into a whole-file download worker's slot ([`PageRead`]).
+#[cfg(not(target_arch = "wasm32"))]
+type PageReadValue = Result<(std::sync::Arc<Vec<u8>>, String, rustgis_engine::cmd::raster::DownloadRead), String>;
+
 /// Where a download's shared bytes and worker read land ([`UiState::page_reads`]).
 #[cfg(not(target_arch = "wasm32"))]
-type PageRead = Slot<Result<(std::sync::Arc<Vec<u8>>, String, rustgis_engine::cmd::raster::DownloadRead), String>>;
+type PageRead = Slot<PageReadValue>;
 
 /// See [`UiState::window_reads`].
 type WindowRead = (
@@ -851,13 +865,33 @@ fn read_download(
     let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(left.clone()))));
     // An ASCII grid's CRS must be text, as an import's is: a number or an object is refused, not read as none.
     let crs = raster::ascii_crs(p, name)?;
+    // A GrADS descriptor's `UNDEF` cells kept as values when `"undef"` is false (#3888).
+    let undef = raster::grads_undef(p)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         if raster::reads_rows(name) {
             return raster::read_download_rows(name, bytes.clone(), p);
         }
-        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, crs)
+        raster::read_download_shared_page(name, bytes.clone(), page, place, layers, crs, undef)
     }))
     .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the download"), payload.as_ref())))
+}
+
+/// Runs a window's read with its Cancel installed for data decoding and writing, and says a stop
+/// the same way as one from its range requests.
+#[cfg(not(target_arch = "wasm32"))]
+fn window_read<T>(leaving: &std::sync::Arc<std::sync::atomic::AtomicBool>, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _probe = rustgis_engine::data::progress::install(Some(std::sync::Arc::new(syncmark::Stop(leaving.clone()))));
+    read().map_err(|e| {
+        let cancelled = rustgis_engine::data::DataError::Cancelled.to_string();
+        // Readers may wrap cancellation with the address they actually read.
+        if leaving.load(std::sync::atomic::Ordering::Relaxed)
+            && (e.contains(rustgis_engine::render::rustgis_tiles::cog::STOPPED) || e == cancelled || e.ends_with(": cancelled"))
+        {
+            tl!("given up during its read: its project was closed, or more than 64 downloads started after it").to_string()
+        } else {
+            e
+        }
+    })
 }
 
 /// A shell's overrides of the Settings › Start-up preferences for one launch.
@@ -1021,6 +1055,13 @@ pub struct Services {
     /// waits for another copy: [`PrefUpdate::Busy`] instead. `None` where one copy of the app
     /// keeps its preferences (the browser): `save_pref` is used.
     pub update_pref: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Option<String>) -> PrefUpdate>>,
+    /// Like [`Services::update_pref`], letting the callback refuse to overwrite an unreadable or
+    /// newer-build value (`Err(())` -> [`PrefUpdate::Refused`]). On native desktop and mobile,
+    /// validates and writes under the cross-process settings lock (falling back to unlocked writes
+    /// with a once-a-session notice on shares that cannot be locked) and supersedes any queued
+    /// write for the key once replaced. On the browser, validates synchronously against the live
+    /// `localStorage` entry because HTML `localStorage` has no cross-tab lock (#5025).
+    pub update_pref_checked: Option<Box<dyn Fn(&str, &mut dyn FnMut(Option<&str>) -> Result<Option<String>, ()>) -> PrefUpdate>>,
     /// Saves again what `save_pref` left to save while another copy of the app saved its own
     /// preferences (the desktop's), waiting up to the given time for it (none during the run,
     /// a little as the app closes); whether any is still left. `None` where nothing is ever
@@ -1191,6 +1232,8 @@ pub struct ServiceBrowse {
     /// Feature layers are asked only for the features crossing the map's view (Only the map's
     /// area), not whole.
     pub area: bool,
+    /// The polygon layer map tile layers are added masked by (#2530), by name; none when `None`.
+    pub mask: Option<String>,
     /// The directories (and their types) opened before the one shown, the last most recent.
     pub back: Vec<(String, &'static str)>,
 }
@@ -1215,6 +1258,9 @@ pub struct TilesResolve {
     /// The document's answer, with the reach it was read at: what it names is judged by that,
     /// whatever the address's record says by the time it lands.
     pub slot: Slot<Result<(Vec<u8>, Reach), String>>,
+    /// The map a masked layer was asked for on (#2530): its mask is that map's polygon layer, so
+    /// the layer isn't added once another map is in view. `None` for a layer without a mask.
+    pub owner: Option<dialogs::MapOwner>,
 }
 
 /// A service layer waiting on a document before it is added. `dialog` tells whether the add came
@@ -1264,9 +1310,10 @@ pub(crate) fn fetch_detailed_into(url: &str) -> Slot<Result<Vec<u8>, Failure>> {
     fetch_document_as(url, |failure| failure)
 }
 
-/// [`fetch_detailed_into`], with a failure's message alone.
+/// [`fetch_detailed_into`], with a failure's message alone, led by its network code if the
+/// transport knows one (#4972).
 pub(crate) fn fetch_document_into(url: &str) -> Slot<Result<Vec<u8>, String>> {
-    fetch_document_as(url, |failure| failure.message)
+    fetch_document_as(url, |failure| failure.coded_message())
 }
 
 /// [`fetch_detailed_into`], its failure told as `told` gives it.
@@ -1325,7 +1372,7 @@ pub(crate) fn fetch_document_reaching(url: &str) -> Slot<Result<(Vec<u8>, Reach)
         url,
         cache::MAX_DOWNLOAD,
         Box::new(move |r| {
-            let r = r.map_err(|failure| failure.message).map(|fetched| {
+            let r = r.map_err(|failure| failure.coded_message()).map(|fetched| {
                 let reach = fetched.origin.reach();
                 if reach == Reach::Public {
                     cache::restrict_to_public(&asked);
@@ -1559,8 +1606,23 @@ pub struct UiState {
     pub(crate) label_weights: bool,
     /// Preserve unreadable saved shortcuts until the user explicitly resets them.
     pub(crate) shortcut_preferences_blocked: bool,
+    /// Saved shortcuts are stored as a non-string newer format that Reset All cannot replace.
+    pub(crate) shortcut_preferences_unreplaceable: bool,
+    /// Another copy of RustGIS changed readable saved shortcuts since this window loaded/saved;
+    /// keep changes session-only without repeating the notice until Reset All (#5025).
+    pub(crate) shortcut_preferences_overtaken: bool,
     /// The shortcut changes are too many to save: they apply only to this session.
     pub(crate) shortcut_preferences_full: bool,
+    /// A checked shortcut save found the preferences lock busy and will be retried.
+    pub(crate) shortcut_preferences_retry: bool,
+    /// Earliest time to retry a busy checked shortcut save.
+    pub(crate) shortcut_preferences_retry_at: Option<web_time::Instant>,
+    /// Replacement authority for an explicit Reset All: either immediate (fresh under the lock) or
+    /// pinned to the snapshot observed when a Reset All hit a busy lock (#5025).
+    pub(crate) shortcut_preferences_reset_target: Option<shortcutui::ShortcutReset>,
+    /// Last `shortcut_changes` preference payload this window loaded or persisted, so a concurrent
+    /// readable write by another window is not silently overwritten (#5025).
+    pub(crate) shortcut_preferences_base: Option<String>,
     pub tab_strip_rect: Option<egui::Rect>,
     /// Where the left and right panes were drawn on the last frame, while they show.
     pub pane_rects: [Option<egui::Rect>; 2],
@@ -1642,6 +1704,19 @@ pub struct UiState {
     /// Table reads cancelled or retired while their fetches were under way: each takes a place
     /// under [`MAX_TABLE_READS`] until its read ends (its slot is let go then).
     pub table_reads_ending: Vec<std::sync::Weak<std::sync::Mutex<Option<TableReadResult>>>>,
+    /// Recording generation (`ws.recording_gen`) that started each in-flight window/table download
+    /// (keyed by download id), so pre-existing or earlier-session reads never block or enter an
+    /// unrelated Record Task session (#5114).
+    pub(crate) recorded_downloads: std::collections::HashMap<u64, u64>,
+    /// Recording generation (`ws.recording_gen`) that queued each deferred `layer.addUrl` request
+    /// (keyed by `UrlRequest::key()`), so same-frame queued bbox reads block Stop Recording and
+    /// preserve ownership when drained in `logic()` (#5114).
+    pub(crate) recorded_url_requests: std::collections::HashMap<u64, u64>,
+    /// Inherited recording owner (`Option<u64>`) while draining a queued `UrlRequest` in `logic()`.
+    pub(crate) starting_recording_gen: Option<Option<u64>>,
+    /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
+    /// landing via `add_download`, checked by `record_step` (#5114).
+    pub(crate) landing_download_recording: Option<Option<u64>>,
     /// The project (`Session::opened`) the off-frame reads above are for: another one opened by
     /// an agent or a script, which skips [`RustGisApp::reset_replaced_project`], retires them too.
     pub reads_opened: u64,
@@ -1652,9 +1727,12 @@ pub struct UiState {
     /// whether its project was closed, and how far a GRIB record's requests have come (a window's
     /// tiles aren't counted).
     pub window_reads: Vec<WindowRead>,
-    /// PDF downloads whose page is being drawn on a thread before it is added (#2336): the
-    /// download, where its bytes and page land, and whether it was cancelled (or its project
-    /// closed). They take their turns with the windows' reads, and count against their limit.
+    /// Whole-file downloads (PDF pages, GRIB, Parquet, etc.) being read on a thread before they are
+    /// added (#2336): the download, where its bytes and read land, and whether it was cancelled (or
+    /// its project closed). They take their turns with the windows' reads and share
+    /// [`MAX_WINDOW_READS`], capped at `MAX_WINDOW_READS - WINDOW_READS_KEPT_FOR_WINDOWS` (counting
+    /// cancelled page threads still ending in [`UiState::windows_ending`]) so at least
+    /// [`WINDOW_READS_KEPT_FOR_WINDOWS`] places stay open for COG window reads (#4965).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) page_reads: Vec<(serviceui::Landed, PageRead, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
     /// Windows and pages cancelled while their threads were still reading or drawing: each takes a
@@ -1663,9 +1741,10 @@ pub struct UiState {
     /// The browser's windows' turns, one read at a time ([`WindowTurns`]).
     #[cfg(target_arch = "wasm32")]
     pub(crate) window_turns: WindowTurns,
-    /// PDF downloads waiting for a place among [`UiState::page_reads`] (past
-    /// [`MAX_WINDOW_READS`] reads under way), oldest first: the download, its bytes, and its page
-    /// to draw ([`rustgis_engine::cmd::raster::download_page`]).
+    /// Whole-file downloads waiting for a place among [`UiState::page_reads`] (once
+    /// [`MAX_WINDOW_READS`] total reads or `MAX_WINDOW_READS - WINDOW_READS_KEPT_FOR_WINDOWS` page
+    /// workers are under way, #4965), oldest first: the download, its bytes, and its page to draw
+    /// ([`rustgis_engine::cmd::raster::download_page`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) page_queue: Vec<(serviceui::Landed, Vec<u8>, (String, Option<String>, bool, bool))>,
     /// Service layers whose features are being read page by page (an ArcGIS layer's description
@@ -1905,7 +1984,13 @@ impl Default for UiState {
             shortcut_editor: shortcutui::Editor::default(),
             label_weights: false,
             shortcut_preferences_blocked: false,
+            shortcut_preferences_unreplaceable: false,
+            shortcut_preferences_overtaken: false,
             shortcut_preferences_full: false,
+            shortcut_preferences_retry: false,
+            shortcut_preferences_retry_at: None,
+            shortcut_preferences_reset_target: None,
+            shortcut_preferences_base: None,
             tab_strip_rect: None,
             pane_rects: [None; 2],
             in_use: inuse::InUse::default(),
@@ -1935,6 +2020,10 @@ impl Default for UiState {
             read_table: false,
             table_reads: Vec::new(),
             table_reads_ending: Vec::new(),
+            recorded_downloads: std::collections::HashMap::new(),
+            recorded_url_requests: std::collections::HashMap::new(),
+            starting_recording_gen: None,
+            landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
@@ -2193,6 +2282,9 @@ pub struct RustGisApp {
     /// An export writing its file on its own thread (see [`exportjob`]).
     #[cfg(not(target_arch = "wasm32"))]
     export_job: Option<exportjob::ExportJob>,
+    /// Completed STAC downloads whose mosaics wait for their map or the raster-workflow slot.
+    #[cfg(not(target_arch = "wasm32"))]
+    pending_mosaics: Vec<exportjob::PendingMosaic>,
     /// Add Data's and Load All's reads on their own thread, and those waiting (see [`readjob`]).
     #[cfg(not(target_arch = "wasm32"))]
     reads: readjob::Reads,
@@ -2650,6 +2742,8 @@ impl RustGisApp {
             workflow: analysispane::Workflow::default(),
             #[cfg(not(target_arch = "wasm32"))]
             export_job: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            pending_mosaics: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             reads: readjob::Reads::default(),
             #[cfg(any(target_arch = "wasm32", test))]
@@ -4015,6 +4109,7 @@ impl RustGisApp {
             None => return,
         };
         let mut held = 0usize;
+        let mut georef_held = 0usize;
         for picked in arrived {
             let PickedPaths { purpose, paths, kept } = picked;
             // Save/folder/plain-open pickers run their own continuation, keyed by request id.
@@ -4028,6 +4123,7 @@ impl RustGisApp {
             // A project replaced elsewhere may still have the old canvas's confirmation up; clear
             // it before it holds a path meant for the project now open.
             modeldesigner::forget_old_project(self);
+            analysispane::forget_gone_georef_question(self);
             if paths.is_empty() {
                 self.picked_paths_cancelled(&purpose);
                 continue;
@@ -4035,9 +4131,16 @@ impl RustGisApp {
             // A model's discard question keeps unrelated paths with it, as the save prompt does;
             // another picked model waits for its own confirmation instead.
             let model_import = purpose == "item" && self.ui.pending_open == Some("model.import");
-            if saveprompt::waiting(self) || (self.mb.asking() && !model_import) {
+            let save_asking = saveprompt::waiting(self);
+            let model_asking = self.mb.asking() && !model_import;
+            let georef_asking = self.workflow.georef_asking();
+            if save_asking || model_asking || georef_asking {
                 self.picked_paths_cancelled(&purpose);
-                held += 1;
+                if georef_asking && !save_asking && !model_asking {
+                    georef_held += paths.len();
+                } else {
+                    held += 1;
+                }
                 continue;
             }
             if let Err(e) = self.paths_picked(&purpose, &paths, ctx) {
@@ -4050,6 +4153,15 @@ impl RustGisApp {
             let text = crate::i18n::fmt(
                 "{n} other files weren't opened: open them again once you've answered about the unsaved changes.",
                 &[("n", &held.to_string())],
+            );
+            self.session.notify(text, false);
+        }
+        if georef_held == 1 {
+            self.session.notify(tl!("Another file wasn't opened: open it again once you've answered about the control points."), false);
+        } else if georef_held > 1 {
+            let text = crate::i18n::fmt(
+                "{n} other files weren't opened: open them again once you've answered about the control points.",
+                &[("n", &georef_held.to_string())],
             );
             self.session.notify(text, false);
         }
@@ -4859,7 +4971,7 @@ impl RustGisApp {
     }
 
     /// Whether background work is running that the user is shown, with its Cancel: an export, a
-    /// file or a layer being read, a download. A shell that draws its own interface
+    /// tool run, a file or a layer being read, a download. A shell that draws its own interface
     /// ([`RustGisApp::chrome`]) shows [`RustGisApp::background_status`] while it is.
     pub fn background_busy(&self) -> bool {
         chrome::background_busy(self)
@@ -4882,6 +4994,24 @@ impl RustGisApp {
     /// shell's interface in place ([`RustGisApp::chrome`]), at a finger's size.
     pub fn background_status(&mut self, ui: &mut egui::Ui) {
         chrome::background_status(self, ui);
+    }
+
+    /// How many rows need attention, open and needs rechecking alike (the count the desktop's
+    /// status-bar badge shows), for a shell's own badge ([`RustGisApp::chrome`]). Called each
+    /// frame, as that badge is, so the list's Resolved group sees what was fixed.
+    pub fn needs_attention_count(&mut self) -> usize {
+        self.ui.resolved_attention.observe(&self.session)
+    }
+
+    /// The badge's words for `count` rows that need attention.
+    pub fn needs_attention_label(count: usize) -> String {
+        diagnosticlog::badge_label(count)
+    }
+
+    /// The Needs attention list, with the rows' actions, for a shell's own sheet: every control at
+    /// least `finger` points on a side, and no action that opens a pane the shell doesn't draw.
+    pub fn needs_attention_sheet(&mut self, ui: &mut egui::Ui, finger: f32) {
+        diagnosticlog::sheet(self, ui, finger);
     }
 
     /// Whether this shell opens files by path (the desktop app; the web app picks them in the
@@ -5119,6 +5249,8 @@ impl RustGisApp {
         self.ui.reads_opened = self.session.opened;
         self.ui.data_links.clear();
         self.ui.starting_link = None;
+        self.ui.recorded_downloads.clear();
+        self.ui.recorded_url_requests.clear();
         self.retire_cog_probes();
         // A window being read stops at once, its header or tiles not yet asked for never asked
         // for: a window no download claims has no `Still` of its own to say its project is gone,
@@ -5277,6 +5409,14 @@ impl RustGisApp {
             // file's tables converted there (#4605).
             if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
                 return readjob::run(self, "layer.addDatabase", params);
+            }
+            // SQL queries run DuckDB off the frame unless the SQL pane already ran them (#4846).
+            if id == "layer.addSql" && params.get("ran").is_none_or(Value::is_null) {
+                return readjob::run(self, "layer.addSql", params);
+            }
+            // Tasks containing `layer.addSql` prepare their SQL queries off the frame (#4846).
+            if id == "task.run" && rustgis_engine::cmd::items::task_reads_ahead(&self.session, &params) {
+                return readjob::run(self, "task.run", params);
             }
             // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
@@ -5602,6 +5742,8 @@ impl RustGisApp {
             diskwatch::reading(self, id, &params);
         }
         self.session.new_map_basemap = Some(self.theme_basemap());
+        let before_url_keys: Option<(Option<Vec<u64>>, std::collections::HashSet<u64>)> =
+            self.ws.recording.is_some().then(|| (self.session.track_url_requests(), self.session.queued_url_keys().into_iter().collect()));
         let mut r = match dispatch {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
@@ -5706,13 +5848,41 @@ impl RustGisApp {
         if r.is_ok() && id == "tool.set" {
             self.ui.dynamic_text = None;
         }
-        // A queued area import records its step when layer.addDownload adds the result.
-        let queued_area = id == "layer.addUrl"
+        // A queued window or vector-area import records its step when layer.addDownload adds the
+        // result (covering both vector `bbox` reads and deferred raster `bbox` reads in the
+        // browser or `leave_downloads`).
+        let queued_window = id == "layer.addUrl"
             && r.as_ref().is_ok_and(|answer| answer["pending"] == true)
-            && params["url"]
-                .as_str()
-                .is_some_and(|url| rustgis_engine::cmd::layer::vector_url_extent(&params, url.trim()).is_ok_and(|area| area.is_some()));
-        if r.is_ok() && !queued_area {
+            && params.get("bbox").is_some_and(|v| !v.is_null() && v.as_bool() != Some(false));
+        let (before_url_keys, touched_requests) = match before_url_keys {
+            Some((prev, before)) => (Some(before), self.session.take_last_url_requests(prev)),
+            None => (None, Vec::new()),
+        };
+        if let (Some(before), Some(rec_gen)) = (before_url_keys, self.current_recording_gen()) {
+            for key in self.session.queued_url_keys() {
+                if !before.contains(&key) {
+                    self.ui.recorded_url_requests.insert(key, rec_gen);
+                }
+            }
+            // Also track a recording that joins an existing queued or in-flight request (same
+            // URL + params re-issued after recording started, #5114).
+            for number in touched_requests {
+                if let Some(key) = self.session.queued_url_key_for_request(number) {
+                    self.ui.recorded_url_requests.insert(key, rec_gen);
+                }
+                for (dl_id, _, p, _, _, _) in &self.ui.window_reads {
+                    if p.get("request").and_then(Value::as_u64) == Some(number) {
+                        self.ui.recorded_downloads.insert(*dl_id, rec_gen);
+                    }
+                }
+                for t in &self.ui.table_reads {
+                    if t.params.get("request").and_then(Value::as_u64) == Some(number) {
+                        self.ui.recorded_downloads.insert(t.id, rec_gen);
+                    }
+                }
+            }
+        }
+        if r.is_ok() && !queued_window {
             if resolved_lineage == Some(true) {
                 if self.ws.recording.is_some() {
                     self.session.notify(
@@ -5903,10 +6073,125 @@ impl RustGisApp {
         }
     }
 
+    /// Remaps a window/bbox `layer.addDownload` parameter payload into the replayable
+    /// `layer.addUrl` parameter payload recorded by Record Task (shared by [`Self::records_command`]
+    /// and [`Self::record_step`] so both agree on window/bbox downloads, #5104).
+    fn remap_window_download(params: &Value) -> Option<Value> {
+        if !(params.get("window").is_some_and(Value::is_object) || params.get("bbox").is_some_and(Value::is_array)) {
+            return None;
+        }
+        let mut again = params.clone();
+        if let Some(o) = again.as_object_mut() {
+            let window = o.remove("window");
+            o.remove("id");
+            o.remove("request");
+            if let Some(Value::Object(window)) = window {
+                o.extend(window);
+            }
+            // The rows of a box of a GRIB record (#3055): the range marked on the address is its
+            // `"bytes"` again, and an address whose name doesn't say GRIB is one by `"format"`, as
+            // it was asked.
+            let marked = o.get("url").and_then(Value::as_str).map(rustgis_engine::render::rustgis_tiles::cache::split_range);
+            if let Some((url, Some((first, last)))) = marked.map(|(u, r)| (u.to_string(), r)) {
+                let named = rustgis_engine::data::raster::grib::is_grib_name(url.split(['?', '#']).next().unwrap_or(&url));
+                o.insert("url".into(), json!(url));
+                o.insert("bytes".into(), json!([first, last]));
+                if !named {
+                    o.insert("format".into(), json!("grib"));
+                }
+            }
+        }
+        Some(again)
+    }
+
+    /// Active recording generation (`ws.recording_gen`), or `None` when not recording.
+    fn current_recording_gen(&self) -> Option<u64> {
+        self.ws.recording.is_some().then_some(self.ws.recording_gen)
+    }
+
+    /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
+    /// Keep aligned with the skip rules in [`Self::record_step`] (except the 200-step cap, which
+    /// still notifies once in `record_step`).
+    pub(crate) fn records_command(&self, id: &str, params: &Value) -> bool {
+        let remapped;
+        let (id, params) = if id == "layer.addDownload"
+            && let Some(again) = Self::remap_window_download(params)
+        {
+            remapped = again;
+            ("layer.addUrl", &remapped)
+        } else {
+            (id, params)
+        };
+        if id.starts_with("ui.")
+            || id.starts_with("task.")
+            || id.starts_with("project.")
+            || matches!(
+                id,
+                "edit.undo"
+                    | "edit.redo"
+                    | "layer.select"
+                    | "edit.applyShapeConversion"
+                    | "layer.pasteSymbology"
+                    | "layer.paste"
+                    | "layer.addDownload"
+            )
+        {
+            return false;
+        }
+        if !self.session.registry.get(id).is_some_and(|c| c.mutates || id == "share.exportTable") {
+            return false;
+        }
+        if self.ui.landing_summary && matches!(id, "cube.trend" | "cube.reduce") {
+            return false;
+        }
+        if matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()) {
+            return false;
+        }
+        let private_filter = id == "layer.addUrl" && params.get("where").is_some_and(rustgis_engine::sources::private_filter);
+        if private_filter || rustgis_engine::sources::holds_secret(params) {
+            return false;
+        }
+        serde_json::to_vec(params).map_or(0, |b| b.len()) <= MAX_STEP_BYTES
+    }
+
+    /// Label of an in-flight or same-frame queued window/area read (`ui.window_reads`,
+    /// `ui.table_reads`, or queued `layer.addUrl` requests) started during the active recording
+    /// session that will append a `layer.addUrl` step when it lands (#5104, #5114).
+    fn recorded_window_read_name(&self) -> Option<&'static str> {
+        let current_gen = self.current_recording_gen()?;
+        let records = |url: &str, p: &Value| {
+            let mut params = p.clone();
+            if params.is_object() {
+                params["url"] = json!(url);
+            }
+            self.records_command("layer.addDownload", &params)
+        };
+        let owns = |id: u64| self.ui.recorded_downloads.get(&id) == Some(&current_gen);
+        let window_pending = self.ui.window_reads.iter().any(|(id, url, p, _, left, _)| {
+            owns(*id) && !left.load(std::sync::atomic::Ordering::Relaxed) && self.session.download_under_way(*id) && records(url, p)
+        });
+        let table_pending =
+            self.ui.table_reads.iter().any(|t| owns(t.id) && self.session.download_under_way(t.id) && records(&t.url, &t.params));
+        let queued_pending = self.session.has_queued_url_request(|key, p| {
+            if self.ui.recorded_url_requests.get(&key) != Some(&current_gen) {
+                return false;
+            }
+            if p.get("window").is_some_and(Value::is_object) {
+                self.records_command("layer.addDownload", p)
+            } else {
+                let has_bbox =
+                    p.get("bbox").is_some_and(|v| v.is_array() || v.as_str().is_some_and(|s| s.trim().eq_ignore_ascii_case("view")));
+                has_bbox && self.records_command("layer.addUrl", p)
+            }
+        });
+        (window_pending || table_pending || queued_pending)
+            .then(|| self.session.registry.get("layer.addUrl").map_or(tl_raw!("Add Layer from URL"), |c| c.label))
+    }
+
     /// Record Task: adds a command that changed the project or exported a table as a step. Not
     /// panes and dialogs (`ui.*`), tasks themselves, or what only moves the view. A colour, outline
     /// or transparency set again on the same layer (dragged in its picker) updates the step it just
-    /// made.
+    /// made. Keep the skip rules aligned with `records_command` (desktop Stop Recording guard).
     /// `active` is the active layer's name from [`Self::layer_acted_on`], read before it ran.
     fn record_step(&mut self, id: &str, params: &Value, active: Option<(String, bool)>) {
         if self.ws.recording.is_none() {
@@ -5989,31 +6274,17 @@ impl RustGisApp {
             finished = again;
             (id, &finished)
         } else if id == "layer.addDownload"
-            && (params.get("window").is_some_and(Value::is_object) || params.get("bbox").is_some_and(Value::is_array))
+            && let Some(again) = Self::remap_window_download(params)
         {
+            // Only record a landed window/area download into the recording session that started it
+            // (#5114); pre-existing or earlier-session reads do not enter an unrelated recording.
+            if let Some(owner) = self.ui.landing_download_recording
+                && owner != self.current_recording_gen()
+            {
+                return;
+            }
             // A window read on a thread: the step is the command that reads it, which a replay
             // runs again from its address.
-            let mut again = params.clone();
-            if let Some(o) = again.as_object_mut() {
-                let window = o.remove("window");
-                o.remove("id");
-                o.remove("request");
-                if let Some(Value::Object(window)) = window {
-                    o.extend(window);
-                }
-                // The rows of a box of a GRIB record (#3055): the range marked on the address is
-                // its `"bytes"` again, and an address whose name doesn't say GRIB is one by
-                // `"format"`, as it was asked.
-                let marked = o.get("url").and_then(Value::as_str).map(rustgis_engine::render::rustgis_tiles::cache::split_range);
-                if let Some((url, Some((first, last)))) = marked.map(|(u, r)| (u.to_string(), r)) {
-                    let named = rustgis_engine::data::raster::grib::is_grib_name(url.split(['?', '#']).next().unwrap_or(&url));
-                    o.insert("url".into(), json!(url));
-                    o.insert("bytes".into(), json!([first, last]));
-                    if !named {
-                        o.insert("format".into(), json!("grib"));
-                    }
-                }
-            }
             finished = again;
             ("layer.addUrl", &finished)
         } else {
@@ -6356,6 +6627,9 @@ impl RustGisApp {
             "ui.pane.webData" => toggle_right(&mut self.ui, RightPane::WebData),
             "ui.pane.bookmarks" => toggle_right(&mut self.ui, RightPane::Bookmarks),
             "ui.pane.format" => toggle_right(&mut self.ui, RightPane::Format),
+            // The Georeference section on a raster layer, from its right-click menu; asks before dropping
+            // the points of another.
+            "ui.georeference" => analysispane::open_georeference(self, p)?,
             // The Labeling pane, on `{"layer": id}` when given (a layer's right-click menu).
             "ui.pane.labeling" => {
                 // The layer given, else the selected one; checked before it is selected, so a
@@ -6759,7 +7033,13 @@ impl RustGisApp {
                 if p.get("remember").and_then(Value::as_bool) != Some(false) {
                     self.save_pref("ui.map.gpu", if self.map.gpu_enabled { "1" } else { "0" });
                 }
-                self.map.invalidate();
+                // Turned off, what the map holds on the card is let go (the tilted map's placed
+                // mesh too), even while a layout is shown instead of the map.
+                if self.map.gpu_enabled {
+                    self.map.invalidate();
+                } else {
+                    self.map.drop_gpu();
+                }
             }
             "ui.commandSearch" => self.ui.command_search = Some(String::new()),
             "ui.about" => self.ui.about = true,
@@ -6966,7 +7246,7 @@ impl RustGisApp {
                         rustgis_engine::render::rustgis_tiles::cache::MAX_DOWNLOAD
                     },
                     Box::new(move |r| {
-                        let r = r.map(|fetched| (fetched.bytes, fetched.origin.reach())).map_err(|failure| failure.message);
+                        let r = r.map(|fetched| (fetched.bytes, fetched.origin.reach())).map_err(|failure| failure.coded_message());
                         *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                     }),
                 );
@@ -7094,9 +7374,10 @@ impl RustGisApp {
                 }
                 // The Type shown is the connection's.
                 self.dialogs.mode = kind;
-                // Another service: its own list, unfiltered (Open keeps the way back).
+                // Another service: its own list, unfiltered and unmasked (Open keeps the way back).
                 self.ui.service_browse.filter.clear();
                 self.ui.service_browse.back.clear();
+                self.ui.service_browse.mask = None;
                 let mut source = json!({"url":url});
                 if let Some(connection) = &connection {
                     source["connection"] = json!(connection);
@@ -7662,14 +7943,19 @@ impl RustGisApp {
             // Record Task: starts recording, or stops and makes the task (named `name`, else
             // "Recorded Task"). Says whether it is recording and how many steps it has.
             "ui.taskRecord" => {
-                #[cfg(not(target_arch = "wasm32"))]
-                if self.ws.recording.is_some()
-                    && let Some(tool) = crate::exportjob::recorded_running_name(self)
-                {
-                    return Err(crate::i18n::fmt(
-                        "{tool} is still running: wait for it, or cancel it, before stopping recording.",
-                        &[("tool", tl_raw!(tool))],
-                    ));
+                if self.ws.recording.is_some() {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    let running = crate::exportjob::recorded_running_name(self)
+                        .or_else(|| crate::readjob::recorded_running_name(self))
+                        .or_else(|| self.recorded_window_read_name());
+                    #[cfg(target_arch = "wasm32")]
+                    let running = self.recorded_window_read_name();
+                    if let Some(tool) = running {
+                        return Err(crate::i18n::fmt(
+                            "{tool} is still running: wait for it, or cancel it, before stopping recording.",
+                            &[("tool", tl_raw!(tool))],
+                        ));
+                    }
                 }
                 match self.ws.recording.take() {
                     None => {
@@ -8829,10 +9115,24 @@ impl RustGisApp {
             // How the bytes are read, as `layer.addData` takes it (a command asking by
             // address, such as a plugin's: the dialog gives none of these).
             // "fields": a Parquet table's columns read (#3539); "columns": a GeoParquet's nested
-            // columns (#3889); "scaled": a raster's values as stored.
-            for k in
-                ["x", "y", "wkt", "crs", "encoding", "delimiter", "paperSpace", "blocks", "stream", "as", "fields", "columns", "scaled"]
-            {
+            // columns (#3889); "scaled": a raster's values as stored; "undef": a GrADS grid's UNDEF
+            // cells kept as values (#3888).
+            for k in [
+                "x",
+                "y",
+                "wkt",
+                "crs",
+                "encoding",
+                "delimiter",
+                "paperSpace",
+                "blocks",
+                "stream",
+                "as",
+                "fields",
+                "columns",
+                "scaled",
+                "undef",
+            ] {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
                 }
@@ -8941,7 +9241,7 @@ impl RustGisApp {
                                         *read_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(fetched.origin.reach());
                                         fetched.bytes
                                     })
-                                    .map_err(|failure| failure.message);
+                                    .map_err(|failure| failure.coded_message());
                                 *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
                             }),
                         );
@@ -8949,9 +9249,14 @@ impl RustGisApp {
                     if project {
                         *read_at.lock().unwrap_or_else(|e| e.into_inner()) = Some(Reach::Public);
                     }
-                    rustgis_engine::cmd::layer::download_data_from(
+                    // Of a zip, only the members "layer" picks, by range where the server answers
+                    // ranges (#5084); not for a byte range asked for, nor with "whole": true.
+                    let whole = p.get("whole").and_then(rustgis_engine::cmd::bool_value) == Some(true);
+                    let layer = p.get("layer").and_then(Value::as_str).filter(|_| range.is_none() && !project && !whole);
+                    rustgis_engine::cmd::layer::download_data_picking(
                         &url,
                         public,
+                        layer,
                         if q.get("geolibreProject").and_then(Value::as_bool) == Some(true) {
                             rustgis_engine::map::geolibre::MAX_TEXT
                         } else if let Some((first, last)) = range {
@@ -9130,8 +9435,8 @@ impl RustGisApp {
                 let why = tl!("given up before it was read: its project was closed, or more than 64 downloads started after it");
                 self.landed_failed(landed.id, &landed.url, &landed.params, why.to_string());
             }
-            // Those waiting take the places freed, oldest first.
-            while !self.ui.page_queue.is_empty() && self.windows_held() < MAX_WINDOW_READS {
+            // Those waiting take the places freed in their share, oldest first (#4965).
+            while !self.ui.page_queue.is_empty() && self.page_place_free() {
                 let (landed, bytes, page) = self.ui.page_queue.remove(0);
                 // Not started (no thread to be had): it waits at the front for a later frame.
                 if !self.draw_page(landed, bytes, page) {
@@ -9156,10 +9461,13 @@ impl RustGisApp {
             });
             for (id, url, mut p, r) in read {
                 let origin = connectiontree::take_origin_key(&mut p);
+                let owner = self.ui.recorded_downloads.remove(&id);
                 match r {
                     Ok(window) => {
                         let current = self.session.download_landed_window(id, window);
+                        let prev = self.ui.landing_download_recording.replace(owner);
                         self.add_download(serviceui::Landed { id, url, params: p, origin }, current);
+                        self.ui.landing_download_recording = prev;
                     }
                     Err(e) => self.landed_failed(id, &url, &p, e),
                 }
@@ -9246,6 +9554,7 @@ impl RustGisApp {
             Some((landed.url, landed.params))
         });
         let Some((url, mut p)) = cancelled else { return };
+        self.ui.recorded_downloads.remove(&id);
         connectiontree::take_origin_key(&mut p);
         let e = tl!("cancelled");
         self.session.request_failed(&p, e);
@@ -9321,8 +9630,34 @@ impl RustGisApp {
         }
         #[cfg(target_arch = "wasm32")]
         read();
+        let owner = self.ui.starting_recording_gen.unwrap_or_else(|| self.current_recording_gen());
+        if let Some(rec_gen) = owner {
+            self.ui.recorded_downloads.insert(id, rec_gen);
+        } else {
+            self.ui.recorded_downloads.remove(&id);
+        }
         self.ui.table_reads.push(TableRead { id, url, probe, params, slot, rows });
         Ok(Value::Null)
+    }
+
+    /// Drains queued `UrlRequest`s from the session into `add_url`, transferring each request's
+    /// recording ownership (`recorded_url_requests` -> `starting_recording_gen`) and pruning any
+    /// revoked keys (#5114).
+    fn drain_url_requests(&mut self) {
+        for request in self.session.take_url_requests() {
+            let notice_mark = self.session.notice_mark();
+            let recorded_gen = self.ui.recorded_url_requests.remove(&request.key());
+            let prev = self.ui.starting_recording_gen.replace(recorded_gen);
+            let r = self.add_url(request.params(), Some(&request), None);
+            self.ui.starting_recording_gen = prev;
+            if let Err(e) = r {
+                self.command_failed("layer.addUrl", &e, notice_mark);
+            }
+        }
+        if !self.ui.recorded_url_requests.is_empty() {
+            let live: std::collections::HashSet<u64> = self.session.queued_url_keys().into_iter().collect();
+            self.ui.recorded_url_requests.retain(|k, _| live.contains(k));
+        }
     }
 
     /// Adds the tables and vector areas that landed. A Parquet table that cannot be read by range
@@ -9347,6 +9682,7 @@ impl RustGisApp {
             rustgis_engine::data::source::remote::forget_file(&url);
             // The connection it was added from, named in Recent however it lands.
             let origin = connectiontree::take_origin_key(&mut params);
+            let owner = self.ui.recorded_downloads.remove(&id);
             let area = params.get("bbox").is_some_and(Value::is_array);
             let why = match r {
                 Err(e) if area => {
@@ -9354,7 +9690,9 @@ impl RustGisApp {
                     continue;
                 }
                 Ok(Some((dataset, report))) => {
+                    let prev = self.ui.landing_download_recording.replace(owner);
                     self.add_landed_read(serviceui::Landed { id, url, params, origin }, dataset, report);
+                    self.ui.landing_download_recording = prev;
                     continue;
                 }
                 Ok(None) => tl_raw!("it has a geometry column"),
@@ -9385,8 +9723,29 @@ impl RustGisApp {
         self.ui.window_reads.len() + pages + self.ui.windows_ending.len()
     }
 
+    /// Whether a whole-file download worker may start without crowding out COG window reads
+    /// (#4965): total held places must stay below [`MAX_WINDOW_READS`] and page workers (running
+    /// [`UiState::page_reads`] plus cancelled page threads still ending in
+    /// [`UiState::windows_ending`]) must stay below
+    /// `MAX_WINDOW_READS - WINDOW_READS_KEPT_FOR_WINDOWS`, keeping at least
+    /// [`WINDOW_READS_KEPT_FOR_WINDOWS`] places open for windows.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn page_place_free(&mut self) -> bool {
+        if self.windows_held() >= MAX_WINDOW_READS {
+            return false;
+        }
+        let ending_pages = self
+            .ui
+            .windows_ending
+            .iter()
+            .filter(|read| read.upgrade().is_some_and(|slot| slot.is::<std::sync::Mutex<Option<PageReadValue>>>()))
+            .count();
+        self.ui.page_reads.len() + ending_pages < MAX_WINDOW_READS - WINDOW_READS_KEPT_FOR_WINDOWS
+    }
+
     /// Says why a download or a window's read failed, and answers the command waiting for it.
     fn landed_failed(&mut self, id: u64, url: &str, p: &Value, e: String) {
+        self.ui.recorded_downloads.remove(&id);
         self.session.request_failed(p, &e);
         self.session.download_failed(id);
         rustgis_engine::cmd::geolibre::discard_pending(&mut self.session, p);
@@ -9409,7 +9768,8 @@ impl RustGisApp {
     ) -> Result<Value, String> {
         let held = self.windows_held();
         let asked = rustgis_engine::cmd::layer::window_asked_in(&self.session, p, seen).and_then(|asked| {
-            // PDF pages being drawn take places too, as do cancelled ones whose threads go on.
+            // Whole-file download workers take at most MAX_WINDOW_READS - WINDOW_READS_KEPT_FOR_WINDOWS
+            // places, so reaching MAX_WINDOW_READS means window reads themselves fill the rest (#4965).
             if held >= MAX_WINDOW_READS {
                 return Err(i18n::fmt(
                     "{url}: {count} windows are being read already: ask again once one has been added",
@@ -9457,25 +9817,16 @@ impl RustGisApp {
                 let turn = window_turn(&leaving);
                 let read = if turn.is_some() {
                     use rustgis_engine::render::rustgis_tiles::cache;
-                    // On a thread no command's catch reaches: a bug must not leave it running forever.
-                    let read = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        cache::with_optional_still(claimed, || {
-                            cache::with_optional_still(wanted, || {
-                                cache::with_progress(counted, || rustgis_engine::cmd::layer::read_cog_window_until(&asked, &leaving))
+                    window_read(&leaving, || {
+                        // On a thread no command's catch reaches: a bug must not leave it running forever.
+                        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                            cache::with_optional_still(claimed, || {
+                                cache::with_optional_still(wanted, || {
+                                    cache::with_progress(counted, || rustgis_engine::cmd::layer::read_cog_window_until(&asked, &leaving))
+                                })
                             })
-                        })
-                    }));
-                    let read = read.unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the window"), payload.as_ref())));
-                    // Stopped by `left`: said as one given up before its turn is. A read that failed
-                    // for its own reason keeps it.
-                    read.map_err(|e| {
-                        if leaving.load(std::sync::atomic::Ordering::Relaxed)
-                            && e.contains(rustgis_engine::render::rustgis_tiles::cog::STOPPED)
-                        {
-                            tl!("given up during its read: its project was closed, or more than 64 downloads started after it").to_string()
-                        } else {
-                            e
-                        }
+                        }))
+                        .unwrap_or_else(|payload| Err(crate::bug(tl!("Reading the window"), payload.as_ref())))
                     })
                 } else {
                     Err(tl!("given up before its read began: its project was closed, or more than 64 downloads started after it")
@@ -9558,18 +9909,25 @@ impl RustGisApp {
         let shown = rustgis_engine::sources::address_in_message(&url);
         self.session.notify(i18n::fmt("Reading {url}…", &[("url", &shown)]), false);
         let id = claim.unwrap_or_else(|| self.start_url_download());
+        let owner = self.ui.starting_recording_gen.unwrap_or_else(|| self.current_recording_gen());
+        if let Some(rec_gen) = owner {
+            self.ui.recorded_downloads.insert(id, rec_gen);
+        } else {
+            self.ui.recorded_downloads.remove(&id);
+        }
         self.ui.window_reads.push((id, url, q, slot, left, progress));
         Ok(Value::Null)
     }
 
-    /// Draws a downloaded PDF's page, or reads a downloaded GRIB file, on a thread
+    /// Draws a downloaded PDF's page, or reads a downloaded whole-file raster/table, on a thread
     /// ([`rustgis_engine::cmd::raster::read_download_shared_page`]),
     /// to be added with its bytes once drawn ([`UiState::page_reads`]). `page`: its file name, page
     /// and whether it is placed ([`download_page`]). Drawn one at a time with the windows' reads;
-    /// past [`MAX_WINDOW_READS`] under way, or where the OS gives no thread, it waits in
+    /// once [`MAX_WINDOW_READS`] total reads or `MAX_WINDOW_READS - WINDOW_READS_KEPT_FOR_WINDOWS`
+    /// page workers are under way (#4965), or where the OS gives no thread, it waits in
     /// [`UiState::page_queue`] and is tried again each frame: held, listed under way and
-    /// cancellable, until a thread can be had (never drawn on the frame, and the download isn't
-    /// lost). Returns false only while the read is waiting to retry. Cancel takes it
+    /// cancellable, until a place and thread can be had (never drawn on the frame, and the download
+    /// isn't lost). Returns false only while the read is waiting to retry. Cancel takes it
     /// off the list and gives up its turn; a GRIB file's read under way stops once the message or
     /// band it is on is done ([`read_download`]), and a drawing under way (one step the renderer
     /// can't stop) finishes, its page dropped.
@@ -9586,7 +9944,7 @@ impl RustGisApp {
             self.landed_failed(landed.id, &landed.url, &landed.params, error);
             return true;
         }
-        if self.windows_held() >= MAX_WINDOW_READS {
+        if !self.page_place_free() {
             self.ui.page_queue.push((landed, bytes, (name, page, place, layers)));
             return false;
         }
@@ -9835,8 +10193,16 @@ impl RustGisApp {
                         != rustgis_engine::render::rustgis_tiles::logins::origin(&template);
                     self.notice_service_query_loss(resolve.withheld_addresses);
                     let mut p = resolve.params;
-                    p["tiles"] = json!(template);
                     let title = p["name"].as_str().unwrap_or("").to_string();
+                    if resolve.owner.is_some_and(|owner| !owner.holds(&self.session)) {
+                        let e = i18n::fmt(
+                            "{name}: the map in view changed while its tileset was read, so it wasn't added with that map's mask",
+                            &[("name", &title)],
+                        );
+                        self.report_step(dialog, pending.as_deref(), Err(e));
+                        continue;
+                    }
+                    p["tiles"] = json!(template);
                     let before = self.session.sources.changes();
                     let r = self.run_with_prepared(
                         "service.add",
@@ -10129,12 +10495,7 @@ impl RustGisApp {
         pluginstart::run_next(self, ctx);
         // Addresses commands asked for where they couldn't download themselves (the browser):
         // fetched off the frame and added when they land, as Home › Add › Add Data › From URL does.
-        for request in self.session.take_url_requests() {
-            let notice_mark = self.session.notice_mark();
-            if let Err(e) = self.add_url(request.params(), Some(&request), None) {
-                self.command_failed("layer.addUrl", &e, notice_mark);
-            }
-        }
+        self.drain_url_requests();
         // Plugin commands that waited for `host.fetch` answers (the browser) run again once
         // they are in; their errors are notices already.
         pluginstart::run_again(self, ctx);
@@ -10195,6 +10556,9 @@ impl RustGisApp {
         self.save_relief_presets();
         // After the frame's other saves, so one that found another copy saving is tried again.
         if let Some(retry) = sourcespane::retry_prefs(self) {
+            ctx.request_repaint_after(retry);
+        }
+        if let Some(retry) = shortcutui::retry_save(self) {
             ctx.request_repaint_after(retry);
         }
         cswui::poll(self);
@@ -10674,6 +11038,8 @@ impl RustGisApp {
         workspacepanes::end_frame(self, &ctx);
         detach::end_frame(self, &ctx);
         mapview::confirm_delete(self, &ctx);
+        analysispane::confirm_georeference(self, &ctx);
+        analysispane::confirm_georef_crs(self, &ctx);
         autosave::offer(self, &ctx);
         saveprompt::show(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -10742,6 +11108,7 @@ impl RustGisApp {
         // What a save during `ui` left to save (the data sources, other settings) is tried again
         // on a later frame, which an idle window wouldn't otherwise draw.
         sourcespane::wake_after_ui(self, &ctx);
+        shortcutui::wake_after_ui(self, &ctx);
         // egui times clicks by the frame they arrive in: at a slow frame rate the two clicks of a
         // double-click land too far apart for its default delay (#1321). It reads the delay when
         // the next frame begins, before that frame's `logic`, so it's set here, from this frame's
@@ -12465,6 +12832,249 @@ mod record_tests {
         assert_eq!(rustgis_engine::cmd::layer::byte_range(step, unnamed), Ok(Some((0, 87))), "replayed, the range is read");
     }
 
+    /// Stopping Record Task while a recordable window/bbox download (`ui.window_reads`) is still
+    /// in flight is refused until the read lands, after which the remapped `layer.addUrl` step is
+    /// recorded cleanly (#5104).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_recording_waits_for_pending_window_download_and_records_it() {
+        use std::sync::atomic::Ordering;
+        let _turn = crate::fetching::turn();
+        let slow = crate::fetching::slow_ranges(rustgis_engine::data::raster::cog::example(1024, 256));
+        let url = format!("{}/scene.tif", slow.origin);
+        rustgis_engine::render::rustgis_tiles::cog::info_blocking(&url).unwrap();
+        slow.open.store(false, Ordering::Relaxed);
+
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.taskRecord", json!({})).unwrap();
+
+        // Plain `layer.addDownload` without window/bbox and secret-bearing window URLs are not
+        // recordable, while clean window/bbox downloads are.
+        assert!(!app.records_command("layer.addDownload", &json!({"id": 1, "url": "https://example.com/a.geojson"})));
+        assert!(app.records_command(
+            "layer.addDownload",
+            &json!({"url": "https://example.com/scene.tif", "window": {"bbox": "view", "cellSize": 30}})
+        ));
+        assert!(app.records_command("layer.addDownload", &json!({"url": "https://example.com/scene.tif", "bbox": [0, 0, 1, 1]})));
+        assert!(!app.records_command(
+            "layer.addDownload",
+            &json!({"url": "https://example.com/scene.tif?token=secret", "window": {"bbox": "view"}})
+        ));
+
+        // Start a real window download and hold its tile read on the test server.
+        app.run("ui.addUrl", json!({"url": url, "bbox": [10.25, 45.5, 10.5, 45.75], "name": "RecordedWindow"})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while slow.held.load(Ordering::Relaxed) == 0 {
+            assert!(std::time::Instant::now() < deadline, "no window range request held");
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: wait for held window tile request
+        }
+        assert!(app.recorded_window_read_name().is_some());
+        let err = app.run("ui.taskRecord", json!({"name": "Early"})).unwrap_err();
+        assert!(err.contains("still running"), "unexpected stop error: {err}");
+        assert!(app.ws.recording.is_some(), "recording must stay active after refused stop");
+
+        // Release the window read and poll until it lands into the map.
+        slow.open.store(true, Ordering::Relaxed);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !app.ui.window_reads.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "window read did not land");
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: wait for released window read to land
+        }
+        assert!(app.recorded_window_read_name().is_none());
+        assert!(app.session.map().layer_by_name("RecordedWindow").is_some());
+
+        // Stopping now succeeds and includes the remapped `layer.addUrl` step.
+        let done = app.run("ui.taskRecord", json!({"name": "Window Task"})).unwrap();
+        assert_eq!(done["recording"], json!(false));
+        assert_eq!(done["steps"], json!(1));
+        let task = app.session.project.tasks.last().expect("recorded task saved");
+        assert_eq!(task.name, "Window Task");
+        assert_eq!(task.steps.len(), 1);
+        assert_eq!(task.steps[0].command, "layer.addUrl");
+        assert_eq!(task.steps[0].params["url"], json!(url));
+        assert_eq!(task.steps[0].params["bbox"], json!([10.25, 45.5, 10.5, 45.75]));
+
+        // Cancelling an in-flight window download immediately unblocks stopping Record Task.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let cancel_id = app.start_url_download();
+        app.ui.recorded_downloads.insert(cancel_id, app.ws.recording_gen);
+        app.ui.window_reads.push((
+            cancel_id,
+            url.clone(),
+            json!({"name": "CancelWindow", "window": {"bbox": [10.25, 45.5, 10.5, 45.75]}}),
+            Default::default(),
+            Default::default(),
+            None,
+        ));
+        assert!(app.run("ui.taskRecord", json!({"name": "Blocked"})).is_err());
+        app.cancel_download(cancel_id);
+        assert!(app.recorded_window_read_name().is_none());
+        let stopped = app.run("ui.taskRecord", json!({"name": "Empty"})).unwrap();
+        assert_eq!(stopped["recording"], json!(false));
+
+        // An in-flight vector bbox read (`ui.table_reads`) also blocks Stop Recording until it
+        // lands or is cancelled, while a non-bbox or secret-bearing table read does not.
+        app.run("ui.taskRecord", json!({})).unwrap();
+        let plain_table = app.start_url_download();
+        app.ui.recorded_downloads.insert(plain_table, app.ws.recording_gen);
+        app.ui.table_reads.push(crate::TableRead {
+            id: plain_table,
+            url: "https://example.com/data.parquet".into(),
+            probe: serde_json::Value::Null,
+            params: json!({"name": "TableOnly"}),
+            slot: Default::default(),
+            rows: None,
+        });
+        assert!(app.recorded_window_read_name().is_none(), "non-bbox table read must not block Stop");
+        app.cancel_download(plain_table);
+
+        let bbox_table = app.start_url_download();
+        app.ui.recorded_downloads.insert(bbox_table, app.ws.recording_gen);
+        let bbox_slot: crate::Slot<crate::TableReadResult> = Default::default();
+        app.ui.table_reads.push(crate::TableRead {
+            id: bbox_table,
+            url: "https://example.com/roads.fgb".into(),
+            probe: serde_json::Value::Null,
+            params: json!({"name": "Roads", "bbox": [10.0, 45.0, 11.0, 46.0]}),
+            slot: bbox_slot.clone(),
+            rows: None,
+        });
+        assert!(app.recorded_window_read_name().is_some());
+        let err = app.run("ui.taskRecord", json!({"name": "EarlyBbox"})).unwrap_err();
+        assert!(err.contains("still running"), "unexpected stop error for table_reads bbox: {err}");
+        let mut ds = rustgis_engine::data::Dataset::new(
+            "Roads",
+            rustgis_engine::data::GeometryType::Point,
+            vec![rustgis_engine::data::Field::new("n", rustgis_engine::data::FieldType::Integer)],
+        );
+        ds.push(
+            Some(rustgis_engine::data::Geometry::Point(rustgis_engine::data::Coord::new(10.5, 45.5))),
+            vec![rustgis_engine::data::Value::Int(1)],
+        );
+        *bbox_slot.lock().unwrap() = Some(Ok(Some((ds, rustgis_engine::data::ReadReport::default()))));
+        app.poll_data_downloads();
+        assert!(app.ui.table_reads.is_empty());
+        assert!(app.recorded_window_read_name().is_none());
+        let done = app.run("ui.taskRecord", json!({"name": "Bbox Task"})).unwrap();
+        assert_eq!(done["recording"], json!(false));
+        assert_eq!(done["steps"], json!(1));
+        let task = app.session.project.tasks.last().expect("recorded bbox task");
+        assert_eq!(task.steps[0].command, "layer.addUrl");
+        assert_eq!(task.steps[0].params["url"], json!("https://example.com/roads.fgb"));
+        assert_eq!(task.steps[0].params["bbox"], json!([10.0, 45.0, 11.0, 46.0]));
+
+        // #5114 (1): A bbox `layer.addUrl` queued earlier in the same UI pass (before `logic()`
+        // drains `take_url_requests`) blocks Stop Recording when queued during this recording,
+        // transfers recording ownership through `drain_url_requests()` into `table_reads`, and a
+        // pre-existing queued bbox request neither blocks Stop nor inherits recording ownership.
+        let pre_url = format!("{}/pre.fgb", slow.origin);
+        let active_url = format!("{}/active.fgb", slow.origin);
+        slow.open.store(false, Ordering::Relaxed);
+        let pre_queued = app.run("layer.addUrl", json!({"url": pre_url, "bbox": [1.0, 2.0, 3.0, 4.0]})).unwrap();
+        assert_eq!(pre_queued["pending"], json!(true));
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert!(app.recorded_window_read_name().is_none(), "pre-existing queued bbox URL must not block Stop");
+
+        let active_queued = app.run("layer.addUrl", json!({"url": active_url, "bbox": [10.0, 45.0, 11.0, 46.0]})).unwrap();
+        assert_eq!(active_queued["pending"], json!(true));
+        assert!(app.recorded_window_read_name().is_some());
+        let err = app.run("ui.taskRecord", json!({"name": "EarlyQueued"})).unwrap_err();
+        assert!(err.contains("still running"), "unexpected stop error for queued bbox layer.addUrl: {err}");
+
+        // Exercise the production `drain_url_requests()` path used by `logic()`.
+        app.drain_url_requests();
+        assert!(app.ui.recorded_url_requests.is_empty());
+        assert_eq!(app.ui.table_reads.len(), 2);
+        let pre_id = app.ui.table_reads.iter().find(|t| t.url == pre_url).expect("drained pre table read").id;
+        let active_id = app.ui.table_reads.iter().find(|t| t.url == active_url).expect("drained active table read").id;
+        assert_eq!(app.ui.recorded_downloads.get(&pre_id), None, "pre-existing drained read must not inherit recording owner");
+        assert_eq!(
+            app.ui.recorded_downloads.get(&active_id),
+            Some(&app.ws.recording_gen),
+            "active drained read must transfer recording owner"
+        );
+        assert!(app.recorded_window_read_name().is_some(), "Stop must remain blocked after draining active queued read");
+        assert!(app.run("ui.taskRecord", json!({"name": "StillRunning"})).is_err());
+
+        // Cancelling only the active read unblocks Stop even while the pre-existing read remains.
+        app.cancel_download(active_id);
+        assert!(app.recorded_window_read_name().is_none(), "pre-existing drained read must not block Stop");
+        let stopped = app.run("ui.taskRecord", json!({"name": "AfterQueuedDrain"})).unwrap();
+        assert_eq!(stopped["recording"], json!(false));
+        app.cancel_download(pre_id);
+
+        // Re-issuing the same bbox `layer.addUrl` after recording starts joins the existing queued
+        // request without creating a new key, and must still assign recording ownership (#5114).
+        let join_url = format!("{}/join.fgb", slow.origin);
+        let join_params = json!({"url": join_url, "bbox": [2.0, 3.0, 4.0, 5.0]});
+        let first_join = app.run("layer.addUrl", join_params.clone()).unwrap();
+        assert_eq!(first_join["pending"], json!(true));
+        let keys_before_join = app.session.queued_url_keys();
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert!(app.recorded_window_read_name().is_none(), "unjoined pre-existing queued URL must not block Stop");
+        let second_join = app.run("layer.addUrl", join_params).unwrap();
+        assert_eq!(second_join["pending"], json!(true));
+        assert_eq!(app.session.queued_url_keys(), keys_before_join, "same request joined without a new key");
+        assert!(app.recorded_window_read_name().is_some(), "joining an existing queued request during recording must block Stop");
+        app.drain_url_requests();
+        assert_eq!(app.ui.table_reads.len(), 1);
+        let joined_id = app.ui.table_reads[0].id;
+        assert_eq!(app.ui.recorded_downloads.get(&joined_id), Some(&app.ws.recording_gen));
+        assert!(app.recorded_window_read_name().is_some());
+        app.cancel_download(joined_id);
+        let stopped = app.run("ui.taskRecord", json!({"name": "AfterJoinedDrain"})).unwrap();
+        assert_eq!(stopped["recording"], json!(false));
+        slow.open.store(true, Ordering::Relaxed);
+
+        // #5114 (2): A pre-existing or earlier-session bbox read neither blocks Stop Recording
+        // nor appends a step into an unrelated recording when it lands.
+        let pre_table = app.start_url_download();
+        let pre_slot: crate::Slot<crate::TableReadResult> = Default::default();
+        app.ui.table_reads.push(crate::TableRead {
+            id: pre_table,
+            url: "https://example.invalid/pre_existing.fgb".into(),
+            probe: serde_json::Value::Null,
+            params: json!({"name": "PreExisting", "bbox": [5.0, 5.0, 6.0, 6.0]}),
+            slot: pre_slot.clone(),
+            rows: None,
+        });
+        let stale_gen = app.ws.recording_gen;
+        let stale_table = app.start_url_download();
+        app.ui.recorded_downloads.insert(stale_table, stale_gen);
+        let stale_slot: crate::Slot<crate::TableReadResult> = Default::default();
+        app.ui.table_reads.push(crate::TableRead {
+            id: stale_table,
+            url: "https://example.invalid/earlier_session.fgb".into(),
+            probe: serde_json::Value::Null,
+            params: json!({"name": "EarlierSession", "bbox": [7.0, 7.0, 8.0, 8.0]}),
+            slot: stale_slot.clone(),
+            rows: None,
+        });
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert_ne!(app.ws.recording_gen, stale_gen);
+        assert!(app.recorded_window_read_name().is_none(), "pre-existing and earlier-session reads must not block Stop");
+        for (name, slot) in [("PreExisting", pre_slot), ("EarlierSession", stale_slot)] {
+            let mut ds = rustgis_engine::data::Dataset::new(
+                name,
+                rustgis_engine::data::GeometryType::Point,
+                vec![rustgis_engine::data::Field::new("n", rustgis_engine::data::FieldType::Integer)],
+            );
+            ds.push(
+                Some(rustgis_engine::data::Geometry::Point(rustgis_engine::data::Coord::new(5.5, 5.5))),
+                vec![rustgis_engine::data::Value::Int(1)],
+            );
+            *slot.lock().unwrap() = Some(Ok(Some((ds, rustgis_engine::data::ReadReport::default()))));
+        }
+        app.poll_data_downloads();
+        assert!(app.session.map().layer_by_name("PreExisting").is_some());
+        assert!(app.session.map().layer_by_name("EarlierSession").is_some());
+        assert!(app.ws.recording.as_ref().unwrap().is_empty(), "unrelated reads must not enter active recording");
+        let stopped = app.run("ui.taskRecord", json!({"name": "UnrelatedEmpty"})).unwrap();
+        assert_eq!(stopped["recording"], json!(false));
+        assert_eq!(stopped["steps"], json!(0));
+    }
+
     #[test]
     fn a_landed_vector_area_adds_its_layer_and_records_the_read() {
         use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Value};
@@ -12613,6 +13223,100 @@ mod record_tests {
         let e = app.run("ui.addUrl", json!({"url": "https://x.org/a.tif?token=hidden-1330", "bbox": [1, 2, 3, 4]})).unwrap_err();
         assert!(e.contains("x.org/a.tif") && e.contains("16 windows") && !e.contains("hidden-1330"), "{e}");
         assert_eq!(app.ui.window_reads.len(), crate::MAX_WINDOW_READS);
+    }
+
+    /// Whole-file download workers must leave at least `WINDOW_READS_KEPT_FOR_WINDOWS` places open
+    /// for COG window reads instead of filling the shared pool and locking windows out (#4965).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn whole_file_reads_leave_places_for_windows() {
+        use std::sync::atomic::Ordering;
+        let reading = crate::WINDOW_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = RustGisApp::with_sample();
+        let page_share = crate::MAX_WINDOW_READS - crate::WINDOW_READS_KEPT_FOR_WINDOWS;
+        for i in 0..page_share {
+            let id = app.session.download_started();
+            let landed =
+                crate::serviceui::Landed { id, url: format!("https://x.org/page-{i}.pdf"), params: serde_json::Value::Null, origin: None };
+            app.ui.page_reads.push((landed, crate::PageRead::default(), Default::default()));
+        }
+        // Further whole-file downloads must queue rather than taking the places reserved for windows.
+        for i in 0..crate::WINDOW_READS_KEPT_FOR_WINDOWS {
+            let id = app.session.download_started();
+            let landed =
+                crate::serviceui::Landed { id, url: format!("https://x.org/extra-{i}.pdf"), params: serde_json::Value::Null, origin: None };
+            app.draw_page(landed, Vec::new(), (format!("extra-{i}.pdf"), None, true, false));
+        }
+        let res = app.run("ui.addUrl", json!({"url": "https://x.org/a.tif", "bbox": [1, 2, 3, 4]}));
+        let windows = app.ui.window_reads.len();
+        // Cancel any spawned threads before dropping WINDOW_TURN so none touch the network or decode.
+        for (_, _, _, _, left, _) in app.ui.window_reads.drain(..) {
+            left.store(true, Ordering::Relaxed);
+        }
+        for (_, _, left) in app.ui.page_reads.drain(..) {
+            left.store(true, Ordering::Relaxed);
+        }
+        drop(reading);
+        assert!(res.is_ok(), "COG window read was refused: {res:?}");
+        assert_eq!(windows, 1);
+    }
+
+    /// Once whole-file download workers reach their share, further landed downloads queue in
+    /// `page_queue` (and stay listed under way) even while `windows_held()` is below
+    /// `MAX_WINDOW_READS` (#4965).
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_page_waits_when_its_share_is_taken() {
+        use std::sync::atomic::Ordering;
+        let reading = crate::WINDOW_TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let mut app = RustGisApp::with_sample();
+        let page_share = crate::MAX_WINDOW_READS - crate::WINDOW_READS_KEPT_FOR_WINDOWS;
+        let mut kept_slot = None;
+        let mut first_id = 0;
+        for i in 0..page_share {
+            let id = app.session.download_started();
+            let slot = crate::PageRead::default();
+            if i == 0 {
+                first_id = id;
+                kept_slot = Some(slot.clone());
+            }
+            let landed =
+                crate::serviceui::Landed { id, url: format!("https://x.org/page-{i}.pdf"), params: serde_json::Value::Null, origin: None };
+            app.ui.page_reads.push((landed, slot, Default::default()));
+        }
+        let queued_id = app.session.download_started();
+        let landed = crate::serviceui::Landed {
+            id: queued_id,
+            url: "https://x.org/queued.pdf".into(),
+            params: serde_json::Value::Null,
+            origin: None,
+        };
+        let started = app.draw_page(landed, Vec::new(), ("queued.pdf".into(), None, true, false));
+        let held_before = app.windows_held();
+        let queued_before = app.ui.page_queue.iter().any(|(l, ..)| l.id == queued_id);
+        let listed_before = app.downloads_under_way().iter().any(|d| d.id == queued_id);
+        // Polling while still at the page share keeps it queued.
+        app.poll_data_downloads();
+        let still_queued_at_share = app.ui.page_queue.iter().any(|(l, ..)| l.id == queued_id);
+        // Cancelling a page whose thread still runs keeps its page place until that thread ends.
+        app.cancel_download(first_id);
+        app.poll_data_downloads();
+        let still_queued_while_ending = app.ui.page_queue.iter().any(|(l, ..)| l.id == queued_id);
+        // Once the cancelled page's thread ends, the queued download takes the freed place.
+        drop(kept_slot);
+        app.poll_data_downloads();
+        let drained_after_end = app.ui.page_queue.is_empty() && app.ui.page_reads.iter().any(|(l, ..)| l.id == queued_id);
+        for (_, _, left) in app.ui.page_reads.drain(..) {
+            left.store(true, Ordering::Relaxed);
+        }
+        drop(reading);
+        assert!(!started, "draw_page should queue once the page share is full");
+        assert!(held_before < crate::MAX_WINDOW_READS, "held={held_before}");
+        assert!(queued_before, "landed download should be in page_queue");
+        assert!(listed_before, "queued download should stay listed under way");
+        assert!(still_queued_at_share, "poll should not drain page_queue while at page share");
+        assert!(still_queued_while_ending, "cancelled ending page thread should still count toward page share");
+        assert!(drained_after_end, "queued download should start once a page place frees");
     }
 
     /// A window or page cancelled while its thread goes on keeps its place until the thread ends
@@ -12804,6 +13508,38 @@ mod record_tests {
         left.store(true, Ordering::Relaxed);
         let cancelled = crate::read_download("t.grb", &bytes, (None, true, false), &serde_json::Value::Null, &left).err().unwrap();
         assert!(cancelled.to_lowercase().contains("cancel"), "{cancelled}");
+    }
+
+    /// A window worker's data progress follows its Cancel, while success and another failure keep
+    /// their own answers.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_window_read_installs_its_cancel_probe() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let leaving = Arc::new(AtomicBool::new(false));
+        let address = "https://example.com/run.grb";
+        let read = crate::window_read(&leaving, || Ok(7));
+        assert_eq!(read, Ok(7));
+
+        // A GRIB2 message whose length runs past these bytes: the real reader checks Cancel while
+        // it searches the cut-short message.
+        let mut bytes = b"GRIB\0\0\0\x02".to_vec();
+        bytes.extend(1000u64.to_be_bytes());
+        bytes.resize(64, 0);
+        let stopped = crate::window_read(&leaving, || {
+            leaving.store(true, Ordering::Relaxed);
+            rustgis_engine::data::raster::grib::read_bytes(&bytes, "run.grb")
+                .map(|_| ())
+                .map_err(|e| rustgis_engine::sources::message_with_address(address, &e.to_string()))
+        });
+        assert_eq!(
+            stopped,
+            Err("given up during its read: its project was closed, or more than 64 downloads started after it".to_string())
+        );
+
+        let failed = crate::window_read(&leaving, || Err::<(), _>("the record is damaged".to_string()));
+        assert_eq!(failed, Err("the record is damaged".to_string()));
     }
 
     /// A downloaded Parquet file is read on a thread before it is added, as a PDF's page is drawn
@@ -13949,6 +14685,7 @@ mod download_service_tests {
             .to_string()
             .into_bytes();
             let resolve = super::TilesResolve {
+                owner: None,
                 params: json!({"url":"https://h.invalid/svc", "type":"ogcapi", "layer":"map", "text":capabilities}),
                 list: list.clone(),
                 doc: list,
@@ -13986,6 +14723,7 @@ mod download_service_tests {
             .to_string()
             .into_bytes();
             let resolve = super::TilesResolve {
+                owner: None,
                 params: json!({"url":"https://h.invalid/svc", "type":"ogcapi", "layer":"map"}),
                 list: list.clone(),
                 doc: list,
@@ -14072,7 +14810,8 @@ mod download_service_tests {
                 .session
                 .run("service.layers", &json!({"url":a,"type":"ogcapi","text":text,"documents":documents,"connection":connection}))
                 .unwrap();
-            crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, false, None, Some(&connection)).unwrap();
+            crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, false, None, Some(&connection), None)
+                .unwrap();
             app.ws.recording = Some(Vec::new());
             for _ in 0..3 {
                 app.poll_service_steps();
@@ -14252,6 +14991,7 @@ mod download_service_tests {
                     } else {
                         super::ServiceStep::Tiles {
                             resolve: super::TilesResolve {
+                                owner: None,
                                 params: params.clone(),
                                 list: "https://retired.invalid/list".into(),
                                 doc: "https://retired.invalid/list".into(),
@@ -15278,7 +16018,7 @@ mod peer_output_tests {
                 let listing = app.session.run("service.layers", &json!({"url":api,"type":"ogcapi","text":caps})).unwrap();
                 let source = crate::serviceui::ServiceSource { url: api.into(), kind: "ogcapi", text: caps, documents: Vec::new() };
                 for layer in listing["layers"].as_array().unwrap() {
-                    crate::serviceui::add_layer_from(&mut app, &source, layer, "", None, ready, None, None).unwrap();
+                    crate::serviceui::add_layer_from(&mut app, &source, layer, "", None, ready, None, None, None).unwrap();
                 }
                 let caps = r#"<wcs:Capabilities version="2.0.1" xmlns:wcs="http://www.opengis.net/wcs/2.0" xmlns:ows="http://www.opengis.net/ows/2.0">
                 <wcs:Contents><wcs:CoverageSummary><wcs:CoverageId>soc</wcs:CoverageId><ows:Title>Old coverage</ows:Title>
@@ -15287,7 +16027,7 @@ mod peer_output_tests {
                 let url = "https://review29-service.invalid/wcs";
                 let listing = app.session.run("service.layers", &json!({"url":url,"type":"wcs","text":caps})).unwrap();
                 let source = crate::serviceui::ServiceSource { url: url.into(), kind: "wcs", text: caps.into(), documents: Vec::new() };
-                crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, ready, None, None).unwrap();
+                crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, ready, None, None, None).unwrap();
                 assert_eq!(app.ui.service_steps.len(), 3);
                 assert_eq!(sent.lock().unwrap().len(), 3);
                 let finish = || {
@@ -16129,6 +16869,16 @@ mod desktop_path_picker_tests {
         (app, inbox, asked)
     }
 
+    fn add_test_rasters(app: &mut RustGisApp) -> (u32, u32) {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let mut add = |name: &str| {
+            let raster = Raster::new(name, 2, 2, vec![vec![0.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+            app.session.map_mut().add_raster(name, rustgis_engine::map::RasterLayer::from_path(raster, "x.tif"))
+        };
+        (add("scan A"), add("scan B"))
+    }
+
     #[test]
     fn the_desktop_shell_installs_an_async_path_picker_and_keeps_opening_by_path() {
         let mut app = RustGisApp::with_sample();
@@ -16332,6 +17082,62 @@ mod desktop_path_picker_tests {
         app.take_picked_paths(&egui::Context::default());
         assert_eq!(app.session.project.name, before, "the project path waits for the model question");
         assert!(app.session.notices.iter().any(|notice| notice.text.contains("Another file wasn't opened")), "{:?}", app.session.notices);
+    }
+
+    #[test]
+    fn a_project_path_waits_while_georeference_asks() {
+        let (mut app, inbox, _asked) = app_with_path_picker();
+        let (a, b) = add_test_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        analysispane::type_georef_point_for_test(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": b})).unwrap();
+        assert!(app.workflow.georef_asking());
+        let path = std::path::PathBuf::from("/missing-georef-project.rgis");
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec![path.clone()]));
+        app.take_picked_paths(&egui::Context::default());
+        assert_eq!(app.session.project.name, "World Atlas", "the project path waits for the Georeference question");
+        assert!(app.workflow.georef_asking(), "the question stays up");
+        assert!(
+            app.session.notices.iter().any(|notice| notice.text.contains("answered about the control points")),
+            "{:?}",
+            app.session.notices
+        );
+        assert!(!app.session.notices.iter().any(|notice| notice.error && notice.text.contains("missing-georef-project")));
+
+        // One answer of the picker may hold several files: each is counted.
+        let pictures = vec!["a.png".into(), "b.png".into(), "c.png".into()];
+        inbox.lock().unwrap().push(PickedPaths::new("assistantPicture", pictures));
+        app.take_picked_paths(&egui::Context::default());
+        assert!(
+            app.session
+                .notices
+                .iter()
+                .any(|n| { n.text == "3 other files weren't opened: open them again once you've answered about the control points." }),
+            "{:?}",
+            app.session.notices
+        );
+
+        // Returning to the owner is the same as cancelling the question; the same path is then taken.
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        assert!(!app.workflow.georef_asking());
+        app.run_ui("ui.georeference", &json!({"layer": b})).unwrap();
+        assert!(app.workflow.georef_asking(), "the typed point was kept");
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec![path.clone()]));
+        app.take_picked_paths(&egui::Context::default());
+        assert!(app.session.notices.iter().any(|notice| notice.error && notice.text.contains("missing-georef-project")));
+
+        // A question for a raster removed meanwhile does not hold a path.
+        app.run_ui("ui.georeference", &json!({"layer": b})).unwrap();
+        app.session.map_mut().remove_layers(&[b]);
+        let gone_path = std::path::PathBuf::from("/missing-gone-georef-project.rgis");
+        inbox.lock().unwrap().push(PickedPaths::new("project", vec![gone_path]));
+        app.take_picked_paths(&egui::Context::default());
+        assert!(!app.workflow.georef_asking());
+        assert!(app.session.notices.iter().any(|notice| notice.error && notice.text.contains("missing-gone-georef-project")));
+        let (_, c) = add_test_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": c})).unwrap();
+        assert!(app.workflow.georef_asking(), "the typed point was kept when the stale question was dropped");
     }
 
     #[test]

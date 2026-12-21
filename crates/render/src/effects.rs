@@ -860,8 +860,8 @@ impl HeatGrid {
             if t <= 0.0 {
                 continue;
             }
-            let c = heat.ramp.at(t);
-            let a = (c.0[3] as f64 * (t / 0.2).min(1.0)).round() as u8;
+            let c = rustgis_map::effects::heat_colour(&heat.ramp, t);
+            let a = c.0[3];
             let pre = |v: u8| ((v as u16 * a as u16 + 127) / 255) as u8;
             if let Some(p) = tiny_skia::PremultipliedColorU8::from_rgba(pre(c.0[0]), pre(c.0[1]), pre(c.0[2]), a) {
                 *px = p;
@@ -1200,6 +1200,8 @@ pub struct TiltedWall {
     pub depth: f64,
     /// Its corners on screen (logical px): foot a, foot b, top b, top a.
     pub quad: [(f64, f64); 4],
+    /// Its ends a and b on the ground (ground px), cut as `quad` is.
+    pub ends: [(f64, f64); 2],
     /// The shades (multipliers of the fill colour) of its top and its foot.
     pub top: f64,
     pub foot: f64,
@@ -1254,7 +1256,7 @@ pub fn tilted_walls(
             let lit = ((nrm.0 * LIGHT.0 + nrm.1 * LIGHT.1) / light_len).max(0.0);
             // Darker toward the foot, as MapLibre's vertical gradient.
             let (top, foot) = if lighting { (0.6 + 0.4 * lit, (0.6 + 0.4 * lit) * 0.72) } else { (0.8, 0.8) };
-            walls.push(TiltedWall { depth: mid.1, quad: [fa, fb, tb, ta], top, foot });
+            walls.push(TiltedWall { depth: mid.1, quad: [fa, fb, tb, ta], ends: [a, b], top, foot });
         }
     }
     walls.sort_by(|a, b| a.depth.total_cmp(&b.depth));
@@ -1278,20 +1280,24 @@ pub fn tilted_shadow_quads(
     base: f64,
     up: f64,
 ) -> Vec<Vec<(f64, f64)>> {
+    let at = |p: (f64, f64)| cam.project_raised(p.0, p.1, 0.0, w, h).filter(|p| p.0.is_finite() && p.1.is_finite());
+    tilted_shadow_sides(cam, h, rings, base, up)
+        .into_iter()
+        .filter_map(|side| side.into_iter().map(at).collect::<Option<Vec<_>>>().filter(|p| p.len() >= 3))
+        .collect()
+}
+
+/// [`tilted_shadow_quads`] on the ground (ground px), not yet seen in perspective: each side cut
+/// where it reaches behind the eye of an `h` px tall view of `cam`.
+pub fn tilted_shadow_sides(cam: &rustgis_map::Camera, h: f64, rings: &[Vec<(f64, f64)>], base: f64, up: f64) -> Vec<Vec<(f64, f64)>> {
     let (bu, bv) = shadow_shift(base);
     let (du, dv) = shadow_shift(base + up);
-    let at = |p: (f64, f64)| cam.project_raised(p.0, p.1, 0.0, w, h).filter(|p| p.0.is_finite() && p.1.is_finite());
     let v_max = cam.near_v(0.0, h);
     let mut out = Vec::new();
     for r in rings {
         for i in 0..r.len() {
             let (Some(&a), Some(&b)) = (r.get(i), r.get((i + 1) % r.len())) else { continue };
-            // On the ground, cut where it reaches behind the eye.
-            let side = clip_near(&[(a.0 + bu, a.1 + bv), (b.0 + bu, b.1 + bv), (b.0 + du, b.1 + dv), (a.0 + du, a.1 + dv)], v_max);
-            let pts: Option<Vec<_>> = side.into_iter().map(at).collect();
-            if let Some(pts) = pts.filter(|p| p.len() >= 3) {
-                out.push(pts);
-            }
+            out.push(clip_near(&[(a.0 + bu, a.1 + bv), (b.0 + bu, b.1 + bv), (b.0 + du, b.1 + dv), (a.0 + du, a.1 + dv)], v_max));
         }
     }
     out

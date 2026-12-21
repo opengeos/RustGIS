@@ -16,6 +16,7 @@ pub mod diagram;
 pub mod directions;
 pub mod earthdata;
 pub mod edit;
+pub mod ee;
 pub mod effects;
 pub mod elevation_tiles;
 pub mod embeddings;
@@ -91,6 +92,7 @@ pub mod whole;
 pub mod workflows;
 pub mod workspace;
 pub mod zarr;
+pub(crate) mod zip_range;
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
@@ -168,6 +170,7 @@ pub fn all() -> Vec<CommandSpec> {
     v.extend(earthdata::commands());
     v.extend(copernicus::commands());
     v.extend(arcgis::commands());
+    v.extend(ee::commands());
     v.extend(nldi::commands());
     v.extend(time::commands());
     v
@@ -780,15 +783,13 @@ pub enum Unlisted {
     /// Nothing more is known.
     #[default]
     Unknown,
-    /// Add Data may read a QGIS style beside `path`; with `"qgisStyle": false` it reads `files`.
-    Style { path: std::path::PathBuf, files: Option<Vec<std::path::PathBuf>> },
     /// A save would replace this existing file, which isn't the open project's.
     Replaces(std::path::PathBuf),
     /// This file couldn't be checked against the open project's (an error other than not found).
     Unchecked(std::path::PathBuf),
     /// The call itself is refused, for this reason.
     Refused(String),
-    /// A raster's companion files weren't listed: its folder has more entries than RustGIS looks through.
+    /// A raster's or Shapefile's companion files weren't listed: its folder has more entries than RustGIS looks through.
     LargeFolder(std::path::PathBuf),
 }
 
@@ -807,6 +808,9 @@ pub(crate) struct Inputs {
     pub file_places: Option<Vec<std::path::PathBuf>>,
     /// The file the call names, when it names one: Full access checks it whether or not it's there.
     pub file_given: Option<std::path::PathBuf>,
+    /// A local file the call reads whole, bound only by its run's open guard; it does not affect
+    /// the decision or its message.
+    pub file_read: Option<std::path::PathBuf>,
     /// Why `file_places` is `None`, when the resolver knows: the policy's refusal says so.
     pub unlisted: Unlisted,
     /// This owner actually selected the ordinary active/default layer.
@@ -825,6 +829,7 @@ impl Inputs {
             review_places: Vec::new(),
             file_places: None,
             file_given: None,
+            file_read: None,
             unlisted: Unlisted::Unknown,
             uses_default: false,
         }
@@ -881,6 +886,7 @@ impl Inputs {
             review_places: Vec::new(),
             file_places: None,
             file_given: None,
+            file_read: None,
             unlisted: Unlisted::Unknown,
             uses_default: !matches!(p.get("layer"), Some(serde_json::Value::String(_) | serde_json::Value::Number(_))),
         })
@@ -907,6 +913,7 @@ impl Inputs {
             ours
         });
         self.file_given = self.file_given.take().or(other.file_given);
+        self.file_read = self.file_read.take().or(other.file_read);
         if self.unlisted == Unlisted::Unknown {
             self.unlisted = other.unlisted;
         }

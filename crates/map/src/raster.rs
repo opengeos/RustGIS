@@ -80,10 +80,19 @@ pub struct RasterLayer {
     /// was laid over when added, so it is laid there again when the project opens.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<[f64; 4]>,
+    /// The scan was laid out with its JPEG orientation applied. Older projects placed
+    /// the stored pixels, even when a mirror or square turn left the size unchanged.
+    /// An extent placement embeds the turned pixels and keeps their file grid here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scan_exif: Option<rustgis_data::raster::ScanExif>,
     /// For the rows of a box read from a GRIB record (#3055): the record's address, range and box,
     /// saved with the box's cells the layer holds, so a project reopened says which window it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rows: Option<RowsOf>,
+    /// For a GrADS descriptor read from its path: its cells equal to `UNDEF` are kept as values,
+    /// with no no-data value (`"undef": false`, #3888), so a read of it again keeps them too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub undef_kept: bool,
     pub style: RasterStyle,
     /// The pixels; `None` when the source couldn't be read.
     #[serde(skip)]
@@ -91,6 +100,9 @@ pub struct RasterLayer {
     /// The last reload failure; transient, like the decoded pixels.
     #[serde(skip)]
     pub error: Option<String>,
+    /// `true` when landed pixels were refused as the other kind than their map's (#1971).
+    #[serde(skip)]
+    pub kind_refused: bool,
     /// Statistics of the pixels the style's mask leaves, worked out on the first draw.
     #[serde(skip)]
     masked: MaskedStats,
@@ -676,7 +688,7 @@ impl RasterLayer {
             None => {
                 // Not read whole for a read asked to stop (a Cancel, a project replaced).
                 rustgis_data::source::remote::check_still(&rustgis_data::source::remote::current_still())?;
-                let mut whole = self.read_placed(path, sub, false).map_err(|e| format!("{path}: {e}"))?;
+                let mut whole = self.read_placed(path, sub, false).map_err(|e| e.with_context(path))?;
                 physical_units(&mut whole, self.scaled);
                 whole
             }
@@ -704,10 +716,17 @@ impl RasterLayer {
             crs: self.crs.clone().filter(|_| !elevation && !set_aside),
             time_zarr: None,
             placement: self.placement,
+            scan_exif: self.placement.and(self.scan_exif),
             rows: None,
+            // Kept for a GrADS descriptor whose read kept its UNDEF cells: another file has no
+            // UNDEF, and one with none to keep (a NaN UNDEF, no cell equal to it) has no choice.
+            undef_kept: self.undef_kept
+                && rustgis_data::raster::grads::is_descriptor_name(path)
+                && rustgis_data::raster::grads::undef_kept_in(&r),
             style,
             data: Some(Arc::new(r)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -776,10 +795,13 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
             rows: None,
+            undef_kept: false,
             style,
             data: Some(Arc::new(raster)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -818,7 +840,9 @@ impl RasterLayer {
     /// band), kept in the project: [`RasterLayer::written_file`] gives that file back while neither
     /// changes.
     pub fn from_written(raster: Raster, file_name: impl Into<String>, bytes: Vec<u8>) -> RasterLayer {
+        let mapping = raster.scan_mapping();
         let mut layer = Self::from_bytes(raster, file_name, bytes);
+        layer.scan_exif = mapping;
         layer.written = layer.data.as_ref().map(Arc::downgrade).zip(layer.embedded.as_ref().map(Arc::downgrade));
         layer
     }
@@ -848,10 +872,13 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
             rows: None,
+            undef_kept: false,
             style,
             data: Some(Arc::new(raster)),
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -927,10 +954,13 @@ impl RasterLayer {
             crs: None,
             time_zarr: None,
             placement: None,
+            scan_exif: None,
             rows: None,
+            undef_kept: false,
             style: RasterStyle::placeholder(),
             data: None,
             error: None,
+            kind_refused: false,
             masked: MaskedStats::default(),
             cast: CastLight::default(),
             header_grid: HeaderGrid::default(),
@@ -1146,6 +1176,7 @@ impl RasterLayer {
         self.overview_display = None;
         self.overview_progress = None;
         self.error = None;
+        self.kind_refused = false;
         self.failed_at = None;
         self.failures = 0;
         self.background = false;
@@ -1184,6 +1215,7 @@ impl RasterLayer {
                     self.background = !wait;
                     self.opening = None;
                     self.error = None;
+                    self.kind_refused = false;
                     self.failed_at = None;
                     self.failures = 0;
                 }
@@ -1208,7 +1240,7 @@ impl RasterLayer {
                 .unwrap_or("raster.tif")
                 .to_string();
             let fetch_path = self.fetch_address().unwrap_or(std::borrow::Cow::Borrowed(path)).into_owned();
-            let placement = self.placement;
+            let placement = self.scan_placement();
             let scaled = self.scaled;
             // A PDF's page, read again from the download.
             let page = self.subdataset.clone();
@@ -1240,7 +1272,7 @@ impl RasterLayer {
                                 physical_units(&mut r, scaled);
                                 Arc::new(r)
                             })
-                            .map_err(|e| e.to_string())
+                            .map_err(|e| read_error(&e, Some(&name)))
                         });
                     *land.lock().unwrap_or_else(|e| e.into_inner()) = Some(result.map(|raster| (raster, false)));
                     crate::source::wake();
@@ -1257,7 +1289,8 @@ impl RasterLayer {
             && self.embedded.is_none()
             && let Some(path) = self.path.clone()
         {
-            let (subdataset, crs, placement) = (self.subdataset.clone(), self.crs.clone(), self.placement);
+            let (subdataset, crs, placement, undef_kept) =
+                (self.subdataset.clone(), self.crs.clone(), self.scan_placement(), self.undef_kept);
             // Read with them, which says they are ignored; forgotten once the read lands
             // ([`RasterLayer::land`]), so one that fails keeps them, as a waited read does.
             let scaled = self.scaled;
@@ -1265,7 +1298,7 @@ impl RasterLayer {
             // captured: the reader's thread isn't, so it keeps its own and the landing hands them on.
             let inputs = rustgis_data::provenance::active().then(ReadInputs::new);
             let sink = inputs.as_ref().map(|r| r.files.clone());
-            self.start_overview(|done| read_whole_off_frame(path, subdataset, crs, placement, scaled, sink, done), None);
+            self.start_overview(|done| read_whole_off_frame(path, subdataset, crs, placement, undef_kept, scaled, sink, done), None);
             self.read_inputs = inputs;
             return Ok(());
         }
@@ -1278,7 +1311,10 @@ impl RasterLayer {
                 self.placement.is_none(),
                 self.crs.as_deref(),
             )
-            .and_then(|r| placed(r, self.placement))
+            .and_then(|r| match (self.scan_placement(), self.scan_exif) {
+                (None, Some(mapping)) => r.with_scan_mapping(mapping),
+                (placement, _) => placed(r, placement),
+            })
         } else if let Some(p) = &self.path {
             self.read_placed(p, self.subdataset.as_deref(), true)
         } else {
@@ -1299,9 +1335,11 @@ impl RasterLayer {
                 Ok(())
             }
             Err(e) => {
-                self.error = Some(e.to_string());
+                let name = if self.embedded.is_some() { self.file_name.as_deref() } else { self.path.as_deref() };
+                let e = read_error(&e, name);
+                self.error = Some(e.clone());
                 self.data = None;
-                Err(e.to_string())
+                Err(e)
             }
         }
     }
@@ -1553,6 +1591,7 @@ impl RasterLayer {
                     self.overview_display = Some(OverviewDisplay::Opened);
                 }
                 self.error = None;
+                self.kind_refused = false;
                 self.failed_at = None;
                 self.failures = 0;
             }
@@ -1615,12 +1654,16 @@ impl RasterLayer {
             crs,
             time_zarr,
             placement,
+            scan_exif: _, // Applied to the pixels in data.
             // Where its cells came from, not how they draw.
             rows: _,
+            // How its pixels were read, which `data` holds.
+            undef_kept: _,
             style,
             data,
             // What it says, not what it draws.
             error: _,
+            kind_refused: _,
             // Worked out from the pixels and the style.
             masked: _,
             cast: _,
@@ -2335,7 +2378,7 @@ impl RasterLayer {
     ///   placed it gone) still opens, and says so, rather than being drawn at its stand-in near
     ///   0°, 0° without a word. (A source repaired to another file says nothing of the first.)
     fn read_placed(&self, path: &str, subdataset: Option<&str>, reopening: bool) -> rustgis_data::Result<Raster> {
-        read_placed(path, subdataset, self.crs.as_deref(), self.placement, reopening)
+        read_placed(path, subdataset, self.crs.as_deref(), self.scan_placement(), reopening, self.undef_kept)
     }
 
     /// Drops the subdataset and coordinate system of an SRTM tile or DTED file read from its path
@@ -2346,6 +2389,15 @@ impl RasterLayer {
         if self.embedded.is_none() && self.path.as_deref().is_some_and(rustgis_data::raster::is_elevation_name) {
             self.subdataset = None;
             self.crs = None;
+        }
+        // Only a GrADS descriptor has an UNDEF to keep, and only a read that kept its cells keeps
+        // the choice (a NaN UNDEF, or no cell equal to it now, has none); a read that failed
+        // doesn't come here, so the layer keeps it.
+        if self.undef_kept
+            && (!self.path.as_deref().is_some_and(rustgis_data::raster::grads::is_descriptor_name)
+                || !rustgis_data::raster::grads::undef_kept_in(read))
+        {
+            self.undef_kept = false;
         }
         self.forget_set_aside_crs(read);
     }
@@ -2361,21 +2413,53 @@ impl RasterLayer {
     }
 }
 
+/// A failed read of a layer's file as the layer keeps it: one with a code (a missing file, access
+/// refused) named by its file and led by its code, as a vector layer's read says it, for the
+/// interface to say its plain cause; any other as the reader said it.
+fn read_error(e: &rustgis_data::DataError, file: Option<&str>) -> String {
+    match file {
+        Some(file) if e.code().is_some() => e.with_context(file),
+        _ => e.to_string(),
+    }
+}
+
+/// The box and pixel order used when a scan was added, also for a background read.
+#[derive(Clone, Copy)]
+struct ScanPlacement {
+    bbox: [f64; 4],
+    exif: Option<rustgis_data::raster::ScanExif>,
+}
+
+impl RasterLayer {
+    fn scan_placement(&self) -> Option<ScanPlacement> {
+        self.placement.map(|bbox| ScanPlacement { bbox, exif: self.scan_exif })
+    }
+}
+
 /// [`RasterLayer::read_placed`] of a layer whose coordinate system is `crs` and placement
-/// `placement`, which needs no layer: for a read on a thread of its own too.
+/// `placement`, which needs no layer: for a read on a thread of its own too. A GrADS descriptor's
+/// cells equal to `UNDEF` are kept as values when `undef_kept` ([`RasterLayer::undef_kept`]).
 fn read_placed(
     path: &str,
     subdataset: Option<&str>,
     crs: Option<&str>,
-    placement: Option<[f64; 4]>,
+    placement: Option<ScanPlacement>,
     reopening: bool,
+    undef_kept: bool,
 ) -> rustgis_data::Result<Raster> {
-    use rustgis_data::raster::{read_path_unplaced, read_path_with};
+    use rustgis_data::raster::{grads, read_path_unplaced, read_path_with};
     let p = std::path::Path::new(path);
+    let keep = |mut r: Raster| {
+        if undef_kept && grads::is_descriptor_name(path) {
+            // One whose UNDEF is no longer finite has none to take: read as it says.
+            let _ = grads::keep_undef(&mut r);
+        }
+        r
+    };
     if placement.is_some() {
-        return placed(read_path_unplaced(p, subdataset, crs)?, placement);
+        return placed(keep(read_path_unplaced(p, subdataset, crs)?), placement);
     }
-    let mut r = read_path_with(p, subdataset, crs)?;
+    let mut r = keep(read_path_with(p, subdataset, crs)?);
     if reopening && !r.georeferenced {
         r.lost.push("it has no coordinates now, though it had them when added: it is drawn at a stand-in place");
     }
@@ -2393,7 +2477,8 @@ fn read_whole_off_frame(
     path: String,
     subdataset: Option<String>,
     crs: Option<String>,
-    placement: Option<[f64; 4]>,
+    placement: Option<ScanPlacement>,
+    undef_kept: bool,
     scaled: bool,
     inputs: Option<Arc<Mutex<Vec<rustgis_data::provenance::Fingerprint>>>>,
     done: OverviewRead,
@@ -2410,7 +2495,20 @@ fn read_whole_off_frame(
         let mut reads = WholeReads::lock();
         reads.given += 1;
         let id = reads.given;
-        reads.queue.push_back(WholeRead { id, path, subdataset, crs, placement, scaled, inputs, probe, still, guard, done: Some(done) });
+        reads.queue.push_back(WholeRead {
+            id,
+            path,
+            subdataset,
+            crs,
+            placement,
+            undef_kept,
+            scaled,
+            inputs,
+            probe,
+            still,
+            guard,
+            done: Some(done),
+        });
         let start = reads.readers < WHOLE_READERS;
         if start {
             reads.readers += 1;
@@ -2477,7 +2575,9 @@ struct WholeRead {
     path: String,
     subdataset: Option<String>,
     crs: Option<String>,
-    placement: Option<[f64; 4]>,
+    placement: Option<ScanPlacement>,
+    /// [`RasterLayer::undef_kept`].
+    undef_kept: bool,
     /// Put in physical units as it is read ([`physical_units`]), inside its turn: the scaling
     /// spreads over the user's thread setting too, so it isn't left to run beside the next read.
     scaled: bool,
@@ -2527,11 +2627,11 @@ impl WholeRead {
                 // Observed on this thread, which the command that began the read doesn't capture:
                 // kept whether the read succeeds or not, as what it opened is true either way.
                 let capture = self.inputs.is_some().then(rustgis_data::provenance::Capture::start);
-                let read = read_placed(&self.path, self.subdataset.as_deref(), self.crs.as_deref(), self.placement, true);
+                let read = read_placed(&self.path, self.subdataset.as_deref(), self.crs.as_deref(), self.placement, true, self.undef_kept);
                 if let (Some(capture), Some(sink)) = (&capture, &self.inputs) {
                     *sink.lock().unwrap_or_else(|e| e.into_inner()) = capture.inputs();
                 }
-                let mut r = read.map_err(|e| e.to_string())?;
+                let mut r = read.map_err(|e| read_error(&e, Some(&self.path)))?;
                 // Scaled holding the turn; once is all it takes, so landing it doesn't scale it again.
                 physical_units(&mut r, self.scaled);
                 Ok((r, false))
@@ -2760,14 +2860,11 @@ pub fn physical_units(raster: &mut Raster, scaled: bool) -> rustgis_data::raster
 }
 
 /// Reapplies a scan's placement to pixels read again, without copying their bands.
-fn placed(mut raster: Raster, placement: Option<[f64; 4]>) -> rustgis_data::Result<Raster> {
-    if let Some(bbox) = placement {
-        if raster.georeferenced {
-            raster = raster.into_scan()?;
-        }
-        raster.place(bbox)?;
+fn placed(raster: Raster, placement: Option<ScanPlacement>) -> rustgis_data::Result<Raster> {
+    match placement {
+        Some(ScanPlacement { bbox, exif }) => raster.into_saved_scan(bbox, exif),
+        None => Ok(raster),
     }
-    Ok(raster)
 }
 
 /// The most steps a Zarr layer following the time slider lists (as the slider itself does).
@@ -3421,6 +3518,11 @@ pub enum RasterRenderer {
         /// with `z_factor` at every scale.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         z_adjust: Option<ZAdjust>,
+        /// The tones of a grey relief (#3997, see [`ReliefTones`]): its shadow, flat ground and
+        /// highlight colours, read only without a `ramp`. None, the default, draws the relief from
+        /// white as before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tones: Option<ReliefTones>,
     },
 }
 
@@ -3447,6 +3549,72 @@ impl ZAdjust {
         let term = pixel_m.powf(self.power) * self.factor;
         if pixel_m.is_finite() && pixel_m > 0.0 && term.is_finite() { base + term.max(0.0) } else { base }
     }
+}
+
+/// The tones of a grey Shaded Relief (#3997): the colour of its shadows, of flat ground and of its
+/// brightest slopes. A cell's light runs the colour from `flat` toward `shadow` as it falls below
+/// flat ground's light and toward `highlight` as it rises above it, mixed in linear RGB, so a pair
+/// of hues (a blue shadow, a cream highlight) has no grey middle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReliefTones {
+    /// The darkest ground: where the light is 0. None: `flat` at a quarter of its brightness.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shadow: Option<Rgba>,
+    /// Flat ground, drawn exactly whatever the sun's altitude. None: white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flat: Option<Rgba>,
+    /// The brightest ground the light can give. None: white.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub highlight: Option<Rgba>,
+}
+
+impl ReliefTones {
+    /// The share of `flat`'s brightness a shadow that is not given has.
+    pub const SHADOW_SHARE: f64 = 0.25;
+
+    /// The colour for a cell lit by `light`, where flat ground's light is `flat_light` and the
+    /// brightest light is `max_light` (the light is first brought within 0 and `max_light`).
+    /// Flat ground's own colour is returned as it was given (a light a hair away from it mixes in
+    /// too little to change a byte). Where the shadow segment has no width
+    /// (flat ground has no light) or the highlight segment has none (flat ground is as bright as
+    /// the light gets), the cells it would colour are flat ground's colour.
+    pub fn colour(&self, light: f64, flat_light: f64, max_light: f64) -> [u8; 3] {
+        let flat = self.flat.map_or([255, 255, 255], |c| [c.0[0], c.0[1], c.0[2]]);
+        if !light.is_finite() || !flat_light.is_finite() || !max_light.is_finite() {
+            return flat;
+        }
+        let light = light.clamp(0.0, max_light.max(0.0));
+        let (toward, t) = if light < flat_light && flat_light > 0.0 {
+            let shadow = match self.shadow {
+                Some(c) => linear([c.0[0], c.0[1], c.0[2]]),
+                None => linear(flat).map(|v| v * Self::SHADOW_SHARE),
+            };
+            (shadow, (flat_light - light) / flat_light)
+        } else if light > flat_light && max_light > flat_light {
+            let highlight = self.highlight.map_or([1.0; 3], |c| linear([c.0[0], c.0[1], c.0[2]]));
+            (highlight, (light - flat_light) / (max_light - flat_light))
+        } else {
+            return flat;
+        };
+        let (from, t) = (linear(flat), t.clamp(0.0, 1.0));
+        let mixed = [0, 1, 2].map(|i| from[i] + (toward[i] - from[i]) * t);
+        mixed.map(srgb_byte)
+    }
+}
+
+/// A colour's channels as linear light, from 0 to 1.
+fn linear(c: [u8; 3]) -> [f64; 3] {
+    c.map(|v| {
+        let s = f64::from(v) / 255.0;
+        if s <= 0.04045 { s / 12.92 } else { ((s + 0.055) / 1.055).powf(2.4) }
+    })
+}
+
+/// A channel of linear light (0 to 1) as an sRGB byte.
+fn srgb_byte(v: f64) -> u8 {
+    let v = v.clamp(0.0, 1.0);
+    let s = if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 };
+    (s * 255.0).round().clamp(0.0, 255.0) as u8
 }
 
 /// A light's colour as the factor of each channel (red, green, blue), scaled to unit luminance
@@ -4069,7 +4237,11 @@ impl RasterStyle {
                 *r = ramp;
                 class_colors.clear();
             }
-            RasterRenderer::ShadedRelief { ramp: r, .. } => *r = Some(ramp),
+            // A ramp colours the relief, which tones would too: they go (#3997).
+            RasterRenderer::ShadedRelief { ramp: r, tones, .. } => {
+                *r = Some(ramp);
+                *tones = None;
+            }
             RasterRenderer::UniqueValues { ramp: r, values, .. } => {
                 let n = values.len();
                 for (i, (_, c)) in values.iter_mut().enumerate() {
@@ -4509,7 +4681,7 @@ impl<'a> Colorizer<'a> {
                 let base = *self.palette.get(idx)?;
                 if class_colors.is_empty() { base } else { self.style.renderer.colormap_color(idx, Rgba(base)).0 }
             }
-            RasterRenderer::ShadedRelief { ramp, rock: steep, altitude, ambient: setting, balanced, aerial, .. } => {
+            RasterRenderer::ShadedRelief { ramp, rock: steep, azimuth, altitude, ambient: setting, balanced, aerial, tones, .. } => {
                 let h = hillshade.unwrap_or(180) as f64 / 255.0;
                 let base = if let Some(ramp) = ramp { self.ramp_color(ramp, v0)? } else { [255, 255, 255, 255] };
                 // Steep ground first takes on the rock colour; the light then shades either.
@@ -4538,6 +4710,37 @@ impl<'a> Colorizer<'a> {
                 // Aerial perspective (#3141): low ground's light is pulled toward flat ground's,
                 // which lowers its contrast, and its colour mixed toward a light haze.
                 let k = aerial_share(*aerial, f64::from(self.byte(0, v0)) / 255.0);
+                // Tones (#3997): a grey relief's colour comes from where its light falls between
+                // flat ground's and the brightest light the relief gives, not from multiplying
+                // white by it. Flat ground's light is that of an open sky (no cell's own sky, no
+                // fill light), so flat ground in the open is exactly the flat tone.
+                if let (Some(tones), None) = (tones, ramp) {
+                    // Flat ground's shade is the hillshade's own (cos of the zenith), which can
+                    // round a step from `flat` (sin of the altitude) at 30°: that shade is lit as
+                    // `flat` is, so flat ground is exactly the flat tone at any altitude.
+                    let flat_shade = hillshade_of_flat_ground(*azimuth, *altitude);
+                    let lit = if hillshade == Some(flat_shade) { light(flat / 255.0) } else { lit };
+                    let lit = if k > 0.0 && pull { lit + (light(flat / 255.0) - lit) * AERIAL_LIGHT * k } else { lit };
+                    let flat_light = if *balanced && flat > 0.0 {
+                        (share + (1.0 - share) * 1.0).min(BALANCED_MAX)
+                    } else {
+                        share + (1.0 - share) * (flat / 255.0)
+                    };
+                    // The brightest light an open sky and a full hillshade give, which is less
+                    // than the balanced light's cap when the sun is high.
+                    let max_light = if *balanced && flat > 0.0 { (share + (1.0 - share) * 255.0 / flat).min(BALANCED_MAX) } else { 1.0 };
+                    let c = tones.colour(lit + f, flat_light, max_light);
+                    // Steep ground takes on the rock colour by its share, as it does the ramp's.
+                    let c = match (steep, rock) {
+                        (Some(steep), Some(share)) if share > 0 => {
+                            Rgba([c[0], c[1], c[2], 255]).lerp(steep.color.with_alpha(255), f64::from(share) / 255.0).0
+                        }
+                        _ => [c[0], c[1], c[2], 255],
+                    };
+                    let haze = if k > 0.0 { AERIAL_MIX * k } else { 0.0 };
+                    let m = |v: u8| (f64::from(v) + (AERIAL_HAZE - f64::from(v)) * haze).round().clamp(0.0, 255.0) as u8;
+                    return Some(self.enhance([m(c[0]), m(c[1]), m(c[2]), 255]));
+                }
                 // Coloured light (#3772): the direct light (all of the light above the ambient,
                 // after the balanced light's cap and the aerial pull) tinted by the sun, the ambient
                 // and fill light by the sky. White light takes the plain arithmetic below.
@@ -4698,6 +4901,11 @@ fn horn(z: &[f64; 9], cell_x: f64, cell_y: f64) -> (f64, f64) {
     let dzdx = ((c + 2.0 * f + i) - (a + 2.0 * d + g)) / (8.0 * cell_x.max(1e-9));
     let dzdy = ((g + 2.0 * h + i) - (a + 2.0 * b + c)) / (8.0 * cell_y.max(1e-9));
     (dzdx, dzdy)
+}
+
+/// The hillshade of flat ground for a sun at `azimuth` and `altitude`, as `hillshade` rounds it.
+fn hillshade_of_flat_ground(azimuth: f64, altitude: f64) -> u8 {
+    hillshade(&[0.0; 9], 1.0, 1.0, azimuth, altitude, 1.0)
 }
 
 /// Hillshade (0–255) from a 3×3 window of elevations (row by row), Horn's method.
@@ -5174,10 +5382,13 @@ impl RasterLayer {
             crs: _,
             time_zarr,
             placement: _,
+            scan_exif: _,
             rows,
+            undef_kept: _,
             style: _,
             data: _,
             error: _,
+            kind_refused: _,
             masked: _,
             cast: _,
             opening: _,
@@ -5366,7 +5577,7 @@ mod tests {
                 ANSWERING.with(|a| a.set(false));
                 let _ = tx.send((result.is_ok(), seen));
             });
-            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, None, done);
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
         }
         // test-wait: the read on its reader's thread
         let answered = rx.recv_timeout(web_time::Duration::from_secs(30));
@@ -5390,7 +5601,7 @@ mod tests {
                 let _ = answered.send(());
                 panic!("an answer that panics");
             });
-            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, None, done);
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
         }
         for _ in 0..2 {
             // test-wait: each panicking answer given on its reader's thread
@@ -5400,7 +5611,7 @@ mod tests {
         let done: OverviewRead = Box::new(move |result| {
             let _ = tx.send(result.is_ok());
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
         // test-wait: the read queued after the panics, on a reader's thread
         let read = rx.recv_timeout(web_time::Duration::from_secs(30));
         let _ = std::fs::remove_file(&path);
@@ -5421,7 +5632,7 @@ mod tests {
             // test-wait: the test lets this reader go once the cancelled read is answered.
             let _ = released.recv_timeout(web_time::Duration::from_secs(30));
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
         // test-wait: the first read reaching its answer on a reader's thread
         is_busy.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5430,7 +5641,7 @@ mod tests {
             let done: OverviewRead = Box::new(move |result| {
                 let _ = tx.send(result.is_err());
             });
-            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, None, done);
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
         }
         // test-wait: the cancelled read answered by the other reader
         let answered = rx.recv_timeout(web_time::Duration::from_secs(10));
@@ -5480,7 +5691,7 @@ mod tests {
                 let _ = first.send(result.is_ok());
             });
             rustgis_data::source::remote::with_still(still, || {
-                read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, None, done);
+                read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
             });
         }
         // test-wait: the first read holding the turn, on a reader's thread
@@ -5490,7 +5701,7 @@ mod tests {
         let done: OverviewRead = Box::new(move |result| {
             let _ = second.send(result.is_ok());
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
         // test-wait: the next read, given the turn the replaced read gave up
         let read_next = next.recv_timeout(web_time::Duration::from_secs(10));
         let _ = release.send(());
@@ -5585,7 +5796,7 @@ mod tests {
         let done: OverviewRead = Box::new(move |result| {
             let _ = answer.send(result.map(|(r, _)| (r.pending_scales().iter().all(Option::is_none), r.bands[0].data[0])));
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, true, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, true, None, done);
         // test-wait: the read answering on a reader's thread
         let read = answered.recv_timeout(web_time::Duration::from_secs(30));
         let _ = std::fs::remove_file(&path);
@@ -6013,6 +6224,7 @@ mod tests {
             shadow_color: None,
             adapt: 0.0,
             z_adjust: None,
+            tones: None,
         }
     }
 
@@ -6628,6 +6840,49 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
+    /// A layer whose file is missing keeps the read's code, named by its file once, for the
+    /// interface to say its plain cause; a file that isn't a raster keeps the reader's words.
+    #[test]
+    fn a_missing_raster_file_keeps_its_code() {
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = TempDir(std::env::temp_dir().join(format!("rustgis-missing-raster-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let missing = dir.0.join("dem.tif");
+        let mut rl = RasterLayer::from_path(dem(), missing.to_str().unwrap());
+        let e = rl.reload().unwrap_err();
+        assert!(e.starts_with(&format!("[error.file-not-found] {}: ", missing.display())), "{e}");
+        assert_eq!(e.matches("dem.tif").count(), 1, "{e}");
+        assert_eq!(rl.error.as_deref(), Some(e.as_str()));
+        let junk = dir.0.join("junk.tif");
+        std::fs::write(&junk, b"not a raster").unwrap();
+        let mut rl = RasterLayer::from_path(dem(), junk.to_str().unwrap());
+        let e = rl.reload().unwrap_err();
+        assert!(!e.starts_with('['), "{e}");
+
+        // `read_error` prefixes any coded error with its file, and leaves uncoded or unnamed ones unchanged.
+        for (err, expected_code) in [
+            (
+                rustgis_data::DataError::from(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied")),
+                "[error.permission-denied] ",
+            ),
+            (rustgis_data::DataError::Login("token needed".into()), "[error.source-access-denied] "),
+            (rustgis_data::DataError::MissingGeoreferencing("no transform".into()), "[error.missing-georeferencing] "),
+            (rustgis_data::DataError::NoReader("unknown".into()), "[error.unsupported-format] "),
+        ] {
+            let named = read_error(&err, Some("/data/dem.tif"));
+            assert!(named.starts_with(&format!("{expected_code}/data/dem.tif: ")), "{named}");
+            assert_eq!(named.matches("dem.tif").count(), 1, "{named}");
+            assert_eq!(read_error(&err, None), err.to_string());
+        }
+        let uncoded = rustgis_data::DataError::Format("not a GeoTIFF".into());
+        assert_eq!(read_error(&uncoded, Some("/data/dem.tif")), uncoded.to_string());
+    }
+
     /// A 1-bit grey picture opens black and white, including a warped scan with alpha;
     /// grey files of 2 or 4 bits with few values still open as classes.
     #[test]
@@ -7136,6 +7391,7 @@ mod tests {
             shadow_color: None,
             adapt: 0.0,
             z_adjust: None,
+            tones: None,
         };
         let (mut rocky, mut plain) = (RasterStyle::default_for(&r), RasterStyle::default_for(&r));
         (rocky.renderer, plain.renderer) = (relief(Some(rock)), relief(None));
@@ -7201,6 +7457,7 @@ mod tests {
             shadow_color: None,
             adapt: 0.0,
             z_adjust: None,
+            tones: None,
         };
         let relief = |altitude, ambient, balanced| tinted_relief(None, altitude, ambient, balanced);
         // Grey relief: white shaded, so a channel is 255 times the light.
@@ -7297,7 +7554,213 @@ mod tests {
             shadow_color: None,
             adapt: 0.0,
             z_adjust: None,
+            tones: None,
         }
+    }
+
+    /// Tones (#3997): the colour runs from flat ground's tone toward the shadow as the light falls
+    /// below flat ground's and toward the highlight as it rises, in linear light; flat ground is
+    /// its tone as it was given, a segment with no width gives flat ground's tone, and a light
+    /// past either end, or no number, is brought within.
+    #[test]
+    fn tones_run_from_flat_ground_to_the_shadow_and_the_highlight() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x5E, 0x5E, 0x5E)),
+            flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)),
+            highlight: Some(Rgba::rgb(0xFF, 0xFF, 0xFF)),
+        };
+        let (flat, shadow, highlight) = ([0xE4; 3], [0x5E; 3], [0xFF; 3]);
+        assert_eq!(tones.colour(0.8, 0.8, 1.0), flat, "flat ground as given");
+        assert_eq!(tones.colour(0.8 + 1e-12, 0.8, 1.0), flat, "a hair above flat ground's light is its tone");
+        assert_eq!(tones.colour(0.8 - 1e-12, 0.8, 1.0), flat, "and a hair below");
+        assert_eq!(tones.colour(0.0, 0.8, 1.0), shadow);
+        assert_eq!(tones.colour(1.0, 0.8, 1.0), highlight);
+        // Past either end, or not a number.
+        assert_eq!(tones.colour(-3.0, 0.8, 1.0), shadow);
+        assert_eq!(tones.colour(9.0, 0.8, 1.0), highlight);
+        assert_eq!(tones.colour(f64::NAN, 0.8, 1.0), flat);
+        // Between: monotonic from the flat tone to each end.
+        let down: Vec<u8> = (0..=8).map(|i| tones.colour(0.8 - 0.1 * f64::from(i), 0.8, 1.0)[0]).collect();
+        assert!(down.windows(2).all(|w| w[0] >= w[1]) && down[0] == 0xE4 && down[8] == 0x5E, "{down:?}");
+        let up: Vec<u8> = (0..=4).map(|i| tones.colour(0.8 + 0.05 * f64::from(i), 0.8, 1.0)[0]).collect();
+        assert!(up.windows(2).all(|w| w[0] <= w[1]) && up[0] == 0xE4 && up[4] == 0xFF, "{up:?}");
+        // No width: the sun straight overhead without Balanced light (flat ground is as bright as
+        // the light gets) has no highlight segment, and a sun on the horizon with no ambient light
+        // (flat ground has no light) has no shadow segment.
+        assert_eq!(tones.colour(1.0, 1.0, 1.0), flat);
+        assert_eq!(tones.colour(0.0, 0.0, 1.0), flat);
+        assert_eq!(tones.colour(1.0, 0.0, 1.0), highlight, "all of it above flat ground's light");
+        // Defaults: flat ground white, the shadow a quarter of its brightness (in linear light),
+        // the highlight white.
+        let plain = ReliefTones::default();
+        assert_eq!(plain.colour(0.5, 0.5, 1.0), [255; 3]);
+        assert_eq!(plain.colour(1.0, 0.5, 1.0), [255; 3]);
+        let dark = plain.colour(0.0, 0.5, 1.0);
+        assert!(dark[0] == dark[1] && dark[1] == dark[2] && (135..=139).contains(&dark[0]), "{dark:?}");
+        // Mixed in linear light, not in the bytes: halfway from white to black is 188, not 128.
+        let to_black = ReliefTones { shadow: Some(Rgba::rgb(0, 0, 0)), ..ReliefTones::default() };
+        assert_eq!(to_black.colour(0.25, 0.5, 1.0), [188; 3]);
+        // Mixed in linear light: a blue shadow under white ground has no grey middle, so its blue
+        // stays above its red as it fades.
+        let blue = ReliefTones { shadow: Some(Rgba::rgb(0, 0, 0xC0)), ..ReliefTones::default() };
+        let mid = blue.colour(0.25, 0.5, 1.0);
+        assert!(mid[2] > mid[0] && mid[2] > mid[1], "{mid:?}");
+    }
+
+    /// A colour taken to linear light and back is itself, for every byte: flat ground's tone is
+    /// drawn as it was given, not a byte off.
+    #[test]
+    fn a_tone_goes_to_linear_light_and_back_unchanged() {
+        for v in 0..=255u8 {
+            assert_eq!(srgb_byte(linear([v, v, v])[0]), v, "{v}");
+        }
+    }
+
+    /// A grey relief with tones, lit as a Shaded Relief is.
+    fn toned_relief(altitude: f64, ambient: Option<f64>, balanced: bool, tones: ReliefTones) -> (Raster, RasterStyle) {
+        let mut renderer = lit_relief(None, altitude, ambient, balanced, None, 0.0);
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut renderer {
+            *t = Some(tones);
+        }
+        heights_relief(renderer)
+    }
+
+    /// Flat ground in the open is exactly the flat tone, whatever the sun's altitude, with or
+    /// without Balanced light and whatever ambient light.
+    #[test]
+    fn flat_ground_draws_the_flat_tone_at_any_sun_altitude() {
+        let tones = ReliefTones { flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)), ..ReliefTones::default() };
+        for altitude in [20.0, 45.0, 70.0, 90.0] {
+            for balanced in [false, true] {
+                for ambient in [None, Some(0.0), Some(0.3)] {
+                    let (r, style) = toned_relief(altitude, ambient, balanced, tones);
+                    let colorizer = Colorizer::new(&style, &r, None);
+                    let flat_hillshade = (255.0 * f64::sin(altitude.to_radians())).round() as u8;
+                    let c = colorizer.color_lit(&[50.0], Some(flat_hillshade), Some(255), None, None).unwrap();
+                    assert_eq!(c, [0xE4, 0xE4, 0xE4, 255], "altitude {altitude}, balanced {balanced}, ambient {ambient:?}");
+                }
+            }
+        }
+    }
+
+    /// Flat ground is the flat tone at every whole altitude, as the hillshade itself rounds its
+    /// shade: at 30° that is a step from the sine's, which once drew it toward the highlight.
+    #[test]
+    fn flat_ground_is_the_flat_tone_at_every_whole_altitude() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x10, 0x10, 0x40)),
+            flat: Some(Rgba::rgb(0x20, 0x20, 0x20)),
+            highlight: Some(Rgba::rgb(0xFF, 0xFF, 0xFF)),
+        };
+        for altitude in 0..=90 {
+            for balanced in [false, true] {
+                let altitude = f64::from(altitude);
+                let (r, style) = toned_relief(altitude, None, balanced, tones);
+                let colorizer = Colorizer::new(&style, &r, None);
+                let shade = hillshade_of_flat_ground(315.0, altitude);
+                let c = colorizer.color_lit(&[50.0], Some(shade), Some(255), None, None).unwrap();
+                assert_eq!(c, [0x20, 0x20, 0x20, 255], "altitude {altitude}, balanced {balanced}");
+            }
+        }
+    }
+
+    /// The brightest slope draws the highlight tone in full, also when a high sun and Balanced
+    /// light give less than the balanced light's cap.
+    #[test]
+    fn the_brightest_slope_draws_the_whole_highlight_under_a_high_balanced_sun() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x10, 0x10, 0x40)),
+            flat: Some(Rgba::rgb(0x80, 0x80, 0x80)),
+            highlight: Some(Rgba::rgb(0xFF, 0xF0, 0xC0)),
+        };
+        let (r, style) = toned_relief(70.0, None, true, tones);
+        let colorizer = Colorizer::new(&style, &r, None);
+        let c = colorizer.color_lit(&[50.0], Some(255), Some(255), None, None).unwrap();
+        assert_eq!(c, [0xFF, 0xF0, 0xC0, 255]);
+    }
+
+    /// With no ambient light, a slope turned from the sun draws the shadow and the brightest slope
+    /// the highlight.
+    #[test]
+    fn a_slope_turned_from_the_sun_draws_the_shadow_and_the_brightest_the_highlight() {
+        let tones = ReliefTones {
+            shadow: Some(Rgba::rgb(0x37, 0x2B, 0x5A)),
+            flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)),
+            highlight: Some(Rgba::rgb(0xFF, 0xF6, 0xDC)),
+        };
+        for balanced in [false, true] {
+            let (r, style) = toned_relief(45.0, Some(0.0), balanced, tones);
+            let colorizer = Colorizer::new(&style, &r, None);
+            let draw = |h: u8| colorizer.color_lit(&[50.0], Some(h), Some(255), None, None).unwrap();
+            assert_eq!(draw(0), [0x37, 0x2B, 0x5A, 255], "balanced {balanced}");
+            assert_eq!(draw(255), [0xFF, 0xF6, 0xDC, 255], "balanced {balanced}");
+        }
+    }
+
+    /// Less sky than the open draws flat ground darker than its tone, and fill light lifts a cell
+    /// (it is part of the cell's light).
+    #[test]
+    fn sky_and_fill_light_move_a_cell_between_the_tones() {
+        let tones = ReliefTones { flat: Some(Rgba::rgb(0xC8, 0xC8, 0xC8)), ..ReliefTones::default() };
+        let (r, style) = toned_relief(45.0, None, false, tones);
+        let colorizer = Colorizer::new(&style, &r, None);
+        let flat_hillshade = 180;
+        let open = colorizer.color_lit(&[50.0], Some(flat_hillshade), Some(255), None, None).unwrap();
+        let shut_in = colorizer.color_lit(&[50.0], Some(flat_hillshade), Some(100), None, None).unwrap();
+        assert_eq!(open, [0xC8, 0xC8, 0xC8, 255]);
+        assert!(shut_in[0] < open[0], "{shut_in:?} against {open:?}");
+        let dark = colorizer.color_lit(&[50.0], Some(0), Some(255), None, None).unwrap();
+        let lifted = colorizer.color_lit(&[50.0], Some(0), Some(255), Some(120), None).unwrap();
+        assert!(lifted[0] > dark[0], "{lifted:?} against {dark:?}");
+    }
+
+    /// Rock takes the toned colour toward its own by its share, and a ramp colours the relief in
+    /// place of tones.
+    #[test]
+    fn rock_blends_into_the_toned_colour_and_a_ramp_takes_over() {
+        let tones = ReliefTones { flat: Some(Rgba::rgb(0xE4, 0xE4, 0xE4)), ..ReliefTones::default() };
+        let rock = Rock { from: 25.0, to: 40.0, color: Rgba::rgb(0x40, 0x30, 0x20) };
+        let mut renderer = lit_relief(None, 45.0, None, false, Some(rock), 0.0);
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut renderer {
+            *t = Some(tones);
+        }
+        let (r, style) = heights_relief(renderer);
+        let colorizer = Colorizer::new(&style, &r, None);
+        assert_eq!(colorizer.color_lit(&[50.0], Some(180), Some(255), None, Some(255)).unwrap(), [0x40, 0x30, 0x20, 255], "all rock");
+        assert_eq!(colorizer.color_lit(&[50.0], Some(180), Some(255), None, Some(0)).unwrap(), [0xE4, 0xE4, 0xE4, 255], "no rock");
+        // With a ramp the relief is drawn as it is without tones.
+        let mut with_ramp = lit_relief(Some(Ramp::Terrain), 45.0, None, false, None, 0.0);
+        let mut without = with_ramp.clone();
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut with_ramp {
+            *t = Some(tones);
+        }
+        if let RasterRenderer::ShadedRelief { tones: t, .. } = &mut without {
+            *t = None;
+        }
+        let (r, a) = heights_relief(with_ramp);
+        let (_, b) = heights_relief(without);
+        let (a, b) = (Colorizer::new(&a, &r, None), Colorizer::new(&b, &r, None));
+        for (v, h) in [(10.0, 0u8), (50.0, 180), (90.0, 255)] {
+            assert_eq!(a.color_lit(&[v], Some(h), Some(255), None, None), b.color_lit(&[v], Some(h), Some(255), None, None));
+        }
+    }
+
+    /// Tones are saved only when set, and an absent one reads as none.
+    #[test]
+    fn tones_are_saved_only_when_set() {
+        let mut renderer = lit_relief(None, 45.0, None, false, None, 0.0);
+        let json = serde_json::to_string(&renderer).unwrap();
+        assert!(!json.contains("tones"), "{json}");
+        if let RasterRenderer::ShadedRelief { tones, .. } = &mut renderer {
+            *tones = Some(ReliefTones { flat: Some(Rgba::rgb(1, 2, 3)), ..ReliefTones::default() });
+        }
+        let json = serde_json::to_string(&renderer).unwrap();
+        assert!(json.contains("\"tones\":{\"flat\":[1,2,3,255]}"), "{json}");
+        let back: RasterRenderer = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, renderer);
+        let none: RasterRenderer =
+            serde_json::from_str(&serde_json::to_string(&lit_relief(None, 45.0, None, false, None, 0.0)).unwrap()).unwrap();
+        assert!(matches!(none, RasterRenderer::ShadedRelief { tones: None, .. }));
     }
 
     /// Coloured light (#3772): each colour is scaled to unit luminance; with none (or both null)

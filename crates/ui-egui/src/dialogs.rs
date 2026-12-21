@@ -2202,7 +2202,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     if let Some(conn) = &app.ui.service {
         ui.separator();
         if let Some(e) = &conn.error {
-            ui.colored_label(t.red, e);
+            ui.push_id("service_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
         }
         // A refused or failed request: plainly, with what the server said folded below (#509).
         if let Some(f) = &conn.failure {
@@ -2259,7 +2259,7 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
                             Some(crate::i18n::fmt("Searching all {total} layers…", &[("total", &total)]))
                         }
                         Some(Err(e)) => {
-                            ui.colored_label(t.red, e);
+                            ui.push_id("search_error", |ui| crate::diagnosticlog::error_line(ui, e, |text| text.color(t.red)));
                             None
                         }
                         // The search's own notes, beside the listing's: more matches than it
@@ -2326,6 +2326,33 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             if !grouped && layers.iter().any(|l| l["offer"]["type"] == "features") {
                 ui.checkbox(&mut browse.area, tl!("Only the map's area"))
                     .on_hover_text(tl!("Feature layers: ask the service only for the features that cross the map's view"));
+            }
+            // Map tile layers can be added masked by one of the map's polygon layers (#2530).
+            // (In the listing, or found by the search shown, as the rows below are.)
+            let found =
+                searched(conn, &browse.filter).and_then(|v| v.get("layers")).and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+            if let Some(polygons) = crate::serviceui::mask_offer(app.session.map(), &mut browse.mask, layers, found) {
+                let enabled = !polygons.is_empty() || browse.mask.is_some();
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        let input_label = ui.label(tl!("Mask"));
+                        let shown = browse.mask.as_deref().map_or_else(|| tl!("No mask").to_string(), crate::i18n::shaped);
+                        egui::ComboBox::from_id_salt("service_mask")
+                            .selected_text(shown)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut browse.mask, None, tl!("No mask"));
+                                for name in polygons {
+                                    let text = crate::i18n::shaped(&name);
+                                    ui.selectable_value(&mut browse.mask, Some(name), text);
+                                }
+                            })
+                            .response
+                            .labelled_by(input_label.id);
+                    });
+                })
+                .response
+                .on_hover_text(tl!("Map tile layers added from here (WMS, WMTS, OGC API map tiles, map services) are drawn only inside this polygon layer's shapes. Other layers (features, coverages, styles, vector tiles) can't be masked: they are refused while a mask is chosen."))
+                .on_disabled_hover_text(tl!("Add a polygon layer to the map to mask map tile layers with it"));
             }
             if grouped && layers.iter().any(|l| l["offer"]["type"] == "features") {
                 ui.horizontal(|ui| {
@@ -2477,6 +2504,14 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
             Err(e) => app.dialogs.error = Some(e),
         }
     }
+    // Import All adds feature collections, which can't be given a mask (#2530).
+    let import = match crate::serviceui::mask_refused(app.ui.service_browse.mask.as_deref(), None) {
+        Err(e) if import.is_some() => {
+            app.dialogs.error = Some(e);
+            None
+        }
+        _ => import,
+    };
     if let Some(mut p) = import {
         let connection = app.ui.service.as_ref().and_then(|source| source.connection.clone());
         let url = p.get("url").and_then(Value::as_str).unwrap_or("");
@@ -2537,7 +2572,8 @@ fn add_service(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         // way then lands without it, so it can't hide this add's error.
         app.dialogs.info = None;
         app.dialogs.error = None;
-        match area.and_then(|area| crate::serviceui::add_layer(app, &src, &l, &time, area, true)) {
+        let mask = app.ui.service_browse.mask.clone();
+        match area.and_then(|area| crate::serviceui::add_layer(app, &src, &l, &time, area, true, mask.as_deref())) {
             Ok(line) => app.dialogs.info = Some(line),
             Err(e) => app.dialogs.error = Some(e),
         }
@@ -5932,17 +5968,15 @@ mod tests {
         assert!(first.contains("/FeatureServer/0?") && !first.contains("/query"), "{asked:?}");
     }
 
-    /// A JPEG's address added with Advanced's scan ticked is a raster to georeference; unticked it
-    /// stays a geotagged photo, and the tick isn't sent for another address (#3682).
+    /// A geotagged JPEG's address added with Advanced's scan ticked is a raster to georeference; unticked it
+    /// stays a photo, and the tick isn't sent for another address (#3682).
     #[test]
     fn add_data_from_url_can_open_a_jpeg_as_a_scan() {
-        use base64::Engine as _;
         use egui_kittest::kittest::Queryable;
         const SCAN: &str = "Open as a scan (a picture with no coordinates)";
-        // A grey pixel with no EXIF, so no GPS position.
-        const PIXEL: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAFA3PEY8MlBGQUZaVVBfeMiCeG5uePWvuZHI////////////////////////////////////////////////////wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAABP/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8Aa//Z";
         let _turn = crate::fetching::turn();
-        let pixel = base64::engine::general_purpose::STANDARD.decode(PIXEL).unwrap();
+        // A JPEG with a GPS position: one without opens as a scan with no tick (#4857).
+        let pixel = rustgis_engine::data::photo::example(true, (43.467_157, "N"), (11.885_126, "E"));
         let point = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[0,0]}}]}"#;
         rustgis_engine::render::rustgis_tiles::cache::set_fetcher_with_origin(move |url, ceiling, done, _| {
             use rustgis_engine::render::rustgis_tiles::{address::Origin, cache};
@@ -5981,10 +6015,8 @@ mod tests {
             if scan {
                 assert_eq!(georeferenced, Some(false), "{added}: {said:?}");
             } else if added == jpeg {
-                assert!(
-                    layer.is_none() && said.iter().any(|t| t.contains("photo left out")),
-                    "{added}: a photo without a position is left out: {said:?}"
-                );
+                let is_photos = layer.is_some_and(|l| rustgis_engine::data::photo::is_photo_layer(&l.dataset));
+                assert!(is_photos, "{added}: a photo with a position is a layer of photos: {said:?}");
             } else {
                 // `"as": "scan"` would refuse a GeoJSON: the leftover tick isn't sent.
                 assert!(layer.is_some(), "{added}: {:?} {said:?}", h.state().dialogs.error);

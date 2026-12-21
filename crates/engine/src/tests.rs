@@ -31,8 +31,14 @@ mod style_file_label_losses;
 mod symbology_copy;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/add_sql_ahead.rs"]
+mod add_sql_ahead;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
+#[cfg(all(feature = "geolibre", not(target_arch = "wasm32")))]
+#[path = "tests/geolibre_left.rs"]
+mod geolibre_left;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/geotiff_crs.rs"]
 mod geotiff_crs;
@@ -45,6 +51,9 @@ mod grads_url;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/shapefile_url_moved.rs"]
 mod shapefile_url_moved;
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/zip_member_range.rs"]
+mod zip_member_range;
 
 #[path = "tests/graphics_frames.rs"]
 mod graphics_frames;
@@ -2221,6 +2230,54 @@ fn unique_values_class_by_an_expression() {
     assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("single symbol")), "{:?}", s.notices_since(mark));
 }
 
+/// A layer's style exported as a QGIS style reads back onto a layer: its symbol as it was; what
+/// the style can't hold yet is said, with its loss code (#882 piece 14a).
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_style_exported_as_qgis_reads_back() {
+    struct Dir(std::path::PathBuf);
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard = Dir(std::env::temp_dir().join(format!("rustgis-qgis-export-{}", std::process::id())));
+    let _ = std::fs::remove_dir_all(&guard.0);
+    std::fs::create_dir_all(&guard.0).unwrap();
+    let path = guard.0.join("cities.qml").to_string_lossy().to_string();
+    let mut s = world();
+    let id = s.map().layer_by_name("Cities").unwrap().id;
+    let symbol = |s: &Session| s.map().layer(id).unwrap().symbol(0);
+    // (The sample's cities are sized by population, which the style writes as one size, and says.)
+    let one = rustgis_map::Symbol { size: 9.5, ..rustgis_map::Symbol::default_for(rustgis_data::GeometryType::Point, 3) };
+    let l = s.map_mut().layer_mut(id).unwrap();
+    l.renderer = rustgis_map::Renderer::Single(one);
+    // (Labels stacked on two lines where one doesn't fit, which QGIS has no setting for.)
+    l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.stack = true;
+    let before = symbol(&s);
+    let mark = s.notice_mark();
+    let r = s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    assert_eq!(r["path"], path.as_str());
+    assert_eq!(r["notes"][0]["loss"], "dropped.qgis-export", "{r}");
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.text.starts_with("Cities: its label settings QGIS has no setting for")
+            && n.loss() == Some(rustgis_data::loss::LossCode::DroppedQgisExport)),
+        "{:?}",
+        s.notices_since(mark)
+    );
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("<renderer-v2 type=\"singleSymbol\"") && written.contains("<labeling type=\"simple\">"), "{written}");
+    // Another symbol, then the style read back: the one exported.
+    s.run("layer.color", &json!({"layer": "Cities", "color": "#102030"})).unwrap();
+    assert_ne!(symbol(&s), before);
+    s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    let after = symbol(&s);
+    assert_eq!((after.fill, after.stroke, after.marker), (before.fill, before.stroke, before.marker));
+    assert!((after.size - before.size).abs() < 1e-4 && (after.stroke_width - before.stroke_width).abs() < 1e-4, "{after:?} {before:?}");
+}
+
 /// A QGIS style's raster image markers draw their PNG or JPEG file, read from the style's folder;
 /// one that isn't a PNG, JPEG or SVG, doesn't open or is past what a marker keeps is a circle, noted.
 #[test]
@@ -3280,6 +3337,95 @@ fn a_project_within_the_limit_saves_and_opens_and_one_past_it_says_both_sizes() 
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A project file too large to hold whole as text is read from the file a pass at a time (its
+/// format, the project, the label audit) and opens as its text does: the same project and notices,
+/// a login its save left out restored, keys it doesn't read counted, a newer format refused.
+#[test]
+fn a_project_read_in_passes_opens_as_its_text_does() {
+    use rustgis_data::{Dataset, Field, FieldType, GeometryType};
+    let dir = std::env::temp_dir().join(format!("rustgis-project-passes-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("passes.rgis");
+    let mut s = world();
+    let secret = "RGSYNTH_passes_secret";
+    let mut ds = Dataset::new("Secret", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+    ds.source = Some(format!("https://passes.invalid/data.geojson?token={secret}"));
+    s.map_mut().add_layer(rustgis_map::Layer::new(99, ds));
+    s.run("project.saveAs", &json!({"path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains(secret));
+    // The save, written as it was made, is known again by the read made in passes.
+    let whole = Project::load(&path).unwrap();
+    let passes = crate::project::with_stream_from(0, || Project::load(&path)).unwrap();
+    assert!(serde_json::to_string(&passes).unwrap().contains(secret));
+    assert_eq!(serde_json::to_value(&passes).unwrap(), serde_json::to_value(&whole).unwrap());
+    // A key this version doesn't read, said alike both ways.
+    let unknown = dir.join("unknown.rgis");
+    std::fs::write(&unknown, text.replacen('{', r#"{"notAKey":1,"#, 1)).unwrap();
+    let whole = Project::load(&unknown).unwrap();
+    let passes = crate::project::with_stream_from(0, || Project::load(&unknown)).unwrap();
+    assert!(format!("{:?}", passes.read_notices).contains("notAKey"), "{:?}", passes.read_notices);
+    assert_eq!(format!("{:?}", passes.read_notices), format!("{:?}", whole.read_notices));
+    assert_eq!(serde_json::to_value(&passes).unwrap(), serde_json::to_value(&whole).unwrap());
+    // A newer format is refused before the project is read, and a list isn't a project.
+    let newer = dir.join("newer.rgis");
+    std::fs::write(&newer, text.replacen(r#""format":2"#, r#""format":99"#, 1)).unwrap();
+    let e = crate::project::with_stream_from(0, || Project::load(&newer)).unwrap_err();
+    assert!(e.contains("saved by a newer RustGIS (format 99)"), "{e}");
+    let list = dir.join("list.rgis");
+    std::fs::write(&list, " [] ").unwrap();
+    let e = crate::project::with_stream_from(0, || Project::load(&list)).unwrap_err();
+    assert!(e.starts_with("not a RustGIS project"), "{e}");
+    // Non-UTF-8 bytes in an ignored top-level string value are refused alike both ways.
+    let bad_utf8 = dir.join("bad-utf8.rgis");
+    let mut bad_bytes = br#"{"ignored":""#.to_vec();
+    bad_bytes.push(0xFF);
+    bad_bytes.extend_from_slice(br#"","#);
+    bad_bytes.extend_from_slice(&text.as_bytes()[1..]);
+    std::fs::write(&bad_utf8, &bad_bytes).unwrap();
+    let whole_err = Project::load(&bad_utf8).unwrap_err();
+    let passes_err = crate::project::with_stream_from(0, || Project::load(&bad_utf8)).unwrap_err();
+    assert_eq!(passes_err, whole_err);
+    assert!(passes_err.contains("isn't a RustGIS project"), "{passes_err}");
+    // A multi-byte UTF-8 character split across the 64 KiB read buffer boundary opens alike.
+    let split_utf8 = dir.join("split-utf8.rgis");
+    let prefix = r#"{"ignored":""#;
+    let pad = (64 << 10) - prefix.len() - 2;
+    let mut split_text = String::with_capacity(text.len() + pad + 32);
+    split_text.push_str(prefix);
+    split_text.extend(std::iter::repeat_n('a', pad));
+    split_text.push('🌍');
+    split_text.push_str(r#"","#);
+    split_text.push_str(&text[1..]);
+    std::fs::write(&split_utf8, &split_text).unwrap();
+    let whole = Project::load(&split_utf8).unwrap();
+    let passes = crate::project::with_stream_from(0, || Project::load(&split_utf8)).unwrap();
+    assert_eq!(serde_json::to_value(&passes).unwrap(), serde_json::to_value(&whole).unwrap());
+    // Unsupported `requires` is refused alike both ways.
+    let requires = dir.join("requires.rgis");
+    std::fs::write(&requires, text.replacen('{', r#"{"requires":["future-cap"],"#, 1)).unwrap();
+    let whole_err = Project::load(&requires).unwrap_err();
+    let passes_err = crate::project::with_stream_from(0, || Project::load(&requires)).unwrap_err();
+    assert_eq!(passes_err, whole_err);
+    assert!(passes_err.contains("future-cap"), "{passes_err}");
+    std::fs::remove_dir_all(&dir).ok();
+    // Every project the schema's fixtures hold opens, or is refused, alike both ways.
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures");
+    let mut opened = 0;
+    for entry in std::fs::read_dir(&fixtures).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rgis") {
+            continue;
+        }
+        let said = |read: Result<Project, String>| read.map(|p| (serde_json::to_value(&p).unwrap(), format!("{:?}", p.read_notices)));
+        let whole = said(Project::load(&path));
+        let passes = said(crate::project::with_stream_from(0, || Project::load(&path)));
+        assert_eq!(passes, whole, "{}", path.display());
+        opened += usize::from(whole.is_ok());
+    }
+    assert!(opened > 100, "{opened} fixtures opened");
+}
+
 #[test]
 fn degenerate_geometry_and_deleted_fields() {
     let mut s = world();
@@ -4299,6 +4445,156 @@ fn shaded_relief_keeps_its_coloured_light() {
     assert!(s.notices[mark..].iter().all(|n| !n.text.contains("only a Shaded Relief's light")));
 }
 
+/// Shaded Relief's tones (#3997): a shadow, flat-ground and highlight colour of a grey relief, set,
+/// kept when left out, cleared by null or false, refused by name (a stray key, a see-through or
+/// malformed colour, another kind of value), refused beside a ramp or a light colour, grey without
+/// asking, passed over by another renderer with a notice, and Undo takes a change back.
+#[test]
+fn shaded_relief_keeps_its_tones() {
+    type Tones = Option<(Option<String>, Option<String>, Option<String>)>;
+    let mut s = with_raster();
+    let state = |s: &Session| -> (Tones, bool) {
+        match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+            Some(rustgis_map::RasterRenderer::ShadedRelief { tones, ramp, .. }) => {
+                (tones.map(|t| (t.shadow.map(|c| c.hex()), t.flat.map(|c| c.hex()), t.highlight.map(|c| c.hex()))), ramp.is_some())
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    let relief = |s: &mut Session, extra: serde_json::Value| {
+        let mut p = json!({"type": "shadedRelief"});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        s.run("raster.symbology", &p)
+    };
+    let saved = |s: &mut Session| s.project.saved_text(None).unwrap().0;
+    // The saved text of a renderer: its history may name `tones` in a command's parameters, so
+    // look at the Shaded Relief the file holds, not at the words.
+    let saved_tones = |s: &mut Session| {
+        fn find(v: &serde_json::Value) -> Option<bool> {
+            match v {
+                serde_json::Value::Object(o) => {
+                    if let Some(r) = o.get("ShadedRelief") {
+                        return Some(r.get("tones").is_some());
+                    }
+                    o.values().find_map(find)
+                }
+                serde_json::Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        find(&serde_json::from_str::<serde_json::Value>(&saved(s)).unwrap())
+    };
+    relief(&mut s, json!({})).unwrap();
+    assert_eq!(state(&s), (None, true), "no tones, the Terrain ramp");
+    assert_eq!(saved_tones(&mut s), Some(false), "none saves nothing new");
+    // Tones make the relief grey without asking for it, replacing the layer's ramp, which is said.
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": {"shadow": "#2B2B6B", "flat": "#E8E0D0"}})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("color ramp was replaced by tones")), "{:?}", &s.notices[mark..]);
+    let (tones, ramp) = state(&s);
+    let tones = tones.unwrap();
+    assert!(!ramp, "a relief with tones has no ramp");
+    assert!(tones.0.as_ref().is_some_and(|c| c.eq_ignore_ascii_case("#2b2b6b")), "{tones:?}");
+    assert!(tones.1.as_ref().is_some_and(|c| c.eq_ignore_ascii_case("#e8e0d0")), "{tones:?}");
+    assert!(tones.2.is_none(), "a colour left out is the default, saved as none");
+    // Left out, they are kept, and the relief stays grey.
+    relief(&mut s, json!({"azimuth": 200})).unwrap();
+    assert_eq!(state(&s), (Some(tones.clone()), false), "left out, kept");
+    let before = state(&s);
+    for refused in [json!({"flat": "blue"}), json!({"flat": "#FFFFFF80"}), json!({"shadow": 5}), json!({"midtone": "#808080"})] {
+        let e = relief(&mut s, json!({"tones": refused})).unwrap_err();
+        assert!(e.contains("\"tones\""), "{refused}: {e}");
+        assert_eq!(state(&s), before, "{refused}: refused, nothing changed");
+    }
+    for refused in [json!("#808080"), json!(5), json!(true), json!([1])] {
+        let e = relief(&mut s, json!({"tones": refused})).unwrap_err();
+        assert!(e.contains("\"tones\" must be an object"), "{refused}: {e}");
+        assert_eq!(state(&s), before, "{refused}: refused, nothing changed");
+    }
+    // Black is a colour a tone may be; a new object replaces the whole.
+    relief(&mut s, json!({"tones": {"shadow": "#000000"}})).unwrap();
+    assert_eq!(state(&s).0, Some((Some("#000000".into()), None, None)));
+    // Beside a ramp or a light colour they are refused, naming both, and nothing changes.
+    let before = state(&s);
+    let e = relief(&mut s, json!({"tones": {"flat": "#FFFFFF"}, "ramp": "Terrain"})).unwrap_err();
+    assert!(e.contains("\"tones\"") && e.contains("\"ramp\""), "{e}");
+    let e = relief(&mut s, json!({"tones": {"flat": "#FFFFFF"}, "sunColor": "#FFFBF3"})).unwrap_err();
+    assert!(e.contains("\"tones\"") && e.contains("\"sunColor\""), "{e}");
+    let e = relief(&mut s, json!({"sunColor": "#FFFBF3"})).unwrap_err();
+    assert!(e.contains("\"tones\"") && e.contains("\"sunColor\""), "kept tones and a given colour: {e}");
+    let e = relief(&mut s, json!({"shadowColor": "#95A7BB"})).unwrap_err();
+    assert!(e.contains("\"shadowColor\""), "{e}");
+    assert_eq!(state(&s), before, "all refused, nothing changed");
+    // A ramp or a colour of null asks for none: nothing in the way.
+    relief(&mut s, json!({"ramp": null, "sunColor": null})).unwrap();
+    assert_eq!(state(&s), before, "null asks for nothing");
+    assert_eq!(saved_tones(&mut s), Some(true), "saved");
+    // Back when opened.
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let dir = std::env::temp_dir().join(format!("rustgis-tones-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("tones.rgis");
+    s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
+    let mut t = Session::new(Project::default());
+    let opened = t.run("project.open", &json!({"path": path.display().to_string()}));
+    let _ = std::fs::remove_dir_all(&dir);
+    opened.unwrap();
+    assert_eq!(state(&t), state(&s), "back when opened");
+    // null and false clear them; Undo takes the clearing back.
+    relief(&mut s, json!({"tones": null})).unwrap();
+    assert_eq!(state(&s).0, None, "null clears");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(state(&s).0.is_some(), "undone");
+    relief(&mut s, json!({"tones": false})).unwrap();
+    assert_eq!(state(&s).0, None, "false clears");
+    assert_eq!(saved_tones(&mut s), Some(false), "none saves nothing new");
+    // Cleared, a relief is Terrain again.
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    assert_eq!(state(&s), (None, true));
+    // A color scheme colors the relief as tones do, so it takes over, and that is said: the file
+    // saved then holds a ramp and no tones, and opens without a repair.
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("layer.ramp", &json!({"ramp": "Terrain"})).unwrap();
+    assert_eq!(state(&s), (None, true), "the ramp took over");
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    assert_eq!(saved_tones(&mut s), Some(false));
+    let mut reopened = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut reopened, Project::from_json(&saved(&mut s)).unwrap()).unwrap();
+    assert!(reopened.notices.iter().all(|n| !n.text.contains("tones were set")), "{:?}", reopened.notices);
+    // A panel edit, which sends the layer's ramp, is then taken.
+    relief(&mut s, json!({"azimuth": 200, "ramp": "Terrain"})).unwrap();
+    // A control that turns a ramp or a light color on sends `"tones": null` with it: the tones go,
+    // and that is said; clearing them alone says nothing.
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"sunColor": "#FFFBF3", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null})).unwrap();
+    relief(&mut s, json!({"tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("tones were removed")), "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null, "ramp": null})).unwrap();
+    // Given to another renderer they are passed over, and that is said; null says nothing.
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("tones ignored")), "{:?}", &s.notices[mark..]);
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch", "tones": null})).unwrap();
+    assert!(s.notices[mark..].iter().all(|n| !n.text.contains("tones ignored")));
+    // Malformed tones are refused by name on another renderer too.
+    let e = s.run("raster.symbology", &json!({"type": "stretch", "tones": {"flat": "blue"}})).unwrap_err();
+    assert!(e.contains("\"tones\""), "{e}");
+}
+
 /// A raster layer's tone curve (#3148): points set one channel, a curves file every channel, and
 /// reset clears; bad points and files are refused by name, changing nothing; a file's curves past
 /// the composite, red, green and blue that change tones are a counted loss; Save Curve writes the
@@ -4559,6 +4855,77 @@ fn a_relief_preset_keeps_the_z_factor_adjusted_to_the_scale() {
     // A built-in preset says nothing of it: the layer's goes back to none.
     s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
     assert_eq!(adjust(&s), None);
+}
+
+/// A saved relief preset keeps a grey relief's tones (#3997) and applying it brings them back; an
+/// older preset without them clears the layer's; on a layer with a colour ramp, which the preset
+/// leaves as it is, the tones are left out and that is said.
+#[test]
+fn a_relief_preset_keeps_the_tones() {
+    let mut s = with_raster();
+    let tones = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { tones, ramp, .. }) => (tones.map(|t| t.flat.map(|c| c.hex())), ramp.is_some()),
+        other => panic!("{other:?}"),
+    };
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"shadow": "#2B2B6B", "flat": "#E8E0D0"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": null})).unwrap();
+    assert_eq!(tones(&s), (None, true));
+    // On a layer with a ramp the tones are left out, and said; the ramp stays.
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
+    assert_eq!(tones(&s), (None, true));
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("its tones were left out")), "{:?}", &s.notices[mark..]);
+    // On a grey relief they come back.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
+    s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
+    let (flat, ramp) = tones(&s);
+    assert!(flat.flatten().is_some_and(|c| c.eq_ignore_ascii_case("#e8e0d0")) && !ramp, "{:?}", tones(&s));
+    // A built-in preset says nothing of them: the layer's go back to none.
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(tones(&s).0, None);
+    // A saved preset with tones colors is saved over again, and removed, without a newer-version error.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#E8E0D0"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"remove": "Dusk"})).unwrap();
+    // A recorded preset step's settings give them the same way.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
+    s.run("raster.reliefPreset", &json!({"preset": "Mine", "settings": {"tones": {"highlight": "#FFF2CC"}}})).unwrap();
+    assert!(tones(&s).0.is_some());
+}
+
+/// A file's Shaded Relief tones set beside a colour ramp or a light colour, which `raster.symbology`
+/// refuses, are taken off as it opens, said as a loss with its code; a clean file says nothing, and
+/// the file requires the capability by name (#3997).
+#[test]
+fn shaded_relief_tones_of_a_file_are_repaired_as_it_opens() {
+    let has_tones = |s: &Session| match s.map().layers.iter().find_map(|l| l.raster.as_ref()).map(|r| &r.style.renderer) {
+        Some(rustgis_map::RasterRenderer::ShadedRelief { tones, .. }) => tones.is_some(),
+        other => panic!("{other:?}"),
+    };
+    let said = |s: &Session| {
+        s.notices.iter().filter(|n| n.text.contains("tones were set")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
+    };
+    let clean = Project::from_json(include_str!("../../../schema/fixtures/shaded_relief_tones.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&clean).unwrap()["requires"], json!(["shaded-relief-tones"]));
+    let mut quiet = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut quiet, clean).unwrap();
+    assert!(has_tones(&quiet) && said(&quiet).is_empty(), "{:?}", said(&quiet));
+    // The fixture of a file written by hand: tones beside a ramp and a sun colour.
+    let text = include_str!("../../../schema/fixtures/shaded_relief_tones_repaired.rgis");
+    let mut t = Session::new(Project::default());
+    crate::cmd::project::reset_to(&mut t, Project::from_json(text).unwrap()).unwrap();
+    assert!(!has_tones(&t), "taken off");
+    let told = said(&t);
+    assert!(told.len() == 1 && told[0].1 == Some(rustgis_data::loss::LossCode::ChangedRepaired), "{told:?}");
+    // The same, once, by a template and by peer text.
+    let mut templated = Session::new(Project::default());
+    templated.run("project.fromTemplate", &json!({"text": text})).unwrap();
+    assert!(!has_tones(&templated) && said(&templated).len() == 1, "{:?}", said(&templated));
+    let mut peer = Session::new(Project::default());
+    peer.open_peer_text(crate::Peer::Embedder, text).unwrap();
+    assert!(!has_tones(&peer) && said(&peer).len() == 1, "{:?}", said(&peer));
 }
 
 /// Shaded Relief's light adapted to the landforms (#3149) is set, kept when left out, refused by
@@ -4945,6 +5312,14 @@ fn relief_presets_never_overwrite_what_this_version_passed_over() {
     s.run("raster.saveReliefPreset", &json!({"remove": "Fiftieth"})).unwrap();
     s.relief_presets_unread = held;
     s.run("raster.saveReliefPreset", &json!({"save": "p3"})).unwrap();
+    // A preset holding a tone this version can't read (not text) isn't saved over; one with a
+    // color is.
+    s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": false}}));
+    let e = s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap_err();
+    assert!(e.contains("tones.flat"), "{e}");
+    s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": "#E8E0D0"}}));
+    s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"remove": "Tonal"})).unwrap();
     // A refused save after a removal in the same call changes neither.
     let before = (s.relief_presets.clone(), s.relief_presets_unread.clone());
     assert!(s.run("raster.saveReliefPreset", &json!({"remove": "p0", "save": "Alpine"})).is_err(), "a built-in name");
@@ -6780,6 +7155,13 @@ fn hostile_skips(id: &str) -> bool {
                     // Signs every session out, which the process's other tests use (its junk is
                     // covered by an_arcgis_token_in_a_service_address_reaches_its_layers).
                     | "arcgis.signOut"
+                    // Signs out of Earth Engine, which `cmd::ee`'s tests sign in to without sending.
+                    | "ee.signOut"
+                    // Cancels the sign-in `cmd::ee`'s tests check a sign-out cancels.
+                    | "ee.cancelSignIn"
+                    // Asks Earth Engine with the session `cmd::ee`'s tests keep for their mock (its
+                    // junk is covered by add_refuses_bad_parameters_and_a_missing_sign_in).
+                    | "ee.add"
     )
 }
 
@@ -13078,8 +13460,7 @@ fn a_warp_made_ahead_lands_what_the_command_makes_here() {
     assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap_err(), here);
     assert!(s.map().layer_by_name("few").is_none());
 
-    // With a file to write, or without a transform, there is nothing to make ahead: the command does
-    // it where it runs, as it always did.
+    // With a file to write the command runs inline.
     let dir = std::env::temp_dir().join(format!("rustgis-warp-ahead-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let file = dir.join("warped.tif");
@@ -13091,7 +13472,9 @@ fn a_warp_made_ahead_lands_what_the_command_makes_here() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(wrote && there["path"] == written["path"], "{there}");
     let shifted = json!({"layer": "scan", "points": [[0, 0, 10.0, 50.0], [100, 80, 10.1, 49.92]]});
-    let read = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &shifted).unwrap().run(&Control::new()).unwrap();
+    let job = crate::cmd::reads::read_ahead(&mut s, "raster.georeference", &shifted).unwrap();
+    assert!(job.reads());
+    let read = job.run(&Control::new()).unwrap();
     let landed = crate::cmd::reads::read_land(&mut s, read).unwrap();
     // The layer it places is the one the command places on a layer of its own.
     scan_layer(&mut s, "twin");
@@ -13570,6 +13953,213 @@ fn layer_effects_and_imagery_tools() {
     // Effects and workspaces save with the project.
     let p = crate::Project::from_json(&serde_json::to_string(&s.project).unwrap()).unwrap();
     assert!(p.map().layer_by_name("Countries").unwrap().extrusion.is_some() && p.workspaces.len() == 2);
+}
+
+/// A tile layer takes a polygon layer as its mask (#2530), as a feature or raster layer does:
+/// map.setTiles sets it under the layer's own name, lists it, saves it and takes it off with null
+/// or ""; another kind of layer is refused, saying so; renaming the mask layer keeps it, and the
+/// change is undone as any other.
+#[test]
+fn a_tile_layer_takes_a_polygon_layer_as_its_mask() {
+    let mut s = world();
+    let drought = json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true});
+    s.run("map.addTiles", &drought).unwrap();
+    let mask = |s: &Session| s.map().tiles[0].mask.clone();
+    let listed = s.run("map.setTiles", &json!({"name": "Drought", "mask": "countries"})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"));
+    assert_eq!(listed[0]["mask"], "Countries");
+    let refused = s.run("map.setTiles", &json!({"name": "Drought", "mask": "Cities"})).unwrap_err().to_string();
+    assert_eq!(refused, "no polygon layer 'Cities'");
+    let refused = s.run("map.setTiles", &json!({"name": "Drought", "mask": {"raster": "Cities"}})).unwrap_err().to_string();
+    assert_eq!(refused, "a tile layer's mask is a polygon layer's name, or null for none");
+    s.run("map.setTiles", &json!({"name": "Drought", "opacity": 0.5})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"), "kept by a refusal and by another key");
+    // Saved with the project, which an older reader is told it needs, and read back.
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert_eq!(saved["requires"], json!(["tile-mask"]));
+    let reopened = Project::from_json(&saved.to_string()).unwrap();
+    assert_eq!(reopened.map().tiles[0].mask.as_deref(), Some("Countries"));
+    // The mask layer renamed: the tile layer follows it.
+    s.run("layer.rename", &json!({"layer": "Countries", "name": "Nations"})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Nations"));
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"));
+    // Taken off, and back with undo.
+    let listed = s.run("map.setTiles", &json!({"name": "Drought", "mask": null})).unwrap();
+    assert_eq!(mask(&s), None);
+    assert!(listed[0].get("mask").is_none(), "{listed}");
+    s.run("edit.undo", &json!({})).unwrap();
+    assert_eq!(mask(&s).as_deref(), Some("Countries"));
+    s.run("map.setTiles", &json!({"name": "Drought", "mask": " "})).unwrap();
+    assert_eq!(mask(&s), None);
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+}
+
+/// Removing the polygon layer a tile layer is masked by (#2530) takes the mask off, so the tile
+/// layer draws whole as it is shown and saved, and says so once; undo brings both back. Removing
+/// a layer no tile layer is masked by says nothing of tile layers.
+#[test]
+fn removing_a_tile_layers_mask_layer_takes_its_mask_off_and_says_so() {
+    let mut s = world();
+    let drought = json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true});
+    s.run("map.addTiles", &drought).unwrap();
+    let said = |s: &mut Session, command: &str, params: Value| {
+        let mark = s.notice_mark();
+        s.run(command, &params).unwrap();
+        s.notices_since(mark).iter().filter(|n| n.text.contains("tile layer(s)")).map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
+    };
+    assert_eq!(said(&mut s, "layer.remove", json!({"layer": "Cities"})), [], "no tile layer masked by it");
+    s.run("map.setTiles", &json!({"name": "Drought", "mask": "Countries"})).unwrap();
+    assert_eq!(
+        said(&mut s, "layer.remove", json!({"layer": "Countries"})),
+        [(
+            "1 tile layer(s) were masked by the removed layer 'Countries': their mask is taken off, so they draw whole".to_string(),
+            Some(rustgis_data::loss::LossCode::DroppedMask)
+        )]
+    );
+    assert_eq!(s.map().tiles[0].mask, None);
+    assert!(serde_json::to_value(&s.project).unwrap().get("requires").is_none());
+    s.run("edit.undo", &json!({})).unwrap();
+    assert!(s.map().layer_by_name("Countries").is_some());
+    assert_eq!(s.map().tiles[0].mask.as_deref(), Some("Countries"));
+}
+
+/// A tile layer is added already masked (#2530): map.addTiles and service.add take map.setTiles's
+/// `mask`, with its checks and its refusals, before anything is added; null, "" and whitespace
+/// add none. The mask layer is bound as map.setTiles binds it, and undo takes the layer away.
+#[test]
+fn a_tile_layer_is_added_already_masked() {
+    const WMS: &str = r#"<WMS_Capabilities version="1.3.0" xmlns="http://www.opengis.net/wms" xmlns:xlink="http://www.w3.org/1999/xlink">
+<Service><Title>Test WMS</Title></Service>
+<Capability><Request><GetMap><Format>image/png</Format><DCPType><HTTP><Get><OnlineResource xlink:href="https://maps.example.com/wms?"/></Get></HTTP></DCPType></GetMap></Request>
+<Layer><Title>Root</Title><CRS>EPSG:3857</CRS><Layer><Name>roads</Name><Title>Roads</Title></Layer></Layer></Capability></WMS_Capabilities>"#;
+    const WFS: &str = r#"<WFS_Capabilities version="2.0.0"><OperationsMetadata><Operation name="GetFeature"><DCP><HTTP><Get href="https://maps.example.com/wfs?"/></HTTP></DCP></Operation></OperationsMetadata><FeatureTypeList><FeatureType><Name>roads</Name><Title>Roads</Title></FeatureType></FeatureTypeList></WFS_Capabilities>"#;
+    let mut s = world();
+    let layers = s.map().layers.len();
+    let tiles = |mask: Value| json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "name": "Drought", "overlay": true, "mask": mask});
+    let wms = |mask: Value| json!({"url": "https://maps.example.com/wms", "layer": "roads", "text": WMS, "mask": mask});
+    let wrong = "a tile layer's mask is a polygon layer's name, or null for none";
+    for (mask, refusal) in [
+        (json!("Cities"), "no polygon layer 'Cities'"),
+        (json!("Nowhere"), "no polygon layer 'Nowhere'"),
+        (json!({"raster": "Cities"}), wrong),
+        (json!(true), wrong),
+        (json!(["Countries"]), wrong),
+    ] {
+        for (id, params) in [("map.addTiles", tiles(mask.clone())), ("service.add", wms(mask.clone()))] {
+            assert_eq!(s.run(id, &params).unwrap_err().to_string(), refusal, "{id} {mask}");
+            assert!(s.map().tiles.is_empty(), "{id} {mask}: nothing added");
+        }
+    }
+    // A service layer that isn't added as map tiles is refused one, whether its type is given or
+    // found when its service is read.
+    for kind in [Value::Null, json!("wfs")] {
+        let wfs = json!({"url": "https://maps.example.com/wfs", "type": kind, "layer": "roads", "text": WFS, "mask": "Countries"});
+        assert_eq!(
+            s.run("service.add", &wfs).unwrap_err().to_string(),
+            "mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer",
+            "{kind}"
+        );
+        assert_eq!(s.map().layers.len(), layers);
+    }
+    // No mask: null, "" and whitespace.
+    for none in [Value::Null, json!(""), json!("  ")] {
+        for (id, params) in [("map.addTiles", tiles(none.clone())), ("service.add", wms(none.clone()))] {
+            s.run(id, &params).unwrap();
+            assert_eq!(s.map().tiles.len(), 1, "{id} {none}");
+            assert_eq!(s.map().tiles[0].mask, None, "{id} {none}");
+            s.run("edit.undo", &json!({})).unwrap();
+            assert!(s.map().tiles.is_empty(), "{id} {none}");
+        }
+    }
+    // Added masked, under the polygon layer's own name, listed, and taken away whole by undo.
+    for (id, params) in [("map.addTiles", tiles(json!("countries"))), ("service.add", wms(json!("countries")))] {
+        s.run(id, &params).unwrap();
+        assert_eq!(s.map().tiles[0].mask.as_deref(), Some("Countries"), "{id}");
+        assert_eq!(s.run("map.tiles", &json!({})).unwrap()[0]["mask"], "Countries", "{id}");
+        s.run("edit.undo", &json!({})).unwrap();
+        assert!(s.map().tiles.is_empty(), "{id}");
+    }
+    // Bound as map.setTiles binds it, besides the call's own targets.
+    let countries = (s.map().instance_id(), s.map().layer_by_name("Countries").unwrap().id);
+    let ctx = crate::cmd::InputSource::input_context(&s);
+    for (id, params) in [("map.addTiles", tiles(json!("Countries"))), ("service.add", wms(json!("Countries")))] {
+        let spec = crate::cmd::all().into_iter().find(|c| c.id == id).unwrap();
+        let bound = spec.inputs.unwrap()(&ctx, &params).unwrap();
+        assert_eq!(bound.layers, vec![countries], "{id}");
+        assert!(bound.uses_default, "{id}");
+        let unmasked = spec.inputs.unwrap()(&ctx, &tiles(Value::Null)).unwrap();
+        assert!(unmasked.layers.is_empty() && unmasked.uses_default, "{id}");
+        assert_eq!(spec.inputs.unwrap()(&ctx, &tiles(json!("Cities"))).err().unwrap(), "no polygon layer 'Cities'", "{id}");
+    }
+    let spec = crate::cmd::all().into_iter().find(|c| c.id == "service.add").unwrap();
+    assert_eq!(spec.inputs.unwrap()(&ctx, &wms(Value::Null)).unwrap().state, json!({"dataset": "roads"}));
+}
+
+/// Add Service Layer takes a mask (#2530) for a layer added as map tiles, a WMTS or an ArcGIS map
+/// service layer as a WMS one, and refuses it for a style or a coverage, adding nothing. Its
+/// read-ahead refuses a bad mask before any fetch, and downloads no features for a masked layer,
+/// which landing refuses.
+#[test]
+fn a_service_layer_takes_a_mask_only_as_map_tiles() {
+    use ogc_server::{Route, Server};
+    const NOT_TILES: &str =
+        "mask is only supported for a layer added as map tiles, such as a WMS, WMTS, OGC API map tiles or map service layer";
+    const WMTS: &str = r#"<Capabilities xmlns="http://www.opengis.net/wmts/1.0" xmlns:ows="http://www.opengis.net/ows/1.1" version="1.0.0"><Contents>
+<Layer><ows:Title>True Color</ows:Title><ows:Identifier>TC</ows:Identifier>
+ <TileMatrixSetLink><TileMatrixSet>gm</TileMatrixSet></TileMatrixSetLink>
+ <ResourceURL resourceType="tile" format="image/jpeg" template="https://gibs.example.org/TC/{TileMatrixSet}/{TileMatrix}/{TileRow}/{TileCol}.jpeg"/></Layer>
+<TileMatrixSet><ows:Identifier>gm</ows:Identifier><ows:SupportedCRS>EPSG:3857</ows:SupportedCRS>
+ <TileMatrix><ows:Identifier>0</ows:Identifier><ScaleDenominator>559082264.0287178</ScaleDenominator><TopLeftCorner>-20037508.34278925 20037508.34278925</TopLeftCorner><TileWidth>256</TileWidth><TileHeight>256</TileHeight></TileMatrix>
+</TileMatrixSet></Contents></Capabilities>"#;
+    const MAP_SERVICE: &str = r#"{"currentVersion": 11, "mapName": "Roads", "capabilities": "Map,Query,Data", "singleFusedMapCache": true,
+        "tileInfo": {"rows": 256, "spatialReference": {"wkid": 102100}, "lods": [{"level": 0, "resolution": 156543.033928041}]},
+        "layers": [{"id": 0, "name": "Highways"}]}"#;
+    const STYLES: &str = r#"{"currentVersion": 11, "name": "Basemap", "defaultStyles": "resources/styles"}"#;
+    const WCS: &str = r#"<wcs:Capabilities version="2.0.1" xmlns:wcs="http://www.opengis.net/wcs/2.0" xmlns:ows="http://www.opengis.net/ows/2.0">
+        <ows:ServiceIdentification><ows:Title>Water</ows:Title></ows:ServiceIdentification>
+        <wcs:Contents><wcs:CoverageSummary><wcs:CoverageId>aeti</wcs:CoverageId><ows:Title>AETI</ows:Title>
+          <ows:WGS84BoundingBox><ows:LowerCorner>10 45</ows:LowerCorner><ows:UpperCorner>11 46</ows:UpperCorner></ows:WGS84BoundingBox>
+        </wcs:CoverageSummary></wcs:Contents></wcs:Capabilities>"#;
+    const DESCRIBE: &str = r#"<CoverageDescriptions><CoverageDescription><Envelope srsName="http://www.opengis.net/def/crs/EPSG/0/4326" axisLabels="Lat Long">
+        <lowerCorner>45 10</lowerCorner><upperCorner>46 11</upperCorner></Envelope></CoverageDescription></CoverageDescriptions>"#;
+    let mut s = world();
+    let layers = s.map().layers.len();
+    let first_tiles = |s: &mut Session, url: &str, text: &str| {
+        let listed = s.run("service.layers", &json!({"url": url, "text": text})).unwrap();
+        listed["layers"].as_array().unwrap().iter().find(|l| l["offer"]["type"] == "tiles").unwrap()["name"].clone()
+    };
+    // Map tiles: a WMTS layer and an ArcGIS map service's, added masked.
+    let wmts = "https://gibs.example.org/wmts/1.0.0/WMTSCapabilities.xml";
+    s.run("service.add", &json!({"url": wmts, "layer": "TC", "text": WMTS, "mask": "Countries"})).unwrap();
+    let map_service = "https://maps.example.org/server/rest/services/Roads/MapServer";
+    let roads = first_tiles(&mut s, map_service, MAP_SERVICE);
+    s.run("service.add", &json!({"url": map_service, "layer": roads, "text": MAP_SERVICE, "mask": "Countries"})).unwrap();
+    assert_eq!(s.map().tiles.len(), 2);
+    assert!(s.map().tiles.iter().all(|t| t.mask.as_deref() == Some("Countries")));
+    // A style and a coverage are refused it, adding nothing.
+    let styles = "https://x.example.org/arcgis/rest/services/B/VectorTileServer";
+    let style = s.run("service.layers", &json!({"url": styles, "text": STYLES})).unwrap()["layers"][0]["name"].clone();
+    let coverage = json!({"url": "https://maps.example.org/wcs", "layer": "aeti", "text": WCS, "describe": DESCRIBE, "bbox": "full", "mask": "Countries"});
+    for params in [json!({"url": styles, "layer": style, "text": STYLES, "mask": "Countries"}), coverage] {
+        assert_eq!(s.run("service.add", &params).unwrap_err().to_string(), NOT_TILES, "{params}");
+        assert_eq!((s.map().tiles.len(), s.map().layers.len()), (2, layers), "{params}");
+    }
+    // The read-ahead: a bad mask is refused before any fetch; a masked feature layer's features
+    // aren't downloaded, and landing refuses it.
+    let server = Server::new(Vec::<Route>::new());
+    let caps = format!(
+        r#"<WFS_Capabilities version="2.0.0"><OperationsMetadata><Operation name="GetFeature"><DCP><HTTP><Get href="{}/wfs?"/></HTTP></DCP></Operation></OperationsMetadata><FeatureTypeList><FeatureType><Name>roads</Name><Title>Roads</Title></FeatureType></FeatureTypeList></WFS_Capabilities>"#,
+        server.base
+    );
+    let wfs = |mask: &str| json!({"url": format!("{}/wfs", server.base), "layer": "roads", "text": caps, "mask": mask});
+    assert_eq!(crate::cmd::reads::read_ahead(&mut s, "service.add", &wfs("Nowhere")).err().unwrap(), "no polygon layer 'Nowhere'");
+    let ahead = crate::cmd::reads::read_ahead(&mut s, "service.add", &wfs("Countries")).unwrap();
+    assert!(ahead.reads());
+    let done = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+    assert_eq!(crate::cmd::reads::read_land(&mut s, done).unwrap_err().to_string(), NOT_TILES);
+    assert!(server.requests().is_empty(), "no features were asked for");
+    assert_eq!(s.map().layers.len(), layers);
 }
 
 fn offline_field_session(layers: &[&str], empty: bool) -> Session {
@@ -15600,6 +16190,7 @@ fn plugin_tools_run_off_the_session() {
     let update = |s: &Session| {
         let dataset = s.map().layer_by_name("Cities").unwrap().dataset.clone();
         Ok(rustgis_analysis::ToolResult {
+            findings: None,
             losses: Vec::new(),
             output: rustgis_analysis::Output::Update { layer: "Cities".into(), dataset },
             messages: vec![],
@@ -25628,7 +26219,16 @@ fn an_in_place_layers_failed_overview_is_read_again_when_its_wait_is_over() {
     assert!(rl.data.is_none());
     assert!(rl.error.as_deref().is_some_and(|e| e.contains("retry after 1 s")), "{:?}", rl.error);
     assert_eq!(rl.read_failure().map(|(_, _, failures)| failures), Some(1));
-    let said = |s: &Session| s.notices.iter().filter(|n| n.error && n.text.contains("Scene: couldn't be read in place")).count();
+    let said = |s: &Session| {
+        s.notices
+            .iter()
+            .filter(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                    && !n.error
+                    && n.text.contains("Scene: couldn't be read in place")
+            })
+            .count()
+    };
     assert_eq!(said(&s), 1, "{:?}", s.notices);
     // Not before its wait is over.
     s.read_in_place_again();
@@ -25948,7 +26548,16 @@ fn a_read_in_place_that_couldnt_start_isnt_started_over_by_a_repair() {
     assert!(rl.data.is_none() && rl.read_failure().is_none(), "{rl:?}");
     let error = rl.error.clone().expect("couldn't start");
     assert!(error.contains("start with https://"), "{error}");
-    let said = |s: &Session| s.notices.iter().filter(|n| n.error && n.text.contains("Scene: couldn't be read in place")).count();
+    let said = |s: &Session| {
+        s.notices
+            .iter()
+            .filter(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                    && !n.error
+                    && n.text.contains("Scene: couldn't be read in place")
+            })
+            .count()
+    };
     assert_eq!(said(&s), 1, "{:?}", s.notices);
     let mut other = rustgis_map::Map::new("Other");
     let id = other.add_dataset(crate::data::Dataset::new("Empty", crate::data::GeometryType::Point, Vec::new()));
@@ -25975,7 +26584,16 @@ fn a_waiting_sessions_next_command_reads_a_failed_overview_again() {
     s.run("project.openText", &json!({"text": text})).unwrap();
     let layer = |s: &Session| s.map().layer_by_name("Scene").and_then(|l| l.raster.clone()).unwrap();
     assert_eq!(layer(&s).read_failure().map(|(_, _, failures)| failures), Some(1), "{:?}", layer(&s).error);
-    let said = |s: &Session| s.notices.iter().filter(|n| n.error && n.text.contains("Scene: couldn't be read in place")).count();
+    let said = |s: &Session| {
+        s.notices
+            .iter()
+            .filter(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                    && !n.error
+                    && n.text.contains("Scene: couldn't be read in place")
+            })
+            .count()
+    };
     assert_eq!(said(&s), 1, "{:?}", s.notices);
     // A command run before its wait is over doesn't read it.
     s.run("info.project", &json!({})).unwrap();
@@ -26086,7 +26704,16 @@ fn a_cog_added_without_waiting_lands_as_the_map_draws() {
         draw(&mut s);
     }
     assert!(layer(&s, "Broken").error.as_deref().is_some_and(|e| e.contains("500")), "{:?}", layer(&s, "Broken").error);
-    let said = |s: &Session| s.notices.iter().filter(|n| n.error && n.text.contains("Broken: couldn't be read in place")).count();
+    let said = |s: &Session| {
+        s.notices
+            .iter()
+            .filter(|n| {
+                n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                    && !n.error
+                    && n.text.contains("Broken: couldn't be read in place")
+            })
+            .count()
+    };
     assert_eq!(said(&s), 1, "{:?}", s.notices);
     // Waiting, the same address fails the command.
     s.in_place_wait = true;
@@ -35023,14 +35650,8 @@ fn rasters_without_coordinates_open_laid_over_the_view() {
     for (name, bytes, (w, h, bands)) in &files {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        // A JPEG is a photo by default (without a GPS position it is named and left out).
-        let jpeg = name.ends_with(".jpg");
-        let mut q = json!({"path": path.display().to_string()});
-        if jpeg {
-            assert!(s.run("layer.addData", &q).is_err(), "a photo without a position is not added");
-            assert!(s.map().layer_by_name("print").is_none());
-            q["as"] = json!("scan");
-        }
+        // A JPEG with no GPS position opens as a scan too, as the TIFF and the PNG do (#4857).
+        let q = json!({"path": path.display().to_string()});
         let r = s.run("layer.addData", &q).unwrap();
         let stem = name.split('.').next().unwrap();
         assert_eq!((r["width"].as_u64(), r["height"].as_u64(), r["bands"].as_u64()), (Some(*w), Some(*h), Some(*bands)), "{r}");
@@ -35045,10 +35666,7 @@ fn rasters_without_coordinates_open_laid_over_the_view() {
         assert!(rl.placement.is_some());
         // The web app's way: the bytes.
         let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-        let mut q = json!({"fileName": name, "data": b64, "name": format!("{stem} upload")});
-        if jpeg {
-            q["as"] = json!("scan");
-        }
+        let q = json!({"fileName": name, "data": b64, "name": format!("{stem} upload")});
         let r = s.run("layer.addDataBytes", &q).unwrap();
         assert_eq!((r["georeferenced"].clone(), r["width"].as_u64()), (json!(false), Some(*w)), "{r}");
     }
@@ -48096,7 +48714,28 @@ fn a_qgis_heat_map_style_draws_points_as_a_heat_map() {
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
     let r = s.run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-heatmapRenderer-weight-field-faded.qml")})).unwrap();
     assert!(r["notes"].to_string().contains("its heat map renderer, which draws only points"), "{r}");
+    // Each note with its own code, said once.
+    let note = |r: &Value, says: &str| {
+        let found: Vec<&Value> =
+            r["notes"].as_array().into_iter().flatten().filter(|n| n["text"].as_str().is_some_and(|t| t.contains(says))).collect();
+        assert_eq!(found.len(), 1, "{says}: {r}");
+        assert_eq!(found[0]["count"], 1, "{says}: {r}");
+        found[0]["loss"].as_str().unwrap_or("").to_string()
+    };
+    assert_eq!(note(&r, "its heat map renderer, which draws only points"), "approximated.qgis-import");
     assert!(!r["notes"].to_string().contains("colour bar"), "{r}");
+    // Fill outside and Merge features on a raster: said, each with its code.
+    let r = s
+        .run("style.importQgis", &json!({"layer": "dem", "text": style("renderer-mergedFeatureRenderer-invertedPolygonRenderer.qml")}))
+        .unwrap();
+    assert_eq!(note(&r, "which fills only around polygons"), "approximated.polygons-inverted");
+    assert_eq!(note(&r, "which merges only lines and polygons"), "approximated.merged-features");
+    // Around a renderer that draws nothing: said once, as it is read.
+    let empty =
+        style("renderer-mergedFeatureRenderer.qml").replacen("<symbols>", "<symbols-gone>", 1).replacen("</symbols>", "</symbols-gone>", 1);
+    let r = s.run("style.importQgis", &json!({"layer": "dem", "text": empty})).unwrap();
+    assert_eq!(note(&r, "has nothing to draw with"), "approximated.merged-features");
+    assert!(!r["notes"].to_string().contains("which merges only lines and polygons"), "{r}");
 }
 
 /// QGIS's 2.5D renderer comes in as an extrusion where the layer is in metres or feet, and lies
@@ -52484,7 +53123,15 @@ fn landed_local_source_notices_group_codes_and_clear_after_recovery() {
     }
     t.notices.clear();
     t.notice_landed_pixels();
-    let failures: Vec<_> = t.notices.iter().filter(|n| n.error).collect();
+    let failures: Vec<_> = t
+        .notices
+        .iter()
+        .filter(|n| {
+            n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)
+                && n.severity == rustgis_data::diagnostics::Severity::Warning
+                && !n.error
+        })
+        .collect();
     assert_eq!(failures.len(), 2, "{failures:?}");
     let missing = failures.iter().find(|n| ErrorCode::from_message(&n.text) == Some(ErrorCode::FileNotFound)).unwrap();
     assert!(missing.text.contains("2 linked layers"), "{}", missing.text);
@@ -52499,12 +53146,12 @@ fn landed_local_source_notices_group_codes_and_clear_after_recovery() {
     assert!(denied.text.contains("1 linked layer") && denied.text.contains("original detail 2"));
     t.notices.clear();
     t.notice_landed_pixels();
-    assert!(!t.notices.iter().any(|n| n.error));
+    assert!(!t.notices.iter().any(|n| n.error || n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)));
     for layer in t.map_mut().layers.iter_mut().take(3) {
         layer.source.as_mut().unwrap().clear_error();
     }
     t.notice_landed_pixels();
-    assert!(!t.notices.iter().any(|n| n.error));
+    assert!(!t.notices.iter().any(|n| n.error || n.loss() == Some(rustgis_data::loss::LossCode::DroppedUnreadableLayer)));
 }
 
 /// Clause diagnostics cross real command dispatch without changing validation order or state.
@@ -52655,4 +53302,200 @@ fn measuring_the_view_notes_no_conversion() {
     assert!(e.min_x < -81.0 && e.max_x > -80.8 && e.min_y < 28.0 && e.max_y > 28.3, "{e:?}");
     assert!(crate::cmd::navigate::link_of(s.map()).is_some());
     assert_eq!(take_converted(), Vec::<String>::new());
+}
+
+/// A relief's colours taken by another way of coloring it are a loss with its code, so `--strict`,
+/// Python and MCP see it (#3997): tones over a ramp, a ramp or a light color over tones, a color
+/// scheme over tones, and a preset's tones left out on a ramped layer. A ramp that `"grey": true`
+/// discards takes nothing, so it says nothing.
+#[test]
+fn a_relief_color_taken_by_another_is_a_loss_with_its_code() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    let relief = |s: &mut Session, extra: serde_json::Value| {
+        let mut p = json!({"type": "shadedRelief"});
+        if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+            o.extend(e.clone());
+        }
+        s.run("raster.symbology", &p)
+    };
+    let coded = |s: &Session, mark: usize| s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    let tones = json!({"tones": {"flat": "#CCCCCC"}});
+    // Tones over the layer's ramp.
+    relief(&mut s, json!({})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, tones.clone()).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A ramp, or a light color, given with `"tones": null`.
+    let mark = s.notices.len();
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    relief(&mut s, tones.clone()).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"sunColor": "#FFFBF3", "tones": null})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    relief(&mut s, json!({"sunColor": null})).unwrap();
+    // A ramp that `grey` discards takes no tones, so nothing is lost, and nothing said.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"tones": null, "ramp": "Terrain", "grey": true})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+    // A color scheme over tones.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("layer.ramp", &json!({"ramp": "Terrain"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A preset's tones left out on a layer with a ramp.
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    s.run("raster.saveReliefPreset", &json!({"save": "Dusk"})).unwrap();
+    relief(&mut s, json!({"tones": null})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "Dusk"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+}
+
+/// Another Symbology type takes a relief's tones with it, and says so with `dropped.relief-color`;
+/// a saved preset holding a tone color this version can't read (not an opaque `#RRGGBB`) isn't
+/// saved over (#3997).
+#[test]
+fn leaving_a_toned_relief_says_its_tones_go_and_a_preset_keeps_a_color_it_cant_read() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert_eq!(s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count(), 1, "{:?}", &s.notices[mark..]);
+    // A relief without tones says nothing on leaving.
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.symbology", &json!({"type": "stretch"})).unwrap();
+    assert_eq!(s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count(), 0, "{:?}", &s.notices[mark..]);
+    // A preset is saved from a relief.
+    s.run("raster.symbology", &json!({"type": "shadedRelief"})).unwrap();
+    for bad in ["blue", "#E8E0D080"] {
+        s.relief_presets.insert("Tonal".into(), json!({"tones": {"flat": bad}}));
+        let e = s.run("raster.saveReliefPreset", &json!({"save": "Tonal"})).unwrap_err();
+        assert!(e.contains("tones.flat"), "{bad}: {e}");
+    }
+}
+
+/// A relief preset that holds no tones takes the toned layer's, and says so with its code; one with
+/// tones of its own replaces them, and a layer without tones is told nothing (#3997).
+#[test]
+fn a_relief_preset_says_it_took_the_tones_it_holds_none_of() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    let coded = |s: &Session, mark: usize| s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "no tones, nothing to say: {:?}", &s.notices[mark..]);
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "classic"})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // A preset with tones of its own replaces them without a word.
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "x", "settings": {"tones": {"flat": "#112233"}}})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+}
+
+/// A preset with a light color and no tones takes a toned relief's tones, and that is said once,
+/// by the command that applies the light color, not again by the preset (#3997).
+#[test]
+fn a_preset_with_a_light_color_says_the_tones_went_once() {
+    use rustgis_data::loss::LossCode::DroppedReliefColor;
+    let mut s = with_raster();
+    s.run("raster.symbology", &json!({"type": "shadedRelief", "grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    let mark = s.notices.len();
+    s.run("raster.reliefPreset", &json!({"preset": "warm", "settings": {"sunColor": "#FFFBF3"}})).unwrap();
+    let said = s.notices[mark..].iter().filter(|n| n.loss == Some(DroppedReliefColor)).count();
+    assert_eq!(said, 1, "{:?}", &s.notices[mark..]);
+}
+
+/// Opening a project from text with no folder and more than `MAX_TILE_LAYERS` (32) unbound
+/// relative tile links counts only the retained 32 layers in the `dropped.unreadable-layer`
+/// notice, while the excess layers are removed and reported by the tile-cap notice; clean web tile
+/// links past the cap emit no unreadable notice (#4792).
+#[test]
+fn unbound_relative_tile_links_past_limit_count_only_kept_tiles() {
+    use rustgis_data::diagnostics::Severity;
+    use rustgis_data::loss::LossCode::DroppedUnreadableLayer;
+    use rustgis_map::tiles::{MAX_TILE_LAYERS, TileKind, TileLayer};
+
+    let count = MAX_TILE_LAYERS + 3;
+    let mut lossy = Project::default();
+    lossy.maps[0].tiles =
+        (0..count).map(|i| TileLayer::new(format!("Tiles {i}"), TileKind::PmTiles, format!("tiles/layer-{i}.pmtiles"))).collect();
+    let text = serde_json::to_string(&lossy).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("project.openText", &json!({"text": text})).unwrap();
+
+    assert_eq!(s.map().tiles.len(), MAX_TILE_LAYERS);
+    let coded: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(DroppedUnreadableLayer)).collect();
+    assert_eq!(coded.len(), 1, "{:?}", s.notices);
+    assert_eq!(coded[0].severity, Severity::Warning, "{coded:?}");
+    assert!(!coded[0].error, "{coded:?}");
+    assert!(
+        coded[0].text.contains(&format!("{MAX_TILE_LAYERS} tile layers' files could not be opened")),
+        "expected only the {MAX_TILE_LAYERS} retained unbound tile layers counted: {}",
+        coded[0].text
+    );
+    assert!(s.notices.iter().any(|n| n.text.contains("3 tile layer(s) beyond")), "existing tile cap handling must stay: {:?}", s.notices);
+
+    // Clean input: web tiles past the cap emit no unreadable-layer notice.
+    let mut clean = Project::default();
+    clean.maps[0].tiles = (0..count)
+        .map(|i| TileLayer::new(format!("Web {i}"), TileKind::Raster, format!("https://example.com/{i}/{{z}}/{{x}}/{{y}}.png")))
+        .collect();
+    let clean_text = serde_json::to_string(&clean).unwrap();
+    let mut clean_s = Session::new(Project::default());
+    clean_s.run("project.openText", &json!({"text": clean_text})).unwrap();
+    assert!(!clean_s.notices.iter().any(|n| n.loss() == Some(DroppedUnreadableLayer)), "{:?}", clean_s.notices);
+}
+
+/// Every `dropped.unreadable-layer` notice — linked-source failures, synchronous open/repair
+/// failures, and in-place raster failures — uses Warning severity consistently (#4792).
+#[test]
+fn every_unreadable_layer_notice_uses_warning_severity() {
+    use rustgis_data::diagnostics::Severity;
+    use rustgis_data::error::ErrorCode;
+    use rustgis_data::loss::LossCode::DroppedUnreadableLayer;
+    use rustgis_map::raster::RasterLayer;
+    use rustgis_map::tiles::{TileKind, TileLayer};
+
+    // 1. Linked local vector source failure in `notice_landed_pixels`.
+    let mut linked = world();
+    let mut source: rustgis_map::source::SourceLayer =
+        serde_json::from_value(json!({"path": "/missing/unreadable-severity.geojson"})).unwrap();
+    source.error = Some(ErrorCode::FileNotFound.message("missing linked file"));
+    linked.map_mut().layers[0].source = Some(source);
+    linked.notices.clear();
+    linked.notice_landed_pixels();
+    let linked_coded: Vec<_> = linked.notices.iter().filter(|n| n.loss() == Some(DroppedUnreadableLayer)).collect();
+    assert_eq!(linked_coded.len(), 1, "{:?}", linked.notices);
+    assert_eq!(linked_coded[0].severity, Severity::Warning, "{linked_coded:?}");
+    assert!(!linked_coded[0].error && linked_coded[0].is_source_attention(), "{linked_coded:?}");
+
+    // 2. Project opened from text with an unbound relative tile and an unread in-place raster
+    //    with a refused scheme (`ftp://`).
+    let mut project = Project::default();
+    project.maps[0].tiles.push(TileLayer::new("RelTiles", TileKind::PmTiles, "tiles/rel.pmtiles"));
+    project.maps[0].add_raster("BadUrl", RasterLayer::unread_in_place("ftp://127.0.0.1/scene.tif"));
+    let text = serde_json::to_string(&project).unwrap();
+    let mut opened = Session::new(Project::default());
+    opened.run("project.openText", &json!({"text": text})).unwrap();
+
+    let opened_coded: Vec<_> = opened.notices.iter().filter(|n| n.loss() == Some(DroppedUnreadableLayer)).collect();
+    assert_eq!(opened_coded.len(), 2, "{:?}", opened.notices);
+    for notice in &opened_coded {
+        assert_eq!(notice.severity, Severity::Warning, "{notice:?}");
+        assert!(!notice.error, "{notice:?}");
+    }
+    for session in [&linked, &opened] {
+        for record in session.diagnostics.records().into_iter().filter(|r| r.loss == Some(DroppedUnreadableLayer)) {
+            assert_eq!(record.severity, Severity::Warning, "{record:?}");
+        }
+    }
 }

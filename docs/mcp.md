@@ -10,6 +10,7 @@ documentation. RustGIS needs no model API key in this mode: the MCP client suppl
 rustgis-cli mcp --sample                # the World Atlas sample
 rustgis-cli mcp --data parcels.geojson  # your own data (--data more than once, or --project p.rgis)
 rustgis-cli mcp --access project        # use the saved project's folder
+rustgis-cli mcp --folder ~/maps         # Project folder access in ~/maps, without a saved project
 rustgis-cli mcp --access full           # Full access in a private session
 rustgis-cli mcp --yes                   # file, network and plugin calls within the original --yes grant
 rustgis-cli mcp --attach                # the desktop app that is already open (its MCP Relay)
@@ -72,14 +73,90 @@ VS Code (`.vscode/mcp.json`):
 ```
 
 If the agent can't find `rustgis-cli`, give its full path (see [Installation](installation.md)).
+
+### Without installing RustGIS
+
+The `rustgis-mcp` Python package gives the same server as a `rustgis-mcp` command, with the options
+of `rustgis-cli mcp`, so an agent can start it with [uv](https://docs.astral.sh/uv/) and nothing
+else installed. It runs the server built into the `rustgis` package of the same version, which it
+installs. `uvx` fetches both the first time and reuses them afterwards; `rustgis` has wheels for
+Linux, macOS and Windows on x86-64 and ARM64.
+
+```sh
+claude mcp add rustgis -- uvx rustgis-mcp --sample
+codex mcp add rustgis -- uvx rustgis-mcp --sample
+```
+
+In an `mcpServers` or `servers` configuration, the command is `uvx` and the arguments are
+`["rustgis-mcp", "--sample"]`. After `pip install rustgis-mcp`, `rustgis-mcp` runs without `uvx`.
+Its notes on standard error still begin `rustgis-cli:`.
+
+Claude Desktop and other clients that install MCP bundles can also add RustGIS without installing
+it first. Download the `.mcpb` file for your computer from the
+[latest release](https://github.com/opengeos/RustGIS/releases/latest)
+(`rustgis-mcp-<version>-macos-aarch64.mcpb` for a Mac with Apple silicon, `-windows-x86_64` for
+most Windows PCs) and open it in Claude Desktop. The bundle holds `rustgis-cli` and starts
+`rustgis-cli mcp --sample --folder <data folder>`: the agent works on the World Atlas sample, with
+Project folder access in the **Data folder** you choose during setup. It adds data from files there
+and exports to new files there, and can't overwrite a file, open a hidden one, or reach your other
+files or the internet through RustGIS. Like any `rustgis-cli mcp`, it offers the agent the
+[skills](user-guide/assistant.md#skills) you have turned on. For another access level, install
+RustGIS and configure `rustgis-cli mcp` as above.
+
 Then ask, for example:
 
 - "Which 5 countries have the largest GDP? Show them on the map."
 - "Buffer the cities by 200 km, colour the result by population and show me the map."
 - "Load ~/data/parcels.geojson, label the parcels with their owner and export the map to
-  parcels.png." (this reads and writes files, so it needs `--access full`, or `--access project`
-  for files in the saved project's folder; the agent adds the file with `"qgisStyle": false`, see
-  [What the agent may do](#what-the-agent-may-do))
+  parcels.png." (this reads and writes files, so it needs `--access full`, or `--folder` or
+  `--access project` for files in that folder; see [What the agent may do](#what-the-agent-may-do))
+
+### From the MCP Registry, in Docker
+
+From the release after 0.11.0, RustGIS is listed in the
+[MCP Registry](https://registry.modelcontextprotocol.io) as `io.github.opengeos/rustgis`, so
+clients that browse the registry can install it without `rustgis-cli` on your machine. The listing runs the
+[command line image](installation.md#the-command-line-in-docker) with
+[Docker](https://docs.docker.com/get-docker/), and the client asks for one setting:
+
+- **data_folder**: the folder of data RustGIS may use, as an absolute path without commas (Docker's
+  `--mount` reads a comma as the start of another setting). It is mounted at `/data` in the container,
+  so the agent opens `/data/parcels.geojson`, not the path on your machine. The container sees no
+  other folder of yours.
+
+The listing runs `rustgis-cli mcp --folder /data`, so the agent has
+[Project folder access](#project-folder-without-a-project) in `/data`: it adds data from files
+there and exports to new files there (on Linux, the container runs as user ID 1000, which needs
+permission on the folder), and can't overwrite a file or use the internet.
+
+The listing also names the release's [MCP bundles](#adding-it-to-an-agent), one per platform,
+and the [`rustgis-mcp` package](#without-installing-rustgis), which clients run with `uvx`
+`rustgis-mcp --sample --access <access_level>` (`ask` by default; `full` lets the agent read and
+write any file you can and use the internet), for clients that install those instead of running
+Docker.
+
+The agent can still load the World Atlas sample on request. Set up by hand with Full access, so
+the agent can also overwrite files in `/data` and use the internet, the server is:
+
+```json
+{
+  "mcpServers": {
+    "rustgis": {
+      "command": "docker",
+      "args": ["run", "-i", "--rm", "--mount", "type=bind,src=/absolute/path/to/data,dst=/data",
+               "ghcr.io/opengeos/rustgis-cli", "mcp", "--access", "full"]
+    }
+  }
+}
+```
+
+With `"--folder", "/data"` in place of `"--access", "full"`, it is the listing's server.
+
+The container can't reach the desktop app: `--attach` needs the app's relay on this computer's
+loopback address and its token file, and the container has neither. To work in the open app,
+register the native `rustgis-cli mcp --attach` (below), or point the client at the app itself
+with [MCP over HTTP](#mcp-over-http). The image also lacks the optional GDAL, DuckDB and
+GeoLibre programs.
 
 ## Managing the open desktop app
 
@@ -402,6 +479,11 @@ the session ran that changed the project or wrote a file, as Python or as `run` 
 What the log no longer holds isn't in it, and a command it can't run as it ran (one that failed,
 an undo in the `run` format) is a comment saying why. In the standalone server's own session it is
 an ordinary file command; in the desktop app's it reads the user's log, so it asks at every level.
+Without a `path`, its answer includes `{fileName, text, commands, comments}`. With a `path`, the
+file holds the script and the answer is `{fileName, commands, comments, path}` without `text`, so a
+large script is not copied into the tool result (in the browser nothing is written at `path`:
+the command answers with a pending download, and the answer once it is delivered keeps `text`).
+An agent that can't read files there leaves `path` out to get the script in the answer.
 An agent's call (`run_command`, each line of `run`, `run_tool`) with a key the command or tool
 doesn't read is refused before it runs, at every access level: run without that key, it could make
 part of a change that then needs Undo, on the desktop in the user's own history. A `run` script with
@@ -422,17 +504,52 @@ per result. Read large documentation results in sections or continue with `next_
 
 The standalone stdio server starts at **Ask**. Choose a level with `--access ask`,
 `--access project` or `--access full`. Start it with `--project path/to/atlas.rgis` to give
-Project folder a saved project. At Full access, adding a local file with `"qgisStyle": false`,
-when RustGIS can list the files its read opens in advance (a GeoTIFF with its `.aux.xml`, world
-file and `.prj`, a CSV, a GeoJSON, a GeoPackage), and saving to a new `.rgis`, or to the open
-project's own, run without approval, as in `rustgis-cli run`. Without `"qgisStyle": false`, Add
-Data also reads a QGIS style (`.qml`) beside the file, and a style can name pictures anywhere, so
-it asks. A save that would replace another existing file asks. The standalone server can't ask
-for approval, so it returns an error wherever the level still requires it. The error says what
-held the call back and what lets it run. At Full access it names the file when RustGIS can
-identify it (not, for example, a raster in a folder of more than 10,000 entries). For a style beside the file, it
-says to pass `"qgisStyle": false`. It can start a new project or load the sample in its own
+Project folder a saved project, or with `--folder DIR` for Project folder access in `DIR` without
+one (see [Project folder without a project](#project-folder-without-a-project)). At Full access, adding a local file when RustGIS can list the
+files its read opens in advance (a GeoTIFF with its `.aux.xml`, world file and `.prj`, a
+Shapefile with its `.shx`, `.dbf`, `.prj` and `.cpg`, a CSV, a GeoJSON, a GeoPackage), and saving
+to a new `.rgis`, or to the open project's own, run without approval, as in `rustgis-cli run`.
+Those files include the QGIS style (`.qml`) Add Data reads beside the file; for the agent it
+reads only the pictures embedded in that style, not those it names by file, which could be
+anywhere (`"qgisStyle": false` leaves the style unread). A save that would replace another
+existing file asks. The standalone server can't ask for approval, so it returns an error
+wherever the level still requires it. The error says what held the call back and what lets it
+run. At Full access it names the file when RustGIS can identify it (not, for example, a raster
+or Shapefile in a folder of more than 10,000 entries). It can start a new project or load the sample in its own
 session at any level. Use the desktop relay to approve requests to replace the open desktop project.
+An Import QGIS Style call by an MCP agent likewise reads only marker pictures embedded in a
+style. A QGIS project import from an attached agent with an explicit full grant follows the same
+rule. A marker whose picture this leaves unread is drawn as a circle and reported as
+`dropped.style-picture`.
+For `layer.addDataText` or `layer.addDataBytes`, a style supplied as `qgisStyleText` has no folder.
+A picture it names by file is unread for every caller and is reported as
+`dropped.marker-picture`; an embedded picture is read.
+
+### Project folder without a project
+
+`--folder DIR` gives the server Project folder access with `DIR` as the folder, by the same rules
+as a saved project's folder at `--access project` (see
+[the assistant's access levels](user-guide/assistant.md#access)). In `DIR` and the folders below
+it, the agent adds data from CSV, TSV, text, Excel, GeoJSON, FlatGeobuf, GeoParquet, GeoPackage,
+GPX, Shapefile and GeoTIFF files, and exports maps, features, tables and history scripts to new
+files. A Shapefile's parts and a GeoTIFF's world file, `.aux.xml`, `.ovr` and `.prj` must be plain
+files beside it too, and each is checked again as it is opened, also when a linked layer reads it
+later. Anything else needs approval, which the standalone server can't ask for, so those calls
+return an error: overwriting a file, hidden files and folders, links, other formats (a VRT, other
+rasters), files elsewhere and the internet. Give the agent full paths inside `DIR`; the server names the folder in
+its instructions.
+
+- `DIR` must be a folder that exists, inside your home folder or beside it: not the home folder
+  itself, one above it, a filesystem's root, or a hidden folder (or one inside one). `~` and
+  relative paths are read as in your shell. Links on the way to `DIR` are resolved at the start to
+  record the target folder and checked again on each file operation; while `DIR` is gone, no longer
+  a folder, or a link leads elsewhere, files ask again.
+- It sets the level, so it can't be combined with `--yes` or another `--access` (`--access project`
+  is allowed), nor with `--attach`, where the desktop app's own setting holds.
+- `--sample`, `--project` and `--data` open what they name as before, from anywhere. With
+  `--project`, `DIR` takes the place of that project's folder, and stays the folder if the agent
+  opens or saves another project.
+- `--save` follows its usual rules and may name a file outside `DIR`.
 
 The older standalone `--yes` option still works. It grants file, network and plugin access in a
 private session with the same file and SQL checks as `--access full`, and keeps the original
