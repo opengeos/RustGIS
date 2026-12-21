@@ -5717,7 +5717,7 @@ mod tests {
                 ANSWERING.with(|a| a.set(false));
                 let _ = tx.send((result.is_ok(), seen));
             });
-            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
         }
         // test-wait: the read on its reader's thread
         let answered = rx.recv_timeout(web_time::Duration::from_secs(30));
@@ -5741,7 +5741,7 @@ mod tests {
                 let _ = answered.send(());
                 panic!("an answer that panics");
             });
-            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
         }
         for _ in 0..2 {
             // test-wait: each panicking answer given on its reader's thread
@@ -5751,7 +5751,7 @@ mod tests {
         let done: OverviewRead = Box::new(move |result| {
             let _ = tx.send(result.is_ok());
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
         // test-wait: the read queued after the panics, on a reader's thread
         let read = rx.recv_timeout(web_time::Duration::from_secs(30));
         let _ = std::fs::remove_file(&path);
@@ -5772,7 +5772,7 @@ mod tests {
             // test-wait: the test lets this reader go once the cancelled read is answered.
             let _ = released.recv_timeout(web_time::Duration::from_secs(30));
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
         // test-wait: the first read reaching its answer on a reader's thread
         is_busy.recv_timeout(web_time::Duration::from_secs(30)).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5781,7 +5781,7 @@ mod tests {
             let done: OverviewRead = Box::new(move |result| {
                 let _ = tx.send(result.is_err());
             });
-            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
+            read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
         }
         // test-wait: the cancelled read answered by the other reader
         let answered = rx.recv_timeout(web_time::Duration::from_secs(10));
@@ -5831,7 +5831,7 @@ mod tests {
                 let _ = first.send(result.is_ok());
             });
             rustgis_data::source::remote::with_still(still, || {
-                read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
+                read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
             });
         }
         // test-wait: the first read holding the turn, on a reader's thread
@@ -5841,7 +5841,7 @@ mod tests {
         let done: OverviewRead = Box::new(move |result| {
             let _ = second.send(result.is_ok());
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, false, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, false, None, done);
         // test-wait: the next read, given the turn the replaced read gave up
         let read_next = next.recv_timeout(web_time::Duration::from_secs(10));
         let _ = release.send(());
@@ -5936,7 +5936,7 @@ mod tests {
         let done: OverviewRead = Box::new(move |result| {
             let _ = answer.send(result.map(|(r, _)| (r.pending_scales().iter().all(Option::is_none), r.bands[0].data[0])));
         });
-        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, false, true, None, done);
+        read_whole_off_frame(path.to_string_lossy().into_owned(), None, None, None, None, false, true, None, done);
         // test-wait: the read answering on a reader's thread
         let read = answered.recv_timeout(web_time::Duration::from_secs(30));
         let _ = std::fs::remove_file(&path);

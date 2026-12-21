@@ -2233,10 +2233,18 @@ impl Project {
                 }
                 // Read in place, read together below. Those it defers with the point clouds, a window
                 // reads off the frame once the project is in (`cmd::project`, #4383).
+                let deferred = defer_point_clouds
+                    && unresolved.is_none()
+                    && l.raster.as_ref().is_some_and(|rl| raster_needs_read(rl) && defers_at_open(rl));
+                // A large tiled GeoTIFF is found so here, on the thread that reads the project, as a
+                // waited read finds it: the read after the project shows reads it in place.
+                if deferred && let Some(rl) = &mut l.raster {
+                    rl.tiled = rustgis_map::raster::reads_in_place_here(rl);
+                }
                 if let Some(rl) = &mut l.raster
                     && raster_needs_read(rl)
                     && unresolved.is_none()
-                    && !(defer_point_clouds && defers_at_open(rl))
+                    && !deferred
                 {
                     let previous_error = rl.error.clone();
                     if let Err(e) = rl.reload() {
@@ -3342,17 +3350,13 @@ pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
 
 /// Whether a window leaves the raster `rl` unread as its project opens, to be read off the frame
 /// once the project shows (#4383): a file read whole, a raster the project holds (decoded off the
-/// window, `cmd::project`), a large tiled GeoTIFF read in place (found so here, on the thread that
-/// reads the project, as a waited read finds it; one whose in-place read fails is read whole off
-/// the window), and a saved terrain block's DEM (the block is checked against it once it lands, as
+/// window, `cmd::project`), a large tiled GeoTIFF read in place (found so by the caller, on the
+/// thread that reads the project, as a waited read finds it; one whose in-place read fails is read
+/// whole off the window), and a saved terrain block's DEM (the block is checked against it once it lands, as
 /// the open would have: `cmd::terrain_blocks`). A login-wrapped address is downloaded with the
 /// project, as before.
-fn defers_at_open(rl: &mut rustgis_map::raster::RasterLayer) -> bool {
-    if rl.embedded.is_none() && rl.path.as_deref().is_some_and(rustgis_data::login_address::is_wrapper) {
-        return false;
-    }
-    rl.tiled = rustgis_map::raster::reads_in_place_here(rl);
-    true
+fn defers_at_open(rl: &rustgis_map::raster::RasterLayer) -> bool {
+    rl.embedded.is_some() || !rl.path.as_deref().is_some_and(rustgis_data::login_address::is_wrapper)
 }
 
 /// A local file's bytes, refused past `max`. Only a regular file is opened: a device such as
