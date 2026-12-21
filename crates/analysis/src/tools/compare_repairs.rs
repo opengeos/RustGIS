@@ -127,11 +127,11 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     crate::control::begin(rows.len());
     for chunk in rows.chunks(CHUNK) {
         // Each feature on several cores for many (#1252), in their order, as on one thread.
-        let made = crate::parallel::try_map(chunk, PARALLEL_FEATURES, || (), |_, _, row| compare(ds, *row, to.as_ref()))?;
+        let made = crate::parallel::try_map(chunk, PARALLEL_FEATURES, || (), |_, _, row| compare(ds, *row, to.as_ref(), &web_has_room))?;
         list.try_reserve(made.iter().filter(|r| r.is_some()).count()).map_err(no_memory)?;
         for r in made.into_iter().flatten() {
             differ += usize::from(r.differ == Some(true));
-            unknown += usize::from(r.differ.is_none());
+            unknown += usize::from(r.differ.is_none() && !r.no_difference);
             unmeasured += usize::from(r.unmeasured);
             no_difference += usize::from(r.no_difference);
             let mut attrs = Vec::new();
@@ -177,7 +177,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     if no_difference > 0 {
         messages.push(format!(
-            "{TOOL}: what one rule's result adds to the other's couldn't be found for {}: too complex, or the overlay failed; eo_added_m2 and eo_removed_m2 are empty for {}",
+            "{TOOL}: what one rule's result adds to the other's couldn't be found for {}: too complex, or the overlay failed; eo_added_m2 and eo_removed_m2 are empty for {}, and differ too unless their parts or holes differ",
             features(no_difference),
             if no_difference == 1 { "it" } else { "them" }
         ));
@@ -190,8 +190,14 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
 }
 
 /// The row of feature `row` of `ds`, none when it is valid: each rule's repair, measured, and what
-/// Even-Odd's result adds to and takes from Shells Minus Holes'.
-fn compare(ds: &Dataset, row: usize, to: Option<&rustgis_data::raster::Reprojection>) -> Result<Option<Row>, String> {
+/// Even-Odd's result adds to and takes from Shells Minus Holes', asking `has_room` before the
+/// overlay finds it ([`web_has_room`]; tests refuse it).
+fn compare(
+    ds: &Dataset,
+    row: usize,
+    to: Option<&rustgis_data::raster::Reprojection>,
+    has_room: &dyn Fn(u64) -> bool,
+) -> Result<Option<Row>, String> {
     let Some(f) = ds.features.row(row) else { return Ok(None) };
     let g = f.geometry();
     let first = repair::repair_by(g, Rule::ShellsMinusHoles, &web_has_room);
@@ -244,13 +250,15 @@ fn compare(ds: &Dataset, row: usize, to: Option<&rustgis_data::raster::Reproject
     let (added, removed, differ) = match (smh_shape, eo_shape) {
         (Some(a), Some(b)) if a == b => (zero, zero, Some(false)),
         (Some(a), Some(b)) if polygon => {
-            let mut outside = |x: Option<&Geometry>, y: Option<&Geometry>| -> Option<Option<f64>> {
+            // Whether nothing of `x` lies outside `y`, which the overlay tells without a measure, and
+            // the area that does; none when the overlay couldn't find it.
+            let mut outside = |x: Option<&Geometry>, y: Option<&Geometry>| -> Option<(bool, Option<f64>)> {
                 match (x, y) {
-                    (None, _) => Some(zero),
-                    (Some(x), None) => Some(measure(Some(x))),
-                    (Some(x), Some(y)) => match repair::difference(x, y, &web_has_room) {
-                        Ok(rings) if rings.is_empty() => Some(zero),
-                        Ok(rings) => Some(measure(Some(&Geometry::Polygon(rings)))),
+                    (None, _) => Some((true, zero)),
+                    (Some(x), None) => Some((false, measure(Some(x)))),
+                    (Some(x), Some(y)) => match repair::difference(x, y, has_room) {
+                        Ok(rings) if rings.is_empty() => Some((true, zero)),
+                        Ok(rings) => Some((false, measure(Some(&Geometry::Polygon(rings))))),
                         Err(_) => None,
                     },
                 }
@@ -258,16 +266,69 @@ fn compare(ds: &Dataset, row: usize, to: Option<&rustgis_data::raster::Reproject
             let added = outside(b, a);
             let removed = outside(a, b);
             no_difference = added.is_none() || removed.is_none();
-            let (added, removed) = (added.flatten(), removed.flatten());
-            // The same area either way, from rings written differently, isn't a difference; without
-            // the overlay's answer, the geometries tell.
-            // With no area between them, a different count of parts or holes is still a difference.
-            let same = !no_difference && added == Some(0.0) && removed == Some(0.0);
+            let (none_added, added) = added.unwrap_or((false, None));
+            let (none_removed, removed) = removed.unwrap_or((false, None));
+            // The same area either way, from rings written differently, isn't a difference; a
+            // different count of parts or holes is. Without the overlay's answer only the counts
+            // tell, and equal counts leave it unknown.
             let shaped = smh_side.parts != eo_side.parts || smh_side.holes != eo_side.holes;
-            (added, removed, Some(!same || shaped))
+            let differ = if no_difference { shaped.then_some(true) } else { Some(!(none_added && none_removed) || shaped) };
+            (added, removed, differ)
         }
         (Some(a), Some(b)) => (None, None, Some(a != b)),
         _ => (None, None, None),
     };
     Ok(Some(Row { id: f.id(), smh: smh_side, eo: eo_side, added, removed, differ, unmeasured, no_difference }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn square(x: f64, y: f64, side: f64) -> Vec<Coord> {
+        [(x, y), (x + side, y), (x + side, y + side), (x, y + side), (x, y)].iter().map(|&(x, y)| Coord::new(x, y)).collect()
+    }
+
+    /// One polygon feature of squares given as parts, held in longitude/latitude or with no place.
+    fn layer(parts: Vec<Vec<Coord>>, placed: bool) -> Dataset {
+        let mut ds = Dataset::new("input", GeometryType::Polygon, vec![]);
+        ds.push_next(Some(Geometry::Polygon(parts.into_iter().map(|r| vec![r]).collect())), vec![]);
+        if !placed {
+            ds.held_in = rustgis_data::raster::Crs::Engineering;
+        }
+        ds
+    }
+
+    /// When the overlay can't find what one result adds to the other, the areas are empty and
+    /// `differ` says only what the counts of parts and holes tell: never a difference assumed.
+    #[test]
+    fn a_refused_difference_assumes_nothing() {
+        // A hole listed as a part: one part without a hole, or one with: the counts differ.
+        let ds = layer(vec![square(0.0, 0.0, 0.02), square(0.005, 0.005, 0.01)], true);
+        let to = ds.lonlat_conversion().ok();
+        let row = compare(&ds, 0, to.as_ref(), &|_| false).unwrap().unwrap();
+        assert!(row.no_difference);
+        assert_eq!((row.added, row.removed), (None, None));
+        assert_eq!(row.differ, Some(true), "the holes differ");
+        // Given the overlay, the same feature has its areas.
+        let row = compare(&ds, 0, to.as_ref(), &|_| true).unwrap().unwrap();
+        assert!(!row.no_difference);
+        assert!(row.removed.is_some_and(|a| a > 0.0) && row.added == Some(0.0), "{:?} {:?}", row.added, row.removed);
+    }
+
+    /// With no place on the ground, whether the results differ comes from the overlay, not from
+    /// areas that can't be measured.
+    #[test]
+    fn differ_does_not_need_a_place() {
+        let overlapping = vec![square(0.0, 0.0, 2.0), square(1.0, 1.0, 2.0)];
+        let placed = layer(overlapping.clone(), true);
+        let unplaced = layer(overlapping, false);
+        assert!(unplaced.lonlat_conversion().is_err());
+        let to = placed.lonlat_conversion().ok();
+        let a = compare(&placed, 0, to.as_ref(), &|_| true).unwrap().unwrap();
+        let b = compare(&unplaced, 0, None, &|_| true).unwrap().unwrap();
+        assert_eq!((a.differ, b.differ), (Some(true), Some(true)));
+        assert_eq!((b.added, b.removed, b.smh.area), (None, None, None));
+        assert!(b.unmeasured && !b.no_difference);
+    }
 }
