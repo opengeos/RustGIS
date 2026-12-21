@@ -5053,6 +5053,22 @@ impl RustGisApp {
         diagnosticlog::sheet(self, ui, finger);
     }
 
+    /// Opens the reason form of the Exclude on the geometry row of the active map's layer named
+    /// `layer`, as its Exclude… does: for the phone's layout check.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn open_exclude_form(&mut self, layer: &str) {
+        if let Some(layer) = self.session.map().layer_by_name(layer) {
+            self.ui.resolved_attention.excluding =
+                Some(diagnosticlog::Excluding::new(layer.instance_id(), diagnosticlog::ExcludeTarget::Row));
+        }
+    }
+
+    /// Takes what the system's text field sent back for the reason of an Exclude in
+    /// [`Self::needs_attention_sheet`], and gives back the rest.
+    pub fn take_typed_reason(&mut self, typed: Vec<rustgis_engine::platform::Typed>) -> Vec<rustgis_engine::platform::Typed> {
+        diagnosticlog::take_typed(self, typed)
+    }
+
     /// Whether this shell opens files by path (the desktop app; the web app picks them in the
     /// browser instead).
     pub(crate) fn opens_files(&self) -> bool {
