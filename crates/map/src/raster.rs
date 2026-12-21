@@ -43,6 +43,12 @@ pub struct RasterLayer {
     /// project keeps it as the file it is.
     #[serde(skip)]
     pub tiled: bool,
+    /// Set once a tiled file's in-place read that isn't waited for has failed and the file is being
+    /// read whole off the window instead ([`RasterLayer::begin_in_place_read_or_whole`]): a wait
+    /// for it then waits as for any whole read, not the in-place read's two minutes. Shared by
+    /// the layer's copies, as the read is.
+    #[serde(skip)]
+    whole_fallback: Option<Arc<AtomicBool>>,
     /// For a raster read from a file, read in place ([`RasterLayer::tiled`]) or held whole, the
     /// open guard of the run that added it, which each later read of the file runs under: an
     /// agent's admitted run's, none for the user's own (#4005). Never saved: a project opened is
@@ -492,7 +498,7 @@ impl RasterLayer {
     /// project opened ([`read_whole_off_frame`]): not read in place.
     #[cfg(not(target_arch = "wasm32"))]
     fn reads_whole_off_window(&self) -> bool {
-        self.background && !self.reads_in_place()
+        self.background && (!self.reads_in_place() || self.whole_fallback.as_ref().is_some_and(|f| f.load(Ordering::Relaxed)))
     }
 
     /// Geometry and band metadata for drawing. While a linked layer has no overview,
@@ -643,6 +649,7 @@ impl RasterLayer {
         self.pixels_said = false;
         self.error_said = false;
         self.background = false;
+        self.whole_fallback = None;
         self.read_inputs = None;
         self.landed_inputs = None;
         self.failed_at = None;
@@ -707,6 +714,7 @@ impl RasterLayer {
             // In the units the layer had, read whole or in place.
             scaled: self.scaled,
             tiled,
+            whole_fallback: None,
             open_guard: rustgis_data::open_guard::Kept::now(),
             file_name: None,
             embedded: None,
@@ -786,6 +794,7 @@ impl RasterLayer {
             in_place: false,
             scaled: false,
             tiled: false,
+            whole_fallback: None,
             open_guard: rustgis_data::open_guard::Kept::now(),
             file_name: None,
             embedded: None,
@@ -863,6 +872,7 @@ impl RasterLayer {
             in_place: false,
             scaled: false,
             tiled: false,
+            whole_fallback: None,
             open_guard: Default::default(),
             file_name: Some(file_name.into()),
             embedded: Some(bytes),
@@ -945,6 +955,7 @@ impl RasterLayer {
             in_place: true,
             scaled: false,
             tiled: false,
+            whole_fallback: None,
             open_guard: Default::default(),
             file_name: None,
             embedded: None,
@@ -1077,6 +1088,8 @@ impl RasterLayer {
         #[cfg(not(target_arch = "wasm32"))]
         if whole && self.tiled && self.embedded.is_none() {
             let (path, scaled, undef_kept) = (fetch.clone(), self.scaled, self.undef_kept);
+            let fell_back = Arc::new(AtomicBool::new(false));
+            let falling = fell_back.clone();
             self.start_overview(
                 |done| {
                     // Taken here, under the read's own Cancel ([`RasterLayer::start_overview`]): the
@@ -1088,8 +1101,9 @@ impl RasterLayer {
                             Err(_) if WholeRead::stopped(&(context.probe.clone(), context.still.clone())).is_none() => {
                                 // A file found tiled has no subdataset, coordinate system or
                                 // placement of its own ([`reads_in_place_here`]).
-                                let fell_back: OverviewRead = Box::new(move |read| done(read.map(|(r, _)| (r, true))));
-                                queue_whole_read(context, path, None, None, None, None, undef_kept, scaled, None, fell_back);
+                                falling.store(true, Ordering::Relaxed);
+                                let whole: OverviewRead = Box::new(move |read| done(read.map(|(r, _)| (r, true))));
+                                queue_whole_read(context, path, None, None, None, None, undef_kept, scaled, None, whole);
                             }
                             other => done(other.map(|raster| (raster, false))),
                         }),
@@ -1097,6 +1111,7 @@ impl RasterLayer {
                 },
                 None,
             );
+            self.whole_fallback = Some(fell_back);
             return Ok(());
         }
         #[cfg(target_arch = "wasm32")]
@@ -1116,6 +1131,7 @@ impl RasterLayer {
         self.overview_display = grid.map(|grid| OverviewDisplay::Opening(Arc::new(grid)));
         self.header_grid = HeaderGrid::default();
         self.background = true;
+        self.whole_fallback = None;
         // Every overview read here offers Cancel, a preview's and one Reload Data or a project
         // opened started (a web address's, a file's read in place without a preview, or a file
         // read whole off the window).
@@ -1695,6 +1711,8 @@ impl RasterLayer {
             scaled: _,
             // Read in place too.
             tiled,
+            // How a read under way goes on, not how it draws.
+            whole_fallback: _,
             // Who may read its file, not how it draws.
             open_guard: _,
             // Read into `data`, compared itself.
@@ -5540,6 +5558,7 @@ impl RasterLayer {
             in_place: _,
             scaled: _,
             tiled: _,
+            whole_fallback: _,
             restyle: _,
             look: _,
             pixels_said: _,
@@ -6120,6 +6139,31 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         assert!(layer.data.is_some(), "{:?}", layer.error);
+    }
+
+    /// A tiled file's in-place read not waited for (a project the desktop opens, #4383) that fails
+    /// on its own is read whole off the window, and a wait for it waits as for any whole read, not
+    /// only the in-place read's two minutes (CodeRabbit on #5226): here, a deadline already past.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_tiled_files_failed_in_place_read_not_waited_for_is_read_whole() {
+        let _reader = READER.lock().unwrap_or_else(|e| e.into_inner());
+        let _turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+        let path = small_tif("tiled-fallback");
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 3.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let r = Raster::new("tiled", 3, 1, vec![vec![1.0, 2.0, 3.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let mut layer = RasterLayer::from_path(r, path.to_string_lossy());
+        layer.tiled = true;
+        let previous = in_place_reader().lock().unwrap().take();
+        set_in_place_reader(|_, done| done(Err("the in-place reader failed".to_string())));
+        let begun = layer.begin_reload();
+        *in_place_reader().lock().unwrap() = previous;
+        begun.unwrap();
+        assert!(layer.is_reading() && layer.reads_whole_off_window(), "a wait would give up as for an in-place read");
+        let waited = layer.wait_for_read(Instant::now());
+        assert!(waited.is_ok() && !layer.tiled, "{waited:?}");
+        assert_eq!(layer.data.as_ref().map(|d| (d.width, d.height)), Some((3, 1)));
+        let _ = std::fs::remove_file(&path);
     }
 
     /// An overview read started without a preview (Reload Data, a project opened, a web address)
