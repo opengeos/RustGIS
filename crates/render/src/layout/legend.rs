@@ -1726,17 +1726,25 @@ impl<'h> Blocks<'h> {
     /// Tags the rows of the item that are not yet: a class by its label, under the heading that
     /// names it, else under the one that names its layer, else before every heading.
     fn catch_up(&mut self, rows: &[LegendRow]) {
-        if self.headings.is_empty() {
+        let headings = self.headings;
+        if headings.is_empty() || rows.len() <= self.tags.len() {
             return;
         }
         let lower = self.layer.to_ascii_lowercase();
-        let of_layer = self.headings.iter().position(|h| h.layers.iter().any(|n| n.eq_ignore_ascii_case(&self.layer))).map_or(0, |k| k + 1);
+        let of_layer = headings.iter().position(|h| h.layers.iter().any(|n| n.eq_ignore_ascii_case(&self.layer))).map_or(0, |k| k + 1);
         let names = |h: &LegendHeading, c: &String| h.classes.iter().any(|(n, cs)| n.eq_ignore_ascii_case(&self.layer) && cs.contains(c));
+        // The first heading naming each of the layer's classes, so a row looks its label up.
+        let mut first = std::collections::HashMap::<&str, usize>::new();
+        for (k, h) in headings.iter().enumerate() {
+            for c in h.classes.iter().filter(|(n, _)| n.eq_ignore_ascii_case(&self.layer)).flat_map(|(_, cs)| cs) {
+                first.entry(c).or_insert(k);
+            }
+        }
         for row in rows.get(self.tags.len()..).unwrap_or_default() {
             let class = matches!(row, LegendRow::Class(..)).then(|| self.classes.pop_front()).flatten();
             let of_class = match row {
-                LegendRow::Class(..) => class.as_ref().and_then(|c| self.headings.iter().position(|h| names(h, c))),
-                LegendRow::Sizes(..) => self.headings.iter().position(|h| self.sizes.iter().any(|c| names(h, c))),
+                LegendRow::Class(..) => class.as_ref().and_then(|c| first.get(c.as_str()).copied()),
+                LegendRow::Sizes(..) => self.sizes.iter().filter_map(|c| first.get(c.as_str()).copied()).min(),
                 _ => None,
             }
             .map(|k| k + 1);
@@ -1744,7 +1752,7 @@ impl<'h> Blocks<'h> {
                 (LegendRow::Head(_), _) => NAME_ROW,
                 (_, Some(block)) => {
                     // The sizes row shows each size its heading names.
-                    let heading = block.checked_sub(1).and_then(|k| self.headings.get(k));
+                    let heading = block.checked_sub(1).and_then(|k| headings.get(k));
                     let shown = self.sizes.iter().filter(|c| matches!(row, LegendRow::Sizes(..)) && heading.is_some_and(|h| names(h, c)));
                     for c in class.into_iter().chain(shown.cloned()) {
                         self.hits.insert((block, lower.clone(), Some(c)));

@@ -254,6 +254,38 @@ fn a_renamed_layers_classes_follow_under_every_spelling_or_are_said() {
     assert_eq!(said, ["'Rivers', removed, left 1 legend heading(s) naming nothing, so they were taken off"]);
 }
 
+/// A tile layer another basemap takes the place of leaves its headings as one removed does, said;
+/// a name the map still has keeps its place (#5196).
+#[test]
+fn a_replaced_tile_layers_heading_goes_as_a_removed_ones_does() {
+    let tile = |name: &str, path: &str| json!({"name": name, "url": format!("http://127.0.0.1:9/{path}/{{z}}/{{x}}/{{y}}.png"), "kind": "raster", "replace": true});
+    for (id, params) in [
+        ("map.addTiles", tile("New", "new")),
+        ("map.basemap", json!({"name": "blank"})),
+        ("map.body", json!({"name": "moon", "keep": true})),
+    ] {
+        let (mut s, legend) = laid_out();
+        s.run("map.addTiles", &tile("Old", "old")).unwrap();
+        // One of a body's own basemaps goes when the map turns to another body.
+        let mars = rustgis_map::planets::basemaps_of("mars").next().unwrap();
+        if id == "map.body" {
+            s.map_mut().tiles[0].id = mars.id.into();
+        }
+        set_headings(&mut s, legend, vec![over("Imagery", &["Old"]), over("Water", &["Rivers"])]);
+        // Replaced by one of its name, it keeps its heading.
+        if id == "map.addTiles" {
+            s.run("map.addTiles", &tile("Old", "other")).unwrap();
+            assert_eq!(headings(&s, legend).as_array().unwrap().len(), 2);
+        }
+        let mark = s.notice_mark();
+        s.run(id, &params).unwrap();
+        assert!(s.map().tiles.iter().all(|t| t.name != "Old"), "{id}");
+        assert_eq!(headings(&s, legend), json!([{"text": "Water", "layers": ["Rivers"]}]), "{id}");
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("heading")).collect();
+        assert_eq!(said, ["'Old', removed, left 1 legend heading(s) naming nothing, so they were taken off"], "{id}");
+    }
+}
+
 /// Headings taken off name no layer: with the legend's map gone, the command's inputs and the
 /// command itself still go through.
 #[test]
