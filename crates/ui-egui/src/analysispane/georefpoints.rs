@@ -283,6 +283,11 @@ fn apply(app: &mut RustGisApp, loaded: Loaded, add: bool) {
             false,
         );
     }
+    // The system of a file is the one new points are typed in, whatever transformation it names; only what Shift and scale
+    // only forces is not a choice (`georef_crs_apply` leaves the preference alone when it is given a transformation).
+    if !forced {
+        app.workflow.georef_crs_pref = Some(crs);
+    }
     georef_crs_apply(app, CrsChange { to: crs, follow: false, then_transform: transform }, Some(rows));
 }
 
@@ -1094,9 +1099,12 @@ mod tests {
         );
         let mut app = RustGisApp::with_sample();
         app.workflow.transform = "Affine".into();
+        app.workflow.georef_crs_pref = Crs::parse("EPSG:3857").ok();
+        assert_ne!(app.workflow.georef_crs_pref, Some(Crs::LonLat));
         let mark = app.session.notice_mark();
         deliver(&mut app, "t.json", text.as_bytes()).unwrap();
         assert_eq!(app.workflow.transform, "Polynomial 2");
+        assert_eq!(app.workflow.georef_crs_pref, Some(Crs::LonLat), "the file's system is the one new points are typed in");
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("t.json names the transformation Polynomial 2")));
         // The same transformation already chosen: nothing to say.
         let mark = app.session.notice_mark();

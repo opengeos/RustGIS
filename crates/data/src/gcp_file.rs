@@ -308,7 +308,11 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
                     return Err(format!("line {n}: a QGIS points file's header starts with mapX"));
                 }
                 // QGIS's order without its residual column is read as a CSV when nothing says otherwise: said, with the way out.
-                if format == Format::Csv && named.first() == Some(&Column::X) && cells.iter().any(|c| c.eq_ignore_ascii_case("enable")) {
+                if format == Format::Csv
+                    && named.first() == Some(&Column::X)
+                    && cells.iter().any(|c| c.eq_ignore_ascii_case("enable"))
+                    && !cells.iter().any(|c| c.eq_ignore_ascii_case("residual"))
+                {
                     notes.push(Note::loss(
                         LossCode::AssumedPointsFormat,
                         "the header starts with mapX, as a QGIS points file's does, but has no residual column: it is read as a CSV, with sourceY as the row (read it as format points for QGIS's reading)",
@@ -337,6 +341,9 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
                     if named.iter().filter(|c| **c == needed).count() > 1 {
                         return Err(format!("line {n}: the header names a column, row, x or y twice"));
                     }
+                }
+                if named.iter().filter(|c| **c == Column::On).count() > 1 {
+                    return Err(format!("line {n}: the header names two switch columns (enable, on, use)"));
                 }
                 columns = Some(named);
                 continue;
@@ -762,6 +769,9 @@ mod tests {
         let l = read(t, None).unwrap();
         assert_eq!(l.points[0].row, -4.0);
         assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("no residual column")), "{:?}", l.notes);
+        // Asked as CSV with its residual column: the note would be false, and isn't said.
+        let with = "mapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n1,2,3,-4,1,0,0,0\n";
+        assert!(read(with, Some(Format::Csv)).unwrap().notes.iter().all(|n| !n.text.contains("no residual column")));
         // Asked as points, or with its residual column, or in CSV's own order: nothing said.
         for (t, f) in [
             (t, Some(Format::Points)),
@@ -1193,6 +1203,13 @@ mod tests {
         assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
         let l = read("sourceX,sourceY,mapX,mapY,residual\n1,2,3,4,0.5\n", None).unwrap();
         assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("residual") && n.text.contains("aren't read")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn a_header_with_two_switch_columns_is_refused() {
+        let e = read("sourceX,sourceY,mapX,mapY,enable,use\n1,2,3,4,1,0\n", None).unwrap_err();
+        assert!(e.contains("two switch columns"), "{e}");
+        assert!(!read("sourceX,sourceY,mapX,mapY,use\n1,2,3,4,0\n", None).unwrap().points[0].on);
     }
 
     #[test]
