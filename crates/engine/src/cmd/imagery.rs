@@ -1687,7 +1687,12 @@ fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
         "format": loaded.format.id(),
         "count": points.len(),
         "points": points,
-        "crs": loaded.crs.map(Crs::code),
+        // A system built from a definition is answered as that definition, as the writer writes it: its PROJ string has
+        // lost the units and axes, and `Crs::parse` refuses one that names a grid.
+        "crs": loaded.crs.map(|c| match c {
+            Crs::Custom(_) => rustgis_data::raster::wkt::to_wkt(c).unwrap_or_else(|| c.code()),
+            _ => c.code(),
+        }),
         "transformation": loaded.transformation,
         "target": target,
     }))
