@@ -225,34 +225,51 @@ fn class_symbol(l: &Layer, i: usize) -> crate::symbology::Symbol {
 }
 
 /// The colour Graduated Colors class `i` of `l` shows on the map: a line's stroke, a polygon's
-/// or a point's fill. A stack of the layer's own (`fill_layers`, `line_strokes`) with a fill or
-/// stroke that follows the class (no colour of its own) shows the class's colour; one whose every
-/// layer has its own colour shows the same for every class, as the map does. A class's own stack
-/// shows its topmost solid fill (a line's topmost plain stroke, without markers or an arrow) in
-/// the order it is drawn ([`drawn_order`]), else its topmost layer: in its own colour, or the
-/// class's.
+/// fill, a point's marks' fill. Only what draws something counts (a fill or stroke that shows a
+/// colour; a line's stroke of some width; a point's marks, the strokes with markers), as the map
+/// draws; with nothing left, the class's own colour. A stack of the layer's own (`fill_layers`,
+/// `line_strokes`) with a layer that follows the class (no colour of its own) shows the class's
+/// colour; one whose every layer has its own colour shows the same for every class, as the map
+/// does. A class's own stack shows its topmost solid fill (a line's topmost plain stroke, without
+/// markers or an arrow) in the order it is drawn ([`drawn_order`]), else its topmost layer: in its
+/// own colour, or the class's.
 fn class_colour(l: &Layer, i: usize) -> Rgba {
     use crate::fills::FillPattern;
-    use crate::symbology::Renderer;
+    use crate::symbology::{LineStroke, Renderer};
     let symbol = class_symbol(l, i);
     let (strokes, fills) = match &l.renderer {
         Renderer::Graduated { class_strokes, class_fills, .. } => (class_strokes.get(&i), class_fills.get(&i)),
         _ => (None, None),
     };
+    let own_strokes = strokes.is_some_and(|s| !s.is_empty());
+    let stroke_stack = || drawn_order(own_or(strokes, &l.line_strokes), l.stroke_levels, |s| s.level);
     match l.geometry_type() {
         rustgis_data::GeometryType::Polyline => {
-            let own = strokes.is_some_and(|s| !s.is_empty());
-            let stack = drawn_order(own_or(strokes, &l.line_strokes), l.stroke_levels, |s| s.level);
-            let plain = |s: &&crate::symbology::LineStroke| s.markers.is_none() && s.arrow.is_none();
-            shown(&stack, own, plain, |s| s.color).unwrap_or(symbol.stroke)
+            // As the map draws a line's strokes: an arrow or markers whatever their width, a
+            // stroke only with a width and a colour that shows.
+            let draws = |s: &&LineStroke| {
+                let (c, w) = s.resolve(&symbol);
+                c.a() > 0 && (s.markers.is_some() || s.arrow.is_some() || w > 0.0)
+            };
+            let stack: Vec<&LineStroke> = stroke_stack().into_iter().filter(draws).collect();
+            let plain = |s: &&LineStroke| s.markers.is_none() && s.arrow.is_none();
+            shown(&stack, own_strokes, plain, |s| s.color).unwrap_or(symbol.stroke)
         }
         rustgis_data::GeometryType::Polygon => {
             let own = fills.is_some_and(|f| !f.is_empty());
             let stack = drawn_order(own_or(fills, &l.fill_layers), l.stroke_levels, |f| f.level);
+            let stack: Vec<&crate::fills::FillLayer> = stack.into_iter().filter(|f| f.draws(symbol.fill)).collect();
             let solid = |f: &&crate::fills::FillLayer| matches!(f.pattern, FillPattern::Solid);
             shown(&stack, own, solid, |f| f.color).unwrap_or(symbol.fill)
         }
-        _ => symbol.fill,
+        // A point's strokes with markers are its marks, filled in the stroke's colour, else the
+        // class's fill (`point_marks` in rustgis-render); without any, its symbol's marker.
+        rustgis_data::GeometryType::Point => {
+            let marks = |s: &&LineStroke| s.markers.is_some_and(|m| m.size > 0.0) && s.color.unwrap_or(symbol.fill).a() > 0;
+            let stack: Vec<&LineStroke> = stroke_stack().into_iter().filter(marks).collect();
+            shown(&stack, own_strokes, |_| true, |s| s.color).unwrap_or(symbol.fill)
+        }
+        rustgis_data::GeometryType::None => symbol.fill,
     }
 }
 
@@ -286,7 +303,7 @@ fn own_or<'a, T>(stack: Option<&'a Vec<T>>, layer: &'a [T]) -> &'a [T] {
 /// that it draws an empty placeholder, every class being off (then [`graduated_scale`] is `None`).
 /// `None` when none is off.
 pub fn colorbar_classes_off(l: &Layer) -> Option<String> {
-    use crate::symbology::{Renderer, graduated_low, range_label};
+    use crate::symbology::{Renderer, range_label};
     let Renderer::Graduated { breaks, min, off, class_labels, .. } = &l.renderer else { return None };
     let left_out: Vec<usize> = off.iter().copied().filter(|i| *i < breaks.len()).collect();
     if left_out.is_empty() || l.is_raster() {
@@ -295,13 +312,15 @@ pub fn colorbar_classes_off(l: &Layer) -> Option<String> {
     if left_out.len() == breaks.len() {
         return Some(format!("the colorbar draws an empty placeholder: every class of '{}' is switched off", l.name));
     }
-    // Each class's legend label: its own, else its range.
+    // Each class's legend label: its own, else its range, else (a bound that isn't a number) its
+    // place, counted from 1.
     let label = |i: usize| {
-        let lo = match i.checked_sub(1) {
-            Some(below) => breaks.get(below).copied().unwrap_or(f64::NAN),
-            None => graduated_low(breaks, *min),
+        let (lo, hi) = class_bounds(breaks, *min, i);
+        let range = || match lo.is_finite() && hi.is_finite() {
+            true => range_label(lo, hi),
+            false => format!("class {}", i + 1),
         };
-        class_labels.get(&i).cloned().unwrap_or_else(|| range_label(lo, breaks.get(i).copied().unwrap_or(f64::NAN)))
+        class_labels.get(&i).cloned().unwrap_or_else(range)
     };
     let mut labels: Vec<String> = left_out.iter().take(5).map(|i| label(*i)).collect();
     if left_out.len() > 5 {
@@ -314,4 +333,40 @@ pub fn colorbar_classes_off(l: &Layer) -> Option<String> {
         l.name,
         labels.join(", ")
     ))
+}
+
+/// Class `i`'s bounds, low and high, as a Graduated Colors renderer of `breaks` from `min` has
+/// them; NaN past its classes.
+fn class_bounds(breaks: &[f64], min: f64, i: usize) -> (f64, f64) {
+    let lo = match i.checked_sub(1) {
+        Some(below) => breaks.get(below).copied().unwrap_or(f64::NAN),
+        None => crate::symbology::graduated_low(breaks, min),
+    };
+    (lo, breaks.get(i).copied().unwrap_or(f64::NAN))
+}
+
+/// What a colorbar of `l` says of the bounds of its shown Graduated Colors classes that aren't
+/// numbers (NaN, infinite), which it leaves unwritten at their edges (#5197): how many. An open
+/// end ([`crate::symbology::OPEN_BELOW`], [`crate::symbology::OPEN_ABOVE`]) is no such bound: it
+/// has no number to write. `None` when every bound shown is written.
+pub fn colorbar_bounds_unwritten(l: &Layer) -> Option<String> {
+    let crate::symbology::Renderer::Graduated { breaks, min, off, .. } = &l.renderer else { return None };
+    if l.is_raster() {
+        return None;
+    }
+    // Each bound by its place: 0 the first class's low, k the k-th break.
+    let mut unwritten = std::collections::BTreeSet::new();
+    for i in (0..breaks.len()).filter(|i| !off.contains(i)) {
+        let (lo, hi) = class_bounds(breaks, *min, i);
+        unwritten.extend([(i, lo), (i + 1, hi)].into_iter().filter(|(_, v)| !v.is_finite()).map(|(at, _)| at));
+    }
+    let n = unwritten.len();
+    (n > 0).then(|| {
+        format!(
+            "the colorbar of '{}' leaves {n} class bound{} unwritten: {} a number (NaN or infinite)",
+            l.name,
+            if n == 1 { "" } else { "s" },
+            if n == 1 { "it isn't" } else { "they aren't" }
+        )
+    })
 }

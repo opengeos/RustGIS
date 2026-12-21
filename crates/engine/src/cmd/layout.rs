@@ -537,7 +537,7 @@ pub fn commands() -> Vec<C> {
         C::new("layout.save", "Save Layout File", "Publish › Save As", |s, p| {
             super::exports::file_command(s, "layout.save", p, |s, out| {
                 let l = active(s, p)?.clone();
-                Ok(super::exports::Made::new(crate::project::layout_file_within(&l, out)?, json!({"path": out.path})))
+                Ok(super::exports::Made::new(crate::project::layout_file_within(&l, &s.project.maps, out)?, json!({"path": out.path})))
             })
         }).inputs(object_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()

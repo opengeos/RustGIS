@@ -977,11 +977,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   tables. A vector layer drawn by **Graduated Colors**, when picked, shows a box per class, all
   as wide, in its colours as the map draws them (a polygon's or a point's fill, a line's stroke,
   a class's own fills or strokes first), its breaks at the boxes' edges with the layout's
-  decimal mark, and no number at an open first or last class ("up to", "more than"). Classes
+  decimal mark, and no number at an open first or last class, so that edge stays bare. Classes
   switched off are left out, and adding or picking the layer says which (an edge where one was
   left out shows both its neighbours' bounds); with every class off it draws an empty
-  placeholder and says so. Any other vector layer, and points drawn as bins or a heat map, is
-  refused, with the renderers a colorbar can show. Its properties pick the **Layer** (the
+  placeholder and says so. A bound that isn't a number is left unwritten, and said. Any other
+  vector layer, and points drawn as bins or a heat map, is refused, with the renderers a colorbar
+  can show; a layer restyled so after it was picked draws an empty placeholder, which an export
+  says with the reason. Its properties pick the **Layer** (the
   map's rasters and Graduated Colors layers; unless one is picked, the top visible raster with a
   colour scale, not drawn by classes: a legend lists a land cover's classes, and a colorbar
   added over a map with only such rasters draws an empty placeholder and says so), the

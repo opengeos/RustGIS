@@ -223,3 +223,66 @@ fn a_colorbar_of_classes_switched_off_says_which_it_leaves_out() {
     let all = "the colorbar draws an empty placeholder: every class of 'Countries' is switched off";
     assert_eq!(left_out(&s, mark), vec![all.to_string()]);
 }
+
+/// What exporting the page to `name` (a PNG, a PDF, an SVG) says.
+fn exported(s: &mut Session, name: &str) -> Vec<String> {
+    let dir = std::env::temp_dir().join(format!("rustgis-5197-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = s.notice_mark();
+    s.run("layout.export", &json!({"path": dir.join(name), "dpi": 36})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("colorbar")).collect()
+}
+
+#[test]
+fn an_export_says_a_colorbar_whose_layer_was_restyled_draws_a_placeholder() {
+    let (mut s, id) = barred();
+    quantiles(&mut s);
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    for name in ["page.png", "page.pdf", "page.svg"] {
+        assert_eq!(exported(&mut s, name), Vec::<String>::new(), "{name}");
+    }
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    let said = "the colorbar \"Colorbar\" draws an empty placeholder: 'Countries' is drawn by Unique Values: \
+                a colorbar shows a raster layer's colour scale or the classes of a vector layer drawn by Graduated Colors";
+    for name in ["page.png", "page.pdf", "page.svg"] {
+        assert_eq!(exported(&mut s, name), vec![said.to_string()], "{name}");
+    }
+}
+
+#[test]
+fn bounds_that_arent_numbers_are_said_on_add_and_on_export() {
+    let (mut s, id) = barred();
+    quantiles(&mut s);
+    let countries = s.map_mut().layers.iter_mut().find(|l| l.name == "Countries").unwrap();
+    let rustgis_engine::map::Renderer::Graduated { breaks, .. } = &mut countries.renderer else { panic!("graduated") };
+    breaks[1] = f64::NAN;
+    let mark = s.notice_mark();
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    let said = "the colorbar of 'Countries' leaves 1 class bound unwritten: it isn't a number (NaN or infinite)";
+    assert!(s.notices_since(mark).iter().any(|n| n.text == said), "{:?}", left_out(&s, mark));
+    assert_eq!(exported(&mut s, "page.png"), vec![said.to_string()]);
+}
+
+/// The saved project, and a layout file saved from it, require `layout-colorbar-classes` while a
+/// colorbar names a vector layer; a raster's or the default's need nothing.
+#[test]
+fn a_colorbar_of_a_vector_layer_requires_its_capability() {
+    let requires = |v: &Value| v["requires"].as_array().is_some_and(|r| r.contains(&json!("layout-colorbar-classes")));
+    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/layout_colorbar_classes.rgis")).unwrap();
+    assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["layout-colorbar-classes"]));
+    let (mut s, id) = barred();
+    quantiles(&mut s);
+    assert!(!requires(&serde_json::to_value(&s.project).unwrap()));
+    update(&mut s, id, json!({"layer": "Countries"})).unwrap();
+    assert!(requires(&serde_json::to_value(&s.project).unwrap()));
+    let dir = std::env::temp_dir().join(format!("rustgis-5197-file-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("bar.rgislayout");
+    s.run("layout.save", &json!({"path": path})).unwrap();
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(requires(&file), "{}", file["requires"]);
+    update(&mut s, id, json!({"layer": ""})).unwrap();
+    assert!(!requires(&serde_json::to_value(&s.project).unwrap()));
+}

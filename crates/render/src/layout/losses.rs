@@ -806,3 +806,30 @@ pub fn named_off_page_notice(named: Vec<String>) -> Option<String> {
         "{counted} past the page's edge, so an export cuts {they} there or leaves {they} out: {names}; move {they} inside the page, make {they} smaller or make the page larger"
     ))
 }
+
+/// What `layout`'s colorbars that name a vector layer say on the page (#5197): one drawn as an
+/// empty placeholder, its layer restyled (to a renderer a colorbar can't show, or as bins) or its
+/// classes all switched off since it was named, with why; and otherwise the class bounds one
+/// leaves unwritten, not being numbers; each with the colorbar's id. An export says them, as it
+/// says its other losses.
+pub fn colorbars_said(layout: &Layout, maps: &[Map]) -> Vec<(u32, String)> {
+    use rustgis_map::layout::{colorbar_bounds_unwritten, colorbar_refusal, colorbar_scale};
+    let mut said = Vec::new();
+    for e in &layout.elements {
+        let ElementKind::Colorbar { frame, layer: Some(name), .. } = &e.kind else { continue };
+        let Some(ElementKind::MapFrame { map, .. }) = layout.element(*frame).map(|f| &f.kind) else { continue };
+        let Some(l) = map_index(maps, map).and_then(|i| maps.get(i)).and_then(|m| m.layer_by_name(name)).filter(|l| !l.is_raster()) else {
+            continue;
+        };
+        let why = match colorbar_refusal(l) {
+            Some(why) => Some(why),
+            None if colorbar_scale(l).is_none() => Some(format!("every class of '{}' is switched off", l.name)),
+            None => None,
+        };
+        match why {
+            Some(why) => said.push((e.id, format!("the colorbar \"{}\" draws an empty placeholder: {why}", e.name))),
+            None => said.extend(colorbar_bounds_unwritten(l).map(|n| (e.id, n))),
+        }
+    }
+    said
+}

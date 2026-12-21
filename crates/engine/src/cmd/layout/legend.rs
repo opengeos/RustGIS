@@ -597,8 +597,9 @@ pub(in crate::cmd::layout) fn colorbar_layer(
 
 /// Says which Graduated Colors classes the colorbar `id` of layout `li` leaves out, switched off
 /// on the layer it names (#5197), as a notice: the map draws none of their features, so nothing
-/// is lost; a warning when every class is off and it draws an empty placeholder. Nothing for a
-/// colorbar of a raster, or of no layer.
+/// is lost; a warning when every class is off and it draws an empty placeholder. Also warns of
+/// the class bounds it leaves unwritten, not being numbers. Nothing for a colorbar of a raster,
+/// or of no layer.
 pub(in crate::cmd::layout) fn say_colorbar_classes_off(s: &mut Session, li: usize, id: u32) {
     let said = (|| {
         let l = s.project.layouts.get(li)?;
@@ -607,12 +608,18 @@ pub(in crate::cmd::layout) fn say_colorbar_classes_off(s: &mut Session, li: usiz
         let m = s.project.maps.iter().find(|m| m.name.eq_ignore_ascii_case(map))?;
         let layer = rustgis_map::layout::colorbar_layer(m, Some(name))?;
         // Every class off leaves nothing to show: said as a colorbar with no raster is.
-        rustgis_map::layout::colorbar_classes_off(layer).map(|said| (said, rustgis_map::layout::colorbar_scale(layer).is_none()))
+        let off = rustgis_map::layout::colorbar_classes_off(layer).map(|said| (said, rustgis_map::layout::colorbar_scale(layer).is_none()));
+        Some((off, rustgis_map::layout::colorbar_bounds_unwritten(layer)))
     })();
-    match said {
+    let Some((off, unwritten)) = said else { return };
+    match off {
         Some((said, true)) => s.warn(said),
         Some((said, false)) => s.notify(said, false),
         None => {}
+    }
+    // Bounds that aren't numbers go unwritten on the bar (#5197).
+    if let Some(said) = unwritten {
+        s.warn(said);
     }
 }
 

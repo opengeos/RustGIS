@@ -201,6 +201,23 @@ fn hostile_bounds_draw_their_boxes_without_their_numbers() {
     assert_eq!(edges, &vec![vec![], vec![], vec![1e20], vec![], vec![0.5], vec![5.0]]);
     let written = colorbar_written(&scale, 5, None, true);
     assert_eq!(written, ["100000000000,0B", "0,50", "5"].map(String::from).to_vec());
+    // The three bounds that aren't numbers (the low NaN, the first break NaN, the infinite one)
+    // are said; an open end is none of them.
+    assert_eq!(
+        rustgis_map::layout::colorbar_bounds_unwritten(&map.layers[0]).as_deref(),
+        Some("the colorbar of 'classes' leaves 3 class bounds unwritten: they aren't a number (NaN or infinite)")
+    );
+    assert_eq!(rustgis_map::layout::colorbar_bounds_unwritten(&graduated(GeometryType::Polygon).layers[0]), None);
+    // A class off whose range isn't numbers is named by its place, never "NaN – NaN".
+    if let Renderer::Graduated { off, .. } = renderer(&mut map) {
+        off.extend([0, 1]);
+    }
+    let said = colorbar_classes_off(&map.layers[0]).unwrap();
+    assert!(said.ends_with(": class 1, class 2") && !said.contains("NaN"), "{said}");
+    assert_eq!(
+        rustgis_map::layout::colorbar_bounds_unwritten(&map.layers[0]).as_deref(),
+        Some("the colorbar of 'classes' leaves 1 class bound unwritten: it isn't a number (NaN or infinite)")
+    );
     let _ = colorbar_page(&map, Orientation::Vertical, true, "");
 }
 
@@ -262,6 +279,55 @@ fn a_class_stack_shows_its_topmost_solid_fill_as_drawn() {
     assert_eq!(first_two(&map), (a, b));
     map.layers[0].stroke_levels = true;
     assert_eq!(first_two(&map), (a, a), "level 1 is drawn over level 0");
+}
+
+/// A fill or stroke that draws nothing (clear, or a line of no width) is passed over, as the map
+/// passes over it; with nothing left, the class's own colour.
+#[test]
+fn a_stack_layer_that_draws_nothing_is_passed_over() {
+    use rustgis_map::fills::FillLayer;
+    use rustgis_map::symbology::LineStroke;
+    let (a, clear) = (Rgba::rgb(1, 2, 3), Rgba::new(9, 9, 9, 0));
+    let mut areas = graduated(GeometryType::Polygon);
+    if let Renderer::Graduated { class_fills, .. } = renderer(&mut areas) {
+        class_fills
+            .insert(0, vec![FillLayer { color: Some(a), ..Default::default() }, FillLayer { color: Some(clear), ..Default::default() }]);
+        class_fills.insert(1, vec![FillLayer { color: Some(clear), ..Default::default() }]);
+    }
+    let ColorScale::Classes { colors, .. } = colorbar_scale(&areas.layers[0]).unwrap() else { panic!() };
+    assert_eq!(colors[..2], [a, FILLS[1]]);
+    let mut lines = graduated(GeometryType::Polyline);
+    let stroke = |color, width| LineStroke { color: Some(color), width, ..Default::default() };
+    if let Renderer::Graduated { class_strokes, .. } = renderer(&mut lines) {
+        class_strokes.insert(0, vec![stroke(a, None), stroke(Rgba::rgb(0, 0, 0), Some(0.0))]);
+        class_strokes.insert(1, vec![stroke(a, None), stroke(clear, Some(3.0))]);
+    }
+    let ColorScale::Classes { colors, .. } = colorbar_scale(&lines.layers[0]).unwrap() else { panic!() };
+    assert_eq!(colors[..3], [a, a, STROKES[2]]);
+}
+
+/// A point class shows its marks' fill (#5197): its own stack's, else the layer's, else its
+/// symbol's, as `point_marks` draws them; strokes without markers draw nothing on a point.
+#[test]
+fn a_point_layer_takes_its_marks_colours_from_the_class_then_the_layer() {
+    use rustgis_map::symbology::{LineMarkers, LineStroke};
+    let mark = |color| LineStroke { color, markers: Some(LineMarkers::default()), ..Default::default() };
+    let (own, black) = (Rgba::rgb(1, 2, 3), Rgba::rgb(0, 0, 0));
+    let mut map = graduated(GeometryType::Point);
+    let colours = |map: &Map| match colorbar_scale(&map.layers[0]) {
+        Some(ColorScale::Classes { colors, .. }) => colors,
+        other => panic!("{other:?}"),
+    };
+    // The layer's marks follow the class: its fill; a stroke without markers draws nothing.
+    map.layers[0].line_strokes = vec![mark(None), LineStroke { color: Some(black), ..Default::default() }];
+    assert_eq!(colours(&map), FILLS.to_vec());
+    // The layer's marks of a colour of their own; a class's own marks over them.
+    map.layers[0].line_strokes = vec![mark(Some(black))];
+    if let Renderer::Graduated { class_strokes, .. } = renderer(&mut map) {
+        class_strokes.insert(2, vec![mark(Some(own))]);
+        class_strokes.insert(3, vec![mark(None)]);
+    }
+    assert_eq!(colours(&map), vec![black, black, own, FILLS[3], black]);
 }
 
 /// Points drawn as bins or a heat map show no class colours on the page: refused.
