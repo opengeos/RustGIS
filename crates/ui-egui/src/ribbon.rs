@@ -7026,6 +7026,61 @@ mod tests {
         h
     }
 
+    /// A menu that closes on a pick marks its current choice with a dot before the label, without
+    /// filling the row, and names each row as a radio button (#5286).
+    #[test]
+    fn a_menu_that_closes_on_a_pick_marks_its_choice_with_a_dot() {
+        use egui::accesskit::{Role, Toggled};
+        use egui_kittest::kittest::NodeT;
+        type Case = (fn(&mut RustGisApp, &mut Ui), fn() -> RustGisApp, &'static str, &'static str, &'static str);
+        let cases: [Case; 5] = [
+            (settings_tab, RustGisApp::with_sample, "Interface Scale", "100%", "110%"),
+            (view_tab, RustGisApp::with_sample, "Projection", "Web Mercator", "Robinson"),
+            (view_tab, RustGisApp::with_sample, "Weather", "None", "Haze"),
+            (feature_style_groups, cities, "Aggregation", "None", "Hexagons"),
+            (feature_style_groups, cities, "Masking", "No mask", "Countries"),
+        ];
+        let mut wrong = Vec::new();
+        for (theme, tokens) in [("light", Tokens::light()), ("dark", Tokens::dark())] {
+            for (tab, app, menu, current, other) in &cases {
+                let mut h = tab_harness(app(), *tab);
+                crate::theme::apply(&h.ctx, &tokens, &crate::theme::Metrics::standard());
+                h.run_steps(2);
+                h.get_by_label_contains(menu).click();
+                h.run_steps(3);
+                // Off the rows: the pointer fills the row it is on.
+                h.hover_at(pos2(2390.0, 890.0));
+                h.run_steps(3);
+                let (on, off) = (h.get_by_label(current), h.get_by_label(other));
+                let (row, off_row) = (on.rect(), off.rect());
+                let shapes = crate::widgets::menu_shapes(h.output(), row.union(off_row));
+                let mut check = |ok: bool, what: String| {
+                    if !ok {
+                        wrong.push(format!("{menu} ({theme}): {what}"));
+                    }
+                };
+                let filled =
+                    shapes.iter().any(|s| matches!(s, egui::Shape::Rect(r) if r.fill == tokens.selection && r.rect.intersects(row)));
+                check(!filled, format!("\"{current}\" is filled"));
+                let label_x = shapes.iter().find_map(|s| match s {
+                    egui::Shape::Text(t) if t.galley.text() == *current && row.contains(t.pos) => Some(t.pos.x),
+                    _ => None,
+                });
+                let dots = crate::widgets::dots_in(&shapes, row);
+                let dotted = matches!((dots.as_slice(), label_x), ([(at, r)], Some(x)) if (r - 3.2).abs() < 0.01 && at.x + r < x);
+                check(dotted, format!("\"{current}\" has no dot before its label at {label_x:?}: {dots:?}"));
+                let dots = crate::widgets::dots_in(&shapes, off_row);
+                check(dots.is_empty(), format!("\"{other}\" has {dots:?}"));
+                for (node, state) in [(&on, Toggled::True), (&off, Toggled::False)] {
+                    let node = node.accesskit_node();
+                    let said = (node.role(), node.toggled());
+                    check(said == (Role::RadioButton, Some(state)), format!("{:?} is said as {said:?}", node.label()));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
     /// Settings' long Worldview menu uses the ribbon menu's solid scroll bar, and a press on that
     /// bar scrolls without closing the menu (#5274).
     #[test]

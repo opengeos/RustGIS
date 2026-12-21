@@ -1936,3 +1936,29 @@ mod tests {
 
 #[cfg(test)]
 mod split_tests;
+
+/// The shapes a menu holding `rows` drew over its own frame, in the last frame: not those of what
+/// lies under the menu.
+#[cfg(test)]
+pub(crate) fn menu_shapes(output: &egui::FullOutput, rows: Rect) -> Vec<egui::Shape> {
+    fn flatten(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| flatten(s, out)),
+            s => out.push(s.clone()),
+        }
+    }
+    let mut shapes = Vec::new();
+    output.shapes.iter().for_each(|s| flatten(&s.shape, &mut shapes));
+    let frame = shapes.iter().rposition(|s| matches!(s, egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(rows)));
+    shapes.split_off(frame.expect("the menu has a frame") + 1)
+}
+
+/// The centre and radius of each filled circle of `shapes` in `row`.
+#[cfg(test)]
+pub(crate) fn dots_in(shapes: &[egui::Shape], row: Rect) -> Vec<(egui::Pos2, f32)> {
+    let dot = |s: &egui::Shape| match s {
+        egui::Shape::Circle(c) if c.fill.a() > 0 && row.contains(c.center) => Some((c.center, c.radius)),
+        _ => None,
+    };
+    shapes.iter().filter_map(dot).collect()
+}
