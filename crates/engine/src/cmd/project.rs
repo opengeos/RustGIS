@@ -255,13 +255,24 @@ pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
     let mut said = Vec::new();
     #[cfg(not(target_arch = "wasm32"))]
     let in_place_wait = s.in_place_wait;
+    #[cfg(not(target_arch = "wasm32"))]
+    let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+    #[cfg(not(target_arch = "wasm32"))]
+    let mut failed = Vec::new();
     for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
         let Some(source) = l.source.as_mut() else { continue };
         // A saved conversion still opening (a date scan) is waited for where the session waits in
-        // place, so its note is said once it has opened, or goes with its failure (#5113).
+        // place, all of them sharing one deadline, so its note is said once it has opened, or goes
+        // with its failure (#5113). A failure is said here for a layer of an address; one of a
+        // local file's is said with the other linked files' (`Session::notice_landed_pixels`).
         #[cfg(not(target_arch = "wasm32"))]
-        if in_place_wait && source.saved_conversion_opening() {
-            let _ = source.wait_open_in_place(rustgis_data::raster::IN_PLACE_WAIT);
+        if in_place_wait
+            && source.saved_conversion_opening()
+            && source.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now())).is_err()
+            && source.linked_file().is_none()
+            && let Some(error) = source.error_unsaid()
+        {
+            failed.push(format!("{}: {error}", l.name));
         }
         if let Some(note) = source.take_conversion_fallback() {
             match &mut fallback {
@@ -273,6 +284,10 @@ pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
         if !notes.is_empty() {
             said.push((l.name.clone(), notes));
         }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    for error in failed {
+        s.warn(error);
     }
     if let Some((count, name, note)) = fallback {
         let text = if count == 1 {

@@ -2148,3 +2148,35 @@ fn a_hidden_layer_opens_its_saved_conversion_when_its_conversion_made_again_fail
     assert!(source.is_open() && !source.is_pending(), "the hidden layer never opened its saved conversion: {:?}", source.error);
     assert_eq!(saved_conversion_notices(&w, mark), said);
 }
+
+/// A saved conversion that opens but whose date scan fails says that failure once where the session
+/// waits in place, and not that it is shown: with a local original and with one at an address
+/// (#5113).
+#[test]
+fn a_saved_conversion_that_fails_to_open_in_place_says_so_once() {
+    for address in [false, true] {
+        let f = Fixture::new(if address { "not-kept-damaged-address" } else { "not-kept-damaged" });
+        let project = not_kept_project(&f, false, true);
+        if address {
+            // No GDAL driver reads it, so nothing is asked of a server.
+            let mut value: serde_json::Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+            let original = value.pointer_mut("/maps/0/layers/0/source/gdal/path").unwrap();
+            *original = json!("nothing://removed.gdb");
+            std::fs::write(&project, serde_json::to_vec(&value).unwrap()).unwrap();
+        }
+        let converted = f.file("converted.fgb");
+        let bytes = std::fs::read(&converted).unwrap();
+        std::fs::write(&converted, &bytes[..bytes.len() - 8]).unwrap();
+
+        let mut cli = session();
+        let mark = cli.notice_mark();
+        cli.run("project.open", &json!({"path": project})).unwrap();
+        let source = cli.map().layers[0].source.as_ref().unwrap();
+        assert!(!source.is_open() && !source.is_pending() && source.error.is_some(), "{:?}", source.error);
+        assert!(saved_conversion_notices(&cli, mark).is_empty(), "{:?}", cli.notices_since(mark));
+        let said = cli.notices_since(mark).iter().filter(|n| n.text.contains("Survey")).count();
+        assert_eq!(said, 1, "{:?}", cli.notices_since(mark));
+        cli.run("map.zoomToLayer", &json!({"layer": "Survey"})).ok();
+        assert_eq!(cli.notices_since(mark).iter().filter(|n| n.text.contains("Survey:")).count(), 1, "{:?}", cli.notices_since(mark));
+    }
+}
