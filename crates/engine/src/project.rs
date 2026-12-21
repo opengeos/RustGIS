@@ -129,6 +129,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-table-rows",
     "layout-table-in-frame",
     "layout-colorbar-labels",
+    "layout-colorbar-classes",
     "layout-north-arrow-font",
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
@@ -158,11 +159,13 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-profile",
     NATIVE_COORDINATES,
     CRS_BLOCK,
+    POLYGON_ON_LEFT,
     ENGINEERING_CRS,
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-hidden-classes",
+    "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
@@ -248,6 +251,7 @@ pub const CAPABILITIES: &[&str] = &[
     "raster-classify-manual",
     "layout-element-shadow",
     "layout-ellipse-shadow",
+    FRAME_PICTURE_TEXT_SHADOW,
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
@@ -258,6 +262,10 @@ pub const CAPABILITIES: &[&str] = &[
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
+/// A soft shadow on a layout map frame, picture or text with a background (`Element::shadow`,
+/// #3458): an older reader whose rectangles and ellipses alone cast one would drop it on load and
+/// save the layout without it.
+pub(crate) const FRAME_PICTURE_TEXT_SHADOW: &str = "layout-frame-picture-text-shadow";
 /// An animation keyframe keeping the view's bearing or pitch (`Keyframe::bearing`,
 /// `Keyframe::pitch`, #4497), north-up and untilted too: an older reader would play and export it
 /// at the camera's own bearing and pitch, and save the project without them, so that it would
@@ -276,6 +284,10 @@ pub(crate) const NATIVE_COORDINATES: &str = "native-coordinates";
 /// A layer or table with a coordinate system block (`Dataset::crs_block`, #1853 piece 7): the
 /// vertical system of its heights, which an older reader would save again without.
 pub(crate) const CRS_BLOCK: &str = "crs-block";
+/// A layer or table whose source says each polygon lies on the left of its rings
+/// (`Dataset::polygon_on_left`, #1354): an older reader would read a ring looping around a pole as
+/// its smaller side, and save the project again without saying which side is inside.
+pub(crate) const POLYGON_ON_LEFT: &str = "polygon-on-left";
 /// A local engineering system (`Crs::Engineering`, `Projection::Engineering`, #1971): an older
 /// reader can't read it.
 pub(crate) const ENGINEERING_CRS: &str = "engineering-crs";
@@ -872,6 +884,9 @@ struct TableFile {
     /// The vertical system of its heights (`Dataset::crs_block`).
     #[serde(default)]
     crs_block: Option<rustgis_data::crs_block::CrsBlock>,
+    /// Its source says each polygon lies on the left of its rings (`Dataset::polygon_on_left`).
+    #[serde(default)]
+    polygon_on_left: bool,
     /// SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).
     #[serde(default)]
     definition_query: Option<String>,
@@ -893,6 +908,7 @@ impl From<TableFile> for Table {
             zm_dropped,
             held_in,
             crs_block,
+            polygon_on_left,
             definition_query,
         } = t;
         Table {
@@ -915,6 +931,7 @@ impl From<TableFile> for Table {
                 held_in: held_in.unwrap_or(rustgis_data::raster::Crs::LonLat),
                 crs_block,
                 shown_in: None,
+                polygon_on_left,
             },
         }
     }
@@ -4348,6 +4365,7 @@ impl Durable for Table {
             held_in: _,
             crs_block: _,
             shown_in: _,
+            polygon_on_left: _,
         } = dataset;
         if let Some(v) = provenance {
             p.string(Leaf::Table, v, true, rustgis_map::paths::is_local(v));

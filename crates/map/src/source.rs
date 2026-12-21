@@ -27,7 +27,7 @@ mod render_lod;
 mod render_projection;
 pub use render_projection::{ProjectionFrame, ProjectionPause};
 mod render_view;
-pub use drawn_index::{DrawnBoxes, PACKING_BYTES};
+pub use drawn_index::{DrawnBoxes, PACKING_BYTES, f32_box};
 pub use render_view::KEPT_VIEW_BYTES;
 mod window;
 pub(crate) use window::Query;
@@ -798,14 +798,21 @@ fn database_open_error(e: rustgis_data::DataError) -> rustgis_data::DataError {
 /// same password: the first step of [`open_postgis`], and all a login check needs.
 #[cfg(not(target_arch = "wasm32"))]
 fn connect_postgis(pg: &PostgisOrigin) -> rustgis_data::Result<Arc<rustgis_data::source::postgis::Conn>> {
-    use rustgis_data::source::{duckdb::Database, postgis};
-    let Database::Postgres(dsn) = Database::parse(&pg.database) else {
+    use rustgis_data::source::{
+        duckdb::{self, Database},
+        postgis,
+    };
+    let (Database::Postgres(dsn), password) = Database::parse_secret(&pg.database) else {
         return Err(rustgis_data::DataError::Format(rustgis_data::diagnostics::message_with_address(
             &pg.database,
             "not a PostgreSQL connection",
         )));
     };
-    postgis::connect(&dsn, false).map_err(database_open_error)
+    match password {
+        Some(password) => duckdb::with_given_password(&dsn, &password, || postgis::connect(&dsn, false)),
+        None => postgis::connect(&dsn, false),
+    }
+    .map_err(database_open_error)
 }
 
 /// Connects to a PostGIS layer's table again (a project opening). Only a password given this
@@ -832,14 +839,21 @@ fn open_postgis(pg: &PostgisOrigin) -> rustgis_data::Result<Box<dyn FeatureSourc
 /// same password: the first step of [`open_mysql`], and all a login check needs.
 #[cfg(not(target_arch = "wasm32"))]
 fn connect_mysql(my: &MysqlOrigin) -> rustgis_data::Result<Arc<rustgis_data::source::mysql::Conn>> {
-    use rustgis_data::source::{duckdb::Database, mysql};
-    let Database::Mysql(address) = Database::parse(&my.database) else {
+    use rustgis_data::source::{
+        duckdb::{self, Database},
+        mysql,
+    };
+    let (Database::Mysql(address), password) = Database::parse_secret(&my.database) else {
         return Err(rustgis_data::DataError::Format(rustgis_data::diagnostics::message_with_address(
             &my.database,
             "not a MySQL or MariaDB connection",
         )));
     };
-    mysql::connect(&address, false).map_err(database_open_error)
+    match password {
+        Some(password) => duckdb::with_given_password(&address, &password, || mysql::connect(&address, false)),
+        None => mysql::connect(&address, false),
+    }
+    .map_err(database_open_error)
 }
 
 /// Connects to a MySQL or MariaDB layer's table again (a project opening). Only a password given
@@ -865,14 +879,21 @@ fn open_mysql(my: &MysqlOrigin) -> rustgis_data::Result<Box<dyn FeatureSource>> 
 /// same password: the first step of [`open_sqlserver`], and all a login check needs.
 #[cfg(not(target_arch = "wasm32"))]
 fn connect_sqlserver(ms: &SqlServerOrigin) -> rustgis_data::Result<Arc<rustgis_data::source::sqlserver::Conn>> {
-    use rustgis_data::source::{duckdb::Database, sqlserver};
-    let Database::Sqlserver(address) = Database::parse(&ms.database) else {
+    use rustgis_data::source::{
+        duckdb::{self, Database},
+        sqlserver,
+    };
+    let (Database::Sqlserver(address), password) = Database::parse_secret(&ms.database) else {
         return Err(rustgis_data::DataError::Format(rustgis_data::diagnostics::message_with_address(
             &ms.database,
             "not a SQL Server connection",
         )));
     };
-    sqlserver::connect(&address, false).map_err(database_open_error)
+    match password {
+        Some(password) => duckdb::with_given_password(&address, &password, || sqlserver::connect(&address, false)),
+        None => sqlserver::connect(&address, false),
+    }
+    .map_err(database_open_error)
 }
 
 /// Connects to a SQL Server layer's table again (a project opening). Only a password given
@@ -1972,6 +1993,12 @@ impl SourceLayer {
     /// file read in place; longitude/latitude until it is open.
     pub fn coord_crs(&self) -> rustgis_data::raster::Crs {
         self.handle.as_ref().map_or(rustgis_data::raster::Crs::LonLat, |h| h.coord_crs())
+    }
+
+    /// Whether the source says each polygon lies on the left of its rings
+    /// ([`rustgis_data::source::FeatureSource::polygon_on_left`]); `None` while it isn't open.
+    pub fn polygon_on_left(&self) -> Option<bool> {
+        self.handle.as_ref().map(|h| h.polygon_on_left())
     }
 
     /// A numeric field's range across the whole source, when it states one ([`FeatureSource::field_range`]);

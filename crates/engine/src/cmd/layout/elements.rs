@@ -277,8 +277,22 @@ pub(in crate::cmd::layout) enum ShadowParam {
     Set(Shadow),
 }
 
-/// Said when a shadow is given to a kind that doesn't draw one yet.
-pub(in crate::cmd::layout) const NO_SHADOW: &str = "only a rectangle or an ellipse casts a shadow so far";
+/// Said when a shadow is given to a kind that doesn't draw one.
+pub(in crate::cmd::layout) const NO_SHADOW: &str =
+    "only a rectangle, an ellipse, a map frame, a picture or a text with a background casts a shadow";
+
+/// Said when a shadow is given to a text without a background (#3458).
+pub(in crate::cmd::layout) const NO_TEXT_SHADOW: &str =
+    "a text casts the shadow of its background: give it a background first, or in the same call";
+
+/// Said when a text's background is taken away and its shadow with it (#3458).
+pub(in crate::cmd::layout) const SHADOW_TAKEN_WITH_BACKGROUND: &str =
+    "Layout element: its shadow was removed with its background, as a text casts the shadow of its background";
+
+/// Why an element of `kind` can't be given a shadow: a text needs a background first.
+pub(in crate::cmd::layout) fn no_shadow(kind: &ElementKind) -> &'static str {
+    if matches!(kind, ElementKind::Text { .. }) { NO_TEXT_SHADOW } else { NO_SHADOW }
+}
 
 /// An element's `shadow` from `p` (#3458): `null` for none, else `{"dx"?, "dy"?, "blur"?, "color"?,
 /// "opacity"?}` over `current`, the keys it doesn't give keeping theirs (a new one is 1.5 mm right,
@@ -597,6 +611,9 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if kind != "legend" && gives(p, "hiddenClasses") {
         return Err(ONLY_LEGEND_HIDDEN_CLASSES.into());
     }
+    if kind != "legend" && gives(p, "patches") {
+        return Err(ONLY_LEGEND_PATCHES.into());
+    }
     // A family is a text's: refused elsewhere, as a legend's left-out layers are, so a script
     // doesn't take it as applied.
     if !matches!(kind, "text" | "dynamicText" | "northArrow" | "scaleBar" | "legend") && gives_font(p) {
@@ -676,6 +693,16 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if gives(p, "outline") && !shape && !text {
         return Err(ONLY_OUTLINE.into());
     }
+    // Its soft shadow (#3458), refused on a kind that casts none before its keys are: a text casts
+    // the shadow of the background the same call gives it.
+    let shadow = match element_shadow(p, None)? {
+        ShadowParam::Set(_) if matches!(kind, "text" | "dynamicText") && !gives(p, "background") => return Err(NO_TEXT_SHADOW.into()),
+        ShadowParam::Set(_) if !matches!(kind, "rectangle" | "ellipse" | "circle" | "picture" | "text" | "dynamicText") => {
+            return Err(NO_SHADOW.into());
+        }
+        ShadowParam::Set(sh) => Some(sh),
+        ShadowParam::Absent | ShadowParam::Remove => None,
+    };
     // A key the kind doesn't read is refused before anything is read or added (#3074), as a grid's
     // and an extent indicator's are (#2890).
     if let Some((what, keys)) = added_keys(kind) {
@@ -738,6 +765,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                 Some(given) => with_hidden_classes(&HiddenClasses::default(), given)?,
                 None => HiddenClasses::default(),
             };
+            let patches = match legend_patches(s, (l, frame), &LegendPatches::NONE, p)? {
+                Some(given) => with_patches(&LegendPatches::default(), given)?,
+                None => LegendPatches::default(),
+            };
             let text_size =
                 text_size_param(p, "textSize", rustgis_map::layout::LEGEND_TEXT_PT)?.unwrap_or(rustgis_map::layout::LEGEND_TEXT_PT);
             let fit = legend_fit_param(p)?.unwrap_or_default();
@@ -775,6 +806,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
                     show_layer_names,
                     class_labels,
                     hidden_classes,
+                    patches,
                     show_counts,
                     subtitle,
                     sizes,
@@ -791,7 +823,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
         }
         "colorbar" => {
             let frame = frame_of(l, p)?;
-            let named = given_layer_in(frame_map(s, l, frame)?, p, "a raster layer's name")?;
+            let named = given_layer_in(frame_map(s, l, frame)?, p, COLORBAR_LAYER_NAMES)?;
             let layer = colorbar_layer(s, l, frame, named)?;
             let title = match given_name(p, "title", "text")? {
                 Some(t) => crate::cmd::within("title", "a colorbar's title", t, 200)?,
@@ -1124,6 +1156,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if let Some(e) = l.element_mut(id) {
         e.background = background;
         e.anchor = anchor;
+        e.shadow = shadow;
         if let Some(turn) = turn {
             e.set_rotation(turn);
         }
@@ -1156,6 +1189,7 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
     if let Some(said) = empty_colorbar {
         s.warn(said);
     }
+    say_colorbar_classes_off(s, i, id);
     if unremembered {
         s.notify(picture_unremembered(), false);
     }
@@ -1615,6 +1649,7 @@ const ADD_LEGEND_KEYS: &[&str] = &[
     "labels",
     "classLabels",
     "hiddenClasses",
+    "patches",
     "textSize",
     "fit",
     "showLayerNames",
@@ -1691,10 +1726,12 @@ const ADD_TEXT_KEYS: &[&str] = &[
     "haloWidth",
     "outline",
     "fill",
+    "shadow",
 ];
 
 /// Keys read by `layout.addElement` for a picture (#3074).
-const ADD_PICTURE_KEYS: &[&str] = &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "image", "path", "clip", "radius"];
+const ADD_PICTURE_KEYS: &[&str] =
+    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "image", "path", "clip", "radius", "shadow"];
 
 /// Keys read by `layout.addElement` for a table (#3074).
 const ADD_TABLE_KEYS: &[&str] = &[
@@ -1757,11 +1794,11 @@ const ADD_CHART_KEYS: &[&str] = &[
 
 /// Keys read by `layout.addElement` for a rectangle (#3074).
 const ADD_RECTANGLE_KEYS: &[&str] =
-    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "radius", "dash"];
+    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "radius", "dash", "shadow"];
 
 /// Keys read by `layout.addElement` for an ellipse or a circle (#3074).
 const ADD_ELLIPSE_KEYS: &[&str] =
-    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "dash"];
+    &["layout", "kind", "x", "y", "w", "h", "background", "rotation", "fill", "outline", "color", "width", "dash", "shadow"];
 
 /// Keys read by `layout.addElement` for a line or an arrow (#3074).
 const ADD_LINE_KEYS: &[&str] =
@@ -2157,7 +2194,7 @@ mod tests {
         let err = s.run("layout.addElement", &json!({"kind": "rectangle", "angle": 30})).unwrap_err();
         assert_eq!(
             err,
-            "layout.addElement: a rectangle takes no \"angle\" (it reads layout, kind, x, y, w, h, background, rotation, fill, outline, color, width, radius, dash)"
+            "layout.addElement: a rectangle takes no \"angle\" (it reads layout, kind, x, y, w, h, background, rotation, fill, outline, color, width, radius, dash, shadow)"
         );
 
         // A picture's file is not read for a call that is refused anyway.
