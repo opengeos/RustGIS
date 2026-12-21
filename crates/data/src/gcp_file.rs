@@ -201,35 +201,55 @@ fn unquote(cell: &str) -> &str {
     cell.strip_prefix('"').and_then(|c| c.strip_suffix('"')).unwrap_or(cell)
 }
 
-fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
-    let Some(c) = separator else { return line.split_whitespace().map(unquote).collect() };
-    // Cut at the separator outside double quotes, so a quoted cell may hold one.
-    let (mut cells, mut start, mut quoted) = (Vec::new(), 0, false);
+/// Walks `line` and calls `found` with each of `separators` outside double quotes and where it is: a quote opens a quoted
+/// cell (which may hold a separator) only where a cell starts, after the spaces that may precede it, and the next quote closes
+/// it; a quote anywhere else is part of the text. The one place that says what a quoted cell is.
+fn scan(line: &str, separators: &[char], mut found: impl FnMut(char, usize)) {
+    let (mut start, mut quoted) = (0, false);
     for (i, ch) in line.char_indices() {
-        if ch == '"' {
+        if ch == '"' && (quoted || line[start..i].trim().is_empty()) {
             quoted = !quoted;
-        } else if ch == c && !quoted {
-            cells.push(unquote(&line[start..i]));
+        } else if !quoted && separators.contains(&ch) {
+            found(ch, i);
             start = i + ch.len_utf8();
         }
     }
-    cells.push(unquote(&line[start..]));
+}
+
+/// The byte ranges of the cells of `line` cut at `separator` outside double quotes.
+fn cell_ranges(line: &str, separator: char) -> Vec<(usize, usize)> {
+    let (mut cells, mut start) = (Vec::new(), 0);
+    scan(line, &[separator], |ch, at| {
+        cells.push((start, at));
+        start = at + ch.len_utf8();
+    });
+    cells.push((start, line.len()));
     cells
+}
+
+fn split_cells(line: &str, separator: Option<char>) -> Vec<&str> {
+    match separator {
+        Some(c) => cell_ranges(line, c).into_iter().map(|(from, to)| unquote(&line[from..to])).collect(),
+        None => line.split_whitespace().map(unquote).collect(),
+    }
 }
 
 /// The separator of a table's lines: tab, semicolon, comma, else whitespace.
 fn separator_of(line: &str) -> Option<char> {
-    ['\t', ';', ','].into_iter().find(|c| line.contains(*c))
+    const CANDIDATES: [char; 3] = ['\t', ';', ','];
+    let mut seen = Vec::new();
+    scan(line, &CANDIDATES, |ch, _| seen.push(ch));
+    CANDIDATES.into_iter().find(|c| seen.contains(c))
 }
 
 fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
-    let mut crs = None;
     let mut notes = Vec::new();
     // Only the first few skipped rows are kept to be named: a file of nothing but bad rows costs a count, not a list.
     let (mut skipped, mut first): (usize, Vec<(usize, String)>) = (0, Vec::new());
     let mut extra_cells = 0usize;
-    // The systems a file names beyond the first: the last is used, and that is said once with the count.
-    let mut replaced_systems = 0usize;
+    // The `#CRS:` lines: the last governs the points, so it alone is parsed (a definition parsed is registered for the life
+    // of the process), once the file is known to hold a point; the ones before it are counted and said.
+    let (mut crs_line, mut replaced_systems): (Option<(usize, &str)>, usize) = (None, 0);
     let mut columns: Option<Vec<Column>> = None;
     let mut separator = None;
     let mut points = Vec::new();
@@ -242,10 +262,8 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
         if let Some(rest) = line.strip_prefix("#CRS:") {
             // An empty line says no system: the points are then read in the table's, as with no line at all.
             if !rest.trim().is_empty() {
-                let (system, note) = crs_of(rest).map_err(|e| format!("line {n}: the system of the file can't be read: {e}"))?;
-                replaced_systems += usize::from(crs.is_some());
-                crs = Some(system);
-                notes.extend(note);
+                replaced_systems += usize::from(crs_line.is_some());
+                crs_line = Some((n, rest));
             }
             continue;
         }
@@ -331,6 +349,14 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
     if let (true, Some((n, why))) = (points.is_empty(), first.first()) {
         return Err(format!("no row could be read ({skipped} skipped; line {n}: {why})"));
     }
+    let crs = match crs_line {
+        Some((n, rest)) if !points.is_empty() => {
+            let (system, note) = crs_of(rest).map_err(|e| format!("line {n}: the system of the file can't be read: {e}"))?;
+            notes.extend(note);
+            Some(system)
+        }
+        _ => None,
+    };
     Ok(Loaded { format, points, crs, transformation: None, target_size: None, notes })
 }
 
@@ -966,6 +992,31 @@ mod tests {
         assert!(l.notes.iter().all(|n| !n.text.contains("more cells")), "{:?}", l.notes);
         let l = read("sourceX,sourceY,mapX,mapY\n1,2,3,4,5\n", None).unwrap();
         assert!(l.notes.iter().any(|n| n.text.contains("1 row(s) have more cells")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn the_quoting_rules_are_one() {
+        // A quoted `;` in a name doesn't choose the separator; a stray quote in a cell is text, not an opened quote.
+        let l = read("sourceX,\"a;b\",sourceY,mapX,mapY\n1,x,2,3,4\n", None).unwrap();
+        assert_eq!(l.points, vec![pt(1.0, 2.0, 3.0, 4.0, true)]);
+        let l = read("sourceX,sourceY,mapX,mapY,name,enable\n1,2,3,4,a\"b,0\n", None).unwrap();
+        assert_eq!(l.points, vec![pt(1.0, 2.0, 3.0, 4.0, false)], "enable is read past the stray quote");
+        // A quote after spaces at the start of a cell opens it.
+        let l = read("sourceX,sourceY,mapX,mapY,name\n1,2,3,4, \"a, b\"\n", None).unwrap();
+        assert_eq!(l.points.len(), 1);
+        assert!(l.notes.iter().all(|n| !n.text.contains("more cells")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn only_the_last_system_line_is_read() {
+        // The lines before the last aren't parsed (a definition parsed stays registered for the process): an unreadable
+        // one doesn't refuse a file whose last line is good, and the file says it names several.
+        let l = read("#CRS: nonsense\n#CRS: EPSG:4326\n1,2,3,4\n", None).unwrap();
+        assert_eq!(l.crs, Some(Crs::LonLat));
+        assert!(l.notes.iter().any(|n| n.text.contains("gives 2 coordinate systems")), "{:?}", l.notes);
+        // The last one, unreadable, refuses; and a file with no point doesn't parse any.
+        assert!(read("#CRS: EPSG:4326\n#CRS: nonsense\n1,2,3,4\n", None).unwrap_err().contains("can't be read"));
+        assert!(read("#CRS: nonsense\nsourceX,sourceY,mapX,mapY\n", None).unwrap_err().contains("no control point"));
     }
 
     #[test]
