@@ -208,7 +208,6 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
     let mut columns: Option<Vec<Column>> = None;
     let mut separator = None;
     let mut points = Vec::new();
-    let mut positive_source_y = false;
     for (i, raw) in text.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = raw.trim();
         let n = i + 1;
@@ -241,7 +240,9 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
                     .map(|(c, _)| shown(c))
                     .collect();
                 if !unread.is_empty() {
-                    notes.push(Note::loss(LossCode::DroppedValue, format!("the column(s) {} aren't read", unread.join(", "))));
+                    let more = if unread.len() > 5 { format!(", and {} more", unread.len() - 5) } else { String::new() };
+                    let named = unread.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                    notes.push(Note::loss(LossCode::DroppedValue, format!("the column(s) {named}{more} aren't read")));
                 }
                 for needed in [Column::Col, Column::Row, Column::X, Column::Y] {
                     if !named.contains(&needed) {
@@ -266,11 +267,10 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
             extra_cells += 1;
         }
         match row_of(columns, &cells, format == Format::Points) {
-            Ok((point, positive)) => {
+            Ok(point) => {
                 if points.len() >= MAX_POINTS {
                     return Err(too_many());
                 }
-                positive_source_y |= positive;
                 points.push(point);
             }
             Err(why) => {
@@ -280,9 +280,6 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
                 }
             }
         }
-    }
-    if positive_source_y {
-        notes.push(Note::plain("sourceY above 0 was read as a row above the image: QGIS writes it with the sign changed (below 0)"));
     }
     if skipped > 0 {
         let named: Vec<String> = first.iter().map(|(n, why)| format!("line {n}: {why}")).collect();
@@ -301,8 +298,8 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
     Ok(Loaded { format, points, crs, transformation: None, target_size: None, notes })
 }
 
-/// One point from a row, and whether its `sourceY` was above 0 (in a `.points` file, where it is a row's sign changed).
-fn row_of(columns: &[Column], cells: &[&str], qgis: bool) -> Result<(Point, bool), String> {
+/// One point from a row (in a `.points` file `sourceY` is a row's sign changed).
+fn row_of(columns: &[Column], cells: &[&str], qgis: bool) -> Result<Point, String> {
     let (mut col, mut row, mut x, mut y, mut on) = (None, None, None, None, true);
     for (kind, cell) in columns.iter().zip(cells) {
         match kind {
@@ -319,9 +316,8 @@ fn row_of(columns: &[Column], cells: &[&str], qgis: bool) -> Result<(Point, bool
     let (Some(col), Some(row), Some(x), Some(y)) = (col, row, x, y) else {
         return Err(format!("{} cells, fewer than the columns the point needs", cells.len()));
     };
-    let positive = qgis && row > 0.0;
     let row = if qgis { -row } else { row };
-    Ok((Point { col, row, x, y, on }, positive))
+    Ok(Point { col, row, x, y, on })
 }
 
 fn read_iiif(text: &str) -> Result<Loaded, String> {
@@ -602,11 +598,19 @@ mod tests {
     }
 
     #[test]
-    fn positive_source_y_in_points_is_said() {
-        let t = "#CRS: EPSG:4326\nmapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n1,2,3,4,1,0,0,0\n";
-        let l = read(t, None).unwrap();
-        assert_eq!(l.points[0].row, -4.0);
-        assert!(l.notes.iter().any(|n| n.text.contains("sourceY above 0")));
+    fn a_point_above_the_top_edge_comes_back_with_nothing_said() {
+        // RustGIS's own output: a row above the image is saved with a sourceY above 0, and read back as it was.
+        let pts = [pt(10.0, -5.0, -74.0, 4.5, true), pt(20.0, 30.0, -73.0, 4.4, true)];
+        let (text, _) = write(Format::Points, &Out { transformation: None, ..out(&pts, Crs::LonLat, None) }).unwrap();
+        let l = read(&text, None).unwrap();
+        assert_eq!(l.points, pts);
+        assert!(l.notes.is_empty(), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn a_points_header_without_its_residual_column_is_points_when_asked() {
+        let t = "#CRS: EPSG:4326\nmapX,mapY,sourceX,sourceY,enable\n1,2,3,-4,1\n";
+        assert_eq!(read(t, Some(Format::Points)).unwrap().points[0].row, 4.0);
     }
 
     #[test]
@@ -784,6 +788,11 @@ mod tests {
         assert_eq!(l.points.iter().map(|p| p.on).collect::<Vec<_>>(), [true, false]);
         assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
         assert_eq!(read("1,2,3,4,\n", None).unwrap().points.len(), 1);
+        // A header of many unread columns names the first five and counts the rest.
+        let header = format!("sourceX,sourceY,mapX,mapY,{}", (0..40).map(|i| format!("c{i}")).collect::<Vec<_>>().join(","));
+        let l = read(&format!("{header}\n1,2,3,4\n"), None).unwrap();
+        let note = l.notes.iter().find(|n| n.text.contains("aren't read")).unwrap();
+        assert!(note.text.contains("c0, c1, c2, c3, c4, and 35 more") && note.text.len() < 200, "{}", note.text);
         // A header naming a needed column twice is refused: one of them would be lost.
         assert!(read("sourceX,sourceY,mapX,mapY,x\n1,2,3,4,5\n", None).unwrap_err().contains("twice"));
         // How many points the IIIF writer wrote as active, switched off as they were.

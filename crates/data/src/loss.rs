@@ -809,6 +809,12 @@ loss_codes! {
         "The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.",
         "If the coordinates are in another unit, or have a place on the globe, give the coordinate system (\"crs\" when adding the data, or Define Projection)."
     ),
+    AssumedImageSize => (
+        "assumed.image-size",
+        Assumed,
+        "A control point file says the size of the image it was made for, and the layer's file has another size, so RustGIS read the points' pixel positions as they are.",
+        "Check the points on the layer. If the layer is a scaled copy of that image, scale the columns and rows of the points by the ratio of the two sizes, or load the points on the image they were made for."
+    ),
     AssumedBandColours => (
         "assumed.band-colours",
         Assumed,

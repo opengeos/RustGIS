@@ -3,6 +3,7 @@
 //! `raster.gcpWrite`); this chooses the file and puts the points in the table, asking first when it holds typed ones.
 
 use super::*;
+use rustgis_engine::data::loss::{LossCode, Note};
 
 /// What a file gave, while the user decides what to do with the points the table already holds.
 pub(super) struct Loaded {
@@ -26,7 +27,8 @@ fn file_name(path: &str) -> String {
 /// it isn't UTF-8.
 fn text_of(name: &str, bytes: &[u8]) -> Result<String, String> {
     if bytes.len() > rustgis_engine::data::gcp_file::MAX_BYTES {
-        return Err(crate::i18n::fmt("{file} is larger than 8 MB", &[("file", name)]));
+        let mb = (crate::GCP_FILE_MAX_BYTES >> 20).to_string();
+        return Err(crate::i18n::fmt("{file} is larger than {mb} MB", &[("file", name), ("mb", &mb)]));
     }
     std::str::from_utf8(bytes).map(str::to_owned).map_err(|_| crate::i18n::fmt("{file} isn't UTF-8 text", &[("file", name)]))
 }
@@ -76,16 +78,19 @@ fn received(app: &mut RustGisApp, name: &str, text: Result<String, String>) {
     match text.and_then(|text| read_file(app, name, &text)) {
         Ok(loaded) if has_typed_points(&app.workflow) => {
             if let Some(waiting) = app.workflow.georef_loaded.replace(loaded) {
-                app.session.notify(
+                app.session.say(Note::loss(
+                    LossCode::DroppedFeature,
                     crate::i18n::fmt("{file} wasn't loaded: another file came while it waited for the answer", &[("file", &waiting.file)]),
-                    false,
-                );
+                ));
             }
         }
         Ok(loaded) => {
             // A file that waited for its answer while the typed points went is older than this one.
             if let Some(waiting) = app.workflow.georef_loaded.take() {
-                app.session.notify(crate::i18n::fmt("{file} wasn't loaded: a newer file came", &[("file", &waiting.file)]), false);
+                app.session.say(Note::loss(
+                    LossCode::DroppedFeature,
+                    crate::i18n::fmt("{file} wasn't loaded: a newer file came", &[("file", &waiting.file)]),
+                ));
             }
             apply(app, loaded, false);
         }
@@ -94,7 +99,12 @@ fn received(app: &mut RustGisApp, name: &str, text: Result<String, String>) {
 }
 
 fn read_file(app: &mut RustGisApp, name: &str, text: &str) -> Result<Loaded, String> {
-    let answer = app.session.run("raster.gcpRead", &json!({"text": text}))?;
+    // A `.points` file is QGIS's, though its header may lack the column the sniffing looks for.
+    let mut request = json!({"text": text});
+    if name.to_ascii_lowercase().ends_with(".points") {
+        request["format"] = json!("points");
+    }
+    let answer = app.session.run("raster.gcpRead", &request)?;
     let points = answer["points"].as_array().ok_or("the file gave no points")?;
     let rows = points
         .iter()
@@ -124,13 +134,13 @@ fn apply(app: &mut RustGisApp, loaded: Loaded, add: bool) {
         && (w, h) != (mw, mh)
     {
         let size = |w: u64, h: u64| format!("{w} × {h}");
-        app.session.notify(
+        app.session.say(Note::loss(
+            LossCode::AssumedImageSize,
             crate::i18n::fmt(
                 "{file} was made for an image of {theirs} pixels and this layer's file is {mine}: its pixel positions are read as they are",
                 &[("file", &file), ("theirs", &size(w, h)), ("mine", &size(mw, mh))],
             ),
-            false,
-        );
+        ));
     }
     if add {
         // The table keeps its own transformation: the file's isn't taken, and that is said.
@@ -210,7 +220,10 @@ pub fn confirm_georef_load(app: &mut RustGisApp, ctx: &egui::Context) {
     if stale(app) {
         // Its table changed while it waited: the file isn't loaded, and that is said.
         if let Some(loaded) = app.workflow.georef_loaded.take() {
-            app.session.notify(crate::i18n::fmt("{file} wasn't loaded: the points it was for changed", &[("file", &loaded.file)]), false);
+            app.session.say(Note::loss(
+                LossCode::DroppedFeature,
+                crate::i18n::fmt("{file} wasn't loaded: the points it was for changed", &[("file", &loaded.file)]),
+            ));
         }
     }
     let Some(loaded) = &app.workflow.georef_loaded else { return };
@@ -566,7 +579,12 @@ mod tests {
         app.workflow.georef.clear();
         let mark = app.session.notice_mark();
         app.open_picked(&format!("{}other.json", crate::GCP_PICK), text(600).as_bytes()).unwrap();
-        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("600 × 20") && n.text.contains("30 × 20")));
+        assert!(
+            app.session
+                .notices_since(mark)
+                .iter()
+                .any(|n| n.text.contains("600 × 20") && n.text.contains("30 × 20") && n.loss() == Some(LossCode::AssumedImageSize))
+        );
     }
 
     /// A local engineering system can't be the table's: the file is refused and the table is as it was.
@@ -641,6 +659,11 @@ mod tests {
         let mark = app.session.notice_mark();
         app.open_picked(&format!("{}one.csv", crate::GCP_PICK), b"#CRS: EPSG:3857\n1,2,3,4\n").unwrap();
         app.open_picked(&format!("{}two.csv", crate::GCP_PICK), b"#CRS: EPSG:3857\n1,2,3,4\n").unwrap();
-        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("one.csv wasn't loaded")));
+        assert!(
+            app.session
+                .notices_since(mark)
+                .iter()
+                .any(|n| n.text.contains("one.csv wasn't loaded") && n.loss() == Some(LossCode::DroppedFeature))
+        );
     }
 }
