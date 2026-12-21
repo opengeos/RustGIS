@@ -1559,7 +1559,7 @@ fn line_labels_read_back_as_written() {
     c.line_offset = -3.0;
     let written = write_style(&l).unwrap();
     assert!(
-        written.text.contains("placement=\"3\"") && written.text.contains("dist=\"3\" distUnits=\"Point\" placementFlags=\"4\""),
+        written.text.contains("placement=\"3\"") && written.text.contains("dist=\"3\" distUnits=\"Point\" placementFlags=\"12\""),
         "{}",
         written.text
     );
@@ -1570,6 +1570,17 @@ fn line_labels_read_back_as_written() {
     let b = &back.labels.default;
     assert_eq!(b.placement, LabelPlacement::Curved);
     assert!(close(b.repeat.unwrap(), 150.0) && close(b.overrun.unwrap(), 6.0), "{b:?}");
+    // Above the line uses MapOrientation too (8 | 2 = 10), and an unset overrun writes RustGIS's
+    // drawn default (size / 1.33 points) while an explicit 0 stays 0.
+    l.labels.default.line_offset = 3.0;
+    l.labels.default.size = 12.0;
+    l.labels.default.overrun = None;
+    let unset_overrun = write_style(&l).unwrap();
+    assert!(unset_overrun.text.contains("dist=\"3\" distUnits=\"Point\" placementFlags=\"10\""), "{}", unset_overrun.text);
+    let (back_unset, _) = round_trip(&l);
+    assert!(close(back_unset.labels.default.overrun.unwrap(), (12.0_f64 / 1.33) as f32), "{:?}", back_unset.labels.default.overrun);
+    l.labels.default.overrun = Some(0.0);
+    assert!(write_style(&l).unwrap().text.contains("overrunDistance=\"0\""));
     // On the line at 0 (QGIS's own default is above it).
     l.labels.default.line_offset = 0.0;
     assert!(write_style(&l).unwrap().text.contains("placementFlags=\"1\""));
@@ -1626,4 +1637,31 @@ fn label_settings_left_out_are_said() {
     assert!(has(LossCode::ApproximatedQgisExport, "label offsets of labels QGIS doesn't offset"), "{said:?}");
     assert!(written.text.contains("obstacle=\"1\" obstacleFactor=\"0.8\""), "{}", written.text);
     assert!(written.text.contains("isExpression=\"1\""), "{}", written.text);
+    // `other_positions` is also said on non-repeated line labels and inside-polygon labels, and
+    // left quiet when the renderer doesn't use it (a repeated line).
+    let mut line = layer(GeometryType::Polyline);
+    line.labels.enabled = true;
+    line.labels.default.field = "name".into();
+    line.labels.default.placement = crate::symbology::LabelPlacement::Curved;
+    line.labels.default.other_positions = true;
+    let line_written = write_style(&line).unwrap();
+    assert!(
+        codes(&line_written).iter().any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("other places tried along a line")),
+        "{:?}",
+        codes(&line_written)
+    );
+    line.labels.default.repeat = Some(100.0);
+    assert!(codes(&write_style(&line).unwrap()).is_empty());
+    let mut poly = layer(GeometryType::Polygon);
+    poly.labels.enabled = true;
+    poly.labels.default.field = "name".into();
+    poly.labels.default.other_positions = true;
+    let poly_written = write_style(&poly).unwrap();
+    assert!(
+        codes(&poly_written)
+            .iter()
+            .any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("other places tried inside a polygon")),
+        "{:?}",
+        codes(&poly_written)
+    );
 }

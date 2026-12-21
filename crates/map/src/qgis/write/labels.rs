@@ -17,29 +17,32 @@ use rustgis_data::GeometryType;
 use super::{Said, color, esc, num, say_control};
 use crate::Layer;
 use crate::layout::TextAlign;
-use crate::symbology::{DEFAULT_LABEL_CLEARANCE, LabelBackground, LabelClass, LabelPlacement, auto_halo};
+use crate::symbology::{DEFAULT_LABEL_CLEARANCE, LabelBackground, LabelClass, LabelPlacement, auto_halo, label_overrun};
+
+/// Pixels per typographic point at which RustGIS draws label sizes, halos and default overruns.
+const LABEL_PX_PER_PT: f64 = 1.33;
 
 /// How far RustGIS's halo reaches when its class sets no width (points): the 1.2 pixels a point
 /// it draws round each letter, as a width.
-const DRAWN_HALO: f64 = 1.2 / 1.33;
+const DRAWN_HALO: f64 = 1.2 / LABEL_PX_PER_PT;
 
 /// QGIS's own name for the system's sans-serif, the family its labels are in until set.
 const QGIS_SANS: &str = "Sans Serif";
 
 /// Whether `layer`'s labels are set up: a class with text to label with, on or off.
 pub(super) fn set_up(layer: &Layer) -> bool {
-    let l = &layer.labels;
-    std::iter::once(&l.default).chain(&l.classes).any(has_text)
+    layer.labels.in_order().any(has_text)
 }
 
 fn has_text(c: &LabelClass) -> bool {
     !c.field.trim().is_empty() || c.by.text.as_deref().is_some_and(|t| !t.trim().is_empty())
 }
 
-/// `layer`'s labels as QGIS's `<labeling>`, each line two spaces in, when they are set up.
-pub(super) fn labeling(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said) {
+/// `layer`'s labels as QGIS's `<labeling>`, each line two spaces in, when they are set up; false,
+/// stopped, once the text passes `most` bytes.
+pub(super) fn labeling(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, most: usize) -> bool {
     if !set_up(layer) {
-        return;
+        return true;
     }
     let l = &layer.labels;
     say_layer(layer, said);
@@ -49,13 +52,16 @@ pub(super) fn labeling(out: &mut String, layer: &Layer, g: GeometryType, said: &
         out.push_str("  <labeling type=\"simple\">\n");
         settings(out, "    ", layer, &l.default, g, said);
         out.push_str("  </labeling>\n");
-        return;
+        return out.len() <= most;
     }
     out.push_str("  <labeling type=\"rule-based\">\n");
     out.push_str("    <rules key=\"{00000000-0000-0000-0000-000000000000}\">\n");
     // Classes first and the Default class last, the order RustGIS places them in; one without
     // text labels nothing, in QGIS too.
-    for (i, c) in l.classes.iter().chain(std::iter::once(&l.default)).enumerate().filter(|(_, c)| has_text(c)) {
+    for (i, c) in l.in_order().enumerate().filter(|(_, c)| has_text(c)) {
+        if out.len() > most {
+            return false;
+        }
         say_control(&c.name, said);
         let filter = clause(c).map_or_else(String::new, |w| {
             if crate::qgis::to_sql(&w).as_deref() != Some(w.as_str()) {
@@ -80,6 +86,7 @@ pub(super) fn labeling(out: &mut String, layer: &Layer, g: GeometryType, said: &
     }
     out.push_str("    </rules>\n");
     out.push_str("  </labeling>\n");
+    out.len() <= most
 }
 
 /// What of the layer's labels as a whole a style doesn't hold, each said.
@@ -288,20 +295,24 @@ fn placement(out: &mut String, pad: &str, c: &LabelClass, g: GeometryType, said:
         said.approximated("label offsets of labels QGIS doesn't offset (round points, and along or on lines), left out");
     }
     let (x, y) = if offset { (x, y) } else { (0.0, 0.0) };
-    // Its distance from its line, along it: above it as the text reads when positive (QGIS's
-    // flags: 1 on the line, 2 above it, 4 below it, as the line runs), on it at 0.
+    // Its distance from its line, along it: above or below it as the text reads (QGIS's flags:
+    // 1 on the line, 2 above it, 4 below it, with 8 = MapOrientation so right-to-left lines keep
+    // the same side), on it at 0.
     // (RustGIS uses the distance, repeat and overrun only along a line: elsewhere they draw
     // nothing, and are written as none.)
     let d = if along { f64::from(c.line_offset) } else { 0.0 };
     let flags = if d > 0.0 {
-        2
+        8 | 2
     } else if d < 0.0 {
-        4
+        8 | 4
     } else {
         1
     };
     let repeat = c.repeat.filter(|_| along).map_or(0.0, f64::from);
-    let overrun = c.overrun.filter(|_| along).map_or(0.0, f64::from);
+    // Unset along a line, RustGIS lets a label run `c.size` pixels (`c.size / 1.33` points, about
+    // three quarters of its text size) past each end; QGIS's 0 means no overrun.
+    let overrun =
+        if along { f64::from(c.overrun.unwrap_or_else(|| label_overrun(f64::from(c.size) / LABEL_PX_PER_PT).unwrap_or(0.0))) } else { 0.0 };
     let _ = writeln!(
         out,
         "{pad}  <placement placement=\"{code}\" quadOffset=\"{q}\" offsetType=\"{}\" xOffset=\"{}\" yOffset=\"{}\" offsetUnits=\"Point\" dist=\"{}\" distUnits=\"Point\" placementFlags=\"{flags}\" repeatDistance=\"{}\" repeatDistanceUnits=\"Point\" overrunDistance=\"{}\" overrunDistanceUnit=\"Point\" priority=\"{}\" predefinedPositionOrder=\"T\" overlapHandling=\"PreventOverlap\"/>",
@@ -360,6 +371,17 @@ fn say_class(c: &LabelClass, g: GeometryType, said: &mut Said) {
     }
     if !c.fit.is_off() || !c.abbreviations.is_empty() || c.stretch.is_some() {
         none.push("names fitted to their lines (abbreviated, set or spread)");
+    }
+    if c.other_positions {
+        match g {
+            GeometryType::Polyline if c.placement.along_line() && c.repeat.is_none() => {
+                none.push("other places tried along a line");
+            }
+            GeometryType::Polygon if c.places_inside_polygons() => {
+                none.push("other places tried inside a polygon");
+            }
+            _ => {}
+        }
     }
     if !none.is_empty() {
         said.dropped(format!("its label settings QGIS has no setting for ({})", none.join(", ")));

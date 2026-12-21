@@ -108,7 +108,9 @@ pub fn write_style_within(layer: &Layer, most: usize) -> Result<Option<Written>,
     if !outer::renderers(&mut out, layer, g, &mut said, most) {
         return Ok(None);
     }
-    labels::labeling(&mut out, layer, g, &mut said);
+    if !labels::labeling(&mut out, layer, g, &mut said, most) {
+        return Ok(None);
+    }
     let _ = writeln!(out, "  <blendMode>{}</blendMode>", blend_mode(layer.blend));
     out.push_str("  <featureBlendMode>0</featureBlendMode>\n");
     // (A transparency that isn't a number, which no command sets, is written opaque, and said.)
