@@ -293,12 +293,14 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
                 if format == Format::Points && named.first() != Some(&Column::X) {
                     return Err(format!("line {n}: a QGIS points file's header starts with mapX"));
                 }
-                // The names this reader has no use for, but a `.points` file's own offsets, which it documents as ignored.
+                // The names this reader has no use for, but a `.points` file's own offsets (derived from its fit and rewritten on
+                // save, documented as ignored); a CSV's column of that name may hold data.
                 let unread: Vec<String> = cells
                     .iter()
                     .zip(&named)
                     .filter(|(c, k)| {
-                        **k == Column::Other && !c.trim().is_empty() && !matches!(c.to_ascii_lowercase().as_str(), "dx" | "dy" | "residual")
+                        let offsets = format == Format::Points && matches!(c.to_ascii_lowercase().as_str(), "dx" | "dy" | "residual");
+                        **k == Column::Other && !c.trim().is_empty() && !offsets
                     })
                     .map(|(c, _)| shown(c))
                     .collect();
@@ -1142,6 +1144,15 @@ mod tests {
         // A real header, and the file whose only row is the unreadable one.
         assert_eq!(read("sourceX,sourceY,mapX,mapY\n1,2,3,4\n", None).unwrap().points.len(), 1);
         assert!(read("x,2,3,4\n", None).unwrap_err().contains("no row could be read"));
+    }
+
+    #[test]
+    fn the_offset_columns_are_a_points_files_own_and_a_csvs_are_data() {
+        // QGIS's own offsets are derived and rewritten on save: nothing said. A CSV's `residual` column may hold data.
+        let l = read("mapX,mapY,sourceX,sourceY,enable,dX,dY,residual\n1,2,3,-4,1,0,0,0\n", None).unwrap();
+        assert!(l.notes.iter().all(|n| !n.text.contains("aren't read")), "{:?}", l.notes);
+        let l = read("sourceX,sourceY,mapX,mapY,residual\n1,2,3,4,0.5\n", None).unwrap();
+        assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.contains("residual") && n.text.contains("aren't read")), "{:?}", l.notes);
     }
 
     #[test]

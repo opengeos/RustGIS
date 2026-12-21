@@ -70,7 +70,7 @@ pub fn commands() -> Vec<C> {
             r#"{"text": the file's text (QGIS .points, an IIIF Georeference Annotation, or CSV/TXT; up to 8 MB and 1000 points), "format"?: "points"|"iiif"|"csv" (default: what the text looks like)}. Answers the file's format, count, target (the width and height in pixels of the image an IIIF annotation was made for, or null), points ([[column, row, x, y, on], …], as raster.gcpFit takes them), crs (the system of x and y when the file gives one; an IIIF annotation: EPSG:4326) and transformation (the transform the file names, as raster.gcpFit calls it, or null); rows it can't read are said, with their lines"#,
         ),
         C::new("raster.gcpWrite", "Write Control Points", "Imagery › Alignment", gcp_write).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{"points": [[column, row, x, y, on?], …] (as raster.gcpFit), "crs": the system of x and y (EPSG code, "EPSG:n" or WKT), "format": "points"|"iiif"|"csv", "transform"?: as raster.gcpFit (named in an IIIF annotation; a .points file gets the pixel residuals of its fit when it can be made), "target"?: {"id": the image's address, "width", "height"} (required for iiif: an annotation names the image it georeferences)}. Answers text (the file's text), format and count; what the format can't hold is said"#,
+            r#"{"points": [[column, row, x, y, on?], …] (as raster.gcpFit), "crs": the system of x and y (EPSG code, "EPSG:n" or WKT), "format": "points"|"iiif"|"csv", "transform"?: as raster.gcpFit, or "shift" (Shift and scale only, which makes no fit: a .points file then has 0 for its residuals, and says so); named in an IIIF annotation; a .points file gets the pixel residuals of its fit when it can be made, those of raster.gcpFit's default fit (similarity under 3 points switched on, else affine) when none is given, "target"?: {"id": the image's address, "width", "height"} (required for iiif: an annotation names the image it georeferences)}. Answers text (the file's text), format and count; what the format can't hold is said"#,
         ),
         C::new("raster.change", "Change Detection", "Imagery › Image Analysis", change).inputs(change_inputs).roles(&[]).effects(crate::policy::Effects::NONE)
             .raster("Change Detection", change_work)
@@ -1723,7 +1723,13 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
         }
     };
     let points: Vec<gcp_file::Point> = pts.iter().map(|g| gcp_file::Point { col: g.col, row: g.row, x: g.x, y: g.y, on: g.on }).collect();
-    let kind = transform.map(|t| Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))).transpose()?;
+    // "shift" is Shift and scale only, which makes no fit. With no `transform` the residuals are those of `raster.gcpFit`'s
+    // default fit (similarity under 3 points switched on, else affine), and no transformation is named.
+    let shift = transform == Some("shift");
+    let named =
+        if shift { None } else { transform.map(|t| Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))).transpose()? };
+    let default = if pts.iter().filter(|g| g.on).count() < 3 { Kind::Similarity } else { Kind::Affine };
+    let kind = if shift { None } else { Some(named.unwrap_or(default)) };
     // The residuals are the fit's, where one can be made: a file without them says 0, as QGIS does with no fit.
     // A spline's fit is cubic in the points it uses (Check Fit makes it on a thread of its own). This is one fit, on the
     // window's thread: past the size Check Fit bounds its spline work at, the file says 0 and the answer says so, rather
@@ -1762,7 +1768,7 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
             None => {
                 // Shift and scale only is no fit here: a file with offsets says 0, and that is said. (A spline too big
                 // to fit, or a format with no residuals, has said its own.)
-                if kind.is_none() && format == gcp_file::Format::Points {
+                if shift && format == gcp_file::Format::Points {
                     s.say(rustgis_data::loss::Note::loss(
                         LossCode::DroppedValue,
                         "the residuals are written as 0: Shift and scale only makes no fit",
@@ -1775,7 +1781,7 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
         points: &points,
         residuals: &residuals,
         crs,
-        transformation: kind.map(Kind::id),
+        transformation: named.map(Kind::id),
         target: target.as_ref().map(|(id, width, height)| gcp_file::Target { id, width: *width, height: *height }),
     };
     let (text, notes) = gcp_file::write(format, &out)?;

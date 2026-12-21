@@ -422,6 +422,9 @@ pub(super) fn save(app: &mut RustGisApp, format: &'static str) {
     let mut p = json!({"points": pts, "crs": crate::georefcrs::definition(georef_entry_crs(app)), "format": format});
     if let Some(t) = transform {
         p["transform"] = json!(t);
+    } else if choice == "shift" {
+        // Shift and scale only makes no fit: said, so the file's residuals aren't those of a default fit.
+        p["transform"] = json!("shift");
     }
     if format == "iiif" {
         // What an annotation can't be made without is said before a file is asked for.
@@ -1100,5 +1103,30 @@ mod tests {
         app.workflow.georef.clear();
         deliver(&mut app, "t.json", text.as_bytes()).unwrap();
         assert!(app.session.notices_since(mark).iter().all(|n| !n.text.contains("names the transformation")));
+    }
+
+    /// Shift and scale only makes no fit: the pane says so ("shift"), so the file's residuals are 0 and that is said, not
+    /// those of a default fit.
+    #[test]
+    fn a_save_with_shift_and_scale_only_says_it_makes_no_fit() {
+        let mut app = RustGisApp::with_sample();
+        deliver(&mut app, "seed.points", QGIS.as_bytes()).unwrap();
+        let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let seen = got.clone();
+        app.services.download = Some(Box::new(move |_, bytes| {
+            *seen.borrow_mut() = Some(String::from_utf8(bytes.to_vec()).unwrap());
+            Ok(())
+        }));
+        app.workflow.transform = "Shift and scale only".into();
+        let mark = app.session.notice_mark();
+        save(&mut app, "points");
+        let text = got.borrow_mut().take().expect("a download");
+        assert!(text.lines().skip(2).all(|l| l.ends_with(",0,0,0")), "{text}");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Shift and scale only makes no fit")));
+        // Automatic fits: a residual that isn't 0.
+        app.workflow.transform = "Affine".into();
+        save(&mut app, "points");
+        let text = got.borrow_mut().take().expect("a download");
+        assert!(text.lines().skip(2).any(|l| !l.ends_with(",0,0,0")), "{text}");
     }
 }
