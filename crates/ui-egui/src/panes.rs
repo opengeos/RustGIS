@@ -2880,12 +2880,13 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
         ui.close();
     }
     ui.separator();
-    // Not while the list is filtered: the layer would move among hidden ones.
-    if ui.add_enabled(reorder, egui::Button::new(tl!("Move Up"))).clicked() {
+    // Not while the list is filtered: the layer would move among hidden ones. Nor past an end.
+    let [up, down] = app.session.map().layer_moves(l.id);
+    if ui.add_enabled(reorder && up, egui::Button::new(tl!("Move Up"))).clicked() {
         let _ = app.run("layer.moveUp", json!({"layer": l.id}));
         ui.close();
     }
-    if ui.add_enabled(reorder, egui::Button::new(tl!("Move Down"))).clicked() {
+    if ui.add_enabled(reorder && down, egui::Button::new(tl!("Move Down"))).clicked() {
         let _ = app.run("layer.moveDown", json!({"layer": l.id}));
         ui.close();
     }
