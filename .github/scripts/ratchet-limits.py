@@ -5,7 +5,9 @@ committed limits that AGENTS.md says only come down: the xtask checks fail when 
 its limit, but nothing stopped a pull request from editing the limit up to make them pass. This
 check compares each limit with the one on the base commit (the pull request's base branch, or the
 merge queue entry's parent) and fails when one is higher or has been removed. A new line (a new
-memory scenario) is fine. Lowering a limit is what the files are for.
+memory scenario) is fine. Lowering a limit is what the files are for. A memory limit's name gives
+its unit (`load_mib`, `join_added_mib`), so a limit measured another way takes a new name, and the
+old one reads as removed.
 
 A limit may need to rise for a reason a maintainer accepts. A maintainer overrides the check for
 one change by commenting on the pull request, or reviewing it, with a line of its own that the
@@ -13,7 +15,7 @@ failure prints for that change, such as
 `<!-- ratchet-raise-approved: xtask/row-uses.txt count=790 -->`. The line names the file, the
 limit and the value it was approved at, so a later push that raises the limit further, or another
 limit, needs its own approval. A removed limit is approved the same
-way (`... memory-limits.txt save removed -->`), as is a deleted file. A maintainer here is the
+way (`... memory-limits.txt save_added_mib removed -->`), as is a deleted file. A maintainer here is the
 repository's owner, a member of its organization or a collaborator, as GitHub labels the message;
 the pull request's author may be that maintainer: the override is a deliberate, recorded decision.
 
