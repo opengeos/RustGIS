@@ -183,7 +183,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
         ));
     }
     if unmeasured > 0 {
-        let why = no_place.unwrap_or_else(|| "some of their places can't be given in longitude/latitude".to_string());
+        let why = no_place.unwrap_or_else(|| "some of their places can't be given in longitude/latitude, their rings enclose no single area, or their areas aren't finite".to_string());
         messages.push(format!("{TOOL}: the areas of {} couldn't be measured on the ground ({why}) and are empty", features(unmeasured)));
     }
     Ok(ToolResult { findings: None, output: Output::Table(out), messages, losses: Vec::new() })
@@ -266,13 +266,15 @@ fn compare(
             let added = outside(b, a);
             let removed = outside(a, b);
             no_difference = added.is_none() || removed.is_none();
+            // A non-empty result of an overlay that ran is a difference on its own.
+            let found = matches!(added, Some((false, _))) || matches!(removed, Some((false, _)));
             let (none_added, added) = added.unwrap_or((false, None));
             let (none_removed, removed) = removed.unwrap_or((false, None));
             // The same area either way, from rings written differently, isn't a difference; a
             // different count of parts or holes is. Without the overlay's answer only the counts
             // tell, and equal counts leave it unknown.
             let shaped = smh_side.parts != eo_side.parts || smh_side.holes != eo_side.holes;
-            let differ = if no_difference { shaped.then_some(true) } else { Some(!(none_added && none_removed) || shaped) };
+            let differ = if no_difference { (found || shaped).then_some(true) } else { Some(!(none_added && none_removed) || shaped) };
             (added, removed, differ)
         }
         (Some(a), Some(b)) => (None, None, Some(a != b)),
