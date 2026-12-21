@@ -204,6 +204,41 @@ fn exporting_features_refuses_to_replace_an_existing_geopackage() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `geoparquet` writes GeoParquet 2.0, which reads back as the layer, without the bbox column
+/// unless `covering` keeps it; both are refused for another format, and a version not written.
+#[test]
+fn a_layer_exports_as_geoparquet_2() {
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-geoparquet2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = world();
+    let count = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().dataset.features.len();
+    for (name, covering) in [("plain.parquet", None), ("covered.parquet", Some(true))] {
+        let path = dir.join(name);
+        let mut p = json!({"layer": "Cities", "path": path, "geoparquet": "2.0"});
+        if let Some(c) = covering {
+            p["covering"] = json!(c);
+        }
+        s.run("share.exportLayer", &p).unwrap();
+        let text = String::from_utf8_lossy(&std::fs::read(&path).unwrap()).into_owned();
+        assert!(text.contains(r#""version":"2.0.0""#), "{name}");
+        assert_eq!(text.contains(r#""covering""#), covering == Some(true), "{name}");
+        use rustgis_engine::data::source::FeatureSource;
+        let back = rustgis_engine::data::source::parquet::ParquetSource::open_path(&path, name).unwrap();
+        assert_eq!(back.info().count, Some(count as u64), "{name}");
+        assert!(back.info().notes.is_empty(), "{name}: {:?}", back.info().notes);
+    }
+    let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
+    let geojson = dir.join("cities.geojson");
+    assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));
+    assert!(refused(json!({"layer": "Cities", "path": geojson, "covering": false})).contains("for a GeoParquet"));
+    let parquet = dir.join("cities.parquet");
+    assert!(refused(json!({"layer": "Cities", "path": parquet, "geoparquet": "3.0"})).contains("unknown geoparquet '3.0'"));
+    assert!(refused(json!({"layer": "Cities", "path": parquet, "covering": "yes"})).contains("covering must be true or false"));
+    assert!(!parquet.exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A new GeoPackage whose asked-for table name is reserved says what the table is called
 /// instead; one written under the name asked for says nothing of it.
 #[test]

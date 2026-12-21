@@ -560,6 +560,9 @@ pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_
 /// Tools pane's file parameter, not onto the map.
 pub const TOOL_FILE_PICK: &str = "\u{1}toolfile:";
 
+/// The options of a GeoParquet export (`share.exportLayer`) that Export Features passes on.
+const PARQUET_KEYS: [&str; 2] = ["geoparquet", "covering"];
+
 /// The preference the default raster style (`raster.setDefaultStyle`) is kept under.
 const RASTER_DEFAULTS_PREF: &str = "raster_default_style";
 /// The preference holding the favourite arrangement of publication layouts (`layout.arrangement`).
@@ -8443,9 +8446,16 @@ impl RustGisApp {
                 // A Shapefile is downloaded as a zip containing all its component files.
                 let ext = p.get("format").and_then(Value::as_str).unwrap_or("geojson").to_ascii_lowercase();
                 rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
+                rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
                 let name = self.export_file_name(id, if ext == "shp" { "zip" } else { &ext }, table, annotation_export)?;
                 let (command, target) = if table { ("share.exportTable", "table") } else { ("share.exportLayer", "layer") };
-                return self.run_offering(command, &name, json!({target: id}), None);
+                let mut args = json!({target: id});
+                for key in PARQUET_KEYS {
+                    if let Some(v) = p.get(key).filter(|v| !v.is_null()) {
+                        args[key] = v.clone();
+                    }
+                }
+                return self.run_offering(command, &name, args, None);
             }
             "ui.exportRaster" if self.services.download.is_some() => {
                 // The web app: encode once and download. A tile layer is fetched on a thread of
@@ -8573,6 +8583,7 @@ impl RustGisApp {
                 // Into a GeoPackage that exists: picked to open, as it is kept, not replaced.
                 // Checked as the command checks them, before a file is asked for; then passed on.
                 let gpkg = rustgis_engine::cmd::share::gpkg_table(p, &ext)?;
+                rustgis_engine::cmd::share::parquet_layout(p, &ext)?;
                 let id = if table { self.export_table_target(p)? } else { self.export_target(p)? };
                 let name = self.export_file_name(id, &ext, table, annotation_export)?;
                 let opened = self.session.opened;
@@ -8599,7 +8610,12 @@ impl RustGisApp {
                     self.dialogs.export_request = Some(request);
                     (self.dialogs.opened, name, request)
                 });
-                let base = json!({"mode": p.get("mode").cloned(), "tableName": p.get("tableName").cloned()});
+                let base = json!({
+                    "mode": p.get("mode").cloned(),
+                    "tableName": p.get("tableName").cloned(),
+                    "geoparquet": p.get("geoparquet").cloned(),
+                    "covering": p.get("covering").cloned(),
+                });
                 if gpkg.mode != rustgis_engine::data::io::GpkgMode::NewFile {
                     let base = base.clone();
                     let owner = owner.clone();
@@ -8616,7 +8632,7 @@ impl RustGisApp {
                         }
                         let mut args = json!({"path": path});
                         args[target_key] = json!(id);
-                        for key in ["mode", "tableName"] {
+                        for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
                             if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                                 args[key] = v.clone();
                             }
@@ -8642,7 +8658,7 @@ impl RustGisApp {
                     let path = if typed { path } else { format!("{path}.{ext_for_path}") };
                     let mut args = json!({"path": path});
                     args[target_key] = json!(id);
-                    for key in ["mode", "tableName"] {
+                    for key in ["mode", "tableName"].into_iter().chain(PARQUET_KEYS) {
                         if let Some(v) = base.get(key).filter(|v| !v.is_null()) {
                             args[key] = v.clone();
                         }

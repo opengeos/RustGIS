@@ -237,7 +237,8 @@ fn a_streamed_export_writes_what_a_whole_export_writes() {
                 let streamed = write_chunks_in(src.as_ref(), &layer, &a, crs, 2048).unwrap();
                 let what = format!("{format} to .{ext} in {}", crs.label());
                 if matches!(ext, "shp" | "kml" | "kmz" | "gpx") {
-                    let (written, lonlat_extent) = crate::io::write_path_placed(&whole, &b, crs, &GpkgTable::default()).unwrap();
+                    let (written, lonlat_extent) =
+                        crate::io::write_path_placed(&whole, &b, crs, &GpkgTable::default(), Default::default()).unwrap();
                     let target = a.to_string_lossy();
                     let whole_target = b.to_string_lossy();
                     let mut format_notes =
@@ -326,7 +327,7 @@ fn projected_shapefile_export_reports_the_same_extent_and_losses_in_chunks() {
     let streamed = write_chunks_in(&src, &ds, &path, crs, 1).unwrap();
     let parts = ["shp", "shx", "dbf", "prj", "cpg"];
     let bytes = parts.map(|ext| std::fs::read(path.with_extension(ext)).unwrap());
-    let (whole, extent) = crate::io::write_path_placed(&ds, &path, crs, &GpkgTable::default()).unwrap();
+    let (whole, extent) = crate::io::write_path_placed(&ds, &path, crs, &GpkgTable::default(), Default::default()).unwrap();
     assert_eq!(extent.max_y, 100.0);
     assert_eq!(whole.left_out, 1);
     assert_eq!(bytes, parts.map(|ext| std::fs::read(path.with_extension(ext)).unwrap()));
@@ -996,16 +997,16 @@ fn write_dataset_filtered_matches_whole_filter_and_gpkg_losses() {
     let query = Some("@row_number >= 2");
     let csv_stream = dir.join("stream.csv");
     let csv_whole = dir.join("whole.csv");
-    let (exported, _) = write_dataset_filtered(&ds, &csv_stream, Crs::LonLat, &GpkgTable::default(), query).unwrap();
+    let (exported, _) = write_dataset_filtered(&ds, &csv_stream, Crs::LonLat, &GpkgTable::default(), Default::default(), query).unwrap();
     let mut whole = std::borrow::Cow::Borrowed(&ds);
     let report = filter_dataset(&mut whole, query).unwrap();
-    crate::io::write_path_placed(&whole, &csv_whole, Crs::LonLat, &GpkgTable::default()).unwrap();
+    crate::io::write_path_placed(&whole, &csv_whole, Crs::LonLat, &GpkgTable::default(), Default::default()).unwrap();
     assert_eq!(exported.query, report);
     assert_eq!(exported.written, 4);
     assert_eq!(std::fs::read_to_string(&csv_stream).unwrap(), std::fs::read_to_string(&csv_whole).unwrap());
 
     let gpkg_path = dir.join("stream.gpkg");
-    let (gpkg_exp, _) = write_dataset_filtered(&ds, &gpkg_path, Crs::LonLat, &GpkgTable::default(), query).unwrap();
+    let (gpkg_exp, _) = write_dataset_filtered(&ds, &gpkg_path, Crs::LonLat, &GpkgTable::default(), Default::default(), query).unwrap();
     assert_eq!(gpkg_exp.written, 4);
     assert_eq!(gpkg_exp.text_in_dates, vec![0, 1, 0]);
     assert_eq!(gpkg_exp.unheld_yes_no, vec![0, 0, 1]);
