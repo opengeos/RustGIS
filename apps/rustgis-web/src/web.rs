@@ -569,11 +569,7 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: b
         notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
     }
     // Requests with IDs expect an empty answer when cancelled or when their file cannot be read.
-    if read.is_empty()
-        && (mark.starts_with(rustgis_ui_egui::DXF_PICK)
-            || mark.starts_with(rustgis_ui_egui::MARKER_PICK)
-            || mark.starts_with(rustgis_ui_egui::DELIMITED_REQUEST_PICK))
-    {
+    if read.is_empty() && crate::picker::answers_empty(mark) {
         inbox.lock().unwrap_or_else(|e| e.into_inner()).push((mark.to_string(), Vec::new()));
     }
     let (read, problems) = rustgis_ui_egui::rustgis_engine::data::io::gather_shapefiles(read);
