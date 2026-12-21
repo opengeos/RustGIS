@@ -5,7 +5,7 @@ use super::{
 use crate::RustGisApp;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, vec2};
 use rustgis_engine::map::Rgba;
-use rustgis_engine::map::layout::{Background, ElementKind, FrameShape, INK, Layout};
+use rustgis_engine::map::layout::{Background, ElementKind, FrameShape, INK, Layout, PictureClip};
 use serde_json::json;
 use std::{cell::Cell, rc::Rc};
 
@@ -146,6 +146,61 @@ fn ink_reads_each_shape_as_drawn() {
     };
     assert_eq!(inked(PAGE, None, turned(90.0), nothing), PAGE, "turned over the centre");
     assert_eq!(inked(PAGE, None, turned(0.0), nothing), INK);
+}
+
+/// A picture cut to a shape (#5200) hides what lies under it only inside its shape, with its image
+/// or its placeholder: the element's centre (30, 30) near the corner of the box is outside it.
+#[test]
+fn ink_reads_a_cut_picture_by_its_shape() {
+    let picture = |rect, clip: PictureClip, image: &'static str| {
+        move |l: &mut Layout| {
+            let mut kind = ElementKind::picture(image.into(), None);
+            if let ElementKind::Picture { clip: c, radius, .. } = &mut kind {
+                (*c, *radius) = (clip, 20.0);
+            }
+            l.add("Picture", rect, kind);
+        }
+    };
+    let wide = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAIAAAB2XpiaAAAAC0lEQVR4nGP4jwQATb8L9davaZUAAAAASUVORK5CYII=";
+    let corner = (28.0, 28.0, 60.0, 60.0);
+    let over_dark = |rect, clip, image| {
+        let under = move |l: &mut Layout| {
+            covering(DARK)(l);
+            picture(rect, clip, image)(l);
+        };
+        inked(PAGE, None, under, nothing)
+    };
+    assert_eq!(over_dark(corner, PictureClip::Rectangle, ""), INK, "hidden by the uncut placeholder");
+    for clip in [PictureClip::Circle, PictureClip::Ellipse, PictureClip::Rounded] {
+        for image in ["", wide] {
+            assert_eq!(over_dark(corner, clip, image), PAGE, "outside the {clip:?} {image:?}");
+        }
+        // The 4 × 1 image, fitted, would leave (30, 30) bare in a 100 mm box; cut, it covers it.
+        assert_eq!(over_dark((0.0, 0.0, 100.0, 100.0), clip, wide), INK, "inside the {clip:?}");
+    }
+    assert_eq!(over_dark((0.0, 0.0, 100.0, 100.0), PictureClip::Rectangle, wide), PAGE, "beside the fitted image");
+}
+
+/// A cut picture's background (#5200) is read along its shape, grown by its padding: a dark one
+/// 3 mm round a picture at (32, 32) has the element's centre (30, 30) in its box, not its shape.
+#[test]
+fn ink_reads_a_cut_pictures_background_by_its_shape() {
+    let picture = |clip: PictureClip, background: Option<Background>| {
+        move |l: &mut Layout| {
+            let mut kind = ElementKind::picture(String::new(), None);
+            if let ElementKind::Picture { clip: c, radius, .. } = &mut kind {
+                (*c, *radius) = (clip, 20.0);
+            }
+            let id = l.add("Picture", (32.0, 32.0, 40.0, 40.0), kind);
+            l.element_mut(id).unwrap().background = background;
+        }
+    };
+    let ring = Some(Background { padding: 3.0, ..Background::filled(DARK) });
+    let on = |clip| inked(PAGE, None, picture(clip, ring), nothing);
+    assert_eq!(on(PictureClip::Rectangle), PAGE, "on the uncut picture's background");
+    for clip in [PictureClip::Circle, PictureClip::Ellipse, PictureClip::Rounded] {
+        assert_eq!(on(clip), INK, "outside the {clip:?}'s background");
+    }
 }
 
 /// A map or a picture under an element has no one fill to read, and hides whatever lies under it

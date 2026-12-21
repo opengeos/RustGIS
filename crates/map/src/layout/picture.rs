@@ -121,6 +121,28 @@ impl PictureClip {
             PictureClip::Rounded => "Rounded rectangle",
         }
     }
+
+    /// Whether this shape, in the box (`x`, `y`, `w`, `h`) with corners of `radius` when rounded
+    /// (at most half the shorter side), holds the point (`px`, `py`), as the page cuts a picture
+    /// to it: the largest circle centred in the box, the ellipse filling it, the rounded box, or
+    /// the whole box for a rectangle. All in one unit, such as millimetres.
+    pub fn holds(self, (x, y, w, h): (f64, f64, f64, f64), radius: f64, (px, py): (f64, f64)) -> bool {
+        let (dx, dy) = (px - x - w / 2.0, py - y - h / 2.0);
+        let in_box = dx.abs() <= w / 2.0 && dy.abs() <= h / 2.0;
+        match self {
+            PictureClip::Rectangle => in_box,
+            PictureClip::Circle => dx.hypot(dy) <= w.min(h) / 2.0,
+            PictureClip::Ellipse => (dx / w).hypot(dy / h) <= 0.5,
+            PictureClip::Rounded => {
+                // Square corners at 0, less or NaN.
+                let r = if radius > 0.0 { radius.min(w.min(h) / 2.0) } else { 0.0 };
+                // How far past the nearest corner's rounding centre, along each axis (0 in the
+                // box's middle part).
+                let (cx, cy) = ((dx.abs() - (w / 2.0 - r)).max(0.0), (dy.abs() - (h / 2.0 - r)).max(0.0));
+                in_box && cx.hypot(cy) <= r
+            }
+        }
+    }
 }
 
 impl ElementKind {
@@ -372,5 +394,24 @@ mod tests {
         let junk: ElementKind = serde_json::from_str(r#"{"Picture":{"image":"","source":7}}"#).unwrap();
         assert_eq!(serde_json::to_string(&junk).unwrap(), r#"{"Picture":{"image":""}}"#);
         assert_eq!(junk.picture_source(), None);
+    }
+
+    /// Each shape holds the points the page cuts a picture to, in a 40 × 20 box at (10, 10): the
+    /// box's corner only for a rectangle, the circle's 10 mm round the middle, the ellipse's ends,
+    /// and a rounded box's corner past its rounding left out; NaN corners are square.
+    #[test]
+    fn a_pictures_shape_holds_what_it_cuts_to() {
+        let b = (10.0, 10.0, 40.0, 20.0);
+        let corner = (10.5, 10.5);
+        assert!(PictureClip::Rectangle.holds(b, 0.0, corner));
+        for clip in [PictureClip::Circle, PictureClip::Ellipse, PictureClip::Rounded] {
+            assert!(!clip.holds(b, 4.0, corner), "{clip:?}");
+            assert!(clip.holds(b, 4.0, (30.0, 20.0)), "{clip:?}");
+        }
+        assert!(!PictureClip::Circle.holds(b, 0.0, (12.0, 20.0)));
+        assert!(PictureClip::Ellipse.holds(b, 0.0, (10.5, 20.0)));
+        assert!(PictureClip::Rounded.holds(b, 4.0, (12.0, 12.0)));
+        assert!(PictureClip::Rounded.holds(b, f64::NAN, corner));
+        assert!(!PictureClip::Rectangle.holds(b, 0.0, (9.0, 20.0)));
     }
 }

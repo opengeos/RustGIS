@@ -175,8 +175,18 @@ fn a_clip_is_undone_saved_and_reopened() {
     let reopened = crate::Project::from_json(&saved.to_string()).unwrap();
     let l = reopened.layouts.iter().find(|l| l.name == "L").unwrap();
     assert_eq!(l.element(id.as_u64().unwrap() as u32).unwrap().kind.picture_clip(), Some((PictureClip::Rounded, 4.0)));
-    // A picture without a clip requires nothing new.
+    let requires = |s: &Session| {
+        let saved = serde_json::to_value(&s.project).unwrap();
+        saved.get("requires").and_then(Value::as_array).is_some_and(|r| r.contains(&json!("layout-picture-clip")))
+    };
+    // A rectangle that keeps its rounded clip's radius still requires it: an older reader would
+    // save it again without the radius.
     s.run("layout.update", &json!({"layout": "L", "element": id, "clip": "rectangle"})).unwrap();
-    let saved = serde_json::to_value(&s.project).unwrap();
-    assert!(!saved.get("requires").and_then(Value::as_array).is_some_and(|r| r.contains(&json!("layout-picture-clip"))), "{saved}");
+    assert_eq!(clip_of(&s, &id), (PictureClip::Rectangle, 4.0));
+    assert!(requires(&s));
+    // A picture without a clip or a radius requires nothing new.
+    s.run("layout.update", &json!({"layout": "L", "element": id, "clip": "rounded", "radius": 0})).unwrap();
+    s.run("layout.update", &json!({"layout": "L", "element": id, "clip": "rectangle"})).unwrap();
+    assert_eq!(clip_of(&s, &id), (PictureClip::Rectangle, 0.0));
+    assert!(!requires(&s));
 }

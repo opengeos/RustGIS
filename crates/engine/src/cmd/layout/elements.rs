@@ -1395,8 +1395,8 @@ pub(in crate::cmd::layout) fn element_dash(p: &Value) -> Result<Option<Option<Da
     }
 }
 
-/// Rounded corners are a rectangle's: refused elsewhere, as a family is, so a script doesn't take
-/// them as applied.
+/// Rounded corners are a rectangle's, and a picture's cut to a rounded rectangle (#5200): refused
+/// elsewhere, as a family is, so a script doesn't take them as applied.
 pub(in crate::cmd::layout) const ONLY_RECTANGLE_RADIUS: &str = "only a rectangle or a picture rounds its corners";
 
 /// Colours are refused for the elements that don't draw them, as a family is, so a script doesn't

@@ -413,7 +413,7 @@ pub fn commands() -> Vec<C> {
                 r##""fill"?, "##,
                 r##""outline"? (northArrow, rectangle, ellipse, and a scaleBar's fill; a text's as in layout.addElement, an outline's keys not given keeping theirs and null taking it away, "fill": null making it solid, a hatch's keys not given keeping a hatched text's own; refused for other elements; for a rectangle or ellipse, color sets it when outline is not given; a scaleBar's fill is the alternating bar's light divisions), "##,
                 r##""radius"?: mm (rectangle: rounded corners; picture: its rounded clip's corners, refused with another clip), "##,
-                r##""clip"?: "rectangle"|"circle"|"ellipse"|"rounded" (picture: as in layout.addElement; its radius is kept when the clip changes, and rounded starts at 3 mm without one; null leaves it as it is; refused for other elements), "##,
+                r##""clip"?: "rectangle"|"circle"|"ellipse"|"rounded" (picture: as in layout.addElement; its radius is kept when the clip changes, and rounded starts at 3 mm without one: a picture whose radius is 0 starts again at 3 mm when it is cut to rounded after another shape, so give "radius": 0 with it to keep square corners; null leaves it as it is; refused for other elements), "##,
                 r##""width"?: points (1/96 inch; rectangle, ellipse, line), "##,
                 r##""dash"?: [points (1/96 inch), …]|[]|null (line, rectangle, ellipse, as in layout.addElement; [] or null makes it solid; refused, null too, for other elements), "##,
                 r##""dir"?, "##,
