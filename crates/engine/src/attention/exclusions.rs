@@ -188,7 +188,10 @@ pub struct ExclusionGroup<'a> {
     pub kind: Kind,
     pub scope: Scope,
     pub reason: &'a str,
-    /// Features it excludes (1 for the whole layer).
+    /// The features it excludes that the layer's latest check flagged, or, when the layer wasn't
+    /// checked since the project opened (`flagged` is `None`), the shapes it excludes: features
+    /// with the same shape share one, and which features have them isn't known until a check.
+    /// 1 for the whole layer.
     pub count: usize,
     /// How many features the layer's latest check flagged that it covers; `None` when the layer
     /// wasn't checked since the project opened.
@@ -252,7 +255,10 @@ pub fn groups<'a>(s: &'a Session) -> Vec<ExclusionGroup<'a>> {
                     kind: group.kind,
                     scope: group.scope,
                     reason: group.reason,
-                    count: group.count,
+                    count: match group.scope {
+                        Scope::Feature => flagged.unwrap_or(group.count),
+                        Scope::Layer => group.count,
+                    },
                     flagged,
                     map_name_taken: name_taken(&s.project, i, map),
                 });
@@ -581,6 +587,46 @@ mod tests {
         check(&mut s);
         let row = &rows(&mut s)[0];
         assert_eq!((row["count"].clone(), row["excluded"].clone()), (json!(2), json!(1)));
+    }
+
+    /// Two flagged features with the same shape share one fingerprint: a group counts both, as the
+    /// row's `excluded` does, and counts the one shape once the project is reopened unchecked.
+    #[test]
+    fn a_group_counts_features_and_shapes_when_not_checked() {
+        let mut s = Session::new(Project::default());
+        let mut ds = Dataset::new("Parcels", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+        for (i, at) in [0.0, 0.0, 4.0].into_iter().enumerate() {
+            ds.push(Some(bowtie(at)), vec![V::Int(i as i64)]);
+        }
+        crate::cmd::layer::add_dataset(&mut s, ds);
+        check(&mut s);
+        let all = fingerprints(&mut s, false);
+        assert_eq!(all[0], all[1], "the same shape");
+        exclude(&mut s, &all[..1], "surveyed");
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["count"].clone(), row["excluded"].clone()), (json!(1), json!(2)));
+        let group = &s.run("attention.exclusions", &Value::Null).unwrap()[0];
+        assert_eq!((group["count"].clone(), group["flagged"].clone()), (json!(2), json!(2)), "features, as the row");
+        let layer = s.map().layer_by_name("Parcels").unwrap();
+        let counted = crate::attention::geometry::excluded_features(&s.geometry_checks, layer, s.opened);
+        assert_eq!(counted, crate::attention::geometry::ExcludedFeatures::Features(2));
+        // Reopened, not checked: one shape, said as one.
+        let text = serde_json::to_string(&s.project).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run("project.openText", &json!({"text": text})).unwrap();
+        let group = &s.run("attention.exclusions", &Value::Null).unwrap()[0];
+        assert_eq!((group["count"].clone(), group["flagged"].clone()), (json!(1), Value::Null), "shapes");
+        let row = &rows(&mut s)[0];
+        assert_eq!((row["status"].clone(), row["excluded"].clone()), (json!("not-checked"), json!(1)));
+        assert!(row["cause"].as_str().unwrap().contains("1 shape is excluded"), "{}", row["cause"]);
+        let layer = s.map().layer_by_name("Parcels").unwrap();
+        let counted = crate::attention::geometry::excluded_features(&s.geometry_checks, layer, s.opened);
+        assert_eq!(counted, crate::attention::geometry::ExcludedFeatures::Shapes(1));
+        // Distinct shapes count the same either way.
+        let mut s = checked(3);
+        let all = fingerprints(&mut s, false);
+        exclude(&mut s, &all, "surveyed");
+        assert_eq!(s.run("attention.exclusions", &Value::Null).unwrap()[0]["count"], 3);
     }
 
     /// What a newer RustGIS saved is kept as it was, never applied, and said once on opening.
