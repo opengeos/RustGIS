@@ -918,3 +918,33 @@ fn a_polygon_frames_sharp_border_corner_casts_its_shadow() {
         .map_or(0, |p| p.alpha());
     assert!(alpha > 200, "the shadow at {cx}, {cy} of a {} × {} picture: {alpha}", pixmap.width(), pixmap.height());
 }
+
+/// Above 300 dpi (recorded output, where `sk < k`), a map frame's shadow rounds its origin on the
+/// page's `k` pixel grid before scaling to `sk`, matching `draw_page`: two frames whose `x` both
+/// round to the same 600-dpi page pixel cast identical zero-offset shadows (#3458).
+#[test]
+fn a_frames_shadow_origin_rounds_on_the_page_grid_above_300_dpi() {
+    let k = 600.0 / 25.4;
+    let sk = SHADOW_RECORDED_K;
+    let page = tiny_skia::IntRect::from_xywh(0, 0, (100.0 * k) as u32, (100.0 * k) as u32).unwrap();
+    let maps = [area_map(vec![vec![square((0.0, 0.0), 1.0)]])];
+    let cast_at = |x_px: f64| {
+        let mut l = frame_layout(Coord::new(0.0, 0.0), FrameShape::Rectangle, NO_BORDER, 40.0);
+        let frame = l.first_frame().unwrap();
+        let e = l.element_mut(frame).unwrap();
+        e.x = x_px / k;
+        e.y = 100.0 / k;
+        e.w = 40.0;
+        e.shadow = Some(rustgis_map::layout::Shadow { dx: 0.0, dy: 0.0, blur: 0.0, color: Rgba::rgb(0, 0, 0), opacity: 1.0 });
+        let crate::shadow::Cast::Shadow { pixmap, x, y } = element_shadow((&l, &maps), l.element(frame).unwrap(), sk, (page, k)) else {
+            panic!("no shadow")
+        };
+        (x, y, pixmap)
+    };
+    // Both 100.8 and 101.2 round to page pixel 101 at 600 dpi (50.5 at 300 dpi). Rounding on `sk`
+    // would send 50.4 to 50 and 50.6 to 51, two page pixels apart.
+    let (x1, y1, p1) = cast_at(100.8);
+    let (x2, y2, p2) = cast_at(101.2);
+    assert_eq!((x1, y1), (x2, y2));
+    assert_eq!(p1.data(), p2.data());
+}

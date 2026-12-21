@@ -57,7 +57,8 @@ fn a_picture_casts_its_shadow_where_it_is_opaque() {
         assert_eq!(grey(&cast, at), 255, "{at:?}");
     }
     // A picture not read draws its placeholder and casts nothing.
-    let unread = || ElementKind::Picture { image: String::new(), source: Some("gone.png".into()), clip: PictureClip::Rectangle, radius: 0.0 };
+    let unread =
+        || ElementKind::Picture { image: String::new(), source: Some("gone.png".into()), clip: PictureClip::Rectangle, radius: 0.0 };
     assert!(png(&page_with(unread(), None, true)).data() == png(&page_with(unread(), None, false)).data());
 }
 
@@ -96,4 +97,36 @@ fn a_text_or_pictures_shadow_is_an_image_under_it_in_an_svg() {
     let picture = || ElementKind::Picture { image: half_clear(), source: None, clip: PictureClip::Rectangle, radius: 0.0 };
     let images = |shadow| group(&svg(&page_with(picture(), None, shadow))).matches("<image").count();
     assert_eq!((images(false), images(true)), (1, 2));
+}
+
+/// A picture cut to a circle (#5200) casts a round shadow, leaving the corners of its box clear on
+/// the page, including when turned (#3458).
+#[test]
+fn a_cut_picture_casts_its_shadow_along_its_shape() {
+    let mut pm = Pixmap::new(20, 20).unwrap();
+    pm.fill(tiny_skia::Color::BLACK);
+    let solid = base64::engine::general_purpose::STANDARD.encode(pm.encode_png().unwrap());
+    let mut l = Layout::new("L", 100.0, 100.0);
+    let id = l.add(
+        "Photo",
+        (10.0, 10.0, 40.0, 40.0),
+        ElementKind::Picture { image: solid, source: None, clip: PictureClip::Circle, radius: 0.0 },
+    );
+    l.element_mut(id).unwrap().shadow = Some(SHADOW);
+    let cast = png(&l);
+    // The circle is 40 mm across about (30, 30); its shadow is about (33, 33), radius 20.
+    for at in [(51.5, 33.0), (33.0, 51.5)] {
+        let g = grey(&cast, at);
+        assert!((100..200).contains(&g), "{at:?}: {g}");
+    }
+    // The bottom-right corner of its box's shadow at (51.5, 51.5) is ~26.2 mm from (33, 33) > 20.
+    assert_eq!(grey(&cast, (51.5, 51.5)), 255);
+    // Turned 45 degrees, the circle stays round and still casts the same round shadow.
+    l.element_mut(id).unwrap().set_rotation(45.0);
+    let turned = png(&l);
+    for at in [(51.5, 33.0), (33.0, 51.5)] {
+        let g = grey(&turned, at);
+        assert!((100..200).contains(&g), "turned {at:?}: {g}");
+    }
+    assert_eq!(grey(&turned, (51.5, 51.5)), 255);
 }
