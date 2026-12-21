@@ -2176,7 +2176,8 @@ fn a_saved_conversion_that_fails_to_open_in_place_says_so_once() {
         assert!(saved_conversion_notices(&cli, mark).is_empty(), "{:?}", cli.notices_since(mark));
         let said = cli.notices_since(mark).iter().filter(|n| n.text.contains("Survey")).count();
         assert_eq!(said, 1, "{:?}", cli.notices_since(mark));
-        cli.run("map.zoomToLayer", &json!({"layer": "Survey"})).ok();
+        // The next pass has nothing more to say of it.
+        cli.notice_landed_rasters();
         assert_eq!(cli.notices_since(mark).iter().filter(|n| n.text.contains("Survey:")).count(), 1, "{:?}", cli.notices_since(mark));
     }
 }

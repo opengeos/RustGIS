@@ -1231,7 +1231,8 @@ pub struct Session {
     /// (`map.addTiles` with `"view": true`), or a PMTiles/MBTiles archive whose bounds it goes to, and the
     /// camera and owning map instance then: moved or switched since, the map stays.
     pub style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
-    /// Whether commands wait for in-place raster overviews and assigned point cloud opens.
+    /// Whether commands wait for in-place raster overviews, assigned point cloud opens and, as a
+    /// project or layer file opens, its saved conversions.
     /// The command line, Python and tests wait, with bounded waits on native targets.
     /// Desktop and browser sessions take the results as the map draws. Failed raster reads
     /// can retry through [`Session::read_in_place_again`].

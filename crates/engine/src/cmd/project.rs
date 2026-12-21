@@ -245,6 +245,39 @@ impl ConversionLoss {
     }
 }
 
+/// Waits for the saved conversions still opening off the frame (a date scan), where the session
+/// waits in place ([`Session::in_place_wait`]), all of them sharing one deadline, then says what
+/// they and the others opened lost ([`say_conversion_fallbacks`]): each one's note once it has
+/// opened, or its failure (#5113). For what opens a project's or a layer file's layers; the pass
+/// after every command waits for nothing.
+pub(crate) fn settle_saved_conversions(s: &mut Session) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.in_place_wait {
+        let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+        let mut failed: Option<(usize, String, String)> = None;
+        for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+            // A failure is said here for a layer of an address; one of a local file's is said with
+            // the other linked files' as the command ends (`Session::notice_landed_pixels`).
+            if let Some(source) = l.source.as_mut().filter(|source| source.saved_conversion_opening())
+                && source.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now())).is_err()
+                && source.linked_file().is_none()
+                && let Some(error) = source.error_unsaid()
+            {
+                match &mut failed {
+                    Some((count, _, _)) => *count += 1,
+                    None => failed = Some((1, l.name.clone(), error)),
+                }
+            }
+        }
+        match failed {
+            Some((1, name, error)) => s.warn(format!("{name}: {error}")),
+            Some((count, name, error)) => s.warn(format!("{count} layers' saved conversions couldn't be opened; first: {name}: {error}")),
+            None => {}
+        }
+    }
+    say_conversion_fallbacks(s);
+}
+
 /// Says fresh opening losses once per kind, adding up their counts only when all are known, and
 /// saved-conversion fallbacks once with the layer count and first failure. Notes are grouped by
 /// what they count ([`rustgis_data::loss::Tally`]) and their code, never by their words; notes
@@ -253,27 +286,8 @@ impl ConversionLoss {
 pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
     let mut fallback: Option<(usize, String, String)> = None;
     let mut said = Vec::new();
-    #[cfg(not(target_arch = "wasm32"))]
-    let in_place_wait = s.in_place_wait;
-    #[cfg(not(target_arch = "wasm32"))]
-    let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
-    #[cfg(not(target_arch = "wasm32"))]
-    let mut failed = Vec::new();
     for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
         let Some(source) = l.source.as_mut() else { continue };
-        // A saved conversion still opening (a date scan) is waited for where the session waits in
-        // place, all of them sharing one deadline, so its note is said once it has opened, or goes
-        // with its failure (#5113). A failure is said here for a layer of an address; one of a
-        // local file's is said with the other linked files' (`Session::notice_landed_pixels`).
-        #[cfg(not(target_arch = "wasm32"))]
-        if in_place_wait
-            && source.saved_conversion_opening()
-            && source.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now())).is_err()
-            && source.linked_file().is_none()
-            && let Some(error) = source.error_unsaid()
-        {
-            failed.push(format!("{}: {error}", l.name));
-        }
         if let Some(note) = source.take_conversion_fallback() {
             match &mut fallback {
                 Some((count, _, _)) => *count += 1,
@@ -284,10 +298,6 @@ pub(crate) fn say_conversion_fallbacks(s: &mut Session) {
         if !notes.is_empty() {
             said.push((l.name.clone(), notes));
         }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    for error in failed {
-        s.warn(error);
     }
     if let Some((count, name, note)) = fallback {
         let text = if count == 1 {
@@ -731,7 +741,7 @@ fn say_opened_raster_losses(s: &mut Session) {
 }
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
-    say_conversion_fallbacks(s);
+    settle_saved_conversions(s);
     clamp_opened_terrain_exaggeration(s, 0..s.project.maps.len());
     drop_invalid_terrain_blocks(s);
     if report_views {
