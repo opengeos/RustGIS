@@ -4270,8 +4270,8 @@ pub(crate) fn layout_file_within(layout: &rustgis_map::layout::Layout, maps: &[M
 /// rasters only, and draws an empty placeholder.
 const COLORBAR_CLASSES: &str = "layout-colorbar-classes";
 
-/// Whether a colorbar of `layouts` names a vector layer of its frame's map, among `maps`
-/// ([`COLORBAR_CLASSES`]). A saved command naming one needs no capability: an older reader
+/// Whether a colorbar of `layouts` names a vector layer of its frame's map, among `maps`, that it
+/// can show ([`COLORBAR_CLASSES`]): one it can't is drawn as a placeholder by any reader. A saved command naming one needs no capability: an older reader
 /// refuses it, saying it has no raster layer of that name.
 fn colorbars_of_classes(layouts: &[rustgis_map::layout::Layout], maps: &[Map]) -> bool {
     use rustgis_map::layout::ElementKind;
@@ -4279,7 +4279,10 @@ fn colorbars_of_classes(layouts: &[rustgis_map::layout::Layout], maps: &[Map]) -
         l.elements.iter().any(|e| {
             let ElementKind::Colorbar { frame, layer: Some(name), .. } = &e.kind else { return false };
             let Some(ElementKind::MapFrame { map, .. }) = l.element(*frame).map(|f| &f.kind) else { return false };
-            maps.iter().find(|m| m.name.eq_ignore_ascii_case(map)).and_then(|m| m.layer_by_name(name)).is_some_and(|l| !l.is_raster())
+            maps.iter()
+                .find(|m| m.name.eq_ignore_ascii_case(map))
+                .and_then(|m| m.layer_by_name(name))
+                .is_some_and(|l| !l.is_raster() && rustgis_map::layout::colorbar_shows(l))
         })
     })
 }
@@ -6574,11 +6577,19 @@ mod tests {
         for name in ONLY_FOR_COMMANDS {
             assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");
         }
+        // A capability read from the frames' maps as well as the layout, which a layout imported
+        // on its own doesn't bring: `layout_colorbar` (engine tests) checks the project and the
+        // layout file ask for it.
+        const NEEDS_THE_MAPS: [&str; 1] = ["layout-colorbar-classes"];
+        let exempt = |c: &&str| ONLY_FOR_COMMANDS.contains(c) || NEEDS_THE_MAPS.contains(c);
+        for name in NEEDS_THE_MAPS {
+            assert!(crate::project::CAPABILITIES.contains(&name), "{name} is exempt but is not a capability");
+        }
         assert!(crate::project::CAPABILITIES.iter().any(|c| c.starts_with("layout-")), "no layout capability is read");
         let wrong: Vec<_> = crate::project::CAPABILITIES
             .iter()
             .filter(|c| c.starts_with("layout-"))
-            .filter(|c| imported.contains(*c) == ONLY_FOR_COMMANDS.contains(c))
+            .filter(|c| imported.contains(*c) == exempt(c))
             .collect();
         assert!(wrong.is_empty(), "no layout fixture asks for these, or an exempt one is asked for: {wrong:?}");
         // A layout named, or read from a file with its own header (#2277), needs nothing.

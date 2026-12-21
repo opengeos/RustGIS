@@ -245,29 +245,47 @@ fn class_colour(l: &Layer, i: usize) -> Rgba {
     let stroke_stack = || drawn_order(own_or(strokes, &l.line_strokes), l.stroke_levels, |s| s.level);
     match l.geometry_type() {
         rustgis_data::GeometryType::Polyline => {
-            // As the map draws a line's strokes: an arrow or markers whatever their width, a
-            // stroke only with a width and a colour that shows.
+            // As the map draws a line's strokes: an arrow or markers whatever their width, in
+            // their colour or only their outline; a stroke only with a width and a colour that
+            // shows. Marks shown only by their outline show its colour.
+            let outline = |s: &LineStroke| {
+                let (_, w) = s.resolve(&symbol);
+                s.markers.and_then(|m| m.outline).or(s.arrow.and_then(|a| a.outline)).filter(|o| o.a() > 0 && w > 0.0)
+            };
             let draws = |s: &&LineStroke| {
                 let (c, w) = s.resolve(&symbol);
-                c.a() > 0 && (s.markers.is_some() || s.arrow.is_some() || w > 0.0)
+                let marked = s.markers.is_some() || s.arrow.is_some();
+                (c.a() > 0 && (marked || w > 0.0)) || (marked && outline(s).is_some())
             };
             let stack: Vec<&LineStroke> = stroke_stack().into_iter().filter(draws).collect();
             let plain = |s: &&LineStroke| s.markers.is_none() && s.arrow.is_none();
-            shown(&stack, own_strokes, plain, |s| s.color).unwrap_or(symbol.stroke)
+            let color = |s: &LineStroke| if s.resolve(&symbol).0.a() > 0 { s.color } else { outline(s) };
+            shown(&stack, own_strokes, plain, color).unwrap_or(symbol.stroke)
         }
         rustgis_data::GeometryType::Polygon => {
             let own = fills.is_some_and(|f| !f.is_empty());
             let stack = drawn_order(own_or(fills, &l.fill_layers), l.stroke_levels, |f| f.level);
-            let stack: Vec<&crate::fills::FillLayer> = stack.into_iter().filter(|f| f.draws(symbol.fill)).collect();
+            // A fill shows its own colour (a gradient its first): one whose colour doesn't show
+            // gives the class's box none.
+            let stack: Vec<&crate::fills::FillLayer> =
+                stack.into_iter().filter(|f| f.draws(symbol.fill) && f.color.unwrap_or(symbol.fill).a() > 0).collect();
             let solid = |f: &&crate::fills::FillLayer| matches!(f.pattern, FillPattern::Solid);
             shown(&stack, own, solid, |f| f.color).unwrap_or(symbol.fill)
         }
         // A point's strokes with markers are its marks, filled in the stroke's colour, else the
-        // class's fill (`point_marks` in rustgis-render); without any, its symbol's marker.
+        // class's fill, and outlined in their outline where the stroke has a width
+        // (`point_marks` in rustgis-render; a size of 0 is drawn at its smallest); without any,
+        // its symbol's marker. Marks shown only by their outline show its colour.
         rustgis_data::GeometryType::Point => {
-            let marks = |s: &&LineStroke| s.markers.is_some_and(|m| m.size > 0.0) && s.color.unwrap_or(symbol.fill).a() > 0;
+            let outline = |s: &LineStroke| {
+                let width = s.width.unwrap_or(symbol.stroke_width);
+                s.markers.and_then(|m| m.outline).filter(|o| o.a() > 0 && width > 0.0)
+            };
+            let filled = |s: &LineStroke| s.color.unwrap_or(symbol.fill).a() > 0;
+            let marks = |s: &&LineStroke| s.markers.is_some() && (filled(s) || outline(s).is_some());
             let stack: Vec<&LineStroke> = stroke_stack().into_iter().filter(marks).collect();
-            shown(&stack, own_strokes, |_| true, |s| s.color).unwrap_or(symbol.fill)
+            let color = |s: &LineStroke| if filled(s) { s.color } else { outline(s) };
+            shown(&stack, own_strokes, |_| true, color).unwrap_or(symbol.fill)
         }
         rustgis_data::GeometryType::None => symbol.fill,
     }

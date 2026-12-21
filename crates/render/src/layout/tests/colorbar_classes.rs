@@ -330,6 +330,43 @@ fn a_point_layer_takes_its_marks_colours_from_the_class_then_the_layer() {
     assert_eq!(colours(&map), vec![black, black, own, FILLS[3], black]);
 }
 
+/// Marks the map draws only by their outline show its colour, a mark of size 0 is drawn at its
+/// smallest so it shows its colour, and a gradient whose first colour doesn't show gives its box
+/// none (#5197).
+#[test]
+fn outlined_marks_small_marks_and_clear_gradients_show_as_drawn() {
+    use rustgis_map::fills::{FillLayer, FillPattern};
+    use rustgis_map::symbology::{LineArrow, LineMarkers, LineStroke};
+    let (clear, ring, own) = (Rgba::new(9, 9, 9, 0), Rgba::rgb(7, 8, 9), Rgba::rgb(1, 2, 3));
+    let colours = |map: &Map| match colorbar_scale(&map.layers[0]) {
+        Some(ColorScale::Classes { colors, .. }) => colors,
+        other => panic!("{other:?}"),
+    };
+    let ringed = LineMarkers { outline: Some(ring), ..Default::default() };
+    let mut points = graduated(GeometryType::Point);
+    if let Renderer::Graduated { class_strokes, .. } = renderer(&mut points) {
+        let mark = |markers| LineStroke { color: Some(clear), width: Some(1.0), markers: Some(markers), ..Default::default() };
+        class_strokes.insert(0, vec![mark(ringed)]);
+        class_strokes.insert(
+            1,
+            vec![LineStroke { color: Some(own), markers: Some(LineMarkers { size: 0.0, ..Default::default() }), ..Default::default() }],
+        );
+    }
+    assert_eq!(colours(&points)[..2], [ring, own]);
+    let mut lines = graduated(GeometryType::Polyline);
+    if let Renderer::Graduated { class_strokes, .. } = renderer(&mut lines) {
+        let arrow = LineArrow { outline: Some(ring), ..Default::default() };
+        class_strokes.insert(0, vec![LineStroke { color: Some(clear), width: Some(1.0), arrow: Some(arrow), ..Default::default() }]);
+    }
+    assert_eq!(colours(&lines)[0], ring);
+    let mut areas = graduated(GeometryType::Polygon);
+    let gradient: FillPattern = serde_json::from_value(serde_json::json!({"kind": "gradient"})).unwrap();
+    if let Renderer::Graduated { class_fills, .. } = renderer(&mut areas) {
+        class_fills.insert(0, vec![FillLayer { color: Some(clear), pattern: gradient, level: None }]);
+    }
+    assert_eq!(colours(&areas)[0], FILLS[0], "the class's own colour, not a clear box");
+}
+
 /// Points drawn as bins or a heat map show no class colours on the page: refused.
 #[test]
 fn a_graduated_layer_drawn_as_bins_or_a_heat_map_is_refused() {

@@ -248,6 +248,11 @@ fn an_export_says_a_colorbar_whose_layer_was_restyled_draws_a_placeholder() {
     for name in ["page.png", "page.pdf", "page.svg"] {
         assert_eq!(exported(&mut s, name), vec![said.to_string()], "{name}");
     }
+    // Hidden, it isn't drawn: no placeholder to say.
+    update(&mut s, id, json!({"visible": false})).unwrap();
+    for name in ["page.png", "page.pdf", "page.svg"] {
+        assert_eq!(exported(&mut s, name), Vec::<String>::new(), "{name}");
+    }
 }
 
 #[test]
@@ -283,6 +288,10 @@ fn a_colorbar_of_a_vector_layer_requires_its_capability() {
     let file: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(requires(&file), "{}", file["requires"]);
+    // A vector layer it can't show is a placeholder in any reader: nothing required for it.
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
+    assert!(!requires(&serde_json::to_value(&s.project).unwrap()));
+    quantiles(&mut s);
     update(&mut s, id, json!({"layer": ""})).unwrap();
     assert!(!requires(&serde_json::to_value(&s.project).unwrap()));
 }

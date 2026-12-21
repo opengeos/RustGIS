@@ -817,6 +817,10 @@ pub fn colorbars_said(layout: &Layout, maps: &[Map]) -> Vec<(u32, String)> {
     let mut said = Vec::new();
     for e in &layout.elements {
         let ElementKind::Colorbar { frame, layer: Some(name), .. } = &e.kind else { continue };
+        // A hidden colorbar isn't drawn, so it draws no placeholder and no bounds.
+        if !e.visible {
+            continue;
+        }
         let Some(ElementKind::MapFrame { map, .. }) = layout.element(*frame).map(|f| &f.kind) else { continue };
         let Some(l) = map_index(maps, map).and_then(|i| maps.get(i)).and_then(|m| m.layer_by_name(name)).filter(|l| !l.is_raster()) else {
             continue;
