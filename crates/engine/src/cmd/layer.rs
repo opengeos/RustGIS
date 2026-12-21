@@ -3861,19 +3861,12 @@ fn is_city_model_path(path: &str) -> bool {
 fn read_layers_file(p: &Value, path: &str) -> LayersRead {
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty());
     // A zip is read from its file a member at a time, never held whole, within the size a zip was
-    // read within when it was held (`max_bytes`, as `read_archive`), and its members within what a
+    // read within when it was held (`max_bytes`, as `read_archive`; the reader refuses past it by
+    // the size it starts reading, so the archive admitted is the one read), and its members within what a
     // zip may expand to (`rustgis_data::zip::MAX_TOTAL`). Its rows aren't held to the whole-read
     // budget yet (#4678).
     if path.to_ascii_lowercase().ends_with(".zip") {
         let file = rustgis_data::provenance::open(path).map_err(|e| file_io_error(path, e))?;
-        let len = file.metadata().map_err(|e| file_io_error(path, e))?.len();
-        if let Some(e) = past_read_as_added(path, len) {
-            return Err(e);
-        }
-        let max = rustgis_data::io::max_bytes();
-        if len > max {
-            return Err(rustgis_data::io::file_size_error(path, max));
-        }
         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
         let crs = crs.map(rustgis_data::raster::Crs::parse_coded).transpose()?;
         let reads = rustgis_data::io::read_zip_layers_file(&full, &file, &zip_options(p, crs)?, dbf_encoding(p)?.as_deref())

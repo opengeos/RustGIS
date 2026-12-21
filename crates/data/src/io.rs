@@ -7844,11 +7844,17 @@ fn read_zip_layers_budget(
 /// its other members whole as [`read_zip_layers`] reads them.
 /// Its members are read from the file more than once (a Shapefile's `.dbf` twice, each checked
 /// against its checksum): a file that changes while it is read (its size or time) is refused rather
-/// than read as a mix of two archives.
+/// than read as a mix of two archives. It is refused past [`max_bytes`], as a zip read whole is, by
+/// the size it has when its reading starts, so the archive admitted is the one read.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_zip_layers_file(file_name: &str, file: &std::fs::File, opts: &CsvOptions, encoding: Option<&str>) -> Result<Vec<LayerRead>> {
     let stamp = || file.metadata().ok().map(|m| (m.len(), m.modified().ok()));
-    let before = stamp();
+    let start = file.metadata()?;
+    let before = Some((start.len(), start.modified().ok()));
+    let max = max_bytes();
+    if start.len() > max {
+        return Err(DataError::Format(file_size_error(file_name, max)));
+    }
     let reads = read_zip_source(file_name, file, opts, &mut csv_memory_budget(), encoding)?;
     if stamp() != before {
         return Err(DataError::Format(format!(
@@ -8037,6 +8043,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         };
         // Never so: the `.shp` named is this stem's only one, as the names were checked above.
         let Some(shp) = take(&mut entries, &base, "shp") else {
+            check(&dbf)?;
             skipped.push(format!("{n} (no .shp beside it)"));
             continue;
         };
@@ -8074,7 +8081,10 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     for n in mifs {
         // The `.mif` files not taken stay in `entries`, so the loop below names them as past the limit.
         if out.len() >= MAX_ZIP_LAYERS {
-            let _ = take(&mut entries, &stem(&n), "mid");
+            // Its `.mid` goes with it, checked as a read one's is.
+            if let Some(mid) = take(&mut entries, &stem(&n), "mid") {
+                check(&mid)?;
+            }
             continue;
         }
         let base = stem(&n);
@@ -16728,6 +16738,20 @@ mod tests {
 
     /// Zipped Shapefiles are read from memory (the web app's way to open them), with their `.prj`,
     /// from folders inside the archive, beside other vector files; truncations are errors.
+    /// The zip of `files` with the checksum its central directory gives `name` wrong.
+    fn wrong_crc(files: &[(String, Vec<u8>)], name: &str) -> Vec<u8> {
+        let mut zip = crate::zip::write(files).unwrap();
+        let mut at = 0;
+        while let Some(i) = zip.get(at..).and_then(|z| z.windows(4).position(|w| w == b"PK\x01\x02")).map(|i| at + i) {
+            let len = usize::from(u16::from_le_bytes([zip[i + 28], zip[i + 29]]));
+            if zip[i + 46..i + 46 + len] == *name.as_bytes() {
+                zip[i + 16] ^= 1;
+            }
+            at = i + 46;
+        }
+        zip
+    }
+
     #[test]
     fn zipped_shapefiles() {
         use shapefile::dbase::{FieldValue, Record, TableWriterBuilder};
@@ -16825,6 +16849,8 @@ mod tests {
         assert_eq!(layers[0].1.messages, ["x.zip: skipped m32.mif (past the 32-layer limit)"]);
         let layers = read_zip("x.zip", &crate::zip::write(&mifs(MAX_ZIP_LAYERS)).unwrap()).unwrap();
         assert!(layers.iter().all(|(_, r)| r.messages.is_empty()), "{:?}", layers[0].1.messages);
+        // A damaged `.mid` beside a `.mif` past the limit is still checked: the archive is refused.
+        assert!(read_zip("x.zip", &wrong_crc(&mifs(MAX_ZIP_LAYERS + 1), "m32.mid")).is_err());
         // A long list of skipped members names the first ones and counts the rest.
         let layers = read_zip("x.zip", &crate::zip::write(&mifs(MAX_ZIP_LAYERS + 25)).unwrap()).unwrap();
         let note = &layers[0].1.messages[0];
@@ -16888,19 +16914,6 @@ mod tests {
             files.sort();
             files
         };
-        // The zip of `files` with the checksum its central directory gives `name` wrong.
-        let wrong_crc = |files: &[(String, Vec<u8>)], name: &str| {
-            let mut zip = crate::zip::write(files).unwrap();
-            let mut at = 0;
-            while let Some(i) = zip.get(at..).and_then(|z| z.windows(4).position(|w| w == b"PK\x01\x02")).map(|i| at + i) {
-                let len = usize::from(u16::from_le_bytes([zip[i + 28], zip[i + 29]]));
-                if zip[i + 46..i + 46 + len] == *name.as_bytes() {
-                    zip[i + 16] ^= 1;
-                }
-                at = i + 46;
-            }
-            zip
-        };
         let from_file = |zip: &[u8]| {
             let archive = dir.path().join("p.zip.part");
             std::fs::write(&archive, zip).unwrap();
@@ -16930,8 +16943,13 @@ mod tests {
             dbf[header + k * record] = b'*';
         }
         let zip = crate::zip::write(&members(&[("p.dbf", dbf.clone())])).unwrap();
-        let e = with_max_bytes(4096, || from_file(&zip)).err().unwrap().to_string();
+        // (Read past the archive's own admission, which a 4 KiB limit would refuse first.)
+        let read = || read_zip_source("p.zip", &zip[..], &CsvOptions::default(), &mut csv_memory_budget(), None);
+        let e = with_max_bytes(4096, read).err().unwrap().to_string();
         assert!(e.contains("p: the Shapefile's deleted records are too large"), "{e}");
+        // The archive is admitted by the size it has when its reading starts.
+        let under = zip.len() as u64 - 1;
+        assert_eq!(with_max_bytes(under, || from_file(&zip)).err().unwrap().to_string(), file_size_error("p.zip", under));
         assert_eq!(from_file(&zip).unwrap()[0].dataset.features.len(), 4400);
         // A `.shp` whose `.dbf` can't be read is still checked.
         let files = members(&[("p.dbf", Vec::new())]);

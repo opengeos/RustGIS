@@ -697,14 +697,19 @@ pub(crate) fn entries(src: &mut (impl std::io::Read + Seek), mut want: impl FnMu
 /// `entry` of `src` inflated whole, as [`read_matching`] inflates a member: refused before anything
 /// is read when it would expand past [`MAX_ENTRY`] or what is left of `budget` (which it then takes
 /// from), or its method or sizes are wrong, and checked as it checks one. Its compressed bytes are
-/// taken through a [`Member`], a window at a time, so only what it expands to is held.
+/// taken through a [`Member`], a window at a time, so only what it expands to is held. Cancel isn't
+/// looked at while the member inflates (up to [`MAX_ENTRY`]), as [`read_all_within`] says.
 pub(crate) fn inflate(src: impl std::io::Read + Seek, entry: &Entry, budget: &mut usize) -> Result<Vec<u8>, String> {
     use std::io::Read;
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
     check_expands(entry, size, *budget)?;
     let mut member = Member::new(src, entry.clone())?;
     let mut data = Vec::new();
-    data.try_reserve_exact(size).map_err(|_| format!("{} is too large to read (not enough memory)", entry.name))?;
+    // Reserved no larger than the compressed bytes could expand to (deflate's best is about 1032:1),
+    // not what the directory claims; `read_to_end` grows it if need be. A stored member's sizes
+    // match, as `Member::new` checked.
+    let could = usize::try_from(entry.csize).unwrap_or(usize::MAX).saturating_mul(1032).saturating_add(WINDOW);
+    data.try_reserve_exact(size.min(could)).map_err(|_| format!("{} is too large to read (not enough memory)", entry.name))?;
     if let Err(e) = member.read_to_end(&mut data) {
         return Err(member.fault().map_or_else(|| format!("{}: {e}", entry.name), str::to_string));
     }
@@ -715,7 +720,8 @@ pub(crate) fn inflate(src: impl std::io::Read + Seek, entry: &Entry, budget: &mu
 
 /// Checks `entry` of `src` is whole (its size and checksum) without holding it, a window at a time:
 /// for a member the read doesn't use, which reading the archive whole checked too. It takes what the
-/// member expands to from `budget`, as [`inflate`] does.
+/// member expands to from `budget`, as [`inflate`] does. Cancel isn't looked at while the member
+/// inflates (up to [`MAX_ENTRY`]), as [`read_all_within`] says.
 pub(crate) fn check(src: impl std::io::Read + Seek, entry: &Entry, budget: &mut usize) -> Result<(), String> {
     expands_within(entry, budget)?;
     Member::new(src, entry.clone())?.finish()
@@ -945,7 +951,7 @@ impl<R: std::io::Read + Seek> Member<R> {
                 _ => return Err(self.failed("is damaged")),
             }
         }
-        if !self.crc as usize != self.entry.crc {
+        if (self.crc ^ u32::MAX) as usize != self.entry.crc {
             return Err(self.failed("is damaged (checksum mismatch)"));
         }
         Ok(())
