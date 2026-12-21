@@ -497,7 +497,7 @@ fn read_batch(purpose: &str, mut files: Vec<(String, PathBuf)>, inbox: &Inbox, p
         } else if mark == rustgis_ui_egui::SCRIPT_PICK && size > rustgis_ui_egui::SCRIPT_FILE_MAX_BYTES as u64 {
             // Refused before it is read, as the pane would refuse it after.
             say(Problem::ScriptTooLarge { name });
-        } else if mark == rustgis_ui_egui::GCP_PICK && size > rustgis_ui_egui::GCP_FILE_MAX_BYTES as u64 {
+        } else if mark.starts_with(rustgis_ui_egui::GCP_PICK) && size > rustgis_ui_egui::GCP_FILE_MAX_BYTES as u64 {
             say(Problem::GcpTooLarge { name });
         } else if mark.starts_with(rustgis_ui_egui::MARKER_PICK) && size > rustgis_ui_egui::MARKER_FILE_MAX_BYTES as u64 {
             say(Problem::MarkerTooLarge);
@@ -554,7 +554,7 @@ fn remove_copy(path: &Path) {
 /// Whether a request for files (`purpose`) has something waiting on its answer, which an empty
 /// one ends: Import DXF (`dxf:<id>`) or a marker's «Image…» (`marker:<id>`).
 fn waits(purpose: &str) -> bool {
-    purpose.starts_with("dxf:") || purpose.starts_with("marker:")
+    purpose.starts_with("dxf:") || purpose.starts_with("marker:") || purpose.starts_with("georefPoints:")
 }
 
 /// Ends a request for files that got none (`purpose`): a dialog or marker waiting for its answer
@@ -1628,10 +1628,10 @@ mod tests {
         std::fs::write(&small, "1,2,3,4\n").unwrap();
         let (inbox, problems) = (Inbox::default(), Problems::default());
         let files = vec![("big.csv".to_string(), big), ("small.csv".to_string(), small)];
-        read_batch("georefPoints", files, &inbox, &problems, &mut 0);
+        read_batch("georefPoints:4", files, &inbox, &problems, &mut 0);
         assert!(matches!(problems.lock().unwrap().as_slice(), [Problem::GcpTooLarge { name }] if name == "big.csv"));
         let names: Vec<String> = inbox.lock().unwrap().iter().map(|(n, _)| n.clone()).collect();
-        assert_eq!(names, [format!("{}small.csv", rustgis_ui_egui::GCP_PICK)]);
+        assert_eq!(names, [format!("{}4:small.csv", rustgis_ui_egui::GCP_PICK)]);
         assert!(!dir.exists());
     }
 

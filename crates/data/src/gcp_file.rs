@@ -107,7 +107,8 @@ pub fn detect(text: &str) -> Format {
         return Format::Iiif;
     }
     // QGIS's header names the fit's offsets; a CSV that only lists mapX first isn't taken for it.
-    let header = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(str::to_ascii_lowercase);
+    // Its quotes (a spreadsheet's) aren't part of the names.
+    let header = t.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).map(|l| l.replace('"', "").to_ascii_lowercase());
     if header.is_some_and(|h| h.starts_with("mapx") && h.contains("residual")) {
         return Format::Points;
     }
@@ -216,6 +217,8 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
     // Only the first few skipped rows are kept to be named: a file of nothing but bad rows costs a count, not a list.
     let (mut skipped, mut first): (usize, Vec<(usize, String)>) = (0, Vec::new());
     let mut extra_cells = 0usize;
+    // The systems a file names beyond the first: the last is used, and that is said once with the count.
+    let mut replaced_systems = 0usize;
     let mut columns: Option<Vec<Column>> = None;
     let mut separator = None;
     let mut points = Vec::new();
@@ -229,6 +232,7 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
             // An empty line says no system: the points are then read in the table's, as with no line at all.
             if !rest.trim().is_empty() {
                 let (system, note) = crs_of(rest).map_err(|e| format!("line {n}: the system of the file can't be read: {e}"))?;
+                replaced_systems += usize::from(crs.is_some());
                 crs = Some(system);
                 notes.extend(note);
             }
@@ -299,6 +303,12 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
         let named: Vec<String> = first.iter().map(|(n, why)| format!("line {n}: {why}")).collect();
         let more = if skipped > first.len() { format!(", and {} more", skipped - first.len()) } else { String::new() };
         notes.push(Note::loss(LossCode::DroppedFeature, format!("{skipped} row(s) skipped: {}{more}", named.join("; "))));
+    }
+    if replaced_systems > 0 {
+        notes.push(Note::loss(
+            LossCode::DroppedValue,
+            format!("the file gives {} coordinate systems: the last is used for every point", replaced_systems + 1),
+        ));
     }
     if extra_cells > 0 {
         notes.push(Note::loss(
@@ -463,10 +473,10 @@ pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
             Ok((s, transformation_note(".points file", out.transformation)))
         }
         Format::Csv => {
-            // A system built from a definition is written as that definition (its units, axes and datum are in it); an
-            // ordinary one as its code.
+            // A system built from a definition is written as the definition it was read from (its units, axes and datum
+            // are in it; a PROJ string for one that has no other); an ordinary one as its code.
             let system = match out.crs {
-                Crs::Custom(_) => crate::raster::wkt::to_wkt(out.crs).unwrap_or_else(|| out.crs.code()),
+                Crs::Custom(_) => out.crs.definition_text(),
                 _ => out.crs.code(),
             };
             let mut s = format!("#CRS: {system}\nsourceX,sourceY,mapX,mapY,enable\n");
@@ -881,20 +891,45 @@ mod tests {
 
     #[test]
     fn a_systems_definition_is_written_and_its_notes_are_kept() {
-        // A system built from a definition is written as that definition, which reads back as a system of its own.
-        let utm = Crs::parse("+proj=utm +zone=33 +datum=WGS84").unwrap();
+        // A system read from a definition is written as that definition, and reads back as the same system.
+        let bound = crate::raster::wkt::tests::BOUND_BY_A_GRID;
+        let grid = Crs::parse(bound).unwrap();
         let pts = [pt(1.0, 2.0, 500_000.0, 5_000_000.0, true)];
+        let (text, _) = write(Format::Csv, &Out { transformation: None, ..out(&pts, grid, None) }).unwrap();
+        assert!(text.starts_with("#CRS: BOUNDCRS["), "{}", text.lines().next().unwrap());
+        assert_eq!(read(&text, None).unwrap().crs, Some(grid));
+        // One given as a PROJ string is written as that, which is all its definition, and reads back as a system of its own.
+        let utm = Crs::parse("+proj=utm +zone=33 +datum=WGS84").unwrap();
         let (text, _) = write(Format::Csv, &Out { transformation: None, ..out(&pts, utm, None) }).unwrap();
-        assert!(text.lines().next().unwrap().contains('['), "{}", text.lines().next().unwrap());
-        let back = read(&text, None).unwrap().crs;
-        assert!(back.is_some_and(|c| c.epsg() == 0), "{back:?}");
+        assert!(read(&text, None).unwrap().crs.is_some_and(|c| c.epsg() == 0), "{}", text.lines().next().unwrap());
         // An ordinary system keeps its code.
         let (text, _) = write(Format::Csv, &Out { transformation: None, ..out(&pts, Crs::Epsg(32633), None) }).unwrap();
         assert!(text.starts_with("#CRS: EPSG:32633\n"));
-        // What a definition keeps to say (a datum with no conversion) is said when it is read.
-        let bound = crate::raster::wkt::tests::BOUND_BY_A_GRID;
+        // What a definition keeps to say (a grid shift it can't apply) is said when it is read.
         let l = read(&format!("#CRS: {bound}\n1,2,3,4\n"), None).unwrap();
         assert!(l.notes.iter().any(|n| n.text.starts_with("#CRS: ")), "{:?}", l.notes);
+    }
+
+    #[test]
+    fn a_quoted_qgis_header_is_points() {
+        let header = r#""mapX","mapY","sourceX","sourceY","enable","dX","dY","residual""#;
+        let l = read(&format!("{header}\n1,2,3,-4,1,0,0,0\n"), None).unwrap();
+        assert_eq!((l.format, l.points[0].row), (Format::Points, 4.0));
+        // Without its residual column a header is CSV, quoted or not.
+        assert_eq!(detect("\"mapX\",\"mapY\",\"sourceX\",\"sourceY\"\n1,2,3,4\n"), Format::Csv);
+    }
+
+    #[test]
+    fn a_second_system_line_is_said() {
+        let one = read("#CRS: EPSG:4326\n1,2,3,4\n", None).unwrap();
+        assert!(one.notes.iter().all(|n| !n.text.contains("coordinate systems")), "{:?}", one.notes);
+        let two = read("#CRS: EPSG:4326\n1,2,3,4\n#CRS: EPSG:3857\n5,6,7,8\n", None).unwrap();
+        assert_eq!(two.crs, Some(Crs::WebMercator));
+        let note = two.notes.iter().find(|n| n.text.contains("coordinate systems")).expect("a note");
+        assert!(note.loss.is_some() && note.text.contains("gives 2 coordinate systems"), "{}", note.text);
+        // An empty line names no system and replaces nothing.
+        let empty = read("#CRS: EPSG:4326\n#CRS:\n1,2,3,4\n", None).unwrap();
+        assert!(empty.notes.iter().all(|n| !n.text.contains("coordinate systems")), "{:?}", empty.notes);
     }
 
     #[test]

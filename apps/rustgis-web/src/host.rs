@@ -140,7 +140,7 @@ pub(crate) fn host_purpose(purpose: &str) -> (&str, Vec<String>) {
         let exts = exts.split(',').map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase()).filter(|e| !e.is_empty());
         return ("toolfile", exts.collect());
     }
-    for kind in ["dxf", "text", "marker"] {
+    for kind in ["dxf", "text", "marker", "georefPoints"] {
         if purpose.strip_prefix(kind).is_some_and(|rest| rest.starts_with(':')) {
             return (kind, Vec::new());
         }
@@ -524,6 +524,7 @@ mod tests {
     fn purposes_reach_the_host_in_the_apps_own_words() {
         assert_eq!(host_purpose("dxf:7"), ("dxf", vec![]));
         assert_eq!(host_purpose("text:3"), ("text", vec![]));
+        assert_eq!(host_purpose("georefPoints:3"), ("georefPoints", vec![]));
         assert_eq!(host_purpose("marker:9"), ("marker", vec![]));
         assert_eq!(host_purpose("toolfile:tif,.TIFF,"), ("toolfile", vec!["tif".to_string(), "tiff".to_string()]));
         assert_eq!(host_purpose("toolfile:"), ("toolfile", vec![]));
@@ -549,7 +550,7 @@ mod tests {
         for (purpose, list) in [
             ("shortcuts", &["json", "rgisshortcuts"][..]),
             ("script", &["txt"]),
-            ("georefPoints", &["points", "json", "jsonld", "csv", "txt"]),
+            ("georefPoints:3", &["points", "json", "jsonld", "csv", "txt"]),
             ("shapefile", &["shp", "dbf", "shx", "prj", "cpg", "cst", "zip"]),
             ("qgisProject", &["qgs", "qgz"]),
             ("ramp", &["rgisramp", "xml", "qml", "txt", "clr", "cpt"]),

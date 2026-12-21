@@ -530,7 +530,7 @@ async fn read_together(mut files: Vec<web_sys::File>, mark: &str, data_upload: b
                 .push((rustgis_ui_egui::tl!("Shortcut file exceeds the size limit.").into(), true));
             continue;
         }
-        if mark == rustgis_ui_egui::GCP_PICK && size > rustgis_ui_egui::GCP_FILE_MAX_BYTES as f64 {
+        if mark.starts_with(rustgis_ui_egui::GCP_PICK) && size > rustgis_ui_egui::GCP_FILE_MAX_BYTES as f64 {
             let mb = (rustgis_ui_egui::GCP_FILE_MAX_BYTES >> 20).to_string();
             let text = rustgis_ui_egui::i18n::fmt("{file} is larger than {mb} MB", &[("file", &name), ("mb", &mb)]);
             notes.lock().unwrap_or_else(|e| e.into_inner()).push((text, true));
@@ -1599,17 +1599,19 @@ fn services(
             let dxf = purpose.strip_prefix("dxf:");
             let delimited = purpose.strip_prefix("text:");
             let marker = purpose.strip_prefix("marker:");
+            let georef = purpose.strip_prefix("georefPoints:");
             let mark = if let Some(id) = dxf {
                 format!("{}{id}:", rustgis_ui_egui::DXF_PICK)
             } else if let Some(id) = delimited {
                 format!("{}{id}:", rustgis_ui_egui::DELIMITED_REQUEST_PICK)
             } else if let Some(id) = marker {
                 format!("{}{id}:", rustgis_ui_egui::MARKER_PICK)
+            } else if let Some(id) = georef {
+                format!("{}{id}:", rustgis_ui_egui::GCP_PICK)
             } else {
                 match (purpose, tool_exts) {
                     ("shortcuts", _) => rustgis_ui_egui::SHORTCUT_PICK,
                     ("script", _) => rustgis_ui_egui::SCRIPT_PICK,
-                    ("georefPoints", _) => rustgis_ui_egui::GCP_PICK,
                     ("shapefile", _) => rustgis_ui_egui::SHAPEFILE_PICK,
                     ("assistantPicture", _) => rustgis_ui_egui::ASSISTANT_PICK,
                     (_, Some(_)) => rustgis_ui_egui::TOOL_FILE_PICK,
@@ -1624,7 +1626,7 @@ fn services(
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Keyboard shortcuts"), crate::picker::SHORTCUT_EXTS)
             } else if purpose == "script" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Script"), crate::picker::SCRIPT_EXTS)
-            } else if purpose == "georefPoints" {
+            } else if georef.is_some() {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Control points"), crate::picker::GCP_POINTS_EXTS)
             } else if purpose == "shapefile" {
                 rfd::AsyncFileDialog::new().add_filter(rustgis_ui_egui::tl!("Shapefile"), crate::picker::SHAPEFILE_EXTS)

@@ -413,8 +413,8 @@ pub const SHORTCUT_PICK: &str = "\u{1}shortcuts:";
 /// Script pane's Load….
 pub const SCRIPT_PICK: &str = "\u{1}script:";
 
-/// Starts the name of a control point file the shell's `"georefPoints"` picker put in the inbox, for the
-/// Georeference section's Load Points….
+/// Starts the name of a control point file the shell's `"georefPoints:<id>"` picker put in the inbox, for the
+/// Georeference section's Load Points…, followed by the request's id and `:` (the table it was for is kept by it).
 pub const GCP_PICK: &str = "\u{1}gcppoints:";
 
 /// The extensions of a control point file, for the pickers of the desktop, the browser and the phone.
@@ -3752,8 +3752,10 @@ impl RustGisApp {
         if name.starts_with(SHORTCUT_PICK) {
             return shortcutfile::picked(self, bytes);
         }
-        if let Some(name) = name.strip_prefix(GCP_PICK) {
-            return analysispane::georef_points_picked(self, name, bytes);
+        if let Some(rest) = name.strip_prefix(GCP_PICK) {
+            // `<request id>:<file name>`; an answer with no name is a cancelled picker.
+            let (id, name) = rest.split_once(':').unwrap_or_default();
+            return analysispane::georef_points_picked(self, id, name, bytes);
         }
         if let Some(name) = name.strip_prefix(SCRIPT_PICK) {
             // An answer with no name is a cancelled picker.
@@ -4076,6 +4078,9 @@ impl RustGisApp {
                 }
             }
             "shapefile" => self.ui.pending_shapefile = None,
+            p if p.starts_with("georefPoints:") => {
+                analysispane::georef_points_cancelled(self, p.strip_prefix("georefPoints:").unwrap_or_default());
+            }
             "item" | "geolibre" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
             "picture" => {
                 self.ui.pending_layout_picture = false;
@@ -4146,7 +4151,7 @@ impl RustGisApp {
             let model_import = purpose == "item" && self.ui.pending_open == Some("model.import");
             let save_asking = saveprompt::waiting(self);
             let model_asking = self.mb.asking() && !model_import;
-            let georef_asking = self.workflow.georef_asking();
+            let georef_asking = self.workflow.georef_blocks_picks();
             if save_asking || model_asking || georef_asking {
                 self.picked_paths_cancelled(&purpose);
                 if georef_asking && !save_asking && !model_asking {
@@ -4291,8 +4296,8 @@ impl RustGisApp {
                 analysispane::open_script_path(self, ctx, path.to_string());
                 Ok(Value::Null)
             }
-            "georefPoints" => {
-                analysispane::georef_points_path(self, path);
+            p if p.starts_with("georefPoints:") => {
+                analysispane::georef_points_path(self, p.strip_prefix("georefPoints:").unwrap_or_default(), path);
                 Ok(Value::Null)
             }
             p if p.starts_with(TOOL_FILE_PURPOSE) => {

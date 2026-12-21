@@ -1687,10 +1687,10 @@ fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
         "format": loaded.format.id(),
         "count": points.len(),
         "points": points,
-        // A system built from a definition is answered as that definition, as the writer writes it: its PROJ string has
-        // lost the units and axes, and `Crs::parse` refuses one that names a grid.
+        // A system built from a definition is answered as the definition it was read from, which `Crs::parse` reads back as
+        // that system: its PROJ string has lost the units and axes, and `Crs::parse` refuses one that names a grid.
         "crs": loaded.crs.map(|c| match c {
-            Crs::Custom(_) => rustgis_data::raster::wkt::to_wkt(c).unwrap_or_else(|| c.code()),
+            Crs::Custom(_) => c.definition_text(),
             _ => c.code(),
         }),
         "transformation": loaded.transformation,
@@ -1699,8 +1699,8 @@ fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// `raster.gcpWrite`: the text of a control point file (see [`rustgis_data::gcp_file`]). A fit for the residuals of a
-/// `.points` file is one fit of at most 1000 points, with no leave-one-out (a spline's, cubic in its points, only up to
-/// 250 of them). It runs on the window's thread because the pane saves the file as it is asked.
+/// `.points` file is one fit of at most 1000 points (a spline's, cubic in its points, only up to 250 of them), with no
+/// leave-one-out. It runs on the window's thread because the pane saves the file as it is asked.
 fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     use rustgis_data::gcp_file;
     let pts = gcps(p)?;
@@ -1728,13 +1728,15 @@ fn gcp_write(s: &mut Session, p: &Value) -> CmdResult {
     let points: Vec<gcp_file::Point> = pts.iter().map(|g| gcp_file::Point { col: g.col, row: g.row, x: g.x, y: g.y, on: g.on }).collect();
     let kind = transform.map(|t| Kind::parse(t).ok_or_else(|| format!("unknown transform '{t}'"))).transpose()?;
     // The residuals are the fit's, where one can be made: a file without them says 0, as QGIS does with no fit.
-    // A spline's fit is cubic in the points it uses (Check Fit makes it on a thread of its own): past 250 of them the file
-    // says 0 and the answer says so, rather than hold the window on a fit of this size.
-    let too_big = kind == Some(Kind::Spline) && pts.iter().filter(|g| g.on).count() > georef::MAX_SPLINE_LEAVE_ONE_OUT;
+    // A spline's fit is cubic in the points it uses (Check Fit makes it on a thread of its own). This is one fit, on the
+    // window's thread: past the size Check Fit bounds its spline work at, the file says 0 and the answer says so, rather
+    // than hold the window on one solve of that size.
+    const MAX_SPLINE_RESIDUALS: usize = georef::MAX_SPLINE_LEAVE_ONE_OUT;
+    let too_big = kind == Some(Kind::Spline) && pts.iter().filter(|g| g.on).count() > MAX_SPLINE_RESIDUALS;
     if too_big && format == gcp_file::Format::Points {
         s.say(rustgis_data::loss::Note::loss(
             LossCode::DroppedValue,
-            format!("the residuals of a thin plate spline fit over {} points aren't written: they are 0", georef::MAX_SPLINE_LEAVE_ONE_OUT),
+            format!("the residuals of a thin plate spline fit over {MAX_SPLINE_RESIDUALS} points aren't written: they are 0"),
         ));
     }
     // Only a `.points` file holds them: the other formats don't fit anything.
