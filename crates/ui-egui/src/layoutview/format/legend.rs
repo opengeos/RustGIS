@@ -64,11 +64,14 @@ pub(super) fn legend_property_rows(app: &mut RustGisApp, ui: &mut Ui, li: usize,
     for (k, h) in headings.list.iter().enumerate() {
         ui.label(if k == 0 { tl!("Headings") } else { Default::default() });
         ui.horizontal(|ui| {
-            let classes = h.classes.iter().map(|(layer, classes)| format!("{layer}: {}", classes.join(", ")));
-            let named: Vec<String> = h.layers.iter().cloned().chain(classes).collect();
             let shown = ui.label(egui::RichText::new(&h.text).strong());
-            if !named.is_empty() {
-                shown.on_hover_text(named.join("; "));
+            if h.names() > 0 {
+                // Built only while hovered, not every frame.
+                shown.on_hover_ui(|ui| {
+                    let classes = h.classes.iter().map(|(layer, classes)| format!("{layer}: {}", classes.join(", ")));
+                    let named: Vec<String> = h.layers.iter().cloned().chain(classes).collect();
+                    ui.label(named.join("; "));
+                });
             }
             let remove = ui.button(tl!("Remove"));
             if remove.on_hover_text(tl!("Take this heading off: what it names goes back before the first heading")).clicked() {

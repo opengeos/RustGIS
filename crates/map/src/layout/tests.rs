@@ -3082,6 +3082,13 @@ fn legend_headings_save_only_when_set_and_load_into_range() {
         (json!([{"text": "A", "extra": 1}]), json!([{"text": "A"}]), 1, 0),
         (json!([{"text": "  "}, {"text": "B", "classes": {"b": []}}]), json!([{"text": "B"}]), 1, 1),
         (json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS + 1)}]), json!([{"text": "é".repeat(MAX_LEGEND_HEADING_CHARS)}]), 1, 1),
+        // Named twice, by one heading or two, a layer or class stays where it is named first.
+        (
+            json!([{"text": "A", "layers": ["a", "A"], "classes": {"b": ["x", "x"]}}, {"text": "B", "layers": ["a", "c"], "classes": {"B": ["x", "y"]}}]),
+            json!([{"text": "A", "layers": ["a"], "classes": {"b": ["x"]}}, {"text": "B", "layers": ["c"], "classes": {"B": ["y"]}}]),
+            1,
+            1,
+        ),
     ];
     for (given, kept, adjusted, cut) in cases {
         let (saved, a, c) = load(given.clone(), json!({}));

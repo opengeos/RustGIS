@@ -57,26 +57,41 @@ fn a_legend_draws_each_heading_over_its_block_in_the_maps_order() {
     assert!(rows_of(&map, &o, &headings).1.is_empty());
 }
 
-/// A legend without headings lists and draws its rows as before.
+/// A legend without headings lists and draws its rows as before: the same lines, at the same sizes
+/// and places, as the drawing gave them before headings were added (taken from it).
 #[test]
 fn a_legend_without_headings_draws_as_before() {
     let map = rows_map(6);
     let (rows, unshown) = rows_of(&map, &opts(true), &[]);
     assert_eq!((rows, unshown.len()), (vec!["head pts".to_string(), "c0".into(), "c1".into(), "c2".into(), "c3".into(), "c99".into()], 0));
-    let draw = |headed: bool| {
-        let mut pm = Pixmap::new(300, 300).unwrap();
-        crate::canvas::with_canvas(&mut pm, |c| {
-            let r = Rect::from_xywh(0.0, 0.0, 300.0, 300.0).unwrap();
-            if headed {
-                legend_headed(c, r, &map, (("Legend", ""), 2, LegendFit::Manual, &[]), None, opts(true), INK, 1.0);
-            } else {
-                legend_missing(c, r, &map, (("Legend", ""), 2, LegendFit::Manual), None, opts(true), INK, 1.0);
-            }
-        });
-        pm
-    };
-    assert!(draw(true).data() == draw(false).data());
+    LINES_AT.set(Some(Vec::new()));
+    let mut pm = Pixmap::new(300, 300).unwrap();
+    crate::canvas::with_canvas(&mut pm, |c| {
+        let r = Rect::from_xywh(0.0, 0.0, 300.0, 300.0).unwrap();
+        legend_headed(c, r, &map, (("Legend", ""), 2, LegendFit::Manual, &[]), None, opts(true), INK, 1.0);
+    });
+    let at = |t: &str, x: f32, y: f32, px: f32| (t.to_string(), x, y, px);
+    let drawn: Vec<_> =
+        LINES_AT.take().unwrap_or_default().into_iter().map(|(t, x, y, px)| at(&t, round(x), round(y), round(px))).collect();
+    let expected = EXPECTED_AS_BEFORE;
+    assert_eq!(drawn, expected.map(|(t, x, y, px)| at(t, x, y, px)), "{drawn:?}");
 }
+
+/// `v` to two decimals, so a drawing's places compare exactly.
+fn round(v: f32) -> f32 {
+    (v * 100.0).round() / 100.0
+}
+
+/// What [`a_legend_without_headings_draws_as_before`] drew before headings were added.
+const EXPECTED_AS_BEFORE: [(&str, f32, f32, f32); 7] = [
+    ("Legend", 0.0, 7.5, 15.96),
+    ("pts", 0.0, 27.0, 11.97),
+    ("c0", 28.0, 42.0, 11.31),
+    ("c1", 28.0, 57.0, 11.31),
+    ("c2", 79.41, 27.0, 11.31),
+    ("c3", 79.41, 42.0, 11.31),
+    ("c99", 79.41, 57.0, 11.31),
+];
 
 /// What no heading names keeps its place before the first; a class named goes under its heading
 /// over the one naming its layer; a heading with nothing under it is left out, and what a heading

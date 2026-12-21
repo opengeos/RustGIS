@@ -882,13 +882,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     a layer's name (10.5 points at the default text size), in the layer names' colour, weight and
     size factor. Blocks are laid in the legend's columns as rows are: a block isn't split across
     columns unless it is taller than one. At most 100 headings of 200 characters each, naming 1000
-    layers and classes in all; a blank or longer text, a layer the map hasn't, a class its layer
-    doesn't list, or a layer or class named twice is refused, and so are headings beside
-    `"oneRow"` or `"columnBreaks"`. What a heading names that the legend doesn't show under it (a
-    layer left out, a class hidden or not drawn in the frame) is said, and a heading with nothing
-    under it isn't drawn. `[]` takes them off; the Format pane lists them, with their names on
-    hover, and takes one off with **Remove**. They follow a renamed layer. A project or layout file
-    with such a legend lists it in its `requires`.
+    layers and classes in all; a blank or longer text, a heading that names nothing, a layer the
+    map hasn't, a class its layer doesn't list, or a layer or class named twice is refused, and so
+    are headings beside `"oneRow"` or `"columnBreaks"`. A name the legend's headings hold already
+    is kept even once it no longer matches (its class gone with a change of the layer's style, or
+    its layer not in the map the frame now shows), so the rest can still be edited. When the legend is added
+    or changed, what a heading names that the legend doesn't show under it (a layer left out, a
+    class hidden or not drawn in the frame) is said; a later change to the map alone says nothing,
+    and a heading with nothing under it isn't drawn. `[]` takes them off; the Format pane lists
+    them, with their names on hover, and takes one off with **Remove**. They follow a renamed
+    layer: renamed onto a name another heading names, it stays under the first, which is said. A
+    project or layout file with such a legend lists it in its `requires`.
   - **Text size** (`"textSize"`, 4 to 100 points, 9 by default; a size outside that range is
     refused): the size of its layers' names. Its class labels and subtitle are drawn at 17/18 of
     it (8.5 points at the default 9). Its title, rows, indents and the

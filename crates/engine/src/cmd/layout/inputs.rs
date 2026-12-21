@@ -155,6 +155,7 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         && legend_labels(input, layout, frame, p)?.is_none()
         && legend_class_labels(input, layout, frame, p)?.is_none()
         && legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?.is_none()
+        && legend_headings(input, (layout, frame), &[], p)?.is_none()
     {
         let mut inputs = object_inputs(input, p)?;
         inputs.state["frame"] = json!(frame);
@@ -172,8 +173,11 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
     } else {
         let (names, labels) = (legend_exclude(input, layout, frame, p)?, legend_labels(input, layout, frame, p)?);
         let (order, breaks) = (legend_layer_order(input, layout, frame, p)?, legend_column_breaks(input, layout, frame, p)?);
-        let classes =
-            (legend_class_labels(input, layout, frame, p)?, legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?);
+        let classes = (
+            legend_class_labels(input, layout, frame, p)?,
+            legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?,
+            legend_headings(input, (layout, frame), &[], p)?,
+        );
         legend_inputs(&mut inputs, map, names, [order, breaks], labels, classes);
     }
     inputs.maps.push(map.instance_id());
@@ -348,11 +352,16 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
             let name = added_profile_layer(map, p)?;
             inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
         }
-        Some(ElementKind::Legend { frame, hidden_classes, .. }) => {
+        Some(ElementKind::Legend { frame, hidden_classes, headings, .. }) => {
             let (names, labels) = (legend_exclude(input, l, *frame, p)?, legend_labels(input, l, *frame, p)?);
-            let classes = (legend_class_labels(input, l, *frame, p)?, legend_hidden_classes(input, (l, *frame), hidden_classes, p)?);
+            let classes = (
+                legend_class_labels(input, l, *frame, p)?,
+                legend_hidden_classes(input, (l, *frame), hidden_classes, p)?,
+                legend_headings(input, (l, *frame), &headings.list, p)?,
+            );
             let lists = [legend_layer_order(input, l, *frame, p)?, legend_column_breaks(input, l, *frame, p)?];
-            if names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classes.0.is_some() || classes.1.is_some() {
+            let classed = classes.0.is_some() || classes.1.is_some() || classes.2.is_some();
+            if names.is_some() || lists.iter().any(Option::is_some) || labels.is_some() || classed {
                 legend_inputs(&mut inputs, frame_map(input, l, *frame)?, names, lists, labels, classes);
             }
         }
@@ -362,7 +371,7 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
     Ok(inputs)
 }
 
-/// The layers a legend's `exclude`, `layerOrder`, `columnBreaks`, `labels`, `classLabels` and `hiddenClasses` name,
+/// The layers a legend's `exclude`, `layerOrder`, `columnBreaks`, `labels`, `classLabels`, `hiddenClasses` and `headings` name,
 /// as inputs: every layer of a name, in any case, as the legend applies its lists, each once. Tile
 /// layers' names are stored selector text, not invented layer/table identities.
 pub(in crate::cmd::layout) fn legend_inputs(
@@ -371,7 +380,7 @@ pub(in crate::cmd::layout) fn legend_inputs(
     names: Option<Vec<String>>,
     [order, breaks]: [Option<Vec<String>>; 2],
     labels: Option<Vec<(String, Option<String>)>>,
-    (classes, hidden): (Option<GivenClassLabels>, Option<GivenHiddenClasses>),
+    (classes, hidden, headings): (Option<GivenClassLabels>, Option<GivenHiddenClasses>, Option<Vec<LegendHeading>>),
 ) {
     let named = names
         .iter()
@@ -380,11 +389,12 @@ pub(in crate::cmd::layout) fn legend_inputs(
         .chain(breaks.iter().flatten())
         .chain(labels.iter().flatten().map(|(n, _)| n))
         .chain(classes.iter().flatten().map(|(n, _)| n))
-        .chain(hidden.iter().flatten().map(|(n, _)| n));
+        .chain(hidden.iter().flatten().map(|(n, _)| n))
+        .chain(headings.iter().flatten().flat_map(|h| h.layers.iter().chain(h.classes.keys())));
     // Walking the map's layers, not the names, binds a layer two lists name once.
     let reached = map.layers.iter().filter(|l| named.clone().any(|n| l.name.eq_ignore_ascii_case(n)));
     inputs.layers.extend(reached.map(|l| (map.instance_id(), l.id)));
-    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes, "hiddenClasses": hidden});
+    inputs.state = json!({"exclude": names, "layerOrder": order, "columnBreaks": breaks, "labels": labels, "classLabels": classes, "hiddenClasses": hidden, "headings": headings});
 }
 
 /// Reference-only operations bind the actual chosen layout, without reading its stored maps.

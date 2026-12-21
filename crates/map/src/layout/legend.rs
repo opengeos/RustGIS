@@ -272,7 +272,8 @@ impl LegendHeadings {
     }
 
     /// Brought into range: a heading with a blank text goes, a text is cut to
-    /// [`MAX_LEGEND_HEADING_CHARS`], at most [`MAX_LEGEND_HEADINGS`] headings naming at most
+    /// [`MAX_LEGEND_HEADING_CHARS`], a layer or class named twice is kept where it is named first
+    /// (a legend puts it under one heading), at most [`MAX_LEGEND_HEADINGS`] headings naming at most
     /// [`MAX_LEGEND_LABELS`] layers and classes in all. A name is never cut: it would no longer
     /// match. Whether anything was cut.
     pub(super) fn clamp(&mut self) -> bool {
@@ -282,10 +283,17 @@ impl LegendHeadings {
         let mut cut = self.list.len() < before || self.list.len() > MAX_LEGEND_HEADINGS;
         self.list.truncate(MAX_LEGEND_HEADINGS);
         let mut room = MAX_LEGEND_LABELS;
+        let (mut layers_seen, mut classes_seen) = (std::collections::HashSet::new(), std::collections::HashSet::new());
         for h in &mut self.list {
             let end = h.text.char_indices().nth(MAX_LEGEND_HEADING_CHARS).map_or(h.text.len(), |(i, _)| i);
             cut |= end < h.text.len();
             h.text.truncate(end);
+            let before = h.names();
+            h.layers.retain(|n| layers_seen.insert(n.to_ascii_lowercase()));
+            for (layer, classes) in &mut h.classes {
+                classes.retain(|c| classes_seen.insert((layer.to_ascii_lowercase(), c.clone())));
+            }
+            cut |= h.names() < before;
             h.classes.retain(|_, classes| !classes.is_empty());
             let named = h.names();
             if named > room {

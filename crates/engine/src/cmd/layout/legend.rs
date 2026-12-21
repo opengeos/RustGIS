@@ -268,11 +268,13 @@ pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32
     // Broken into columns or in one row, how many it draws is the drawing's to say.
     let measured = if fit == LegendFit::Manual && column_breaks.is_empty() && !one_row {
         let n = rustgis_map::layout::legend_columns_in_range(columns);
-        crate::render::layout::legend_size_asked_mm(map, at, &asked, n).map(|size| (n, overflows(size, room)))
+        crate::render::layout::legend_size_asked_unshown_mm(map, at, &asked, n).map(|(size, unshown)| ((n, overflows(size, room)), unshown))
     } else {
-        crate::render::layout::legend_fitted_mm(map, at, &asked, (columns, fit), room).map(|f| (f.columns, (f.too_wide, f.too_tall)))
+        crate::render::layout::legend_fitted_unshown_mm(map, at, &asked, (columns, fit), room)
+            .map(|(f, unshown)| ((f.columns, (f.too_wide, f.too_tall)), unshown))
     };
-    let unshown = crate::render::layout::legend_headings_unshown(map, at, &asked).unwrap_or_default();
+    // What the headings name and the legend doesn't show, from the same pass (#5196).
+    let (measured, unshown) = measured.map_or((None, Vec::new()), |(m, unshown)| (Some(m), unshown));
     if !unshown.is_empty() {
         let more = unshown.len().saturating_sub(10);
         let mut said = unshown.iter().take(10).cloned().collect::<Vec<_>>().join("; ");
@@ -678,13 +680,17 @@ const HEADINGS_SHAPE: &str =
 
 /// A legend's `headings` from `p` (#5196): `None` when not given or `null`; an empty list for `[]`,
 /// which takes them off. Each heading's text is not blank and at most
-/// [`rustgis_map::layout::MAX_LEGEND_HEADING_CHARS`] characters, refused rather than cut; at most
-/// [`rustgis_map::layout::MAX_LEGEND_HEADINGS`] headings naming at most [`MAX_LEGEND_LABELS`] layers
-/// and classes. A layer the map hasn't, a class its layer doesn't list (by the label the layer
-/// gives it, as `hiddenClasses` names it), a layer or class named twice, or another key is an error.
+/// [`rustgis_map::layout::MAX_LEGEND_HEADING_CHARS`] characters, refused rather than cut, and it
+/// names at least one layer or class; at most [`rustgis_map::layout::MAX_LEGEND_HEADINGS`] headings
+/// naming at most [`MAX_LEGEND_LABELS`] layers and classes. A layer the map hasn't, a class its layer
+/// doesn't list (by the label the layer gives it, as `hiddenClasses` names it), a layer or class
+/// named twice, or another key is an error, but a name the legend's headings hold already (`kept`)
+/// is taken as it is: one gone stale since, its layer removed or its class no longer listed, must
+/// not block an edit of the rest, and the legend says it doesn't show it.
 pub(in crate::cmd::layout) fn legend_headings(
     input: &impl crate::cmd::InputSource,
     (l, frame): (&Layout, u32),
+    kept: &[rustgis_map::layout::LegendHeading],
     p: &Value,
 ) -> Result<Option<Vec<rustgis_map::layout::LegendHeading>>, String> {
     use rustgis_map::layout::{LegendHeading, MAX_LEGEND_HEADING_CHARS, MAX_LEGEND_HEADINGS};
@@ -693,6 +699,10 @@ pub(in crate::cmd::layout) fn legend_headings(
     if given.len() > MAX_LEGEND_HEADINGS {
         return Err(format!("a legend has at most {MAX_LEGEND_HEADINGS} headings ({} given)", given.len()));
     }
+    let kept_layer = |n: &str| kept.iter().any(|h| h.layers.iter().any(|x| x.eq_ignore_ascii_case(n)));
+    let kept_class = |n: &str, c: &str| {
+        kept.iter().any(|h| h.classes.iter().any(|(x, classes)| x.eq_ignore_ascii_case(n) && classes.iter().any(|k| k == c)))
+    };
     let map = if given.is_empty() { None } else { Some(legend_map(input, l, frame)?) };
     let (mut out, mut room) = (Vec::new(), MAX_LEGEND_LABELS);
     let (mut layers_named, mut classes_named): (Vec<String>, Vec<(String, String)>) = (Vec::new(), Vec::new());
@@ -716,37 +726,53 @@ pub(in crate::cmd::layout) fn legend_headings(
         let mut heading = LegendHeading { text: text.to_string(), ..Default::default() };
         if let Some(v) = h.get("layers").filter(|v| !v.is_null()) {
             for n in v.as_array().ok_or(HEADINGS_SHAPE)? {
-                let name = legend_layer(map, n.as_str().ok_or(HEADINGS_SHAPE)?)?;
-                if layers_named.iter().any(|o| o.eq_ignore_ascii_case(name)) {
+                let n = n.as_str().ok_or(HEADINGS_SHAPE)?;
+                let name = match legend_layer(map, n) {
+                    Ok(name) => name.clone(),
+                    Err(_) if kept_layer(n) => n.to_string(),
+                    Err(e) => return Err(e),
+                };
+                if layers_named.iter().any(|o| o.eq_ignore_ascii_case(&name)) {
                     return Err(format!("headings name layer '{name}' twice"));
                 }
                 layers_named.push(name.clone());
-                heading.layers.push(name.clone());
+                heading.layers.push(name);
             }
         }
         if let Some(v) = h.get("classes").filter(|v| !v.is_null()) {
             for (n, classes) in v.as_object().ok_or(HEADINGS_SHAPE)? {
-                let name = legend_layer(map, n)?;
-                let listed = class_rows(map, name);
-                let mut kept = Vec::new();
-                for class in classes.as_array().ok_or(HEADINGS_SHAPE)? {
-                    let class = class.as_str().ok_or(HEADINGS_SHAPE)?;
-                    if listed.is_empty() {
-                        return Err(format!("'{name}' has no classes to put under a heading; give its name in layers"));
+                let classes = classes.as_array().ok_or(HEADINGS_SHAPE)?;
+                let classes = classes.iter().map(|c| c.as_str().ok_or(HEADINGS_SHAPE)).collect::<Result<Vec<&str>, _>>()?;
+                let stale = !classes.is_empty() && classes.iter().all(|c| kept_class(n, c));
+                let name = match legend_layer(map, n) {
+                    Ok(name) => name.clone(),
+                    Err(_) if stale => n.clone(),
+                    Err(e) => return Err(e),
+                };
+                let listed = class_rows(map, &name);
+                let mut named = Vec::new();
+                for class in classes {
+                    if !kept_class(&name, class) {
+                        if listed.is_empty() {
+                            return Err(format!("'{name}' has no classes to put under a heading; give its name in layers"));
+                        }
+                        if !listed.iter().any(|c| c == class) {
+                            return Err(not_listed(&name, class, &listed));
+                        }
                     }
-                    if !listed.iter().any(|c| c == class) {
-                        return Err(not_listed(name, class, &listed));
-                    }
-                    if classes_named.iter().any(|(o, c)| o.eq_ignore_ascii_case(name) && c == class) {
+                    if classes_named.iter().any(|(o, c)| o.eq_ignore_ascii_case(&name) && c == class) {
                         return Err(format!("headings name class '{class}' of '{name}' twice"));
                     }
                     classes_named.push((name.clone(), class.to_string()));
-                    kept.push(class.to_string());
+                    named.push(class.to_string());
                 }
-                if !kept.is_empty() {
-                    heading.classes.entry(name.clone()).or_default().extend(kept);
+                if !named.is_empty() {
+                    heading.classes.entry(name).or_default().extend(named);
                 }
             }
+        }
+        if heading.names() == 0 {
+            return Err(format!(r#"the legend's heading '{text}' names no layer or class to put under it: give "layers" or "classes""#));
         }
         room = room
             .checked_sub(heading.names())

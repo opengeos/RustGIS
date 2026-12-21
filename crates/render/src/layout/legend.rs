@@ -300,6 +300,7 @@ pub(super) fn legend_line(
     #[cfg(test)]
     if pass != Pass::Halos {
         tests::LINES_DRAWN.with_borrow_mut(|d| d.as_mut().map(|d| d.push((s.to_string(), px))));
+        tests::LINES_AT.with_borrow_mut(|d| d.as_mut().map(|d| d.push((s.to_string(), x, y, px))));
     }
     if pass == Pass::Halos {
         if let Some(halo) = halo.drawn(color) {
@@ -1401,18 +1402,13 @@ pub fn class_row_labels(l: &rustgis_map::Layer) -> Vec<String> {
     entries.into_iter().map(|e| e.label).collect()
 }
 
-/// The rows of the legend of a frame's map. With `drawn` (from [`shown_legends`]) it shows what the
-/// frame draws: only the layers listed there, with their classes. Without, every class of every
-/// visible layer. `opts` leaves out `<all other values>`, the classes it hides and the layers it
-/// names, either way, and without `names` the name over a layer's classes or its legend picture: a
-/// layer drawn in one symbol keeps its row, whose name labels its swatch.
+/// [`legend_rows_headed`] under no headings, its rows alone.
 #[cfg(test)]
 pub(super) fn legend_rows<'a>(map: &'a Map, drawn: Option<&[(u32, Vec<LegendEntry>)]>, opts: &LegendOptions<'a>) -> Vec<LegendRow<'a>> {
     legend_rows_missing(map, drawn, opts).0
 }
 
-/// [`legend_rows`], and whether a WMS or WMTS legend picture was still on its way when the lookup
-/// that makes its rows was made (the row is then left out).
+/// [`legend_rows_headed`] under no headings, its rows and whether a picture was on its way.
 #[cfg(test)]
 pub(super) fn legend_rows_missing<'a>(
     map: &'a Map,
@@ -1423,12 +1419,20 @@ pub(super) fn legend_rows_missing<'a>(
     (rows, missing)
 }
 
-/// [`legend_rows_missing`] under `headings` (#5196): what no heading names first, as the map orders
-/// it, then each heading over its block, those of no row left out; in a block, its rows in the
-/// map's order, a layer's name over its classes in each block that has some. Headings lay out the
-/// columns themselves: a legend with any has no column breaks and no single row. With what the
-/// headings name that no row under them shows, each as `"<heading>": layer '<name>'` or
-/// `"<heading>": class '<label>' of '<layer>'`.
+/// The rows of the legend of a frame's map. With `drawn` (from [`shown_legends`]) it shows what the
+/// frame draws: only the layers listed there, with their classes. Without, every class of every
+/// visible layer. `opts` leaves out `<all other values>`, the classes it hides and the layers it
+/// names, either way, and without `names` the name over a layer's classes or its legend picture: a
+/// layer drawn in one symbol keeps its row, whose name labels its swatch. With whether a WMS or
+/// WMTS legend picture was still on its way when the lookup that makes its rows was made (the row
+/// is then left out).
+///
+/// Under `headings` (#5196): what no heading names first, as the map orders it, then each heading
+/// over its block, those of no row left out; in a block, its rows in the map's order, a layer's
+/// name over its classes in each block that has some. Headings lay out the columns themselves: a
+/// legend with any has no column breaks and no single row. With what the headings name that no row
+/// under them shows, each as `"<heading>": layer '<name>'` or `"<heading>": class '<label>' of
+/// '<layer>'`.
 pub(super) fn legend_rows_headed<'a>(
     map: &'a Map,
     drawn: Option<&[(u32, Vec<LegendEntry>)]>,
@@ -1771,18 +1775,7 @@ fn counted_name(name: &str, count: Option<u64>) -> std::borrow::Cow<'_, str> {
     count.map_or_else(|| name.into(), |n| format!("{name} ({n})").into())
 }
 
-/// The legend of a frame's map: its title, and its rows ([`legend_rows`]) under it in `columns`
-/// columns, each as wide as its widest row. As even as they go in the height the box leaves; in
-/// less, each is filled in turn and the last rows are left out. In a box too narrow they close up,
-/// so that none is left out for it: long labels run into the next, and the last column's past the
-/// box, as a long label does in one column. A `fit` other than manual first picks the columns and
-/// text size its rows are drawn at in the room the title leaves ([`fit_legend_patched`]); the title keeps
-/// the legend's own size, and the rows are then drawn as a manual legend of those. Either way its
-/// rows' point symbols are measured once, and their heights and texts once a size.
-///
-/// Whether a picture of its rows was still on its way, and, under a fit other than manual, what
-/// the fit drew them at ([`Fitted`]), which an export says when they still don't fit
-/// ([`unfitted_legends`]).
+/// [`legend_headed`] under no headings.
 #[cfg(test)]
 pub(super) fn legend_missing(
     pm: &mut Canvas,
@@ -1797,8 +1790,20 @@ pub(super) fn legend_missing(
     legend_headed(pm, r, map, ((title, subtitle), columns, fit, &[]), drawn, opts, ink, ppp)
 }
 
-/// [`legend_missing`] under its `headings` (#5196), each over its block of rows
-/// ([`legend_rows_headed`]).
+/// The legend of a frame's map: its title, and its rows ([`legend_rows_headed`]) under it in
+/// `columns` columns, each as wide as its widest row. As even as they go in the height the box
+/// leaves; in less, each is filled in turn and the last rows are left out. In a box too narrow they
+/// close up, so that none is left out for it: long labels run into the next, and the last column's
+/// past the box, as a long label does in one column. A `fit` other than manual first picks the
+/// columns and text size its rows are drawn at in the room the title leaves
+/// ([`fit_legend_patched`]); the title keeps the legend's own size, and the rows are then drawn as
+/// a manual legend of those. Either way its rows' point symbols are measured once, and their
+/// heights and texts once a size. Under its `headings` (#5196), each is drawn over its block of
+/// rows, and a block isn't split across columns unless it is taller than one.
+///
+/// Whether a picture of its rows was still on its way, and, under a fit other than manual, what
+/// the fit drew them at ([`Fitted`]), which an export says when they still don't fit
+/// ([`unfitted_legends`]).
 pub(super) fn legend_headed(
     pm: &mut Canvas,
     r: Rect,
@@ -2266,17 +2271,6 @@ fn asked_rows<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOn
     Some(with(&rows, &unshown))
 }
 
-/// What the headings of the legend `asked` of `map` name that no row under them shows (#5196): a
-/// layer or class the legend leaves out, or the frame doesn't draw at the renderer's scale
-/// denominator `scale`; or a layer whose every listed class another heading names. `None` when a
-/// listed layer's complete source can't be read.
-pub fn legend_headings_unshown(map: &mut Map, scale: f64, asked: &LegendAsked) -> Option<Vec<String>> {
-    if asked.headings.is_empty() {
-        return Some(Vec::new());
-    }
-    asked_rows(map, scale, asked, |_, unshown| unshown.to_vec())
-}
-
 /// [`legend_sizes_mm`] of the legend `asked`: its size in one column, in two and so on, in mm.
 pub fn legend_sizes_asked_mm(map: &mut Map, scale: f64, asked: &LegendAsked) -> Option<[(f64, f64); MAX_LEGEND_COLUMNS]> {
     sizes_asked_mm(map, scale, asked)
@@ -2286,24 +2280,33 @@ pub fn legend_sizes_asked_mm(map: &mut Map, scale: f64, asked: &LegendAsked) -> 
 /// larger `N` doesn't build.
 fn sizes_asked_mm<const N: usize>(map: &mut Map, scale: f64, asked: &LegendAsked) -> Option<[(f64, f64); N]> {
     const { assert!(N <= MAX_LEGEND_COLUMNS) };
-    asked_measures(map, scale, asked, |m| std::array::from_fn(|i| measure_mm(m, i + 1)))
+    asked_measures(map, scale, asked, |m, _| std::array::from_fn(|i| measure_mm(m, i + 1)))
 }
 
 /// [`legend_sizes_asked_mm`] in `columns` columns alone (taken into range as a legend takes them,
 /// [`legend_columns_in_range`]), in mm: what a legend laid out in them needs, no other column
 /// count measured.
 pub fn legend_size_asked_mm(map: &mut Map, scale: f64, asked: &LegendAsked, columns: usize) -> Option<(f64, f64)> {
-    let columns = legend_columns_in_range(columns);
-    asked_measures(map, scale, asked, |m| measure_mm(m, columns))
+    legend_size_asked_unshown_mm(map, scale, asked, columns).map(|(size, _)| size)
 }
 
-/// The rows of the legend `asked` ([`asked_rows`]) measured at its text size, given to `with`.
-fn asked_measures<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOnce(Measured<'_, '_>) -> T) -> Option<T> {
+/// [`legend_size_asked_mm`] with, from the same pass, what the legend's headings name that no row
+/// under them shows (#5196): a layer or class the legend leaves out, or the frame doesn't draw at
+/// the renderer's scale denominator `scale`; or a layer whose every listed class another heading
+/// names. Each as `"<heading>": layer '<name>'` or `"<heading>": class '<label>' of '<layer>'`.
+pub fn legend_size_asked_unshown_mm(map: &mut Map, scale: f64, asked: &LegendAsked, columns: usize) -> Option<((f64, f64), Vec<String>)> {
+    let columns = legend_columns_in_range(columns);
+    asked_measures(map, scale, asked, |m, unshown| (measure_mm(m, columns), unshown.to_vec()))
+}
+
+/// The rows of the legend `asked` ([`asked_rows`]) measured at its text size, given to `with` with
+/// what its headings name that no row shows.
+fn asked_measures<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl FnOnce(Measured<'_, '_>, &[String]) -> T) -> Option<T> {
     let size = legend_size(asked.text_size);
-    asked_rows(map, scale, asked, |rows, _| {
+    asked_rows(map, scale, asked, |rows, unshown| {
         let sides = symbol_sides(rows, scale);
         let sizes = RowSizes::of(rows, &sides, size, asked.look());
-        with(Measured::new(rows, &sides, &sizes))
+        with(Measured::new(rows, &sides, &sizes), unshown)
     })
 }
 
@@ -2325,10 +2328,22 @@ pub fn legend_fitted_mm(
     (columns, fit): (usize, LegendFit),
     room_mm: (f64, f64),
 ) -> Option<LegendFitted> {
+    legend_fitted_unshown_mm(map, scale, asked, (columns, fit), room_mm).map(|(f, _)| f)
+}
+
+/// [`legend_fitted_mm`] with, from the same pass, what the legend's headings name that no row under
+/// them shows, as [`legend_size_asked_unshown_mm`] gives it.
+pub fn legend_fitted_unshown_mm(
+    map: &mut Map,
+    scale: f64,
+    asked: &LegendAsked,
+    (columns, fit): (usize, LegendFit),
+    room_mm: (f64, f64),
+) -> Option<(LegendFitted, Vec<String>)> {
     let room = ((room_mm.0 * PT_PER_MM) as f32, (room_mm.1 * PT_PER_MM) as f32);
-    asked_rows(map, scale, asked, |rows, _| {
+    asked_rows(map, scale, asked, |rows, unshown| {
         let f = fit_legend_patched(rows, asked.look(), (columns, fit), room, (scale, asked.text_size));
-        LegendFitted { columns: f.columns, text_size: f.text_size, too_wide: f.too_wide, too_tall: f.too_tall }
+        (LegendFitted { columns: f.columns, text_size: f.text_size, too_wide: f.too_wide, too_tall: f.too_tall }, unshown.to_vec())
     })
 }
 

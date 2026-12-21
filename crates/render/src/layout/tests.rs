@@ -40,6 +40,9 @@ thread_local! {
     /// While a test collects them (`Some`): each line of text a legend drew in ink on this
     /// thread, with its size in pixels, as [`legend_line`] was given them.
     pub(super) static LINES_DRAWN: std::cell::RefCell<Option<Vec<(String, f32)>>> = const { std::cell::RefCell::new(None) };
+    /// While a test collects them (`Some`): as [`LINES_DRAWN`], each line with where it was drawn,
+    /// `(text, x, y, px)`.
+    pub(super) static LINES_AT: std::cell::RefCell<Option<Vec<(String, f32, f32, f32)>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `rows` at 1:`scale`, measured at `size` times the default as the drawing measures them

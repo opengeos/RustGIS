@@ -793,7 +793,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     let new_headings = {
         let l = s.project.layouts.get(li).ok_or("no layout")?;
         match l.element(id).map(|e| &e.kind) {
-            Some(ElementKind::Legend { frame, .. }) => legend_headings(s, (l, *frame), p)?,
+            Some(ElementKind::Legend { frame, headings, .. }) => legend_headings(s, (l, *frame), &headings.list, p)?,
             _ if p.get("headings").is_some_and(|v| !v.is_null()) => return Err(ONLY_LEGEND_HEADINGS.into()),
             _ => None,
         }
