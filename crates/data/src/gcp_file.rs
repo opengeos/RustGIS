@@ -288,7 +288,11 @@ fn read_table(text: &str, format: Format) -> Result<Loaded, String> {
             // A header is a first line of names, some of which are columns; a line with a number in it, or one that names none, is
             // a data line (`x,2,3,4` is a row to skip and count, not a header with no columns).
             if cells.iter().all(|c| number(c).is_none()) && named.iter().any(|k| *k != Column::Other) {
-                // A header: columns by name. A `.points` header must name the four that matter.
+                // A header: columns by name. A `.points` header must name the four that matter, and starts with mapX: one that
+                // doesn't is a CSV saved under another name, whose `sourceY` isn't a row with its sign changed.
+                if format == Format::Points && named.first() != Some(&Column::X) {
+                    return Err(format!("line {n}: a QGIS points file's header starts with mapX"));
+                }
                 // The names this reader has no use for, but a `.points` file's own offsets, which it documents as ignored.
                 let unread: Vec<String> = cells
                     .iter()
@@ -727,6 +731,17 @@ mod tests {
     fn a_points_header_without_its_residual_column_is_points_when_asked() {
         let t = "#CRS: EPSG:4326\nmapX,mapY,sourceX,sourceY,enable\n1,2,3,-4,1\n";
         assert_eq!(read(t, Some(Format::Points)).unwrap().points[0].row, 4.0);
+    }
+
+    #[test]
+    fn a_csv_order_header_forced_as_points_is_refused_not_read_backwards() {
+        // The pane forces `points` for a `.points` name: a CSV saved under it has `sourceY` as a row, not with its sign changed.
+        let csv = "sourceX,sourceY,mapX,mapY\n1,2,3,4\n";
+        assert!(read(csv, Some(Format::Points)).unwrap_err().contains("starts with mapX"));
+        assert_eq!(read(csv, None).unwrap().points[0].row, 2.0, "read as CSV sourceY is the row it says");
+        // The QGIS order, with or without its residual column, reads.
+        let qgis = "#CRS: EPSG:4326\nmapX,mapY,sourceX,sourceY,enable\n1,2,3,-4,1\n";
+        assert_eq!(read(qgis, Some(Format::Points)).unwrap().points[0].row, 4.0);
     }
 
     #[test]
