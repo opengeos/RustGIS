@@ -326,6 +326,9 @@ fn session_of(i: ee_auth::Info) -> Value {
     if let Some(account) = i.account {
         v["account"] = json!(account);
     }
+    if let Some(e) = i.renewal_error {
+        v["renewalError"] = json!(e);
+    }
     if i.expired {
         v["note"] = json!(EXPIRED);
     }
@@ -339,6 +342,7 @@ const EXPIRED: &str = "the access token has expired: sign in again (ee.signIn)";
 const KEY: &str = "serviceAccountKey is the path of a Google service account's JSON key file (text)";
 
 /// What `ee.signOut` says of a service account's sign-in.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 const NOT_REVOKED: &str =
     "the service account's access token was forgotten here, not revoked at Google: it stays valid there until it expires";
 
@@ -362,6 +366,7 @@ fn revocation() -> Value {
         Some(Revoked::Sending) => json!({"state": "revoking"}),
         Some(Revoked::Done) => json!({"state": "revoked"}),
         Some(Revoked::Failed(e)) => json!({"state": "failed", "error": e}),
+        Some(Revoked::NotRevoked) => json!({"state": "notRevoked", "note": NOT_REVOKED}),
     }
 }
 
@@ -441,7 +446,7 @@ fn sign_in(s: &mut Session, p: &Value) -> CmdResult {
         required_parameter(
             p,
             "clientId",
-            "clientId is the client ID of a Desktop app OAuth client in your Google Cloud project (text, ending in .apps.googleusercontent.com)",
+            "clientId is the client ID of a Desktop app OAuth client in your Google Cloud project (text, ending in .apps.googleusercontent.com), or give serviceAccountKey, the path of a service account's JSON key file, to sign in without a browser",
         )
     })?;
     if !ee_auth::valid_client_id(client_id) {
@@ -501,18 +506,17 @@ fn sign_out(_s: &mut Session, _p: &Value) -> CmdResult {
     ee_auth::cancel_sign_in();
     let revocation = ee_auth::sign_out_client();
     let signed_out = revocation.is_some();
-    let revoking = revocation.as_ref().is_some_and(|(_, r)| r.is_some());
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some((client_id, Some(r))) = revocation {
-        ee_auth::revoke(client_id, r);
+    match revocation {
+        Some((client_id, Some(r))) => ee_auth::revoke(client_id, r),
+        Some((_, None)) => ee_auth::not_revoked(),
+        None => {}
     }
     #[cfg(target_arch = "wasm32")]
     let _ = revocation;
     let mut out = json!({"signedOut": signed_out, "session": Value::Null});
-    if revoking {
+    if signed_out {
         out["signOut"] = self::revocation();
-    } else if signed_out {
-        out["signOut"] = json!({"state": "notRevoked", "note": NOT_REVOKED});
     }
     Ok(out)
 }
@@ -789,7 +793,7 @@ mod tests {
             );
         }
         // Spaces around a project ID are trimmed: the client ID is what's missing.
-        let client = "clientId is the client ID of a Desktop app OAuth client in your Google Cloud project (text, ending in .apps.googleusercontent.com)";
+        let client = "clientId is the client ID of a Desktop app OAuth client in your Google Cloud project (text, ending in .apps.googleusercontent.com), or give serviceAccountKey, the path of a service account's JSON key file, to sign in without a browser";
         assert_eq!(refusal(json!({"project": " my-ee-project "})), format!("[error.missing-parameter] {client}"));
         for junk in [json!(null), json!(false), json!(["a"])] {
             assert_eq!(

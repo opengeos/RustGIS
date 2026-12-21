@@ -164,6 +164,8 @@ struct Session {
     came_by_force: bool,
     /// A service account's sign-in: renewed with its key, read again from the file each time.
     service: Option<Service>,
+    /// Why the last renewal failed while the session was kept, until one lands.
+    renewal_error: Option<String>,
 }
 
 /// A service account's sign-in: its key file and its address. The key itself is never kept.
@@ -203,6 +205,9 @@ pub struct Info {
     pub expired: bool,
     /// A service account's sign-in: the account's address (`None`: a user's, in the browser).
     pub account: Option<String>,
+    /// Why the last renewal failed (Google not reached, a key file that can't be read), until one
+    /// lands: never a token or a key.
+    pub renewal_error: Option<String>,
 }
 
 impl Session {
@@ -213,6 +218,7 @@ impl Session {
             renews: self.refresh_token.is_some() || self.service.is_some(),
             expired: self.expires_at <= now,
             account: self.service.as_ref().map(|k| k.email.clone()),
+            renewal_error: self.renewal_error.clone(),
         }
     }
 }
@@ -236,6 +242,7 @@ fn keep_session(project: &str, client_id: &str, client_secret: Option<&str>, ser
         forcing: false,
         came_by_force: false,
         service,
+        renewal_error: None,
     };
     let info = s.info(now_secs());
     *session() = Some(s);
@@ -343,6 +350,7 @@ pub fn renewal_done(r: &Renewal, answer: Result<&[u8], String>) {
                 s.refresh_token = grant.refresh_token;
             }
             s.came_by_force = std::mem::take(&mut s.forcing);
+            s.renewal_error = None;
         }
         Ok(Err(e)) => {
             log::warn!("{}: the Earth Engine sign-in ended: {e}", s.project);
@@ -351,6 +359,7 @@ pub fn renewal_done(r: &Renewal, answer: Result<&[u8], String>) {
         Err(e) => {
             log::warn!("{}: couldn't renew the Earth Engine sign-in: {e}", s.project);
             s.retry_at = now_secs() + RETRY_RENEWAL;
+            s.renewal_error = Some(e.chars().take(300).collect());
         }
     }
 }
@@ -428,6 +437,8 @@ mod native {
         Sending,
         Done,
         Failed(String),
+        /// A service account's sign-out: its access token was forgotten, not revoked.
+        NotRevoked,
     }
 
     pub(super) const CANCELLED: &str = "the sign-in was cancelled";
@@ -642,6 +653,11 @@ mod native {
         }
     }
 
+    /// Tells a service account's sign-out: its token was forgotten here, not revoked at Google.
+    pub fn not_revoked() {
+        flow().revoked = Some(Revoked::NotRevoked);
+    }
+
     /// Sends a sign-out's revocation off the caller's thread; [`revoked`] tells how it went. A
     /// thread refused is told at once.
     pub fn revoke(client_id: String, r: Revocation) {
@@ -728,6 +744,8 @@ mod native {
         cancel_sign_in();
         let mut f = flow();
         f.started += 1;
+        // What an earlier sign-out's revocation said belongs to a sign-in no longer shown.
+        f.revoked = None;
         let service = super::Service { path: path.to_path_buf(), email };
         let info = super::keep_session(project, "", None, Some(service), grant);
         f.progress = Progress::Done(info.clone());

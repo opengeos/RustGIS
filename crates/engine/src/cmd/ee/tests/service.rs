@@ -34,7 +34,7 @@ fn a_service_account_key_is_refused_with_what_it_takes() {
     for junk in [json!(false), json!(7), json!(["k.json"]), json!(""), json!(" \t ")] {
         assert_eq!(refusal(json!({"project": project, "serviceAccountKey": junk})), key, "{junk}");
     }
-    let client = "[error.missing-parameter] clientId is the client ID of a Desktop app OAuth client in your Google Cloud project (text, ending in .apps.googleusercontent.com)";
+    let client = "[error.missing-parameter] clientId is the client ID of a Desktop app OAuth client in your Google Cloud project (text, ending in .apps.googleusercontent.com), or give serviceAccountKey, the path of a service account's JSON key file, to sign in without a browser";
     assert_eq!(refusal(json!({"project": project, "serviceAccountKey": null})), client);
     let both = "[error.invalid-parameter] serviceAccountKey signs in without the browser: leave out clientId, clientSecret and port, which are the browser's sign-in";
     for extra in ["clientId", "clientSecret", "port"] {
@@ -65,8 +65,9 @@ fn a_service_account_key_signs_in_without_the_browser() {
     let mut s = Session::new(crate::Project::default());
     let signed = s.run("ee.signIn", &json!({"project": "my-ee-project", "serviceAccountKey": path.display().to_string()}));
     let request = asked.recv().unwrap();
-    let status = status();
+    let kept = status();
     let out = s.run("ee.signOut", &json!({}));
+    let after = status();
     ee_maps::set_test_api(None);
     std::fs::remove_file(&path).unwrap();
     let signed = signed.unwrap();
@@ -74,17 +75,34 @@ fn a_service_account_key_signs_in_without_the_browser() {
     assert_eq!(signed["session"]["kind"], "serviceAccount");
     assert_eq!(signed["session"]["account"], SA);
     assert_eq!(signed["session"]["renews"], true);
-    assert_eq!(status["session"], signed["session"]);
-    assert_eq!(status["signIn"], json!({"state": "signedIn", "project": "my-ee-project"}));
+    assert_eq!(kept["session"], signed["session"]);
+    assert_eq!(kept["signIn"], json!({"state": "signedIn", "project": "my-ee-project"}));
     let (head, body) = request.split_once("\r\n\r\n").unwrap();
     assert!(head.starts_with("POST /token HTTP/1.1"), "{head}");
     assert!(body.starts_with("grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=ey"), "{body}");
     let out = out.unwrap();
     assert_eq!(out["signOut"], json!({"state": "notRevoked", "note": NOT_REVOKED}));
+    assert_eq!(after["signOut"], out["signOut"]);
     assert_eq!(out["signedOut"], true);
     assert!(ee_auth::signed_in().is_none());
-    let shown = format!("{signed} {status} {out} {:?}", s.notices);
+    let shown = format!("{signed} {kept} {after} {out} {:?}", s.notices);
     for secret in [&b64[..40], &b64[b64.len() - 40..], "PRIVATE KEY", "sa-token", "0123456789abcdef"] {
         assert!(!shown.contains(secret), "{secret}: {shown}");
     }
+}
+
+/// Why the last renewal failed is shown with the session, and nothing when none did.
+#[test]
+fn the_status_says_why_a_renewal_failed() {
+    let info = |renewal_error: Option<&str>| ee_auth::Info {
+        project: "my-ee-project".into(),
+        expires_at: 4_102_444_800,
+        renews: true,
+        expired: false,
+        account: Some(SA.into()),
+        renewal_error: renewal_error.map(str::to_string),
+    };
+    let why = "/keys/k.json now holds another service account's key: sign in again (ee.signIn)";
+    assert_eq!(session_of(info(Some(why)))["renewalError"], why);
+    assert!(session_of(info(None)).get("renewalError").is_none());
 }

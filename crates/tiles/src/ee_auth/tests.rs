@@ -352,7 +352,7 @@ fn a_service_account_s_request_is_signed_for_read_only_earth_engine() {
     let jwt = service::assertion(&key, 1_700_000_000).unwrap();
     let (header, claims) = verified(&jwt);
     assert_eq!(header, serde_json::json!({"alg": "RS256", "typ": "JWT"}));
-    assert_eq!(claims, serde_json::json!({"iss": SA, "scope": SCOPE, "aud": TOKEN, "iat": 1_700_000_000, "exp": 1_700_003_600}));
+    assert_eq!(claims, serde_json::json!({"iss": SA, "scope": SCOPE, "aud": TOKEN, "iat": 1_699_999_990, "exp": 1_700_003_590}));
     assert_eq!(service::token_body("a.b.c"), "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Ajwt-bearer&assertion=a.b.c");
 }
 
@@ -485,8 +485,31 @@ fn a_renewal_with_another_account_s_key_sends_nothing() {
         sent.set(true);
         Err("not sent".into())
     });
+    let error = signed_in().and_then(|i| i.renewal_error);
     let _ = sign_out();
     std::fs::remove_file(&path).unwrap();
     assert!(!sent.get());
     assert_eq!(fresh.as_deref(), Some("Bearer sa-1"));
+    let said = format!("{} now holds another service account's key: sign in again (ee.signIn)", path.display());
+    assert_eq!(error, Some(said));
+}
+
+/// A service account's sign-in after a browser sign-in's sign-out no longer shows that sign-out's
+/// revocation; its own sign-out says its token wasn't revoked.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_service_account_s_sign_out_says_its_own_outcome() {
+    let _turn = one_at_a_time();
+    let _ = sign_out();
+    let r = Revocation { endpoint: REVOKE.into(), body: "token=t".into() };
+    revoke_with("42-x.apps.googleusercontent.com", &r, |_, _| Ok((200, Vec::new())));
+    assert_eq!(revoked(), Some(Revoked::Done));
+    let grant = Grant { access_token: "sa-1".into(), refresh_token: None, expires_at: i64::MAX, username: String::new() };
+    sign_in_service("my-ee-project", std::path::Path::new("k.json"), SA.into(), grant);
+    let while_signed_in = revoked();
+    let out = sign_out_client();
+    not_revoked();
+    assert_eq!(while_signed_in, None);
+    assert!(matches!(&out, Some((_, None))));
+    assert_eq!(revoked(), Some(Revoked::NotRevoked));
 }

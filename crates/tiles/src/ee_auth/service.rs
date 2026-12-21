@@ -17,6 +17,8 @@ use crate::arcgis_auth::{Grant, form};
 const MAX_KEY_FILE: u64 = 64 << 10;
 /// A signed assertion's lifetime, the longest Google takes (seconds).
 const ASSERTION_LIFETIME: i64 = 3600;
+/// How far back a signed assertion is dated, for a clock running ahead of Google's (seconds).
+const CLOCK_SKEW: i64 = 10;
 /// The grant type of a signed assertion (RFC 7523).
 const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
@@ -72,11 +74,12 @@ pub(super) fn parse_key(text: &[u8], shown: &str) -> Result<Key, String> {
 }
 
 /// The signed assertion (a JWT) asking Google for [`SCOPE`] for `key`'s account at `now` (Unix
-/// seconds), valid for an hour.
+/// seconds), dated [`CLOCK_SKEW`] back and valid for an hour from then.
 pub(super) fn assertion(key: &Key, now: i64) -> Result<String, String> {
     let b64 = |b: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b);
     let header = json!({"alg": "RS256", "typ": "JWT"});
-    let claims = json!({"iss": key.email, "scope": SCOPE, "aud": TOKEN, "iat": now, "exp": now + ASSERTION_LIFETIME});
+    let claims =
+        json!({"iss": key.email, "scope": SCOPE, "aud": TOKEN, "iat": now - CLOCK_SKEW, "exp": now - CLOCK_SKEW + ASSERTION_LIFETIME});
     let signed = format!("{}.{}", b64(header.to_string().as_bytes()), b64(claims.to_string().as_bytes()));
     let mut signature = vec![0; key.pair.public().modulus_len()];
     key.pair
