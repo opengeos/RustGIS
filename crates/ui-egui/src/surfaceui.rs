@@ -120,7 +120,7 @@ pub(crate) fn follow(app: &mut RustGisApp) -> bool {
     let mark = app.session.notice_mark();
     let result = match answer {
         Ok(read) => {
-            let result = app.run_read(pending.command, pending.params.clone(), read, None);
+            let result = app.run_read(pending.command, pending.params.clone(), read, None, None, None);
             if result.is_ok() {
                 app.map.invalidate();
             }

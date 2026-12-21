@@ -1374,6 +1374,7 @@ pub(crate) fn outcome_line(outcome: Outcome) -> Option<&'static str> {
     match outcome {
         Outcome::Unchanged => Some(tl!("Nothing was changed.")),
         Outcome::ProjectUnchanged => Some(tl!("The project wasn't changed.")),
+        Outcome::NotAdded => Some(tl!("Nothing was added.")),
         _ => None,
     }
 }
@@ -1417,13 +1418,9 @@ pub(crate) fn failure_heading(session: &Session, command: &str, failed: &Failed,
         ("share.exportLayer" | "share.exportRaster", Some(layer), _) => {
             return crate::i18n::fmt_raw("Couldn't export {layer}.", &[("layer", layer)]);
         }
-        // Add Data has no layer until it succeeds: the file it was given is what failed.
-        ("layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addLayerFile", None, Some(file)) => {
-            return crate::i18n::fmt_raw("Couldn't add {file}.", &[("file", file)]);
-        }
-        ("layer.addData" | "layer.addDataBytes" | "layer.addDataText" | "layer.addLayerFile", None, None) if given.is_some() => {
-            return tl_raw!("Couldn't add data.").to_string();
-        }
+        // Data being added has no layer until it succeeds: the file it was given is what failed.
+        (command, None, Some(file)) if ADDS.contains(&command) => return crate::i18n::fmt_raw("Couldn't add {file}.", &[("file", file)]),
+        (command, None, None) if ADDS.contains(&command) && given.is_some() => return tl_raw!("Couldn't add data.").to_string(),
         _ => {}
     }
     let name = failed_name(session, command, Some(failed));
@@ -1431,6 +1428,28 @@ pub(crate) fn failure_heading(session: &Session, command: &str, failed: &Failed,
         Some(layer) => crate::i18n::fmt_raw("Couldn't run {command} on {layer}.", &[("command", name), ("layer", layer)]),
         None => crate::i18n::fmt_raw("Couldn't run {command}.", &[("command", name)]),
     }
+}
+
+/// The commands that add a file to the map, whose failure names that file while no layer does.
+const ADDS: [&str; 8] = [
+    "layer.addData",
+    "layer.addDataBytes",
+    "layer.addDataText",
+    "layer.addDatabase",
+    "layer.addDownload",
+    "layer.addLayerFile",
+    "layer.addPhotos",
+    "layer.addUrl",
+];
+
+/// The file `command` was asked to add ([`Failed::file_of`]), for work the window lands later: a
+/// read on its thread, a download. None for a command that adds none, or parameters that name none.
+pub(crate) fn added_file(command: &str, params: &Value) -> Option<String> {
+    if !ADDS.contains(&command) {
+        return None;
+    }
+    let text = |key: &str| params.get(key).and_then(Value::as_str).filter(|text| !text.trim().is_empty());
+    ["path", "fileName", "database", "folder", "url"].into_iter().find_map(text).and_then(Failed::file_of)
 }
 
 /// The fix's button, small as the pane's other buttons are, or at least `finger` points on a side

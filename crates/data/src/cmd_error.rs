@@ -11,6 +11,11 @@ pub enum Outcome {
     Unchanged,
     /// The project is as it was. A file, service or setting the command reaches may not be.
     ProjectUnchanged,
+    /// What the command was asked to add (a file, an address, a service's layer) wasn't added:
+    /// its read or download failed before anything was put in the project. The project may have
+    /// changed meanwhile by other hands, so nothing more is claimed. Said only where the window
+    /// lands work it started in the background, never by `Session::run_detailed`.
+    NotAdded,
     /// Not known: nothing is claimed.
     #[default]
     NotStated,
@@ -22,6 +27,7 @@ impl Outcome {
         match self {
             Self::Unchanged => Some("unchanged"),
             Self::ProjectUnchanged => Some("projectUnchanged"),
+            Self::NotAdded => Some("notAdded"),
             Self::NotStated => None,
         }
     }
