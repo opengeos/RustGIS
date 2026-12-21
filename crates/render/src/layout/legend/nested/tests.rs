@@ -547,7 +547,7 @@ fn an_oversized_nested_block_without_memory_says_so_once() {
     let entries = l.renderer.legend();
     assert!(entries.len() >= 2);
     let block: Vec<(LegendEntry, Ink)> =
-        entries.into_iter().map(|en| (en, Ink { up: 10.0, down: 10.0, side: 20.0, plain: false })).collect();
+        entries.into_iter().map(|en| (en, Ink { up: 10.0, down: 10.0, side: 20.0, plain: false, no_edge: false })).collect();
     let none = Rgba::new(0, 0, 0, 0);
     let run = |fail: bool| {
         let mut pm = Pixmap::new(120, 120).unwrap();

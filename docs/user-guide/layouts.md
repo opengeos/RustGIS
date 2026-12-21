@@ -882,7 +882,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     draws the row as a polygon's patch or a line's zigzag (a line drawn as a box is clear inside
     unless given a fill). Each key left out keeps the symbol's, and the marker stays the symbol's.
     A patched row is drawn plain: the layer's stacked strokes and fills, with their dashes and
-    hatches, aren't drawn in it. `{"<layer>": {…}}` gives one patch to all of a layer's rows, and
+    hatches, aren't drawn in it. In a block of nested sizes a patched marker takes the patch too,
+    and one whose patch gives a width gets no edge in the legend's ink. `{"<layer>": {…}}` gives one patch to all of a layer's rows, and
     `{"<layer>": {"<class label>": {…}}}` one to a class, named as in `"classLabels"`. A layer's
     patch replaces what it had, a class's that class's; a class's patch on a layer of one patch
     gives that patch to its other classes, each its own from then on. A layer's or class's `null`

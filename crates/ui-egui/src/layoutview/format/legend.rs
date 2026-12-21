@@ -738,6 +738,8 @@ fn reset_button(ui: &mut Ui, class: Option<&str>, name: &str) -> Option<(PatchPi
 /// whose `own` patch the picked colour joins.
 fn patch_change(layer: &str, class: Option<&str>, own: Option<&LegendPatch>, pick: PatchPick) -> Value {
     let patch = match pick {
+        // A class's `{}`, as a class labelled like a patch's key (`fill`) takes it; a layer's `null`.
+        PatchPick::Reset if class.is_some() => json!({}),
         PatchPick::Reset => Value::Null,
         PatchPick::Colour(key, c) => {
             let own = own.copied().unwrap_or_default();

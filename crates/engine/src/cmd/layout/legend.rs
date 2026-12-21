@@ -1037,7 +1037,6 @@ pub(in crate::cmd::layout) fn legend_patches(
                             }
                         }
                     }
-                    room = room.checked_sub(o.len() + classes.len()).ok_or_else(too_many)?;
                     for (class, c) in o {
                         let had = before.is_some_and(|b| b.contains_key(class));
                         if !had && listed.is_empty() {
@@ -1052,6 +1051,9 @@ pub(in crate::cmd::layout) fn legend_patches(
                         };
                         classes.push((class.clone(), patch));
                     }
+                    // What it keeps counts, not what it takes away.
+                    let kept = classes.iter().filter(|(_, p)| p.is_some_and(|p| !p.is_empty())).count();
+                    room = room.checked_sub(kept).ok_or_else(too_many)?;
                     GivenLayerPatch::Classes(classes)
                 } else {
                     room = room.checked_sub(1).ok_or_else(too_many)?;
