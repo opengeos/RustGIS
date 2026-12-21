@@ -181,6 +181,27 @@ fn ink_reads_a_cut_picture_by_its_shape() {
     assert_eq!(over_dark((0.0, 0.0, 100.0, 100.0), PictureClip::Rectangle, wide), PAGE, "beside the fitted image");
 }
 
+/// A turned cut picture (#5200) is read as it is drawn, turned about its centre: an ellipse 80 by
+/// 20 mm centred 16 mm below the table's centre, turned a quarter, covers that centre.
+#[test]
+fn ink_reads_a_turned_cut_picture_as_drawn() {
+    let under = |rotation: f64| {
+        move |l: &mut Layout| {
+            covering(DARK)(l);
+            let mut kind = ElementKind::picture(String::new(), None);
+            if let ElementKind::Picture { clip, .. } = &mut kind {
+                *clip = PictureClip::Ellipse;
+            }
+            let id = l.add("Picture", (-10.0, 36.0, 80.0, 20.0), kind);
+            if let Some(e) = l.elements.iter_mut().find(|e| e.id == id) {
+                e.set_rotation(rotation);
+            }
+        }
+    };
+    assert_eq!(inked(PAGE, None, under(0.0), nothing), PAGE, "beside the unturned ellipse, over the dark");
+    assert_eq!(inked(PAGE, None, under(90.0), nothing), INK, "inside the turned ellipse");
+}
+
 /// A cut picture's background (#5200) is read along its shape, grown by its padding: a dark one
 /// 3 mm round a picture at (32, 32) has the element's centre (30, 30) in its box, not its shape.
 #[test]

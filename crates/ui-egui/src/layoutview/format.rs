@@ -595,9 +595,11 @@ pub(super) fn first_ink(layout: &Layout, e: &Element) -> rustgis_engine::map::Rg
 /// show, and it has no one colour of its own. A map covers its shape, a picture its image as drawn,
 /// fitted and centred in its box (transparent pixels counted as covering), or the whole box where
 /// it doesn't decode and a placeholder is drawn; a picture cut to a shape (#5200) covers that
-/// shape, with its image or its placeholder. Only an uncut picture whose box holds the point is
-/// decoded.
+/// shape, with its image or its placeholder, turned as the picture is. Only an uncut picture whose
+/// box holds the point is decoded.
 fn hides(e: &Element, (x, y): (f64, f64)) -> bool {
+    // A turned picture is drawn turned about its centre, so the point is read in its unturned box.
+    let (x, y) = e.unturned(x, y);
     // The point in the box's unit square, and from the box's centre in millimetres.
     let (u, v) = ((x - e.x) / e.w, (y - e.y) / e.h);
     let (dx, dy) = (x - e.x - e.w / 2.0, y - e.y - e.h / 2.0);
