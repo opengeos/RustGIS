@@ -5,7 +5,7 @@
 //! rounded outward, so it finds every row a look at each kept box finds, and some more, which the
 //! callers' own test of the kept box leaves out.
 //!
-//! It is made the first time it is asked for after the boxes are made, and kept until they are
+//! It is made the second time it is asked for after the boxes are made, and kept until they are
 //! made again: any change to the geometry, the projection, the coordinate system or the rows read
 //! makes new boxes ([`crate::Layer::projected_in`]), and the index made from the old ones goes
 //! with them. It holds no copy of the boxes and no geometry: a row's id and box (20 bytes) and its
@@ -62,7 +62,10 @@ struct State {
     building: Option<u64>,
     /// The last ticket given.
     tickets: u64,
+    /// Whether `of` was asked for once, without an index: the next ask packs one.
+    asked: bool,
     /// No index is made for `of`: too large for the memory planned, or its worker couldn't start.
+    /// It stays refused until the boxes are made again, even if memory is freed meanwhile.
     refused: bool,
 }
 
@@ -147,7 +150,13 @@ impl Cache {
         if s.refused || s.building.is_some() {
             return None;
         }
-        // Held while it is kept: refused past what the memory planned for it holds.
+        // Packed only when the same boxes are asked for again: boxes made anew on each change (an
+        // edit, a new read) are looked at row by row once rather than packed and thrown away.
+        if !s.asked {
+            s.asked = true;
+            return None;
+        }
+        // The index is kept, so it is refused when more than the memory planned for it.
         let most = rustgis_data::memory::planned(FLOOR_ROWS, usize::MAX, PACKING_BYTES as u64);
         let Some(gathered) = (n <= most).then(|| gather(boxes)).flatten() else {
             s.refused = true;

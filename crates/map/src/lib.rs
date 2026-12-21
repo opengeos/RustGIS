@@ -2487,7 +2487,7 @@ impl Layer {
     /// The rows of [`Layer::projected_cache`] whose kept box ([`Layer::projected_extents`])
     /// `wanted` may accept, ascending, for a search that tests each row's box first (#2330): a
     /// superset of those it accepts, rows without a kept box included. Found through an index of
-    /// the boxes ([`hit_index`]) made the first time it is asked for after they are made, and kept
+    /// the boxes ([`hit_index`]) made the second time it is asked for after they are made, and kept
     /// until they are made again; every row on a layer of fewer than [`hit_index::MIN_ROWS`] or
     /// while the index is packed on a worker. `wanted` must accept every box around a box it
     /// accepts (a box met, a place within a distance of it), as it is asked of boxes rounded
@@ -2598,6 +2598,10 @@ impl Layer {
             if other.is_cached(&other.projected_for) {
                 self.projected = other.projected.clone();
                 self.projected_own = other.projected_own;
+                if !std::sync::Arc::ptr_eq(&self.projected_extents, &other.projected_extents) {
+                    // An index of other boxes goes with them.
+                    self.hit_index = Default::default();
+                }
                 self.projected_extents = other.projected_extents.clone();
                 self.projected_vertices = other.projected_vertices;
                 self.thinned = other.thinned.clone();
@@ -9245,7 +9249,9 @@ mod tests {
         let p = lonlat_to_merc(Coord::new(-50.0, -20.0));
         m.layers[0].projected_in(&flat, &key);
         let rows = m.layers[0].projected_cache().len();
-        // The first look starts the packing and looks at every row.
+        // The first look at new boxes looks at every row; the second starts the packing, and
+        // looks at every row too.
+        assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows);
         assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows);
         let wait = std::time::Instant::now();
         while m.layers[0].hit_index_building() {
@@ -9268,9 +9274,14 @@ mod tests {
         };
         edit(&mut m, 0.1);
         assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows);
+        assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows);
         edit(&mut m, 0.2);
         // Whether or not that packing ended meanwhile, its index isn't used for the new boxes.
         assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows, "an index of the old boxes was used");
+        // Boxes made anew on each change, asked for once each (a drag), are never packed.
+        edit(&mut m, 0.3);
+        assert_eq!(m.layers[0].projected_rows_where(near(p)).len(), rows);
+        assert!(!m.layers[0].hit_index_building() && m.layers[0].hit_index_bytes() == 0);
         hit_index::INLINE_FOR_TESTS.with(|n| n.set(hit_index::INLINE_ROWS));
     }
 
@@ -9326,6 +9337,7 @@ mod tests {
                 let packed = time(&mut || {
                     if !off {
                         m.layers[0].hit_index = Default::default();
+                        let _ = m.layers[0].projected_rows_where(|_| false);
                         let _ = m.layers[0].projected_rows_where(|_| false);
                     }
                 });
@@ -9396,6 +9408,7 @@ mod tests {
         m.layers[0].clear_cache();
         assert_eq!(m.layers[0].hit_index_bytes(), 0);
         m.layers[0].projected_in(&flat, &key);
+        let _ = m.layers[0].projected_rows_where(|_| true);
         let _ = m.layers[0].projected_rows_where(|_| true);
         assert!(m.layers[0].hit_index_bytes() > 0);
         m.layers[0].release_projected_other_than("another map");

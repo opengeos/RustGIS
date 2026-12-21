@@ -54,9 +54,9 @@ fn around<'a>(boxes: impl Iterator<Item = &'a [f32; 4]>) -> [f32; 4] {
 impl DrawnBoxes {
     /// The index of these features' drawn boxes (feature id, box), sorted where they lie: the
     /// only memory it adds is the nodes above them. `None` when those can't be held, or `stop`
-    /// says to give up (it is asked between the steps). Each of its two sorts is one step that
-    /// doesn't look at `stop`: about a second for millions of features, on the worker that packs
-    /// it, never the frame.
+    /// says to give up (it is asked after the sort by x and before each slice's sort by y). The
+    /// sort by x is one step that doesn't look at `stop`: about half a second for millions of
+    /// features, on the worker that packs it, never the frame.
     pub fn new(mut boxes: Vec<(u32, [f32; 4])>, stop: impl Fn() -> bool) -> Option<DrawnBoxes> {
         let centre = |b: &[f32; 4], axis: usize| f64::from(b[axis]) + f64::from(b[axis + 2]);
         // Sort-Tile-Recursive: in vertical slices of whole leaves by x, each slice by y.
@@ -67,10 +67,10 @@ impl DrawnBoxes {
         let leaves = boxes.len().div_ceil(NODE);
         let slice = (leaves as f64).sqrt().ceil().max(1.0) as usize * NODE;
         for s in boxes.chunks_mut(slice) {
+            if stop() {
+                return None;
+            }
             s.sort_unstable_by(|a, b| centre(&a.1, 1).total_cmp(&centre(&b.1, 1)));
-        }
-        if stop() {
-            return None;
         }
         boxes.shrink_to_fit();
         let mut nodes: Vec<Vec<[f32; 4]>> = Vec::new();
