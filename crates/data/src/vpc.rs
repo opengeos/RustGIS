@@ -388,22 +388,43 @@ fn regular(path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A tile's header: its point count, and whether its points have colours.
-fn header_of(path: &Path) -> Result<(u64, bool)> {
-    regular(path)?;
-    let mut head = Vec::with_capacity(375);
-    std::fs::File::open(path)?.take(375).read_to_end(&mut head)?;
-    let h = crate::lidar::header(&head)?;
-    Ok((h.count, crate::lidar::has_colour(h.format)))
+/// A tile file as its header was read: its length and when it was last changed.
+type Stamp = (u64, Option<std::time::SystemTime>);
+
+fn stamp_of(file: &std::fs::File) -> Result<Stamp> {
+    let m = file.metadata()?;
+    Ok((m.len(), m.modified().ok()))
 }
 
-/// One kind of notice the tiles gave: the first tile's, and how many tiles gave it.
+/// A tile's header: its point count, whether its points have colours, and the file as it was then.
+fn header_of(path: &Path) -> Result<(u64, bool, Stamp)> {
+    regular(path)?;
+    let file = std::fs::File::open(path)?;
+    let stamp = stamp_of(&file)?;
+    let mut head = Vec::with_capacity(375);
+    file.take(375).read_to_end(&mut head)?;
+    let h = crate::lidar::header(&head)?;
+    Ok((h.count, crate::lidar::has_colour(h.format), stamp))
+}
+
+/// Opens a tile for its points, refusing one changed since its header was read: the list's fields
+/// and its share of the points were taken from that header.
+fn open_unchanged(path: &Path, stamp: Stamp) -> Result<std::fs::File> {
+    let file = crate::provenance::open(path)?;
+    if stamp_of(&file)? != stamp {
+        return Err(DataError::Format("it changed while the list was read: open the list again".into()));
+    }
+    Ok(file)
+}
+
+/// One kind of notice the tiles gave: the first [`NAMED`] tiles' own words, whose numbers differ
+/// from tile to tile, and how many tiles gave it.
 struct Said {
     loss: Option<LossCode>,
-    /// The words without their numbers, which differ from tile to tile.
+    /// The words without their numbers.
     kind: String,
-    tile: String,
-    text: String,
+    /// Each tile named, with its words.
+    named: Vec<(String, String)>,
     tiles: usize,
 }
 
@@ -412,8 +433,13 @@ fn keep(said: &mut Vec<Said>, tile: &str, note: Note) {
     let text = note.text.strip_prefix(&prefix).map(str::to_string).unwrap_or(note.text);
     let kind: String = text.chars().filter(|c| !c.is_ascii_digit()).collect();
     match said.iter_mut().find(|s| s.loss == note.loss && s.kind == kind) {
-        Some(s) => s.tiles += 1,
-        None => said.push(Said { loss: note.loss, kind, tile: tile.to_string(), text, tiles: 1 }),
+        Some(s) => {
+            s.tiles += 1;
+            if s.named.len() < NAMED {
+                s.named.push((tile.to_string(), text));
+            }
+        }
+        None => said.push(Said { loss: note.loss, kind, named: vec![(tile.to_string(), text)], tiles: 1 }),
     }
 }
 
@@ -434,7 +460,7 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
     }
     let (found, mut left) = tiles(&text, name, path.parent().unwrap_or(Path::new(".")))?;
     drop(text);
-    let mut readable: Vec<(Tile, u64)> = Vec::with_capacity(found.len());
+    let mut readable: Vec<(Tile, u64, Stamp)> = Vec::with_capacity(found.len());
     let mut has_rgb = false;
     // A tile named twice is read once: its points would be shown, and counted, twice.
     let mut seen = std::collections::HashSet::new();
@@ -449,14 +475,14 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
         // admission saw only the list. A refusal stops the read rather than leaving the tile out.
         crate::open_guard::check_named_by(&tile.path, path)?;
         match header_of(&tile.path) {
-            Ok((count, rgb)) => {
+            Ok((count, rgb, stamp)) => {
                 has_rgb |= rgb;
-                readable.push((tile, count));
+                readable.push((tile, count, stamp));
             }
             Err(e) => left.push(LeftOut { name: tile.name, why: e.to_string(), points: tile.listed.max(1) }),
         }
     }
-    let total = readable.iter().fold(0u64, |sum, (_, n)| sum.saturating_add(*n));
+    let total = readable.iter().fold(0u64, |sum, (_, n, _)| sum.saturating_add(*n));
 
     // The fields are known from the headers, so each tile's rows go straight into the layer's
     // columns: the sample isn't held twice.
@@ -478,9 +504,10 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
     let mut report = ReadReport::default();
     let mut said: Vec<Said> = Vec::new();
     // The first tile read, whose system every other has to match, and the first with points,
-    // whose dataset says how they are held.
+    // whose dataset says how they are held (the first read's when none has points, so a `crs`
+    // given for a list of empty tiles is kept).
     let mut first: Option<(String, Option<Crs>)> = None;
-    let mut held = None;
+    let (mut held, mut held_first) = (None, None);
     let (mut counted, mut read_tiles, mut sampled) = (0u64, 0usize, false);
     // The brightest colour value over every tile read: whether the list's colours are 8-bit is
     // decided once, so one tile isn't scaled differently from the others.
@@ -489,7 +516,7 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
     let mut dim: Vec<String> = Vec::new();
     let tile_count = readable.len();
     crate::progress::begin(tile_count);
-    for (tile, count) in readable {
+    for (tile, count, stamp) in readable {
         crate::progress::check()?;
         let cap = if total <= max as u64 {
             max
@@ -498,7 +525,7 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
         };
         // The tile's own progress would restart the count: it still stops on Cancel.
         let read = crate::progress::without_counting(|| -> Result<Cloud> {
-            crate::lidar::read_tile(BufReader::new(crate::provenance::open(&tile.path)?), &tile.name, crs, cap)
+            crate::lidar::read_tile(BufReader::new(open_unchanged(&tile.path, stamp)?), &tile.name, crs, cap)
         });
         crate::progress::step(1)?;
         let cloud = match read {
@@ -533,6 +560,9 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
         for note in cloud.report.messages {
             keep(&mut said, &tile.name, note);
         }
+        if held_first.is_none() {
+            held_first = Some((cloud.ds.crs, cloud.ds.held_in));
+        }
         if held.is_none() && !cloud.ds.features.is_empty() {
             held = Some((cloud.ds.crs, cloud.ds.held_in));
         }
@@ -548,6 +578,9 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
             (None, None) => {}
         }
         for mut row in rows {
+            if shown.is_multiple_of(4096) {
+                crate::progress::check()?;
+            }
             row.id = shown as u64;
             // A tile without colours has none here, rather than black.
             row.attrs.resize(width, Value::Null);
@@ -555,6 +588,8 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
             shown += 1;
         }
     }
+    // The last tile's points are in: a Cancel since then still stops the read.
+    crate::progress::check()?;
     if read_tiles == 0 {
         let why = left.first().map_or_else(|| "it lists no tiles".to_string(), |l| format!("{}: {}", l.name, l.why));
         return Err(bad(name, format!("none of its tiles can be read ({why})")));
@@ -590,18 +625,19 @@ fn read_within(path: &Path, name: &str, crs: Option<Crs>, max: usize) -> Result<
         }
     }
 
-    if let Some((crs, held_in)) = held {
+    if let Some((crs, held_in)) = held.or(held_first) {
         ds.crs = crs;
         ds.held_in = held_in;
     }
 
     for s in said {
-        let more = match s.tiles - 1 {
+        let more = match s.tiles.saturating_sub(s.named.len()) {
             0 => String::new(),
             1 => " (and 1 more tile like it)".to_string(),
             n => format!(" (and {n} more tiles like it)"),
         };
-        report.messages.push(Note { text: format!("{name}: {}: {}{more}", s.tile, s.text), loss: s.loss, tally: None });
+        let each = s.named.iter().map(|(tile, text)| format!("{tile}: {text}")).collect::<Vec<_>>().join("; ");
+        report.messages.push(Note { text: format!("{name}: {each}{more}"), loss: s.loss, tally: None });
     }
     if sampled {
         report.messages.push(Note::loss(
@@ -955,5 +991,60 @@ mod tests {
         assert!(why.contains("different coordinate systems") && why.contains("a.las"), "{why}");
         // An override is one system for every tile.
         assert_eq!(read(&list, "area", Crs::from_epsg(32616)).unwrap().ds.features.len(), 2);
+    }
+
+    /// Tiles giving one kind of notice with different numbers each keep their own: the notice
+    /// doesn't show the first tile's count as if it were every tile's (#5004).
+    #[test]
+    fn a_notice_of_one_kind_keeps_each_tiles_numbers() {
+        let dir = Dir::new("each-count");
+        // Past the edge of Web Mercator, so their places come out beyond longitude/latitude.
+        let far = |n: usize| (0..n).map(|i| (20_500_000.0 + i as f64 * 1000.0, 0.0, 1.0, 2)).collect::<Vec<_>>();
+        dir.tile("a.las", &far(2), 0);
+        dir.tile("b.las", &far(3), 0);
+        let cloud = read(&dir.list(&["../tiles/a.las", "../tiles/b.las"]), "area", Crs::from_epsg(3857)).unwrap();
+        let said: Vec<_> =
+            cloud.report.messages.iter().map(|n| n.text.as_str()).filter(|t| t.contains("beyond longitude/latitude")).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].contains("a.las: 2 points") && said[0].contains("b.las: 3 points"), "{said:?}");
+        assert!(!said[0].contains("more tile"), "{said:?}");
+    }
+
+    /// A `crs` given for a list whose tiles hold no points is the layer's system still (#5004).
+    #[test]
+    fn a_crs_given_for_tiles_without_points_is_kept() {
+        let dir = Dir::new("empty-crs");
+        dir.tile("a.las", &[], 0);
+        dir.tile("b.las", &[], 0);
+        let utm = Crs::from_epsg(32616);
+        let cloud = read(&dir.list(&["../tiles/a.las", "../tiles/b.las"]), "area", utm).unwrap();
+        assert_eq!((cloud.ds.features.len(), cloud.ds.crs, Some(cloud.ds.held_in)), (0, utm, utm));
+    }
+
+    /// Cancel after the last tile's points are counted still stops the read: it doesn't hand
+    /// back the whole cloud (#5004).
+    #[test]
+    fn a_cancel_after_the_last_tile_stops_the_read() {
+        let dir = Dir::new("cancel-last");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        dir.tile("b.las", &[(1.5, 2.5, 3.5, 2)], 0);
+        let list = dir.list(&["../tiles/a.las", "../tiles/b.las"]);
+        assert!(read(&list, "area", None).is_ok());
+        let _probe = crate::progress::install(Some(crate::progress::tests::Counted::cancelling_after(2)));
+        assert!(matches!(read(&list, "area", None), Err(DataError::Cancelled)));
+    }
+
+    /// A tile changed after its header was read is refused when its points are opened: the list's
+    /// fields and its share of the points came from the header (#5004).
+    #[test]
+    fn a_tile_changed_since_its_header_was_read_is_refused() {
+        let dir = Dir::new("changed");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let path = dir.0.join("tiles").join("a.las");
+        let (_, _, stamp) = header_of(&path).unwrap();
+        assert!(open_unchanged(&path, stamp).is_ok());
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2), (1.5, 2.5, 3.5, 2)], 6);
+        let why = open_unchanged(&path, stamp).err().unwrap().to_string();
+        assert!(why.contains("changed while the list was read"), "{why}");
     }
 }
