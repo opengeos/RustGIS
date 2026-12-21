@@ -549,7 +549,9 @@ fn remove_copy(path: &Path) {
 }
 
 /// Whether a request for files (`purpose`) has something waiting on its answer, which an empty
-/// one ends: Import DXF (`dxf:<id>`) or a marker's «Image…» (`marker:<id>`).
+/// one ends: Import DXF (`dxf:<id>`), a marker's «Image…» (`marker:<id>`) or a Georeference Load Points…
+/// (`georefPoints:<id>`). The browser's own list (`picker::answers_empty`, over the marks of the answers) has one more,
+/// Add Delimited Text, whose request carries no id here (`mark` gives it no id), so it isn't one of these.
 fn waits(purpose: &str) -> bool {
     purpose.starts_with("dxf:") || purpose.starts_with("marker:") || purpose.starts_with("georefPoints:")
 }

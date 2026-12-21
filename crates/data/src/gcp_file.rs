@@ -428,9 +428,13 @@ fn read_iiif(text: &str) -> Result<Loaded, String> {
         return Err(too_many());
     }
     let (mut skipped, mut first): (usize, Vec<String>) = (0, Vec::new());
+    let mut with_altitude = 0usize;
     for (i, f) in features.iter().enumerate() {
         match feature_point(f) {
-            Ok(p) => points.push(p),
+            Ok((p, altitude)) => {
+                with_altitude += usize::from(altitude);
+                points.push(p);
+            }
             Err(why) => {
                 skipped += 1;
                 if first.len() < 5 {
@@ -445,6 +449,9 @@ fn read_iiif(text: &str) -> Result<Loaded, String> {
     }
     if let (true, Some(why)) = (points.is_empty(), first.first()) {
         return Err(format!("no point could be read ({why})"));
+    }
+    if with_altitude > 0 {
+        notes.push(Note::loss(LossCode::DroppedValue, format!("{with_altitude} point(s) have an altitude, which isn't read")));
     }
     if points.len() < 3 {
         notes.push(Note::plain(format!("the annotation has {} point(s): the extension asks for at least three", points.len())));
@@ -480,7 +487,8 @@ fn read_iiif(text: &str) -> Result<Loaded, String> {
     Ok(Loaded { format: Format::Iiif, points, crs: Some(Crs::LonLat), transformation, target_size, notes })
 }
 
-fn feature_point(f: &Value) -> Result<Point, String> {
+/// One point from a GeoJSON feature, and whether its coordinates carry more than longitude and latitude (an altitude).
+fn feature_point(f: &Value) -> Result<(Point, bool), String> {
     if f["geometry"]["type"].as_str() != Some("Point") {
         return Err("not a Point".into());
     }
@@ -494,7 +502,7 @@ fn feature_point(f: &Value) -> Result<Point, String> {
     let px = f["properties"]["resourceCoords"].as_array().filter(|a| a.len() == 2).ok_or("resourceCoords isn't [x, y]")?;
     let (col, row) = (number(px.first()), number(px.get(1)));
     let (Some(col), Some(row)) = (col, row) else { return Err("resourceCoords aren't numbers".into()) };
-    Ok(Point { col, row, x: lon, y: lat, on: true })
+    Ok((Point { col, row, x: lon, y: lat, on: true }, at.len() > 2))
 }
 
 /// Writes the points. `.points` and CSV need the system written; IIIF needs it to reach longitude and latitude.
@@ -512,7 +520,13 @@ pub fn write(format: Format, out: &Out) -> Result<(String, Vec<Note>), String> {
     }
     match format {
         Format::Points => {
-            let wkt = crate::raster::wkt::to_wkt(out.crs)
+            // A system read from a WKT is written as it was (a grid shift it names would be lost in WKT built from its PROJ
+            // string); one with only a PROJ string, or an ordinary one, as the WKT made for it.
+            let wkt = Some(out.crs)
+                .filter(|crs| matches!(crs, Crs::Custom(_)))
+                .map(Crs::definition_text)
+                .filter(|text| text.contains('['))
+                .or_else(|| crate::raster::wkt::to_wkt(out.crs))
                 .ok_or_else(|| format!("{} can't be written as WKT, which a points file holds", out.crs.label()))?;
             let mut s = format!("#CRS: {wkt}\n{POINTS_HEADER}\n");
             for (i, p) in out.points.iter().enumerate() {
@@ -1046,6 +1060,36 @@ mod tests {
         let l = read(&long, None).unwrap();
         assert_eq!(l.points.len(), 1);
         assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed()); // test-wait: a bound on one pass, not a wait
+    }
+
+    #[test]
+    fn an_altitude_and_a_stored_definition_are_not_lost_in_silence() {
+        // A third coordinate isn't read, and the file says how many carry one; a clean annotation says nothing.
+        let feature = |coords: &str| {
+            format!(r#"{{"type":"Feature","properties":{{"resourceCoords":[1,2]}},"geometry":{{"type":"Point","coordinates":{coords}}}}}"#)
+        };
+        let text = |features: &[String]| {
+            format!(
+                r#"{{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"motivation":"georeferencing","body":{{"type":"FeatureCollection","features":[{}]}}}}"#,
+                features.join(",")
+            )
+        };
+        let l = read(&text(&[feature("[10,20,100]"), feature("[11,21]"), feature("[12,22,5]")]), None).unwrap();
+        assert_eq!(l.points.len(), 3);
+        assert!(l.notes.iter().any(|n| n.loss.is_some() && n.text.starts_with("2 point(s) have an altitude")), "{:?}", l.notes);
+        let l = read(&text(&[feature("[10,20]"), feature("[11,21]"), feature("[12,22]")]), None).unwrap();
+        assert!(l.notes.iter().all(|n| !n.text.contains("altitude")), "{:?}", l.notes);
+        // A `.points` file writes the definition a system was read from, as the CSV does: a grid shift stays in it.
+        let bound = crate::raster::wkt::tests::BOUND_BY_A_GRID;
+        let grid = Crs::parse(bound).unwrap();
+        let pts = [pt(1.0, 2.0, 500_000.0, 5_000_000.0, true)];
+        let (text, _) = write(Format::Points, &Out { transformation: None, ..out(&pts, grid, None) }).unwrap();
+        assert!(text.starts_with("#CRS: BOUNDCRS["), "{}", text.lines().next().unwrap());
+        assert_eq!(read(&text, None).unwrap().crs, Some(grid));
+        // One with only a PROJ string is written as the WKT made for it, which a `.points` file needs.
+        let utm = Crs::parse("+proj=utm +zone=33 +datum=WGS84").unwrap();
+        let (text, _) = write(Format::Points, &Out { transformation: None, ..out(&pts, utm, None) }).unwrap();
+        assert!(text.lines().next().unwrap().contains('['), "{}", text.lines().next().unwrap());
     }
 
     #[test]

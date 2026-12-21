@@ -134,11 +134,14 @@ fn received(app: &mut RustGisApp, table: Option<TableKey>, name: &str, text: Res
     }
     match text.and_then(|text| read_file(app, name, &text)) {
         Ok(loaded) if has_typed_points(&app.workflow) => {
-            if let Some(waiting) = app.workflow.georef_loaded.replace(loaded) {
+            // The file the question asks about stays until it is answered: a later one doesn't take its place.
+            if app.workflow.georef_loaded.is_some() {
                 app.session.say(Note::loss(
                     LossCode::DroppedFeature,
-                    crate::i18n::fmt("{file} wasn't loaded: another file came while it waited for the answer", &[("file", &waiting.file)]),
+                    crate::i18n::fmt("{file} wasn't loaded: another file is waiting for your answer", &[("file", &loaded.file)]),
                 ));
+            } else {
+                app.workflow.georef_loaded = Some(loaded);
             }
         }
         Ok(loaded) => {
@@ -268,6 +271,13 @@ fn apply(app: &mut RustGisApp, loaded: Loaded, add: bool) {
         );
     }
     let transform = transform.or_else(|| forced.then(|| label_of("affine")).flatten());
+    // The file names a transformation other than the one chosen: it is now the one chosen, and that is said.
+    if let Some(t) = transform.as_ref().filter(|t| **t != app.workflow.transform && !forced) {
+        app.session.notify(
+            crate::i18n::fmt("{file} names the transformation {t}: it is now the one chosen", &[("file", &file), ("t", &georef_label(t))]),
+            false,
+        );
+    }
     georef_crs_apply(app, CrsChange { to: crs, follow: false, then_transform: transform }, Some(rows));
 }
 
@@ -463,7 +473,8 @@ pub(super) fn save(app: &mut RustGisApp, format: &'static str) {
             sibling
         };
         if let Some((text, n)) = make(app, &p, false) {
-            let written = write_file(&path, &text).map(|()| path);
+            // A name the dialog asked about may be replaced; one made from it never is.
+            let written = write_file(&path, &text, named).map(|()| path);
             saved(app, written, n, false, false);
         }
         Ok(Value::Null)
@@ -517,16 +528,26 @@ fn saved(app: &mut RustGisApp, written: Result<String, String>, n: u64, offered:
     }
 }
 
-fn write_file(path: &str, text: &str) -> Result<(), String> {
+/// Writes `text` to `path`: replacing the file there (`replace`, through a temporary file renamed into place, as the other
+/// writers, so a failed write keeps the one that was there), or only if there is none (a name the user didn't choose).
+fn write_file(path: &str, text: &str, replace: bool) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        // Through a temporary file renamed into place, as the other writers: a failed write keeps the file that was there.
-        rustgis_engine::data::io::write_atomic(std::path::Path::new(path), text.as_bytes())
-            .map_err(|e| crate::i18n::fmt("{path}: {error}", &[("path", path), ("error", &e.to_string())]))
+        let failed = |e: std::io::Error| crate::i18n::fmt("{path}: {error}", &[("path", path), ("error", &e.to_string())]);
+        if replace {
+            return rustgis_engine::data::io::write_atomic(std::path::Path::new(path), text.as_bytes()).map_err(failed);
+        }
+        use std::io::Write;
+        // Created or refused in one step, so a file that appears meanwhile is never replaced.
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(failed)?;
+        file.write_all(text.as_bytes()).map_err(|e| {
+            let _ = std::fs::remove_file(path);
+            failed(e)
+        })
     }
     #[cfg(target_arch = "wasm32")]
     {
-        let _ = (path, text);
+        let _ = (path, text, replace);
         Err(tl!("This browser can't save the file").to_string())
     }
 }
@@ -829,12 +850,14 @@ mod tests {
         let mark = app.session.notice_mark();
         deliver(&mut app, "one.csv", b"#CRS: EPSG:3857\n1,2,3,4\n").unwrap();
         deliver(&mut app, "two.csv", b"#CRS: EPSG:3857\n1,2,3,4\n").unwrap();
+        // The question is about the first file; the second isn't put in its place, and says so.
         assert!(
             app.session
                 .notices_since(mark)
                 .iter()
-                .any(|n| n.text.contains("one.csv wasn't loaded") && n.loss() == Some(LossCode::DroppedFeature))
+                .any(|n| n.text.contains("two.csv wasn't loaded: another file is waiting") && n.loss() == Some(LossCode::DroppedFeature))
         );
+        assert_eq!(app.workflow.georef_loaded.as_ref().map(|l| l.file.as_str()), Some("one.csv"));
     }
 
     /// Save to IIIF says the points the file holds (those switched off are left out), and is refused before a file is
@@ -1041,10 +1064,36 @@ mod tests {
     #[test]
     fn a_save_over_a_file_replaces_it_whole() {
         let path = file("over.txt", b"old old old");
-        write_file(&path, "new").unwrap();
+        write_file(&path, "new", true).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
         let dir = std::path::Path::new(&path).parent().unwrap();
         assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1, "no temporary file left");
-        assert!(write_file("/nonexistent-dir/x.txt", "n").is_err());
+        assert!(write_file("/nonexistent-dir/x.txt", "n", true).is_err());
+        // A name made from the one the user chose is created or refused, never replaced.
+        assert!(write_file(&path, "other", false).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        let fresh = format!("{path}.fresh");
+        write_file(&fresh, "made", false).unwrap();
+        assert_eq!(std::fs::read_to_string(&fresh).unwrap(), "made");
+    }
+
+    /// Replace takes the transformation the file names and says it does; Add keeps the table's and says so.
+    #[test]
+    fn replace_says_the_transformation_it_takes() {
+        let feature = r#"{"type":"Feature","properties":{"resourceCoords":[1,2]},"geometry":{"type":"Point","coordinates":[10,20]}}"#;
+        let text = format!(
+            r#"{{"@context":["http://iiif.io/api/extension/georef/1/context.json"],"motivation":"georeferencing","body":{{"type":"FeatureCollection","transformation":{{"type":"polynomial","options":{{"order":2}}}},"features":[{feature},{feature},{feature}]}}}}"#
+        );
+        let mut app = RustGisApp::with_sample();
+        app.workflow.transform = "Affine".into();
+        let mark = app.session.notice_mark();
+        deliver(&mut app, "t.json", text.as_bytes()).unwrap();
+        assert_eq!(app.workflow.transform, "Polynomial 2");
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("t.json names the transformation Polynomial 2")));
+        // The same transformation already chosen: nothing to say.
+        let mark = app.session.notice_mark();
+        app.workflow.georef.clear();
+        deliver(&mut app, "t.json", text.as_bytes()).unwrap();
+        assert!(app.session.notices_since(mark).iter().all(|n| !n.text.contains("names the transformation")));
     }
 }
