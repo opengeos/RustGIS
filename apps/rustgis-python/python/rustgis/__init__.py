@@ -462,7 +462,8 @@ class Layer:
                 box (kept in 1.1 and left out in 2.0 when left out).
             spatial_order: For a GeoParquet: whether to write the rows reordered by location, so
                 reads of an area skip more of the file (reordered in 2.0 and kept in 1.1 when
-                left out; a layer read in place keeps its order).
+                left out; kept, with a notice, for a layer written from its source a chunk at a
+                time or a definition query that reads @row_number).
         """
         params: Dict[str, Any] = {"layer": self.id, "path": os.fspath(path)}
         if crs is not None:
