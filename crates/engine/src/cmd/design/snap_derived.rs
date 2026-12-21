@@ -250,6 +250,13 @@ pub(super) fn quadrant_reach(width: f64, height: f64) -> f64 {
     }
 }
 
+/// At least [`quadrant_reach`], and more for a box around another: the reach of the boxes an index
+/// of them looks at, which may be wider (or infinite) where a box's is not.
+pub(super) fn quadrant_reach_at_most(width: f64, height: f64) -> f64 {
+    let span = width.min(height);
+    if span > 0.0 { span * 0.05 } else { 0.0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
