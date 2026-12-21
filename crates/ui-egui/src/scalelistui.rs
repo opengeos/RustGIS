@@ -32,9 +32,12 @@ enum Saved {
     Newer,
 }
 
-/// Whether `scale` is one a list takes: a number from 1 to 1,000,000,000.
+/// Whether `scale` is one a list takes: a whole number from 1 to 1,000,000,000. Whole, so the
+/// list Settings shows for editing (`typed`, which writes whole denominators) is the list saved.
 fn valid(scale: f64) -> bool {
-    scale.is_finite() && (rustgis_engine::map::REFERENCE_SCALES.0..=rustgis_engine::map::REFERENCE_SCALES.1).contains(&scale)
+    scale.is_finite()
+        && scale.fract() == 0.0
+        && (rustgis_engine::map::REFERENCE_SCALES.0..=rustgis_engine::map::REFERENCE_SCALES.1).contains(&scale)
 }
 
 /// Sorts `scales` from the largest scale (smallest denominator) and drops repeats; how many it
@@ -97,7 +100,7 @@ pub(crate) fn load(app: &mut RustGisApp) {
 }
 
 /// `ui.scaleList`: sets the scales the status bar's drop-down offers (`scales`, a list of 1 to 40
-/// denominators from 1 to 1,000,000,000, or `null` for the default list) and keeps them for the
+/// whole denominators from 1 to 1,000,000,000, or `null` for the default list) and keeps them for the
 /// next start. The list is sorted and a repeated scale is left out, which is said. Answers the
 /// list in use and whether it is the default.
 pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> {
@@ -124,7 +127,7 @@ pub(crate) fn command(app: &mut RustGisApp, p: &Value) -> Result<Value, String> 
                     Some(n) => scales.push(n),
                     None => {
                         return Err(crate::i18n::fmt(
-                            "{item} isn't a scale: each is a number from 1 to 1,000,000,000, such as 1000 for 1:1,000",
+                            "{item} isn't a scale: each is a whole number from 1 to 1,000,000,000, such as 1000 for 1:1,000",
                             &[("item", &item.to_string())],
                         ));
                     }
@@ -189,14 +192,17 @@ mod tests {
         for newer in ["v2:500", "v10:default", "", "lots", "500,1000"] {
             assert_eq!(parse(newer), Saved::Newer, "{newer}");
         }
-        assert_eq!(parse(&value(Some(&[500.0, 1000.0, 2500.5]))), Saved::Read(Some(vec![500.0, 1000.0, 2500.5])));
+        assert_eq!(parse(&value(Some(&[500.0, 1000.0, 2500.0]))), Saved::Read(Some(vec![500.0, 1000.0, 2500.0])));
+        // A fraction isn't one: the editor's text writes whole denominators.
+        assert_eq!(parse("v1:500,2500.5"), Saved::Damaged);
         assert_eq!(parse(&value(None)), Saved::Read(None));
     }
 
     #[test]
     fn typed_lists_are_read_as_the_status_bar_reads_a_scale() {
         assert_eq!(parse_typed("1:500\n1:1,000; 2.5k\n\n  10000 "), Ok(vec![500.0, 1000.0, 2500.0, 10000.0]));
-        assert_eq!(parse_typed(&typed(&[500.0, 1000.0, 25_000.0])), Ok(vec![500.0, 1000.0, 25_000.0]));
+        let list = [1.0, 500.0, 1000.0, 25_000.0, 100_000_001.0, 1e9];
+        assert_eq!(parse_typed(&typed(&list)), Ok(list.to_vec()));
         assert_eq!(parse_typed("1:500\nlots"), Err("lots".to_string()));
         assert_eq!(parse_typed(""), Ok(vec![]));
     }

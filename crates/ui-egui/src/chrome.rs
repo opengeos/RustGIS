@@ -620,9 +620,13 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         .add(egui::Button::new("▾").small().frame(false))
         .on_hover_text(tl!("Scale list (set the scales in Settings › Zoom › Scale List)"));
     egui::Popup::menu(&presets).show(|ui| {
-        // The list set in Settings, or the default; the map's scale, when it is one of them, is marked.
-        for s in crate::scalelistui::scales(app).to_vec() {
-            if ui.selectable_label((scale / s - 1.0).abs() < 1e-6, format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
+        // The list set in Settings, or the default; the one closest to the map's scale, when it
+        // is that scale but for rounding, is marked.
+        let scales = crate::scalelistui::scales(app).to_vec();
+        let off = |s: f64| (scale / s - 1.0).abs();
+        let current = scales.iter().copied().filter(|s| off(*s) < 1e-6).min_by(|a, b| off(*a).total_cmp(&off(*b)));
+        for s in scales {
+            if ui.selectable_label(current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
                 let _ = app.run("map.setScale", json!({"scale": s}));
                 ui.close();
             }

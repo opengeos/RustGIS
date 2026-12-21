@@ -66,6 +66,7 @@ fn a_list_that_is_not_one_is_refused_and_changes_nothing() {
         json!({"scales": [0]}),
         json!({"scales": [500, -1]}),
         json!({"scales": [0.5]}),
+        json!({"scales": [500, 2500.5]}),
         json!({"scales": [2e9]}),
         json!({"scales": [1e300]}),
         json!({"scales": ["500"]}),

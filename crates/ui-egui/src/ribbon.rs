@@ -4529,7 +4529,11 @@ fn point_scale_menu(app: &mut RustGisApp, ui: &mut Ui) {
 /// The scales the status bar's scale drop-down offers (#2894).
 fn scale_list_menu(app: &mut RustGisApp, ui: &mut Ui) {
     let custom = app.ui.scale_list.as_ref().map(Vec::len);
-    let state = custom.map_or_else(|| tl!("Default").to_string(), |n| crate::i18n::fmt("{n} scales", &[("n", &n.to_string())]));
+    let state = match custom {
+        None => tl!("Default").to_string(),
+        Some(1) => tl!("1 scale").to_string(),
+        Some(n) => crate::i18n::fmt("{n} scales", &[("n", &n.to_string())]),
+    };
     let label = format!("{}\n{}", tl!("Scale List"), state);
     let tip = "The scales the status bar's scale drop-down offers, such as 1:500, 1:1,000 and 1:2,500 for detailed work. Kept for the next start; not saved with a project.";
     big_form_menu(ui, app, "settings", &label, tip, move |ui, app| {
