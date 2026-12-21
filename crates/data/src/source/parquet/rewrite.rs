@@ -50,6 +50,9 @@ pub(crate) struct Form {
     version: WriterVersion,
     metadata: Vec<KeyValue>,
     primary: String,
+    /// Whether its `geo` metadata says polygon rings wind counterclockwise (exteriors) and
+    /// clockwise (holes), which the rings written must then do.
+    counterclockwise: bool,
     /// The fields it reads, which the layer written must have.
     pub(crate) fields: Vec<Field>,
 }
@@ -99,9 +102,18 @@ impl ParquetSource {
             };
             leaves.push((leaf, c.max_def_level()));
         }
-        let compression = (0..schema.num_columns())
-            .map(|i| md.row_groups().first().and_then(|g| g.columns().get(i)).map_or(Compression::UNCOMPRESSED, |c| c.compression()))
-            .collect();
+        let mut compression = Vec::with_capacity(schema.num_columns());
+        for i in 0..schema.num_columns() {
+            let mut codecs = md.row_groups().iter().filter_map(|g| g.columns().get(i)).map(|c| c.compression());
+            let first = codecs.next().unwrap_or(Compression::UNCOMPRESSED);
+            if codecs.any(|c| c != first) {
+                return Err(format!(
+                    "its column {} is compressed differently in different row groups, which a rewrite wouldn't keep",
+                    schema.column(i).path().string()
+                ));
+            }
+            compression.push(first);
+        }
         let group_rows = md.row_groups().iter().map(|g| usize::try_from(g.num_rows()).unwrap_or(0)).max().unwrap_or(0).max(1);
         let version = if md.file_metadata().version() >= 2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
         Ok(Form {
@@ -112,15 +124,28 @@ impl ParquetSource {
             version,
             metadata: md.file_metadata().key_value_metadata().cloned().unwrap_or_default(),
             primary: geometry.path().string(),
+            counterclockwise: self.orientation().as_deref() == Some("counterclockwise"),
             fields: self.info.fields.clone(),
         })
     }
 
-    /// The version its `geo` metadata gives.
-    fn geo_version(&self) -> Option<String> {
+    /// Its `geo` metadata, as JSON.
+    fn geo_json(&self) -> Option<serde_json::Value> {
         let md = self.reader.metadata();
         let geo = md.file_metadata().key_value_metadata()?.iter().find(|kv| kv.key == "geo")?.value.clone()?;
-        serde_json::from_str::<serde_json::Value>(&geo).ok()?.get("version")?.as_str().map(str::to_string)
+        serde_json::from_str(&geo).ok()
+    }
+
+    /// The version its `geo` metadata gives.
+    fn geo_version(&self) -> Option<String> {
+        self.geo_json()?.get("version")?.as_str().map(str::to_string)
+    }
+
+    /// The ring orientation its `geo` metadata gives the geometry column.
+    fn orientation(&self) -> Option<String> {
+        let md = self.reader.metadata();
+        let primary = md.file_metadata().schema_descr().column(self.geom_col).path().string();
+        self.geo_json()?.get("columns")?.get(primary)?.get("orientation")?.as_str().map(str::to_string)
     }
 }
 
@@ -170,6 +195,8 @@ fn encoding(c: &parquet::schema::types::ColumnDescPtr) -> Option<Enc> {
 pub(crate) struct Written {
     pub(crate) bytes: Vec<u8>,
     pub(crate) unfit: Vec<(String, usize)>,
+    /// The features whose rings wind against the orientation the file's `geo` metadata gives.
+    pub(crate) wound: usize,
 }
 
 impl Form {
@@ -189,6 +216,7 @@ impl Form {
         let mut unfit = vec![0usize; self.leaves.len()];
         let mut types: Vec<&'static str> = Vec::new();
         let mut extent = Extent::EMPTY;
+        let mut wound = 0;
         let n = ds.features.len();
         crate::progress::begin(n);
         for start in (0..n).step_by(self.group_rows) {
@@ -199,6 +227,9 @@ impl Form {
                     types.push(t);
                 }
                 extent = extent.union(&g.extent());
+                if self.counterclockwise && !wound_counterclockwise(g) {
+                    wound += 1;
+                }
             }
             let boxes: Vec<Option<Extent>> =
                 rows.clone().map(|r| ds.features.geometry(r).map(|g| g.extent()).filter(|e| !e.is_empty())).collect();
@@ -220,7 +251,12 @@ impl Form {
                                     defs.push(max_def);
                                 }
                                 None if max_def > 0 => defs.push(0),
-                                None => missed.set(missed.get() + 1),
+                                // A column that takes no null still needs a value in each row: the
+                                // file isn't kept, as the count refuses it.
+                                None => {
+                                    vals.push(Default::default());
+                                    missed.set(missed.get() + 1);
+                                }
                             }
                         }
                         let defs = (max_def > 0).then_some(defs.as_slice());
@@ -327,7 +363,24 @@ impl Form {
         }
         let bytes = w.into_inner().map_err(err)?;
         let unfit = names.into_iter().zip(unfit).filter(|(_, n)| *n > 0).collect();
-        Ok(Written { bytes, unfit })
+        Ok(Written { bytes, unfit, wound })
+    }
+}
+
+/// Whether each polygon of `g` winds its exterior ring counterclockwise and its holes clockwise,
+/// as GeoParquet's `"orientation": "counterclockwise"` says; anything but a polygon does.
+fn wound_counterclockwise(g: &crate::Geometry) -> bool {
+    // Twice the signed area, from the ring's first point, so large projected coordinates don't
+    // round a small ring's area away.
+    let area = |ring: &[rustgis_geom::Coord]| {
+        let o = ring.first().copied().unwrap_or(rustgis_geom::Coord::new(0.0, 0.0));
+        ring.iter().zip(ring.iter().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum::<f64>()
+    };
+    match g {
+        crate::Geometry::Polygon(polygons) => polygons
+            .iter()
+            .all(|rings| rings.iter().enumerate().all(|(i, ring)| if i == 0 { area(ring) >= 0.0 } else { area(ring) <= 0.0 })),
+        _ => true,
     }
 }
 

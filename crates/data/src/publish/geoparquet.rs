@@ -95,9 +95,24 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
         let named: Vec<String> = written.unfit.iter().map(|(column, n)| format!("{column} ({n})")).collect();
         return Err(refused(path, format!("its columns' types can't hold some of the layer's values: {}", named.join(", "))));
     }
+    if written.wound > 0 {
+        return Err(refused(
+            path,
+            format!(
+                "its `geo` metadata says polygon rings wind counterclockwise, and {} of the layer's features don't; export a copy instead",
+                written.wound
+            ),
+        ));
+    }
     let shared = std::sync::Arc::new(written.bytes);
-    let (mut read, _) = crate::source::split::materialize(&ParquetSource::open_shared(crate::source::Shared(shared.clone()), &name)?)
-        .map_err(|e| map_publish_err(path, e))?;
+    let back = ParquetSource::open_shared(crate::source::Shared(shared.clone()), &name)?;
+    let (mut read, report) = crate::source::split::materialize(&back).map_err(|e| map_publish_err(path, e))?;
+    // The file written must read as cleanly as the file did.
+    let said: Vec<&str> = back.info().notes.texts().chain(report.messages.texts()).collect();
+    if !said.is_empty() || !report.split.is_empty() || report.skipped > 0 {
+        return Err(refused(path, format!("the file written doesn't read back as it was meant ({})", said.join("; "))));
+    }
+    drop(back);
     read.crs = ds.crs;
     read.source.clone_from(&ds.source);
     if synced.digest_of(&read)? != synced.digest_of(ds)? {
@@ -110,7 +125,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     let staged = crate::io::stage_shapefile(&targets)?;
     let placed = (|| -> Result<()> {
         let (temporary, _) = staged.first().ok_or_else(|| refused(path, "no file was staged"))?;
-        if std::fs::read(temporary)? != targets.first().map(|(_, b)| b.as_slice()).unwrap_or_default() {
+        if !same_bytes(temporary, targets.first().map(|(_, b)| b.as_slice()).unwrap_or_default())? {
             return Err(refused(path, "the staged file didn't read back as written"));
         }
         unchanged()?;
@@ -122,6 +137,26 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     crate::io::unstage(&staged);
     placed?;
     Ok(Published { files, read, rows, native, features: ds.features.len(), notes: Default::default() })
+}
+
+/// Whether the file at `path` holds `bytes`, read a piece at a time (not a second copy of the
+/// file), looking at Cancel between pieces.
+fn same_bytes(path: &Path, bytes: &[u8]) -> Result<bool> {
+    use std::io::Read;
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() != bytes.len() as u64 {
+        return Ok(false);
+    }
+    let mut piece = vec![0u8; 1 << 20];
+    for expected in bytes.chunks(piece.len()) {
+        crate::progress::check()?;
+        let got = piece.get_mut(..expected.len()).unwrap_or_default();
+        file.read_exact(got)?;
+        if got != expected {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// Keeps `DataError::Cancelled` so a Cancel is never taken for a refusal.
@@ -153,18 +188,27 @@ mod tests {
     /// `name` text in Snappy, `n` an INT32 and `v` a double in Zstandard, `extra` the given
     /// column (`None` for none), and a key-value entry of its own besides `geo`.
     fn fixture(dir: &Path, extra: Option<&str>) -> PathBuf {
+        written_fixture(dir, extra, false, "")
+    }
+
+    /// [`fixture`], with `n` required when `required`, and `more` added to the geometry column's
+    /// `geo` metadata (`,"orientation":…`).
+    fn written_fixture(dir: &Path, extra: Option<&str>, required: bool, more: &str) -> PathBuf {
         use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int32Type};
         let schema = format!(
-            "message schema {{ optional binary geometry; optional binary name (STRING); optional int32 n; optional double v; {} }}",
+            "message schema {{ optional binary geometry; optional binary name (STRING); {} int32 n; optional double v; {} }}",
+            if required { "required" } else { "optional" },
             extra.unwrap_or("")
         );
         let schema = Arc::new(parquet::schema::parser::parse_message_type(&schema).unwrap());
-        let geo = r#"{"version":"1.1.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Point"],"bbox":[0,0,2,2]}}}"#;
+        let geo = format!(
+            r#"{{"version":"1.1.0","primary_column":"geometry","columns":{{"geometry":{{"encoding":"WKB","geometry_types":["Point"],"bbox":[0,0,2,2]{more}}}}}}}"#
+        );
         let props = parquet::file::properties::WriterProperties::builder()
             .set_compression(Compression::ZSTD(Default::default()))
             .set_column_compression(parquet::schema::types::ColumnPath::from("name"), Compression::SNAPPY)
             .set_key_value_metadata(Some(vec![
-                parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string()),
+                parquet::file::metadata::KeyValue::new("geo".into(), geo),
                 parquet::file::metadata::KeyValue::new("kept".into(), "as it was".to_string()),
             ]))
             .build();
@@ -182,7 +226,11 @@ mod tests {
         c.typed::<ByteArrayType>().write_batch(&names, Some(&all), None).unwrap();
         c.close().unwrap();
         let mut c = g.next_column().unwrap().unwrap();
-        c.typed::<Int32Type>().write_batch(&[1, 2], Some(&[1, 0, 1]), None).unwrap();
+        if required {
+            c.typed::<Int32Type>().write_batch(&[1, 5, 2], None, None).unwrap();
+        } else {
+            c.typed::<Int32Type>().write_batch(&[1, 2], Some(&[1, 0, 1]), None).unwrap();
+        }
         c.close().unwrap();
         let mut c = g.next_column().unwrap().unwrap();
         c.typed::<DoubleType>().write_batch(&[0.5, 1.5, 2.5], Some(&all), None).unwrap();
@@ -220,6 +268,7 @@ mod tests {
         let original = ds.clone();
         let n = ds.field_index("n").unwrap();
         ds.features.set_value(1, n, Value::Int(7));
+        ds.features.edit_rows(|rows| rows[1].geometry = Some(crate::Geometry::Point(crate::Coord::new(5.0, 1.0))));
         let published = geoparquet(&ds, &path, &sync).unwrap();
         assert!(published.notes.is_empty(), "{:?}", published.notes);
         let (back, _) = read(&path);
@@ -254,7 +303,7 @@ mod tests {
         let kv = md.file_metadata().key_value_metadata().unwrap();
         assert!(kv.iter().any(|e| e.key == "kept" && e.value.as_deref() == Some("as it was")));
         let geo: serde_json::Value = serde_json::from_str(kv.iter().find(|e| e.key == "geo").unwrap().value.as_deref().unwrap()).unwrap();
-        assert_eq!(geo["columns"]["geometry"]["bbox"], serde_json::json!([0.0, 0.0, 2.0, 2.0]));
+        assert_eq!(geo["columns"]["geometry"]["bbox"], serde_json::json!([0.0, 0.0, 5.0, 2.0]));
         assert_eq!(published.files, FileSync::read(&path).unwrap());
     }
 
@@ -344,6 +393,42 @@ mod tests {
         let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
         assert!(e.contains("can't hold") && e.contains("n (1)"), "{e}");
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// No value in a column that takes no null is named with its count, the file left as it is.
+    #[test]
+    fn no_value_in_a_required_column_is_named() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = written_fixture(dir.path(), None, true, "");
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(2, n, Value::Null);
+        let bytes = std::fs::read(&path).unwrap();
+        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(e.contains("can't hold") && e.contains("n (1)"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    }
+
+    /// A file whose `geo` metadata says rings wind counterclockwise refuses a layer with a ring
+    /// that winds the other way, and takes one that winds as it says.
+    #[test]
+    fn rings_against_the_files_orientation_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = written_fixture(dir.path(), None, false, r#","orientation":"counterclockwise""#);
+        let (mut ds, sync) = read(&path);
+        let square =
+            |ring: [(f64, f64); 5]| crate::Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()]]);
+        ds.features.edit_rows(|rows| rows[1].geometry = Some(square([(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)])));
+        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(e.contains("wind counterclockwise") && e.contains("1 of the layer's features"), "{e}");
+        // A layer of one geometry type, as one of points and polygons reads back as two layers.
+        ds.features.edit_rows(|rows| {
+            for (k, row) in rows.iter_mut().enumerate() {
+                let x = k as f64 * 2.0;
+                row.geometry = Some(square([(x, 0.), (x + 1., 0.), (x + 1., 1.), (x, 1.), (x, 0.)]));
+            }
+        });
+        geoparquet(&ds, &path, &sync).unwrap();
     }
 
     /// A layer whose fields aren't the file's columns is refused.
