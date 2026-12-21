@@ -583,8 +583,9 @@ pub(super) fn legend_layers(
                             }
                             // A patch of its own (#3735): a layer drawn in one symbol's, or a class's.
                             if let Some(l) = symbols.as_ref().filter(|_| class.is_some() || classes.is_empty()) {
+                                // A class takes its layer's one patch, which its own change spreads.
                                 let own = patches.and_then(|p| match (p, class) {
-                                    (LayerPatches::Layer(patch), None) => Some(patch),
+                                    (LayerPatches::Layer(patch), _) => Some(patch),
                                     (LayerPatches::Classes(c), Some(class)) => c.get(class),
                                     _ => None,
                                 });
@@ -695,11 +696,18 @@ fn patch_button(
     own: Option<&LegendPatch>,
     name: &str,
 ) -> Option<(PatchPick, egui::Response)> {
-    let line = l.line;
+    // The colour its patch shows: a line's, unless drawn as a box, or a box's fill.
+    let line = match own.and_then(|p| p.shape) {
+        Some(rustgis_engine::map::layout::PatchForm::Line) => true,
+        Some(rustgis_engine::map::layout::PatchForm::Box) => false,
+        None => l.line,
+    };
     let symbol = match class {
         Some(class) => l.classes.iter().find(|(label, _)| label == class).map(|(_, s)| *s),
         None => Some(l.one),
-    }?;
+    };
+    // A row the layer's classes don't hold (its "No data" row): its patch can only be reset here.
+    let Some(symbol) = symbol else { return own.and_then(|_| reset_button(ui, class, name)) };
     let (key, shown) = if line {
         ("outline", own.and_then(|p| p.outline).unwrap_or(symbol.stroke))
     } else {
@@ -715,15 +723,15 @@ fn patch_button(
     if let Some(c) = colour {
         return Some((PatchPick::Colour(key, c), resp));
     }
-    if own.is_some() {
-        let reset = ui.small_button(tl!("Reset")).on_hover_text(tl!("Draw its patch with its symbol again"));
-        let named = crate::i18n::fmt("Reset the patch of {name}", &[("name", class.unwrap_or(name))]);
-        reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
-        if reset.clicked() {
-            return Some((PatchPick::Reset, reset));
-        }
-    }
-    None
+    own.and_then(|_| reset_button(ui, class, name))
+}
+
+/// The button that gives the row of `class` (or the layer `name`) its symbol again (#3735).
+fn reset_button(ui: &mut Ui, class: Option<&str>, name: &str) -> Option<(PatchPick, egui::Response)> {
+    let reset = ui.small_button(tl!("Reset")).on_hover_text(tl!("Draw its patch with its symbol again"));
+    let named = crate::i18n::fmt("Reset the patch of {name}", &[("name", class.unwrap_or(name))]);
+    reset.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &named));
+    reset.clicked().then_some((PatchPick::Reset, reset))
 }
 
 /// The `patches` change for `pick` on the class `class` of `layer` (or the layer's own patch),

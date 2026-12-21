@@ -377,6 +377,15 @@ impl LegendPatches {
         self.by_layer.is_empty()
     }
 
+    /// Whether any patch changes a row: what a layout file needs a newer reader for. Read before
+    /// [`LegendPatches::clamp`], a layer of no patches or patches that change nothing doesn't.
+    pub fn changes_any(&self) -> bool {
+        self.by_layer.values().any(|p| match p {
+            LayerPatches::Layer(p) => !p.is_empty(),
+            LayerPatches::Classes(c) => c.values().any(|p| !p.is_empty()),
+        })
+    }
+
     /// The patches given the layer named `name`, in any case.
     pub fn of(&self, name: &str) -> Option<&LayerPatches> {
         self.by_layer.get(name).or_else(|| self.by_layer.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)).map(|(_, c)| c))

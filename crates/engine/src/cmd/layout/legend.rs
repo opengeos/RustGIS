@@ -1017,14 +1017,27 @@ pub(in crate::cmd::layout) fn legend_patches(
                 if map.layer_by_name(name).is_none() {
                     return Err(format!("'{name}' shows its service's legend picture, which takes no patch"));
                 }
-                if o.values().all(|c| c.is_object() || c.is_null()) {
-                    room = room.checked_sub(o.len()).ok_or_else(too_many)?;
+                // Classes, unless only `null`s for a patch's own keys, which give the layer's
+                // patch nothing (a class named as a key takes an object).
+                let keys = o.keys().all(|k| LegendPatch::KEYS.contains(&k.as_str()));
+                let objects = o.values().any(Value::is_object);
+                if o.values().all(|c| c.is_object() || c.is_null()) && (objects || !keys) {
                     let listed = class_rows(map, name);
-                    let before = match kept.of(name) {
-                        Some(LayerPatches::Classes(c)) => Some(c),
-                        _ => None,
+                    let (before, spread) = match kept.of(name) {
+                        Some(LayerPatches::Classes(c)) => (Some(c), None),
+                        Some(LayerPatches::Layer(p)) => (None, Some(*p)),
+                        None => (None, None),
                     };
                     let mut classes = Vec::new();
+                    // A layer's one patch goes on to its other classes, each its own now.
+                    if let Some(p) = spread {
+                        for class in listed.iter().filter(|c| !o.contains_key(c.as_str())) {
+                            if !classes.iter().any(|(x, _): &(String, Option<LegendPatch>)| x == class) {
+                                classes.push((class.clone(), Some(p)));
+                            }
+                        }
+                    }
+                    room = room.checked_sub(o.len() + classes.len()).ok_or_else(too_many)?;
                     for (class, c) in o {
                         let had = before.is_some_and(|b| b.contains_key(class));
                         if !had && listed.is_empty() {

@@ -1562,7 +1562,7 @@ pub(super) fn legend_rows_missing<'a>(
             for (en, patch) in entries {
                 if en.sized {
                     at.get_or_insert(rows.len());
-                    sizes.push(en);
+                    sizes.push((en, patch));
                 } else {
                     rows.push(LegendRow::Class(l, en, patch));
                 }

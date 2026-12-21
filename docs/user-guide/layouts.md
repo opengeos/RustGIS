@@ -884,8 +884,11 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     A patched row is drawn plain: the layer's stacked strokes and fills, with their dashes and
     hatches, aren't drawn in it. `{"<layer>": {…}}` gives one patch to all of a layer's rows, and
     `{"<layer>": {"<class label>": {…}}}` one to a class, named as in `"classLabels"`. A layer's
-    patch replaces what it had, a class's that class's; a layer's or class's `null` or `{}` gives
-    back its symbol, and `{}` every layer's. A layer or class it can't find is refused, and so is a
+    patch replaces what it had, a class's that class's; a class's patch on a layer of one patch
+    gives that patch to its other classes, each its own from then on. A layer's or class's `null`
+    or `{}` gives back its symbol (as does a layer's object of only `null`s for the patch's keys:
+    a class labelled `fill`, `outline`, `width` or `shape` is given its patch as an object), and
+    `{}` every layer's. A layer or class it can't find is refused, and so is a
     shape for a point layer or a patch for a web layer, whose legend is its service's picture. In the
     Format pane, the colour button sets the fill (a line's colour) of a class, or of a layer drawn
     in one symbol, one undo step a press; **Reset** beside it gives back the symbol. The patches

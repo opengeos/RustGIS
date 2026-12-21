@@ -860,7 +860,7 @@ impl ElementKind {
     /// Whether this is a legend that gives a layer or class a patch of its own (#3735).
     pub fn legend_has_patches(&self) -> bool {
         let ElementKind::Legend { patches, .. } = self else { return false };
-        !patches.is_empty()
+        patches.changes_any()
     }
 
     /// Whether this is a legend that shows feature counts: what a layout file needs a newer reader

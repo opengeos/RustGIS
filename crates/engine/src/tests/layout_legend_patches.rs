@@ -49,6 +49,13 @@ fn a_layer_or_class_gets_a_patch_of_its_own_and_its_symbol_again() {
     s.run("layout.addElement", &json!({"kind": "legend", "patches": {"Rivers": {"shape": "box"}}})).unwrap();
     let added = s.project.layouts[0].elements.last().unwrap().id.into();
     assert_eq!(patches(&s, added), json!({"Rivers": {"layer": {"shape": "box"}}}));
+    // A class's patch or null on a layer of one patch keeps the others in it, each its own now.
+    patch(&mut s, legend, json!({"Countries": {"fill": "#010203"}}));
+    patch(&mut s, legend, json!({"Countries": {"Africa": {"fill": "#112233"}, "Asia": null}}));
+    let now = patches(&s, legend);
+    assert_eq!(now["Countries"]["classes"]["Africa"], json!({"fill": rgba("#112233")}));
+    assert_eq!(now["Countries"]["classes"]["Europe"], json!({"fill": rgba("#010203")}));
+    assert_eq!(now["Countries"]["classes"].get("Asia"), None);
     // A layer's null or {}, a patch that changes nothing, and {} for all give back the symbols.
     for all in [json!({"Countries": null}), json!({"Countries": {}}), json!({"Countries": {"fill": null}}), json!({})] {
         patch(&mut s, legend, all.clone());
@@ -146,8 +153,12 @@ fn patches_require_their_capability_saved_and_in_commands() {
         requires(&p)
     };
     let given = json!({"Rivers": {"fill": "#8C8C8C"}});
-    let unpatched = layout.replace(r#""patches":{"Rivers":{"layer":{"fill":[140,140,140,255]}}},"#, "");
+    let saved = r#","patches":{"Rivers":{"layer":{"fill":[140,140,140,255]}}}"#;
+    let unpatched = layout.replace(saved, "");
     assert_ne!(unpatched, layout);
+    // Patches that change nothing, which the import drops, need nothing.
+    let empty = layout.replace(saved, r#","patches":{"Rivers":{"classes":{}},"Roads":{"layer":{}}}"#);
+    assert_ne!(empty, layout);
     for (id, params, required) in [
         ("layout.addElement", json!({"kind": "legend", "patches": given}), true),
         ("layout.update", json!({"element": 3, "patches": given}), true),
@@ -158,6 +169,7 @@ fn patches_require_their_capability_saved_and_in_commands() {
         ("layout.update", json!({"element": 3, "patches": null}), false),
         ("layout.import", json!({"text": layout}), true),
         ("layout.import", json!({"text": unpatched}), false),
+        ("layout.import", json!({"text": empty}), false),
         ("script.run", json!({"script": format!("layout.update {}", json!({"element": 3, "patches": given}))}), true),
     ] {
         assert_eq!(step(id, params.clone()), required, "{id} {params}");

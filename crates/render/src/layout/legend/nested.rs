@@ -18,6 +18,8 @@ pub(in crate::layout) struct Ink {
     up: f32,
     down: f32,
     pub(super) side: f32,
+    /// Drawn in a patch of the legend's own (#3735): without stacked strokes.
+    plain: bool,
 }
 
 impl Ink {
@@ -64,25 +66,37 @@ fn ink_of(l: &rustgis_map::Layer, s: &rustgis_map::Symbol, strokes: &[rustgis_ma
     let side = point_side(l, s, strokes, scale);
     // One its row would give no room is not drawn.
     if side <= 0.0 {
-        return Ink { up: 0.0, down: 0.0, side: 0.0 };
+        return Ink { up: 0.0, down: 0.0, side: 0.0, plain: false };
     }
     let k = l.size_factor(scale);
     // Its colour changes nothing here.
     let (symbol, stack) = edged(s, strokes, k, INK);
     let Some((up, down)) = point_marks::ink_reach(&symbol, &stack) else {
-        return Ink { up: 0.0, down: 0.0, side: 0.0 };
+        return Ink { up: 0.0, down: 0.0, side: 0.0, plain: false };
     };
     let (up, down) = (up * k, down * k);
     // One past the largest a legend draws is cut to its square.
-    if up + down > MAX_LEGEND_SIDE as f32 { Ink { up: side / 2.0, down: side / 2.0, side } } else { Ink { up, down, side } }
+    let (up, down) = if up + down > MAX_LEGEND_SIDE as f32 { (side / 2.0, side / 2.0) } else { (up, down) };
+    Ink { up, down, side, plain: false }
 }
 
 /// The row of the sizes `entries` of the point layer `l` at 1:`scale`: the tallest marker first.
-pub(super) fn block<'a>(l: &'a rustgis_map::Layer, entries: Vec<LegendEntry>, scale: f64) -> LegendRow<'a> {
+///
+/// An entry with a patch of the legend's own (#3735) takes its colours and draws no stacked strokes,
+/// as its row would.
+pub(super) fn block<'a>(
+    l: &'a rustgis_map::Layer,
+    entries: Vec<(LegendEntry, Option<rustgis_map::layout::LegendPatch>)>,
+    scale: f64,
+) -> LegendRow<'a> {
     let mut block: Vec<(LegendEntry, Ink)> = entries
         .into_iter()
-        .map(|en| {
-            let ink = ink_of(l, &en.symbol, row_strokes(l, &en), scale);
+        .map(|(mut en, patch)| {
+            if let Some(patch) = patch {
+                en.symbol = patch.apply(&en.symbol);
+            }
+            let plain = patch.is_some();
+            let ink = Ink { plain, ..ink_of(l, &en.symbol, if plain { &[] } else { row_strokes(l, &en) }, scale) };
             (en, ink)
         })
         .collect();
@@ -148,7 +162,7 @@ pub(super) fn draw(
                 if ink_box.side <= 0.0 {
                     continue;
                 }
-                let (symbol, strokes) = edged(&en.symbol, row_strokes(l, en), k, ink);
+                let (symbol, strokes) = edged(&en.symbol, if ink_box.plain { &[] } else { row_strokes(l, en) }, k, ink);
                 let across = ink_box.side * ppp + 2.0 * room;
                 // Its point as far above the base as its ink reaches below it.
                 let cy = base - ink_box.down * ppp;
