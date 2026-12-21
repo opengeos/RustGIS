@@ -3625,6 +3625,31 @@ mod tests {
         h.get_by_label(primary);
     }
 
+    /// Escape leaves the Project page as its Back arrow does, and the tool in use stays (#5307); the
+    /// next Escape is the map's again.
+    #[test]
+    fn escape_leaves_the_project_page() {
+        let mut app = RustGisApp::with_sample();
+        app.run("tool.set", json!({"tool": "select"})).unwrap();
+        let select = app.session.tool;
+        app.ui.backstage = true;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 720.0)).with_max_steps(12).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(2);
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(!h.state().ui.backstage, "the Project page is still open");
+        assert_eq!(h.state().session.tool, select, "the same Escape changed the tool");
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert_ne!(h.state().session.tool, select, "Escape no longer leaves the tool");
+    }
+
     #[test]
     fn a_toast_opens_visible_messages_from_backstage() {
         use egui_kittest::kittest::Queryable;
