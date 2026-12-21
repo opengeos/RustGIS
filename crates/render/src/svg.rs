@@ -534,9 +534,7 @@ fn picture_background_tag(e: &rustgis_map::layout::Element, (x, y, w, h): (f64, 
         PictureClip::Circle => format!(r#"<ellipse cx="{cx}" cy="{cy}" rx="{0}" ry="{0}""#, num(w.min(h) / 2.0)),
         PictureClip::Ellipse => format!(r#"<ellipse cx="{cx}" cy="{cy}" rx="{}" ry="{}""#, num(w / 2.0), num(h / 2.0)),
         PictureClip::Rounded => {
-            // Square corners stay square.
-            let corner = if radius > 0.0 { radius + e.background.map_or(0.0, |b| b.padding) } else { 0.0 };
-            let rx = corner.min(w.min(h) / 2.0).max(0.0);
+            let rx = crate::layout::picture_background_corner(e, radius).min(w.min(h) / 2.0).max(0.0);
             format!(r#"<rect x="{}" y="{}" width="{}" height="{}" rx="{}""#, num(x), num(y), num(w), num(h), num(rx))
         }
     })

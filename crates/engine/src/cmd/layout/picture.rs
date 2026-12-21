@@ -31,10 +31,12 @@ pub(in crate::cmd::layout) const PICTURE_RADIUS_UNROUNDED: &str = r#"a picture's
 pub(in crate::cmd::layout) const PICTURE_ROUNDED_RADIUS: f64 = 3.0;
 
 /// A picture's `clip` and `radius` in `p` (#5200) over its own, `current`: none when neither is
-/// given (absent or null). A clip that isn't rounded keeps no radius; a rounded one takes `radius`
-/// as a rectangle does ([`corner_radius`]), else keeps its own, else [`PICTURE_ROUNDED_RADIUS`].
-/// Refused: a clip that names no shape (by name, any case), a radius that isn't millimetres, 0 or
-/// more, or one given with a clip that isn't rounded.
+/// given (absent or null). The radius is kept whatever the clip, for a clip changed back to rounded
+/// to have its corners again (only a rounded clip draws it); a rounded one takes `radius` as a
+/// rectangle does ([`corner_radius`]), else keeps its own, else, never rounded and with none,
+/// [`PICTURE_ROUNDED_RADIUS`]. Refused: a clip that names no shape (by name, any case), a radius
+/// that isn't millimetres, 0 or more, or one given in the same call as a clip that isn't rounded,
+/// or to a picture whose clip isn't.
 pub(in crate::cmd::layout) fn picture_clip_param(p: &Value, current: (PictureClip, f64)) -> Result<Option<(PictureClip, f64)>, String> {
     let given = match p.get("clip").filter(|v| !v.is_null()) {
         None => None,
@@ -47,9 +49,9 @@ pub(in crate::cmd::layout) fn picture_clip_param(p: &Value, current: (PictureCli
     }
     let clip = given.unwrap_or(current.0);
     if clip != PictureClip::Rounded {
-        return if radius_given { Err(PICTURE_RADIUS_UNROUNDED.into()) } else { Ok(Some((clip, 0.0))) };
+        return if radius_given { Err(PICTURE_RADIUS_UNROUNDED.into()) } else { Ok(Some((clip, current.1))) };
     }
-    let kept = if current.0 == PictureClip::Rounded { current.1 } else { PICTURE_ROUNDED_RADIUS };
+    let kept = if current.0 == PictureClip::Rounded || current.1 > 0.0 { current.1 } else { PICTURE_ROUNDED_RADIUS };
     Ok(Some((clip, corner_radius(p, kept)?)))
 }
 

@@ -1285,10 +1285,15 @@ fn draw_page(
                 }
             }
             ElementKind::Picture { image, source, clip, radius } => {
-                match crate::picture::decoded(image) {
+                let cut = (*clip, (*radius * k) as f32);
+                let drawn = match crate::picture::decoded(image) {
                     // In its box as it is given, not as it is drawn at least a pixel across.
-                    Some(img) => draw_picture(&mut pm, (x, y, ew, eh), &img, (*clip, (*radius * k) as f32)),
-                    None => draw_picture_box(&mut pm, r, source.as_deref(), ppp),
+                    Some(img) => draw_picture(&mut pm, (x, y, ew, eh), &img, cut),
+                    None => draw_cut_picture_box(&mut pm, r, source.as_deref(), ppp, cut),
+                };
+                if !drawn {
+                    let name = if e.name.trim().is_empty() { e.kind.code() } else { &e.name };
+                    crate::approximations::cut_picture_left_out(&format!("layout {:?}, {name} ({})", layout.name, e.id));
                 }
                 // A cut picture's outline goes along its shape over its image (#5200), on the
                 // whole page only, as its background does.
@@ -1591,9 +1596,17 @@ enum Part {
 /// by the padding (pixels, `k` a millimetre); none for any other element.
 pub(crate) fn picture_background_shape(e: &rustgis_map::layout::Element, r: Rect, k: f64) -> Option<tiny_skia::Path> {
     let (clip, radius) = e.kind.picture_clip()?;
-    // Square corners stay square.
-    let corner = if radius > 0.0 { radius + e.background.map_or(0.0, |b| b.padding) } else { 0.0 };
-    picture::picture_clip_shape(r, clip, (corner * k) as f32).map(|(_, path)| path)
+    picture::picture_clip_shape(r, clip, (picture_background_corner(e, radius) * k) as f32).map(|(_, path)| path)
+}
+
+/// The radius, in millimetres, of the corners of a picture's background when the picture is cut
+/// to a rounded rectangle of `radius` (#5200): the clip's corners grown by the padding, so the
+/// ring keeps its width round them, or the background's own radius when that is larger. A clip
+/// with square corners keeps the background's own.
+pub(crate) fn picture_background_corner(e: &rustgis_map::layout::Element, radius: f64) -> f64 {
+    let (own, padding) = e.background.map_or((0.0, 0.0), |b| (b.radius, b.padding));
+    let clip = if radius > 0.0 { radius + padding } else { 0.0 };
+    own.max(clip)
 }
 
 /// An element's background (#2257): its box grown by the padding, at `k` pixels a millimetre from

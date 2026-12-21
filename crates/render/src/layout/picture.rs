@@ -85,7 +85,14 @@ pub(crate) fn picture_clip_shape(r: Rect, clip: PictureClip, radius: f32) -> Opt
 /// cut, never stretched. A canvas that records keeps the image's own pixels inside a clip path, so
 /// a PDF or SVG cuts the image itself rather than holding a picture of it cut; one that draws
 /// pixels fills the shape with the image, leaving what is under it outside the shape as it was.
-pub(super) fn draw_picture(pm: &mut Canvas, (x, y, ew, eh): (f32, f32, f32, f32), img: &Pixmap, (clip, radius): (PictureClip, f32)) {
+/// False when a cut picture couldn't be recorded, for want of memory, and nothing is drawn.
+#[must_use]
+pub(super) fn draw_picture(
+    pm: &mut Canvas,
+    (x, y, ew, eh): (f32, f32, f32, f32),
+    img: &Pixmap,
+    (clip, radius): (PictureClip, f32),
+) -> bool {
     let (iw, ih) = (img.width() as f32, img.height() as f32);
     let quality = tiny_skia::FilterQuality::Bilinear;
     let Some((shape, path)) = Rect::from_xywh(x, y, ew, eh).and_then(|r| picture_clip_shape(r, clip, radius)) else {
@@ -94,7 +101,7 @@ pub(super) fn draw_picture(pm: &mut Canvas, (x, y, ew, eh): (f32, f32, f32, f32)
         let (dw, dh) = (iw * s, ih * s);
         let t = Transform::from_row(s, 0.0, 0.0, s, x + (ew - dw) / 2.0, y + (eh - dh) / 2.0);
         pm.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, t, None);
-        return;
+        return true;
     };
     let s = (shape.width() / iw).max(shape.height() / ih);
     let (dw, dh) = (iw * s, ih * s);
@@ -104,16 +111,31 @@ pub(super) fn draw_picture(pm: &mut Canvas, (x, y, ew, eh): (f32, f32, f32, f32)
         let pattern = tiny_skia::Pattern::new(img.as_ref(), tiny_skia::SpreadMode::Pad, quality, 1.0, at);
         let paint = tiny_skia::Paint { shader: pattern, anti_alias: true, ..tiny_skia::Paint::default() };
         pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-        return;
+        return true;
     }
-    // Drawn on a canvas the size of the shape, placed on this one inside the clip path.
-    let (cw, ch) = (shape.width().ceil().max(1.0) as u32, shape.height().ceil().max(1.0) as u32);
-    let Some(mut child) = pm.sub(cw, ch) else { return };
-    let at = Transform::from_row(s, 0.0, 0.0, s, dx - shape.x(), dy - shape.y());
-    child.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, at, None);
-    let clip = crate::vector::Clip { path, rule: FillRule::Winding, transform: Transform::identity() };
-    let place = Transform::from_translate(shape.x(), shape.y());
-    pm.place(child, place, 1.0, rustgis_map::effects::Blend::Normal, Some(clip));
+    // Recorded on a canvas no larger than the part of the shape on this one, placed inside the
+    // clip path: a shape far larger than the page asks for no more than the page (#5200).
+    let bounds = (shape.x(), shape.y(), shape.width(), shape.height());
+    super::swatch::composited_cut(pm, bounds, Some(path), 1.0, |c, (left, top)| {
+        let at = Transform::from_row(s, 0.0, 0.0, s, dx - left, dy - top);
+        c.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, at, None);
+    })
+}
+
+/// [`draw_picture_box`] for a picture cut to `clip` (#5200): its grey box cut to the shape, as its
+/// image would be. False when the picture it is cut in couldn't be allocated, and nothing is drawn.
+#[must_use]
+pub(super) fn draw_cut_picture_box(pm: &mut Canvas, r: Rect, source: Option<&str>, ppp: f64, (clip, radius): (PictureClip, f32)) -> bool {
+    let Some((shape, path)) = picture_clip_shape(r, clip, radius) else {
+        draw_picture_box(pm, r, source, ppp);
+        return true;
+    };
+    let bounds = (shape.x(), shape.y(), shape.width(), shape.height());
+    super::swatch::composited_cut(pm, bounds, Some(path), 1.0, |c, (left, top)| {
+        if let Some(moved) = Rect::from_xywh(r.x() - left, r.y() - top, r.width(), r.height()) {
+            draw_picture_box(c, moved, source, ppp);
+        }
+    })
 }
 
 /// Why a layout picture is drawn as a grey box.

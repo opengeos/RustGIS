@@ -143,3 +143,70 @@ fn a_picture_without_a_clip_draws_as_before() {
     assert_eq!(at(&pm, 96.0, (59.0, 49.0)), OPAQUE_PHOTO);
     assert_eq!(at(&pm, 96.0, (59.0, 55.0)), WHITE);
 }
+
+/// The images and the notices of `l` exported to PDF at 300 dpi, with no picture made for it
+/// larger than `limit` pixels.
+fn pdf_under_limit(l: &Layout, limit: usize) -> (Vec<String>, Vec<String>) {
+    let _limit = crate::canvas::SubLimit::set(limit);
+    crate::approximations::take();
+    let (drawing, _) = render_drawing(l, &mut Vec::new(), 300.0, &PageInfo::default()).unwrap();
+    let said = crate::approximations::take().into_iter().map(|n| n.text).collect();
+    let objects = crate::pdf::tests::objects(&crate::pdf::write(&[crate::pdf::Page::drawing(drawing, l.width, l.height)], "P"));
+    let images = objects.into_iter().map(|(dict, _)| dict).filter(|d| d.contains("/Subtype /Image")).collect();
+    (images, said)
+}
+
+/// A cut picture 5000 mm across, far larger than its page, is recorded in a PDF on a picture no
+/// larger than the page's pixels (#5200 review): drawn, its image once as it is, and nothing said.
+/// With no picture its size to be had, it isn't drawn, and that is said.
+#[test]
+fn a_huge_cut_picture_is_recorded_on_no_more_than_the_page() {
+    let mut l = photo_page(PictureClip::Circle, 0.0);
+    let e = l.element_mut(1).unwrap();
+    (e.x, e.y, e.w, e.h) = (50.0 - 2500.0, 40.0 - 2500.0, 5000.0, 5000.0);
+    let k: f64 = 300.0 / 25.4;
+    let page_pixels = ((100.0 * k).ceil() * (80.0 * k).ceil()) as usize;
+    let (images, said) = pdf_under_limit(&l, page_pixels);
+    assert_eq!(images.len(), 1, "{images:?} {said:?}");
+    assert!(images[0].contains("/Width 40 /Height 40"), "{}", images[0]);
+    assert!(said.is_empty(), "{said:?}");
+    let (images, said) = pdf_under_limit(&l, 1_000);
+    assert!(images.is_empty(), "{images:?}");
+    let left_out = r#"layout "Photos", Photo (1): its picture, cut to its shape, isn't drawn, as there isn't memory for it; a smaller export may draw it"#;
+    assert_eq!(said, vec![left_out.to_string()]);
+}
+
+/// A cut picture's rounded background takes its own radius when that is larger than the clip's
+/// grown by the padding (#5200 review): on the page, its corner is paper inside the smaller
+/// rounding; in the SVG, its rectangle's corners are the larger.
+#[test]
+fn a_rounded_pictures_background_keeps_its_own_larger_radius() {
+    let mut l = photo_page(PictureClip::Rounded, 2.0);
+    l.element_mut(1).unwrap().background =
+        Some(Background { fill: Rgba::rgb(0, 0, 0), outline: Rgba::rgb(0, 0, 0), width: 0.0, radius: 8.0, padding: 3.0 });
+    let pm = page(&l);
+    // The background's box is (17, 17, 46, 46): 4.5 mm from the centre of a 5 mm rounding, 8.8 mm
+    // from that of an 8 mm one.
+    assert_eq!(at(&pm, 96.0, (18.8, 18.8)), WHITE);
+    assert_eq!(at(&pm, 96.0, (18.8, 40.0)), [0, 0, 0, 255]);
+    let svg = crate::svg::layout_svg(&l, &mut Vec::new(), 96.0, &PageInfo::default()).unwrap().0;
+    assert!(svg.contains(r##"<rect x="17" y="17" width="46" height="46" rx="8" fill="#000000" stroke="none"/>"##), "{svg}");
+}
+
+/// A cut picture with no image to draw has its grey box cut to its shape, as its image would be:
+/// the corners of its box are paper, the circle grey.
+#[test]
+fn a_cut_picture_with_no_image_has_its_grey_box_cut_too() {
+    let no_image = |clip| {
+        let mut l = photo_page(clip, 0.0);
+        if let Some(ElementKind::Picture { image, .. }) = l.element_mut(1).map(|e| &mut e.kind) {
+            image.clear();
+        }
+        page(&l)
+    };
+    let cut = no_image(PictureClip::Circle);
+    assert_eq!(at(&cut, 96.0, (21.0, 21.0)), WHITE);
+    assert_eq!(at(&cut, 96.0, (59.0, 59.0)), WHITE);
+    assert_ne!(at(&cut, 96.0, (40.0, 25.0)), WHITE);
+    assert_ne!(at(&no_image(PictureClip::Rectangle), 96.0, (21.0, 21.0)), WHITE);
+}

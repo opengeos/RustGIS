@@ -85,10 +85,29 @@ fn a_pictures_clip_and_radius_are_taken_on_adding_and_updating() {
     assert_eq!(clip_of(&s, &id), (PictureClip::Rounded, 50.0));
     let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
     assert!(said.iter().any(|n| n.contains("radius 100000000000000000000 held to 50 (up to 50 mm)")), "{said:?}");
+    // The radius is kept through other clips, for rounded to have it back (#5200 review).
     update(&mut s, json!({"clip": "circle"})).unwrap();
-    assert_eq!(clip_of(&s, &id), (PictureClip::Circle, 0.0));
+    assert_eq!(clip_of(&s, &id), (PictureClip::Circle, 50.0));
     update(&mut s, json!({"clip": "rectangle"})).unwrap();
-    assert_eq!(clip_of(&s, &id), (PictureClip::Rectangle, 0.0));
+    assert_eq!(clip_of(&s, &id), (PictureClip::Rectangle, 50.0));
+    update(&mut s, json!({"clip": "rounded"})).unwrap();
+    assert_eq!(clip_of(&s, &id), (PictureClip::Rounded, 50.0));
+    // A radius given with a clip that isn't rounded, or to a picture whose clip isn't, is refused.
+    let unrounded = r#"a picture's radius rounds its corners only with "clip": "rounded""#;
+    assert_eq!(update(&mut s, json!({"clip": "ellipse", "radius": 2})), Err(unrounded.to_string()));
+    update(&mut s, json!({"clip": "ellipse"})).unwrap();
+    assert_eq!(update(&mut s, json!({"radius": 2})), Err(unrounded.to_string()));
+    assert_eq!(clip_of(&s, &id), (PictureClip::Ellipse, 50.0));
+    // Rounded on a picture with no radius kept starts at 3 mm, one rounded at 0 included: its
+    // square corners were a rectangle's.
+    let to = |s: &mut Session, element: &Value, clip: &str| {
+        s.run("layout.update", &json!({"layout": "L", "element": element, "clip": clip})).unwrap();
+        clip_of(s, element)
+    };
+    let never = add(&mut s, json!({"clip": "ellipse"})).unwrap();
+    assert_eq!(to(&mut s, &never, "rounded"), (PictureClip::Rounded, 3.0));
+    assert_eq!(to(&mut s, &rounded, "circle"), (PictureClip::Circle, 0.0));
+    assert_eq!(to(&mut s, &rounded, "rounded"), (PictureClip::Rounded, 3.0));
 }
 
 /// A clip that names no shape or isn't text, a radius that isn't millimetres, 0 or more, or one
