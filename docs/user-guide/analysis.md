@@ -2691,7 +2691,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   table as a QGIS `.points` file, an IIIF Georeference Annotation (`.json`) or a CSV/TXT file, in
   the desktop app, the browser and on a phone (see Control point files in [Rasters](data-formats.md#rasters)).
   A table with typed points asks first: **Replace**, **Add** (the file's points are brought to the
-  table's system) or **Cancel**. **Read Control Points** (`raster.gcpRead`, the file's text in, the
+  table's system) or **Cancel**. Numbers in a CSV/TXT file take a decimal point; a file with decimal
+  commas is refused. **Read Control Points** (`raster.gcpRead`, the file's text in, the
   points out) and **Write Control Points** (`raster.gcpWrite`, the points in, the text out) are the
   commands behind them, for the command line, Python and MCP.
 - **Spectral Analysis** (`raster.spectral`) charts a multiband raster's spectral profile: every
