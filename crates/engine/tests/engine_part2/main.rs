@@ -213,6 +213,14 @@ fn a_layer_exports_as_geoparquet_2() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-geoparquet2-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
+    /// Removes the folder, however the test ends.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
     let mut s = world();
     let count = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().dataset.features.len();
     for (name, covering) in [("plain.parquet", None), ("covered.parquet", Some(true))] {
@@ -280,7 +288,6 @@ fn a_layer_exports_as_geoparquet_2() {
     assert!(refused(json!({"layer": "Cities", "path": parquet, "geoparquet": "3.0"})).contains("unknown geoparquet '3.0'"));
     assert!(refused(json!({"layer": "Cities", "path": parquet, "covering": "yes"})).contains("covering must be true or false"));
     assert!(!parquet.exists());
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// A new GeoPackage whose asked-for table name is reserved says what the table is called
