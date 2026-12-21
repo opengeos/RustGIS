@@ -1186,6 +1186,12 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         egui::Popup::close_all(ctx);
         crate::inuse::drop_repeats(app, Key::Escape);
     }
+    // The Project page covers the map: Escape leaves it, as its Back arrow does, and goes no further.
+    if app.ui.backstage && !popup_open && !typing && !text_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        app.ui.backstage = false;
+        crate::inuse::drop_repeats(app, Key::Escape);
+        return;
+    }
     // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
     let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
         && match ctx.memory(|m| m.focused()) {
