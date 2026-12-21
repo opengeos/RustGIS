@@ -1126,8 +1126,10 @@ fn add_path_read(
     undef: bool,
 ) -> CmdResult {
     let ReadRaster { raster: mut r, admission } = read?;
-    // Kept with the layer only when a no-data value was taken: a NaN UNDEF has none to take.
-    let undef_kept = !undef && raster::grads::is_descriptor_name(path) && raster::grads::keep_undef(&mut r);
+    // Kept with the layer only when a no-data value was taken: a NaN UNDEF has none to take,
+    // and an Arc/Info grid folder named `.ctl` is not a GrADS descriptor.
+    let undef_kept =
+        !undef && !raster::aig::is_grid_path(path) && raster::grads::is_descriptor_name(path) && raster::grads::keep_undef(&mut r);
     let keep_crs = keeps_crs(path, scan, &r);
     #[cfg(not(target_arch = "wasm32"))]
     let preview = matches!(&admission, RasterAdmission::Preview(_));
@@ -1224,6 +1226,17 @@ pub fn given_crs<'a>(p: &'a Value, name: &str, scan: bool) -> Result<Option<&'a 
         return crs_text(p);
     }
     ascii_crs(p, name)
+}
+
+/// [`given_crs`] for a file or folder on this computer (`path`): an Arc/Info grid, named by its folder or its `hdr.adf`
+/// (a folder may be called `x.asc` or `x.tif`), takes none, the same answer for both spellings, so the read made before the
+/// command and the command look it up by one key. Bytes (an upload, a download) have only a name, whatever a folder of that name
+/// holds here, and keep [`given_crs`]'s.
+pub fn given_crs_of_path<'a>(p: &'a Value, path: &str, scan: bool) -> Result<Option<&'a str>, String> {
+    if raster::aig::is_grid_path(path) {
+        return Ok(None);
+    }
+    given_crs(p, path, scan)
 }
 
 /// Whether a layer keeps the `"crs"` it was added with to read its file again: not a scan's, which
@@ -1422,6 +1435,14 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
     if !plain {
         return None;
     }
+    // A GrADS data file with its descriptor given as text (#3888), read by [`read_download_given`].
+    // A failing `"ctl"` or an HTML error page returns `None` instead of scheduling an unused read.
+    if let Some((name, _)) = super::layer::grads_given(p, url).ok()? {
+        if super::layer::is_html_page(bytes) {
+            return None;
+        }
+        return Some((name, None, true, false));
+    }
     let name = super::layer::url_file_name(url, bytes).ok().filter(|n| {
         (raster::PDF_PAGES && raster::is_pdf_name(n))
             || raster::grib::is_grib_name(n)
@@ -1451,8 +1472,21 @@ pub enum DownloadRead {
 /// Options used by download admission and by the worker to decode a whole file. The resolved
 /// file name identifies its format, while the layer title and zoom are applied when it lands.
 #[cfg(not(target_arch = "wasm32"))]
-const DOWNLOAD_READ_OPTIONS: &[&str] =
-    &["as", "layer", "pdfLayers", "fields", "columns", "stream", "crs", "undef", "service", "coverage", "geolibreProject", "geolibreLayer"];
+const DOWNLOAD_READ_OPTIONS: &[&str] = &[
+    "as",
+    "layer",
+    "pdfLayers",
+    "fields",
+    "columns",
+    "stream",
+    "crs",
+    "undef",
+    "ctl",
+    "service",
+    "coverage",
+    "geolibreProject",
+    "geolibreLayer",
+];
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PreparedDownload {
@@ -1527,7 +1561,8 @@ pub(crate) fn read_grads_pack(name: &str, pack: &[u8], undef: bool) -> Result<Ra
     let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("grads");
     let mut r = raster::grads::read_pack(pack, stem, raster::max_samples()).map_err(|e| format!("{name}: {e}"))?;
     if !undef {
-        // The GeoTIFF written of it says no no-data value either way.
+        // Its UNDEF cells, when it has any, kept as values: the GeoTIFF written of it then has no
+        // no-data value.
         let _ = raster::grads::keep_undef(&mut r);
     }
     Ok(r)
@@ -1563,6 +1598,174 @@ pub(crate) fn grads_undef_for(s: &mut Session, p: &Value, grads: bool) -> Result
     Ok(undef)
 }
 
+/// What `"ctl"` takes, said when it is given anything else (#3888).
+pub(crate) const GRADS_CTL_TAKES: &str = "\"ctl\" must be the text of a GrADS descriptor (what a .ctl file holds)";
+
+/// Why an empty `"ctl"` is refused.
+pub(crate) const GRADS_CTL_EMPTY: &str = "\"ctl\" is empty: give the text of a GrADS descriptor (what a .ctl file holds)";
+
+/// What every refusal of `"ctl"` for the file or address it is given with starts with.
+const GRADS_CTL_READS: &str = "\"ctl\" reads a GrADS data file (.bin, .dat, .grd…) whole with the descriptor given";
+
+/// The read options `"ctl"` leaves unread: a GrADS data file has no columns, layers, pages, box or
+/// dates to choose, so any given is said ignored ([`grads_given_ignored`]).
+const GRADS_CTL_IGNORES: &[&str] =
+    &["x", "y", "wkt", "delimiter", "where", "cellSize", "paperSpace", "blocks", "pdfLayers", "start", "end", "unit", "interval"];
+
+/// Says, once, the read options given with `"ctl"` for the data file `name` that it doesn't read
+/// ([`GRADS_CTL_IGNORES`]): any but `null`, `false` or blank text.
+fn grads_given_ignored(s: &mut Session, p: &Value, name: &str) {
+    let given: Vec<String> = GRADS_CTL_IGNORES
+        .iter()
+        .filter(|k| {
+            p.get(**k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false) && v.as_str().is_none_or(|t| !t.trim().is_empty()))
+        })
+        .map(|k| format!("\"{k}\""))
+        .collect();
+    if !given.is_empty() {
+        let isnt = if given.len() == 1 { "isn't" } else { "aren't" };
+        s.notify(
+            format!(
+                "{name}: {} given {isnt} applied: a GrADS data file is read whole with the descriptor given (\"ctl\")",
+                given.join(", ")
+            ),
+            false,
+        );
+    }
+}
+
+/// The parameters that read a file or address another way than whole, which `"ctl"` doesn't take.
+const GRADS_CTL_NOT_WITH: &[&str] = &["as", "bbox", "bytes", "cog", "cube", "dates", "service", "allPages", "coverage", "stream", "layers"];
+
+/// A GrADS descriptor given as text (`"ctl"`, #3888) for the data file named `name`, published
+/// without its `.ctl`: `None` when left out or `null`. Anything but text, empty text or text longer than a
+/// descriptor is read to is refused, and so is `"ctl"` for a `.ctl` (which names its own data file),
+/// for a file whose name says another format RustGIS reads, GDAL's rasters and an Arc/Info grid's
+/// `.adf` files included on all targets (`.dat` and `.grd` stay GrADS's), and with a
+/// parameter that reads the file another way than whole ([`GRADS_CTL_NOT_WITH`]).
+pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    let Some(v) = p.get("ctl").filter(|v| !v.is_null()) else { return Ok(None) };
+    let text = v.as_str().ok_or(GRADS_CTL_TAKES)?;
+    if text.trim().is_empty() {
+        return Err(GRADS_CTL_EMPTY.into());
+    }
+    let max = raster::grads::MAX_DESCRIPTOR_BYTES;
+    if text.len() as u64 > max {
+        return Err(format!("\"ctl\" is more than the {max} bytes a GrADS descriptor is read to"));
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if raster::grads::is_descriptor_name(name) {
+        return Err(format!("{GRADS_CTL_READS}, and this names a .ctl file, which names its own data file: leave out \"ctl\""));
+    }
+    // A raster GDAL reads is another format too on both desktop and browser, but a `.grd` is GrADS's as often.
+    let gdal = ext != "grd" && raster::is_gdal_raster_name(name);
+    // An Arc/Info grid's files (`hdr.adf`, `w001001.adf`) are another format too, though in no format list.
+    if gdal
+        || ext == "adf"
+        || rustgis_data::formats::esri_package(&ext).is_some()
+        || (ext != "dat" && (super::layer::url_names_format(name, &ext) || rustgis_data::formats::by_extension(&ext).is_some()))
+    {
+        return Err(format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
+    }
+    if let Some(k) = GRADS_CTL_NOT_WITH.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))) {
+        return Err(format!("{GRADS_CTL_READS}: leave out \"{k}\""));
+    }
+    Ok(Some(text))
+}
+
+/// The grid of a GrADS data file named `name` read with the descriptor given as text (`read`,
+/// [`raster::grads::read_given`]), with the GeoTIFF the project keeps of it: its cells equal to
+/// `UNDEF` no data unless `undef` is false ([`grads_undef`]).
+pub(crate) fn grads_given_written(name: &str, read: rustgis_data::Result<Raster>, undef: bool) -> GradsGiven {
+    let mut r = read.map_err(|e| format!("{name}: {e}"))?;
+    if !undef {
+        let _ = raster::grads::keep_undef(&mut r);
+    }
+    written_grads(name, r)
+}
+
+/// A GrADS data file's grid read with the descriptor given, and the GeoTIFF written of it.
+pub(crate) type GradsGiven = Result<(Raster, Vec<u8>), String>;
+
+/// [`grads_given_written`] for the data file at `path`, read a row at a time
+/// ([`raster::grads::read_given_file`]): off the frame in the desktop app ([`grads_given_key`]).
+pub(crate) fn read_grads_given_path(path: &str, ctl: &str, undef: bool) -> GradsGiven {
+    grads_given_written(path, raster::grads::read_given_file(ctl, Path::new(path)), undef)
+}
+
+/// The key a read ahead of [`read_grads_given_path`] is kept by: the file, the descriptor given and `undef`.
+pub(crate) fn grads_given_key(path: &str, ctl: &str, undef: bool) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ctl.hash(&mut h);
+    format!("grads-ctl:{undef}:{:016x}:{path}", h.finish())
+}
+
+/// Adds a GrADS data file at `path` read with the descriptor given as text (`"ctl"`, #3888), as a
+/// `.ctl`'s grid by address is kept ([`add_grads_written`]): the read the app made off the frame,
+/// else one made here.
+pub(crate) fn add_grads_given_path(s: &mut Session, p: &Value, path: &str, ctl: &str, undef: bool) -> CmdResult {
+    if p.get("scaled").is_some_and(|v| !v.is_null()) {
+        s.notify(GRADS_SCALED_IGNORED, false);
+    }
+    let read =
+        super::reads::take::<GradsGiven>(s, &grads_given_key(path, ctl, undef)).unwrap_or_else(|| read_grads_given_path(path, ctl, undef));
+    let (r, tiff) = read?;
+    grads_given_ignored(s, p, path);
+    add_grads_written(s, p, r, tiff, None, GRADS_GIVEN_KEPT)
+}
+
+/// Adds the downloaded GrADS data file named `name` (`bytes`) read with the descriptor given as
+/// text (`"ctl"`, #3888; `drawn` when the app read it off the frame), as [`add_grads_pack`] adds a
+/// `.ctl`'s: the bytes are read where they lie and let go before the GeoTIFF is written.
+fn add_grads_given(
+    s: &mut Session,
+    p: &Value,
+    name: &str,
+    ctl: &str,
+    bytes: Arc<Vec<u8>>,
+    zoom: Option<bool>,
+    drawn: Option<DownloadRead>,
+) -> CmdResult {
+    if super::layer::is_html_page(&bytes) {
+        return Err(format!("{name}: a web page answered, not a data file"));
+    }
+    if p.get("scaled").is_some_and(|v| !v.is_null()) {
+        s.notify(GRADS_SCALED_IGNORED, false);
+    }
+    let (r, tiff) = match drawn {
+        Some(DownloadRead::Written(r, tiff)) => {
+            drop(bytes);
+            (r, tiff)
+        }
+        _ => {
+            let read = raster::grads::read_given(ctl, &bytes, name, raster::max_samples());
+            drop(bytes);
+            grads_given_written(name, read, grads_undef(p)?)?
+        }
+    };
+    grads_given_ignored(s, p, name);
+    add_grads_written(s, p, r, tiff, zoom, GRADS_GIVEN_KEPT)
+}
+
+/// The desktop's off-frame read of a downloaded GrADS data file whose descriptor `p` gives as text
+/// (`"ctl"`), as [`read_download_shared_page`] reads a `.ctl`'s: `None` when none is given.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_download_given(name: &str, bytes: &[u8], p: &Value) -> Option<Result<DownloadRead, String>> {
+    let ctl = match grads_ctl(p, name) {
+        Ok(ctl) => ctl?,
+        Err(e) => return Some(Err(e)),
+    };
+    if super::layer::is_html_page(bytes) {
+        return Some(Err(format!("{name}: a web page answered, not a data file")));
+    }
+    let read = |undef| grads_given_written(name, raster::grads::read_given(ctl, bytes, name, raster::max_samples()), undef);
+    Some(grads_undef(p).and_then(read).map(|(r, tiff)| DownloadRead::Written(r, tiff)))
+}
+
+/// What a GrADS data file read with the descriptor given says of what the project keeps of it.
+pub(crate) const GRADS_GIVEN_KEPT: &str = "the grid read is kept in the project as a GeoTIFF; the data file and the descriptor given (\"ctl\") aren't kept, so they aren't read again";
+
 /// A GrADS grid `r` of the descriptor `name` with the GeoTIFF the project keeps of it (the cells
 /// are all it keeps). Off the frame where the app reads the download there, so the frame doesn't
 /// write it.
@@ -1585,7 +1788,7 @@ fn add_grads_pack(
     zoom: Option<bool>,
     drawn: Option<DownloadRead>,
 ) -> CmdResult {
-    let (mut r, tiff) = match drawn {
+    let (r, tiff) = match drawn {
         Some(DownloadRead::Written(r, tiff)) => {
             drop(pack);
             (r, tiff)
@@ -1597,11 +1800,21 @@ fn add_grads_pack(
             written_grads(name, r)?
         }
     };
-    // What a "layer" or "crs" given means for it, said as it is for the descriptor by path.
-    r.lost.extend(raster::elevation_ignores(name, ps(p, "layer"), ps(p, "crs")));
-    r.lost.push(String::from(
+    add_grads_written(
+        s,
+        p,
+        r,
+        tiff,
+        zoom,
         "the grid read is kept in the project as a GeoTIFF; the .ctl and its data file aren't kept, so they aren't fetched again",
-    ));
+    )
+}
+
+/// Adds a GrADS grid `r` with the GeoTIFF the project keeps of it (`tiff`), saying `kept` of it.
+fn add_grads_written(s: &mut Session, p: &Value, mut r: Raster, tiff: Vec<u8>, zoom: Option<bool>, kept: &str) -> CmdResult {
+    // What a "layer" or "crs" given means for it, said as it is for the descriptor by path.
+    r.lost.extend(raster::grads_ignores(ps(p, "layer"), ps(p, "crs")));
+    r.lost.push(kept.to_string());
     let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
     let stem = r.name.clone();
     add_file_raster(s, &title, RasterLayer::from_written(r, format!("{stem}.tif"), tiff), zoom, None)
@@ -2297,6 +2510,8 @@ pub(crate) struct ByteRead<'a> {
     /// descriptor with its data file, [`raster::grads::pack`]), never an upload's or a text's: bytes
     /// that only end as such a pack are a file like any other.
     pub fetched: bool,
+    /// A GrADS descriptor given as text (`"ctl"`, #3888) the bytes, its data file, are read with.
+    pub given: Option<&'a str>,
 }
 
 /// Adds a GeoTIFF read out of the zip `zip_name` as a raster layer, named by `"name"` or the
@@ -2355,13 +2570,18 @@ pub(crate) fn add_named_bytes_read(
     name: String,
     bytes: impl Into<Arc<Vec<u8>>>,
     zoom: Option<bool>,
-    ByteRead { drawn, asked, encoding, fetched }: ByteRead<'_>,
+    ByteRead { drawn, asked, encoding, fetched, given }: ByteRead<'_>,
 ) -> CmdResult {
     let bytes = bytes.into();
+    bytes_source_options(p, &name)?;
+    // A GrADS data file with its descriptor given as text (#3888): the grid read, kept as a GeoTIFF.
+    if let Some(ctl) = given {
+        super::layer::dbf_encoding_ignored(s, encoding);
+        return add_grads_given(s, p, &name, ctl, bytes, zoom, drawn);
+    }
     if !super::layer::takes_dbf_encoding(&name) {
         super::layer::dbf_encoding_ignored(s, encoding);
     }
-    bytes_source_options(p, &name)?;
     // A JPEG with no GPS position is a picture to place, as an untagged PNG is (#4857).
     let scan = wants_scan(p, &name)? || (rustgis_data::photo::is_photo_name(&name) && rustgis_data::photo::jpeg_lacks_position(&bytes));
     // A GrADS descriptor with its data file, fetched by address (#3888): the grid read, kept as a GeoTIFF.
@@ -5557,5 +5777,31 @@ mod tests {
             got,
             [(format!("2 rasters (a, b): {two}"), Some(rustgis_data::loss::LossCode::ChangedCut)), (format!("c: {two}"), None)]
         );
+    }
+
+    /// `"ctl"` refuses GDAL raster extensions such as `.nc` and `.hdf`, and an Arc/Info grid's
+    /// `.adf` files, on every target (desktop and wasm alike), while still accepting `.bin`, `.dat`
+    /// and `.grd`.
+    #[test]
+    fn grads_ctl_refuses_gdal_raster_names_on_all_targets() {
+        let p = json!({"ctl": "XDEF 1 LINEAR 0 1\n"});
+        for name in [
+            "rain.nc",
+            "rain.nc4",
+            "rain.hdf",
+            "rain.h5",
+            "scene.img",
+            "tile.jp2",
+            "rain.json",
+            "model.city.json",
+            "rain/hdr.adf",
+            "rain/w001001.adf",
+        ] {
+            let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap();
+            assert_eq!(grads_ctl(&p, name).unwrap_err(), format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
+        }
+        for name in ["rain.bin", "rain.dat", "rain.grd"] {
+            assert_eq!(grads_ctl(&p, name).unwrap(), Some("XDEF 1 LINEAR 0 1\n"));
+        }
     }
 }

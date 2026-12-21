@@ -616,16 +616,24 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             None => app.session.notify(crate::i18n::fmt("'{text}' isn't a scale: type one such as 1:12,345", &[("text", &text)]), true),
         }
     }
-    let presets = ui.add(egui::Button::new("▾").small().frame(false)).on_hover_text(tl!("Common scales"));
+    let presets = ui
+        .add(egui::Button::new("▾").small().frame(false))
+        .on_hover_text(tl!("Scale list (set the scales in Settings › Zoom › Scale List)"));
     egui::Popup::menu(&presets).show(|ui| {
-        for s in
-            [5_000.0, 25_000.0, 100_000.0, 500_000.0, 1_000_000.0, 5_000_000.0, 10_000_000.0, 25_000_000.0, 50_000_000.0, 100_000_000.0]
-        {
-            if ui.selectable_label(false, format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
-                let _ = app.run("map.setScale", json!({"scale": s}));
-                ui.close();
+        // The list set in Settings, or the default; the one closest to the map's scale, when it
+        // is that scale but for rounding, is marked.
+        let scales = crate::scalelistui::scales(app).to_vec();
+        let off = |s: f64| (scale / s - 1.0).abs();
+        let current = scales.iter().copied().filter(|s| off(*s) < 1e-6).min_by(|a, b| off(*a).total_cmp(&off(*b)));
+        // A list of up to 40 scales is taller than a short window: it scrolls.
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for s in scales {
+                if ui.selectable_label(current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
+                    let _ = app.run("map.setScale", json!({"scale": s}));
+                    ui.close();
+                }
             }
-        }
+        });
     });
     // The map's zoom level, bearing and pitch; clicking them on a turned or tilted map
     // faces north and looks straight down again.
@@ -859,34 +867,42 @@ fn summaries_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
 
-/// The GeoLibre run a plugin command left to the app in the web app (#3890), naming its tool and
-/// command, with Cancel: the command runs again once the run has landed, or says it was cancelled.
-/// A cancelled run the page started still holds the runner until it ends, so it stays, its Cancel
-/// off. The runner gives no count, so only the spinner shows it is running.
+/// The GeoLibre run a plugin command or the assistant left to the app in the web app (#3890),
+/// naming its tool and who waits for it, with Cancel: the command runs again once the run has
+/// landed (the assistant's call goes on), or says it was cancelled. A cancelled run the page
+/// started still holds the runner until it ends, so it stays, its Cancel off. The runner gives no
+/// count, so only the spinner shows it is running.
 fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
-    let Some((running, _, cancelled)) = &app.gp.left_run else { return };
-    let (name, command, cancelled) = (running.name.clone(), running.command.clone(), *cancelled);
+    // The assistant's generation, for its run.
+    let (running, cancelled, assistant) = match (&app.gp.left_run, &app.gp.assistant_run) {
+        (Some((running, _, cancelled)), _) => (running.clone(), *cancelled, None),
+        (None, Some((generation, running, _, cancelled))) => (running.clone(), *cancelled, Some(*generation)),
+        (None, None) => return,
+    };
     let size = StripSize::of(app);
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, !cancelled);
     cancel |= size.cancel_last(ui, !cancelled);
-    let title = crate::pluginstart::title(app, &command);
+    let title = if assistant.is_some() { tl!("AI Assistant").to_string() } else { crate::pluginstart::title(app, &running.command) };
     let text = if cancelled {
-        crate::i18n::fmt("Cancelling {tool}…", &[("tool", &name)])
+        crate::i18n::fmt("Cancelling {tool}…", &[("tool", &running.name)])
     } else {
-        crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &name), ("command", &title)])
+        crate::i18n::fmt("Running {tool} for {command}…", &[("tool", &running.name), ("command", &title)])
     };
     ui.add(egui::Label::new(egui::RichText::new(text).size(size.text).color(t.text_dim)).truncate());
-    let stop = match app.gp.left_run.as_mut() {
-        Some((running, _, cancelled)) if cancel && !*cancelled => {
-            *cancelled = true;
-            Some(running.clone())
+    if cancel && !cancelled {
+        if let Some(generation) = assistant {
+            if let Some((.., cancelled)) = app.gp.assistant_run.as_mut() {
+                *cancelled = true;
+            }
+            crate::assistant::geolibre_landed(app, generation, &running, None, &ui.ctx().clone());
+        } else {
+            if let Some((.., cancelled)) = app.gp.left_run.as_mut() {
+                *cancelled = true;
+            }
+            app.session.geolibre_run_cancelled(&running);
         }
-        _ => None,
-    };
-    if let Some(running) = stop {
-        app.session.geolibre_run_cancelled(&running);
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
 }
@@ -910,7 +926,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     {
         return true;
     }
-    if !app.session.plugin_summaries().is_empty() || app.gp.left_run.is_some() {
+    if !app.session.plugin_summaries().is_empty() || app.gp.left_run.is_some() || app.gp.assistant_run.is_some() {
         return true;
     }
     app.ui.history_jump.is_some() || !app.ui.downloads.is_empty() || reads_under_way(app)
@@ -3980,6 +3996,47 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Invalid geometry in Parcels.").is_none());
         assert!(h.query_by_label_contains("need attention").is_none());
+    }
+
+    /// Exclude asks for the reason inline, then the row leaves Needs attention and the badge;
+    /// Show excluded lists it with Include, which brings it back.
+    #[test]
+    fn exclude_asks_why_inline_and_include_brings_the_row_back() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut app = RustGisApp::with_sample();
+        crate::diagnosticlog::flag_invalid_parcels(&mut app, 3);
+        app.ui.open_right(crate::RightPane::DiagnosticLog);
+        app.ui.messages_tab = Some(crate::diagnosticlog::Tab::NeedsAttention);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 1400.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run();
+        h.get_by_label("Exclude…").click();
+        h.run();
+        // Nothing to exclude with until a reason is given.
+        assert!(h.get_by_label("Exclude these 3").accesskit_node().is_disabled());
+        h.get_by_role_and_label(Role::TextInput, "Why do these need no attention? The reason is saved with the project.")
+            .type_text("Checked on site");
+        h.run();
+        h.get_by_label("Exclude these 3").click();
+        h.run();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_none());
+        assert!(h.query_by_label_contains("need attention").is_none(), "excluded rows aren't counted");
+        h.get_by_label("Show excluded (3)").click();
+        h.run();
+        assert!(h.query_by_label("Checked on site").is_some());
+        h.get_by_label("Include").click();
+        h.run();
+        h.run();
+        assert!(h.query_by_label("Invalid geometry in Parcels.").is_some());
+        assert!(h.query_by_label("1 needs attention").is_some());
     }
 
     /// Command Search runs Export Table through its dialog, once there is a table to export.

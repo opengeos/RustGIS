@@ -14,6 +14,7 @@ This guide walks through RustGIS by task. Each page covers one part of the app:
 | [Analysis](analysis.md) | Selection and SQL queries, geoprocessing, the GeoLibre tools, guided workflows, imagery, data cubes and time series |
 | [Expressions](expressions.md) | The expression language of queries, filters and Calculate Field: grammar, operators, functions |
 | [Data Loss Codes](loss-codes.md) | What each data loss code means, where it is said and what to do about it |
+| [Known Limitations](known-limitations.md) | The size, sampling, web app and datum grid limits in one place, with links to the full rules |
 | [Layouts and Reports](layouts.md) | Page layouts, map series, reports, presentations and notebooks |
 | [Sharing](sharing.md) | Exports, packages and open-format web maps, layers, styles and scenes |
 | [Workspace](workspace.md) | Linked views, the Browser view, animation, profiles, offline areas, customizing the ribbon |
@@ -202,6 +203,20 @@ again**, the list shows what the check found, without comparing it with the feat
 then leaves the row as it was and says so: check the whole layer. Check results last for the
 session: after the project is opened again, nothing is listed until the check runs again. Scripts
 and agents list the features with `attention.features`.
+
+When a flagged feature is fine as it is (drawn that way on purpose, or checked on site), use
+**Exclude…** on the feature, or on the row for every feature it lists or for the whole layer, and
+say why in the field that appears: the reason is required and saved with the project. Excluded
+features leave the row's count and the badge; the row says how many are excluded, and goes when
+all of them are. **Show excluded**, under the rows, lists each layer's exclusions by reason, with
+how many features the latest check flagged of them and **Include** to bring them back. Undo takes
+back an Exclude or Include. A feature is matched by its shape: once you edit it, the next check
+flags it again. After the project is opened again, a layer with excluded features shows **Not
+checked** until you use **Check again**, which applies the exclusions to what it finds; it isn't
+counted in the badge. A copy of the layer (Duplicate Map, Copy and Paste) keeps its exclusions; an
+export of its features doesn't carry them. A project with exclusions needs this version of RustGIS
+or later to open. Scripts and agents use `attention.exclude`, `attention.include` and
+`attention.exclusions`. On the phone the rows show, without Exclude yet.
 
 #### History
 

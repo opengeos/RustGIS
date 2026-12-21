@@ -8,12 +8,9 @@ use std::fmt::Write as _;
 
 use rustgis_data::GeometryType;
 
-use super::{Said, color, esc, num, renderer, renderer_open, symbol};
+use super::{MM_PER_POINT, Said, color, esc, num, renderer, renderer_open, symbol};
 use crate::effects::{Cluster, Displacement, DropShadow, Extrusion, HeatMap, OuterGlow, Placement};
 use crate::{Layer, Renderer, Rgba};
-
-/// Millimetres in a RustGIS point (1/96 inch).
-const MM_PER_POINT: f64 = 25.4 / 96.0;
 
 /// A length in RustGIS points as millimetres.
 fn mm(points: f64) -> String {
@@ -206,7 +203,13 @@ fn marker_symbol(name: &str, layers: &[(&str, Vec<(&str, String)>, Option<&str>)
 /// A symbol layer's settings set by expressions (`by`: each setting's name and expression), as
 /// QGIS writes them, each line after `pad`.
 fn data_defined(out: &mut String, pad: &str, by: &[(&str, &str)]) {
-    let _ = writeln!(out, "{pad}<data_defined_properties>");
+    properties(out, pad, "data_defined_properties", by);
+}
+
+/// Settings set by expressions (`by`: each setting's name and expression) in QGIS's `tag`, as
+/// QGIS writes them, each line after `pad`.
+pub(super) fn properties(out: &mut String, pad: &str, tag: &str, by: &[(&str, &str)]) {
+    let _ = writeln!(out, "{pad}<{tag}>");
     let _ = writeln!(out, "{pad}  <Option type=\"Map\">");
     let _ = writeln!(out, "{pad}    <Option name=\"name\" type=\"QString\" value=\"\"/>");
     let _ = writeln!(out, "{pad}    <Option name=\"properties\" type=\"Map\">");
@@ -220,7 +223,7 @@ fn data_defined(out: &mut String, pad: &str, by: &[(&str, &str)]) {
     let _ = writeln!(out, "{pad}    </Option>");
     let _ = writeln!(out, "{pad}    <Option name=\"type\" type=\"QString\" value=\"collection\"/>");
     let _ = writeln!(out, "{pad}  </Option>");
-    let _ = writeln!(out, "{pad}</data_defined_properties>");
+    let _ = writeln!(out, "{pad}</{tag}>");
 }
 
 /// A circle of `size` points filled `fill`, outlined half a point wide in `outline` (none: no

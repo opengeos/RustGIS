@@ -6,6 +6,7 @@
 //! larger than [`max_samples`]; cloud-optimised GeoTIFFs fall back to their largest overview that
 //! fits.
 
+pub mod aig;
 pub mod ascii;
 pub mod cog;
 pub mod cogwrite;
@@ -189,6 +190,21 @@ pub fn is_elevation_name(name: &str) -> bool {
 pub fn is_raster_name(name: &str) -> bool {
     let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     READ_EXTENSIONS.contains(&ext.as_str()) || ext == "pdf"
+}
+
+/// Raster file types read through GDAL on the desktop. Kept target-independent so both desktop
+/// and browser builds recognize these extensions (for example, refusing GrADS `"ctl"` on `.nc`
+/// or `.hdf` files). (Not `.vrt`, which can point GDAL at any file on the machine, nor `.xyz`,
+/// more often a point cloud than a grid.)
+pub const GDAL_RASTER_EXTENSIONS: &[&str] = &[
+    "jp2", "j2k", "img", "dem", "nc", "nc4", "hdf", "hdf5", "h5", "he5", "bil", "bsq", "bip", "envi", "grd", "rst", "sdat", "kea", "ers",
+    "ntf", "nitf", "ecw", "sid", "gsb", "bt", "rsw",
+];
+
+/// Whether a file name is a raster read through GDAL ([`GDAL_RASTER_EXTENSIONS`]).
+pub fn is_gdal_raster_name(name: &str) -> bool {
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    GDAL_RASTER_EXTENSIONS.contains(&ext.as_str())
 }
 
 /// Why GeoPackage raster tables aren't read in the browser build.
@@ -573,11 +589,13 @@ struct Tally {
 /// million.
 const PARALLEL_VALUES: usize = 1 << 20;
 
-/// Whether `x` is a whole number: `x.fract() == 0.0`, without the call to the C library
-/// that `fract` makes where the processor has no instruction for it (x86-64's baseline). From 2⁵²
-/// up every `f64` is whole.
-fn is_whole(x: f64) -> bool {
-    x.is_finite() && (x.abs() >= 4_503_599_627_370_496.0 || x == x as i64 as f64)
+/// Whether `x` is a whole number an `i64` holds, as a band's distinct values are kept: `x.fract()
+/// == 0.0`, without the call to the C library that `fract` makes where the processor has no
+/// instruction for it (x86-64's baseline). From 2⁵² up every `f64` is whole; past `i64`'s range
+/// (a GrADS `UNDEF` of −1e30 kept as a value) one is taken as not, as a fraction is, so it never
+/// turns into another number as a class.
+pub fn is_whole(x: f64) -> bool {
+    (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(&x) && (x.abs() >= 4_503_599_627_370_496.0 || x == x as i64 as f64)
 }
 
 /// `x.round()` for `x` from 0 to 2⁵², halves away from zero, without the call to the C library
@@ -1189,6 +1207,9 @@ pub struct Raster {
     /// By band, the scale and offset the file gives it ([`Raster::apply_pam`]) and where from,
     /// not yet applied: [`Raster::to_physical`] applies them. Empty when none is given.
     scales: Vec<Option<(pam::Scaling, String)>>,
+    /// Whether [`grads::keep_undef`] took this grid's no-data value away to keep cells equal to
+    /// `UNDEF` as values: what a reload or relink checks to keep or drop the layer's choice.
+    pub(crate) undef_kept: bool,
     /// The notices [`Raster::apply_pam`] left in `lost` that they aren't applied, which
     /// [`Raster::to_physical`] takes back.
     unscaled_said: Vec<String>,
@@ -1398,6 +1419,7 @@ impl Raster {
             in_physical_units: false,
             applied_scales: Vec::new(),
             scales: Vec::new(),
+            undef_kept: false,
             unscaled_said: Vec::new(),
             transformer,
             extent: Extent::EMPTY,
@@ -2378,6 +2400,20 @@ pub fn read_tiff_with_sidecar(file_name: &str, bytes: &[u8], pam: Option<&pam::P
 
 /// [`read_path`], applying a picture's world file when `world` is true.
 fn read_path_placing(path: &Path, world: bool, crs: Option<&str>) -> Result<Raster> {
+    read_path_placing_in(path, world, crs, true)
+}
+
+/// [`read_path_placing`], with or without the Arc/Info grid route (`grids`): a caller that can't check a grid's files
+/// before they are opened asks for none, so a folder is then what it was before that route, whatever it holds.
+fn read_path_placing_in(path: &Path, world: bool, crs: Option<&str>, grids: bool) -> Result<Raster> {
+    // An Arc/Info binary grid: its folder, or its `hdr.adf` (#4633). Before any reader chosen by a name's
+    // suffix: a folder called `rain.json`, `x.gpkg` or `elevation.parquet` is still a folder holding a grid.
+    #[cfg(not(target_arch = "wasm32"))]
+    if grids && let Some(read) = aig::read_path(path) {
+        return read;
+    }
+    #[cfg(target_arch = "wasm32")]
+    let _ = grids;
     // A GeoPackage: its first raster table, as `read_path_with` reads one by name.
     if is_gpkg_name(&path.to_string_lossy()) {
         #[cfg(not(target_arch = "wasm32"))]
@@ -2796,10 +2832,35 @@ pub fn read_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) 
     read_path_with_placing(path, subdataset, crs, true)
 }
 
+/// [`read_path`] for a caller that can't check an Arc/Info grid's files before they are opened (Mosaic Rasters): the
+/// grid route is not taken, in this very dispatch, so a folder is "not a regular file" whatever it holds or gains meanwhile.
+pub fn read_file_path(path: &Path) -> Result<Raster> {
+    read_path_placing_in(path, true, None, false)
+}
+
+/// [`read_path_with`] without the Arc/Info grid route, as [`read_file_path`] (a STAC mosaic's list).
+pub fn read_file_path_with(path: &Path, subdataset: Option<&str>, crs: Option<&str>) -> Result<Raster> {
+    read_path_with_placing_in(path, subdataset, crs, true, false)
+}
+
 /// [`read_path_with`], placing a picture by its world file, and a PDF page by its own coordinates,
 /// when `world` (a scan's reads pass `false`): a Zarr store's variable, a PDF's page or a GDAL
 /// file's subdataset by `subdataset`, else the file as [`read_path_placing`] reads it.
 fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool) -> Result<Raster> {
+    read_path_with_placing_in(path, subdataset, crs, world, true)
+}
+
+/// [`read_path_with_placing`], with or without the Arc/Info grid route (`grids`, see [`read_path_placing_in`]).
+fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<&str>, world: bool, grids: bool) -> Result<Raster> {
+    // An Arc/Info binary grid's folder or `hdr.adf` is read as one before any name's suffix sends it to another reader
+    // (#4633); the layer and coordinate system given are said to be ignored.
+    #[cfg(not(target_arch = "wasm32"))]
+    if grids && aig::is_grid_path(&path.to_string_lossy()) {
+        let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
+        let mut r = read_path_placing_in(path, world, crs, grids)?;
+        r.lost.extend(ignored);
+        return Ok(r);
+    }
     // A GeoPackage raster table (tiles or 2D gridded coverage), reopened by its table name.
     // A coordinate system given is said to be ignored: the GeoPackage gives the table's.
     if is_gpkg_name(&path.to_string_lossy()) {
@@ -2851,8 +2912,8 @@ fn read_path_with_placing(path: &Path, subdataset: Option<&str>, crs: Option<&st
     if (subdataset.is_some() || crs.is_some()) && gdal::is_gdal_raster_name(&path.to_string_lossy()) {
         return read_converted(path, &gdal::convert(path, subdataset, crs)?);
     }
-    let ignored = elevation_ignores(&path.to_string_lossy(), subdataset, crs);
-    let mut r = read_path_placing(path, world, crs)?;
+    let ignored = elevation_ignores_path(&path.to_string_lossy(), subdataset, crs);
+    let mut r = read_path_placing_in(path, world, crs, grids)?;
     r.lost.extend(ignored);
     Ok(r)
 }
@@ -2899,17 +2960,12 @@ const MOSAIC_DESKTOP_ONLY: &str = "a raster mosaic names tile files on this comp
 /// these files went through GDAL. `None` for other files, or when neither is given.
 ///
 /// A GrADS descriptor says the same of them: its first variable is read, as WGS 84.
+/// Name-only (never inspects the local filesystem, so uploads and byte imports stay independent of
+/// folders in the working directory); local path readers use [`elevation_ignores_path`].
 pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
     let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
     if grads::is_descriptor_name(name) {
-        const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
-        const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
-        return match (given(subdataset), given(crs)) {
-            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
-            (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
-            (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
-            (false, false) => None,
-        };
+        return grads_ignores(subdataset, crs);
     }
     if !is_elevation_name(name) {
         return None;
@@ -2923,6 +2979,37 @@ pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>
         (false, true) => format!("the \"crs\" given is ignored: SRTM and DTED files {PLACE}"),
         (false, false) => return None,
     })
+}
+
+/// What a GrADS grid's read says of a `"layer"` (`subdataset`) or `"crs"` given, which it ignores:
+/// a `.ctl` (by [`elevation_ignores`]) or a data file read with a descriptor given as text alike.
+pub fn grads_ignores(subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
+    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
+    const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
+    match (given(subdataset), given(crs)) {
+        (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
+        (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
+        (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
+        (false, false) => None,
+    }
+}
+
+/// [`elevation_ignores`] for a file or folder on this computer (`path`): an Arc/Info grid folder
+/// (whose name may end in a descriptor's or elevation file's suffix) is checked first.
+pub fn elevation_ignores_path(path: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
+    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    if (given(subdataset) || given(crs)) && aig::is_grid_path(path) {
+        const GRID: &str =
+            "an Arc/Info grid holds one band, and its coordinates are read as WGS 84 longitude/latitude (its prj.adf isn't read yet)";
+        return match (given(subdataset), given(crs)) {
+            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {GRID}")),
+            (true, false) => Some(format!("the \"layer\" given is ignored: {GRID}")),
+            (false, true) => Some(format!("the \"crs\" given is ignored: {GRID}")),
+            (false, false) => None,
+        };
+    }
+    elevation_ignores(path, subdataset, crs)
 }
 
 /// Reads the GeoTIFF GDAL converted `path` to, named and sourced as `path` (and its subdataset).
@@ -3937,6 +4024,17 @@ pub(crate) mod tests {
         let got = BandStats::of_band(&data, valid, Some(&alpha), 255.0, None);
         assert_eq!((got.count, got.no_value), (120_000, 120_000));
         assert_eq!(BandStats::of_band(&data, valid, None, 255.0, None).no_value, 120_000);
+    }
+
+    /// A value past `i64`'s range (a GrADS `UNDEF` of −1e30 kept as a value, #3888) isn't a class:
+    /// the band isn't one of classes, as one with a fraction isn't, rather than one whose −1e30 is
+    /// taken for −2⁶³. Whole values `i64` holds, 2⁶² among them, stay classes.
+    #[test]
+    fn a_value_past_i64_is_not_taken_for_a_class() {
+        assert_eq!(BandStats::from_values(&[-1e30, 1.0, 2.0]).categories, None);
+        assert_eq!(BandStats::from_values(&[1.5, 1.0, 2.0]).categories, None);
+        let big = 4_611_686_018_427_387_904.0f32;
+        assert_eq!(BandStats::from_values(&[big, 1.0, 2.0]).categories, Some(vec![1.0, 2.0, f64::from(big)]));
     }
 
     /// A band of whole numbers to 255 has the same statistics, to the bit, from how many cells

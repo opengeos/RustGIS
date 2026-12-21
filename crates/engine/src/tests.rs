@@ -31,6 +31,9 @@ mod style_file_label_losses;
 mod symbology_copy;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/add_sql_ahead.rs"]
+mod add_sql_ahead;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/ascii_grid_urls.rs"]
 mod ascii_grid_urls;
 #[cfg(all(feature = "geolibre", not(target_arch = "wasm32")))]
@@ -216,6 +219,9 @@ mod tiled_files;
 
 #[path = "tests/layout_pictures.rs"]
 mod layout_pictures;
+
+#[path = "tests/layout_picture_clip.rs"]
+mod layout_picture_clip;
 
 #[path = "tests/layout_anchor.rs"]
 mod layout_anchor;
@@ -408,6 +414,7 @@ pub(crate) fn isolate_process_test_with(name: &str, vars: &[(&str, &std::path::P
     if std::env::var("RUSTGIS_ISOLATED_SCENARIO").as_deref() == Ok(name) {
         return false;
     }
+    let started = std::time::Instant::now();
     let output = std::process::Command::new(std::env::current_exe().unwrap())
         .args(["--exact", name])
         .env("RUSTGIS_ISOLATED_SCENARIO", name)
@@ -415,15 +422,54 @@ pub(crate) fn isolate_process_test_with(name: &str, vars: &[(&str, &std::path::P
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
+    if let Some(why) = isolated_run_failure(output.status, &stdout) {
+        panic!(
+            "isolated process scenario {why} ({:.1} s in all):\n{stdout}\n{}",
+            started.elapsed().as_secs_f64(),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    true
+}
+
+/// Why a fresh instance's run of one test failed, or `None` when it ran that test and passed. Says
+/// how the instance ended (its exit code, or on Unix the signal that stopped it), as an instance can
+/// pass its test and still end badly: in #5186 one ended non-zero after `test result: ok`, with
+/// nothing on standard error, and the message didn't say how.
+#[cfg(not(target_arch = "wasm32"))]
+fn isolated_run_failure(status: std::process::ExitStatus, stdout: &str) -> Option<String> {
     let mut summaries = stdout.lines().filter(|line| line.starts_with("test result:"));
     let ran_one = summaries.next().is_some_and(|line| line.starts_with("test result: ok. 1 passed; 0 failed; 0 ignored;"))
         && summaries.next().is_none();
-    assert!(
-        output.status.success() && ran_one,
-        "isolated process scenario failed or ran no test:\n{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    true
+    match (status.success(), ran_one) {
+        (true, true) => None,
+        (true, false) => Some("ran no test, or not just the one".to_string()),
+        (false, true) => Some(format!("passed its test, then the instance ended with {status}")),
+        (false, false) => Some(format!("failed: the instance ended with {status}")),
+    }
+}
+
+/// #5186: a fresh instance that passes its test and still ends badly is reported with how it
+/// ended, a signal by name, so a flaky failure says whether the instance was stopped from outside.
+#[cfg(unix)]
+#[test]
+fn an_isolated_run_says_how_its_instance_ended() {
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::ExitStatus;
+    let passed = "running 1 test\ntest tests::x ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.00s\n";
+    let failed = "running 1 test\ntest tests::x ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.00s\n";
+    let (ok, code_101, sigkill) = (ExitStatus::from_raw(0), ExitStatus::from_raw(101 << 8), ExitStatus::from_raw(9));
+    assert_eq!(isolated_run_failure(ok, passed), None);
+    // The status's own wording (the standard library's) is taken as it is; that it is the one passed
+    // in, a signal or a code, is what is checked.
+    let killed = isolated_run_failure(sigkill, passed);
+    assert_eq!(killed, Some(format!("passed its test, then the instance ended with {sigkill}")));
+    assert!(sigkill.signal() == Some(9) && sigkill.code().is_none());
+    let exited = isolated_run_failure(code_101, failed);
+    assert_eq!(exited, Some(format!("failed: the instance ended with {code_101}")));
+    assert_eq!(code_101.code(), Some(101));
+    assert_eq!(isolated_run_failure(ok, "running 0 tests\n").as_deref(), Some("ran no test, or not just the one"));
+    assert_eq!(isolated_run_failure(ok, &format!("{passed}{passed}")).as_deref(), Some("ran no test, or not just the one"));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2251,20 +2297,23 @@ fn a_style_exported_as_qgis_reads_back() {
     let one = rustgis_map::Symbol { size: 9.5, ..rustgis_map::Symbol::default_for(rustgis_data::GeometryType::Point, 3) };
     let l = s.map_mut().layer_mut(id).unwrap();
     l.renderer = rustgis_map::Renderer::Single(one);
+    // (Labels stacked on two lines where one doesn't fit, which QGIS has no setting for.)
     l.labels.enabled = true;
+    l.labels.default.field = "name".into();
+    l.labels.default.stack = true;
     let before = symbol(&s);
     let mark = s.notice_mark();
     let r = s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
     assert_eq!(r["path"], path.as_str());
     assert_eq!(r["notes"][0]["loss"], "dropped.qgis-export", "{r}");
     assert!(
-        s.notices_since(mark)
-            .iter()
-            .any(|n| n.text.starts_with("Cities: its labels") && n.loss() == Some(rustgis_data::loss::LossCode::DroppedQgisExport)),
+        s.notices_since(mark).iter().any(|n| n.text.starts_with("Cities: its label settings QGIS has no setting for")
+            && n.loss() == Some(rustgis_data::loss::LossCode::DroppedQgisExport)),
         "{:?}",
         s.notices_since(mark)
     );
-    assert!(std::fs::read_to_string(&path).unwrap().contains("<renderer-v2 type=\"singleSymbol\""));
+    let written = std::fs::read_to_string(&path).unwrap();
+    assert!(written.contains("<renderer-v2 type=\"singleSymbol\"") && written.contains("<labeling type=\"simple\">"), "{written}");
     // Another symbol, then the style read back: the one exported.
     s.run("layer.color", &json!({"layer": "Cities", "color": "#102030"})).unwrap();
     assert_ne!(symbol(&s), before);
@@ -19229,6 +19278,49 @@ fn stac_download_opens_a_remembered_login_and_keeps_its_continuation_valid() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// `stac.download` with a `.vpc` list saves a virtual point cloud of the LAS, LAZ or COPC files it
+/// saved: each tile's file as its `data` asset, with the item's point count, which `layer.addData`
+/// then adds as one LiDAR layer.
+#[test]
+fn stac_download_writes_a_virtual_point_cloud() {
+    let dir = std::env::temp_dir().join(format!("rustgis-stac-vpc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut files = Vec::new();
+    for (id, key, points) in
+        [("a", "pointcloud", vec![(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)]), ("b", "data", vec![(10.5, 50.5, 320.0, 2)])]
+    {
+        let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+            "properties": {"datetime": "2025-01-01T00:00:00Z", "pc:count": points.len()}, "links": [],
+            "assets": {key: {"href": format!("./{id}.las"), "type": "application/vnd.las", "roles": ["data"]}}});
+        files.push((format!("/{id}.json"), item.to_string().into_bytes()));
+        files.push((format!("/{id}.las"), las_bytes(&points)));
+    }
+    let (base, _) = serve_files(files);
+    let items: Vec<_> = ["a", "b"].iter().map(|id| json!({"url": format!("{base}/{id}.json")})).collect();
+    let mut s = Session::new(Project::default());
+    let r = s.run("stac.download", &json!({"items": items, "folder": dir, "list": "points.vpc"})).unwrap();
+    let path = dir.join("points.vpc");
+    assert_eq!(r["list"].as_str().map(std::path::Path::new), Some(path.as_path()), "{r}");
+    let list: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    for (feature, count) in list["features"].as_array().unwrap().iter().zip([2, 1]) {
+        let assets = feature["assets"].as_object().unwrap();
+        assert!(assets.len() == 1 && assets["data"]["href"].as_str().is_some_and(|h| h.ends_with(".las")), "{feature}");
+        assert_eq!(assets["data"]["roles"], json!(["data"]), "{feature}");
+        assert_eq!(feature["properties"]["pc:count"], count, "{feature}");
+    }
+    // The list is one layer of both tiles' points, read in place.
+    let mark = s.notice_mark();
+    let added = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!((added["streamed"].as_bool(), added["features"].as_u64()), (Some(true), Some(3)), "{added}");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
+    assert!(s.map().layer_by_name("points").is_some());
+    // A mosaic's list keeps each asset's own key.
+    let r = s.run("stac.download", &json!({"items": items, "folder": dir, "list": "mosaic.json"})).unwrap();
+    let list: Value = serde_json::from_slice(&std::fs::read(r["list"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(list["features"][0]["assets"].get("pointcloud").is_some(), "{list}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `stac.download` with `list` (#4543) saves a STAC ItemCollection of what it saved beside the files:
 /// each item names its file in the folder, an earlier list is replaced, and nothing else is.
 #[test]
@@ -27942,6 +28034,73 @@ fn lidar_point_clouds() {
     assert!(matches!(&l.renderer, rustgis_map::Renderer::Graduated { field, .. } if field == "z"), "{:?}", l.renderer);
     // Not a point cloud.
     assert!(s.run("layer.addDataBytes", &json!({"fileName": "junk.laz", "data": "AAAA"})).is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The fixture `schema/fixtures/vpc_layer.rgis` (a project saved with a `.vpc` layer) reopens its
+/// tiles through the list beside it: every point, and no loss said.
+#[test]
+fn a_saved_virtual_point_cloud_reopens_from_its_fixture() {
+    let dir = std::env::temp_dir().join(format!("rustgis-vpc-fixture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.las"), las_bytes(&[(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)])).unwrap();
+    std::fs::write(dir.join("b.las"), las_bytes(&[(10.5, 50.5, 320.0, 2)])).unwrap();
+    let tiles: Vec<_> = ["./a.las", "./b.las"].iter().map(|h| json!({"type": "Feature", "assets": {"data": {"href": h}}})).collect();
+    std::fs::write(dir.join("county.vpc"), json!({"type": "FeatureCollection", "features": tiles}).to_string()).unwrap();
+    let path = dir.join("vpc_layer.rgis");
+    std::fs::write(&path, include_str!("../../../schema/fixtures/vpc_layer.rgis")).unwrap();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
+    let info = s.run("info.project", &json!({"nameFilter": "county"})).unwrap();
+    let notices = s.notices_since(mark);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(info["layers"][0]["features"], 3, "{info}");
+    assert!(notices.iter().all(|n| n.loss().is_none()), "{notices:?}");
+}
+
+/// A virtual point cloud opens as one point cloud layer, kept in a project by the list's path; a
+/// tile that isn't there is said, and an upload of the list alone is refused.
+#[test]
+fn lidar_virtual_point_cloud() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+    let dir = std::env::temp_dir().join(format!("rustgis-vpc-engine-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.las"), las_bytes(&[(10.0, 50.5, 300.0, 2), (10.1, 50.5, 310.0, 6)])).unwrap();
+    std::fs::write(dir.join("b.las"), las_bytes(&[(10.5, 50.5, 320.0, 2)])).unwrap();
+    let list = |hrefs: &[&str]| {
+        let features: Vec<_> = hrefs.iter().map(|h| json!({"type": "Feature", "assets": {"data": {"href": h}}})).collect();
+        json!({"type": "FeatureCollection", "features": features}).to_string()
+    };
+    let path = dir.join("county.vpc");
+    std::fs::write(&path, list(&["./a.las", "./b.las"])).unwrap();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    let r = s.run("layer.addData", &json!({"path": path})).unwrap();
+    assert_eq!(r["streamed"], true, "{r}");
+    assert!(s.notices_since(mark).iter().all(|n| n.loss().is_none()), "{:?}", s.notices_since(mark));
+    let layer = s.map().layer_by_name("county").unwrap();
+    assert!(matches!(&layer.renderer, rustgis_map::Renderer::Unique { field, .. } if field == "classification"), "{:?}", layer.renderer);
+    let text = serde_json::to_string(&s.project).unwrap();
+    assert!(text.contains("county.vpc") && text.len() < 20_000, "{}", text.len());
+    let mut t = Session::new(Project::default());
+    t.run("project.openText", &json!({"text": text})).unwrap();
+    t.run("layer.zoomTo", &json!({"layer": "county"})).unwrap();
+    let info = t.run("info.project", &json!({"nameFilter": "county"})).unwrap();
+    assert_eq!(info["layers"][0]["features"], 3, "{info}");
+    // A tile that isn't there: the others are shown, and it is said.
+    std::fs::write(&path, list(&["./a.las", "./gone.las"])).unwrap();
+    let mut s = Session::new(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path})).unwrap();
+    let notices = s.notices_since(mark);
+    let left: Vec<_> = notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).collect();
+    assert!(left.len() == 1 && left[0].text.contains("gone.las"), "{notices:?}");
+    let data = base64::engine::general_purpose::STANDARD.encode(list(&["./a.las"]));
+    let why = s.run("layer.addDataBytes", &json!({"fileName": "county.vpc", "data": data})).unwrap_err();
+    assert!(why.contains("by its path"), "{why}");
     let _ = std::fs::remove_dir_all(dir);
 }
 

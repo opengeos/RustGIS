@@ -1492,8 +1492,8 @@ pub struct Session {
     #[cfg(test)]
     pub(crate) download_cap: Option<usize>,
     /// Exercises the web app's GeoLibre runs left to the app by plugin commands
-    /// ([`cmd::plugins::geolibre_runs`]) in native engine tests.
-    #[cfg(test)]
+    /// ([`cmd::plugins::geolibre_runs`]) and the assistant in native tests.
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
     pub(crate) geolibre_runs_left: bool,
     /// Asynchronous runs started and not yet complete: (id, job, resolved params, start time).
     #[cfg(feature = "geolibre")]
@@ -1672,6 +1672,10 @@ pub struct Session {
     /// Full-resolution spectral points read by a script worker, consumed without live file I/O.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) points_ahead: Option<cmd::imagery::PointsAhead>,
+    /// Trailing `layer.addSql` queries prepared by a script worker past its copy-ahead prefix,
+    /// consumed by line number when the live script reaches each line (#4846).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) sql_ahead: std::collections::VecDeque<(usize, cmd::layer::PreparedSql)>,
     /// Where the requests a copy of the session makes for a model's run ahead go
     /// ([`cmd::workflows::ahead_on_copy`]): the session's own Diagnostics, as when they're made
     /// there. Its notices stay its own: the run there says them.
@@ -2181,7 +2185,7 @@ impl Session {
             queue_gp_files: false,
             #[cfg(test)]
             download_cap: None,
-            #[cfg(test)]
+            #[cfg(any(test, all(feature = "testing", debug_assertions)))]
             geolibre_runs_left: false,
             request_only: false,
             attempt: Default::default(),
@@ -2236,6 +2240,8 @@ impl Session {
             zones_ahead: None,
             #[cfg(not(target_arch = "wasm32"))]
             points_ahead: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            sql_ahead: std::collections::VecDeque::new(),
             requests_into: None,
             #[cfg(not(target_arch = "wasm32"))]
             import_opened: None,
@@ -2412,6 +2418,14 @@ impl Session {
     #[doc(hidden)]
     pub fn set_cubes_with_callbacks(&mut self, on: bool) {
         self.cubes_with_callbacks = on;
+    }
+
+    /// Tests in other crates: GeoLibre runs are left to the app's runner, as in the web app
+    /// (#3890). Only in a test build.
+    #[cfg(any(test, all(feature = "testing", debug_assertions)))]
+    #[doc(hidden)]
+    pub fn set_geolibre_runs_left(&mut self, on: bool) {
+        self.geolibre_runs_left = on;
     }
 
     /// Runs a command as [`Session::run`] does, except that the downloads `layer.addUrl` would

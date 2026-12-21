@@ -845,6 +845,9 @@ impl MapView {
         // (No live GPU scene is left to keep the tile key for.)
         self.live_rev = None;
         self.split_gpu = None;
+        // The tilted map's placed mesh and its buffers go too: the CPU places it from now on.
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tilt_drape.set_gpu(None);
         for target in [&self.gpu_target, &self.gpu_target_split] {
             *target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
@@ -2178,7 +2181,23 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if globe_view {
         app.map.drape.paint_space(ui.ctx(), &painter, rect, app.session.map(), ppp);
     } else if tilt_draped || fade.is_some() {
+        // Only with the map on the GPU: switched to the CPU (or taken off after running out of
+        // memory), the placer and its buffers are let go and the CPU places the kept mesh.
+        #[cfg(not(target_arch = "wasm32"))]
+        app.map.tilt_drape.set_gpu(app.map.render_state.as_ref().filter(|_| app.map.gpu_enabled));
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
+        // The 3D layers placed from the last view's mesh while the next is built: marked in the
+        // top-right corner, below the navigation buttons where there are some, or beside them in
+        // a map too short for that (a docked table above or below it).
+        if app.map.tilt_drape.standing_in() && !app.map.hide_overlays {
+            let down = if app.chrome.is_none() { NAVIGATION_BOTTOM + 15.0 } else { 28.0 };
+            let at = if rect.min.y + down <= rect.max.y - 40.0 {
+                pos2(rect.max.x - 28.0, rect.min.y + down)
+            } else {
+                pos2(rect.max.x - 68.0, rect.min.y + 28.0)
+            };
+            crate::layoutview::busy_mark(ui, at, tl!("3D layers still being drawn"));
+        }
     } else {
         painter.rect_filled(rect, 0.0, c32(background));
     }
@@ -5138,13 +5157,20 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     }
 }
 
+/// The navigation buttons' top below the map's, their size and the step from one to the next.
+const NAVIGATION_TOP: f32 = 12.0;
+const NAVIGATION_SIZE: f32 = 32.0;
+const NAVIGATION_STEP: f32 = 38.0;
+/// How far below the map's top the three navigation buttons reach.
+const NAVIGATION_BOTTOM: f32 = NAVIGATION_TOP + 2.0 * NAVIGATION_STEP + NAVIGATION_SIZE;
+
 /// The map's Zoom In, Zoom Out and Full Extent buttons, in the top-right corner of `rect`.
 fn navigation(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t: &Tokens) {
-    let mut y = rect.min.y + 12.0;
+    let mut y = rect.min.y + NAVIGATION_TOP;
     for (icon, id, tip) in
         [("zoom_in", "map.zoomIn", "Zoom in"), ("zoom_out", "map.zoomOut", "Zoom out"), ("zoom_full", "map.zoomFull", "Full extent")]
     {
-        let r = Rect::from_min_size(pos2(rect.max.x - 44.0, y), vec2(32.0, 32.0));
+        let r = Rect::from_min_size(pos2(rect.max.x - NAVIGATION_TOP - NAVIGATION_SIZE, y), vec2(NAVIGATION_SIZE, NAVIGATION_SIZE));
         let resp = ui.interact(r, egui::Id::unique(("nav", id)), Sense::click());
         p.rect_filled(r, CornerRadius::same(8), if resp.hovered() { t.hover } else { t.ribbon });
         p.rect_stroke(r, CornerRadius::same(8), Stroke::new(1.0, t.border_strong), egui::StrokeKind::Inside);
@@ -5153,7 +5179,7 @@ fn navigation(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, 
             let _ = app.run(id, Value::Null);
             app.map.popup = None;
         }
-        y += 38.0;
+        y += NAVIGATION_STEP;
     }
 }
 
@@ -11199,18 +11225,21 @@ mod tests {
             h.state_mut().map.last_interaction = now;
             step(&mut h, "the drape did not land");
         }
-        while h.state().map.key.is_none_or(|k| k.draft || k.cam.4 == 0) || h.state().map.drawing() {
+        // Also wait for any resting `warm` drape job to finish so it neither holds the mesh slot
+        // nor lingers as a let-go worker when the zoom command starts the next drape (#5220).
+        while h.state().map.key.is_none_or(|k| k.draft || k.cam.4 == 0) || h.state().map.drawing() || h.state_mut().map.tilt_drape.pending()
+        {
             step(&mut h, "the tilted frame did not arrive");
         }
         let held = h.state().map.tilt_drape.hold_mesh_slot();
         assert!(held.is_some());
         let zoomed = h.state().session.map().camera.res / 2.0;
         h.state_mut().run("map.zoomIn", json!({})).unwrap();
-        // The frame that starts the next drape (the exact frame, drawn off the UI thread too, can
-        // land in any later one).
+        // With no prior drape worker running, the first frame starts the next drape off the UI
+        // thread while the last drape stands in (before the exact zoomed frame can land).
         h.step();
         assert!(h.state().map.drape_painted, "the last drape stands in");
-        assert!(h.state_mut().map.tilt_drape.pending(), "the next is drawn off the UI thread");
+        assert!(h.state().map.tilt_drape.busy(), "the next is drawn off the UI thread");
         drop(held);
         while h.state().map.key.is_none_or(|k| k.draft || k.cam.2 != (zoomed * 1000.0) as i64) || h.state().map.drawing() {
             step(&mut h, "the zoomed frame did not arrive");

@@ -852,6 +852,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("slope-percent", command_uses_percent_slope),
     ("terrain-method", command_uses_terrain_method),
     ("layer-credit", command_sets_layer_credit),
+    (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
     ("tabulate-intersection-empty-zones", command_uses_tabulate_empty_zones),
     ("layout-element-background", command_uses_element_background),
@@ -978,6 +979,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-element-shadow", command_shadows_element),
     ("layout-ellipse-shadow", command_shadows_ellipse),
     (super::TABLE_DEFINITION_QUERY, command_sets_table_definition_query),
+    ("layout-picture-clip", command_clips_picture),
 ];
 
 /// A saved `layer.definitionQuery` targeting a standalone table via `"table"` (#4075): an older
@@ -1101,6 +1103,18 @@ fn command_colours_light(id: &str, params: &Value) -> bool {
             ["sunColor", "shadowColor"].iter().any(|k| crate::cmd::raster::relief_light_color(settings, k).is_ok_and(|c| c.is_some()))
         }),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_colours_light)),
+        _ => false,
+    }
+}
+
+/// A saved `attention.exclude`, `attention.include`, `attention.exclusions`, or
+/// `attention.features` with `"excluded": true`: an older reader has no such command or ignores
+/// `"excluded"`, so tasks or scripts holding them require `attention-exclusions`.
+fn command_uses_attention_exclusions(id: &str, params: &Value) -> bool {
+    match id {
+        "attention.exclude" | "attention.include" | "attention.exclusions" => true,
+        "attention.features" => params.get("excluded").and_then(Value::as_bool) == Some(true),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_attention_exclusions)),
         _ => false,
     }
 }
@@ -2962,6 +2976,28 @@ fn command_shadows_element(id: &str, params: &Value) -> bool {
     }
 }
 
+/// Whether a layout element is a picture cut to a shape (#5200), or one that keeps a rounded
+/// clip's radius while it is a rectangle: an older reader would draw it whole in its box and save
+/// it again without its shape or its radius.
+fn clipped_pictures(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.picture_clip().is_some_and(|(clip, radius)| clip != rustgis_map::layout::PictureClip::Rectangle || radius > 0.0)
+}
+
+/// Whether a command cuts a picture to a shape (#5200): a `clip` given to `layout.addElement` or
+/// `layout.update` (only a picture takes one; an older reader may not refuse it) other than
+/// "rectangle" alone, which draws as before, or a layout brought in with a cut picture.
+fn command_clips_picture(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("clip").filter(|v| !v.is_null()).is_some_and(|clip| {
+            let rectangle = clip.as_str().is_some_and(|c| c.trim().eq_ignore_ascii_case("rectangle"));
+            !rectangle || params.get("radius").is_some_and(|r| !r.is_null())
+        }),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"clip\"", "\"radius\""], clipped_pictures),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_clips_picture)),
+        _ => false,
+    }
+}
+
 /// Whether a layout element is an ellipse with a soft shadow (#3458): a reader whose rectangles
 /// alone cast one would drop it.
 fn ellipse_shadow(e: &rustgis_map::layout::Element) -> bool {
@@ -3848,6 +3884,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.glow.is_some(), "layer-glow"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
+        // Exclusions from Needs attention: an older reader would drop them on saving.
+        (!layer.exclusions.is_empty(), super::ATTENTION_EXCLUSIONS),
         (raster_scaled(layer), "raster-scaled"),
         (scan_exif(layer), "scan-exif"),
         (keeps_class_order(&layer.renderer), UNIQUE_KEEP_ORDER),
@@ -3904,6 +3942,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let (mut polygon, mut svg, mut raster_mask, mut class_order, mut shared, mut credit) = (false, false, false, false, false, false);
     let mut scaled = false;
     let mut oriented = false;
+    let mut exclusions = false;
     let mut snap_modes = false;
     let mut classes_off = false;
     let mut fill_levels = false;
@@ -4036,6 +4075,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
+        exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
         oriented |= map.layers.iter().any(scan_exif);
         class_order |= map.layers.iter().any(|layer| keeps_class_order(&layer.renderer));
@@ -4088,6 +4128,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
         (credit, "layer-credit"),
+        (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
         (oriented, "scan-exif"),
         (class_order, UNIQUE_KEEP_ORDER),
@@ -4340,6 +4381,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_breaks_columns), "layout-legend-column-breaks"),
         (elements().any(legend_in_one_row), "layout-legend-one-row"),
         (elements().any(pictures_with_files), "layout-picture-source"),
+        (elements().any(clipped_pictures), "layout-picture-clip"),
         (elements().any(bar_details), "layout-scale-bar-details"),
         (layouts.iter().any(|l| l.paper.is_some()), "layout-page-color"),
         (layouts.iter().any(|l| l.day_first_date), "layout-day-first-date"),
@@ -4465,7 +4507,7 @@ fn command_uses_lidar_crs_override(id: &str, params: &Value) -> bool {
     let text = |key| params.get(key).and_then(Value::as_str);
     let lidar = match id {
         "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_lidar_crs_override)),
-        "layer.addData" => text("path").is_some_and(is_lidar_name),
+        "layer.addData" => text("path").is_some_and(rustgis_data::vpc::is_cloud_path),
         "layer.addDataBytes" => text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(is_lidar_name),
         "layer.addUrl" => text("url").map(str::trim).is_some_and(url_may_supply_lidar),
         "layer.addDownload" => url_may_supply_lidar(text("url").unwrap_or("data")),
@@ -5880,6 +5922,12 @@ mod tests {
             (&["layout-legend-column-breaks"], "layout.update", json!({"element": 1, "columnBreaks": ["a"]})),
             (&["layout-legend-one-row"], "layout.update", json!({"element": 1, "oneRow": true})),
             (&["layout-picture-source"], "layout.update", json!({"element": 1, "path": "logo.png"})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "circle"})),
+            (&["layout-picture-clip"], "layout.addElement", json!({"kind": "picture", "image": "iVBORw0KGgo=", "clip": "rounded"})),
+            (&[], "layout.update", json!({"element": 1, "clip": "rectangle"})),
+            (&[], "layout.update", json!({"element": 1, "clip": " Rectangle "})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "rectangle", "radius": 2})),
+            (&["layout-picture-clip"], "layout.update", json!({"element": 1, "clip": "star"})),
             (&[crate::project::LIDAR_CRS_OVERRIDE], "layer.addData", json!({"path": "survey.las", "crs": "EPSG:31980"})),
             (&[crate::project::DBF_ENCODING], "layer.addData", json!({"path": "places.shp", "encoding": 932})),
             (&[crate::project::PARQUET_COLUMNS], "layer.addUrl", json!({"url": "https://x.org/a.parquet", "columns": ["names.primary"]})),
@@ -6134,6 +6182,17 @@ mod tests {
             (&["table-definition-query"], "layer.definitionQuery", json!({"table": "Stats", "where": ""})),
             (&[], "layer.definitionQuery", json!({"layer": "Cities", "where": "pop > 1"})),
             (&[], "layer.definitionQuery", json!({"table": null, "where": "pop > 1"})),
+            // Needs attention exclusions: commands and `"excluded": true` on `attention.features`.
+            (
+                &["attention-exclusions"],
+                "attention.exclude",
+                json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer", "reason": "ok"}),
+            ),
+            (&["attention-exclusions"], "attention.include", json!({"layer": "Parcels", "kind": "geometry-invalid", "scope": "layer"})),
+            (&["attention-exclusions"], "attention.exclusions", json!({})),
+            (&["attention-exclusions"], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": true})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid", "excluded": false})),
+            (&[], "attention.features", json!({"layer": "Parcels", "kind": "geometry-invalid"})),
         ];
         let mut covered = std::collections::BTreeSet::new();
         for (capability, id, params) in samples {

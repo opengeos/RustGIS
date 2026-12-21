@@ -106,6 +106,7 @@ mod portalsui;
 mod problemreport;
 mod publicationwizard;
 mod readbudgetui;
+mod scalelistui;
 #[cfg(not(target_arch = "wasm32"))]
 pub use readbudgetui::read_budget_save_pending;
 #[cfg(not(target_arch = "wasm32"))]
@@ -165,6 +166,8 @@ mod threadsui;
 mod tilelayer;
 mod tilelegend;
 mod tilt_drape;
+#[cfg(not(target_arch = "wasm32"))]
+mod tilt_place;
 mod tilt_settle;
 mod timebar;
 mod uicmds;
@@ -866,6 +869,10 @@ fn read_download(
     // A GrADS descriptor's `UNDEF` cells kept as values when `"undef"` is false (#3888).
     let undef = raster::grads_undef(p)?;
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // A GrADS data file with its descriptor given as text (`"ctl"`, #3888).
+        if let Some(read) = raster::read_download_given(name, bytes, p) {
+            return read;
+        }
         if raster::reads_rows(name) {
             return raster::read_download_rows(name, bytes.clone(), p);
         }
@@ -1230,6 +1237,8 @@ pub struct ServiceBrowse {
     /// Feature layers are asked only for the features crossing the map's view (Only the map's
     /// area), not whole.
     pub area: bool,
+    /// The polygon layer map tile layers are added masked by (#2530), by name; none when `None`.
+    pub mask: Option<String>,
     /// The directories (and their types) opened before the one shown, the last most recent.
     pub back: Vec<(String, &'static str)>,
 }
@@ -1254,6 +1263,9 @@ pub struct TilesResolve {
     /// The document's answer, with the reach it was read at: what it names is judged by that,
     /// whatever the address's record says by the time it lands.
     pub slot: Slot<Result<(Vec<u8>, Reach), String>>,
+    /// The map a masked layer was asked for on (#2530): its mask is that map's polygon layer, so
+    /// the layer isn't added once another map is in view. `None` for a layer without a mask.
+    pub owner: Option<dialogs::MapOwner>,
 }
 
 /// A service layer waiting on a document before it is added. `dialog` tells whether the add came
@@ -1865,6 +1877,9 @@ pub struct UiState {
     pub copy_image: Option<egui::ColorImage>,
     /// The scale being typed into the status bar, while its box has focus.
     pub scale_text: Option<String>,
+    /// The scales the status bar's drop-down offers (Settings › Zoom › Scale List); None: the
+    /// default list (`scalelistui::DEFAULT`). Kept for the next start, not in the project.
+    pub scale_list: Option<Vec<f64>>,
     /// A field chosen in the Symbology pane before applying Unique Values.
     pub symbology_pending: Option<PendingUniqueSymbology>,
 }
@@ -2092,6 +2107,7 @@ impl Default for UiState {
             layers_view: LayersView::DrawingOrder,
             dynamic_text: None,
             scale_text: None,
+            scale_list: None,
             symbology_pending: None,
         }
     }
@@ -2854,6 +2870,7 @@ impl RustGisApp {
         threadsui::load(&mut self);
         readbudgetui::load(&mut self, readbudgetui::OnMissing::Keep);
         pointscaleui::load(&mut self);
+        scalelistui::load(&mut self);
         // A stored value that is neither `auto` nor a known worldview means `auto`; `china`, as
         // earlier versions saved it, is China's view. One this version doesn't know (from a newer
         // RustGIS) is said, and stays saved until another is chosen.
@@ -4626,6 +4643,7 @@ impl RustGisApp {
                 }
                 rustgis_engine::READ_BUDGET_KEY => readbudgetui::load(self, readbudgetui::OnMissing::Reset),
                 pointscaleui::PREF => pointscaleui::load(self),
+                scalelistui::PREF => scalelistui::load(self),
                 "sharp_tiles" => {
                     self.ui.sharp_tiles = load(self, key).is_none_or(|v| v != "off");
                     self.sharp_tiles_changed();
@@ -5403,6 +5421,14 @@ impl RustGisApp {
             if id == "layer.addDatabase" && rustgis_engine::cmd::layer::reads_database_ahead(&params) {
                 return readjob::run(self, "layer.addDatabase", params);
             }
+            // SQL queries run DuckDB off the frame unless the SQL pane already ran them (#4846).
+            if id == "layer.addSql" && params.get("ran").is_none_or(Value::is_null) {
+                return readjob::run(self, "layer.addSql", params);
+            }
+            // Tasks containing `layer.addSql` prepare their SQL queries off the frame (#4846).
+            if id == "task.run" && rustgis_engine::cmd::items::task_reads_ahead(&self.session, &params) {
+                return readjob::run(self, "task.run", params);
+            }
             // Parquet files and point clouds are decoded, opened and read off the frame.
             if id == "layer.addDataBytes" && rustgis_engine::cmd::raster::reads_bytes_ahead(&params) {
                 return readjob::run(self, "layer.addDataBytes", params);
@@ -6110,16 +6136,8 @@ impl RustGisApp {
         if id.starts_with("ui.")
             || id.starts_with("task.")
             || id.starts_with("project.")
-            || matches!(
-                id,
-                "edit.undo"
-                    | "edit.redo"
-                    | "layer.select"
-                    | "edit.applyShapeConversion"
-                    | "layer.pasteSymbology"
-                    | "layer.paste"
-                    | "layer.addDownload"
-            )
+            || matches!(id, "edit.undo" | "edit.redo" | "layer.select" | "edit.applyShapeConversion" | "layer.addDownload")
+            || rustgis_engine::cmd::clipboard::pastes_session_clipboard(id, params)
         {
             return false;
         }
@@ -6129,7 +6147,7 @@ impl RustGisApp {
         if self.ui.landing_summary && matches!(id, "cube.trend" | "cube.reduce") {
             return false;
         }
-        if matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()) {
+        if params.get("ran").is_some_and(|r| !r.is_null()) && !Self::runs_again_without_ran(id) {
             return false;
         }
         let private_filter = id == "layer.addUrl" && params.get("where").is_some_and(rustgis_engine::sources::private_filter);
@@ -6171,6 +6189,13 @@ impl RustGisApp {
         });
         (window_pending || table_pending || queued_pending)
             .then(|| self.session.registry.get("layer.addUrl").map_or(tl_raw!("Add Layer from URL"), |c| c.label))
+    }
+
+    /// Whether `id` runs again from its other parameters when the `ran` the app handed it is
+    /// dropped: a raster command that also runs in the background, and the SQL pane's query. Any
+    /// other `ran` is something this session read or worked out, which a task couldn't find.
+    fn runs_again_without_ran(id: &str) -> bool {
+        rustgis_engine::cmd::workflows::runs_in_background(id).is_some() || id == "layer.addSql"
     }
 
     /// Record Task: adds a command that changed the project or exported a table as a step. Not
@@ -6302,14 +6327,24 @@ impl RustGisApp {
             return;
         }
         // Pasting uses what was copied earlier in this session, which a task doesn't keep: replayed
-        // after a restart it fails, and after another copy it pastes that instead (#4606). Said once.
-        if matches!(id, "layer.pasteSymbology" | "layer.paste") {
-            if !self.ws.recording_paste_said {
-                self.ws.recording_paste_said = true;
-                let text = crate::i18n::fmt(
-                    "{command} isn't recorded: what was copied belongs to this session. Apply a saved style or add the layer again instead.",
-                    &[("command", tl_raw!(spec.label))],
-                );
+        // after a restart it fails, and after another copy it pastes that instead (#4606). The
+        // journal stops at the same commands. Said once.
+        if rustgis_engine::cmd::clipboard::pastes_session_clipboard(id, params) {
+            let layers = id.starts_with("layer.");
+            let said = if layers { &mut self.ws.recording_paste_said } else { &mut self.ws.recording_feature_paste_said };
+            if !*said {
+                *said = true;
+                let text = if layers {
+                    crate::i18n::fmt(
+                        "{command} isn't recorded: what was copied belongs to this session. Apply a saved style or add the layer again instead.",
+                        &[("command", tl_raw!(spec.label))],
+                    )
+                } else {
+                    crate::i18n::fmt(
+                        "{command} isn't recorded: what was copied belongs to this session, so a task couldn't paste it again.",
+                        &[("command", tl_raw!(spec.label))],
+                    )
+                };
                 self.session.notify(text, false);
             }
             return;
@@ -6322,15 +6357,21 @@ impl RustGisApp {
         }
         // Downloaded data is kept for this session only, and adding it uses it up: a task
         // couldn't add it again.
-        // A result handed over by the app (`ran`: a summary worked out on a thread) is used up
-        // the same way.
-        if id == "layer.addDownload"
-            || (matches!(id, "layer.addZarr" | "cube.trend" | "cube.reduce") && params.get("ran").is_some_and(|r| !r.is_null()))
-        {
-            let text = crate::i18n::fmt(
-                "{command} isn't recorded: the downloaded data is kept for this session only, so a task couldn't add it again.",
-                &[("command", tl_raw!(spec.label))],
-            );
+        // A result handed over by the app (`ran`: a summary worked out on a thread, embeddings
+        // read) is used up the same way. The commands that can run again from their other
+        // parameters have dropped it above, so any `ran` left here is one a replay couldn't find.
+        if id == "layer.addDownload" || params.get("ran").is_some_and(|r| !r.is_null()) {
+            let text = if id == "layer.addDownload" {
+                crate::i18n::fmt(
+                    "{command} isn't recorded: the downloaded data is kept for this session only, so a task couldn't add it again.",
+                    &[("command", tl_raw!(spec.label))],
+                )
+            } else {
+                crate::i18n::fmt(
+                    "{command} isn't recorded: what it read or worked out is kept for this session only, so a task couldn't run it again.",
+                    &[("command", tl_raw!(spec.label))],
+                )
+            };
             self.session.notify(text, false);
             return;
         }
@@ -6785,6 +6826,7 @@ impl RustGisApp {
             "ui.threads" => return threadsui::command(self, p),
             "ui.readBudget" => return readbudgetui::command(self, p),
             "ui.pointScale" => return pointscaleui::command(self, p),
+            "ui.scaleList" => return scalelistui::command(self, p),
             // Adds a file as a drop or Add Data does: one holding several layers asks which (#934).
             "ui.addFile" => {
                 let path = p.get("path").and_then(Value::as_str).map(str::trim).filter(|p| !p.is_empty()).ok_or("path is required")?;
@@ -7018,7 +7060,13 @@ impl RustGisApp {
                 if p.get("remember").and_then(Value::as_bool) != Some(false) {
                     self.save_pref("ui.map.gpu", if self.map.gpu_enabled { "1" } else { "0" });
                 }
-                self.map.invalidate();
+                // Turned off, what the map holds on the card is let go (the tilted map's placed
+                // mesh too), even while a layout is shown instead of the map.
+                if self.map.gpu_enabled {
+                    self.map.invalidate();
+                } else {
+                    self.map.drop_gpu();
+                }
             }
             "ui.commandSearch" => self.ui.command_search = Some(String::new()),
             "ui.about" => self.ui.about = true,
@@ -7353,9 +7401,10 @@ impl RustGisApp {
                 }
                 // The Type shown is the connection's.
                 self.dialogs.mode = kind;
-                // Another service: its own list, unfiltered (Open keeps the way back).
+                // Another service: its own list, unfiltered and unmasked (Open keeps the way back).
                 self.ui.service_browse.filter.clear();
                 self.ui.service_browse.back.clear();
+                self.ui.service_browse.mask = None;
                 let mut source = json!({"url":url});
                 if let Some(connection) = &connection {
                     source["connection"] = json!(connection);
@@ -7944,6 +7993,7 @@ impl RustGisApp {
                         self.ws.recording_shared_said.clear();
                         self.ws.recording_key_said = false;
                         self.ws.recording_paste_said = false;
+                        self.ws.recording_feature_paste_said = false;
                         self.ws.record_name.clear();
                         return Ok(json!({"recording": true, "steps": 0}));
                     }
@@ -8989,6 +9039,11 @@ impl RustGisApp {
             // "fields" (#3539), checked as the command checks it, so one it would refuse is
             // refused before anything is probed or fetched.
             rustgis_engine::cmd::layer::url_fields_heard(p, url)?;
+            // A GrADS data file with its descriptor given as text (#3888), checked as the command
+            // checks it so invalid or conflicting options are refused before anything is probed or
+            // fetched, and an extensionless address isn't probed as a COG.
+            let given =
+                rustgis_engine::cmd::layer::grads_given(p, url).map_err(|e| rustgis_engine::sources::message_with_address(url, &e))?;
             // A window of a cloud-optimised GeoTIFF is read off the frame (below), with no
             // probe: it is refused unless it is one. In the browser the command refuses it.
             // With a range, the rows of the box of a GRIB record are read off the frame the same
@@ -9020,7 +9075,8 @@ impl RustGisApp {
             // A scan (`"as"`, a plugin's or a script's) keeps only the pixels: downloaded
             // whole.
             let scan = p.get("as").and_then(Value::as_str) == Some("scan");
-            let unnamed = !remote
+            let unnamed = given.is_none()
+                && !remote
                 && !tiff
                 && rustgis_engine::cmd::layer::is_unnamed_url(url)
                 && ["service", "coverage"].iter().all(|k| p.get(*k).and_then(Value::as_bool) != Some(true));
@@ -9094,7 +9150,7 @@ impl RustGisApp {
             // address, such as a plugin's: the dialog gives none of these).
             // "fields": a Parquet table's columns read (#3539); "columns": a GeoParquet's nested
             // columns (#3889); "scaled": a raster's values as stored; "undef": a GrADS grid's UNDEF
-            // cells kept as values (#3888).
+            // cells kept as values, and "ctl": the descriptor a GrADS data file is read with (#3888).
             for k in [
                 "x",
                 "y",
@@ -9110,6 +9166,7 @@ impl RustGisApp {
                 "columns",
                 "scaled",
                 "undef",
+                "ctl",
             ] {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
@@ -10171,8 +10228,16 @@ impl RustGisApp {
                         != rustgis_engine::render::rustgis_tiles::logins::origin(&template);
                     self.notice_service_query_loss(resolve.withheld_addresses);
                     let mut p = resolve.params;
-                    p["tiles"] = json!(template);
                     let title = p["name"].as_str().unwrap_or("").to_string();
+                    if resolve.owner.is_some_and(|owner| !owner.holds(&self.session)) {
+                        let e = i18n::fmt(
+                            "{name}: the map in view changed while its tileset was read, so it wasn't added with that map's mask",
+                            &[("name", &title)],
+                        );
+                        self.report_step(dialog, pending.as_deref(), Err(e));
+                        continue;
+                    }
+                    p["tiles"] = json!(template);
                     let before = self.session.sources.changes();
                     let r = self.run_with_prepared(
                         "service.add",
@@ -12143,6 +12208,91 @@ mod record_tests {
     use super::{DEFAULTS_TO_ACTIVE_LAYER, RustGisApp};
     use serde_json::json;
 
+    /// A step never keeps a handle to what this session read or worked out (`ran`): replayed
+    /// later, the handle finds nothing. Every registered command that takes one either drops it
+    /// (one that runs again from its other parameters) or isn't recorded and says why, and Stop
+    /// Recording's guard agrees (#4567, #5183).
+    #[test]
+    fn no_step_keeps_a_handle_to_this_session() {
+        let ids: Vec<&'static str> = RustGisApp::with_sample()
+            .session
+            .registry
+            .commands
+            .iter()
+            .filter(|c| c.param_keys().is_some_and(|k| k.contains(&"ran")))
+            .map(|c| c.id)
+            .collect();
+        assert!(ids.contains(&"embeddings.add") && ids.contains(&"raster.index"), "{ids:?}");
+        let mut wrong = Vec::new();
+        for id in ids {
+            let mut app = RustGisApp::with_sample();
+            app.ws.recording = Some(Vec::new());
+            let params = json!({"ran": 1});
+            let guarded = app.records_command(id, &params);
+            let said = app.session.notices.len();
+            app.record_step(id, &params, None);
+            let steps = app.ws.recording.clone().unwrap_or_default();
+            let right = match steps.as_slice() {
+                [] => !guarded && app.session.notices.len() == said + 1,
+                [step] => guarded && step.params.get("ran").is_none(),
+                _ => false,
+            };
+            if !right {
+                wrong.push((id, steps.iter().map(|s| s.params.clone()).collect::<Vec<_>>(), guarded));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
+    }
+
+    /// A paste of what was copied in this session isn't recorded wherever the journal stops at it
+    /// as clipboard input: Paste and Paste Special from the menu as well as Paste Layers and Paste
+    /// Symbology (#4606, #5183). A paste that carries its text is recorded with it.
+    #[test]
+    fn a_paste_of_this_sessions_clipboard_is_not_recorded() {
+        let ids: Vec<&'static str> = RustGisApp::with_sample()
+            .session
+            .registry
+            .commands
+            .iter()
+            .filter(|c| rustgis_engine::cmd::clipboard::pastes_session_clipboard(c.id, &json!({})))
+            .map(|c| c.id)
+            .collect();
+        assert!(ids.contains(&"edit.paste") && ids.contains(&"edit.pasteSpecial") && ids.contains(&"layer.paste"), "{ids:?}");
+        for id in ids {
+            let mut app = RustGisApp::with_sample();
+            app.ws.recording = Some(Vec::new());
+            assert!(!app.records_command(id, &json!({})), "{id}");
+            let said = app.session.notices.len();
+            app.record_step(id, &json!({}), None);
+            assert!(app.ws.recording.as_deref().is_some_and(<[_]>::is_empty), "{id}");
+            assert_eq!(app.session.notices.len(), said + 1, "{id}");
+            assert!(app.session.notices.last().is_some_and(|n| n.text.contains("what was copied belongs to this session")), "{id}");
+        }
+
+        let text = r#"{"type":"FeatureCollection","features":[]}"#;
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        assert!(app.records_command("edit.pasteSpecial", &json!({"text": text})));
+        app.record_step("edit.pasteSpecial", &json!({"text": text}), None);
+        let steps = app.ws.recording.clone().unwrap_or_default();
+        assert_eq!(
+            steps.iter().map(|s| (s.command.as_str(), s.params.get("text").cloned())).collect::<Vec<_>>(),
+            [("edit.pasteSpecial", Some(json!(text)))]
+        );
+
+        // Text that is only whitespace pastes the clipboard too; after Paste Layers was said, a menu
+        // Paste is still said, as its notice differs.
+        let mut app = RustGisApp::with_sample();
+        app.ws.recording = Some(Vec::new());
+        assert!(!app.records_command("edit.paste", &json!({"text": "  "})));
+        let said = app.session.notices.len();
+        app.record_step("layer.paste", &json!({}), None);
+        app.record_step("edit.paste", &json!({"text": "  "}), None);
+        app.record_step("edit.pasteSpecial", &json!({}), None);
+        assert!(app.ws.recording.as_deref().is_some_and(<[_]>::is_empty));
+        assert_eq!(app.session.notices.len(), said + 2, "{:?}", app.session.notices);
+    }
+
     /// Terrain run with nothing named (from command search) records the DEM it took, so the
     /// step replays on it; a change of exaggeration on a terrain already on records none.
     #[test]
@@ -13106,6 +13256,41 @@ mod record_tests {
         assert_eq!(layer.dataset.features.len(), 1);
         let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert!(said.iter().any(|t| t.contains("1 column asked for isn't in the file: nope")), "{said:?}");
+    }
+
+    /// A GrADS data file by its address with its descriptor given as text (`"ctl"`, #3888): the
+    /// app's download keeps the text, so the file is read with it off the frame and lands as a grid.
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn a_grads_data_files_download_keeps_the_descriptor_given() {
+        let _turn = crate::fetching::turn();
+        let cells: [u16; 12] = [0, 603, 0, 1, 2, 0, 0, 9, 0, 0, 7, 0];
+        let server = crate::fetching::slow_ranges(cells.iter().flat_map(|v| v.to_le_bytes()).collect());
+        let ctl = "DSET ^S1.bin\nOPTIONS yrev\nUNDEF 0\nXDEF 4 LINEAR 278.00 0.5\nYDEF 3 LINEAR -44.95 0.25\n\
+            ZDEF 1 LEVELS 1\nTDEF 1 LINEAR 00Z01JAN2000 1dy\nVARS 1\nrr 0 -1,40,2,1 rain\nENDVARS\n";
+        let mut app = RustGisApp::with_sample();
+        let mark = app.session.notice_mark();
+        app.add_url(&json!({"url": format!("{}/S1.bin", server.origin), "ctl": ctl, "name": "given"}), None, None).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while app.session.map().layer_by_name("given").is_none() {
+            assert!(std::time::Instant::now() < deadline, "the file wasn't added: {:?}", app.session.notices_since(mark));
+            app.poll_data_downloads();
+            std::thread::sleep(std::time::Duration::from_millis(20)); // test-wait: the download lands and is read off the frame
+        }
+        let grid = app.session.map().layer_by_name("given").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).unwrap();
+        assert_eq!((grid.width, grid.height, grid.value(0, 1, 0)), (4, 3, Some(603.0)));
+
+        // Direct ui.addUrl enforces the engine's ctl refusal rules before probing or downloading.
+        for bad in [
+            json!({"url": format!("{}/S1.bin", server.origin), "ctl": ctl, "cube": true, "whole": true}),
+            json!({"url": format!("{}/S1.bin", server.origin), "ctl": ctl, "layers": ["a"]}),
+            json!({"url": format!("{}/S1.bin", server.origin), "ctl": 5}),
+            json!({"url": format!("{}/S1.ctl", server.origin), "ctl": ctl}),
+        ] {
+            assert!(app.add_url(&bad, None, None).is_err(), "{bad}");
+        }
+        assert!(app.ui.downloads.is_empty());
+        assert!(app.ui.cog_probes.is_empty());
     }
 
     /// An area read asked anonymously in text (`"true"`, as the engine reads it) stays anonymous
@@ -14655,6 +14840,7 @@ mod download_service_tests {
             .to_string()
             .into_bytes();
             let resolve = super::TilesResolve {
+                owner: None,
                 params: json!({"url":"https://h.invalid/svc", "type":"ogcapi", "layer":"map", "text":capabilities}),
                 list: list.clone(),
                 doc: list,
@@ -14692,6 +14878,7 @@ mod download_service_tests {
             .to_string()
             .into_bytes();
             let resolve = super::TilesResolve {
+                owner: None,
                 params: json!({"url":"https://h.invalid/svc", "type":"ogcapi", "layer":"map"}),
                 list: list.clone(),
                 doc: list,
@@ -14778,7 +14965,8 @@ mod download_service_tests {
                 .session
                 .run("service.layers", &json!({"url":a,"type":"ogcapi","text":text,"documents":documents,"connection":connection}))
                 .unwrap();
-            crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, false, None, Some(&connection)).unwrap();
+            crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, false, None, Some(&connection), None)
+                .unwrap();
             app.ws.recording = Some(Vec::new());
             for _ in 0..3 {
                 app.poll_service_steps();
@@ -14958,6 +15146,7 @@ mod download_service_tests {
                     } else {
                         super::ServiceStep::Tiles {
                             resolve: super::TilesResolve {
+                                owner: None,
                                 params: params.clone(),
                                 list: "https://retired.invalid/list".into(),
                                 doc: "https://retired.invalid/list".into(),
@@ -15984,7 +16173,7 @@ mod peer_output_tests {
                 let listing = app.session.run("service.layers", &json!({"url":api,"type":"ogcapi","text":caps})).unwrap();
                 let source = crate::serviceui::ServiceSource { url: api.into(), kind: "ogcapi", text: caps, documents: Vec::new() };
                 for layer in listing["layers"].as_array().unwrap() {
-                    crate::serviceui::add_layer_from(&mut app, &source, layer, "", None, ready, None, None).unwrap();
+                    crate::serviceui::add_layer_from(&mut app, &source, layer, "", None, ready, None, None, None).unwrap();
                 }
                 let caps = r#"<wcs:Capabilities version="2.0.1" xmlns:wcs="http://www.opengis.net/wcs/2.0" xmlns:ows="http://www.opengis.net/ows/2.0">
                 <wcs:Contents><wcs:CoverageSummary><wcs:CoverageId>soc</wcs:CoverageId><ows:Title>Old coverage</ows:Title>
@@ -15993,7 +16182,7 @@ mod peer_output_tests {
                 let url = "https://review29-service.invalid/wcs";
                 let listing = app.session.run("service.layers", &json!({"url":url,"type":"wcs","text":caps})).unwrap();
                 let source = crate::serviceui::ServiceSource { url: url.into(), kind: "wcs", text: caps.into(), documents: Vec::new() };
-                crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, ready, None, None).unwrap();
+                crate::serviceui::add_layer_from(&mut app, &source, &listing["layers"][0], "", None, ready, None, None, None).unwrap();
                 assert_eq!(app.ui.service_steps.len(), 3);
                 assert_eq!(sent.lock().unwrap().len(), 3);
                 let finish = || {

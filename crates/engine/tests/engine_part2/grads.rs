@@ -100,6 +100,56 @@ fn undef_false_keeps_a_descriptors_undef_cells_as_values_and_reopens_so() {
     let st = &r.bands[0].stats;
     assert_eq!((st.count, st.min, st.no_value), (12, 0.0, 0), "counted again as reopened");
     assert!(r.lost.texts().any(|t| t == "7 of its 12 cells are UNDEF (0), kept as values"), "{:?}", r.lost.texts().collect::<Vec<_>>());
+
+    // A Reload that fails keeps the choice; one of a descriptor that now has nothing to keep (its
+    // UNDEF NaN) drops it, and the project no longer requires a reader that knows it.
+    fn kept(t: &mut Session) -> &mut rustgis_engine::map::raster::RasterLayer {
+        t.project.maps[0].layers.iter_mut().find(|l| l.name == "S11166352").and_then(|l| l.raster.as_mut()).unwrap()
+    }
+    std::fs::rename(dir.join("rain.bin"), dir.join("away.bin")).unwrap();
+    assert!(kept(&mut t).reload().is_err());
+    assert!(kept(&mut t).undef_kept, "kept as the read failed");
+    std::fs::rename(dir.join("away.bin"), dir.join("rain.bin")).unwrap();
+    std::fs::write(dir.join("S11166352.ctl"), RAIN.replace("UNDEF 0", "UNDEF NaN")).unwrap();
+    // Reopening the saved project against the changed descriptor drops the choice and requirement too.
+    let mut reopened = crate::common::new_session(Project::default());
+    reopened.run("project.openText", &json!({"text": saved.to_string()})).unwrap();
+    let reopened_layer = reopened.map().layer_by_name("S11166352").and_then(|l| l.raster.as_ref()).unwrap();
+    assert!(!reopened_layer.undef_kept, "reopened with nothing kept");
+    let resaved = serde_json::to_value(&reopened.project).unwrap();
+    assert!(!resaved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept"))), "{resaved}");
+    kept(&mut t).reload().unwrap();
+    assert!(!kept(&mut t).undef_kept, "nothing kept");
+    let saved = serde_json::to_value(&t.project).unwrap();
+    assert!(!saved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept"))), "{saved}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// The saved project of `schema/fixtures/grads_undef_kept.rgis` (a layer saved with `undef_kept`)
+/// opened against its descriptor: one with UNDEF cells keeps them as values and the choice; one
+/// with none since keeps its no-data value, drops the choice, and saved again no longer requires a
+/// reader that knows it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_undef_kept_fixture_reopens_kept_or_drops_the_choice_with_nothing_to_keep() {
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures/grads_undef_kept.rgis");
+    let fixture = std::fs::read_to_string(fixture).unwrap();
+    let dir = rain_folder("fixture");
+    std::fs::write(dir.join("S1.ctl"), RAIN).unwrap();
+    std::fs::write(dir.join("dry.ctl"), RAIN.replace("^rain.bin", "^dry.bin")).unwrap();
+    std::fs::write(dir.join("dry.bin"), [5u16; 12].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    for (ctl, kept, nodata) in [("S1.ctl", true, None), ("dry.ctl", false, Some(0.0))] {
+        let path = dir.join(ctl).display().to_string();
+        let text = fixture.replace("\"path\":\"S1.ctl\"", &format!("\"path\":{}", json!(path)));
+        assert_ne!(text, fixture, "the fixture names S1.ctl");
+        let mut t = crate::common::new_session(Project::default());
+        t.run("project.openText", &json!({"text": text})).unwrap();
+        let layer = t.map().layer_by_name("S1").and_then(|l| l.raster.as_ref()).unwrap();
+        assert_eq!((layer.undef_kept, layer.data.as_ref().unwrap().nodata), (kept, nodata), "{ctl}");
+        let saved = serde_json::to_value(&t.project).unwrap();
+        let requires = saved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept")));
+        assert_eq!(requires, kept, "{ctl}: {saved}");
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -153,11 +203,126 @@ fn undef_of_another_type_is_refused_and_said_ignored_for_other_files() {
     assert!(!s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().undef_kept);
     let saved = serde_json::to_value(&s.project).unwrap();
     assert!(!saved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept"))), "{saved}");
+    // A finite UNDEF no cell equals: nothing to keep, so no choice and nothing required.
+    std::fs::write(dir.join("dry.ctl"), RAIN.replace("^rain.bin", "^dry.bin")).unwrap();
+    std::fs::write(dir.join("dry.bin"), [5u16; 12].iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>()).unwrap();
+    let mut s = crate::common::new_session(Project::default());
+    let result = s.run("layer.addData", &json!({"path": dir.join("dry.ctl"), "undef": false})).unwrap();
+    let layer = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap();
+    assert_eq!((layer.undef_kept, layer.data.as_ref().unwrap().nodata), (false, Some(0.0)));
+    let saved = serde_json::to_value(&s.project).unwrap();
+    assert!(!saved["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept"))), "{saved}");
+    let ignored = "the \"undef\" given is ignored: only a GrADS descriptor (.ctl) has an UNDEF value";
     let mut s = crate::common::new_session(Project::default());
     let result = s.run("layer.addData", &json!({"path": dir.join("grid.asc"), "undef": false})).unwrap();
     let r = s.map().layer(result["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert_eq!(r.nodata, Some(-9999.0));
-    let ignored = "the \"undef\" given is ignored: only a GrADS descriptor (.ctl) has an UNDEF value";
     assert_eq!(s.notices.iter().filter(|n| n.text == ignored).count(), 1, "{:?}", s.notices);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A data file on this computer with its descriptor given as text (`"ctl"`): read as its `.ctl`
+/// reads it, its `DSET` set aside and said, and kept as a GeoTIFF, so the project reopens with the
+/// file gone. `"ctl"` for the `.ctl` itself, or for a file of another format, is refused.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_grads_data_file_by_path_is_read_with_the_descriptor_given_and_reopens() {
+    let dir = rain_folder("ctl-text");
+    let mut s = crate::common::new_session(Project::default());
+    let own = s.run("layer.addData", &json!({"path": dir.join("S11166352.ctl")})).unwrap();
+    let given = s.run("layer.addData", &json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "given"})).unwrap();
+    let grid =
+        |s: &Session, r: &Value| s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().raster.as_ref().unwrap().data.clone().unwrap();
+    let bits = |r: &rustgis_data::raster::Raster| r.bands[0].data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let (a, b) = (grid(&s, &own), grid(&s, &given));
+    assert_eq!((b.width, b.height, b.nodata, b.transform, bits(&b)), (a.width, a.height, a.nodata, a.transform, bits(&a)));
+    assert_eq!(
+        ending(&s, "the GrADS descriptor given (\"ctl\") is read with this data file, its DSET ^rain.bin set aside"),
+        1,
+        "{:?}",
+        s.notices
+    );
+    assert_eq!(
+        ending(
+            &s,
+            "the grid read is kept in the project as a GeoTIFF; the data file and the descriptor given (\"ctl\") aren't kept, so they aren't read again"
+        ),
+        1,
+        "{:?}",
+        s.notices
+    );
+
+    // A `.grd` is GrADS's as often as a grid GDAL reads: read with the text.
+    std::fs::copy(dir.join("rain.bin"), dir.join("rain.grd")).unwrap();
+    // Nothing was said ignored so far; what the read has no use for is said once, by name.
+    let unapplied = "given aren't applied: a GrADS data file is read whole with the descriptor given (\"ctl\")";
+    assert_eq!(s.notices.iter().filter(|n| n.text.contains(unapplied)).count(), 0, "{:?}", s.notices);
+    let extras = json!({"path": dir.join("rain.grd"), "ctl": RAIN, "layer": "rr", "crs": "EPSG:3857", "x": "lon", "y": "lat", "wkt": " "});
+    let grd = s.run("layer.addData", &extras).unwrap();
+    assert_eq!(bits(&grid(&s, &grd)), bits(&a));
+    assert_eq!(ending(&s, &format!("{}: \"x\", \"y\" {unapplied}", dir.join("rain.grd").display())), 1, "{:?}", s.notices);
+    assert_eq!(
+        ending(
+            &s,
+            "the \"layer\" and \"crs\" given are ignored: a GrADS descriptor is read at its first variable, level and time, and a GrADS grid is read as WGS 84 longitude/latitude"
+        ),
+        1,
+        "{:?}",
+        s.notices
+    );
+    // A null "ctl" is none: the .ctl is read as itself.
+    s.run("layer.addData", &json!({"path": dir.join("S11166352.ctl"), "ctl": null})).unwrap();
+    // "undef": false keeps the UNDEF cells as values in the GeoTIFF kept: no no-data value, and no
+    // choice for the layer to keep, so the project needs no reader that knows one.
+    let kept = s.run("layer.addData", &json!({"path": dir.join("rain.bin"), "ctl": RAIN, "undef": false, "name": "kept"})).unwrap();
+    let k = grid(&s, &kept);
+    assert_eq!((k.nodata, k.value(0, 0, 0), k.value(0, 1, 0)), (None, Some(0.0), Some(603.0)));
+    assert!(!s.map().layer_by_name("kept").unwrap().raster.as_ref().unwrap().undef_kept);
+    let value = serde_json::to_value(&s.project).unwrap();
+    assert!(!value["requires"].as_array().is_some_and(|r| r.contains(&json!("grads-undef-kept"))), "{value}");
+
+    let saved = serde_json::to_string(&s.project).unwrap();
+    std::fs::remove_file(dir.join("rain.bin")).unwrap();
+    let mut t = crate::common::new_session(Project::default());
+    t.run("project.openText", &json!({"text": saved})).unwrap();
+    let again = t.map().layer_by_name("given").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).unwrap();
+    assert_eq!(bits(&again), bits(&a));
+    let kept_again = t.map().layer_by_name("kept").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).unwrap();
+    assert_eq!((kept_again.nodata, kept_again.value(0, 0, 0)), (None, Some(0.0)));
+
+    let reads = "\"ctl\" reads a GrADS data file (.bin, .dat, .grd…) whole with the descriptor given";
+    for (file, want) in [
+        ("S11166352.ctl", format!("{reads}, and this names a .ctl file, which names its own data file: leave out \"ctl\"")),
+        ("grid.asc", format!("{reads}, and this names a .asc file: leave out \"ctl\"")),
+        ("rain.nc", format!("{reads}, and this names a .nc file: leave out \"ctl\"")),
+        ("pack.ppkx", format!("{reads}, and this names a .ppkx file: leave out \"ctl\"")),
+        ("data.duckdb", format!("{reads}, and this names a .duckdb file: leave out \"ctl\"")),
+        ("rain/hdr.adf", format!("{reads}, and this names a .adf file: leave out \"ctl\"")),
+    ] {
+        let e = s.run("layer.addData", &json!({"path": dir.join(file), "ctl": RAIN})).unwrap_err().to_string();
+        assert_eq!(e, want);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A QGIS style beside a GrADS data file read with the descriptor given (`"ctl"`) is applied to
+/// its grid as Add Data applies one beside any file, and nothing says the style was left out.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_qgis_style_beside_a_grads_data_file_read_with_ctl_is_applied() {
+    let dir = rain_folder("ctl-qml");
+    let qml = r#"<qgis version="4.2.3" layerType="Raster"><pipe><rasterrenderer type="singlebandgray" grayBand="1"/></pipe><layerOpacity>0.25</layerOpacity></qgis>"#;
+    std::fs::write(dir.join("rain.qml"), qml).unwrap();
+    // Left out (the default) or asked for, the style is applied and isn't said ignored.
+    for p in [
+        json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "styled"}),
+        json!({"path": dir.join("rain.bin"), "ctl": RAIN, "name": "styled", "qgisStyle": true}),
+    ] {
+        let mut s = crate::common::new_session(Project::default());
+        let r = s.run("layer.addData", &p).unwrap();
+        assert_eq!(r["qgisStyle"]["file"], dir.join("rain.qml").to_str().unwrap(), "{r}");
+        assert_eq!(s.map().layer_by_name("styled").unwrap().transparency, 75.0);
+        assert!(s.notices.iter().all(|n| !n.text.contains("qgisStyle")), "{:?}", s.notices);
+    }
     std::fs::remove_dir_all(dir).unwrap();
 }

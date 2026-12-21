@@ -27,7 +27,9 @@
 //! template`), `PDEF`, `EDEF`, `DTYPE` (GRIB, NetCDF, HDF, station data), `UNPACK` (packed
 //! values), Gaussian or uneven `XDEF`/`YDEF` levels, the transposed layouts (`-1,10`, `-1,20`,
 //! `-1,30`), a layout entry or a length given twice and anything it doesn't know. The data file
-//! must be named relative to the descriptor (`DSET ^name`) and lie in its folder.
+//! must be named relative to the descriptor (`DSET ^name`) and lie in its folder. A data file
+//! published without a `.ctl` is read with a descriptor given as text instead
+//! ([`Descriptor::given`]), its `DSET` set aside.
 //!
 //! The descriptor names no coordinate system: the grid is read as WGS 84 longitude/latitude, and
 //! said to be assumed. A grid whose longitudes all lie at or past 180° (GrADS's 0–360°) is moved
@@ -498,6 +500,70 @@ impl Descriptor {
         Ok(d)
     }
 
+    /// Reads a descriptor given as text for the data file `data_name` (`"ctl"`, #3888): a data file
+    /// published without its `.ctl`. Its `DSET` lines and `OPTIONS template` (one file a time, of
+    /// which this is one) are set aside, and what was set aside is said. Longer than
+    /// [`MAX_DESCRIPTOR_BYTES`] is refused.
+    pub fn given(text: &str, data_name: &str) -> Result<(Descriptor, Option<String>)> {
+        if text.len() as u64 > MAX_DESCRIPTOR_BYTES {
+            return Err(bad(format!("it is more than the {MAX_DESCRIPTOR_BYTES} bytes read")));
+        }
+        // What is set aside, each kind said once: the DSET lines (counted, the first named) and
+        // OPTIONS template. Lines inside VARS ... ENDVARS are variable definitions and stay as given.
+        let (mut dsets, mut first, mut template, mut in_vars) = (0usize, String::new(), false, false);
+        let mut kept = String::with_capacity(text.len() + 12);
+        kept.push_str("DSET ^given\n");
+        for line in text.trim_start_matches('\u{feff}').lines() {
+            let mut words = line.split_whitespace();
+            let head = words.next().map(str::to_ascii_uppercase);
+            if in_vars {
+                if head.as_deref() == Some("ENDVARS") {
+                    in_vars = false;
+                }
+                kept.push_str(line);
+                kept.push('\n');
+                continue;
+            }
+            match head.as_deref() {
+                Some("VARS") => {
+                    in_vars = true;
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
+                Some("DSET") => {
+                    if dsets == 0 {
+                        first = name_said(words.next().unwrap_or_default());
+                    }
+                    dsets += 1;
+                }
+                Some("OPTIONS") if line.split_whitespace().any(|o| o.eq_ignore_ascii_case("template")) => {
+                    template = true;
+                    kept.push_str("OPTIONS");
+                    for o in words.filter(|o| !o.eq_ignore_ascii_case("template")) {
+                        kept.push(' ');
+                        kept.push_str(o);
+                    }
+                    kept.push('\n');
+                }
+                _ => {
+                    kept.push_str(line);
+                    kept.push('\n');
+                }
+            }
+        }
+        let mut d = Descriptor::parse(&kept)?;
+        d.data_file = data_name.to_string();
+        let dset = match dsets {
+            0 => None,
+            1 => Some(format!("DSET {first}")),
+            n => Some(format!("{n} DSET lines (the first DSET {first})")),
+        };
+        let aside: Vec<String> = dset.into_iter().chain(template.then(|| "OPTIONS template".to_string())).collect();
+        let note = (!aside.is_empty())
+            .then(|| format!("the GrADS descriptor given (\"ctl\") is read with this data file, its {} set aside", aside.join(" and ")));
+        Ok((d, note))
+    }
+
     /// The bytes of one grid's values.
     fn grid_bytes(&self) -> Option<u64> {
         (self.x.count as u64).checked_mul(self.y.count as u64)?.checked_mul(self.sample.size() as u64)
@@ -580,6 +646,31 @@ pub fn read_pack(bytes: &[u8], name: &str, max: usize) -> Result<Raster> {
     read(&d, name, std::io::Cursor::new(data), data.len() as u64, max)
 }
 
+/// Reads the data file `data`, fetched by address and named `name`, with the descriptor given as
+/// text ([`Descriptor::given`]), as [`read_pack`] reads a pair: where it lies, holding at most `max` cells.
+pub fn read_given(text: &str, data: &[u8], name: &str, max: usize) -> Result<Raster> {
+    let (d, aside) = Descriptor::given(text, name)?;
+    let stem = Path::new(name).file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("grads");
+    let mut r = read(&d, stem, std::io::Cursor::new(data), data.len() as u64, max)?;
+    r.lost.extend(aside);
+    Ok(r)
+}
+
+/// Reads the data file at `path` with the descriptor given as text ([`Descriptor::given`]), as
+/// [`read_file`] reads the one a `.ctl` names: a row at a time, never whole.
+pub fn read_given_file(text: &str, path: &Path) -> Result<Raster> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let (d, aside) = Descriptor::given(text, &name)?;
+    let meta = std::fs::metadata(path)?;
+    if !meta.is_file() {
+        return Err(bad(format!("its data file {} is not a regular file", name_said(&name))));
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("grads");
+    let mut r = read(&d, stem, std::io::BufReader::new(crate::provenance::open(path)?), meta.len(), super::max_samples())?;
+    r.lost.extend(aside);
+    Ok(r)
+}
+
 /// How the notice counting a grid's cells equal to `UNDEF` ends: they are no data, as
 /// [`read_file`] and [`read_pack`] read them, or kept as values ([`keep_undef`]).
 const UNDEF_NO_DATA: &str = ", read as no data";
@@ -589,12 +680,17 @@ const UNDEF_KEPT: &str = ", kept as values";
 /// `UNDEF` as values (`"undef": false`, #3888): `r` is left with no no-data value, its bands'
 /// statistics are worked out again with those cells in, and the notice counting them says they are
 /// kept. The reader holds each cell's stored value, `UNDEF`'s too, so no cell is read again or
-/// copied. An `UNDEF` that isn't a finite number gives no no-data value to take away, and its cells
-/// are left as the read left them, as its notice says. Whether it took one.
+/// copied. Returns whether it took the no-data value away: not for an `UNDEF` that isn't a finite
+/// number (there is none to take, and its cells are left as the read left them, as its notice
+/// says), nor when no cell equals `UNDEF` (nothing is hidden, so the grid is left as read).
 pub fn keep_undef(r: &mut Raster) -> bool {
-    if r.nodata.take().is_none() {
+    let Some(undef) = r.nodata.map(|v| v as f32).filter(|v| v.is_finite()) else { return false };
+    // The cells the no-data value hides, as the statistics leave them out (compared in `f32`).
+    if !r.bands.iter().any(|b| b.data.contains(&undef)) {
         return false;
     }
+    r.nodata = None;
+    r.undef_kept = true;
     // A GrADS grid has one band and no alpha: each band counts every finite cell now.
     for band in &mut r.bands {
         band.stats = super::BandStats::of_band(&band.data, f32::is_finite, None, 0.0, None);
@@ -605,6 +701,12 @@ pub fn keep_undef(r: &mut Raster) -> bool {
         r.lost.push(if counted { note.map_text(|t| format!("{}{UNDEF_KEPT}", t.strip_suffix(UNDEF_NO_DATA).unwrap_or(&t))) } else { note });
     }
     true
+}
+
+/// Whether `r`, a grid [`read_file`] or [`read_pack`] read, had its cells equal to `UNDEF` kept as
+/// values by [`keep_undef`]: what a read of a layer again tells it to keep its choice, or not.
+pub fn undef_kept_in(r: &Raster) -> bool {
+    r.undef_kept
 }
 
 /// A degree value for a notice, without the noise of its binary sum (359.95000000000005).
@@ -776,6 +878,44 @@ mod tests {
         );
     }
 
+    /// A descriptor given as text for a data file published without one (#3888): read as its own
+    /// `.ctl` reads it, its `DSET` (a template here, which a `.ctl` can't use) and `OPTIONS template`
+    /// set aside and said; one with no `DSET` at all says nothing more.
+    #[test]
+    fn a_descriptor_given_as_text_reads_a_data_file_as_its_own_ctl_does() {
+        let cells: [u16; 12] = [0, 603, 0, 1, 2, 0, 0, 9, 0, 0, 7, 0];
+        let data: Vec<u8> = cells.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let own = read(&Descriptor::parse(RAIN).unwrap(), "S1", Cursor::new(&data), data.len() as u64, 1 << 20).unwrap();
+        let templated = RAIN.replace("DSET ^S11166352_202612060120.bin\nOPTIONS yrev", "dset ^S%y4%m2%d2.bin\nOPTIONS template yrev");
+        assert!(Descriptor::parse(&templated).is_err(), "a .ctl can't use it");
+        let given = read_given(&templated, &data, "S1.bin", 1 << 20).unwrap();
+        assert_eq!((given.width, given.height, given.nodata, given.transform), (own.width, own.height, own.nodata, own.transform));
+        let bits = |r: &Raster| r.bands[0].data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+        assert_eq!(bits(&given), bits(&own));
+        assert_eq!(given.name, "S1");
+        assert_eq!(
+            texts(&given)[3..],
+            ["the GrADS descriptor given (\"ctl\") is read with this data file, its DSET ^S%y4%m2%d2.bin and OPTIONS template set aside"]
+        );
+        // Each kind is said once, however often it is given.
+        let twice = format!("DSET ^a.bin\nOPTIONS template\n{templated}");
+        assert_eq!(
+            texts(&read_given(&twice, &data, "S1.bin", 1 << 20).unwrap())[3..],
+            [
+                "the GrADS descriptor given (\"ctl\") is read with this data file, its 2 DSET lines (the first DSET ^a.bin) and OPTIONS template set aside"
+            ]
+        );
+        let bare = RAIN.replace("DSET ^S11166352_202612060120.bin\n", "");
+        assert_eq!(texts(&read_given(&bare, &data, "S1.bin", 1 << 20).unwrap()), texts(&own));
+        // A variable inside VARS named `dset` or `options` is preserved, not treated as a directive.
+        let dset_var = RAIN.replace("rr    0 -1,40,2,1", "dset  0 -1,40,2,1");
+        let with_dset_var = read_given(&dset_var, &data, "S1.bin", 1 << 20).unwrap();
+        assert_eq!(bits(&with_dset_var), bits(&own));
+        let long = format!("{RAIN}{}", "*".repeat(1 << 20));
+        let e = read_given(&long, &data, "S1.bin", 1 << 20).unwrap_err().to_string();
+        assert!(e.ends_with("GrADS descriptor: it is more than the 1048576 bytes read"), "{e}");
+    }
+
     /// `"undef": false` (#3888): the cells equal to UNDEF keep their value, the grid has no no-data
     /// value, the count says they are kept, and the other notices are left as they were.
     #[test]
@@ -795,17 +935,37 @@ mod tests {
             ["TDEF gives 31 times, but the data file holds 1 time", "7 of its 12 cells are UNDEF (0), kept as values"]
         );
         assert_eq!(r.lost.get(2).and_then(|n| n.loss), None, "nothing is lost");
-        // A grid with no UNDEF cell has no count to change, and no no-data value either.
+        assert!(undef_kept_in(&r));
+        // A grid with no UNDEF cell has nothing to keep: it is left as read, its no-data value too.
         let mut clean = read_bytes(RAIN, &[1u8, 0].repeat(12)).unwrap();
-        assert!(keep_undef(&mut clean));
-        assert_eq!(clean.nodata, None);
+        assert!(!keep_undef(&mut clean));
+        assert_eq!(clean.nodata, Some(0.0));
+        assert!(!undef_kept_in(&clean));
         assert!(!texts(&clean).iter().any(|t| t.contains("UNDEF")), "{:?}", clean.lost);
         // A NaN UNDEF gives no no-data value: its cells stay what the read made them, as said.
         let nan = "DSET ^f.bin\nUNDEF NaN\nXDEF 1 LINEAR 0 1\nYDEF 1 LINEAR 0 1\nZDEF 1 LINEAR 1 1\nTDEF 1 LINEAR 00Z01JAN2000 1hr\n\
             VARS 1\nv 0 99 v\nENDVARS\n";
         let mut r = read_bytes(nan, &f32::NAN.to_le_bytes()).unwrap();
         assert!(!keep_undef(&mut r), "nothing taken");
+        assert!(!undef_kept_in(&r));
         assert!(texts(&r).iter().any(|t| t == "1 of its 1 cells is UNDEF (NaN), read as no data"), "{:?}", r.lost);
+        // An Int32 cell that rounds onto UNDEF in f32 is masked as no data without an UNDEF notice:
+        // keep_undef still takes the no-data value away and undef_kept_in records that it did.
+        let int32 = "DSET ^f.bin\nUNDEF 16777216\nXDEF 1 LINEAR 0 1\nYDEF 1 LINEAR 0 1\nZDEF 1 LINEAR 1 1\nTDEF 1 LINEAR 00Z01JAN2000 1hr\n\
+            VARS 1\nv 0 -1,40,4 v\nENDVARS\n";
+        let mut r = read_bytes(int32, &16_777_217i32.to_le_bytes()).unwrap();
+        assert_eq!((r.nodata, r.bands[0].stats.count, r.bands[0].stats.no_value), (Some(16_777_216.0), 0, 1));
+        assert!(!texts(&r).iter().any(|t| t.contains("UNDEF")), "{:?}", r.lost);
+        assert!(keep_undef(&mut r));
+        assert_eq!((r.nodata, r.bands[0].stats.count, r.bands[0].stats.no_value), (None, 1, 0));
+        assert!(undef_kept_in(&r));
+        // An UNDEF that overflows f32 to infinity cannot keep a finite value, even if a cell is inf.
+        let inf = "DSET ^f.bin\nUNDEF 1e39\nXDEF 1 LINEAR 0 1\nYDEF 1 LINEAR 0 1\nZDEF 1 LINEAR 1 1\nTDEF 1 LINEAR 00Z01JAN2000 1hr\n\
+            VARS 1\nv 0 99 v\nENDVARS\n";
+        let mut r = read_bytes(inf, &f32::INFINITY.to_le_bytes()).unwrap();
+        assert!(!keep_undef(&mut r));
+        assert_eq!(r.nodata, Some(1e39), "its no-data value is left as read");
+        assert!(!undef_kept_in(&r));
     }
 
     #[test]

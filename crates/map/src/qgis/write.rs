@@ -1,9 +1,11 @@
 //! A feature layer's look written as a QGIS layer style (`.qml`), as the importer reads one back
 //! (#882 piece 14a): its renderer (Single Symbol, Unique Values, Graduated Colors), its symbols'
-//! markers, strokes and fills with their symbol levels, its opacity, blending, visibility range
+//! markers, strokes (with markers, hash marks and arrows along them) and fills (patterns,
+//! gradients and shapebursts too) with their symbol levels, its opacity, blending, visibility range
 //! and reference scale, and what wraps the renderer or takes its place ([`outer`]: shadows and
-//! glows, heat maps, clusters, displacement, extrusion, merged and inverted polygons). What a
-//! style can't hold yet is said with a loss code, never left out silently.
+//! glows, heat maps, clusters, displacement, extrusion, merged and inverted polygons), and its
+//! labels ([`labels`]). What a style can't hold yet is said with a loss code, never left out
+//! silently.
 //!
 //! Sizes are written in millimetres, which QGIS takes at 96 dots to the inch as RustGIS's points
 //! are, so a style read back gives the sizes it was written with.
@@ -15,10 +17,14 @@ use rustgis_data::loss::{LossCode, Note, Notes};
 
 use super::QGIS_SCALE;
 use crate::effects::Blend;
-use crate::fills::{FillLayer, FillPattern};
-use crate::symbology::{LineCap, LineJoin, LineMark, LineStroke, MIN_MARKER_SIZE, Marker, OTHER_VALUES, range_label};
+use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread, Stops};
+use crate::symbology::{
+    ArrowHalf, ArrowHeads, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MIN_MARKER_SIZE, Marker, OTHER_VALUES,
+    Placements, range_label,
+};
 use crate::{Layer, Renderer, Rgba, Symbol};
 
+mod labels;
 mod outer;
 
 /// The QGIS version a written style says it is from: one every QGIS since 3.40 reads.
@@ -94,15 +100,19 @@ pub fn write_style_within(layer: &Layer, most: usize) -> Result<Option<Written>,
     let qgis_scale = |s: Option<f64>| s.map_or_else(|| "0".to_string(), |s| num(s / QGIS_SCALE));
     let _ = writeln!(
         out,
-        "<qgis version=\"{VERSION}\" styleCategories=\"Symbology|Rendering{}\" hasScaleBasedVisibilityFlag=\"{}\" minScale=\"{}\" maxScale=\"{}\">",
+        "<qgis version=\"{VERSION}\" styleCategories=\"Symbology|Labeling|Rendering{}\" labelsEnabled=\"{}\" hasScaleBasedVisibilityFlag=\"{}\" minScale=\"{}\" maxScale=\"{}\">",
         // A 2.5D renderer's height and angle are the layer's variables, which QGIS reads from a
         // style only with its custom properties.
         if outer::extruded(layer, g).is_ok() { "|CustomProperties" } else { "" },
+        u8::from(layer.labels.enabled && labels::set_up(layer)),
         u8::from(scaled),
         qgis_scale(layer.min_scale),
         qgis_scale(layer.max_scale),
     );
     if !outer::renderers(&mut out, layer, g, &mut said, most) {
+        return Ok(None);
+    }
+    if !labels::labeling(&mut out, layer, g, &mut said, most) {
         return Ok(None);
     }
     let _ = writeln!(out, "  <blendMode>{}</blendMode>", blend_mode(layer.blend));
@@ -120,9 +130,6 @@ pub fn write_style_within(layer: &Layer, most: usize) -> Result<Option<Written>,
 
 /// What of `layer` the style doesn't hold yet, each said.
 fn left_out(layer: &Layer, said: &mut Said) {
-    if layer.labels.enabled {
-        said.dropped("its labels, which a QGIS style written by RustGIS doesn't hold yet");
-    }
     // (Heat maps, clusters and displacement are written as QGIS's renderers, `outer`.)
     if layer.aggregation.as_ref().is_some_and(|a| a.heat.is_none() && a.cluster.is_none() && a.displacement.is_none()) {
         said.dropped("its hexagon or square bins, which QGIS has no renderer for");
@@ -131,9 +138,8 @@ fn left_out(layer: &Layer, said: &mut Said) {
         said.dropped("its diagrams, which a QGIS style written by RustGIS doesn't hold yet");
     }
     // (A size by field is kept, unused, where it doesn't apply.)
-    let size_by = layer.size_by.is_some() && crate::symbol_by::SizeBy::applies_to(layer);
-    if !layer.symbol_by.is_empty() || size_by || layer.marker_rotation.is_some() {
-        said.dropped("its sizes, colours and angles from fields or expressions, which a QGIS style written by RustGIS doesn't hold yet");
+    if layer.size_by.is_some() && crate::symbol_by::SizeBy::applies_to(layer) {
+        said.dropped("its sizes and widths by a field's range of values, which a QGIS style written by RustGIS doesn't hold yet");
     }
     if !layer.display_filters.is_empty() {
         said.dropped("its display filters, which QGIS has no setting for");
@@ -258,7 +264,8 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
                 let label = class_labels.get(value).unwrap_or(value);
                 say_control(value, said);
                 say_control(label, said);
-                let render = !off.contains(value) || draws(g, s, strokes, fills);
+                let shown = !off.contains(value) || draws(g, s, strokes, fills);
+                let render = shown || painted_by_expressions(layer, g, strokes, fills, said);
                 let _ = writeln!(
                     out,
                     "{pad}    <category value=\"{}\" label=\"{}\" symbol=\"{}\" render=\"{render}\" type=\"string\"/>",
@@ -275,7 +282,8 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
             // only when it draws nothing: RustGIS still draws it otherwise (as a class switched off).
             let strokes = if other_strokes.is_empty() { &layer.line_strokes } else { other_strokes };
             let fills = if other_fills.is_empty() { &layer.fill_layers } else { other_fills };
-            if !*other_off || draws(g, other, strokes, fills) {
+            let shown = !*other_off || draws(g, other, strokes, fills);
+            if shown || painted_by_expressions(layer, g, strokes, fills, said) {
                 let label = other_label.as_deref().unwrap_or(OTHER_VALUES);
                 say_control(label, said);
                 let _ = writeln!(
@@ -303,7 +311,8 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
                 let upper = if i == last { f64::MAX } else { *b };
                 let strokes = class_strokes.get(&i).unwrap_or(&layer.line_strokes);
                 let fills = class_fills.get(&i).unwrap_or(&layer.fill_layers);
-                let render = !off.contains(&i) || draws(g, s, strokes, fills);
+                let shown = !off.contains(&i) || draws(g, s, strokes, fills);
+                let render = shown || painted_by_expressions(layer, g, strokes, fills, said);
                 let _ = writeln!(
                     out,
                     "{pad}    <range lower=\"{}\" upper=\"{}\" label=\"{}\" symbol=\"{}\" render=\"{render}\"/>",
@@ -329,6 +338,33 @@ fn renderer(out: &mut String, layer: &Layer, g: GeometryType, said: &mut Said, m
     out.push_str(effect);
     let _ = writeln!(out, "{pad}</renderer-v2>");
     out.len() <= most
+}
+
+/// Whether a class switched off that draws nothing of its own is painted by the layer's
+/// expressions ([`data_defined`] writes them on its symbol): written switched on, so QGIS draws it
+/// as RustGIS does (said, since QGIS then clusters it too).
+fn painted_by_expressions(layer: &Layer, g: GeometryType, strokes: &[LineStroke], fills: &[FillLayer], said: &mut Said) -> bool {
+    let by = &layer.symbol_by;
+    let plain = match g {
+        GeometryType::Point | GeometryType::Polyline => strokes.is_empty(),
+        _ => fills.is_empty(),
+    };
+    let has = |e: &Option<String>| e.as_deref().is_some_and(|e| !e.trim().is_empty());
+    let ink = match g {
+        GeometryType::Point => has(&by.size) || has(&by.fill) || has(&by.stroke) || has(&by.stroke_width),
+        GeometryType::Polyline => has(&by.stroke) || has(&by.stroke_width),
+        _ => has(&by.fill) || has(&by.stroke) || has(&by.stroke_width),
+    };
+    if plain && ink {
+        said.approximated(
+            "classes switched off that draw only by the colours, sizes or widths of expressions, written switched on, as RustGIS draws them",
+        );
+        return true;
+    }
+    if !plain && ink {
+        dropped_stacked(layer, g, said);
+    }
+    false
 }
 
 /// Whether a class draws anything: its symbol, or a stack of its own. A class switched off (its
@@ -405,6 +441,10 @@ struct SymbolLayer {
     pass: u8,
     props: Vec<(&'static str, String)>,
     inner: Option<String>,
+    /// Its settings by expression: QGIS's name for each and the expression.
+    by: Vec<(&'static str, String)>,
+    /// Whether a point's mark turns with the layer's [`Layer::marker_rotation`].
+    turns: bool,
 }
 
 /// A symbol of `g`'s kind: `s` drawn with the stacked `strokes` (a line's) or `fills` (a
@@ -419,12 +459,154 @@ fn symbol(
     said: &mut Said,
     depth: usize,
 ) -> String {
-    let (kind, layers) = match g {
+    let (kind, mut layers) = match g {
         GeometryType::Point => ("marker", marker_layers(layer.stroke_levels, s, strokes, said)),
         GeometryType::Polyline => ("line", line_layers(layer.stroke_levels, s, strokes, said)),
         _ => ("fill", fill_layers(layer, s, fills, said)),
     };
+    let plain = match g {
+        GeometryType::Point | GeometryType::Polyline => strokes.is_empty(),
+        _ => fills.is_empty(),
+    };
+    data_defined(layer, g, s, plain, &mut layers, said);
     symbol_xml(kind, &layers, 6 + 2 * depth)
+}
+
+/// RustGIS's lengths (1/96 inch) as the millimetres the style's sizes are in (Import QGIS Style
+/// reads a size expression of this factor back as it was).
+const MM_PER_POINT: f64 = 25.4 / 96.0;
+
+/// The layer's sizes, colours and angles from fields or expressions ([`Layer::symbol_by`], and a
+/// point's [`Layer::marker_rotation`]) as data-defined settings of the symbol layers that draw them,
+/// as Import QGIS Style reads them back: on a `plain` symbol (one marker, line or fill). Those on
+/// a marker of several marks, a line of several strokes or a polygon of several fills, and those
+/// RustGIS draws on no layer of the kind, are said.
+fn data_defined(layer: &Layer, g: GeometryType, s: &Symbol, plain: bool, layers: &mut [SymbolLayer], said: &mut Said) {
+    let by = &layer.symbol_by;
+    let text = |e: &Option<String>| e.as_deref().map(str::trim).filter(|e| !e.is_empty()).map(str::to_string);
+    let points = g == GeometryType::Point;
+    let scaled = |e: String| format!("({e}) * {}", num(MM_PER_POINT));
+    // Each as QGIS names it, where RustGIS draws it on this kind of layer.
+    let (size, fill) = (text(&by.size).filter(|_| points), text(&by.fill).filter(|_| g != GeometryType::Polyline));
+    // (Each with the expression as RustGIS has it, and as written: sizes in millimetres.)
+    let set: Vec<(&'static str, String, String)> = [
+        ("size", size, true),
+        ("fillColor", fill, false),
+        ("outlineColor", text(&by.stroke), false),
+        ("outlineWidth", text(&by.stroke_width), true),
+        ("angle", text(&by.angle).filter(|_| points), false),
+    ]
+    .into_iter()
+    .filter_map(|(name, e, size)| e.map(|e| (name, e.clone(), if size { scaled(e) } else { e })))
+    .collect();
+    let undrawn: Vec<&str> = [
+        (!points && text(&by.size).is_some(), "sizes"),
+        (g == GeometryType::Polyline && text(&by.fill).is_some(), "fill colours"),
+        (!points && (text(&by.angle).is_some() || layer.marker_rotation.is_some()), "angles"),
+    ]
+    .into_iter()
+    .filter_map(|(on, what)| on.then_some(what))
+    .collect();
+    if !undrawn.is_empty() {
+        let on = if g == GeometryType::Polyline { "lines" } else { "polygons" };
+        said.dropped(format!(
+            "its {} from fields or expressions, kept but not drawn (RustGIS doesn't draw them on {on}), which a QGIS style can't keep undrawn",
+            joined(&undrawn)
+        ));
+    }
+    // A field's angle: QGIS's clockwise, minus for one counterclockwise.
+    let turn = layer.marker_rotation.as_ref().filter(|_| points).map(|r| {
+        let field = quoted_field(&r.field, said);
+        if r.counterclockwise { format!("-{field}") } else { field }
+    });
+    if plain {
+        for (_, e, _) in &set {
+            say_expression(e, said);
+        }
+        let mut set: Vec<(&'static str, String)> = set.into_iter().map(|(name, _, written)| (name, written)).collect();
+        // RustGIS turns by the expression's angle, by the field's where it gives no finite number.
+        if let Some(t) = turn {
+            match set.iter_mut().find(|(name, _)| *name == "angle") {
+                Some((_, a)) => {
+                    *a = format!("coalesce(to_real({a}), {t})");
+                    if a.chars().count() > rustgis_data::query::MAX_LEN {
+                        said.approximated("its combined angle expression and field rotation, longer than Import QGIS Style reads back");
+                    }
+                }
+                None => set.push(("angle", t)),
+            }
+        }
+        // A fill or outline of no colour or width of its own that an expression sets is drawn:
+        // QGIS draws none under the style "no".
+        let filled = g != GeometryType::Point && g != GeometryType::Polyline && set.iter().any(|(name, _)| *name == "fillColor");
+        let colour = s.stroke.a() > 0 || set.iter().any(|(name, _)| *name == "outlineColor");
+        let width_by = set.iter().any(|(name, _)| *name == "outlineWidth");
+        let outlined = g != GeometryType::Polyline && colour && (s.stroke_width > 0.0 || width_by);
+        if outlined && s.stroke_width <= 0.0 {
+            said.approximated(
+                "outlines of no width of their own whose width an expression sets, drawn by QGIS as hairlines where it gives none",
+            );
+        }
+        for l in layers.iter_mut() {
+            l.by.extend(set.iter().cloned());
+            if outlined || filled {
+                for (k, v) in &mut l.props {
+                    if (outlined && *k == "outline_style") || (filled && *k == "style") {
+                        *v = "solid".into();
+                    }
+                }
+            }
+        }
+        return;
+    }
+    // A marker of several marks turns its rotating marks by a field, as Import QGIS Style reads it;
+    // the rest isn't read back from such a symbol.
+    if let Some(t) = turn.filter(|_| set.is_empty()) {
+        for l in layers.iter_mut().filter(|l| l.turns) {
+            if l.props.iter().any(|(k, v)| *k == "angle" && v.parse::<f64>().is_ok_and(|a| a != 0.0)) {
+                said.approximated(
+                    "turned marks of an angle of their own, where QGIS turns by the field alone rather than adding the mark's own angle",
+                );
+            }
+            l.by.push(("angle", t.clone()));
+        }
+    }
+    if !set.is_empty() {
+        dropped_stacked(layer, g, said);
+    }
+}
+
+/// Says that data-defined settings on a stacked symbol aren't held yet.
+fn dropped_stacked(layer: &Layer, g: GeometryType, said: &mut Said) {
+    let of = match g {
+        GeometryType::Point => "a marker of several marks",
+        GeometryType::Polyline => "a line of several strokes",
+        _ => "a polygon of several fills",
+    };
+    let turned = if layer.marker_rotation.is_some() && g == GeometryType::Point { " (and its angles from a field)" } else { "" };
+    said.dropped(format!(
+        "its sizes, colours and angles from fields or expressions on {of}{turned}, which a QGIS style written by RustGIS doesn't hold yet"
+    ));
+}
+
+/// `items` as a list in a sentence: "a", "a and b", "a, b and c".
+fn joined(items: &[&str]) -> String {
+    match items {
+        [first @ .., last] if !first.is_empty() => format!("{} and {last}", first.join(", ")),
+        _ => items.concat(),
+    }
+}
+
+/// Says `e`, an expression written as RustGIS has it, may read otherwise in QGIS when it isn't a
+/// clause both read alike.
+fn say_expression(e: &str, said: &mut Said) {
+    if super::to_sql(e).as_deref() != Some(e.trim()) {
+        said.approximated(format!(
+            "its sizes, colours or angles by the expression `{}`, written as RustGIS has it, which QGIS may read otherwise",
+            super::quoted_expression(e)
+        ));
+    }
+    say_control(e, said);
 }
 
 fn symbol_xml(kind: &str, layers: &[SymbolLayer], indent: usize) -> String {
@@ -438,6 +620,10 @@ fn symbol_xml(kind: &str, layers: &[SymbolLayer], indent: usize) -> String {
             let _ = writeln!(out, "{pad}      <Option name=\"{k}\" type=\"QString\" value=\"{}\"/>", esc(v));
         }
         let _ = writeln!(out, "{pad}    </Option>");
+        if !l.by.is_empty() {
+            let by: Vec<(&str, &str)> = l.by.iter().map(|(k, e)| (*k, e.as_str())).collect();
+            outer::properties(&mut out, &format!("{pad}    "), "data_defined_properties", &by);
+        }
         if let Some(inner) = &l.inner {
             out.push_str(&inner.replacen("name=\"\"", "name=\"@0@0\"", 1));
         }
@@ -499,6 +685,7 @@ fn marker_layers(levels: bool, s: &Symbol, marks: &[LineStroke], said: &mut Said
             }
         }
         l.pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
+        l.turns = m.rotate;
         out.push(l);
     }
     if out.is_empty() {
@@ -558,7 +745,7 @@ fn marker_layer(s: &Symbol, said: &mut Said) -> SymbolLayer {
             "SimpleMarker"
         }
     };
-    SymbolLayer { class, pass: 0, props, inner: None }
+    SymbolLayer { class, pass: 0, props, inner: None, by: Vec::new(), turns: true }
 }
 
 /// A line's strokes, bottom first: its stacked strokes, or its symbol's line.
@@ -567,16 +754,150 @@ fn line_layers(levels: bool, s: &Symbol, strokes: &[LineStroke], said: &mut Said
     let strokes = if strokes.is_empty() { &own[..] } else { strokes };
     let mut out = Vec::new();
     for (i, st) in strokes.iter().enumerate() {
-        if st.markers.is_some() || st.arrow.is_some() {
-            said.dropped(
-                "its lines of markers and arrow lines, which a QGIS style written by RustGIS doesn't hold yet (left out of the line)",
-            );
+        let pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
+        if st.markers.is_none() && st.arrow.is_none() {
+            out.push(SymbolLayer { class: "SimpleLine", pass, props: simple_line(st, s), inner: None, by: Vec::new(), turns: true });
             continue;
         }
-        let pass = if levels { st.level.unwrap_or_else(|| u8::try_from(i).unwrap_or(u8::MAX)) } else { 0 };
-        out.push(SymbolLayer { class: "SimpleLine", pass, props: simple_line(st, s), inner: None });
+        // A stroke of an arrow and markers draws both, the arrow under them: two layers at its
+        // level, read back as two strokes.
+        if let Some(a) = st.arrow {
+            out.push(arrow_line(st, a, s, pass));
+        }
+        if let Some(m) = st.markers {
+            out.push(marks_along(st, m, s, pass, said));
+        }
     }
     out
+}
+
+/// QGIS's names for where marks go along a line, as Import QGIS Style reads them.
+fn placements(at: Placements) -> String {
+    let names = [
+        (Placements::INTERVAL, "Interval"),
+        (Placements::VERTICES, "Vertex"),
+        (Placements::INNER_VERTICES, "InnerVertices"),
+        (Placements::FIRST, "FirstVertex"),
+        (Placements::LAST, "LastVertex"),
+        (Placements::MIDDLE, "CentralPoint"),
+        (Placements::SEGMENT_MIDDLES, "SegmentCenter"),
+    ];
+    names.iter().filter(|(p, _)| at.has(*p)).map(|(_, n)| *n).collect::<Vec<_>>().join("|")
+}
+
+/// A stroke's markers or hash marks along the line (`m`), in its colour and width (else the
+/// symbol `s`'s line's): a marker line, or a hashed line, with one layer of the mark inside it.
+fn marks_along(st: &LineStroke, m: LineMarkers, s: &Symbol, pass: u8, said: &mut Said) -> SymbolLayer {
+    let (c, w) = st.resolve(s);
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let mut props = vec![
+        ("placements", placements(m.at)),
+        ("interval", mm(m.interval)),
+        ("interval_unit", "MM".into()),
+        ("offset_along_line", mm(m.offset_along)),
+        ("offset_along_line_unit", "MM".into()),
+        ("offset", mm(st.offset)),
+        ("offset_unit", "MM".into()),
+        ("rotate", if m.rotate { "1" } else { "0" }.into()),
+        ("average_angle_length", mm(m.average_angle)),
+        ("average_angle_unit", "MM".into()),
+        ("place_on_every_part", "true".into()),
+    ];
+    match m.mark {
+        LineMark::Hash => {
+            props.push(("hash_length", mm(m.size)));
+            props.push(("hash_length_unit", "MM".into()));
+            props.push(("hash_angle", num(f64::from(m.angle))));
+            // (A hash mark is drawn with square-cut ends.)
+            let line = LineStroke { color: Some(c), width: Some(w), cap: LineCap::Butt, ..LineStroke::default() };
+            let mut line = simple_line(&line, s);
+            // RustGIS draws no hash mark of no width (QGIS would draw a hairline).
+            if w <= 0.0 {
+                for (name, value) in &mut line {
+                    if *name == "line_style" {
+                        *value = "no".into();
+                    }
+                }
+            }
+            let inner = SymbolLayer { class: "SimpleLine", pass: 0, props: line, inner: None, by: Vec::new(), turns: true };
+            SymbolLayer { class: "HashLine", pass, props, inner: Some(symbol_xml("line", &[inner], 8)), by: Vec::new(), turns: true }
+        }
+        LineMark::Marker(shape) => {
+            let outline = m.outline.filter(|o| o.a() > 0 && w > 0.0);
+            // RustGIS draws a marker along a line no smaller than a point (one of no size too).
+            let size = if m.size.is_finite() { m.size.max(0.0) } else { 0.0 };
+            if size < MIN_MARKER_SIZE && (c.a() > 0 || outline.is_some()) {
+                said.approximated(SMALLEST);
+            }
+            let mark = Symbol {
+                fill: c,
+                stroke: outline.unwrap_or(Rgba::TRANSPARENT),
+                stroke_width: if outline.is_some() { w } else { 0.0 },
+                size: size.max(MIN_MARKER_SIZE),
+                marker: shape,
+            };
+            let mut inner = marker_layer(&mark, said);
+            for (name, value) in &mut inner.props {
+                if *name == "angle" {
+                    *value = num(f64::from(m.angle));
+                }
+            }
+            SymbolLayer { class: "MarkerLine", pass, props, inner: Some(symbol_xml("marker", &[inner], 8)), by: Vec::new(), turns: true }
+        }
+    }
+}
+
+/// A stroke's arrow (`a`), filled in the stroke's colour (else the symbol `s`'s line's) and
+/// outlined as wide as the stroke: an arrow line with its fill symbol inside it.
+fn arrow_line(st: &LineStroke, a: LineArrow, s: &Symbol, pass: u8) -> SymbolLayer {
+    let (c, w) = st.resolve(s);
+    let w = if w.is_finite() { w.max(0.0) } else { 0.0 };
+    let length = |v: f32| mm(v.max(0.0));
+    let props = vec![
+        ("arrow_start_width", length(a.start_width)),
+        ("arrow_start_width_unit", "MM".into()),
+        ("arrow_width", length(a.end_width)),
+        ("arrow_width_unit", "MM".into()),
+        ("head_length", length(a.head_length)),
+        ("head_length_unit", "MM".into()),
+        ("head_thickness", length(a.head_thickness)),
+        ("head_thickness_unit", "MM".into()),
+        (
+            "head_type",
+            match a.heads {
+                ArrowHeads::End => "0",
+                ArrowHeads::Start => "1",
+                ArrowHeads::Both => "2",
+            }
+            .into(),
+        ),
+        (
+            "arrow_type",
+            match a.half {
+                ArrowHalf::Whole => "0",
+                ArrowHalf::Left => "1",
+                ArrowHalf::Right => "2",
+            }
+            .into(),
+        ),
+        ("is_curved", if a.curved { "1" } else { "0" }.into()),
+        ("is_repeated", if a.per_segment { "1" } else { "0" }.into()),
+        ("offset", mm(st.offset)),
+        ("offset_unit", "MM".into()),
+    ];
+    // RustGIS draws no outline of no width (QGIS would draw a hairline).
+    let outline = a.outline.filter(|o| o.a() > 0 && w > 0.0);
+    let fill = vec![
+        ("color", color(c)),
+        ("style", if c.a() == 0 { "no" } else { "solid" }.into()),
+        ("outline_color", color(outline.unwrap_or(Rgba::TRANSPARENT))),
+        ("outline_style", if outline.is_some() { "solid" } else { "no" }.into()),
+        ("outline_width", mm(if outline.is_some() { w } else { 0.0 })),
+        ("outline_width_unit", "MM".into()),
+        ("joinstyle", "miter".into()),
+    ];
+    let inner = SymbolLayer { class: "SimpleFill", pass: 0, props: fill, inner: None, by: Vec::new(), turns: true };
+    SymbolLayer { class: "ArrowLine", pass, props, inner: Some(symbol_xml("fill", &[inner], 8)), by: Vec::new(), turns: true }
 }
 
 /// A simple line's settings for the stroke `st` of a symbol `s` (whose colour and width it takes
@@ -637,7 +958,7 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
         let mut props = vec![("color", color(s.fill)), ("style", if s.fill.a() == 0 { "no" } else { "solid" }.into())];
         outline(&mut props);
         let pass = if levels { layer.fill_outline_level.unwrap_or(0) } else { 0 };
-        return vec![SymbolLayer { class: "SimpleFill", pass, props, inner: None }];
+        return vec![SymbolLayer { class: "SimpleFill", pass, props, inner: None, by: Vec::new(), turns: true }];
     }
     let mut out = Vec::new();
     let mut top = 0;
@@ -654,6 +975,8 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
                     pass: 0,
                     props: simple_line(&LineStroke { color: Some(c), width: Some(width), cap: LineCap::Butt, ..LineStroke::default() }, s),
                     inner: None,
+                    by: Vec::new(),
+                    turns: true,
                 };
                 let props = vec![
                     ("angle", num(f64::from(angle))),
@@ -688,19 +1011,84 @@ fn fill_layers(layer: &Layer, s: &Symbol, fills: &[FillLayer], said: &mut Said) 
                 ];
                 ("PointPatternFill", props, Some(symbol_xml("marker", &[marker_layer(&dot, said)], 8)))
             }
-            FillPattern::Gradient { .. } | FillPattern::Shapeburst { .. } => {
-                said.approximated("its gradient and shapeburst fills, written as their first colour (a QGIS style written by RustGIS doesn't hold them yet)");
-                ("SimpleFill", plain(c), None)
+            FillPattern::Gradient { shape, color2, stops, discrete, from, to, spread, angle, in_view } => {
+                let mut props = ramp(c, color2, &stops, discrete);
+                let point = |props: &mut Vec<(&'static str, String)>, k: &'static str, centroid: &'static str, p: GradientPoint| match p {
+                    GradientPoint::At([x, y]) => {
+                        props.push((k, format!("{},{}", num(f64::from(x)), num(f64::from(y)))));
+                        props.push((centroid, "0".into()));
+                    }
+                    GradientPoint::Centroid(_) => {
+                        props.push((k, "0.5,0.5".into()));
+                        props.push((centroid, "1".into()));
+                    }
+                };
+                props.push((
+                    "type",
+                    match shape {
+                        GradientShape::Linear => "0",
+                        GradientShape::Radial => "1",
+                        GradientShape::Conical => "2",
+                    }
+                    .into(),
+                ));
+                props.push((
+                    "spread",
+                    match spread {
+                        Spread::Pad => "0",
+                        Spread::Reflect => "1",
+                        Spread::Repeat => "2",
+                    }
+                    .into(),
+                ));
+                point(&mut props, "reference_point1", "reference_point1_iscentroid", from);
+                point(&mut props, "reference_point2", "reference_point2_iscentroid", to);
+                props.push(("angle", num(f64::from(angle))));
+                props.push(("coordinate_mode", if in_view { "1" } else { "0" }.into()));
+                props.push(("offset", "0,0".into()));
+                ("GradientFill", props, None)
+            }
+            FillPattern::Shapeburst { color2, stops, discrete, distance, blur, ignore_rings } => {
+                let mut props = ramp(c, color2, &stops, discrete);
+                props.push(("use_whole_shape", if distance.is_none() { "1" } else { "0" }.into()));
+                // (Over the whole shape, QGIS's default depth: 5 mm.)
+                props.push(("max_distance", distance.map_or_else(|| "5".into(), mm)));
+                props.push(("distance_unit", "MM".into()));
+                props.push(("blur_radius", blur.to_string()));
+                props.push(("ignore_rings", if ignore_rings { "1" } else { "0" }.into()));
+                props.push(("offset", "0,0".into()));
+                ("ShapeburstFill", props, None)
             }
         };
-        out.push(SymbolLayer { class, pass, props, inner });
+        out.push(SymbolLayer { class, pass, props, inner, by: Vec::new(), turns: true });
     }
     // The outline over the fills: at its own level where the layer gives one, else with the top fill.
     let mut props = vec![("color", color(Rgba::TRANSPARENT)), ("style", "no".to_string())];
     outline(&mut props);
     let pass = if levels { layer.fill_outline_level.unwrap_or(top) } else { 0 };
-    out.push(SymbolLayer { class: "SimpleFill", pass, props, inner: None });
+    out.push(SymbolLayer { class: "SimpleFill", pass, props, inner: None, by: Vec::new(), turns: true });
     out
+}
+
+/// A gradient's or shapeburst's colours, `first` to `last`: two colours, or (with stops between, or
+/// each colour held to the next) a gradient colour ramp, whose settings QGIS keeps among the fill's.
+fn ramp(first: Rgba, last: Rgba, stops: &Stops, discrete: bool) -> Vec<(&'static str, String)> {
+    let mut props = vec![("color", color(first)), ("gradient_color2", color(last))];
+    if stops.is_empty() && !discrete {
+        props.push(("color_type", "0".into()));
+        return props;
+    }
+    let stops = stops.as_slice().iter().map(|st| format!("{};{}", num(f64::from(st.at)), color(st.color))).collect::<Vec<_>>().join(":");
+    props.extend([
+        ("color_type", "1".to_string()),
+        ("rampType", "gradient".to_string()),
+        ("color1", color(first)),
+        ("color2", color(last)),
+        ("discrete", if discrete { "1" } else { "0" }.to_string()),
+        ("spec", "rgb".to_string()),
+        ("stops", stops),
+    ]);
+    props
 }
 
 /// QGIS's number for a blending mode, as its style files hold it (and Import QGIS Style reads it).
@@ -732,7 +1120,7 @@ fn color(c: Rgba) -> String {
 
 /// A length in RustGIS points (1/96 inch) as millimetres.
 fn mm(points: f32) -> String {
-    num(f64::from(points) * 25.4 / 96.0)
+    num(f64::from(points) * MM_PER_POINT)
 }
 
 /// A number as Rust writes it shortest, so it reads back as the same `f64`.

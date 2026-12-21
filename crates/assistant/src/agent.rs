@@ -116,6 +116,10 @@ pub struct Asking {
 struct PendingRead {
     call: ToolCall,
     ahead: Option<rustgis_engine::cmd::reads::ReadAhead>,
+    /// Or the GeoLibre run the call left to the web app's runner (#3890), until the app takes it,
+    /// and its id, which only that run's answer lands for.
+    run: Option<rustgis_engine::cmd::plugins::geolibre_runs::LeftRun>,
+    run_id: Option<u64>,
     completion: tools::CommandCompletion,
     opened: u64,
     map: u64,
@@ -124,6 +128,8 @@ struct PendingRead {
 pub struct Agent {
     pub config: Config,
     turns: Vec<Turn>,
+    /// Signed Converse history belongs to one endpoint and model.
+    signed_for: Option<(String, String, String)>,
     pub transcript: Vec<Entry>,
     turn_start: usize,
     turn_touched_files: bool,
@@ -157,7 +163,7 @@ pub struct Agent {
     /// ([`provider::refuses_images`]): their requests carry the images' captions instead, and
     /// `view_map` says the model doesn't read them.
     no_images: Vec<(String, String, String)>,
-    /// The Chat Completions provider, address and model the request waiting was sent to: a refusal
+    /// The Chat Completions or Converse destination the request waiting was sent to: a refusal
     /// is theirs even if the settings changed since.
     sent_to: Option<(String, String, String)>,
     /// The provider, address and model the request waiting carried images to: a refusal of them
@@ -244,6 +250,7 @@ impl Agent {
         Agent {
             config,
             turns: Vec::new(),
+            signed_for: None,
             transcript: Vec::new(),
             turn_start: 0,
             turn_touched_files: false,
@@ -754,26 +761,45 @@ impl Agent {
             self.state = State::Idle;
             return Step::Done;
         }
-        // Old pictures, or all of them for a model that doesn't read them, go as their captions.
+        // Do not rewrite a signed prefix or pass its private blocks to a different model.
+        let signed = crate::bedrock::signed_prefix(&self.turns);
+        if signed > 0 && self.signed_for.as_ref() != Some(&identity(&self.config)) {
+            self.transcript.push(Entry::Error(
+                "Compact the conversation or start a new one before switching models with signed Bedrock history.".into(),
+            ));
+            self.state = State::Idle;
+            return Step::Done;
+        }
         let refused = self.refused_images();
-        compact::keep_images(&mut self.turns, if refused { 0 } else { compact::KEPT_IMAGES });
-        compact::keep_pictures(&mut self.turns, if refused { 0 } else { compact::KEPT_PICTURES });
+        let recent = &mut self.turns[signed..];
+        compact::keep_images(recent, if refused { 0 } else { compact::KEPT_IMAGES });
+        compact::keep_pictures(recent, if refused { 0 } else { compact::KEPT_PICTURES });
         // Past the budget: trim the finished part of the conversation, then summarise it.
         if compact::size(&self.turns) > compact::BUDGET {
             let upto = compact::boundary(&self.turns);
-            compact::trim(&mut self.turns, upto);
+            if signed == 0 {
+                compact::trim(&mut self.turns, upto);
+            }
             if compact::size(&self.turns) > compact::BUDGET {
-                if upto > 0 {
+                if upto > 0 && upto >= signed {
                     return self.summarise(upto, true);
                 }
                 // Nothing finished to summarise (one long run): cut its long results instead.
-                compact::trim_results(&mut self.turns);
+                compact::trim_results(&mut self.turns[signed..]);
             }
         }
         self.state = State::Waiting;
         self.preview = Some(provider::StreamPreview::new(self.config.api()));
-        self.sent_to = (self.config.api() == provider::Api::OpenAi).then(|| identity(&self.config));
-        self.sent_images_to = compact::has_images(&self.turns).then(|| identity(&self.config));
+        let destination = identity(&self.config);
+        let captions = !crate::bedrock::rich_results(&self.config) && compact::has_tool_images(&self.turns);
+        if captions && self.sent_to.as_ref() != Some(&destination) {
+            self.transcript.push(Entry::Note(Note::new(
+                "This Bedrock model receives captions for earlier map pictures. You can still attach user pictures on compatible models.",
+            )));
+        }
+        let sent_images = if captions { compact::has_pictures(&self.turns) } else { compact::has_images(&self.turns) };
+        self.sent_images_to = sent_images.then(|| destination.clone());
+        self.sent_to = Some(destination);
         let off = self.refused_reasoning().then(|| Config { reasoning: Some(false), ..self.config.clone() });
         Step::Send(provider::chat_request(off.as_ref().unwrap_or(&self.config), &self.system, &self.turns, &self.tool_defs()))
     }
@@ -781,7 +807,7 @@ impl Agent {
     /// Whether the selected provider, address and model refused reasoning alongside tools
     /// ([`Agent::no_reasoning`]).
     fn refused_reasoning(&self) -> bool {
-        self.config.api() == provider::Api::OpenAi && self.no_reasoning.contains(&identity(&self.config))
+        matches!(self.config.api(), provider::Api::OpenAi | provider::Api::Mantle) && self.no_reasoning.contains(&identity(&self.config))
     }
 
     /// Whether the selected provider, address and model refused images ([`Agent::no_images`]).
@@ -833,6 +859,9 @@ impl Agent {
                 let markdown = skills::load(&self.skills, name)?;
                 Ok((tools::bounded_json(&serde_json::json!({"name":name,"markdown":markdown}), tokens), Vec::new()))
             }
+            "view_map" if !crate::bedrock::rich_results(&self.config) => {
+                Err("This Bedrock model cannot take map images in tool results. Use a Nova or Claude 3/4 model for view_map.".into())
+            }
             "view_map" if self.refused_images() => {
                 Err("this model doesn't read images: check the map with list_layers and read_features instead".into())
             }
@@ -867,6 +896,7 @@ impl Agent {
     /// [`Agent::summarise`] without the note (a retry already said it).
     fn summarise_quietly(&mut self, upto: usize, resume: bool) -> Step {
         self.state = State::Compacting { upto, resume };
+        self.sent_to = Some(identity(&self.config));
         self.preview = None;
         // A summary is asked for in text only.
         self.sent_images_to = None;
@@ -982,6 +1012,15 @@ impl Agent {
             return self.after_child(step, s);
         }
         self.preview = None;
+        if let Some(to) = &self.sent_to
+            && (crate::bedrock::selected(&to.0) || crate::bedrock::selected(&self.config.provider))
+            && to != &identity(&self.config)
+        {
+            self.usage.partial = true;
+            self.transcript.push(Entry::Error("The Bedrock destination changed while waiting. No calls from this reply ran.".into()));
+            self.state = State::Idle;
+            return Step::Done;
+        }
         let parsed = resp.as_ref().map_err(Clone::clone).and_then(|r| provider::parse_reply(self.config.api(), r));
         // A request that failed may still have been charged for, without saying how much.
         if parsed.is_err() {
@@ -1005,7 +1044,7 @@ impl Agent {
             self.usage.add(reply.usage.unwrap_or(provider::Usage { partial: true, ..Default::default() }));
         }
         let images_refused = matches!(&parsed, Err(e) if self.sent_images_to.as_ref().is_some_and(|to| !self.no_images.contains(to))
-            && provider::refuses_images(e));
+            && crate::bedrock::signed_prefix(&self.turns) == 0 && provider::refuses_images(e));
         if self.retries < MAX_RETRIES
             && !images_refused
             && let Some(after) = provider::retry_delay_for(&resp, &parsed, self.retries)
@@ -1036,17 +1075,25 @@ impl Agent {
         let reply = match parsed {
             Ok(r) => r,
             // Too long for the model: compact the finished part of the conversation and go on, once.
-            Err(e) if compact::overflowed(&e) && !self.overflow_compacted => {
-                self.overflow_compacted = true;
+            Err(mut e) if compact::overflowed(&e) => {
                 let upto = compact::boundary(&self.turns);
-                // The run under way's results may be what's too long: cut them too.
-                let trimmed = compact::trim_results(&mut self.turns);
-                if upto > 0 {
-                    compact::trim(&mut self.turns, upto);
-                    return self.summarise(upto, true);
+                let signed = crate::bedrock::signed_prefix(&self.turns);
+                if !self.overflow_compacted {
+                    self.overflow_compacted = true;
+                    let trimmed = compact::trim_results(&mut self.turns[signed..]);
+                    if upto > 0 && upto >= signed {
+                        if signed == 0 {
+                            compact::trim(&mut self.turns, upto);
+                        }
+                        return self.summarise(upto, true);
+                    }
+                    if trimmed {
+                        return self.send();
+                    }
                 }
-                if trimmed {
-                    return self.send();
+                if signed > upto {
+                    e.detail
+                        .push_str(" Signed Bedrock history cannot be shortened during this run. Use Compact or start a new conversation.");
                 }
                 self.transcript.push(Entry::Error(e));
                 self.state = State::Idle;
@@ -1054,7 +1101,8 @@ impl Agent {
             }
             // The model takes tools only without reasoning: ask again so, once, and keep it so.
             Err(e)
-                if self.sent_to.as_ref().is_some_and(|to| !self.no_reasoning.contains(to))
+                if matches!(self.config.api(), provider::Api::OpenAi | provider::Api::Mantle)
+                    && self.sent_to.as_ref().is_some_and(|to| !self.no_reasoning.contains(to))
                     && provider::refuses_reasoning_with_tools(&e) =>
             {
                 self.no_reasoning.extend(self.sent_to.take());
@@ -1064,7 +1112,7 @@ impl Agent {
             Err(_) if images_refused => {
                 self.no_images.extend(self.sent_images_to.take());
                 // Each kind of picture the request carried is said: the map's, the user's.
-                if compact::has_tool_images(&self.turns) {
+                if crate::bedrock::rich_results(&self.config) && compact::has_tool_images(&self.turns) {
                     self.transcript.push(Entry::Note(Note::new(
                         "The model doesn't read images: the map's pictures go to it as their captions, and view_map is off for it.",
                     )));
@@ -1080,6 +1128,20 @@ impl Agent {
                 return Step::Done;
             }
         };
+        // Validate the whole batch before the first call can reach the approval queue.
+        if crate::bedrock::selected(&self.config.provider) && !reply.calls.is_empty() {
+            let defs = self.tool_defs();
+            for call in &reply.calls {
+                if let Some(def) = defs.iter().find(|t| t.name == call.name)
+                    && let Some(required) = def.schema["required"].as_array()
+                    && required.iter().filter_map(serde_json::Value::as_str).any(|key| call.args[key].is_null())
+                {
+                    self.transcript.push(Entry::Error("Bedrock omitted a required tool argument. No calls ran.".into()));
+                    self.state = State::Idle;
+                    return Step::Done;
+                }
+            }
+        }
         if !reply.text.trim().is_empty() {
             self.transcript.push(Entry::Assistant(reply.text.trim().to_string()));
         }
@@ -1093,6 +1155,9 @@ impl Agent {
             self.transcript.push(Entry::Error(error));
         }
         let calls = reply.calls.clone();
+        if self.config.api() == provider::Api::Converse && reply.native.is_array() {
+            self.signed_for = Some(identity(&self.config));
+        }
         self.turns.push(Turn::Assistant { text: reply.text, calls: reply.calls, native: Some((self.config.api(), reply.native)) });
         if calls.is_empty() {
             self.state = State::Idle;
@@ -1205,20 +1270,81 @@ impl Agent {
                 let step = child.finish_read(child.generation(), read, s);
                 return a.after_child(step, s);
             }
-            let Some(PendingRead { call, mut completion, .. }) = a.pending_read.take() else {
-                return Step::Done;
-            };
-            completion.resume(s);
-            let answer = read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read));
-            a.turn_has_late_edit |= answer.as_ref().is_ok_and(|result| tools::pending_call_edit(s, &call, result));
-            let answer = completion.finish_with_budget(s, answer, a.config.tool_output_token_limit);
-            let (content, error) = match answer {
-                Ok(text) => (text, false),
-                Err(text) => (tools::bounded_json(&serde_json::json!({"error": text}), a.config.tool_output_token_limit), true),
-            };
-            a.record(call, content.clone(), content, error, Vec::new());
-            a.drain(s)
+            a.land_pending(s, |s| read.and_then(|read| rustgis_engine::cmd::reads::read_land(s, read)))
         })
+    }
+
+    /// Takes the current call's GeoLibre run once, a delegated child's included, for the app to
+    /// start on the web app's runner (#3890).
+    pub fn take_geolibre_run(&mut self) -> Option<rustgis_engine::cmd::plugins::geolibre_runs::LeftRun> {
+        if let Some(child) = &mut self.child {
+            return child.take_geolibre_run();
+        }
+        self.pending_read.as_mut()?.run.take()
+    }
+
+    /// Whether this run's call (a delegated child's included) waits for GeoLibre run `id`.
+    pub fn waits_for_geolibre_run(&self, id: u64) -> bool {
+        match &self.child {
+            Some(child) => child.waits_for_geolibre_run(id),
+            None => self.pending_read.as_ref().is_some_and(|pending| pending.run_id == Some(id)),
+        }
+    }
+
+    /// Whether this run's call (a delegated child's included) waits for GeoLibre run `id` on
+    /// `s`'s current project and active map.
+    pub fn waits_for_geolibre_run_in(&self, id: u64, s: &Session) -> bool {
+        self.waits_for_geolibre_run(id) && self.read_owner().is_some_and(|(opened, map)| opened == s.opened && map == s.map().instance_id())
+    }
+
+    /// Completes this run's call waiting for GeoLibre run `running` with the runner's answer, or
+    /// with the cancelled error at its Cancel (`None`), then resumes its batch, as
+    /// [`Agent::finish_read`] does. A run nothing waits for any more is dropped, nothing applied.
+    pub fn finish_geolibre_run(
+        &mut self,
+        generation: u64,
+        running: &rustgis_engine::cmd::plugins::geolibre_runs::Running,
+        out: Option<rustgis_engine::cmd::gp::ExternalOutput>,
+        s: &mut Session,
+    ) -> Step {
+        self.guard(|a| {
+            // Another call's run, or one a stopped or cleared conversation left: nothing waits for it.
+            if generation != a.generation || !a.waits_for_geolibre_run(running.id) {
+                s.drop_geolibre_call(running);
+                return Step::Done;
+            }
+            if a.read_owner().is_some_and(|(opened, map)| opened != s.opened || map != s.map().instance_id()) {
+                s.drop_geolibre_call(running);
+                a.interrupt_read_batch();
+                return Step::Done;
+            }
+            if let Some(child) = &mut a.child {
+                let step = child.finish_geolibre_run(child.generation(), running, out, s);
+                return a.after_child(step, s);
+            }
+            a.land_pending(s, |s| match out {
+                Some(out) => s.geolibre_call_landed(running, out),
+                None => Err(s.geolibre_call_cancelled(running)),
+            })
+        })
+    }
+
+    /// Records what `answer` gives as the result of the call waiting off the window, then resumes
+    /// its batch.
+    fn land_pending(&mut self, s: &mut Session, answer: impl FnOnce(&mut Session) -> rustgis_engine::CmdResult) -> Step {
+        let Some(PendingRead { call, mut completion, .. }) = self.pending_read.take() else {
+            return Step::Done;
+        };
+        completion.resume(s);
+        let answer = answer(s);
+        self.turn_has_late_edit |= answer.as_ref().is_ok_and(|result| tools::pending_call_edit(s, &call, result));
+        let answer = completion.finish_with_budget(s, answer, self.config.tool_output_token_limit);
+        let (content, error) = match answer {
+            Ok(text) => (text, false),
+            Err(text) => (tools::bounded_json(&serde_json::json!({"error": text}), self.config.tool_output_token_limit), true),
+        };
+        self.record(call, content.clone(), content, error, Vec::new());
+        self.drain(s)
     }
 
     fn read_owner(&self) -> Option<(u64, u64)> {
@@ -1283,17 +1409,24 @@ impl Agent {
         // An ArcGIS package is unpacked and its datasets listed on a read thread (#4650); other
         // files are listed as the command runs.
         let package_read = command == Some("info.fileLayers") && rustgis_engine::cmd::layer::lists_package_ahead(params);
-        if allow && call.name == "run_command" && (raster_read || background_read || area_read || package_read) {
+        // A GeoLibre tool's `gp.run` in the web app is left to the browser's runner, which answers
+        // on a later turn: the call waits for it as for a read (#3890).
+        let geolibre = command.is_some_and(|c| rustgis_engine::cmd::plugins::geolibre_runs::runs_in_app(s, c, params));
+        if allow && (geolibre || (call.name == "run_command" && (raster_read || background_read || area_read || package_read))) {
             self.turn_touched_files = self.turn_touched_files || tools::may_touch_files(s, &call);
             let mut completion = tools::CommandCompletion::capture(s);
-            let ahead = tools::policy_call(&call)
-                .and_then(|c| c.ok_or_else(|| "missing point read call".to_string()))
-                .and_then(|engine| s.start_scoped_archive_read(self.scope(), &engine, permit));
-            match ahead {
-                Ok(ahead) => {
+            let engine = tools::policy_call(&call).and_then(|c| c.ok_or_else(|| "missing point read call".to_string()));
+            let started = if geolibre {
+                engine.and_then(|engine| s.start_scoped_geolibre_run(self.scope(), &engine, permit)).map(|run| (None, Some(run)))
+            } else {
+                engine.and_then(|engine| s.start_scoped_archive_read(self.scope(), &engine, permit)).map(|ahead| (Some(ahead), None))
+            };
+            match started {
+                Ok((ahead, run)) => {
                     completion.prepared(s);
+                    let run_id = run.as_ref().map(|left| left.run.id);
                     self.pending_read =
-                        Some(PendingRead { call, ahead: Some(ahead), completion, opened: s.opened, map: s.map().instance_id() });
+                        Some(PendingRead { call, ahead, run, run_id, completion, opened: s.opened, map: s.map().instance_id() });
                 }
                 Err(error) => {
                     let error = completion.finish_with_budget(s, Err(error), tokens).unwrap_or_else(|error| error);
