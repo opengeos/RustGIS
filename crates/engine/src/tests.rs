@@ -455,8 +455,14 @@ fn an_isolated_run_says_how_its_instance_ended() {
     let failed = "running 1 test\ntest tests::x ... FAILED\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 9 filtered out; finished in 1.00s\n";
     let (ok, code_101, sigkill) = (ExitStatus::from_raw(0), ExitStatus::from_raw(101 << 8), ExitStatus::from_raw(9));
     assert_eq!(isolated_run_failure(ok, passed), None);
-    assert_eq!(isolated_run_failure(sigkill, passed).as_deref(), Some("passed its test, then the instance ended with signal: 9 (SIGKILL)"));
-    assert_eq!(isolated_run_failure(code_101, failed).as_deref(), Some("failed: the instance ended with exit status: 101"));
+    // The status's own wording (the standard library's) is taken as it is; that it is the one passed
+    // in, a signal or a code, is what is checked.
+    let killed = isolated_run_failure(sigkill, passed);
+    assert_eq!(killed, Some(format!("passed its test, then the instance ended with {sigkill}")));
+    assert!(sigkill.signal() == Some(9) && sigkill.code().is_none());
+    let exited = isolated_run_failure(code_101, failed);
+    assert_eq!(exited, Some(format!("failed: the instance ended with {code_101}")));
+    assert_eq!(code_101.code(), Some(101));
     assert_eq!(isolated_run_failure(ok, "running 0 tests\n").as_deref(), Some("ran no test, or not just the one"));
     assert_eq!(isolated_run_failure(ok, &format!("{passed}{passed}")).as_deref(), Some("ran no test, or not just the one"));
 }
