@@ -2484,6 +2484,12 @@ impl Session {
         self.with_deferred_downloads(|s| s.run(id, params))
     }
 
+    /// [`Session::run_leaving_downloads`], its error kept with what is known of it as
+    /// [`Session::run_detailed`] keeps it: for a plugin's command the window runs.
+    pub fn run_detailed_leaving_downloads(&mut self, id: &str, params: &serde_json::Value) -> RunResult {
+        self.with_deferred_downloads(|s| s.run_detailed(id, params))
+    }
+
     /// Restores the caller's download mode after a UI plugin invocation, including a failed one.
     pub(crate) fn with_deferred_downloads<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
         let was = std::mem::replace(&mut self.leave_downloads, true);

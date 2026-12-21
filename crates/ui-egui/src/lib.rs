@@ -5724,6 +5724,37 @@ impl RustGisApp {
         result
     }
 
+    /// Keeps a window (`ui.*`) command's own failure with its notice, as a command's is kept, so
+    /// its toast names it, and the layer its parameters name. Only for one with a name to say
+    /// (Command Search lists it), and only when no command it ran has said what failed already.
+    /// What it left isn't said: a window command can write files and run commands of its own.
+    fn keep_window_failure(&mut self, id: &str, params: &Value, error: &str, mark: u64) {
+        let Some(command) = uicmds::ui_command(id).filter(|command| command.label.is_some()) else { return };
+        if self.session.notices_since(mark).iter().any(|notice| notice.error && notice.failed().is_some()) {
+            return;
+        }
+        let map = self.session.map().instance_id();
+        let layer = params
+            .get("layer")
+            .filter(|layer| !layer.is_null())
+            .and_then(|_| self.session.layer_id(params).ok())
+            .and_then(|layer| self.session.map().layer(layer))
+            .map(|layer| layer.instance_id());
+        let on = self.session.started_on(self.session.opened, map, layer);
+        self.session.keep_failure_as(mark, command.id, error, on, None, rustgis_engine::data::cmd_error::Outcome::NotStated);
+    }
+
+    /// Runs `id` for a control that shows no answer (a map tool, the map's menu): a failure is
+    /// said once, as the dispatch said it, with what it left, and one refused before it ran too.
+    pub(crate) fn run_said(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let mark = self.session.notice_mark();
+        let result = self.run(id, params);
+        if let Err(error) = &result {
+            self.command_failed(id, error, mark);
+        }
+        result
+    }
+
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
     fn command_failed(&mut self, id: &str, error: &str, notice_mark: u64) {
         let text = rustgis_engine::Session::redacted(error);
@@ -5862,9 +5893,14 @@ impl RustGisApp {
                 let result = self.run_ui(id, &params);
                 // A relay can create a map directly in the session before the next frame.
                 self.session.new_map_basemap = Some(self.theme_basemap());
+                if let Err(error) = &result {
+                    self.keep_window_failure(id, &params, error, notice_mark);
+                }
                 result
             }
-            AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
+            AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => {
+                self.session.run_detailed_leaving_downloads(id, &params).map_err(String::from)
+            }
             // What the failure left and what it was about go with its notice, for its toast and
             // History entry; the error itself is its text, as from every other path.
             AppDispatch::Direct => self.session.run_detailed(id, &params).map_err(String::from),
@@ -14246,6 +14282,35 @@ mod record_tests {
         assert!(text.contains("404") && !text.contains("hidden-757"), "{text}");
         let (command, heading, _, text) = fail("200 OK", b"{not json");
         assert_eq!((command.as_deref(), heading.as_str()), (Some("layer.addUrl"), "Couldn't add roads.geojson."), "{text}");
+    }
+
+    /// A window command failing on its own is said once, named by its label; a plugin's command
+    /// failing is kept as a command's is, named by its label.
+    #[test]
+    fn window_and_plugin_command_failures_name_what_failed() {
+        use rustgis_engine::data::cmd_error::Outcome;
+        let mut app = RustGisApp::with_sample();
+        let failure = |app: &RustGisApp, mark| {
+            let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).cloned().collect();
+            assert_eq!(errors.len(), 1, "said once: {errors:?}");
+            let failed = errors[0].failed().cloned().unwrap_or_else(|| panic!("{errors:?}"));
+            let command = errors[0].command().unwrap_or("").to_string();
+            (crate::diagnosticlog::failure_heading(&app.session, &command, &failed, &errors[0].text), command, failed)
+        };
+        let mark = app.session.notice_mark();
+        app.run("ui.shortcuts.import", json!({"text": "not a shortcut file", "confirm": true})).unwrap_err();
+        let (heading, command, failed) = failure(&app, mark);
+        assert_eq!((heading.as_str(), command.as_str()), ("Couldn't run Import Keyboard Shortcuts.", "ui.shortcuts.import"));
+        assert_eq!((failed.outcome, failed.subject), (Outcome::NotStated, None));
+
+        let id = "ui-failing-plugin";
+        let pkg = rustgis_engine::plugins::Package::from_zip(&rustgis_engine::plugins::testing::package(id, &[])).unwrap();
+        rustgis_engine::plugins::load(pkg, "test").unwrap();
+        let mark = app.session.notice_mark();
+        app.run(&rustgis_engine::plugins::command_id(id, "e"), serde_json::Value::Null).unwrap_err();
+        let (heading, _, _) = failure(&app, mark);
+        rustgis_engine::plugins::unload(id);
+        assert_eq!(heading, "Couldn't run Error.");
     }
 
     /// A `ui.addUrl` the app runs that fails is said once, by running it: after a probe found a

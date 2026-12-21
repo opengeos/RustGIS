@@ -208,10 +208,14 @@ impl Session {
             let file = given.or_else(|| params.get("path").and_then(Value::as_str).and_then(Failed::file_of)).or_else(|| {
                 params.get("fileName").and_then(Value::as_str).and_then(crate::cmd::raster::bytes_file_name).map(str::to_string)
             });
-            let tool = attempt.tool.or_else(|| {
-                let name = (id == "gp.run").then(|| params.get("tool").and_then(Value::as_str)).flatten()?;
-                crate::cmd::gp::resolve_tool(name).map(|spec| spec.name.to_string())
-            });
+            let tool = attempt
+                .tool
+                .or_else(|| {
+                    let name = (id == "gp.run").then(|| params.get("tool").and_then(Value::as_str)).flatten()?;
+                    crate::cmd::gp::resolve_tool(name).map(|spec| spec.name.to_string())
+                })
+                // A plugin's command, whose notices name only "Plugin", by its own label.
+                .or_else(|| rustgis_plugins::command(id).map(|command| command.decl.label));
             self.keep_failed(mark, error, tool, file, command);
         }
         result

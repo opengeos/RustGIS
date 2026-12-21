@@ -1380,12 +1380,16 @@ pub(crate) fn outcome_line(outcome: Outcome) -> Option<&'static str> {
 }
 
 /// What failed, by name, in logical order: the tool a run ran ("Buffer", not "Run Tool"), else
-/// the command.
+/// the command by its label (a window command's without the ellipsis that says it opens
+/// something). A plugin's command is named as a tool is, by the label its plugin gives it.
 pub(crate) fn failed_name<'a>(session: &'a Session, command: &'a str, failed: Option<&'a Failed>) -> &'a str {
-    match failed.and_then(|failed| failed.tool.as_deref()) {
-        Some(tool) => crate::i18n::t_raw(tool),
-        None => session.registry.get(command).map_or(command, |spec| crate::i18n::t_raw(spec.label)),
+    if let Some(tool) = failed.and_then(|failed| failed.tool.as_deref()) {
+        return crate::i18n::t_raw(tool);
     }
+    if let Some(spec) = session.registry.get(command) {
+        return crate::i18n::t_raw(spec.label);
+    }
+    crate::keymap::ui_label(command).map_or(command, |label| crate::i18n::t_raw(label).trim_end_matches('…'))
 }
 
 /// Whether `cause` names `file` as a whole name, not as part of a longer one (`a.csv` is not named
