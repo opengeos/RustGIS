@@ -136,8 +136,9 @@ pub fn member(crs: Crs) -> Value {
 /// Refused with an error starting `crs:`, and nothing given, for a target GeoJSON can't name
 /// (no EPSG code), a geocentric one, one of another body's ellipsoid ([`crate::export_error`]),
 /// and features that can't be placed in it (outside its area, or beyond Web Mercator's latitude,
-/// which would be clamped), with their count and the first one's id. Looks at Cancel
-/// ([`crate::progress::check`]) every 512 features.
+/// which would be clamped), with their count and the first one's id. Both the conversion to
+/// longitude/latitude and the one to the target look at Cancel ([`crate::progress::check`])
+/// every 512 features.
 ///
 /// Args:
 ///     src: the layer's dataset.
@@ -153,7 +154,10 @@ pub fn features_in(src: &Dataset, rows: &[usize], target: Option<Crs>) -> Result
     let mut features = crate::Features::default();
     // Made at the first feature with a geometry, once for the layer.
     let mut conversion = None;
-    for r in rows.iter().filter_map(|&i| src.features.row(i)) {
+    for (k, r) in rows.iter().filter_map(|&i| src.features.row(i)).enumerate() {
+        if k % CANCEL_EVERY == 0 {
+            crate::progress::check().map_err(|_| "crs: cancelled".to_string())?;
+        }
         let n = features.len();
         features.push_row(r.to_feature());
         let Some(g) = r.geometry().filter(|_| !own) else { continue };

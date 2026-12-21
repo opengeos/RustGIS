@@ -3487,10 +3487,10 @@ impl Utm {
 
 impl rustgis_analysis::Inputs for Utm {
     fn dataset(&self, l: &str) -> Option<&rustgis_data::Dataset> {
-        (l == "Wells").then_some(&self.lonlat)
+        l.eq_ignore_ascii_case("Wells").then_some(&self.lonlat)
     }
     fn own_dataset(&self, l: &str) -> Option<Result<&rustgis_data::Dataset, String>> {
-        (l == "Wells").then_some(Ok(&self.own))
+        l.eq_ignore_ascii_case("Wells").then_some(Ok(&self.own))
     }
     fn selection(&self, _: &str) -> &[usize] {
         &self.selection
@@ -3600,8 +3600,44 @@ fn tool_layer_crs_refuses_one_layer_asked_for_in_two_systems() {
     let sent: Value = serde_json::from_str(&request_text(&same, &inputs, &params).unwrap()).unwrap();
     assert_eq!(sent["layers"].as_object().unwrap().len(), 1);
     assert_eq!(sent["layers"]["Wells"]["crs"]["properties"]["name"], "EPSG:32637");
+    // The same layer spelt in another case is the same layer.
+    let e = request_text(&two, &inputs, &json!({"input": "Wells", "other": "wells"})).unwrap_err();
+    assert!(e.contains("'input' and 'other'"), "{e}");
     crate::unload("unit-crs-two");
     crate::unload("unit-crs-same");
+}
+
+/// WGS 84 named for a local engineering drawing gives it as no `crs` does, in its own metres
+/// (#1971), not a refusal; another system is refused with `crs:` (#1934).
+#[test]
+fn tool_layer_crs_wgs84_on_an_engineering_drawing_is_the_default() {
+    struct Drawing(rustgis_data::Dataset);
+    impl rustgis_analysis::Inputs for Drawing {
+        fn dataset(&self, _: &str) -> Option<&rustgis_data::Dataset> {
+            Some(&self.0)
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+    let (ds, _) = rustgis_data::io::read_geojson(
+        r#"{"type":"FeatureCollection","crs":{"type":"name","properties":{"name":"ENGINEERING"}},"features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[12,34]}}]}"#,
+        "Plan",
+    )
+    .unwrap();
+    assert_eq!(ds.coord_crs(), rustgis_data::raster::Crs::Engineering);
+    let inputs = Drawing(ds);
+    let params = json!({"input": "Plan", "other": "Plan"});
+    let none = load_manifest(&crs_manifest("unit-crs-eng0", None, None));
+    let want = request_text(&none, &inputs, &params).unwrap();
+    assert!(want.contains("ENGINEERING"), "{want}");
+    let wgs = load_manifest(&crs_manifest("unit-crs-eng1", Some(json!("EPSG:4326")), None));
+    assert_eq!(request_text(&wgs, &inputs, &params).unwrap(), want);
+    let utm = load_manifest(&crs_manifest("unit-crs-eng2", Some(json!("EPSG:32637")), None));
+    assert!(request_text(&utm, &inputs, &params).unwrap_err().starts_with("input: crs:"));
+    for id in ["unit-crs-eng0", "unit-crs-eng1", "unit-crs-eng2"] {
+        crate::unload(id);
+    }
 }
 
 /// A `crs` the manifest can't hold is refused when the plugin is read, never at a run: on a

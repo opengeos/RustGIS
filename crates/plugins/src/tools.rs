@@ -262,7 +262,8 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputF
 fn target_crs(inputs: &dyn Inputs, p: &crate::manifest::ParamDecl, name: &str) -> Result<Option<rustgis_data::raster::Crs>, String> {
     use rustgis_data::asked_crs::Asked;
     let asked = p.asked_crs().map_err(|e| format!("{}: {e}", p.name))?;
-    if asked == Asked::Default {
+    // WGS 84 named is the default, as no `crs` is: a local engineering drawing goes in its metres.
+    if matches!(asked, Asked::Default | Asked::Epsg(rustgis_data::raster::Crs::LonLat)) {
         return Ok(None);
     }
     if inputs.is_raster(name) {
@@ -390,16 +391,20 @@ pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, para
         let given = target.or_else(|| {
             inputs.dataset(name).map(rustgis_data::Dataset::coord_crs).filter(|&c| c == rustgis_data::raster::Crs::Engineering)
         });
-        // One collection per layer name in the request: two parameters can't each have it in theirs.
-        if let Some((first, had)) = asked.get(name) {
-            if *had != given {
-                return Err(format!(
-                    "'{first}' and '{}' both give the layer '{name}' but ask for it in different coordinate systems ({} and {}); give one of them another layer",
-                    p.name,
-                    crs_shown(*had),
-                    crs_shown(given)
-                ));
-            }
+        // One layer, however its name is spelt (layers are found ignoring case), in one system.
+        let key = name.to_ascii_lowercase();
+        if let Some((first, had)) = asked.get(&key)
+            && *had != given
+        {
+            return Err(format!(
+                "'{first}' and '{}' both give the layer '{name}' but ask for it in different coordinate systems ({} and {}); give one of them another layer",
+                p.name,
+                crs_shown(*had),
+                crs_shown(given)
+            ));
+        }
+        asked.entry(key).or_insert((p.name.as_str(), given));
+        if layers.contains_key(name) {
             continue;
         }
         let gj = match target {
@@ -407,7 +412,6 @@ pub fn prepare_pinned(plugin: &Arc<Plugin>, tid: &str, inputs: &dyn Inputs, para
             Some(crs) => layer_geojson_in(inputs, &p.name, name, crs, &mut fields)?,
         };
         layers.insert(name.to_string(), gj);
-        asked.insert(name.to_string(), (p.name.as_str(), given));
     }
     let request = request(decl, params, layers)?;
     let input_renames =
