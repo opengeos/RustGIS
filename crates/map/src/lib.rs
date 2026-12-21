@@ -1627,6 +1627,8 @@ impl Layer {
         ds.crs = info.coordinate_system();
         // Rows copied into it come in the source's own system.
         ds.held_in = src.coord_crs();
+        // Its polygons lie on the left of their rings where the source or the layer says so (#1354).
+        ds.polygon_on_left = src.polygon_on_left() || self.dataset.polygon_on_left;
         // What reading the source drops, the export lacks (see `Dataset::zm_dropped`).
         ds.zm_dropped = info.zm_dropped || self.dataset.zm_dropped;
         ds.fields = self.fields_from_source(&info.fields, info.format)?;
