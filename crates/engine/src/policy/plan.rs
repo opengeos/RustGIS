@@ -1636,9 +1636,14 @@ impl Plan {
             n.children.iter().fold(n.effects, |e, c| e.union(all_effects(c)))
         }
         let all = all_effects(&self.root);
+        /// Whether a step saves words as the user's, which asks at every level.
+        fn users_word(n: &Node) -> bool {
+            decide::users_word(n.id()) || n.children.iter().any(users_word)
+        }
         // At full access, an effect alone may not explain why approval is needed.
         let explanation = match full_access {
             true if all.contains(Effect::Replaces) => (decide::reason(Effects::NONE.with(Effect::Replaces)), vec![]),
+            true if users_word(&self.root) => self.root.explanation(all),
             true => ("this operation needs approval at Full access", vec![]),
             false => self.root.explanation(all),
         };
@@ -1859,6 +1864,30 @@ impl Node {
             "project.importGeolibre" => ("it adds the files and web addresses a GeoLibre project names", vec![]),
             "project.importQgis" => ("it adds the files and web addresses a QGIS project names", vec![]),
             "layer.addDownload" => ("it completes a download that may import a project and its referenced sources", vec![]),
+            // What it excludes and the reason it saves as the user's; the layer is in the card's
+            // target details.
+            "attention.exclude" => {
+                match (self.params.get("scope").and_then(Value::as_str), self.params.get("reason").and_then(Value::as_str)) {
+                    (Some("layer"), Some(reason)) => (
+                        "it takes the whole layer out of Needs attention and saves this as your reason: {reason}",
+                        vec![("reason", clean(reason))],
+                    ),
+                    (_, Some(reason)) => {
+                        // Each fingerprint is a shape: features with the same shape share one.
+                        let shapes = self.params.get("fingerprints").and_then(Value::as_array).map_or(0, |f| {
+                            let mut f: Vec<&str> = f.iter().filter_map(Value::as_str).collect();
+                            f.sort_unstable();
+                            f.dedup();
+                            f.len()
+                        });
+                        (
+                            "it takes the features with {count} shapes out of Needs attention and saves this as your reason: {reason}",
+                            vec![("count", shapes.to_string()), ("reason", clean(reason))],
+                        )
+                    }
+                    _ => ("it saves a reason as yours", vec![]),
+                }
+            }
             _ => match &self.op {
                 Op::Plugin(..) => ("it runs a plugin's command", vec![]),
                 Op::Tool(pin) if pin.plugin.is_some() => ("it runs a plugin's tool ({tool})", vec![("tool", clean(pin.spec().id))]),

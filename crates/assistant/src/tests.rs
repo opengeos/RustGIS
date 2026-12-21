@@ -251,6 +251,42 @@ fn file_access_needs_approval() {
     assert!(tool_msg["content"].as_str().is_some_and(|t| t.contains("declined")));
 }
 
+/// Excluding from Needs attention saves the reason as the user's: the assistant asks before each,
+/// at every level, with the reason and how much it excludes on the card (#5245). Including runs
+/// as other project edits do.
+#[test]
+fn excluding_from_needs_attention_asks_with_the_reason_at_every_level() {
+    for full in [false, true] {
+        let mut s = sample();
+        let mut a = Agent::new(cfg("openai"), &s);
+        if full {
+            a.set_access(crate::AssistantAccess::Full);
+        }
+        assert!(matches!(a.ask("these are fine", &s), Step::Send(_)));
+        let excluded = |s: &Session| !s.map().layer_by_name("Countries").unwrap().exclusions.is_empty();
+        let whole = json!({"command": "attention.exclude", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "layer", "reason": "drawn by hand"}});
+        assert_eq!(a.receive(a.generation(), ok(call("c1", "run_command", whole.clone())), &mut s), Step::Confirm, "full: {full}");
+        let review = a.pending_review().expect("a card");
+        assert!(review.why.contains("whole layer") && review.why.ends_with("drawn by hand"), "{}", review.why);
+        assert!(review.details.iter().any(|d| d.targets.iter().any(|t| t.ends_with("Countries"))), "{:?}", review.details);
+        assert!(!a.pending(&s).unwrap().2, "asked each time, never for the whole conversation");
+        assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+        assert!(!excluded(&s), "declined: nothing excluded");
+        // By shape: the card counts them.
+        let shapes = json!({"command": "attention.exclude", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature",
+            "fingerprints": ["00000000000000000000000000000001", "00000000000000000000000000000002"], "reason": "surveyed"}});
+        assert_eq!(a.receive(a.generation(), ok(call("c2", "run_command", shapes)), &mut s), Step::Confirm);
+        let why = &a.pending_review().expect("a card").why;
+        assert!(why.contains("2 shapes") && why.ends_with("surveyed"), "{why}");
+        assert!(matches!(answer(&mut a, true, false, &mut s), Step::Send(_)));
+        assert!(excluded(&s), "allowed: excluded");
+        // Taking it back runs without asking.
+        let include = json!({"command": "attention.include", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature", "reason": "surveyed"}});
+        assert!(matches!(a.receive(a.generation(), ok(call("c3", "run_command", include)), &mut s), Step::Send(_)));
+        assert!(!excluded(&s));
+    }
+}
+
 #[test]
 fn connection_management_requires_fresh_approval_but_can_run_in_app() {
     let mut s = Session::new(Project::default());
