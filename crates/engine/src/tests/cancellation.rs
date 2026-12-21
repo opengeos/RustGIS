@@ -399,14 +399,16 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
                 break;
             }
             looks += 1;
+            assert!(looks < 256, "a GrADS box looks at Cancel 256 times or more");
             assert!(
                 result.as_ref().is_err_and(|e| e.contains("cancelled")),
                 "a GrADS box ran on after a Cancel at look {looks}: {result:?}"
             );
             assert!(contents(&area.project) == before, "a GrADS box cancelled at look {looks} changed the project");
         }
-        // The rows read, then before and after the GeoTIFF is written.
-        assert!(looks >= 3, "a GrADS box looks at Cancel {looks} times");
+        // Its looks, each one pinned: the rows read and then, before and after the GeoTIFF is written,
+        // its own and the command's. One taken away (the last, say) leaves 5.
+        assert_eq!(looks, 6, "a GrADS box looks at Cancel {looks} times");
         let mut area = Session::new(Project::default());
         let before = contents(&area.project);
         let control = Control::cancelled_at_look(1);
