@@ -3,7 +3,7 @@
 
 use super::*;
 use rustgis_data::loss::{LossCode, Note};
-use rustgis_map::layout::{picture_file_name, picture_source_kept};
+use rustgis_map::layout::{PictureClip, picture_file_name, picture_source_kept};
 
 /// The most pixels a side a layout picture's image may declare and still be drawn.
 pub const PICTURE_MAX_DECLARED: u32 = crate::picture::MAX_DECLARED;
@@ -58,6 +58,62 @@ pub(super) fn draw_picture_box(pm: &mut Canvas, r: Rect, source: Option<&str>, p
             placeholder(pm, r, &fitted_name(name, room, 10.0 * ppp as f32), ppp);
         }
     }
+}
+
+/// The shape a picture cut to `clip` (#5200) fills in its box `r` (pixels), and its outline: the
+/// largest circle centred in the box, the ellipse filling it, or the box with its corners rounded
+/// by `radius` pixels (at most half its shorter side; square corners at 0 or less). None for a
+/// rectangle, which isn't cut.
+pub(crate) fn picture_clip_shape(r: Rect, clip: PictureClip, radius: f32) -> Option<(Rect, tiny_skia::Path)> {
+    let shape = match clip {
+        PictureClip::Rectangle => return None,
+        PictureClip::Circle => {
+            let d = r.width().min(r.height());
+            Rect::from_xywh(r.x() + (r.width() - d) / 2.0, r.y() + (r.height() - d) / 2.0, d, d)?
+        }
+        PictureClip::Ellipse | PictureClip::Rounded => r,
+    };
+    let path = match clip {
+        PictureClip::Rounded => rounded_rect(shape, radius).unwrap_or_else(|| PathBuilder::from_rect(shape)),
+        _ => PathBuilder::from_oval(shape)?,
+    };
+    Some((shape, path))
+}
+
+/// Draws a picture's image `img` in its box (`x`, `y`, `w`, `h`, pixels): whole and centred in it,
+/// as pictures always drew, unless cut to `clip` (#5200), when it covers the shape, centred and
+/// cut, never stretched. A canvas that records keeps the image's own pixels inside a clip path, so
+/// a PDF or SVG cuts the image itself rather than holding a picture of it cut; one that draws
+/// pixels fills the shape with the image, leaving what is under it outside the shape as it was.
+pub(super) fn draw_picture(pm: &mut Canvas, (x, y, ew, eh): (f32, f32, f32, f32), img: &Pixmap, (clip, radius): (PictureClip, f32)) {
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let quality = tiny_skia::FilterQuality::Bilinear;
+    let Some((shape, path)) = Rect::from_xywh(x, y, ew, eh).and_then(|r| picture_clip_shape(r, clip, radius)) else {
+        // Uncut (or with no box to cut): from the box as given, as before.
+        let s = (ew / iw).min(eh / ih);
+        let (dw, dh) = (iw * s, ih * s);
+        let t = Transform::from_row(s, 0.0, 0.0, s, x + (ew - dw) / 2.0, y + (eh - dh) / 2.0);
+        pm.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, t, None);
+        return;
+    };
+    let s = (shape.width() / iw).max(shape.height() / ih);
+    let (dw, dh) = (iw * s, ih * s);
+    let (dx, dy) = (shape.x() + (shape.width() - dw) / 2.0, shape.y() + (shape.height() - dh) / 2.0);
+    if !pm.is_recording() {
+        let at = Transform::from_row(s, 0.0, 0.0, s, dx, dy);
+        let pattern = tiny_skia::Pattern::new(img.as_ref(), tiny_skia::SpreadMode::Pad, quality, 1.0, at);
+        let paint = tiny_skia::Paint { shader: pattern, anti_alias: true, ..tiny_skia::Paint::default() };
+        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        return;
+    }
+    // Drawn on a canvas the size of the shape, placed on this one inside the clip path.
+    let (cw, ch) = (shape.width().ceil().max(1.0) as u32, shape.height().ceil().max(1.0) as u32);
+    let Some(mut child) = pm.sub(cw, ch) else { return };
+    let at = Transform::from_row(s, 0.0, 0.0, s, dx - shape.x(), dy - shape.y());
+    child.draw_pixmap(0, 0, img.as_ref(), &PixmapPaint { quality, ..PixmapPaint::default() }, at, None);
+    let clip = crate::vector::Clip { path, rule: FillRule::Winding, transform: Transform::identity() };
+    let place = Transform::from_translate(shape.x(), shape.y());
+    pm.place(child, place, 1.0, rustgis_map::effects::Blend::Normal, Some(clip));
 }
 
 /// Why a layout picture is drawn as a grey box.
@@ -211,7 +267,7 @@ mod tests {
     /// A 100 x 80 mm page with one picture, of `image` and from file `source`, in (10, 10, 60, 20).
     fn one_picture_page(image: &str, source: Option<&str>) -> Layout {
         let mut l = Layout::new("Pictures", 100.0, 80.0);
-        l.add("Picture", (10.0, 10.0, 60.0, 20.0), ElementKind::Picture { image: image.to_string(), source: source.map(String::from) });
+        l.add("Picture", (10.0, 10.0, 60.0, 20.0), ElementKind::picture(image.to_string(), source.map(String::from)));
         l
     }
 
@@ -237,7 +293,7 @@ mod tests {
         // word, it is cut, where a picture with no file draws the word whole.
         let narrow = |source: Option<&str>| {
             let mut l = Layout::new("Pictures", 100.0, 80.0);
-            let kind = ElementKind::Picture { image: String::new(), source: source.map(String::from) };
+            let kind = ElementKind::picture(String::new(), source.map(String::from));
             l.add("Picture", (10.0, 10.0, 6.0, 4.0), kind);
             draw(l)
         };
@@ -291,7 +347,7 @@ mod tests {
             ("", Some("/data/logos/south.png")),
         ];
         for (image, source) in pictures {
-            let kind = ElementKind::Picture { image: image.to_string(), source: source.map(String::from) };
+            let kind = ElementKind::picture(image.to_string(), source.map(String::from));
             l.add("Picture", (10.0, 10.0, 40.0, 20.0), kind);
         }
         if let Some(e) = l.elements.last_mut() {
@@ -339,7 +395,7 @@ mod tests {
         ];
         let page = |at: (f64, f64, f64, f64)| {
             let mut l = Layout::new("Pictures", 100.0, 80.0);
-            l.add("Picture", (10.0, 10.0, 20.0, 10.0), ElementKind::Picture { image: String::new(), source: None });
+            l.add("Picture", (10.0, 10.0, 20.0, 10.0), ElementKind::picture(String::new(), None));
             if let Some(e) = l.elements.first_mut() {
                 (e.x, e.y, e.w, e.h) = at;
             }
@@ -468,7 +524,7 @@ mod tests {
         // The image changed to another PNG: one more.
         let second = png_b64(23, 17, |x, y| [0x3B, (y * 5) as u8, (x * 9) as u8]);
         if let Some(e) = l.elements.first_mut() {
-            e.kind = ElementKind::Picture { image: second, source: None };
+            e.kind = ElementKind::picture(second, None);
         }
         render(&l, &mut Vec::new(), 96.0, &info).unwrap();
         assert!(pictures_not_drawn(&l, &[]).is_empty());

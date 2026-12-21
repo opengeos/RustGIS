@@ -78,7 +78,66 @@ pub(crate) fn picture_source_unkept(s: &Option<String>) -> bool {
     !s.as_deref().is_some_and(picture_source_kept)
 }
 
+/// The shape a layout picture's image is cut to (#5200).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PictureClip {
+    /// Its box, the whole image fitted inside it, centred: as pictures always drew.
+    #[default]
+    Rectangle,
+    /// The largest circle centred in its box, covered by the image.
+    Circle,
+    /// The ellipse filling its box, covered by the image.
+    Ellipse,
+    /// Its box with its corners rounded by the picture's `radius`, covered by the image.
+    Rounded,
+}
+
+impl PictureClip {
+    /// Every shape, in the order the Format pane lists them.
+    pub const ALL: [PictureClip; 4] = [PictureClip::Rectangle, PictureClip::Circle, PictureClip::Ellipse, PictureClip::Rounded];
+
+    /// Its name in a command and a saved layout.
+    pub fn name(self) -> &'static str {
+        match self {
+            PictureClip::Rectangle => "rectangle",
+            PictureClip::Circle => "circle",
+            PictureClip::Ellipse => "ellipse",
+            PictureClip::Rounded => "rounded",
+        }
+    }
+
+    /// The shape called `name` ([`PictureClip::name`]), none for another.
+    pub fn from_name(name: &str) -> Option<PictureClip> {
+        PictureClip::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    /// How the Format pane calls it.
+    pub fn label(self) -> &'static str {
+        match self {
+            PictureClip::Rectangle => "Rectangle",
+            PictureClip::Circle => "Circle",
+            PictureClip::Ellipse => "Ellipse",
+            PictureClip::Rounded => "Rounded rectangle",
+        }
+    }
+}
+
 impl ElementKind {
+    /// A picture of `image` (base64 PNG or JPEG) read from `source`, drawn in its whole box.
+    pub fn picture(image: String, source: Option<String>) -> ElementKind {
+        ElementKind::Picture { image, source, clip: PictureClip::Rectangle, radius: 0.0 }
+    }
+
+    /// A picture's clip and the radius of its rounded corners in millimetres (read with a rounded
+    /// clip); none for anything else.
+    pub fn picture_clip(&self) -> Option<(PictureClip, f64)> {
+        match self {
+            ElementKind::Picture { clip, radius, .. } => Some((*clip, *radius)),
+            _ => None,
+        }
+    }
+
     /// A picture's file, when it has one [`picture_source_kept`] keeps; none for anything else.
     pub fn picture_source(&self) -> Option<&str> {
         match self {
@@ -106,6 +165,33 @@ mod tests {
         let k: ElementKind = serde_json::from_str(with).unwrap();
         assert_eq!(k.picture_source(), Some("/data/logos/north.png"));
         assert_eq!(serde_json::to_string(&k).unwrap(), with);
+    }
+
+    /// A picture's clip (#5200) is saved by its name after its file, and its radius after it, and
+    /// read back; a rectangle and a radius of 0 are left out. A clip this version doesn't know, or
+    /// that isn't a name, is refused, not read as another shape.
+    #[test]
+    fn a_pictures_clip_saves_by_name_and_an_unknown_one_is_refused() {
+        for (clip, saved) in [
+            (PictureClip::Circle, r#"{"Picture":{"image":"","clip":"circle"}}"#),
+            (PictureClip::Ellipse, r#"{"Picture":{"image":"","clip":"ellipse"}}"#),
+            (PictureClip::Rectangle, r#"{"Picture":{"image":""}}"#),
+        ] {
+            let k = ElementKind::Picture { image: String::new(), source: None, clip, radius: 0.0 };
+            assert_eq!(serde_json::to_string(&k).unwrap(), saved);
+            assert_eq!(serde_json::from_str::<ElementKind>(saved).unwrap(), k);
+            assert_eq!(PictureClip::from_name(clip.name()), Some(clip));
+        }
+        let rounded = r#"{"Picture":{"image":"","source":"/a/b.png","clip":"rounded","radius":4.5}}"#;
+        let k: ElementKind = serde_json::from_str(rounded).unwrap();
+        assert_eq!(k.picture_clip(), Some((PictureClip::Rounded, 4.5)));
+        assert_eq!(serde_json::to_string(&k).unwrap(), rounded);
+        for unknown in [r#""star""#, r#""Circle""#, "1", "true", "null", "{}"] {
+            let text = format!(r#"{{"Picture":{{"image":"","clip":{unknown}}}}}"#);
+            assert!(serde_json::from_str::<ElementKind>(&text).is_err(), "{text}");
+        }
+        assert_eq!(PictureClip::from_name("star"), None);
+        assert_eq!(ElementKind::picture(String::new(), None).picture_clip(), Some((PictureClip::Rectangle, 0.0)));
     }
 
     /// The paths a picture keeps as its file: each with a file name; a POSIX name with a colon and

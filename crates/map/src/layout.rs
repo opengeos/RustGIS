@@ -890,7 +890,9 @@ impl Layout {
             let mut before = Element {
                 name: e.name.clone(),
                 kind: match &e.kind {
-                    ElementKind::Picture { source, .. } => ElementKind::Picture { image: String::new(), source: source.clone() },
+                    ElementKind::Picture { source, clip, radius, .. } => {
+                        ElementKind::Picture { image: String::new(), source: source.clone(), clip: *clip, radius: *radius }
+                    }
                     kind => kind.clone(),
                 },
                 ..*e

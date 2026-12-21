@@ -154,7 +154,7 @@ fn ink_reads_each_shape_as_drawn() {
 fn ink_reads_no_map_or_picture() {
     let picture = |rect| {
         move |l: &mut Layout| {
-            l.add("Picture", rect, ElementKind::Picture { image: String::new(), source: None });
+            l.add("Picture", rect, ElementKind::picture(String::new(), None));
         }
     };
     let map = |rect, shape: FrameShape| {
@@ -186,7 +186,7 @@ fn ink_reads_no_map_or_picture() {
     // tall, and leaving it bare in one 100 mm tall.
     let image = |h: f64, data: &'static str| {
         move |l: &mut Layout| {
-            l.add("Picture", (0.0, 0.0, 100.0, h), ElementKind::Picture { image: data.into(), source: None });
+            l.add("Picture", (0.0, 0.0, 100.0, h), ElementKind::picture(data.into(), None));
         }
     };
     let wide = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAABCAIAAAB2XpiaAAAAC0lEQVR4nGP4jwQATb8L9davaZUAAAAASUVORK5CYII=";
@@ -5049,6 +5049,41 @@ fn a_text_element_has_no_picture_rows() {
     h.get_by_label("Name");
     assert!(h.query_by_label("Choose File…").is_none());
     assert!(h.query_by_label("No file").is_none());
+    assert!(h.query_by_label("Shape").is_none());
+}
+
+/// A picture's Shape row cuts it to a circle or a rounded rectangle (#5200), one undo step each;
+/// Corner radius shows only for a rounded one, and starts at 3 mm.
+#[test]
+fn a_pictures_shape_is_picked_in_the_format_pane() {
+    use base64::Engine as _;
+    use egui_kittest::kittest::Queryable;
+    use rustgis_engine::map::layout::PictureClip;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Photos", "template": "blank"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let image = base64::engine::general_purpose::STANDARD.encode(png_bytes([0x30, 0x90, 0x40]));
+    let added = app.run("layout.addElement", json!({"layout": li, "kind": "picture", "image": image})).unwrap();
+    let id = added["element"].as_u64().unwrap() as u32;
+    app.layout.selected = Some(id);
+    let clip = |app: &RustGisApp| app.session.project.layouts[li].element(id).unwrap().kind.picture_clip();
+    let mut h = format_harness(app);
+    h.run_steps(3);
+    let depth = h.state().session.undo_depth();
+    assert!(h.query_by_label("Corner radius").is_none(), "a rectangle has no corner radius");
+    for (label, expected, steps) in [("Circle", (PictureClip::Circle, 0.0), 1), ("Rounded rectangle", (PictureClip::Rounded, 3.0), 2)] {
+        h.get_by_label("Shape").click();
+        h.run_steps(2);
+        h.get_by_label(label).click();
+        h.run_steps(3);
+        assert_eq!(clip(h.state()), Some(expected), "{label}");
+        assert_eq!(h.state().session.undo_depth(), depth + steps, "{label}");
+    }
+    h.get_by_label("Corner radius");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert_eq!(clip(h.state()), Some((PictureClip::Circle, 0.0)));
+    assert!(h.query_by_label("Corner radius").is_none());
 }
 
 /// The layout view says the pictures it draws as a grey box once, again only when that changes,
@@ -5061,7 +5096,7 @@ fn the_layout_view_says_a_picture_drawn_as_a_grey_box_once() {
     let mut app = RustGisApp::with_sample();
     let mut grey = Layout::new("Grey", 297.0, 210.0);
     let source = Some("/data/logos/north.png".to_string());
-    grey.add("North", (10.0, 10.0, 30.0, 15.0), ElementKind::Picture { image: String::new(), source });
+    grey.add("North", (10.0, 10.0, 30.0, 15.0), ElementKind::picture(String::new(), source));
     app.run("layout.import", json!({"text": serde_json::to_string(&grey).unwrap()})).unwrap();
     let li = app.session.project.layouts.iter().position(|l| l.name == "Grey").unwrap();
     // What the view says of the layout's pictures when its page is drawn twice as it is.
@@ -5080,7 +5115,7 @@ fn the_layout_view_says_a_picture_drawn_as_a_grey_box_once() {
     assert!(!first[0].contains("/data/logos"), "never the folders: {first:?}");
     assert!(app.layout.picture_warning.is_some());
     // A second grey picture: the text changes, so it is said again, once.
-    app.session.project.layouts[li].add("Blank", (50.0, 10.0, 30.0, 15.0), ElementKind::Picture { image: String::new(), source: None });
+    app.session.project.layouts[li].add("Blank", (50.0, 10.0, 30.0, 15.0), ElementKind::picture(String::new(), None));
     let second = said(&mut app);
     assert_eq!(second.len(), 1, "{second:?}");
     assert!(second[0].starts_with("2 layout picture(s) have no image"), "{second:?}");
@@ -5102,7 +5137,7 @@ fn the_layout_view_checks_its_pictures_once_a_change() {
     let mut app = RustGisApp::with_sample();
     let mut grey = Layout::new("Grey", 297.0, 210.0);
     let source = Some("/data/logos/north.png".to_string());
-    grey.add("North", (10.0, 10.0, 30.0, 15.0), ElementKind::Picture { image: String::new(), source });
+    grey.add("North", (10.0, 10.0, 30.0, 15.0), ElementKind::picture(String::new(), source));
     app.run("layout.import", json!({"text": serde_json::to_string(&grey).unwrap()})).unwrap();
     let li = app.session.project.layouts.iter().position(|l| l.name == "Grey").unwrap();
     let id = app.session.project.layouts[li].elements.iter().find(|e| e.name == "North").unwrap().id;
