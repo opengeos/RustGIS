@@ -205,8 +205,8 @@ fn exporting_features_refuses_to_replace_an_existing_geopackage() {
 }
 
 /// `geoparquet` writes GeoParquet 2.0, which reads back as the layer, without the bbox column
-/// unless `covering` keeps it; a layer read in place keeps its order, which the export says unless
-/// `spatialOrder` is off; the options are refused for another format, and a version not written.
+/// unless `covering` keeps it; a layer read in place, or through a query reading `@row_number`, keeps
+/// its order, which the export says unless `spatialOrder` is off; the options are refused for another format, and a version not written.
 #[test]
 fn a_layer_exports_as_geoparquet_2() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-geoparquet2-{}", std::process::id()));
@@ -245,6 +245,12 @@ fn a_layer_exports_as_geoparquet_2() {
         assert_eq!(said(&s, mark), expected, "{order:?}: {:?}", s.notices_since(mark));
         std::fs::remove_file(dir.join("streamed.parquet")).unwrap();
     }
+    // A definition query that reads `@row_number` keeps the layer's order, which the export says.
+    s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": "@row_number <= 5"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": dir.join("numbered.parquet"), "geoparquet": "2.0"})).unwrap();
+    assert_eq!(said(&s, mark), 1, "{:?}", s.notices_since(mark));
+    s.run("layer.definitionQuery", &json!({"layer": "Cities", "where": ""})).unwrap();
     let mut refused = |p: Value| s.run("share.exportLayer", &p).unwrap_err().to_string();
     let geojson = dir.join("cities.geojson");
     assert!(refused(json!({"layer": "Cities", "path": geojson, "geoparquet": "2.0"})).contains("for a GeoParquet"));

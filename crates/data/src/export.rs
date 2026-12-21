@@ -148,7 +148,8 @@ pub fn write_source_filtered(
 /// As [`write_source_filtered`], streaming an in-memory `Dataset` in bounded chunks so a
 /// definition query filters rows while writing instead of cloning the dataset. A GeoParquet in
 /// spatial order ([`ParquetLayout::spatial_order`]) takes the rows in Hilbert order
-/// ([`crate::hilbert::order`], 8 bytes a row).
+/// ([`crate::hilbert::order`], 8 bytes a row), unless the query reads `@row_number`, whose rows are
+/// counted in the layer's order ([`spatial_order_kept_by`]).
 pub fn write_dataset_filtered(
     ds: &Dataset,
     path: &Path,
@@ -159,10 +160,21 @@ pub fn write_dataset_filtered(
 ) -> Result<(Exported, Option<GpkgWritten>)> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     let mut src = DatasetChunkSource::new(ds);
-    if matches!(ext.as_str(), "parquet" | "geoparquet") && layout.spatial_order() && ds.geometry_type != GeometryType::None {
+    if matches!(ext.as_str(), "parquet" | "geoparquet")
+        && layout.spatial_order()
+        && ds.geometry_type != GeometryType::None
+        && !spatial_order_kept_by(definition_query)
+    {
         src.order = Some(crate::hilbert::order(&ds.features)?);
     }
     write_source_filtered(&src, ds, path, crs, gpkg, layout, definition_query)
+}
+
+/// Whether a definition query keeps a GeoParquet's rows in the layer's order: one that reads
+/// `@row_number` picks rows by their place in the layer, which the chunks count in the order
+/// they're given.
+pub fn spatial_order_kept_by(definition_query: Option<&str>) -> bool {
+    definition_query.is_some_and(crate::query::reads_row_number)
 }
 
 /// Chunked [`FeatureSource`] adapter over a borrowed in-memory [`Dataset`]: materializes at most

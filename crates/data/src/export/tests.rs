@@ -1051,5 +1051,9 @@ fn geoparquet_rows_reordered_by_location() {
     crate::io::write_path_placed(&ds, &kept, Crs::LonLat, &GpkgTable::default(), ParquetLayout { spatial_order: Some(false), ..v2 })
         .unwrap();
     assert_eq!(ns(&kept), (0..40).collect::<Vec<_>>());
+    // A query that picks rows by their place in the layer keeps the layer's order.
+    let numbered = dir.join("numbered.parquet");
+    write_dataset_filtered(&ds, &numbered, Crs::LonLat, &GpkgTable::default(), v2, Some("@row_number <= 10")).unwrap();
+    assert_eq!(ns(&numbered), (0..10).collect::<Vec<_>>());
     std::fs::remove_dir_all(dir).unwrap();
 }

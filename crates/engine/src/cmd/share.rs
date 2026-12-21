@@ -1118,6 +1118,17 @@ pub(crate) fn write_layer(
                 layer.name
             )));
         }
+        if parquet
+            && chunks.is_none()
+            && layout.spatial_order()
+            && layer.geometry_type != rustgis_data::GeometryType::None
+            && rustgis_data::export::spatial_order_kept_by(query)
+        {
+            format_notes.push(Note::plain(format!(
+                "{path}: {}: the rows are in the layer's order, not reordered by location, as the definition query reads @row_number",
+                layer.name
+            )));
+        }
         (e.written, e.left_out, e.skipped, table, unfit, e.null_numbers, moved, format_notes, dates)
     } else {
         let mut format_notes =
