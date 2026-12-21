@@ -94,6 +94,9 @@ pub struct Exported {
     pub format_notes: crate::loss::Notes,
     /// Geographic extent of rows kept by the query, where the writer counts it.
     pub lonlat_extent: Option<rustgis_geom::Extent>,
+    /// The geometry type the file was written with: the layer's, or for one that declares none,
+    /// its first geometry's ([`GeometryType::None`] for a table). `None` before a write.
+    pub written_geometry: Option<GeometryType>,
     /// dBase column declaration changes when replacing a Shapefile.
     pub declaration_changes: crate::io::DeclarationChanges,
     /// What reading the source lost or assumed besides the counts above
@@ -637,6 +640,7 @@ fn write_chunks_as(
             date_messages,
             format_notes,
             lonlat_extent: track_extent.then_some(lonlat_extent),
+            written_geometry: Some(geometry_type),
             declaration_changes,
             read_notes,
         },

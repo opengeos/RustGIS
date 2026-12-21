@@ -1049,6 +1049,9 @@ pub(crate) fn write_layer(
     let declaration_changes;
     let mut stream_zm_noted = false;
     let streamed_export = chunks.is_some() || stream_in_memory;
+    // The type the file was written with: a streamed layer that declares none takes its first
+    // geometry's.
+    let mut written_geometry = ds.geometry_type;
     let (written, left_out, skipped, table, unfit, null_numbers, moved, format_notes, dates) = if streamed_export {
         let ((e, table), layer) = match &chunks {
             Some((src, layer)) => (
@@ -1063,6 +1066,7 @@ pub(crate) fn write_layer(
             ),
         };
         query_report = e.query;
+        written_geometry = e.written_geometry.unwrap_or(written_geometry);
         declaration_changes = e.declaration_changes;
         let shape_or_xml = matches!(ext.as_str(), "shp" | "kml" | "kmz" | "gpx");
         lonlat_extent = e.lonlat_extent;
@@ -1174,7 +1178,7 @@ pub(crate) fn write_layer(
     said.extend(rustgis_data::io::left_out_note(path, &ext, left_out));
     said.extend(format_notes);
     // A table without geometry is written as plain Parquet, which has no GeoParquet version.
-    if parquet && ds.geometry_type == rustgis_data::GeometryType::None && layout != ParquetLayout::default() {
+    if parquet && written_geometry == rustgis_data::GeometryType::None && layout != ParquetLayout::default() {
         said.push(Note::plain(format!(
             "{path}: the layer has no geometry, so it was written as plain Parquet: geoparquet and covering don't apply"
         )));
