@@ -34,7 +34,7 @@ thread_local! {
     /// [`LegendRow::text_width`] a row's name or label: what a legend's layout costs, counted.
     pub(super) static SYMBOL_SIDES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static TEXT_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// While a test counts them (`Some`): the column counts [`measure`] laid a legend's rows
+    /// While a test counts them (`Some`): the column counts [`measure_within`] laid a legend's rows
     /// into on this thread, in turn.
     pub(super) static LAYOUTS_MEASURED: std::cell::RefCell<Option<Vec<usize>>> = const { std::cell::RefCell::new(None) };
     /// While a test collects them (`Some`): each line of text a legend drew in ink on this

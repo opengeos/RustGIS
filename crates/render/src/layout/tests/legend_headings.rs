@@ -225,3 +225,64 @@ fn a_heading_without_room_for_its_first_entry_is_not_drawn() {
     assert_eq!(h(heading + name + class * 0.5), Vec::<String>::new());
     assert_eq!(h(heading + name + class), ["H", "pts", "c0"]);
 }
+
+/// A heading over a WMS or WMTS layer is drawn only with room for one row of its picture's pixels
+/// under the layer's name, as the name alone is.
+#[test]
+fn a_heading_over_a_legend_picture_needs_a_row_of_its_pixels() {
+    let map = rows_map(6);
+    let o = LegendOptions { hide_other: true, ..opts(true) };
+    let pic = std::sync::Arc::new(rustgis_tiles::cache::Payload::Image(Pixmap::new(40, 60).unwrap()));
+    let rows = vec![LegendRow::Heading("H".into()), LegendRow::Head("web".into()), LegendRow::Picture(pic)];
+    let sides = symbol_sides(&rows, 1e6);
+    let sizes = RowSizes::of(&rows, &sides, 1.0, o.look());
+    let heights = Measured::new(&rows, &sides, &sizes).heights.to_vec();
+    // A pixel of the picture is a point, drawn at a pixel a point.
+    let (heading, name, pixel) = (heights[0], heights[1], o.size);
+    let drawn = |room: f32| {
+        LINES_DRAWN.set(Some(Vec::new()));
+        let mut pm = Pixmap::new(300, 300).unwrap();
+        crate::canvas::with_canvas(&mut pm, |c| {
+            let r = Rect::from_xywh(0.0, 0.0, 300.0, room).unwrap();
+            legend_column(c, r, Measured::new(&rows, &sides, &sizes), (true, 0.0), &map, &o, INK, 1.0, Pass::Ink);
+        });
+        LINES_DRAWN.take().unwrap_or_default().into_iter().map(|(t, _)| t).collect::<Vec<_>>()
+    };
+    assert_eq!(drawn(heading + name + pixel * 0.5), Vec::<String>::new());
+    assert_eq!(drawn(heading + name + pixel * 1.5), ["H", "web"]);
+}
+
+/// A manual legend's block taller than its room is split across its columns, as drawn: measured in
+/// that room, it fits, not taller than the block. Without the room, it is measured whole.
+#[test]
+fn a_block_split_in_the_room_is_measured_as_drawn() {
+    let mut map = rows_map(6);
+    let headings = [heading("H", &[], ("pts", &["c0", "c1", "c2", "c3"]))];
+    let asked = LegendAsked {
+        all_classes: true,
+        hide_other: true,
+        show_no_data: false,
+        layer_names: true,
+        text_size: 9.0,
+        exclude: &[],
+        layer_order: &[],
+        column_breaks: &[],
+        one_row: false,
+        labels: &NO_LABELS,
+        class_labels: &NO_CLASS_LABELS,
+        hidden_classes: &NO_HIDDEN_CLASSES,
+        headings: &headings,
+        show_counts: false,
+        sizes: Default::default(),
+        patch: (16.0, 9.0),
+        font: Default::default(),
+        styles: Default::default(),
+        wrap: None,
+        ground: None,
+    };
+    let room = 50.0 / PT_PER_MM;
+    let ((_, whole), _) = legend_size_asked_unshown_mm(&mut map, 1e6, &asked, 2, f64::INFINITY).unwrap();
+    let ((_, split), _) = legend_size_asked_unshown_mm(&mut map, 1e6, &asked, 2, room).unwrap();
+    assert!(whole > room, "{whole} {room}");
+    assert!(split <= room, "{split} {room}");
+}

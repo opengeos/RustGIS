@@ -316,3 +316,88 @@ fn the_layers_headings_name_are_the_commands_inputs() {
         assert_eq!(inputs.state["selectors"]["headings"][1]["classes"], json!({"Countries": ["Asia"]}), "{id}");
     }
 }
+
+/// A file read in place whose whole read fails, as a broken file's would.
+struct Broken {
+    info: rustgis_data::source::SourceInfo,
+}
+
+impl rustgis_data::source::FeatureSource for Broken {
+    fn info(&self) -> &rustgis_data::source::SourceInfo {
+        &self.info
+    }
+    fn read(&self, _: &rustgis_data::source::Request) -> rustgis_data::Result<rustgis_data::source::Batch> {
+        Ok(Default::default())
+    }
+    fn streams_chunks(&self) -> bool {
+        true
+    }
+    fn visits_chunks(&self) -> bool {
+        true
+    }
+    fn visit_chunks(
+        &self,
+        _: Option<rustgis_data::Extent>,
+        _: usize,
+        _: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> rustgis_data::Result<()>,
+    ) -> rustgis_data::Result<rustgis_data::source::Batch> {
+        Err(rustgis_data::DataError::Format("the file broke off".into()))
+    }
+}
+
+/// A change other than its fit doesn't measure a legend with headings, yet a source it can't read
+/// through to say what they don't show is said, as the fit's own check says it.
+#[test]
+fn a_legend_with_headings_says_when_a_source_cannot_be_read_on_any_change() {
+    let (mut s, legend) = laid_out();
+    let info = rustgis_data::source::SourceInfo {
+        name: "parcels".into(),
+        format: "test",
+        geometry_type: rustgis_data::GeometryType::Point,
+        fields: Vec::new(),
+        extent: rustgis_data::Extent::new(-10.0, -10.0, 10.0, 10.0),
+        count: Some(4),
+        crs: "EPSG:4326".into(),
+        indexed: true,
+        notes: Default::default(),
+        zm_dropped: false,
+    };
+    let source = rustgis_map::source::SourceLayer::from_path("parcels.shp", None, Box::new(Broken { info }));
+    s.map_mut().add_streamed("Parcels", source);
+    s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Water", "layers": ["Rivers"]}]})).unwrap();
+    s.notices.clear();
+    s.run("layout.update", &json!({"element": legend, "x": 20})).unwrap();
+    let unchecked = "a layer's source couldn't be read through, so the legend's fit in its box wasn't checked; exporting says why";
+    assert!(s.notices.iter().any(|n| n.text == unchecked), "{:?}", s.notices);
+}
+
+/// No headings given to a new legend name no layer: with its frame's map gone, the command's
+/// inputs still go through, as taking them off an existing legend does.
+#[test]
+fn a_legend_added_with_no_headings_needs_no_map() {
+    let (mut s, _) = laid_out();
+    for e in &mut s.project.layouts[0].elements {
+        if let rustgis_map::layout::ElementKind::MapFrame { map, .. } = &mut e.kind {
+            *map = "Gone".into();
+        }
+    }
+    let spec = crate::cmd::all().into_iter().find(|c| c.id == "layout.addElement").unwrap();
+    let p = json!({"kind": "legend", "headings": []});
+    let inputs = spec.inputs.unwrap()(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
+    assert_eq!(inputs.state["selectors"]["headings"], json!([]));
+    assert!(inputs.layers.is_empty(), "{:?}", inputs.layers);
+}
+
+/// Headings naming far more layers than their limit are refused at the name past it, not after
+/// each name is looked up among the others.
+#[test]
+fn headings_naming_far_past_their_limit_are_refused_at_the_limit() {
+    let (mut s, legend) = laid_out();
+    let max = rustgis_map::layout::MAX_LEGEND_LABELS;
+    // Held already, as a saved file could hold them, the first names past the limit pass the map.
+    let held: Vec<String> = (0..=max).map(|i| format!("x{i}")).collect();
+    set_headings(&mut s, legend, vec![over("Held", &held.iter().map(String::as_str).collect::<Vec<_>>())]);
+    let names: Vec<String> = (0..200_000).map(|i| format!("x{i}")).collect();
+    let err = s.run("layout.update", &json!({"element": legend, "headings": [{"text": "Many", "layers": names}]})).unwrap_err();
+    assert!(err.to_string().contains(&format!("a legend's headings name at most {max} layers and classes")), "{err}");
+}

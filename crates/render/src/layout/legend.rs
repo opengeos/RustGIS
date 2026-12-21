@@ -585,7 +585,7 @@ impl RowSizes {
 
 /// A legend's rows with their measures at one size: their point symbols' sides
 /// ([`symbol_sides`]), their heights and their texts' widths ([`RowSizes`]). [`flow`],
-/// [`balanced`], [`widest`] and [`measure`] take a row's size only from these, so the drawing and
+/// [`balanced`], [`widest`] and [`measure_within`] take a row's size only from these, so the drawing and
 /// the fit lay rows out by the one rule, and every column count tried at a size reuses its
 /// measures. Each slice is as long as the rows.
 #[derive(Clone, Copy)]
@@ -1372,17 +1372,24 @@ pub(super) fn column_widths(m: Measured, starts: &[usize]) -> Vec<f32> {
     widths
 }
 
-/// A legend's rows `m` laid into at most `columns` columns as evenly as they go ([`balanced`]): how
-/// wide they are side by side with their gaps, and how tall the tallest, in points.
+/// [`measure_within`] without a box: a heading's block is never split.
+#[cfg(test)]
 pub(super) fn measure(m: Measured, columns: usize) -> (f32, f32) {
+    measure_within(m, columns, f32::INFINITY)
+}
+
+/// A legend's rows `m` laid into at most `columns` columns as evenly as they go ([`balanced`]): how
+/// wide they are side by side with their gaps, and how tall the tallest, in points. In a box
+/// `capacity` points high, a heading's block no taller than that stays whole and one taller is
+/// split, as the drawing lays them (#5196).
+fn measure_within(m: Measured, columns: usize, capacity: f32) -> (f32, f32) {
     #[cfg(test)]
     tests::LAYOUTS_MEASURED.with_borrow_mut(|n| {
         if let Some(n) = n {
             n.push(columns);
         }
     });
-    // Measured without a box, a heading's block is never split.
-    let (starts, height) = balanced(m, columns, f32::INFINITY);
+    let (starts, height) = balanced(m, columns, capacity);
     (across(m, &starts), height)
 }
 
@@ -1994,17 +2001,27 @@ pub(super) fn legend_column(
             break;
         }
         // A heading (#5196) only with room for the first entry under it: a layer's name with the row
-        // under that.
+        // under that, of a WMS or WMTS legend picture one row of its pixels, as under a name alone.
         if let LegendRow::Heading(_) = row {
+            let start = |next: &LegendRow, h: f32| match next {
+                LegendRow::Picture(p) => match &**p {
+                    rustgis_tiles::cache::Payload::Image(pic) => picture_scale(r, pic, ppp * size),
+                    _ => 0.0,
+                },
+                _ => h * ppp,
+            };
             let mut ahead = rows.clone().map(|(((next, &h), _), _)| (next, h));
             let first = match ahead.next() {
                 Some((LegendRow::Head(_), h)) => {
-                    h + ahead.next().filter(|(next, _)| matches!(next, LegendRow::Class(..) | LegendRow::Sizes(..))).map_or(0.0, |(_, h)| h)
+                    let under = ahead
+                        .next()
+                        .filter(|(next, _)| matches!(next, LegendRow::Class(..) | LegendRow::Sizes(..) | LegendRow::Picture(_)));
+                    h * ppp + under.map_or(0.0, |(next, h)| start(next, h))
                 }
-                Some((_, h)) => h,
+                Some((next, h)) => start(next, h),
                 None => 0.0,
             };
-            if y + height + first * ppp > r.bottom() + line * 1e-3 {
+            if y + height + first > r.bottom() + line * 1e-3 {
                 break;
             }
         }
@@ -2317,23 +2334,42 @@ pub fn legend_sizes_asked_mm(map: &mut Map, scale: f64, asked: &LegendAsked) -> 
 /// larger `N` doesn't build.
 fn sizes_asked_mm<const N: usize>(map: &mut Map, scale: f64, asked: &LegendAsked) -> Option<[(f64, f64); N]> {
     const { assert!(N <= MAX_LEGEND_COLUMNS) };
-    asked_measures(map, scale, asked, |m, _| std::array::from_fn(|i| measure_mm(m, i + 1)))
+    asked_measures(map, scale, asked, |m, _| std::array::from_fn(|i| measure_mm(m, i + 1, f32::INFINITY)))
 }
 
 /// [`legend_sizes_asked_mm`] in `columns` columns alone (taken into range as a legend takes them,
 /// [`legend_columns_in_range`]), in mm: what a legend laid out in them needs, no other column
 /// count measured.
 pub fn legend_size_asked_mm(map: &mut Map, scale: f64, asked: &LegendAsked, columns: usize) -> Option<(f64, f64)> {
-    legend_size_asked_unshown_mm(map, scale, asked, columns).map(|(size, _)| size)
+    legend_size_asked_unshown_mm(map, scale, asked, columns, f64::INFINITY).map(|(size, _)| size)
 }
 
 /// [`legend_size_asked_mm`] with, from the same pass, what the legend's headings name that no row
 /// under them shows (#5196): a layer or class the legend leaves out, or the frame doesn't draw at
 /// the renderer's scale denominator `scale`; or a layer whose every listed class another heading
 /// names. Each as `"<heading>": layer '<name>'` or `"<heading>": class '<label>' of '<layer>'`.
-pub fn legend_size_asked_unshown_mm(map: &mut Map, scale: f64, asked: &LegendAsked, columns: usize) -> Option<((f64, f64), Vec<String>)> {
+/// Measured in a box whose rows have `room_h_mm` mm, as the drawing lays them: a heading's block
+/// taller than that is split across the columns (#5196), which a legend without headings never is.
+pub fn legend_size_asked_unshown_mm(
+    map: &mut Map,
+    scale: f64,
+    asked: &LegendAsked,
+    columns: usize,
+    room_h_mm: f64,
+) -> Option<((f64, f64), Vec<String>)> {
     let columns = legend_columns_in_range(columns);
-    asked_measures(map, scale, asked, |m, unshown| (measure_mm(m, columns), unshown.to_vec()))
+    let capacity = (room_h_mm * PT_PER_MM) as f32;
+    asked_measures(map, scale, asked, |m, unshown| (measure_mm(m, columns, capacity), unshown.to_vec()))
+}
+
+/// What the headings of the legend `asked` name that no row under them shows, as
+/// [`legend_size_asked_unshown_mm`] gives it, from its rows alone: nothing measured or fitted.
+/// `None` when a listed layer's complete source can't be read.
+pub fn legend_headings_unshown(map: &mut Map, scale: f64, asked: &LegendAsked) -> Option<Vec<String>> {
+    if asked.headings.is_empty() {
+        return Some(Vec::new());
+    }
+    asked_rows(map, scale, asked, |_, unshown| unshown.to_vec())
 }
 
 /// The rows of the legend `asked` ([`asked_rows`]) measured at its text size, given to `with` with
@@ -2347,10 +2383,10 @@ fn asked_measures<T>(map: &mut Map, scale: f64, asked: &LegendAsked, with: impl 
     })
 }
 
-/// [`measure`] of `m` in `columns` columns, in mm.
-fn measure_mm(m: Measured, columns: usize) -> (f64, f64) {
+/// [`measure_within`] of `m` in `columns` columns of `capacity` points, in mm.
+fn measure_mm(m: Measured, columns: usize, capacity: f32) -> (f64, f64) {
     let mm = 25.4 / 96.0;
-    let (width, height) = measure(m, columns);
+    let (width, height) = measure_within(m, columns, capacity);
     (f64::from(width) * mm, f64::from(height) * mm)
 }
 

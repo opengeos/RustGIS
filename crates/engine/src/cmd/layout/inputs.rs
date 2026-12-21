@@ -155,10 +155,14 @@ fn element_reads(input: &crate::cmd::InputContext<'_>, p: &Value, kind: &str) ->
         && legend_labels(input, layout, frame, p)?.is_none()
         && legend_class_labels(input, layout, frame, p)?.is_none()
         && legend_hidden_classes(input, (layout, frame), &HiddenClasses::NONE, p)?.is_none()
-        && legend_headings(input, (layout, frame), &[], p)?.is_none()
+        && legend_headings(input, (layout, frame), &[], p)?.is_none_or(|h| h.is_empty())
     {
         let mut inputs = object_inputs(input, p)?;
         inputs.state["frame"] = json!(frame);
+        // No headings name no layer: no map to read, so one missing doesn't block it (#5196).
+        if p.get("headings").is_some_and(|v| !v.is_null()) {
+            inputs.state["selectors"] = json!({"headings": []});
+        }
         return Ok(inputs);
     }
     let map = frame_map(input, layout, frame)?;
