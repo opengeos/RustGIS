@@ -874,15 +874,12 @@ impl FeatureSource for ParquetSource {
         {
             return None;
         }
-        let scale = decimal_scale(&desc).map_or(1.0, |s| 10f64.powi(-s));
+        let scale = decimal_scale(&desc);
         let (lo, hi) = (0..md.num_row_groups()).try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), g| {
             let rg = md.row_group(g);
             let s = rg.columns().get(col)?.statistics()?;
-            match (number_stat(s, false), number_stat(s, true)) {
-                (Some(a), Some(b)) => {
-                    let (a, b) = (a * scale, b * scale);
-                    (a.is_finite() && b.is_finite() && a <= b).then(|| (lo.min(a), hi.max(b)))
-                }
+            match (number_stat(s, scale, false), number_stat(s, scale, true)) {
+                (Some(a), Some(b)) => (a.is_finite() && b.is_finite() && a <= b).then(|| (lo.min(a), hi.max(b))),
                 // A row group of nulls only has no bounds.
                 _ if s.null_count_opt() == Some(u64::try_from(rg.num_rows()).ok()?) => Some((lo, hi)),
                 _ => None,
@@ -2655,35 +2652,50 @@ fn stat(s: Option<&Statistics>, max: bool) -> Option<f64> {
 }
 
 /// A numeric column's smallest or largest value in a row group's statistics.
-fn number_stat(s: &Statistics, max: bool) -> Option<f64> {
+fn number_stat(s: &Statistics, scale: Option<i32>, max: bool) -> Option<f64> {
     match s {
-        Statistics::Int32(v) => (if max { v.max_opt() } else { v.min_opt() }).map(|x| f64::from(*x)),
+        Statistics::Int32(v) => (if max { v.max_opt() } else { v.min_opt() }).and_then(|&x| match scale {
+            Some(sc) => scale_i128(i128::from(x), sc),
+            None => Some(f64::from(x)),
+        }),
         // Past 2^53, the next double out, so the bound still holds every value.
-        Statistics::Int64(v) => (if max { v.max_opt() } else { v.min_opt() }).map(|&x| {
-            let y = x as f64;
-            match (y as i128).cmp(&i128::from(x)) {
-                std::cmp::Ordering::Less if max => y.next_up(),
-                std::cmp::Ordering::Greater if !max => y.next_down(),
-                _ => y,
+        Statistics::Int64(v) => (if max { v.max_opt() } else { v.min_opt() }).and_then(|&x| match scale {
+            Some(sc) => {
+                let y = scale_i128(i128::from(x), sc)?;
+                Some(if x.unsigned_abs() > (1 << 53) { step_out(y, max) } else { y })
+            }
+            None => {
+                let y = x as f64;
+                Some(match (y as i128).cmp(&i128::from(x)) {
+                    std::cmp::Ordering::Less if max => y.next_up(),
+                    std::cmp::Ordering::Greater if !max => y.next_down(),
+                    _ => y,
+                })
             }
         }),
         // A number field's bytes are a decimal's.
-        Statistics::ByteArray(v) => (if max { v.max_opt() } else { v.min_opt() }).and_then(|b| outward(decimal_bytes(b.data())?, max)),
+        Statistics::ByteArray(v) => {
+            let sc = scale?;
+            (if max { v.max_opt() } else { v.min_opt() }).and_then(|b| decimal_bound(b.data(), sc, max))
+        }
         Statistics::FixedLenByteArray(v) => {
-            (if max { v.max_opt() } else { v.min_opt() }).and_then(|b| outward(decimal_bytes(b.data())?, max))
+            let sc = scale?;
+            (if max { v.max_opt() } else { v.min_opt() }).and_then(|b| decimal_bound(b.data(), sc, max))
         }
         _ => stat(Some(s), max),
     }
 }
 
-/// A bound rounded to a double, moved out by one step past 2^53, where it may have been rounded
-/// in, so it still holds every value.
-fn outward(v: f64, max: bool) -> Option<f64> {
-    Some(match v.abs() > 9_007_199_254_740_992.0 {
-        true if max => v.next_up(),
-        true => v.next_down(),
-        false => v,
-    })
+/// A byte-stored decimal's bound, moved out by one step past 2^53 (or past 16 bytes) where
+/// rounding could have moved it in.
+fn decimal_bound(b: &[u8], scale: i32, max: bool) -> Option<f64> {
+    let y = decimal_bytes_scaled(b, scale)?;
+    let exact_int = decimal_i128(b).is_some_and(|v| v.unsigned_abs() <= (1u128 << 53));
+    Some(if exact_int { y } else { step_out(y, max) })
+}
+
+fn step_out(v: f64, max: bool) -> f64 {
+    if max { v.next_up() } else { v.next_down() }
 }
 
 fn column_nulls(md: &ParquetMetaData, group: usize, col: usize) -> Option<u64> {
@@ -2734,18 +2746,126 @@ fn decimal_i128(b: &[u8]) -> Option<i128> {
     Some(low.iter().fold(if sign == 0 { 0 } else { -1 }, |v: i128, &x| (v << 8) | i128::from(x)))
 }
 
-/// [`decimal_i128`] as the nearest double, of any length: past 16 bytes (Arrow's 256-bit decimals,
-/// a precision up to 76, or more) the bytes are summed as a double, rounded as a double rounds.
-/// `None` for no bytes, or a value past the largest double.
-fn decimal_bytes(b: &[u8]) -> Option<f64> {
+/// Exact powers of ten held without rounding by an `f64` (10^0 to 10^22).
+const POW10: [f64; 23] =
+    [1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15, 1e16, 1e17, 1e18, 1e19, 1e20, 1e21, 1e22];
+
+/// `n × 10^-scale` as the nearest finite `f64`, avoiding intermediate factor rounding or underflow.
+fn scale_i128(n: i128, scale: i32) -> Option<f64> {
+    if n == 0 {
+        return Some(0.0);
+    }
+    if n.unsigned_abs() <= (1u128 << 53) {
+        if let Ok(s) = usize::try_from(scale)
+            && let Some(&p) = POW10.get(s)
+        {
+            return Some(n as f64 / p);
+        }
+        if scale < 0
+            && let Some(&p) = POW10.get(usize::try_from(scale.unsigned_abs()).unwrap_or(usize::MAX))
+        {
+            let v = n as f64 * p;
+            return v.is_finite().then_some(v);
+        }
+    }
+    let exp = -i64::from(scale);
+    let v: f64 = format!("{n}e{exp}").parse().ok()?;
+    v.is_finite().then_some(if v == 0.0 { 0.0 } else { v })
+}
+
+/// Splits a positive normal `f64` into `(m, e)` with `m` in `[1.0, 2.0)` and `x = m * 2^e`.
+fn split_f64(x: f64) -> (f64, i64) {
+    let bits = x.to_bits();
+    let e = ((bits >> 52) & 0x7ff) as i64 - 1023;
+    let m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));
+    (m, e)
+}
+
+/// `5^k` as `(m, e)` with `m` in `[1.0, 2.0)` and `5^k ≈ m * 2^e`, without intermediate overflow.
+fn pow5(mut k: u32) -> (f64, i64) {
+    let (mut rm, mut re) = (1.0f64, 0i64);
+    let (mut bm, mut be) = (1.25f64, 2i64);
+    while k > 0 {
+        if k & 1 != 0 {
+            let (m, e) = split_f64(rm * bm);
+            (rm, re) = (m, re.saturating_add(be).saturating_add(e));
+        }
+        k >>= 1;
+        if k > 0 {
+            let (m, e) = split_f64(bm * bm);
+            (bm, be) = (m, be.saturating_mul(2).saturating_add(e));
+        }
+    }
+    (rm, re)
+}
+
+/// `m * 2^e` for `m` in `[0.5, 4.0)`, keeping intermediate steps in normal range.
+fn scale_pow2(mut m: f64, mut e: i64) -> Option<f64> {
+    if e > 1030 {
+        return None;
+    }
+    if e < -1080 {
+        return Some(0.0);
+    }
+    while e > 500 {
+        m *= 2f64.powi(500);
+        e -= 500;
+    }
+    while e < -500 {
+        m *= 2f64.powi(-500);
+        e += 500;
+    }
+    let v = m * 2f64.powi(i32::try_from(e).unwrap_or(0));
+    v.is_finite().then_some(v)
+}
+
+/// A big-endian two's complement decimal scaled by `10^-scale` as a finite double. Values fitting
+/// 16 bytes (precision up to 38) are converted to the exact nearest double via [`scale_i128`].
+/// Longer values keep the top 16 significant bytes with a sticky bit (nearest double at scale 0,
+/// and within a few rounding steps for large scales). `None` for no bytes, or past the largest
+/// double.
+fn decimal_bytes_scaled(b: &[u8], scale: i32) -> Option<f64> {
     if let Some(v) = decimal_i128(b) {
-        return Some(v as f64);
+        return scale_i128(v, scale);
     }
     let negative = b.first()? & 0x80 != 0;
-    // A negative value is -(its bits flipped) - 1: summed as a magnitude, which doesn't cancel.
-    let m = b.iter().fold(0.0f64, |m, &x| m * 256.0 + f64::from(if negative { !x } else { x }));
-    let v = if negative { -(m + 1.0) } else { m };
-    v.is_finite().then_some(v)
+    let sign = if negative { 0xff } else { 0x00 };
+    let start = b.iter().position(|&x| x != sign).unwrap_or(b.len());
+    let sig = b.get(start..)?;
+    if sig.is_empty() {
+        return None;
+    }
+    let (head, tail) = sig.split_at(sig.len().min(16));
+    let exp2 = i64::try_from(tail.len()).unwrap_or(i64::MAX).saturating_mul(8);
+    let (mut m, mut e) = if negative {
+        let raw = head.iter().fold(0u128, |v, &x| (v << 8) | u128::from(!x));
+        if tail.iter().all(|&x| x == 0) {
+            match raw.checked_add(1) {
+                Some(top) => {
+                    let (m, e) = split_f64(top as f64);
+                    (m, e.saturating_add(exp2))
+                }
+                None => (1.0, exp2.saturating_add(128)),
+            }
+        } else {
+            let (m, e) = split_f64((raw | 1) as f64);
+            (m, e.saturating_add(exp2))
+        }
+    } else {
+        let raw = head.iter().fold(0u128, |v, &x| (v << 8) | u128::from(x));
+        let top = if tail.iter().any(|&x| x != 0) { raw | 1 } else { raw };
+        let (m, e) = split_f64(top as f64);
+        (m, e.saturating_add(exp2))
+    };
+    if scale > 0 {
+        let (pm, pe) = pow5(scale.unsigned_abs());
+        (m, e) = (m / pm, e.saturating_sub(pe).saturating_sub(i64::from(scale)));
+    } else if scale < 0 {
+        let (pm, pe) = pow5(scale.unsigned_abs());
+        (m, e) = (m * pm, e.saturating_add(pe).saturating_add(i64::from(scale.unsigned_abs())));
+    }
+    let mag = scale_pow2(m, e)?;
+    Some(if negative && mag != 0.0 { -mag } else { mag })
 }
 
 /// The note for the decimal fields a Double may round (#3539): those stored as 64-bit integers or
@@ -2755,9 +2875,14 @@ fn decimal_bytes(b: &[u8]) -> Option<f64> {
 pub(super) fn rounded_decimals_note(md: &ParquetMetaData, fields: &[Field], cols: &[usize]) -> Option<crate::loss::Note> {
     const EXACT: u64 = 1 << 53;
     let schema = md.file_metadata().schema_descr();
-    let counts: Vec<usize> = cols
+    let counts: Vec<usize> = fields
         .iter()
-        .map(|&col| {
+        .zip(cols)
+        .map(|(field, &col)| {
+            // Nested columns are read as exact JSON text, never rounded to a Double.
+            if field.ty != FieldType::Double {
+                return 0;
+            }
             let c = schema.column(col);
             let wide = matches!(c.physical_type(), Physical::INT64 | Physical::FIXED_LEN_BYTE_ARRAY | Physical::BYTE_ARRAY);
             if !wide || decimal_scale(&c).is_none() {
@@ -3138,31 +3263,44 @@ impl ColumnValues {
 fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budget<'_>) -> Result<ColumnValues> {
     let desc = rg.metadata().column(col).column_descr_ptr();
     let max_def = desc.max_def_level();
-    let scale = decimal_scale(&desc).map(|s| 10f64.powi(-s));
+    let scale = decimal_scale(&desc);
     // The column's kind, worked out once rather than for each value.
     let clock = clock_kind(&desc);
     let temporal = matches!(field_type(&desc), Some(FieldType::Date | FieldType::DateTime));
     let mut flags = Vec::new();
+    let name = rg.metadata().column(col).column_path().string();
     if let Some(scale) = scale.filter(|_| matches!(desc.physical_type(), Physical::FIXED_LEN_BYTE_ARRAY | Physical::BYTE_ARRAY)) {
         // A decimal stored as bytes. A value its bytes can't give (none, or past the largest
         // double) is read as empty and said as one that isn't a number.
         let mut number = |b: Option<&[u8]>| {
-            let v = b.map(|b| decimal_bytes(b).map(|v| v * scale).filter(|v| v.is_finite()));
+            let v = b.map(|b| decimal_bytes_scaled(b, scale));
             flags.push(if matches!(v, Some(None)) { INVALID } else { 0 });
             v.flatten().map(Value::Float).unwrap_or_default()
         };
         let values = match read_binary(rg, col, take, budget, <[u8]>::len, None)? {
             Some(bytes) => bytes.iter().map(|v| number(v.as_ref().map(ByteArray::data))).collect(),
-            None => match column_reader_within(rg, col, budget.limit)?.0 {
-                ColumnReader::FixedLenByteArrayColumnReader(mut r) => {
-                    read_column(&mut r, take, max_def)?.iter().map(|v| number(v.as_ref().map(|b| b.data()))).collect()
+            None => {
+                let (reader, note) = column_reader_within(rg, col, budget.limit)?;
+                match reader {
+                    ColumnReader::FixedLenByteArrayColumnReader(mut r) => {
+                        let place = format!("row group {}, column '{name}'", budget.group);
+                        note.left.store(budget.left.get(), Ordering::Relaxed);
+                        let mut charge = |b: &parquet::data_type::FixedLenByteArray| {
+                            budget.charge(b.data().len(), &name)?;
+                            note.left.store(budget.left.get(), Ordering::Relaxed);
+                            Ok(())
+                        };
+                        read_column_with(&mut r, take, max_def, &Pace { watch: None }, Some(&place), &mut charge)?
+                            .iter()
+                            .map(|v| number(v.as_ref().map(|b| b.data())))
+                            .collect()
+                    }
+                    _ => Vec::new(),
                 }
-                _ => Vec::new(),
-            },
+            }
         };
         return Ok(ColumnValues { values, flags });
     }
-    let name = rg.metadata().column(col).column_path().string();
     let mut int = |v: Option<i64>| {
         flags.push(0u8);
         if let Some(unit) = clock {
@@ -3197,7 +3335,15 @@ fn read_values(rg: &dyn RowGroupReader, col: usize, take: &[bool], budget: &Budg
         }
         match (v, scale) {
             (None, _) => Value::Null,
-            (Some(i), Some(f)) => Value::Float(i as f64 * f),
+            (Some(i), Some(s)) => match scale_i128(i128::from(i), s) {
+                Some(f) => Value::Float(f),
+                None => {
+                    if let Some(flag) = flags.last_mut() {
+                        *flag = INVALID;
+                    }
+                    Value::Null
+                }
+            },
             (Some(i), None) => Value::Int(i),
         }
     };

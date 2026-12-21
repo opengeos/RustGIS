@@ -4817,7 +4817,7 @@ fn geoparquet_columns_not_kept_or_read_as_numbers_are_said() {
         ds.features[0].attrs,
         vec![
             Value::Text("a".into()),
-            Value::Float(12345.0 * 10f64.powi(-2)),
+            Value::Float(123.45),
             Value::DateTime(crate::DateTime::with_offset(1_790_856_000_000_000, 0).unwrap()),
             Value::DateTime(crate::DateTime::local(1_790_856_000_000_000).unwrap()),
             Value::Date(crate::Date::from_days(20_727).unwrap())
@@ -7302,7 +7302,7 @@ fn geoparquet_field_range_refuses_unsigned_and_missing_statistics() {
     assert!(kinds.contains(&("count", FieldType::Integer)) && kinds.contains(&("bare", FieldType::Double)), "{kinds:?}");
     assert_eq!(source.field_range("count"), None);
     assert_eq!(source.field_range("bare"), None);
-    assert_eq!(source.field_range("price"), Some((-50.0 * 10f64.powi(-2), 12_345.0 * 10f64.powi(-2))));
+    assert_eq!(source.field_range("price"), Some((-0.5, 123.45)));
     let (lo, hi) = source.field_range("big").unwrap();
     assert!(i128::from(big) <= hi as i128 && lo as i128 <= -i128::from(big), "{lo} {hi}");
 }

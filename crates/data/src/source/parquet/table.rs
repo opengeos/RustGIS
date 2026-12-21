@@ -478,9 +478,8 @@ mod tests {
         };
         let codes =
             |notes: &crate::loss::Notes| -> Vec<(Option<LossCode>, String)> { notes.iter().map(|n| (n.loss, n.text.clone())).collect() };
-        let scaled = |n: i128, s: i32| n as f64 * 10f64.powi(-s);
 
-        let exact = file([1_234_567_890, -5], [Some(be(1, 1)), None], [be(-7, 32), be(42, 32)]);
+        let exact = file([1_234_567_890, -5], [Some(be(3, 1)), None], [be(-7, 32), be(42, 32)]);
         assert_eq!(exact.info().fields.iter().map(|f| f.ty).collect::<Vec<_>>(), [FieldType::Double; 3]);
         assert_eq!(codes(&exact.info().notes), []);
         let (ds, report) = crate::source::materialize(&exact).unwrap();
@@ -489,12 +488,12 @@ mod tests {
         assert_eq!(
             rows,
             [
-                vec![Value::Float(scaled(1_234_567_890, 2)), Value::Float(scaled(1, 3)), Value::Float(-7.0)],
-                vec![Value::Float(scaled(-5, 2)), Value::Null, Value::Float(42.0)],
+                vec![Value::Float(12_345_678.9), Value::Float(0.003), Value::Float(-7.0)],
+                vec![Value::Float(-0.05), Value::Null, Value::Float(42.0)],
             ]
         );
 
-        // Past 16 bytes, a value is summed as a double: 2^200, and -2^200 - 1, which rounds to -2^200.
+        // Past 16 bytes, the top 16 significant bytes give 2^200 and -2^200 - 1 (which rounds to -2^200).
         let mut big = vec![0u8; 32];
         big[6] = 1;
         let negative: Vec<u8> = big.iter().map(|b| !b).collect();
@@ -507,12 +506,33 @@ mod tests {
         assert_eq!(
             rows,
             [
-                vec![Value::Float(scaled((1 << 53) + 1, 2)), Value::Null, Value::Float(2f64.powi(200))],
+                vec![Value::Float(90_071_992_547_409.93), Value::Null, Value::Float(2f64.powi(200))],
                 vec![Value::Float(0.0), Value::Null, Value::Float(-(2f64.powi(200)))],
             ]
         );
         // The report's notices carry the table's name.
         let unread = (Some(LossCode::DroppedValue), "t: 1 value isn't a number and was read as empty, in 'var'".to_string());
         assert!(codes(&report.messages).contains(&unread), "{:?}", codes(&report.messages));
+
+        // Extreme scale (324, where 10^-324 underflows to 0.0 as a standalone factor) still scales
+        // accurately instead of collapsing to 0.0.
+        let tiny_schema = parquet::schema::parser::parse_message_type(
+            "message m { REQUIRED BINARY d (DECIMAL(324,324)); REQUIRED INT32 tenth (DECIMAL(4,1)); }",
+        )
+        .unwrap();
+        let mut w = parquet::file::writer::SerializedFileWriter::new(Vec::new(), Arc::new(tiny_schema), Arc::default()).unwrap();
+        let mut rg = w.next_row_group().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        let ten38: i128 = 100_000_000_000_000_000_000_000_000_000_000_000_000;
+        col.typed::<ByteArrayType>().write_batch(&[ByteArray::from(ten38.to_be_bytes().to_vec())], None, None).unwrap();
+        col.close().unwrap();
+        let mut col = rg.next_column().unwrap().unwrap();
+        col.typed::<parquet::data_type::Int32Type>().write_batch(&[3], None, None).unwrap();
+        col.close().unwrap();
+        rg.close().unwrap();
+        let reader = SerializedFileReader::new(bytes::Bytes::from(w.into_inner().unwrap())).unwrap();
+        let tiny = ParquetTable::new(Arc::new(reader), "t", None);
+        let (ds, _) = crate::source::materialize(&tiny).unwrap();
+        assert_eq!(ds.features[0].attrs, [Value::Float(1e-286), Value::Float(0.3)]);
     }
 }
