@@ -165,8 +165,15 @@ pub(crate) fn parse_typed(text: &str) -> Result<Vec<f64>, String> {
     text.split(['\n', ';'])
         .map(str::trim)
         .filter(|piece| !piece.is_empty())
-        .map(|piece| crate::chrome::parse_scale(piece).ok_or_else(|| piece.to_string()))
+        .map(|piece| crate::chrome::parse_scale(piece).map(whole_if_near).ok_or_else(|| piece.to_string()))
         .collect()
+}
+
+/// A typed shorthand such as `2.3k` multiplies to 2299.9999999999995: the whole number it is
+/// meant as. A scale further from a whole one is kept, for `ui.scaleList` to refuse.
+fn whole_if_near(scale: f64) -> f64 {
+    let whole = scale.round();
+    if (scale - whole).abs() <= 1e-9 * whole.abs().max(1.0) { whole } else { scale }
 }
 
 /// A list as Settings shows it for editing: one scale a line.
@@ -203,6 +210,8 @@ mod tests {
         assert_eq!(parse_typed("1:500\n1:1,000; 2.5k\n\n  10000 "), Ok(vec![500.0, 1000.0, 2500.0, 10000.0]));
         let list = [1.0, 500.0, 1000.0, 25_000.0, 100_000_001.0, 1e9];
         assert_eq!(parse_typed(&typed(&list)), Ok(list.to_vec()));
+        assert_eq!(parse_typed("2.3k; 1:4.1k; 0.29m"), Ok(vec![2300.0, 4100.0, 290_000.0]));
+        assert_eq!(parse_typed("1:2500.5"), Ok(vec![2500.5]));
         assert_eq!(parse_typed("1:500\nlots"), Err("lots".to_string()));
         assert_eq!(parse_typed(""), Ok(vec![]));
     }
