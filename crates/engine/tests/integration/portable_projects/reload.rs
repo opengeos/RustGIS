@@ -2019,3 +2019,90 @@ fn reload_generic_gdal_layer_reports_selected_zm_loss_but_not_xy_or_other_famili
         assert_eq!(xs, [2.0, 8.0]);
     }
 }
+
+/// A project of one layer, `Survey`, shown converted by GDAL or from a DuckDB file's table, whose
+/// original is gone and whose saved conversion is there but not kept (outside its program's cache).
+fn not_kept_project(f: &Fixture, duckdb: bool) -> std::path::PathBuf {
+    use rustgis_engine::{
+        data::source::Family,
+        map::source::{DuckdbOrigin, GdalOrigin, SourceLayer},
+    };
+    let original = f.file(if duckdb { "removed.duckdb" } else { "removed.gdb" });
+    let converted = f.file(if duckdb { "converted.parquet" } else { "converted.fgb" });
+    io::write_path(&points(&["rank"], Some(8.0)), &converted).unwrap();
+    let handle = rustgis_engine::data::source::open_path(&converted, None).unwrap();
+    let mut source = SourceLayer::from_path(converted.to_str().unwrap(), None, handle);
+    if duckdb {
+        source.duckdb = Some(DuckdbOrigin {
+            sql: None,
+            database: Some(original.to_str().unwrap().into()),
+            table: Some("survey".into()),
+            crs: None,
+            family: Family::Points,
+        });
+    } else {
+        source.gdal =
+            Some(GdalOrigin { path: original.to_str().unwrap().into(), layer: "survey".into(), family: Some(Family::Points), crs: None });
+    }
+    let mut s = session();
+    s.map_mut().add_streamed("Survey", source);
+    let project = f.file("survey.rgis");
+    s.run("project.saveAs", &json!({"path": project})).unwrap();
+    project
+}
+
+/// The saved-conversion notices said since `mark`.
+fn saved_conversion_notices(s: &Session, mark: u64) -> Vec<String> {
+    s.notices_since(mark).iter().filter(|n| n.text.contains("saved conversion")).map(|n| n.text.clone()).collect()
+}
+
+/// A window shows a project at once when a GDAL layer's or a DuckDB table's saved conversion is
+/// there but not kept, making it again off the frame (#5113): the layer waits, and what lands is
+/// what the command line meets as the project opens, here the saved conversion (the original is
+/// gone), said once in the same words.
+#[test]
+fn a_window_makes_conversions_not_kept_again_off_the_frame_and_shows_the_saved_ones() {
+    for duckdb in [false, true] {
+        let f = Fixture::new(if duckdb { "not-kept-duckdb" } else { "not-kept-gdal" });
+        let project = not_kept_project(&f, duckdb);
+        let mut cli = session();
+        let cli_mark = cli.notice_mark();
+        cli.run("project.open", &json!({"path": project})).unwrap();
+        let said = saved_conversion_notices(&cli, cli_mark);
+        assert_eq!(said.len(), 1, "{:?}", cli.notices_since(cli_mark));
+
+        let mut w = window();
+        let mark = w.notice_mark();
+        w.run("project.open", &json!({"path": project})).unwrap();
+        let source = w.map().layers[0].source.as_ref().unwrap();
+        assert!(source.reconverting() && source.error.is_none(), "made again before the window showed the project: {:?}", source.error);
+        assert!(saved_conversion_notices(&w, mark).is_empty());
+        let source = w.map_mut().layers[0].source.as_mut().unwrap();
+        source.wait_open(std::time::Duration::from_secs(60)).unwrap();
+        assert!(source.is_open() && !source.reconverting());
+        w.notice_landed_rasters();
+        w.notice_landed_rasters();
+        assert_eq!(saved_conversion_notices(&w, mark), said);
+        assert_eq!(first_point(&w.map().layers[0].load_all().unwrap()), Coord::new(8.0, 48.0));
+    }
+}
+
+/// Cancel on a GDAL layer whose conversion a window is making again keeps the layer as its
+/// project saved it (its saved conversion and GDAL settings), failing as cancelled, with no
+/// saved-conversion notice (#5113).
+#[test]
+fn cancelling_a_gdal_conversion_made_again_keeps_the_layer_as_saved() {
+    let f = Fixture::new("not-kept-cancel");
+    let project = not_kept_project(&f, false);
+    let mut w = window();
+    let mark = w.notice_mark();
+    w.run("project.open", &json!({"path": project})).unwrap();
+    let source = w.map_mut().layers[0].source.as_mut().unwrap();
+    let (path, gdal) = (source.path.clone(), source.gdal.clone());
+    assert!(source.reconverting() && gdal.is_some());
+    source.cancel_opening();
+    assert_eq!(source.wait_open(std::time::Duration::from_secs(60)), Err("opening the layer was cancelled".into()));
+    assert_eq!((&source.path, &source.gdal), (&path, &gdal));
+    w.notice_landed_rasters();
+    assert!(saved_conversion_notices(&w, mark).is_empty());
+}

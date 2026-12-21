@@ -4138,6 +4138,8 @@ impl Session {
         for note in cmd::project::conversion_notices(converted) {
             self.say(note);
         }
+        // A conversion made again off the frame that failed, its saved one shown instead (#5113).
+        cmd::project::say_conversion_fallbacks(self);
         for (loss, note) in not_utf8 {
             match loss {
                 Some(code) => self.notify_loss(code, note),

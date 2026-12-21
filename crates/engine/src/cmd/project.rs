@@ -482,8 +482,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                         unread.add(1, &layer.name);
                     }
                 }
-                // Its DuckDB tables whose conversion is gone are converted in place too, as
-                // before #4605; a failure stays with the layer, which the session says.
+                // Its GDAL layers and DuckDB tables whose conversion is gone or not kept are
+                // converted in place too, as before #4605; a failure stays with the layer, which
+                // the session says.
                 if reconversion_needs_open(layer) {
                     converted = true;
                     // Inside the read's password scope, as when `repair` converted it: the
@@ -582,9 +583,10 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
         });
     }
-    // Its DuckDB tables whose conversion is gone are converted again off the frame, landing as
-    // the window draws with the status row's Cancel; their failures and notes are said then
-    // (`Session::notice_landed_rasters`), as for a layer converted in place (#4605).
+    // Its GDAL layers and DuckDB tables whose conversion is gone or not kept are converted again
+    // off the frame, landing as the window draws with the status row's Cancel; their failures
+    // and notes are said then (`Session::notice_landed_rasters`), as for a layer converted in
+    // place (#4605, #5113).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(still) = deferred_reconversions {
         rustgis_data::source::remote::with_captured_still(Some(still), || {
@@ -1056,7 +1058,8 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
     })
 }
 
-/// A saved DuckDB table whose conversion is gone, which a window converts again off the frame
+/// A saved GDAL layer or DuckDB table whose conversion is gone or not kept, which a window
+/// converts again off the frame
 /// ([`rustgis_map::source::SourceLayer::reconvert_off_frame`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn reconversion_needs_open(layer: &rustgis_map::Layer) -> bool {

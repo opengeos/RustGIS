@@ -1950,8 +1950,8 @@ impl Project {
     /// with their affected part, each saying `when` it was made. Table ids absent from older
     /// formats are filled in for compatibility. The saved point clouds and database layers it is
     /// told to defer are left for a window to open off the frame, and with the point clouds, the
-    /// rasters read from their files (or from the project) and the DuckDB tables whose conversion
-    /// is gone.
+    /// rasters read from their files (or from the project) and the GDAL layers and DuckDB tables
+    /// whose conversion is gone or not kept.
     fn repair(
         &mut self,
         opened: bool,
@@ -2277,7 +2277,7 @@ impl Project {
                         && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
                         // A window opens these off the frame once the project is in
                         // (`connection_logins::resolve_project` for database layers), and makes
-                        // a DuckDB table's missing conversion again there (#4605).
+                        // a GDAL layer's or DuckDB table's conversion again there (#4605, #5113).
                         && !(defer_point_clouds && (src.reopens_assigned_point_cloud() || src.reconverts_at_open())
                             || defer_databases && crate::connections::defers_database(src))
                     {
