@@ -635,7 +635,8 @@ pub(crate) fn forget_untracked(tracked: &HashMap<String, u64>) -> impl Sized + u
     (removed_archives, removed_leaves)
 }
 
-/// What the archive header cache currently holds for an archive, without starting a read.
+/// Diagnostic/test snapshot of what the archive header cache holds, without starting a read.
+#[doc(hidden)]
 #[derive(Clone, Debug)]
 pub enum CachedInfo {
     /// No entry is cached for this archive.
@@ -648,7 +649,11 @@ pub enum CachedInfo {
     Failed(String),
 }
 
-/// Looks at what the archive header cache holds for `archive` without starting a read.
+/// Diagnostic/test inspection of what the archive header cache holds for `archive`, without
+/// starting a read. Unlike [`info`], this skips [`crate::cache::check_still`] and the
+/// `archive_epoch` / `if_archive_current` gates, so it must not drive loading or production
+/// behaviour.
+#[doc(hidden)]
 pub fn peek_info(archive: &str) -> CachedInfo {
     if let Err(e) = crate::logins::check(archive) {
         return CachedInfo::Failed(e.to_string());
@@ -2383,10 +2388,17 @@ pub(crate) mod tests {
 
     #[test]
     fn peek_info_reports_cache_state_without_starting_a_read() {
+        struct Remove(&'static str);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                archives().lock().unwrap_or_else(|e| e.into_inner()).remove(self.0);
+            }
+        }
         let _turn = crate::cache::turn();
         crate::cache::clear();
         crate::cache::set_fetcher(|url, _done| panic!("peek_info must not fetch {url}"));
         let url = "https://example.invalid/peek-info-test.pmtiles";
+        let _cleanup = Remove(url);
         assert!(matches!(peek_info(url), CachedInfo::Absent));
         assert!(!archives().lock().unwrap().contains_key(url), "peek_info must not insert Loading");
         archives().lock().unwrap().insert(url.into(), State::Loading(Vec::new()));
@@ -2417,6 +2429,5 @@ pub(crate) mod tests {
             CachedInfo::Failed(msg) => assert_eq!(msg, "boom"),
             other => panic!("expected Failed, got {other:?}"),
         }
-        archives().lock().unwrap().remove(url);
     }
 }
