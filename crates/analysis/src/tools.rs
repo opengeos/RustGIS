@@ -14557,6 +14557,7 @@ mod tests {
             ("split", "split"),
             ("tabulateIntersection", "classes"),
             ("repairGeometry", ""),
+            ("compareRepairs", ""),
         ] {
             for (a, b) in [(&trap, &around), (&around, &trap)] {
                 let layer_of = |name: &str, g: &Geometry| {

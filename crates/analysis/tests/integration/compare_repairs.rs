@@ -241,3 +241,26 @@ fn tables_and_missing_layers_are_refused() {
     assert!(rustgis_analysis::run("compareRepairs", &table_only, &json!({"input": "nope"})).is_err());
     assert!(rustgis_analysis::run("compareRepairs", &table_only, &json!({})).is_err());
 }
+
+/// A local engineering drawing has no place on the ground: its areas, and the areas between the
+/// rules, are empty and said, while parts and `differ` are still given.
+#[test]
+fn a_drawing_without_a_place_has_no_areas() {
+    let unclosed: Vec<(f64, f64)> = square(0.0, 0.0, 10.0)[..4].to_vec();
+    let mut l = layer(GeometryType::Polygon, vec![Some(multi(&[&[&unclosed]]))]);
+    l.ds.crs = Some(rustgis_data::raster::Crs::Engineering);
+    l.ds.held_in = rustgis_data::raster::Crs::Engineering;
+    let r = run(&l);
+    let t = table(&r);
+    assert_eq!(t.features.len(), 1);
+    for field in ["smh_area_m2", "eo_area_m2", "eo_added_m2", "eo_removed_m2"] {
+        assert_eq!(float(t, 0, field), None, "{field}");
+    }
+    assert_eq!(int(t, 0, "smh_parts"), Some(1));
+    assert_eq!(differ(t, 0), Some(false));
+    assert!(
+        r.messages.iter().any(|m| m.starts_with("Compare Repairs: the areas of 1 feature couldn't be measured on the ground (")),
+        "{:?}",
+        r.messages
+    );
+}

@@ -118,43 +118,40 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     out.fields = fields.iter().map(|(name, kind)| Field::new(*name, *kind)).collect();
 
     let no_memory = |e: TryReserveError| format!("{TOOL}: not enough memory for the comparison: {e}");
-    let mut found: Vec<Row> = Vec::new();
+    // Each chunk's rows become the table's features as the chunk is done, so the rows of every
+    // invalid feature are never held beside the table.
+    let mut list: Vec<Feature> = Vec::new();
+    let (mut differ, mut unknown, mut unmeasured, mut no_difference) = (0usize, 0usize, 0usize, 0usize);
+    let float = |v: Option<f64>| v.map_or(Value::Null, Value::Float);
+    let int = |v: Option<i64>| v.map_or(Value::Null, Value::Int);
     crate::control::begin(rows.len());
     for chunk in rows.chunks(CHUNK) {
         // Each feature on several cores for many (#1252), in their order, as on one thread.
         let made = crate::parallel::try_map(chunk, PARALLEL_FEATURES, || (), |_, _, row| compare(ds, *row, to.as_ref()))?;
-        let invalid = made.iter().filter(|r| r.is_some()).count();
-        found.try_reserve(invalid).map_err(no_memory)?;
-        found.extend(made.into_iter().flatten());
-    }
-
-    let mut list: Vec<Feature> = Vec::new();
-    list.try_reserve_exact(found.len()).map_err(no_memory)?;
-    let (mut differ, mut unknown, mut unmeasured, mut no_difference) = (0usize, 0usize, 0usize, 0usize);
-    let float = |v: Option<f64>| v.map_or(Value::Null, Value::Float);
-    let int = |v: Option<i64>| v.map_or(Value::Null, Value::Int);
-    for r in found {
-        crate::control::check()?;
-        differ += usize::from(r.differ == Some(true));
-        unknown += usize::from(r.differ.is_none());
-        unmeasured += usize::from(r.unmeasured);
-        no_difference += usize::from(r.no_difference);
-        let id = i64::try_from(r.id).map_or(Value::Null, Value::Int);
-        let attrs = vec![
-            id,
-            Value::Text(r.smh.repairs),
-            float(r.smh.area),
-            int(r.smh.parts),
-            int(r.smh.holes),
-            Value::Text(r.eo.repairs),
-            float(r.eo.area),
-            int(r.eo.parts),
-            int(r.eo.holes),
-            float(r.added),
-            float(r.removed),
-            r.differ.map_or(Value::Null, Value::Bool),
-        ];
-        list.push(Feature::new(r.id, None, attrs));
+        list.try_reserve(made.iter().filter(|r| r.is_some()).count()).map_err(no_memory)?;
+        for r in made.into_iter().flatten() {
+            differ += usize::from(r.differ == Some(true));
+            unknown += usize::from(r.differ.is_none());
+            unmeasured += usize::from(r.unmeasured);
+            no_difference += usize::from(r.no_difference);
+            let mut attrs = Vec::new();
+            attrs.try_reserve_exact(fields.len()).map_err(no_memory)?;
+            attrs.extend([
+                i64::try_from(r.id).map_or(Value::Null, Value::Int),
+                Value::Text(r.smh.repairs),
+                float(r.smh.area),
+                int(r.smh.parts),
+                int(r.smh.holes),
+                Value::Text(r.eo.repairs),
+                float(r.eo.area),
+                int(r.eo.parts),
+                int(r.eo.holes),
+                float(r.added),
+                float(r.removed),
+                r.differ.map_or(Value::Null, Value::Bool),
+            ]);
+            list.push(Feature::new(r.id, None, attrs));
+        }
     }
     let invalid = list.len();
     out.features = list.into();
@@ -187,7 +184,7 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     }
     if unmeasured > 0 {
         let why = no_place.unwrap_or_else(|| "some of their places can't be given in longitude/latitude".to_string());
-        messages.push(format!("{TOOL}: areas of {} couldn't be measured on the ground ({why}) and are empty", features(unmeasured)));
+        messages.push(format!("{TOOL}: the areas of {} couldn't be measured on the ground ({why}) and are empty", features(unmeasured)));
     }
     Ok(ToolResult { findings: None, output: Output::Table(out), messages, losses: Vec::new() })
 }
@@ -220,12 +217,14 @@ fn compare(ds: &Dataset, row: usize, to: Option<&rustgis_data::raster::Reproject
     };
     let smh_shape = smh.shape();
 
-    let mut unmeasured = false;
+    // No area, as a measure: empty when areas can't be measured on the ground at all.
+    let zero = (polygon && to.is_some()).then_some(0.0);
+    let mut unmeasured = polygon && to.is_none();
     let mut measure = |g: Option<&Geometry>| -> Option<f64> {
         if !polygon {
             return None;
         }
-        let Some(g) = g else { return Some(0.0) };
+        let Some(g) = g else { return zero };
         let area = ground_area(g, to);
         unmeasured |= area.is_none();
         area
@@ -243,14 +242,14 @@ fn compare(ds: &Dataset, row: usize, to: Option<&rustgis_data::raster::Reproject
     // What Even-Odd's result adds to Shells Minus Holes', and takes from it.
     let mut no_difference = false;
     let (added, removed, differ) = match (smh_shape, eo_shape) {
-        (Some(a), Some(b)) if a == b => (polygon.then_some(0.0), polygon.then_some(0.0), Some(false)),
+        (Some(a), Some(b)) if a == b => (zero, zero, Some(false)),
         (Some(a), Some(b)) if polygon => {
             let mut outside = |x: Option<&Geometry>, y: Option<&Geometry>| -> Option<Option<f64>> {
                 match (x, y) {
-                    (None, _) => Some(Some(0.0)),
+                    (None, _) => Some(zero),
                     (Some(x), None) => Some(measure(Some(x))),
                     (Some(x), Some(y)) => match repair::difference(x, y, &web_has_room) {
-                        Ok(rings) if rings.is_empty() => Some(Some(0.0)),
+                        Ok(rings) if rings.is_empty() => Some(zero),
                         Ok(rings) => Some(measure(Some(&Geometry::Polygon(rings)))),
                         Err(_) => None,
                     },
@@ -262,8 +261,10 @@ fn compare(ds: &Dataset, row: usize, to: Option<&rustgis_data::raster::Reproject
             let (added, removed) = (added.flatten(), removed.flatten());
             // The same area either way, from rings written differently, isn't a difference; without
             // the overlay's answer, the geometries tell.
+            // With no area between them, a different count of parts or holes is still a difference.
             let same = !no_difference && added == Some(0.0) && removed == Some(0.0);
-            (added, removed, Some(!same))
+            let shaped = smh_side.parts != eo_side.parts || smh_side.holes != eo_side.holes;
+            (added, removed, Some(!same || shaped))
         }
         (Some(a), Some(b)) => (None, None, Some(a != b)),
         _ => (None, None, None),
