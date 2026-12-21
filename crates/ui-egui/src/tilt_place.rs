@@ -17,14 +17,14 @@ use rustgis_engine::map::camera::NEAR;
 /// The perspective of a tilted `h` px tall view of `cam`, worked out once for many points: the
 /// cosine and sine of its pitch and the eye's distance (see `Camera::project_raised`).
 #[derive(Clone, Copy)]
-pub(crate) struct Eye {
+struct Eye {
     c: f64,
     s: f64,
     d: f64,
 }
 
 impl Eye {
-    pub(crate) fn of(cam: &Camera, h: f64) -> Self {
+    fn of(cam: &Camera, h: f64) -> Self {
         let (_, ds, dc) = cam.eye(h);
         let d = ds.hypot(dc).max(1e-9);
         Eye { c: dc / d, s: ds / d, d }
