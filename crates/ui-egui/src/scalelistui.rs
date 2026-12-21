@@ -173,7 +173,9 @@ pub(crate) fn parse_typed(text: &str) -> Result<Vec<f64>, String> {
 /// meant as. A scale further from a whole one is kept, for `ui.scaleList` to refuse.
 fn whole_if_near(scale: f64) -> f64 {
     let whole = scale.round();
-    if (scale - whole).abs() <= 1e-9 * whole.abs().max(1.0) { whole } else { scale }
+    // Within floating-point rounding only (about 5e-13 of 2,300 for 2.3k), so a real fraction,
+    // however large the scale, still reaches `ui.scaleList` and is refused there.
+    if (scale - whole).abs() <= 1e-12 * whole.abs().max(1.0) { whole } else { scale }
 }
 
 /// A list as Settings shows it for editing: one scale a line.
@@ -212,6 +214,7 @@ mod tests {
         assert_eq!(parse_typed(&typed(&list)), Ok(list.to_vec()));
         assert_eq!(parse_typed("2.3k; 1:4.1k; 0.29m"), Ok(vec![2300.0, 4100.0, 290_000.0]));
         assert_eq!(parse_typed("1:2500.5"), Ok(vec![2500.5]));
+        assert_eq!(parse_typed("1:999999999.5; 1:600000000.4"), Ok(vec![999_999_999.5, 600_000_000.4]));
         assert_eq!(parse_typed("1:500\nlots"), Err("lots".to_string()));
         assert_eq!(parse_typed(""), Ok(vec![]));
     }

@@ -625,12 +625,15 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         let scales = crate::scalelistui::scales(app).to_vec();
         let off = |s: f64| (scale / s - 1.0).abs();
         let current = scales.iter().copied().filter(|s| off(*s) < 1e-6).min_by(|a, b| off(*a).total_cmp(&off(*b)));
-        for s in scales {
-            if ui.selectable_label(current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
-                let _ = app.run("map.setScale", json!({"scale": s}));
-                ui.close();
+        // A list of up to 40 scales is taller than a short window: it scrolls.
+        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+            for s in scales {
+                if ui.selectable_label(current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
+                    let _ = app.run("map.setScale", json!({"scale": s}));
+                    ui.close();
+                }
             }
-        }
+        });
     });
     // The map's zoom level, bearing and pitch; clicking them on a turned or tilted map
     // faces north and looks straight down again.
