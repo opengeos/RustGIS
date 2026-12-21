@@ -8631,4 +8631,66 @@ mod tests {
         let saved = ["Settings", "Help", "Edit", "Share", "Edit"].iter().map(|t| t.to_string()).collect();
         assert_eq!(current_hidden_tabs(saved), vec!["Edit".to_string(), "Publish".to_string()]);
     }
+
+    /// A press and release at `at`, as a mouse does in separate frames (`held`), or in one frame
+    /// (a quick tap). `finger`: no hover before the press and `PointerGone` after the release, as a
+    /// finger tap in a browser gives.
+    fn tap_at(h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2, held: bool, finger: bool) {
+        let button = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        if !finger {
+            h.event(egui::Event::PointerMoved(at));
+            h.step();
+        }
+        if held {
+            h.event(button(true));
+            h.step();
+            h.step();
+            h.event(button(false));
+        } else {
+            h.input_mut().events.extend([button(true), button(false)]);
+        }
+        if finger {
+            h.step();
+            h.event(egui::Event::PointerGone);
+        }
+        h.run();
+    }
+
+    fn cities_heat(h: &egui_kittest::Harness<'_, RustGisApp>) -> rustgis_engine::map::effects::HeatMap {
+        h.state().session.map().layer_by_name("Cities").unwrap().aggregation.as_ref().unwrap().heat.clone().unwrap()
+    }
+
+    /// Heat Map's Weight and Colours open inside the menu and take a pick, by mouse, by a quick tap
+    /// and by a finger tap, and the menu stays until a click outside it (#4529): a dropdown's list is
+    /// a popup of its own, and egui keeps one popup open, so it closed the menu instead.
+    #[test]
+    fn a_heat_map_menu_choice_opens_and_takes_a_pick() {
+        for (held, finger) in [(true, false), (false, false), (false, true)] {
+            let mut app = cities();
+            app.run("layer.aggregation", json!({"layer": "Cities", "shape": "heatmap"})).unwrap();
+            let mut h = tab_harness(app, feature_style_groups);
+            h.get_by_label("Heat Map").click();
+            h.run();
+            assert!(h.query_by_label("Radius").is_some(), "the menu opens");
+            let at = h.query_all_by_label_contains("Weight").next().unwrap().rect().center();
+            tap_at(&mut h, at, held, finger);
+            assert!(h.query_by_label("Radius").is_some(), "the menu is still shown (held: {held}, finger: {finger})");
+            assert!(h.query_by_label("pop_max").is_some(), "the Weight list is shown (held: {held}, finger: {finger})");
+            let at = h.get_by_label("pop_max").rect().center();
+            tap_at(&mut h, at, held, finger);
+            assert_eq!(cities_heat(&h).weight.as_deref(), Some("\"pop_max\""), "held: {held}, finger: {finger}");
+            assert!(h.query_by_label("Radius").is_some(), "the menu stays (held: {held}, finger: {finger})");
+            assert!(h.query_by_label("pop_max").is_some(), "the Weight list stays (held: {held}, finger: {finger})");
+            let at = h.query_all_by_label_contains("Colours").next().unwrap().rect().center();
+            tap_at(&mut h, at, held, finger);
+            assert!(h.query_by_label("Lagoon").is_some(), "the Colours list is shown (held: {held}, finger: {finger})");
+            let at = h.get_by_label("Lagoon").rect().center();
+            tap_at(&mut h, at, held, finger);
+            assert_eq!(cities_heat(&h).ramp, rustgis_engine::map::Ramp::Lagoon, "held: {held}, finger: {finger}");
+            assert!(h.query_by_label("Radius").is_some(), "the menu stays (held: {held}, finger: {finger})");
+            // A click on an empty point well below the menu still closes it.
+            tap_at(&mut h, egui::pos2(1200.0, 850.0), held, finger);
+            assert!(h.query_by_label("Radius").is_none(), "a click outside closes the menu (held: {held}, finger: {finger})");
+        }
+    }
 }
