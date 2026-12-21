@@ -429,8 +429,8 @@ pub(crate) fn isolate_process_test_with(name: &str, vars: &[(&str, &std::path::P
 
 /// Why a fresh instance's run of one test failed, or `None` when it ran that test and passed. Says
 /// how the instance ended (its exit code, or on Unix the signal that stopped it), as an instance can
-/// pass its test and still end badly: #5186's ended non-zero after `test result: ok`, with no output
-/// on standard error, and the message left out which.
+/// pass its test and still end badly: in #5186 one ended non-zero after `test result: ok`, with
+/// nothing on standard error, and the message didn't say how.
 #[cfg(not(target_arch = "wasm32"))]
 fn isolated_run_failure(status: std::process::ExitStatus, stdout: &str) -> Option<String> {
     let mut summaries = stdout.lines().filter(|line| line.starts_with("test result:"));
