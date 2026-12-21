@@ -9370,6 +9370,8 @@ fn add_url_box(s: &mut Session, p: &Value, url: &str, settled: &WindowAsked) -> 
     #[cfg(not(target_arch = "wasm32"))]
     if !s.leave_downloads {
         let read = read_cog_window(settled)?;
+        // A Cancel during the read's last step (a box's GeoTIFF written) still adds nothing.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
         return add_window(s, p, read);
     }
     let mut asked = p.clone();
