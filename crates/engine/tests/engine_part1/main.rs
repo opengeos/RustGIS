@@ -12508,6 +12508,7 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     let l = raster(&s);
     assert_eq!(l.path.as_deref(), Some(png.display().to_string().as_str()));
     assert!(l.embedded.is_none() && l.georef.is_some());
+    assert_eq!(l.georef.as_ref().unwrap()["sourceSize"], json!([40, 20]), "the fit remembers the picture it was made on");
     let text = serde_json::to_string(&s.project).unwrap();
     let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
@@ -12540,6 +12541,13 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     let repaired = raster(&u);
     assert!(repaired.georef.is_some(), "the repair keeps the fit");
     assert_eq!(repaired.data.clone().unwrap().transform, twice.transform, "and draws it");
+    // Another size is another picture: its points are not the fit's, so it is refused, not warped.
+    let wider = dir.join("plate-wider.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(41, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&wider, image::ImageFormat::Png)
+        .unwrap();
+    let e = u.run("layer.repairSource", &json!({"layer": "plate", "path": wider.display().to_string()}));
+    assert!(e.as_ref().is_err_and(|e| e.contains("its fit was made on")), "{e:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

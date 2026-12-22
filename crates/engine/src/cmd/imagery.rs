@@ -647,11 +647,14 @@ impl WarpPlan {
         // Resampled from values rounded when the file was read, some or all of them.
         out.keep_rounded_mark(&source);
         let e = out.extent();
-        let info = json!({
+        let mut info = json!({
             "transform": self.kind.id(), "crs": self.options.crs.label(), "pointsCrs": self.options.points_crs.label(),
             "resampling": used, "width": out.width, "height": out.height, "bands": out.band_count(),
             "cellSize": out.transform.pixel_width, "extent": [e.min_x, e.min_y, e.max_x, e.max_y],
         });
+        if self.from_file.is_some() {
+            info["sourceSize"] = json!([source.width, source.height]);
+        }
         // A kept scan's pixels are not encoded: only the raster is held.
         let encode = encode && self.from_file.is_none();
         let out = if encode {
@@ -687,12 +690,17 @@ fn keep_source_check(s: &Session, p: &Value) -> Result<(), String> {
 }
 
 /// The layer's own raster with the warped pixels in it and the fit kept: what replaces it.
-fn kept_source(s: &Session, layer: &str, warped: Arc<Raster>, p: &Value) -> Result<RasterLayer, String> {
+fn kept_source(s: &Session, layer: &str, warped: Arc<Raster>, p: &Value, source_size: Option<Value>) -> Result<RasterLayer, String> {
     let mut kept = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or_else(|| format!("no raster layer '{layer}'"))?;
     // A read still under way for the old fit must not land over this one.
     kept.reset_replacement_read();
     kept.data = Some(warped);
-    kept.georef = Some(fit_of(p));
+    let mut fit = fit_of(p);
+    // The size of the picture the points are in, to tell it from another when the file is read again.
+    if let (Some(size), Some(fit)) = (source_size, fit.as_object_mut()) {
+        fit.insert("sourceSize".into(), size);
+    }
+    kept.georef = Some(fit);
     Ok(kept)
 }
 
@@ -705,12 +713,30 @@ fn fit_of(p: &Value) -> Value {
 /// A scan warped onto the fit its layer keeps ([`rustgis_map::RasterLayer::georef`]), as its file is
 /// read: on the reader's thread, with Cancel looked at as the warp goes. Registered with the map crate.
 pub(crate) fn apply_georef(r: Raster, fit: &Value) -> Result<Raster, String> {
-    let (plan, ..) = warp_plan_of(fit, &Arc::new(r))?;
+    // Read at a reduced size (over this machine's memory budget, which can differ from the one that saved the
+    // fit), the saved points are in pixels the picture doesn't have: refused, not warped.
+    if r.overview.is_some() {
+        return Err("the picture is too large to read whole here: its fit is in the pixels of the whole picture".into());
+    }
+    // The points are in the pixels of the file the fit was made on: another size is another picture.
+    if let Some([w, h]) = fit.get("sourceSize").and_then(Value::as_array).map(Vec::as_slice)
+        && (w.as_u64(), h.as_u64()) != (Some(u64::from(r.width)), Some(u64::from(r.height)))
+    {
+        return Err(format!(
+            "the file is {} × {} pixels, not the {w} × {h} its fit was made on: Apply Control Points again",
+            r.width, r.height
+        ));
+    }
+    let (plan, _, _, notes) = warp_plan_of(fit, &Arc::new(r))?;
     let lost = plan.source.lost.clone();
     match plan.run(false)?.out {
         WarpOut::Raster(out) => {
             let mut out = *out;
             out.lost = lost;
+            // What the Apply said of the systems it was given, said again as the project opens.
+            for note in notes {
+                out.lost.push(note);
+            }
             Ok(out)
         }
         WarpOut::Layer(_) => Err("the warp made a layer, not a raster".into()),
@@ -884,7 +910,7 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
     // A kept scan holds only the warp's pixels (no GeoTIFF is made of them); its file and the fit stay.
     // A file written is the layer's source; without one the pixels are kept in the project.
     let rl = match (out, &path) {
-        (WarpOut::Raster(out), None) if keep => kept_source(s, layer, Arc::new(*out), p)?,
+        (WarpOut::Raster(out), None) if keep => kept_source(s, layer, Arc::new(*out), p, info.get("sourceSize").cloned())?,
         // The plan makes no layer for a kept scan.
         (WarpOut::Layer(_), None) if keep => return Err("the warp was made for a layer; ask again".into()),
         (WarpOut::Raster(out), Some(path)) => {
