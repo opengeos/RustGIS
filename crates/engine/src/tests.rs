@@ -21,6 +21,8 @@ mod drop_shadow;
 mod empty_group_order;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/parquet_crs.rs"]
+mod parquet_crs;
 #[path = "tests/parquet_geometry_columns.rs"]
 mod parquet_geometry_columns;
 #[path = "tests/shared_raster_files.rs"]
@@ -2306,7 +2308,6 @@ fn a_style_exported_as_qgis_reads_back() {
     let mut s = world();
     let id = s.map().layer_by_name("Cities").unwrap().id;
     let symbol = |s: &Session| s.map().layer(id).unwrap().symbol(0);
-    // (The sample's cities are sized by population, which the style writes as one size, and says.)
     let one = rustgis_map::Symbol { size: 9.5, ..rustgis_map::Symbol::default_for(rustgis_data::GeometryType::Point, 3) };
     let l = s.map_mut().layer_mut(id).unwrap();
     l.renderer = rustgis_map::Renderer::Single(one);
@@ -2334,6 +2335,32 @@ fn a_style_exported_as_qgis_reads_back() {
     let after = symbol(&s);
     assert_eq!((after.fill, after.stroke, after.marker), (before.fill, before.stroke, before.marker));
     assert!((after.size - before.size).abs() < 1e-4 && (after.stroke_width - before.stroke_width).abs() < 1e-4, "{after:?} {before:?}");
+    // Sized by a field's values, on a layer that has the field and on one that hasn't: said there.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "field": "pop_max"})).unwrap();
+    let sized = s.map().layer(id).unwrap().renderer.clone();
+    s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
+    s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().renderer, sized);
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, written.replace("value=\"pop_max\"", "value=\"gone\"")).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    let said = |r: &serde_json::Value| {
+        r["notes"].as_array().unwrap().iter().any(|n| {
+            n["loss"] == "approximated.qgis-import" && n["text"].as_str().unwrap().starts_with("its sizes by the values of the field gone")
+        })
+    };
+    assert!(said(&r), "{r}");
+    assert!(matches!(s.map().layer(id).unwrap().renderer, rustgis_map::Renderer::Single(_)));
+    // Beside classes too.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+    s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, written.replace("value=\"pop_max\"", "value=\"gone\"")).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    assert!(said(&r), "{r}");
+    assert!(s.map().layer(id).unwrap().size_by.is_none());
 }
 
 /// A QGIS style's raster image markers draw their PNG or JPEG file, read from the style's folder;
@@ -18251,12 +18278,12 @@ fn scopeguard_remove(path: &std::path::Path) -> impl Drop + use<'_> {
     Remove(path.to_path_buf())
 }
 
-/// Exploratory Analysis, Data Engineering and Domains answer from the features read for the view
-/// of a layer read in place, and say how many of the layer's they looked at (#4940). A layer read
-/// in full or loaded whole says nothing.
+/// Exploratory Analysis, Data Engineering, Domains and Find Similar answer from the features read
+/// for the view of a layer read in place, and say how many of the layer's they looked at (#4940). A
+/// layer read in full or loaded whole says nothing.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn explore_profile_and_domain_on_a_streamed_layer_say_how_much_they_looked_at() {
+fn explore_profile_domain_and_similar_on_a_streamed_layer_say_how_much_they_looked_at() {
     let path = grid_fgb("exploreprofile", 50);
     let _file = scopeguard_remove(&path);
     let mut s = Session::new(Project::default());
@@ -18270,6 +18297,7 @@ fn explore_profile_and_domain_on_a_streamed_layer_say_how_much_they_looked_at() 
         ("data.explore", json!({"layer": layer}), "analyzed"),
         ("data.profile", json!({"layer": layer}), "analyzed"),
         ("data.domain", json!({"layer": layer, "field": "x", "min": -200, "max": 200}), "checked"),
+        ("data.similar", json!({"layer": layer, "row": 0, "fields": ["x"], "select": false}), "analyzed"),
     ];
     for (command, params, verb) in &commands {
         let mark = s.notice_mark();
@@ -48453,6 +48481,37 @@ fn similar_zoom_keeps_results_until_the_active_filter_set_changes() {
     }
 }
 
+/// Find Similar prepared ahead for a partly read streamed layer says how much of the layer it
+/// ranked once, when the read lands.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prepared_similar_on_a_streamed_layer_says_how_much_it_looked_at_once() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let path = grid_fgb("streamedsimilar", 50);
+    let _file = scopeguard_remove(&path);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 60.0, 40.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let read_count = s.map().layer(layer).unwrap().dataset.features.len();
+    assert!(read_count > 0 && read_count < 2500, "part of the layer is read: {read_count}");
+    let p = json!({"layer": layer, "row": 0, "fields": ["x"], "select": false});
+    let mark = s.notice_mark();
+    let read = read_ahead(&mut s, "data.similar", &p).unwrap().run(&Control::stoppable()).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "prepared work says nothing until it lands");
+    read_land(&mut s, read).unwrap();
+    let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(notices.len(), 1, "landing: {notices:?}");
+    assert!(
+        notices[0].contains("streamedsimilar")
+            && notices[0].contains(&format!("only {read_count} of its 2500 features read for the view were analyzed"))
+            && notices[0].contains("layer.loadAll"),
+        "{notices:?}"
+    );
+}
+
 #[test]
 fn prepared_similar_preserves_newer_selection_on_any_layer() {
     use crate::cmd::reads::{read_ahead, read_land};
@@ -54017,6 +54076,30 @@ fn a_relief_color_taken_by_another_is_a_loss_with_its_code() {
     let mark = s.notices.len();
     relief(&mut s, tones.clone()).unwrap();
     assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    // Tones over a grey relief's colored light (cleared in the same request).
+    relief(&mut s, json!({"grey": true, "tones": null, "sunColor": "#FFFBF3"})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "sunColor": null, "shadowColor": null, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    assert!(s.notices[mark..].iter().any(|n| n.text.contains("colored light was replaced by tones")), "{:?}", &s.notices[mark..]);
+    // Tones over a relief with both a ramp and a colored light: one notice naming both.
+    relief(&mut s, json!({"ramp": "Terrain", "tones": null, "sunColor": "#FFFBF3"})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "sunColor": null, "shadowColor": null, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert_eq!(coded(&s, mark), 1, "{:?}", &s.notices[mark..]);
+    assert!(
+        s.notices[mark..].iter().any(|n| n.text.contains("color ramp and colored light were replaced by tones")),
+        "{:?}",
+        &s.notices[mark..]
+    );
+    // Clean cases: clearing colored light without tones, and turning tones on from a plain grey relief.
+    relief(&mut s, json!({"grey": true, "tones": null, "sunColor": "#FFFBF3"})).unwrap();
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "sunColor": null, "shadowColor": null})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
+    let mark = s.notices.len();
+    relief(&mut s, json!({"grey": true, "tones": {"flat": "#CCCCCC"}})).unwrap();
+    assert_eq!(coded(&s, mark), 0, "{:?}", &s.notices[mark..]);
     // A ramp, or a light color, given with `"tones": null`.
     let mark = s.notices.len();
     relief(&mut s, json!({"ramp": "Terrain", "tones": null})).unwrap();

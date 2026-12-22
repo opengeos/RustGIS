@@ -1722,7 +1722,7 @@ mod geometry_fits_tests {
             let url = format!("https://test.example/collection-{want}.fgb");
             super::super::remote::testing::serve(&url, bytes.clone());
             let (send, receive) = std::sync::mpsc::channel();
-            super::super::read_url_extent(&url, extent, None, Vec::new(), Box::new(move |result| send.send(result).unwrap()));
+            super::super::read_url_extent(&url, extent, None, Vec::new(), None, Box::new(move |result| send.send(result).unwrap()));
             // test-wait: a range reader that fails to deliver its result should fail the test.
             lost(&receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap().1.messages);
         }
@@ -1759,10 +1759,10 @@ mod geometry_fits_tests {
             super::super::remote::testing::serve(&url, bytes.clone());
             let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
             let (send, receive) = std::sync::mpsc::channel();
-            super::super::read_url_extent(&url, extent, None, Vec::new(), Box::new(move |result| send.send(result).unwrap()));
+            super::super::read_url_extent(&url, extent, None, Vec::new(), None, Box::new(move |result| send.send(result).unwrap()));
             // test-wait: a range reader that fails to deliver its result should fail the test.
             let ranged = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-            let fallback = super::super::read_downloaded_extent(&url, bytes, extent, None, &[]).unwrap();
+            let fallback = super::super::read_downloaded_extent(&url, bytes, extent, None, &[], None).unwrap();
             // After the point, the row shares its box and is found and counted; first, its box is
             // empty and nothing finds it. Both reads go through the index and agree.
             let counted = (!unlocated_first).then_some("points: 1 feature without a location was left out of the area");
@@ -1808,7 +1808,7 @@ mod geometry_fits_tests {
             bytes.extend_from_slice(fbb.finished_data());
         }
         let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
-        let (ds, report) = super::super::read_downloaded_extent("https://example.com/lines.fgb", bytes, extent, None, &[]).unwrap();
+        let (ds, report) = super::super::read_downloaded_extent("https://example.com/lines.fgb", bytes, extent, None, &[], None).unwrap();
         assert_eq!(ds.features.len(), 1);
         let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
         assert_eq!(losses, ["lines: 1 feature without a location and 1 unreadable row were left out of the area"]);
@@ -1847,7 +1847,8 @@ mod geometry_fits_tests {
                 bytes.extend_from_slice(fbb.finished_data());
             }
             let extent = Extent::new(0.0, 0.0, 4.0, 4.0);
-            let (ds, report) = super::super::read_downloaded_extent("https://example.com/points.fgb", bytes, extent, None, &[]).unwrap();
+            let (ds, report) =
+                super::super::read_downloaded_extent("https://example.com/points.fgb", bytes, extent, None, &[], None).unwrap();
             assert_eq!(ds.features.len(), 1);
             assert!(report.messages.iter().all(|n| !n.as_str().contains("uncounted")), "read without an index, they are counted");
             let losses: Vec<_> = report.messages.iter().filter(|n| n.loss == Some(LossCode::DroppedFeature)).map(|n| n.as_str()).collect();
@@ -1935,6 +1936,31 @@ mod write_tests {
         assert!(header(4979));
         assert!(header(4326));
         assert!(!header(32611));
+    }
+
+    /// A wide layer whose values pack small is read whole a chunk at a time within a budget its
+    /// values alone fill: the parts read count what they keep, typed, not each value as a value.
+    /// A budget below what it keeps still refuses it.
+    #[test]
+    fn a_wide_packed_layer_is_read_within_what_it_keeps() {
+        use crate::{Coord, Dataset, Geometry};
+        let (width, rows) = (24, 24 * crate::columns::PART);
+        let fields = (0..width).map(|i| Field::new(format!("f{i}"), if i % 2 == 0 { FieldType::Integer } else { FieldType::Text }));
+        let mut wide = Dataset::new("wide", GeometryType::Point, fields.collect());
+        for r in 0..rows {
+            let attrs = (0..width).map(|i| if i % 2 == 0 { Value::Int((r % 7) as i64) } else { Value::Text(format!("kind {}", r % 5)) });
+            wide.push_next(Some(Geometry::Point(Coord::new(r as f64, 0.0))), attrs.collect());
+        }
+        let source = super::super::open_bytes("wide.fgb", write_in(&wide, Crs::LonLat).unwrap(), None).unwrap();
+        drop(wide);
+        // What the values take as values, before their text and the rows they come in.
+        let budget = (rows * width * size_of::<Value>()) as u64;
+        let (loaded, _) = super::super::materialize_up_to(source.as_ref(), budget, "wide budget").unwrap();
+        assert_eq!(loaded.features.len(), rows);
+        let kept = loaded.features.held_bytes() as u64;
+        assert!(kept < budget / 2, "the layer keeps {kept} bytes");
+        let refused = super::super::materialize_up_to(source.as_ref(), kept - 1, "wide budget").map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(refused, Err(crate::DataError::Format("wide budget".into()).to_string()));
     }
 
     /// A point layer with points and multipoints (as a GeoJSON file gives) is written whole,
