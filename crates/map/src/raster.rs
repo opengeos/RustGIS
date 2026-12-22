@@ -3116,7 +3116,7 @@ fn placed(raster: Raster, placement: Option<ScanPlacement>) -> rustgis_data::Res
             match georef {
                 // Its file's scale and offset come after the read, so the fit would be made on stored values: not
                 // what the Apply (which refuses such a file) warped.
-                Some(_) if scaled && laid.pending_scales().iter().any(Option::is_some) => Err(rustgis_data::DataError::of_conversion(
+                Some(_) if scaled && laid.has_applicable_scale() => Err(rustgis_data::DataError::of_conversion(
                     "this file gives a scale and offset: a scan fitted to control points is not read in physical units".to_string(),
                 )),
                 Some(fit) => apply_georef(laid, &fit).map_err(rustgis_data::DataError::of_conversion),

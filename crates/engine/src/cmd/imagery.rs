@@ -646,6 +646,15 @@ impl WarpPlan {
             }
             None => self.source.clone(),
         };
+        if self.keep && self.from_file.is_none() {
+            // As on open, the scan and the output are alive together: a first fit that would be refused there is
+            // refused now, with the layer as it was.
+            let file_bytes = u64::from(source.width)
+                .saturating_mul(u64::from(source.height))
+                .saturating_mul(source.band_count() as u64)
+                .saturating_mul(4);
+            refuse_unplanned(file_bytes, 2, "fit")?;
+        }
         if self.keep {
             // A file's own scale is applied after a read: the warp a project makes as it opens, before that,
             // would not equal the one made here.
