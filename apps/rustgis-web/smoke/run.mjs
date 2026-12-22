@@ -251,21 +251,23 @@ const event = (method, what, test = () => true) => {
   waiting.catch(() => {});
   return waiting;
 };
-// Waits for the next page load, bounded by LIMIT_MS.
-const pageLoad = () => new Promise((ok, fail) => {
-  const timer = setTimeout(() => {
-    listeners.delete(l);
-    fail(new Error(`no page load within ${LIMIT_MS / 1000} s`));
-  }, LIMIT_MS);
-  const l = (msg) => {
-    if (msg.sessionId === session && msg.method === "Page.loadEventFired") {
-      clearTimeout(timer);
-      listeners.delete(l);
-      ok();
-    }
-  };
-  listeners.add(l);
-});
+// Start listening before navigating, and clean up if either the action or the load fails.
+const pageLoad = async (action) => {
+  let listener, timer;
+  const loaded = new Promise((ok, fail) => {
+    listener = (msg) => {
+      if (msg.sessionId === session && msg.method === "Page.loadEventFired") ok();
+    };
+    listeners.add(listener);
+    timer = setTimeout(() => fail(new Error(`no page load within ${LIMIT_MS / 1000} s`)), LIMIT_MS);
+  });
+  try {
+    await Promise.all([loaded, Promise.resolve().then(action)]);
+  } finally {
+    clearTimeout(timer);
+    listeners.delete(listener);
+  }
+};
 
 const local = (url) => !url || url.startsWith(origin) || (failureOrigin && url.startsWith(failureOrigin + "/"))
   || /^(data|blob|about|chrome-error):/.test(url);
@@ -723,9 +725,7 @@ try {
       setTimeout(() => { throw new Error(${JSON.stringify(stray[0])}); }, 0);
       Promise.reject(new Error(${JSON.stringify(stray[1])}));
     ` }, session);
-    const loaded = pageLoad();
-    await send("Page.navigate", { url: `${origin}/?blank` }, session);
-    await loaded;
+    await pageLoad(() => send("Page.navigate", { url: `${origin}/?blank` }, session));
     await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.identifier }, session);
     await until(`document.getElementById("rustgis_loading") === null`, "the app after an early error and rejection");
     await frames();
@@ -747,9 +747,7 @@ try {
       Object.defineProperty(navigator, "gpu", { value: undefined, configurable: true });
       HTMLCanvasElement.prototype.getContext = function () { return null; };
     ` }, session);
-    const loaded = pageLoad();
-    await send("Page.navigate", { url: `${origin}/?embed&blank` }, session);
-    await loaded;
+    await pageLoad(() => send("Page.navigate", { url: `${origin}/?embed&blank` }, session));
     await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.identifier }, session);
     await until(`document.getElementById("rustgis_loading")?.textContent.includes("RustGIS failed to start:")`, "the app's start-failure message");
     const state = JSON.parse(await js(`JSON.stringify({
@@ -787,9 +785,7 @@ try {
     await new Promise((ok) => failureServer.listen(0, "127.0.0.1", ok));
     failureOrigin = `http://127.0.0.1:${failureServer.address().port}`;
     bootstrapDiagnosisLogged = false;
-    let loaded = pageLoad();
-    await send("Page.navigate", { url: `${failureOrigin}/?embed&blank&keep=one%20two#` }, session);
-    await loaded;
+    await pageLoad(() => send("Page.navigate", { url: `${failureOrigin}/?embed&blank&keep=one%20two#` }, session));
     const failureState = `(() => {
       const notice = document.getElementById("rustgis_load_failed");
       return !!notice && !notice.hidden && document.getElementById("rustgis_loading") === null;
@@ -816,9 +812,7 @@ try {
     if (!failure.focused) failures.push("the load-failure message didn't focus its Reload button");
     // Reload once while the Wasm still fails: the cache-busting marker replaces itself, and a
     // literal trailing # stays a bare fragment while the fresh page is requested by query.
-    loaded = pageLoad();
-    await js(`document.getElementById("rustgis_reload").click(), true`);
-    await loaded;
+    await pageLoad(() => js(`document.getElementById("rustgis_reload").click(), true`));
     await until(failureState, "the WebAssembly load-failure message after Reload");
     const firstReload = JSON.parse(await js(`JSON.stringify({
       search: location.search,
@@ -840,9 +834,7 @@ try {
     await frames();
     failWasm = false;
     expectedWasmFailureUrl = null;
-    loaded = pageLoad();
-    await js(`document.getElementById("rustgis_reload").click(), true`);
-    await loaded;
+    await pageLoad(() => js(`document.getElementById("rustgis_reload").click(), true`));
     await until(`(() => {
       const notice = document.getElementById("rustgis_load_failed");
       return document.getElementById("rustgis_loading") === null && (!notice || notice.hidden);
