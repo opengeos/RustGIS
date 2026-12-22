@@ -242,9 +242,13 @@ pub fn esri_wkt(code: u32) -> Option<&'static str> {
 pub fn esri_crs(code: u32) -> Option<Crs> {
     let proj4 = esri_proj4(code)?;
     let custom = |wkt: Option<&str>| {
-        let def =
-            CustomCrs { proj4: proj4.to_string(), label: format!("ESRI:{code}"), wkt: wkt.map(str::to_string), ..CustomCrs::default() };
-        Crs::register(def, Origin::Catalog).ok()
+        Crs::custom(CustomCrs {
+            proj4: proj4.to_string(),
+            label: format!("ESRI:{code}"),
+            wkt: wkt.map(str::to_string),
+            ..CustomCrs::default()
+        })
+        .ok()
     };
     catalog_esri(code).and_then(|(_, wkt)| custom(Some(wkt))).or_else(|| custom(None))
 }
@@ -378,8 +382,8 @@ enum Origin {
     File,
     /// A PROJ string typed by a user: counts against [`MAX_TYPED`] too.
     Typed,
-    /// An ESRI code ([`esri_crs`]): there are only so many, so they need no limit, and don't count
-    /// against [`MAX_CUSTOM`].
+    /// An ESRI code's own system ([`CustomCrs::is_esri`]), however it was given: there are only so
+    /// many, so they need no limit, and don't count against [`MAX_CUSTOM`].
     Catalog,
 }
 
@@ -494,9 +498,11 @@ pub(crate) fn proj_key_refused(key: &str, val: &str) -> bool {
 
 impl Crs {
     /// A file's own coordinate system: checked (terrio-crs must compute its PROJ definition) and
-    /// added to the run's table, once per definition.
+    /// added to the run's table, once per definition. An ESRI code's own takes none of the room
+    /// files' systems have.
     pub fn custom(def: CustomCrs) -> Result<Crs, String> {
-        Crs::register(def, Origin::File)
+        let origin = if def.is_esri() { Origin::Catalog } else { Origin::File };
+        Crs::register(def, origin)
     }
 
     /// Adds a system to the run's table, once per definition, when there is room for one from
@@ -961,7 +967,7 @@ impl Crs {
         // places stands in for it.
         if let Some(wkt) = def.wkt.as_deref() {
             // Sampled once a run per WKT (thousands of places for a geographic system): reading
-            // and every export ask. Bounded as the custom table is.
+            // and every export ask. Bounded as the transformers kept are.
             static SAID: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, bool>>> = std::sync::OnceLock::new();
             let said = SAID.get_or_init(Default::default);
             if let Some(unshifted) = said.lock().unwrap_or_else(|e| e.into_inner()).get(wkt) {
@@ -969,7 +975,7 @@ impl Crs {
             }
             let unshifted = self.sampled_unshifted(wkt);
             let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
-            if said.len() < MAX_CUSTOM {
+            if said.len() < MAX_BUILT {
                 said.insert(wkt.to_string(), unshifted);
             }
             return unshifted;
@@ -1071,6 +1077,13 @@ impl CustomCrs {
         }
     }
 
+    /// Whether it is the system of the ESRI code its label names, unchanged: as [`esri_crs`] gives
+    /// it, or by its PROJ definition alone.
+    fn is_esri(&self) -> bool {
+        let code = self.label.strip_prefix("ESRI:").and_then(|n| n.parse::<u32>().ok());
+        code.is_some_and(|c| esri_proj4(c) == Some(self.proj4.as_str()) && (self.wkt.is_none() || self.wkt.as_deref() == esri_wkt(c)))
+    }
+
     /// Whether its PROJ definition, which older releases read, doesn't place points as its WKT
     /// does, within a centimetre on the ground, at the centre of its geographic system's area of use
     /// (else its own centre) and a few degrees around it: angles in grads, axes or a datum
@@ -1087,7 +1100,7 @@ impl CustomCrs {
         }
         let n = !places_as_wkt(&self.proj4, wkt);
         let mut needed = needed.lock().unwrap_or_else(|e| e.into_inner());
-        if needed.len() < MAX_CUSTOM {
+        if needed.len() < MAX_BUILT {
             needed.insert(key, n);
         }
         n
@@ -4071,6 +4084,28 @@ mod tests {
         let own = "+proj=tmerc +lat_0=0 +lon_0=13.4567 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs";
         let own = Crs::custom(CustomCrs { proj4: own.into(), label: "Mine".into(), ..CustomCrs::default() });
         assert!(own.is_ok(), "{own:?}");
+    }
+
+    /// Nor does an ESRI system given by its definition: with its WKT, as a project saves it, or
+    /// without, as a map's projection is saved in a GeoTIFF.
+    #[test]
+    fn esri_definitions_take_no_room_from_files() {
+        for code in esri_codes() {
+            for wkt in [esri_wkt(code), None] {
+                let saved = serde_json::json!({"Proj": {"proj4": esri_proj4(code), "label": format!("ESRI:{code}"), "wkt": wkt}});
+                let read = serde_json::from_value::<Crs>(saved);
+                assert!(read.is_ok(), "ESRI:{code}: {read:?}");
+            }
+        }
+        // One that differs from the code's own is a file's.
+        let own = |proj4: &str, label: &str, wkt: Option<&str>| {
+            CustomCrs { proj4: proj4.into(), label: label.into(), wkt: wkt.map(str::to_string), ..CustomCrs::default() }.is_esri()
+        };
+        let (proj4, wkt) = (esri_proj4(102033).unwrap(), esri_wkt(102033));
+        assert!(own(proj4, "ESRI:102033", wkt) && own(proj4, "ESRI:102033", None));
+        assert!(!own(proj4, "ESRI:102033", esri_wkt(102001)));
+        assert!(!own("+proj=robin +datum=WGS84", "ESRI:102033", None));
+        assert!(!own(proj4, "ESRI:102001", None) && !own(proj4, "Mine", wkt));
     }
 
     /// Files' own systems and typed ones still have their limits, whatever ESRI codes were used.
