@@ -2823,7 +2823,7 @@ impl GroupBox {
 
 /// Row group `g`'s box by the statistics of its geometry column `col` (Parquet's GEOMETRY and
 /// GEOGRAPHY types), which bounds every geometry in it that isn't null or empty. `None` when they
-/// give no box, or one with a NaN bound or a minimum past its maximum: the group is then read. A
+/// give no box, or one with a NaN or infinite bound or a minimum past its maximum: the group is then read. A
 /// geography's `xmin` past its `xmax` crosses the antimeridian: a group of points alone is bounded
 /// on either side of it, but a line or polygon across it is tested by its box in plane, which spans
 /// every longitude, so a group that may hold one takes the whole width.
@@ -2831,7 +2831,7 @@ fn native_box(md: &ParquetMetaData, g: usize, col: usize, geography: bool) -> Op
     let stats = md.row_groups().get(g)?.columns().get(col)?.geo_statistics()?;
     let b = stats.bounding_box()?;
     let (x0, x1, y0, y1) = (b.get_xmin(), b.get_xmax(), b.get_ymin(), b.get_ymax());
-    if [x0, x1, y0, y1].iter().any(|v| v.is_nan()) || y0 > y1 {
+    if [x0, x1, y0, y1].iter().any(|v| !v.is_finite()) || y0 > y1 {
         return None;
     }
     let ranges = match x0 <= x1 {
@@ -5970,7 +5970,7 @@ mod tests {
     /// Row groups are kept or passed over by the geometry column's own statistics, without a
     /// covering; their rows are still tested by geometry, and the statistics give the extent at
     /// open, with nothing said of a clean file. The third group's box leaves out its row at (11,
-    /// 11), so that row is read only when the box is unknown: no box, a NaN or one in the wrong
+    /// 11), so that row is read only when the box is unknown: no box, a NaN or infinite bound, one in the wrong
     /// order, or when a group of the second row group's null geometries leaves the extent unknown.
     #[test]
     fn native_statistics_pass_over_row_groups() {
@@ -5992,7 +5992,13 @@ mod tests {
         assert_eq!(ids_in(&s, Extent::new(9.0, 9.0, 13.0, 13.0)), [3, 5]);
         assert_eq!(ids_in(&s, around), Vec::<u64>::new());
         assert_eq!(ids_in(&s, Extent::new(-1.0, -1.0, 30.0, 30.0)), [1, 2, 3, 5, 6, 7]);
-        for unknown in [None, Some([f64::NAN, 21.0, 20.0, 21.0]), Some([21.0, 20.0, 20.0, 21.0]), Some([20.0, 21.0, 21.0, 20.0])] {
+        for unknown in [
+            None,
+            Some([f64::NAN, 21.0, 20.0, 21.0]),
+            Some([f64::INFINITY; 4]),
+            Some([21.0, 20.0, 20.0, 21.0]),
+            Some([20.0, 21.0, 21.0, 20.0]),
+        ] {
             let boxes = [Some([0.0, 1.0, 0.0, 1.0]), Some([10.0, 12.0, 10.0, 12.0]), unknown];
             let s = ParquetSource::open_bytes(native_test_file(&groups, false, &boxes), "t").unwrap();
             assert_eq!(ids_in(&s, around), [7], "{unknown:?}");
