@@ -238,7 +238,7 @@ pub(super) fn chart_rows(
         update(app, json!({"barColor": c.hex()}));
     }
     ui.end_row();
-    facing_rows(app, ui, layout, li, e, update, &reads);
+    facing_rows(app, ui, layout, li, e, update, drawn);
     // A line round each bar (#2487 part 4b): its colour and width once drawn.
     if !reads("barOutline") {
         return label_rows(app, ui, e, update, &reads, vertical);
@@ -309,7 +309,7 @@ fn label_rows(
     }
 }
 
-/// A chart's rows for facing another (#2487 part 4), each shown when its form `reads` it.
+/// A chart's rows for facing another (#2487 part 4), each shown when the form it is `drawn` in reads it.
 fn facing_rows(
     app: &mut RustGisApp,
     ui: &mut Ui,
@@ -317,9 +317,10 @@ fn facing_rows(
     li: usize,
     e: &Element,
     update: &dyn Fn(&mut RustGisApp, Value),
-    reads: &dyn Fn(&str) -> bool,
+    drawn: ChartForm,
 ) {
-    let ElementKind::Chart { frame, layer, mirror, max, hide_labels, .. } = &e.kind else { return };
+    let ElementKind::Chart { frame, layer, mirror, hide_labels, .. } = &e.kind else { return };
+    let reads = |key: &str| !drawn.unread_keys().contains(&key);
     let drag_key = |field: &str| number_key(li, e.id, field);
     // Facing another chart (#2487 part 4): its labels left out, its bars the other
     // way round, on a scale it shares.
@@ -344,8 +345,8 @@ fn facing_rows(
     }
     let input_label = ui.label(tl!("Maximum"));
     ui.horizontal(|ui| {
-        // As the chart reads it: a maximum not above 0, from a file, isn't used.
-        let fixed = rustgis_engine::map::layout::chart_max(*max);
+        // As the chart reads it: a maximum not above 0 isn't used but by a range (#5314).
+        let fixed = e.kind.chart_look_in(drawn).and_then(|l| l.max);
         let mut auto = fixed.is_none();
         if ui.checkbox(&mut auto, tl!("Automatic")).labelled_by(input_label.id).changed() {
             // Fixed, it starts from where its bars reach, so none runs past it yet.
@@ -364,10 +365,11 @@ fn facing_rows(
             }
         }
         if let Some(m) = fixed {
+            let least = if drawn == ChartForm::Range { -1e15 } else { 1e-6 };
             let mut v = m;
             let drag = Dragged::lend(ui, drag_key("chart_max"), &mut v);
             let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(1e-6..=1e15).speed(m * 0.01))
+                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(least..=1e15).speed((m * 0.01).abs().max(1e-6)))
                 .labelled_by(input_label.id);
             if drag.settled(ui, &r, &mut v) && v != m {
                 update(app, json!({"max": v}));
