@@ -56,7 +56,8 @@ struct Tile {
     listed: u64,
     /// The coordinate system the list gives for it.
     crs: Option<Crs>,
-    /// What reading that system dropped or approximated, said by a tile that takes it.
+    /// What reading that system dropped or approximated, said by a tile that takes it; or, when
+    /// the list gives one that can't be read, why, said by a tile that has none of its own.
     crs_notes: Vec<crate::loss::Note>,
 }
 
@@ -457,7 +458,7 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
     }
     let (mut found, mut left) = (Vec::new(), Vec::new());
     // A list gives every tile the same system, as a rule: each definition is read once.
-    let mut read_wkt: Vec<(String, Option<(Crs, Vec<crate::loss::Note>)>)> = Vec::new();
+    let mut read_wkt: Vec<(String, std::result::Result<(Crs, Vec<crate::loss::Note>), String>)> = Vec::new();
     for (i, feature) in features.kept.into_iter().enumerate() {
         let listed = feature.listed;
         let Some(href) = feature.lidar.or(feature.data).filter(|h| !h.is_empty()) else {
@@ -470,7 +471,7 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
                 left.push(LeftOut { name: short, why: "not a LAS or LAZ file".into(), points: listed.max(1) });
             }
             Ok(path) => {
-                let (crs, crs_notes) = listed_crs(feature.crs, &mut read_wkt).map_or((None, Vec::new()), |(c, n)| (Some(c), n));
+                let (crs, crs_notes) = listed_crs(feature.crs, &mut read_wkt);
                 found.push(Tile { name: short, path, listed, crs, crs_notes });
             }
             Err(why) => left.push(LeftOut { name: short, why: why.into(), points: listed.max(1) }),
@@ -483,22 +484,41 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
 /// code, the first that RustGIS converts. Definitions already read are in `read`.
 fn listed_crs(
     listed: parse::Listed,
-    read: &mut Vec<(String, Option<(Crs, Vec<crate::loss::Note>)>)>,
-) -> Option<(Crs, Vec<crate::loss::Note>)> {
-    let from_wkt = listed.wkt2.and_then(|wkt| match read.iter().find(|(w, _)| *w == wkt) {
+    read: &mut Vec<(String, std::result::Result<(Crs, Vec<crate::loss::Note>), String>)>,
+) -> (Option<Crs>, Vec<crate::loss::Note>) {
+    let from_wkt = listed.wkt2.map(|wkt| match read.iter().find(|(w, _)| *w == wkt) {
         Some((_, crs)) => crs.clone(),
         None => {
             let crs = if wkt.contains('[') {
-                crate::raster::wkt::read_wkt_noted(&wkt).ok()
+                crate::raster::wkt::read_wkt_noted(&wkt)
             } else {
-                Crs::parse(&wkt).ok().map(|c| (c, Vec::new()))
+                Crs::parse(&wkt).map(|c| (c, Vec::new())).map_err(|e| e.to_string())
             };
             read.push((wkt, crs.clone()));
             crs
         }
     });
-    let epsg = |code: Option<u64>| code.and_then(|c| u32::try_from(c).ok()).and_then(Crs::from_epsg).map(|c| (c, Vec::new()));
-    from_wkt.or_else(|| epsg(listed.projjson)).or_else(|| epsg(listed.epsg))
+    let epsg = |code: Option<u64>| code.and_then(|c| u32::try_from(c).ok()).and_then(Crs::from_epsg);
+    match from_wkt {
+        Some(Ok((crs, notes))) => (Some(crs), notes),
+        unread => match epsg(listed.projjson).or_else(|| epsg(listed.epsg)) {
+            Some(crs) => (Some(crs), Vec::new()),
+            // Said by a tile that declares none of its own, which then has none (#5300).
+            None => (
+                None,
+                unread
+                    .and_then(std::result::Result::err)
+                    .map(|why| {
+                        crate::loss::Note::loss(
+                            crate::loss::LossCode::AssumedCrs,
+                            format!("it declares no coordinate system, and the one its list gives can't be read ({why}): coordinates are kept as they are"),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
+        },
+    }
 }
 
 /// The tile files a list names, by their paths, for one that keeps what it read of the list (Add
@@ -1546,6 +1566,28 @@ mod tests {
             let other = Crs::from_epsg(32617);
             assert_eq!(read(&list, "area", other).unwrap().ds.crs, other);
         }
+    }
+
+    /// A tile that declares no system, whose list gives one that can't be read, says its
+    /// coordinates are kept as they are, with a code, as a single file does (#5300).
+    #[test]
+    fn a_list_system_that_cant_be_read_is_said_by_a_tile_without_one() {
+        let dir = Dir::new("listed-crs-unread");
+        std::fs::write(dir.0.join("tiles").join("a.las"), las(4, 6, &[(500_000.0, 4_200_000.0, 1.0, 2)], None)).unwrap();
+        let bogus = r#"PROJCRS["made up",CONVERSION["none",METHOD["Nothing_Like_It"]]]"#;
+        let feature = json!({"type": "Feature", "properties": {"proj:wkt2": bogus}, "assets": {"data": {"href": "../tiles/a.las"}}});
+        let cloud = read(&list_of(&dir, vec![feature]), "area", None).unwrap();
+        assert!(
+            losses(&cloud)
+                .iter()
+                .any(|(code, text)| *code == LossCode::AssumedCrs && text.contains("the one its list gives can't be read")),
+            "{:?}",
+            cloud.report.messages
+        );
+        // With an EPSG code beside it, the code is taken and nothing is assumed.
+        let coded = json!({"type": "Feature", "properties": {"proj:wkt2": bogus, "proj:epsg": 32616}, "assets": {"data": {"href": "../tiles/a.las"}}});
+        let cloud = read(&list_of(&dir, vec![coded]), "area", None).unwrap();
+        assert!(losses(&cloud).iter().all(|(code, _)| *code != LossCode::AssumedCrs), "{:?}", cloud.report.messages);
     }
 
     /// A tile that declares no system takes the one its list gives, and says so, with what reading

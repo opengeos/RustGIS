@@ -28742,11 +28742,12 @@ fn a_saved_virtual_point_cloud_keeps_its_colour_fields() {
     assert!(notes.iter().any(|n| n.contains("kept, empty")), "{notes:?}");
 }
 
-/// A saved point cloud without a system given to it opens off the window once the project is in,
-/// as one given a system does: the other layers don't wait for its tiles (#5004).
+/// A saved point cloud without a system given to it opens as the project is read, in a session
+/// with no window: not through the read off the window, which such a session would wait for under
+/// one deadline for all its point clouds (#5300).
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn a_saved_point_cloud_without_a_system_opens_off_the_window() {
+fn a_saved_point_cloud_without_a_system_opens_as_the_project_is_read() {
     let dir = std::env::temp_dir().join(format!("rustgis-vpc-deferred-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -28758,18 +28759,10 @@ fn a_saved_point_cloud_without_a_system_opens_off_the_window() {
     s.run("layer.addData", &json!({"path": list})).unwrap();
     let text = serde_json::to_string(&s.project).unwrap();
     let mut t = Session::new(Project::default());
-    t.in_place_wait = false;
     t.run("project.openText", &json!({"text": text})).unwrap();
-    let source = t.map().layer_by_name("county").unwrap().source.as_ref().unwrap();
-    assert!(source.is_pending() && !source.is_open(), "read while the project opened: {:?}", source.error);
-    let view = rustgis_geom::Extent::new(9.0, 50.0, 11.0, 51.0);
-    let start = std::time::Instant::now();
-    while t.map().layer_by_name("county").unwrap().dataset.features.is_empty() && start.elapsed() < std::time::Duration::from_secs(20) {
-        t.map_mut().sync_sources(&view, 100_000.0, true);
-    }
     let _ = std::fs::remove_dir_all(&dir);
-    let layer = t.map().layer_by_name("county").unwrap();
-    assert_eq!(layer.dataset.features.len(), 2, "{:?}", layer.source.as_ref().unwrap().error);
+    let source = t.map().layer_by_name("county").unwrap().source.as_ref().unwrap();
+    assert!(!source.reopens_assigned_point_cloud() && !source.is_pending() && source.is_open(), "{:?}", source.error);
 }
 
 /// A virtual point cloud opens as one point cloud layer, kept in a project by the list's path; a

@@ -2508,11 +2508,12 @@ impl SourceLayer {
         cancelled || slot.lock().ok().is_some_and(|r| r.is_some())
     }
 
-    /// Whether opening the saved source starts a native local point cloud read (LAS, LAZ, or a
-    /// list of them), which a window opens off the frame once the project is in: with a system
-    /// given to it or not, as reading and sampling it grows with its points and tiles.
+    /// Whether opening the saved source starts a native local LAS or LAZ read: one given a system,
+    /// which a window opens off the frame once the project is in. One without stays on the direct
+    /// open, which a command-line or Python session waits for with no deadline (#5300).
     pub fn reopens_assigned_point_cloud(&self) -> bool {
-        if self.postgis.is_some()
+        if self.lidar_crs.is_none()
+            || self.postgis.is_some()
             || self.mysql.is_some()
             || self.sqlserver.is_some()
             || self.path.as_deref().is_some_and(rustgis_data::source::is_remote_name)

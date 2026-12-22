@@ -495,6 +495,11 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
             None => {
                 if given.listed.is_some() {
                     listed("it declares no coordinate system".into(), &mut report);
+                } else {
+                    // Why the list's system can't be taken, when it gives one.
+                    for note in given.listed_notes.iter().cloned() {
+                        report.messages.push(note.prefixed(name));
+                    }
                 }
                 given.listed
             }
