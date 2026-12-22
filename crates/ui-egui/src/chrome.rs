@@ -2744,8 +2744,13 @@ fn toast_new_notices(app: &mut RustGisApp, now: f64) {
             let code = brief.as_ref().and_then(|_| rustgis_engine::data::error::ErrorCode::from_message(&n.text));
             // A command's own failure says what failed, by command and layer, over its cause.
             let failed = n.failed().cloned();
+            // The heading leaves the file to the line under it only when that line, as shown, names it.
+            let shown = match &brief {
+                Some((_, cause)) if !phone || code.is_some() => cause.clone(),
+                _ => notice_logical(n),
+            };
             let heading = failed.as_ref().zip(n.command()).map(|(failed, command)| {
-                crate::i18n::display(&crate::diagnosticlog::failure_heading(&app.session, command, failed, &n.text))
+                crate::i18n::display(&crate::diagnosticlog::failure_heading(&app.session, command, failed, &shown))
             });
             let (title, text, details) = match brief {
                 // The phone has no Messages pane to lead to: its toast keeps the original itself.
@@ -3363,6 +3368,11 @@ mod tests {
         let roads = errors.get(2).and_then(|toast| toast.failed.as_ref()).unwrap();
         assert_eq!(roads.file.as_deref(), Some("roads.geojson"));
         let heading = crate::diagnosticlog::failure_heading(&app.session, "layer.addData", roads, "expected ident at line 1");
+        assert_eq!(heading, "Couldn't add roads.geojson.");
+        // Another file whose name holds this one's doesn't name it.
+        let heading = crate::diagnosticlog::failure_heading(&app.session, "layer.addData", roads, "Couldn't find old_roads.geojson.");
+        assert_eq!(heading, "Couldn't add roads.geojson.");
+        let heading = crate::diagnosticlog::failure_heading(&app.session, "layer.addData", roads, "Couldn't find roads.geojson.bak");
         assert_eq!(heading, "Couldn't add roads.geojson.");
         let tool = app.session.notices.iter().find(|notice| notice.command() == Some("gp.run")).unwrap();
         assert_eq!(notice_brief(&app, tool).and_then(|(title, _)| title).as_deref(), Some("Buffer"));

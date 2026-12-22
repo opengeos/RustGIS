@@ -932,13 +932,16 @@ impl Session {
         }
     }
 
-    /// What a tool's inner parameters worked on, only while it names a layer in the map in view, as
-    /// a tool binds its input: otherwise the tool reads it as a file (some accept an on-disk path in
-    /// `input`), which a run's target never names, even when another map has a layer of that name.
-    fn tool_run_target(&self, params: &Value) -> Option<String> {
+    /// What a tool's inner parameters worked on, only while it names a layer in the map in view or
+    /// a table in the project, as a tool binds its input: otherwise the tool reads it as a file (some
+    /// accept an on-disk path in `input`), which a run's target never names, even when another map
+    /// has a layer of that name.
+    pub(crate) fn tool_run_target(&self, params: &Value) -> Option<String> {
         let name = ["layer", "input"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
         let name = name.trim();
-        self.map().layer_by_name(name)?;
+        if self.map().layer_by_name(name).is_none() && crate::project::find_table(&self.project.tables, name).is_none() {
+            return None;
+        }
         format_run_target(name)
     }
 }
