@@ -1863,9 +1863,14 @@ fn laid_out(text: &str) -> String {
 }
 
 impl Node {
-    /// Refuses what the command would of each exclusion this or a step of it asks for.
+    /// Refuses what the command would of each exclusion this or a step of it asks for, and one
+    /// that leaves its layer to whichever is active, which the card couldn't name.
     pub(super) fn exclusions_asked(&self) -> Result<(), String> {
         if decide::users_word(self.id()) {
+            if self.params.get("layer").is_none_or(Value::is_null) {
+                return Err(rustgis_data::error::ErrorCode::MissingParameter
+                    .message("layer is required: name the layer, which the user is shown when asked"));
+            }
             crate::attention::exclusions::asked(&self.params)?;
         }
         self.children.iter().try_for_each(Self::exclusions_asked)

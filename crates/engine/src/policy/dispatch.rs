@@ -649,11 +649,9 @@ impl Session {
             }
             // The user approves the words saved as theirs, so they must see all of them.
             if matches!(scope.kind, Kind::Assistant(_)) && plan.root.masks_reason() {
-                return Err(
-                    "the reason holds what looks like a password, key or web address query, which the approval card hides, so the \
-                            user couldn't see all of what is saved as theirs; give the reason without it"
-                        .into(),
-                );
+                let why = "the reason holds what looks like a password, key or web address query, which the approval card hides, so \
+                           the user couldn't see all of what is saved as theirs; give the reason without it";
+                return Err(why.into());
             }
             let review = plan.review(decision == Decision::Remember, full_access)?;
             #[cfg(not(target_arch = "wasm32"))]

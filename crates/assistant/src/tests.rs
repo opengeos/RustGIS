@@ -341,8 +341,14 @@ fn every_exclusion_a_script_or_task_makes_is_on_the_card() {
         a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("give the reason without it")))
     );
     // One the command refuses is refused before the card, with the command's words.
-    for (fingerprints, said) in [(Value::Null, "fingerprints is required"), (json!(["zz"]), "32 hexadecimal digits")] {
-        let mut params = exclude("Countries", "surveyed");
+    let long = "x".repeat(501);
+    for (fingerprints, reason, said) in [
+        (Value::Null, "surveyed", "fingerprints is required"),
+        (json!(["zz"]), "surveyed", "32 hexadecimal digits"),
+        (json!(["00000000000000000000000000000001"]), " ", "reason is required"),
+        (json!(["00000000000000000000000000000001"]), long.as_str(), "at most 500"),
+    ] {
+        let mut params = exclude("Countries", reason);
         params["scope"] = json!("feature");
         params["fingerprints"] = fingerprints;
         let args = json!({"command": "attention.exclude", "params": params});
@@ -351,6 +357,14 @@ fn every_exclusion_a_script_or_task_makes_is_on_the_card() {
         assert!(matches!(a.receive(a.generation(), ok(call("bad", "run_command", args)), &mut s), Step::Send(_)), "{said}");
         assert!(a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains(said))), "{said}");
     }
+    // One that leaves the layer to whichever is active, which the card couldn't name.
+    let mut params = exclude("Countries", "surveyed");
+    params["layer"] = Value::Null;
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.ask("tidy up", &s);
+    let args = json!({"command": "attention.exclude", "params": params});
+    assert!(matches!(a.receive(a.generation(), ok(call("active", "run_command", args)), &mut s), Step::Send(_)));
+    assert!(a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("layer is required"))));
     assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()));
 }
 
@@ -6136,6 +6150,22 @@ fn permission_policy_real_plugin_approval_and_changed_first_card() {
     answer(&mut a, true, false, &mut s);
     assert!(s.map().layer_by_name("No stale rename").is_none());
     assert!(a.transcript.iter().any(|e| matches!(e,Entry::Tool{error:true,result,..} if result.contains("changed"))));
+    // An exclusion a plugin forwards isn't in the plan approved, so it is refused at each level.
+    for full in [false, true] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        if full {
+            a.set_access(crate::AssistantAccess::Full);
+        }
+        a.ask("tidy up", &s);
+        let exclude = json!({"layer":"Countries","kind":"geometry-invalid","scope":"layer","reason":"fine"});
+        let args = json!({"command":"plugin:assistant-policy-real/f","params":{"op":"attention.exclude","params":exclude}});
+        if a.receive(a.generation(), ok(call("forwarded", "run_command", args)), &mut s) == Step::Confirm {
+            answer(&mut a, true, false, &mut s);
+        }
+        assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()), "full: {full}");
+        let refused = |e: &Entry| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("it saves a reason as yours"));
+        assert!(a.transcript.iter().any(refused), "full: {full}, {:?}", a.transcript);
+    }
     // The actual first shown item card also retains its original executable content.
     s.run("task.new", &json!({"name":"Shown item","steps":[{"title":"Visibility","command":"layer.visibility","params":{"layer":"Cities","visible":false}}]}))
         .unwrap();

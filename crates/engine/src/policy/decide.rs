@@ -244,6 +244,8 @@ fn kind<'n>(s: &Session, k: &Kind, node: &'n Node, context: &DecisionContext) ->
                 match k {
                     Kind::Item { .. } => kind(s, k, n, context),
                     Kind::Plugin { within, .. } => item(s, within, n, context),
+                    // Not in the plan the user approved, so no card showed the words it saves.
+                    Kind::Assistant(_) if users_word(n.id()) => (Decision::Ask, Why::UsersWord),
                     _ => (Decision::Allow, Why::Runs),
                 }
             }
@@ -497,7 +499,8 @@ fn full_access_asks(id: &str, private: bool) -> bool {
 /// (`attention.exclude`, #5245). The assistant asks before each at every access level, with the
 /// words on the card, so a reason it wrote isn't saved as the user's unseen. Taking one back
 /// (`attention.include`) brings the features back to Needs attention and runs as other edits do.
-/// Connected agents and MCP clients aren't asked here: their own clients approve each tool call,
+/// A plugin the assistant runs may not save them: what it asks for isn't known when its run is
+/// approved. Connected agents and MCP clients aren't asked here: their own clients approve each tool call,
 /// with its parameters.
 pub(super) fn users_word(id: &str) -> bool {
     id == "attention.exclude"

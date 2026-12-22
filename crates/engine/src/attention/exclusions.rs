@@ -90,7 +90,9 @@ pub(crate) fn asked(p: &Value) -> Result<(Kind, Scope, String, Option<Vec<Finger
     let kind = kind(p)?;
     let scope = scope(p)?;
     let reason = match p.get("reason") {
-        Some(Value::String(r)) => r.clone(),
+        Some(Value::String(r)) => {
+            rustgis_map::exclusions::checked_reason(r).map_err(|e| ErrorCode::InvalidParameter.message(e))?.to_string()
+        }
         None | Some(Value::Null) => {
             return Err(ErrorCode::MissingParameter.message("reason is required: say why these are fine, in a few words"));
         }
@@ -130,8 +132,11 @@ pub(crate) fn exclude(s: &mut Session, p: &Value) -> CmdResult {
     let layer = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let changed = match (scope, &fingerprints) {
         (Scope::Feature, Some(f)) => layer.exclusions.exclude_features(kind, f, &reason),
-        // [`asked`] refuses either scope with the other's parameters.
-        _ => layer.exclusions.exclude_layer(kind, &reason),
+        (Scope::Layer, None) => layer.exclusions.exclude_layer(kind, &reason),
+        // [`asked`] refuses these; never a whole layer for want of fingerprints.
+        (Scope::Feature, None) | (Scope::Layer, Some(_)) => {
+            return Err(ErrorCode::InvalidParameter.message("scope \"feature\" takes fingerprints, and scope \"layer\" none"));
+        }
     }
     .map_err(|e| ErrorCode::InvalidParameter.message(e))?;
     if changed.added == 0 && changed.reworded == 0 {
