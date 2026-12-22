@@ -24,6 +24,8 @@ use std::path::Path;
 /// 4. The layer, written, reads back as the layer: every value its column couldn't hold (a whole
 ///    number past an INT32, a decimal single precision rounds, a time between a column's
 ///    milliseconds) is named, and anything else that reads back otherwise refuses the write.
+/// 5. When the `geo` metadata says rings wind counterclockwise, the layer has no more polygons
+///    wound against it than the file had (a file may already hold some).
 ///
 /// The file keeps its columns, their order and types, each column's codec (at that codec's
 /// default level: a file doesn't record the level it was written at), its largest row group's
@@ -81,6 +83,9 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     if synced.digest_of(&as_read)? != synced.digest() {
         return Err(refused(path, "it reads otherwise now than when the layer was read; add the file again to compare it"));
     }
+    // A file may already hold rings that wind against its own `geo` metadata; a rewrite mustn't
+    // add any.
+    let wound_before = form.wound(&as_read);
     drop(as_read);
     let same_fields =
         ds.fields.len() == form.fields.len() && ds.fields.iter().zip(&form.fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
@@ -95,11 +100,11 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
         let named: Vec<String> = written.unfit.iter().map(|(column, n)| format!("{column} ({n})")).collect();
         return Err(refused(path, format!("its columns' types can't hold some of the layer's values: {}", named.join(", "))));
     }
-    if written.wound > 0 {
+    if written.wound > wound_before {
         return Err(refused(
             path,
             format!(
-                "its `geo` metadata says polygon rings wind counterclockwise, and {} of the layer's features don't; export a copy instead",
+                "its `geo` metadata says polygon rings wind counterclockwise, and {} of the layer's features don't, against {wound_before} in the file; export a copy instead",
                 written.wound
             ),
         ));
@@ -236,6 +241,12 @@ mod tests {
         c.typed::<DoubleType>().write_batch(&[0.5, 1.5, 2.5], Some(&all), None).unwrap();
         c.close().unwrap();
         while let Some(mut c) = g.next_column().unwrap() {
+            // A bounding-box corner: each point's own coordinate.
+            if let parquet::column::writer::ColumnWriter::FloatColumnWriter(w) = c.untyped() {
+                w.write_batch(&[0.0, 1.0, 2.0], Some(&all), None).unwrap();
+                c.close().unwrap();
+                continue;
+            }
             // One value in the first row, none in the others, at the column's own levels.
             let (def, rep) = (c.typed::<ByteArrayType>().get_descriptor().max_def_level(), [0i16; 3]);
             let rep = (c.typed::<ByteArrayType>().get_descriptor().max_rep_level() > 0).then_some(&rep[..]);
@@ -424,7 +435,7 @@ mod tests {
             |ring: [(f64, f64); 5]| crate::Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()]]);
         ds.features.edit_rows(|rows| rows[1].geometry = Some(square([(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)])));
         let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
-        assert!(e.contains("wind counterclockwise") && e.contains("1 of the layer's features"), "{e}");
+        assert!(e.contains("wind counterclockwise") && e.contains("1 of the layer's features") && e.contains("against 0"), "{e}");
         // A layer of one geometry type, as one of points and polygons reads back as two layers.
         ds.features.edit_rows(|rows| {
             for (k, row) in rows.iter_mut().enumerate() {
@@ -433,6 +444,39 @@ mod tests {
             }
         });
         geoparquet(&ds, &path, &sync).unwrap();
+    }
+
+    /// A bounding-box covering in single precision, as GDAL writes one, is written so again,
+    /// rounded outward so each box holds its geometry.
+    #[test]
+    fn a_single_precision_covering_is_rounded_outward() {
+        let dir = tempfile::tempdir().unwrap();
+        let covering =
+            r#","covering":{"bbox":{"xmin":["bbox","xmin"],"ymin":["bbox","ymin"],"xmax":["bbox","xmax"],"ymax":["bbox","ymax"]}}"#;
+        let path = written_fixture(
+            dir.path(),
+            Some("optional group bbox { optional float xmin; optional float ymin; optional float xmax; optional float ymax; }"),
+            false,
+            covering,
+        );
+        let (mut ds, sync) = read(&path);
+        ds.features.edit_rows(|rows| rows[1].geometry = Some(crate::Geometry::Point(crate::Coord::new(0.1, 0.3))));
+        geoparquet(&ds, &path, &sync).unwrap();
+        let md = metadata(&path);
+        let leaves = md.file_metadata().schema_descr();
+        assert_eq!(leaves.column(4).path().string(), "bbox.xmin");
+        let reader = parquet::file::reader::SerializedFileReader::new(std::fs::File::open(&path).unwrap()).unwrap();
+        let group = reader.get_row_group(0).unwrap();
+        for (i, (value, low)) in [(0.1, true), (0.3, true), (0.1, false), (0.3, false)].into_iter().enumerate() {
+            let parquet::column::reader::ColumnReader::FloatColumnReader(mut r) = group.get_column_reader(4 + i).unwrap() else {
+                panic!("{i}")
+            };
+            let (mut values, mut defs) = (Vec::new(), Vec::new());
+            r.read_records(3, Some(&mut defs), None, &mut values).unwrap();
+            let corner = f64::from(values[1]);
+            assert!(if low { corner <= value } else { corner >= value }, "corner {i}: {corner} for {value}");
+            assert!((corner - value).abs() < 1e-6, "corner {i}: {corner}");
+        }
     }
 
     /// A layer whose fields aren't the file's columns is refused.

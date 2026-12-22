@@ -34,8 +34,9 @@ enum Enc {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Leaf {
     Geometry,
-    /// The bounding-box covering's `xmin`, `ymin`, `xmax` or `ymax`.
-    Corner(usize),
+    /// The bounding-box covering's `xmin`, `ymin`, `xmax` or `ymax`, in single precision when
+    /// `true` (as GDAL writes one), rounded outward so the box still holds its geometry.
+    Corner(usize, bool),
     /// The field at this index, written so.
     Field(usize, Enc),
 }
@@ -60,8 +61,9 @@ pub(crate) struct Form {
 impl ParquetSource {
     /// The form to write this file again in, or why it can't be written again without losing
     /// something: a column RustGIS doesn't read, one read as JSON text, one whose type it doesn't
-    /// write as it was (decimals, unsigned integers, INT96 and time-of-day values, a covering in
-    /// single precision), or a geometry column of Parquet's own `GEOMETRY` type (GeoParquet 2.0).
+    /// write as it was (decimals, unsigned integers, INT96 and time-of-day values, a covering that
+    /// isn't floating-point), a column compressed differently in different row groups, or a
+    /// geometry column of Parquet's own `GEOMETRY` type (GeoParquet 2.0).
     pub(crate) fn form(&self) -> std::result::Result<Form, String> {
         if self.remote.is_some() || self.converted {
             return Err("it isn't a file on this computer".into());
@@ -91,10 +93,11 @@ impl ParquetSource {
             let leaf = if i == self.geom_col {
                 Leaf::Geometry
             } else if let Some(corner) = self.covering.and_then(|cv| cv.iter().position(|&k| k == i)) {
-                if c.physical_type() != Physical::DOUBLE {
-                    return Err(format!("its bounding-box column {path} isn't in double precision, as RustGIS writes one"));
+                match c.physical_type() {
+                    Physical::DOUBLE => Leaf::Corner(corner, false),
+                    Physical::FLOAT => Leaf::Corner(corner, true),
+                    _ => return Err(format!("its bounding-box column {path} isn't a floating-point number")),
                 }
-                Leaf::Corner(corner)
             } else if let Some(k) = self.field_cols.iter().position(|&k| k == i) {
                 Leaf::Field(k, encoding(&c).ok_or_else(|| format!("its column {path} has a type RustGIS doesn't write as it was"))?)
             } else {
@@ -200,6 +203,15 @@ pub(crate) struct Written {
 }
 
 impl Form {
+    /// How many of `ds`'s features wind their rings against the orientation the file's `geo`
+    /// metadata gives (none when it gives none).
+    pub(crate) fn wound(&self, ds: &Dataset) -> usize {
+        if !self.counterclockwise {
+            return 0;
+        }
+        (0..ds.features.len()).filter(|&r| ds.features.geometry(r).is_some_and(|g| !wound_counterclockwise(g))).count()
+    }
+
     /// Writes `ds`, whose fields are the form's and whose geometry is in the file's coordinate
     /// system, in this form. Looks at Cancel between columns and counts its rows as progress.
     pub(crate) fn write(&self, ds: &Dataset) -> Result<Written> {
@@ -221,18 +233,24 @@ impl Form {
         crate::progress::begin(n);
         for start in (0..n).step_by(self.group_rows) {
             let rows = start..n.min(start.saturating_add(self.group_rows));
-            for g in rows.clone().filter_map(|r| ds.features.geometry(r)) {
+            // Each row's box, measured once: for the covering's columns and the file's `bbox`.
+            let mut boxes: Vec<Option<Extent>> = Vec::with_capacity(rows.len());
+            for r in rows.clone() {
+                let Some(g) = ds.features.geometry(r) else {
+                    boxes.push(None);
+                    continue;
+                };
                 let t = wkb_type_name(g);
                 if !types.contains(&t) {
                     types.push(t);
                 }
-                extent = extent.union(&g.extent());
+                let b = g.extent();
+                extent = extent.union(&b);
+                boxes.push(Some(b).filter(|e| !e.is_empty()));
                 if self.counterclockwise && !wound_counterclockwise(g) {
                     wound += 1;
                 }
             }
-            let boxes: Vec<Option<Extent>> =
-                rows.clone().map(|r| ds.features.geometry(r).map(|g| g.extent()).filter(|e| !e.is_empty())).collect();
             let mut rg = w.next_row_group().map_err(err)?;
             for (k, &(leaf, max_def)) in self.leaves.iter().enumerate() {
                 crate::progress::check()?;
@@ -243,7 +261,7 @@ impl Form {
                 if max_def == 0 {
                     let nulls = match leaf {
                         Leaf::Geometry => rows.clone().filter(|&r| ds.features.geometry(r).is_none()).count(),
-                        Leaf::Corner(_) => boxes.iter().filter(|b| b.is_none()).count(),
+                        Leaf::Corner(..) => boxes.iter().filter(|b| b.is_none()).count(),
                         Leaf::Field(f, _) => rows.clone().filter(|&r| ds.features.value(r, f).is_null()).count(),
                     };
                     missed.set(nulls);
@@ -274,15 +292,19 @@ impl Form {
                     Leaf::Geometry => {
                         put!(ByteArrayType, rows.clone().map(|r| ds.features.geometry(r).map(|g| ByteArray::from(crate::wkb::encode(g)))))
                     }
-                    Leaf::Corner(c) => put!(
-                        DoubleType,
-                        boxes.iter().map(|b| b.map(|e| match c {
+                    Leaf::Corner(c, single) => {
+                        let corner = |e: Extent| match c {
                             0 => e.min_x,
                             1 => e.min_y,
                             2 => e.max_x,
                             _ => e.max_y,
-                        }))
-                    ),
+                        };
+                        if single {
+                            put!(FloatType, boxes.iter().map(|b| b.map(|e| outward(corner(e), c < 2))))
+                        } else {
+                            put!(DoubleType, boxes.iter().map(|b| b.map(&corner)))
+                        }
+                    }
                     Leaf::Field(f, enc) => {
                         let cells = rows.clone().map(|r| ds.features.value(r, f));
                         match enc {
@@ -374,21 +396,56 @@ impl Form {
     }
 }
 
+/// `x` in single precision, rounded down for a box's minimum (`low`) and up for its maximum, so
+/// the box still holds what it bounds.
+fn outward(x: f64, low: bool) -> f32 {
+    let f = x as f32;
+    match (low, f64::from(f).partial_cmp(&x)) {
+        (true, Some(std::cmp::Ordering::Greater)) => f.next_down(),
+        (false, Some(std::cmp::Ordering::Less)) => f.next_up(),
+        _ => f,
+    }
+}
+
 /// Whether each polygon of `g` winds its exterior ring counterclockwise and its holes clockwise,
 /// as GeoParquet's `"orientation": "counterclockwise"` says; anything but a polygon does.
 fn wound_counterclockwise(g: &crate::Geometry) -> bool {
-    // Twice the signed area, from the ring's first point, so large projected coordinates don't
-    // round a small ring's area away.
-    let area = |ring: &[rustgis_geom::Coord]| {
-        let o = ring.first().copied().unwrap_or(rustgis_geom::Coord::new(0.0, 0.0));
-        ring.iter().zip(ring.iter().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum::<f64>()
-    };
     match g {
-        crate::Geometry::Polygon(polygons) => polygons
-            .iter()
-            .all(|rings| rings.iter().enumerate().all(|(i, ring)| if i == 0 { area(ring) >= 0.0 } else { area(ring) <= 0.0 })),
+        crate::Geometry::Polygon(polygons) => polygons.iter().all(|rings| {
+            rings.iter().enumerate().all(|(i, ring)| match turn(ring) {
+                Some(left) => left == (i == 0),
+                None => true,
+            })
+        }),
         _ => true,
     }
+}
+
+/// Which way `ring` turns: `Some(true)` counterclockwise, `None` when it encloses nothing. Taken at
+/// its lowest, then leftmost, vertex, a corner of its convex hull, where even a ring that crosses
+/// itself turns as its outline does; by the signed area when that vertex's neighbours are in line
+/// with it.
+fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
+    // The closing point repeats the first.
+    let points = match (ring.first(), ring.last()) {
+        (Some(a), Some(b)) if ring.len() > 1 && a == b => ring.get(..ring.len() - 1)?,
+        _ => ring,
+    };
+    let n = points.len();
+    let (at, low) = points.iter().enumerate().min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))?;
+    // The nearest points before and after it that aren't the same point.
+    let prev = (1..n).map(|k| points.get((at + n - k) % n)).find(|p| p.is_some_and(|p| p != low))??;
+    let next = (1..n).map(|k| points.get((at + k) % n)).find(|p| p.is_some_and(|p| p != low))??;
+    let cross = (low.x - prev.x) * (next.y - low.y) - (low.y - prev.y) * (next.x - low.x);
+    if cross != 0.0 {
+        return Some(cross > 0.0);
+    }
+    // Twice the signed area, from the first point, so large projected coordinates don't round a
+    // small ring's area away.
+    let o = points.first()?;
+    let area: f64 =
+        points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum();
+    (area != 0.0).then_some(area > 0.0)
 }
 
 /// `value`, the value `v` takes in its column, counted in `missed` when there is none for a value.

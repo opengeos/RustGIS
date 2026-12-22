@@ -4012,8 +4012,10 @@ fn read_whole(p: &Value, path: &str) -> WholeRead {
         rustgis_data::io::read_import(input).map_err(|e| whole_read_error(path, e))
     };
     // A file its edits can be written back to: the files as read, to compare with before then.
+    // A Parquet file's record is made where its format is known ([`materialize_copy`]): one read
+    // here may be a table, which has no GeoParquet to publish to.
     #[cfg(not(target_arch = "wasm32"))]
-    if rustgis_data::sync::is_syncable(path) {
+    if rustgis_data::sync::is_syncable(path) && !is_parquet_name(path) {
         return read_synced(path, read);
     }
     read()
@@ -4196,12 +4198,15 @@ fn materialize_copy(
     p: &Value,
 ) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)> {
     use rustgis_data::source::split::materialize;
-    #[cfg(not(target_arch = "wasm32"))]
     // Only a file on this computer: a web address is copied with no record to publish to.
+    #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) = ps(p, "path").filter(|path| super::publish::local_file(path) && src.info().format == "GeoParquet") {
         let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), || materialize(src))?;
         let (ds, mut report) = read?;
-        if report.split.is_empty() {
+        if !report.split.is_empty() {
+            // As `read_synced` says of a file it splits.
+            report.messages.push(format!("{path}: layers split by geometry type cannot publish edits back to the source file"));
+        } else {
             match files {
                 Some(files) => report.synced = Some(rustgis_data::sync::Synced::record(files, &ds)?),
                 None => report.messages.push(format!(
@@ -4211,6 +4216,7 @@ fn materialize_copy(
         }
         return Ok((ds, report));
     }
+    #[cfg(target_arch = "wasm32")]
     let _ = p;
     materialize(src)
 }

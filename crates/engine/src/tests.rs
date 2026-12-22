@@ -46554,6 +46554,19 @@ fn a_layer_copied_from_a_geoparquet_publishes_its_edits_to_it() {
     assert_eq!(read.value(0, name), rustgis_data::ValueRef::Text("Renamed"));
     let linked = s.run("layer.addData", &json!({"path": path, "name": "linked", "stream": true})).unwrap()["layer"].as_u64().unwrap();
     assert!(s.run("source.publish", &json!({"layer": linked})).is_err());
+    // A Parquet table has no GeoParquet to publish to: it is a standalone table, which holds no
+    // record, and no layer takes one for it.
+    let mut table = rustgis_data::Dataset::new(
+        "t",
+        rustgis_data::GeometryType::None,
+        vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
+    );
+    table.features.push_row(rustgis_data::Feature::new(1, None, vec![rustgis_data::Value::Int(7)]));
+    let table_path = dir.join("table.parquet");
+    std::fs::write(&table_path, rustgis_data::source::parquet::write(&table).unwrap()).unwrap();
+    let out = s.run("layer.addData", &json!({"path": table_path, "name": "table", "stream": false})).unwrap();
+    assert!(s.project.tables.iter().any(|t| t.dataset.name == "table"), "{out}");
+    assert!(s.project.maps.iter().flat_map(|m| &m.layers).all(|l| l.name != "table"), "{out}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
