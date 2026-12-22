@@ -688,8 +688,8 @@ RustGIS can't read it yet ([#5421](https://github.com/opengeos/RustGIS/issues/54
 outer ring to counterclockwise and a hole to clockwise (judged at its lowest, then leftmost, point,
 so a ring that crosses itself turns as its outline does), including any the file held the other
 way; the publish says how many rings in how many rows it turned. The shapes are the same, their
-points in the other order. A ring with no way round, its points in a line, is written as it is,
-and the same notice counts it. In longitude and latitude, a ring that loops around a pole is
+points in the other order. A ring with no way round, its points in a line or touching itself at
+that lowest point, is written as it is, and the same notice counts it. In longitude and latitude, a ring that loops around a pole is
 written as it is, as its winding says which side is inside. It refuses, with nothing written, when:
 
 - the file changed since the layer was read, or reads otherwise now;

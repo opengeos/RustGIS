@@ -57,9 +57,10 @@ pub(crate) struct Form {
     /// clockwise (holes) with planar edges, which the rings written must then do. With spherical
     /// edges a ring's winding says which side is inside, so the rings are written as they are.
     counterclockwise: bool,
-    /// Whether its coordinates are longitudes and latitudes, where a ring can loop around a pole
-    /// ([`rustgis_geom::ring_pole_turns`]); in any other system that count means nothing.
-    geographic: bool,
+    /// Degrees in one of its coordinates' units where they are longitudes and latitudes (0.9 for
+    /// grads), so a ring's loops around a pole ([`rustgis_geom::ring_pole_turns`], in degrees) can
+    /// be counted; `None` in any other system, where that count means nothing.
+    degrees: Option<f64>,
     /// Whether the geometry column is Parquet's `GEOMETRY` type (GeoParquet 2.0), whose row
     /// groups' statistics give their box and geometry types.
     native: bool,
@@ -167,7 +168,10 @@ impl ParquetSource {
             counterclockwise: self.orientation().is_some_and(|o| o.eq_ignore_ascii_case("counterclockwise"))
                 && !self.edges().is_some_and(|e| e.eq_ignore_ascii_case("spherical")),
             native,
-            geographic: self.reproject.crs().is_geographic(),
+            degrees: match &self.reproject.t {
+                None => Some(1.0),
+                Some(t) => t.geographic_longitude_turn().map(|(_, turn)| 360.0 / turn),
+            },
             bloom,
             sorted_by,
             group_bytes,
@@ -279,7 +283,7 @@ impl Form {
             return (0, 0);
         }
         let rings = polygons.iter().flat_map(|rings| rings.iter().enumerate());
-        rings.fold((0, 0), |(turned, flat), (i, ring)| match wind(i, ring, self.geographic) {
+        rings.fold((0, 0), |(turned, flat), (i, ring)| match wind(i, ring, self.degrees) {
             Wind::Turn => (turned + 1, flat),
             Wind::Flat => (turned, flat + 1),
             Wind::Keep => (turned, flat),
@@ -301,7 +305,7 @@ impl Form {
                     .enumerate()
                     .map(
                         |(i, ring)| {
-                            if wind(i, ring, self.geographic) == Wind::Turn { ring.iter().rev().copied().collect() } else { ring.clone() }
+                            if wind(i, ring, self.degrees) == Wind::Turn { ring.iter().rev().copied().collect() } else { ring.clone() }
                         },
                     )
                     .collect()
@@ -655,15 +659,24 @@ enum Wind {
     /// Wound as the file says, or a ring of longitudes and latitudes that loops around a pole
     /// ([`rustgis_geom::ring_pole_turns`]), whose winding says which side is inside: written as it is.
     Keep,
-    /// No way round ([`turn`] can't tell: its points in a line, or too few): written as it is,
-    /// and counted.
+    /// No way round ([`turn`] can't tell: its points in a line, too few, or touching at its lowest
+    /// corner): written as it is, and counted.
     Flat,
 }
 
 /// How ring `i` of a polygon is written ([`Wind`]), its coordinates longitudes and latitudes
-/// when `geographic`.
-fn wind(i: usize, ring: &[rustgis_geom::Coord], geographic: bool) -> Wind {
-    if geographic && rustgis_geom::ring_pole_turns(ring) != 0 {
+/// of `degrees` each when given.
+fn wind(i: usize, ring: &[rustgis_geom::Coord], degrees: Option<f64>) -> Wind {
+    let loops = match degrees {
+        None => false,
+        Some(k) if (k - 1.0).abs() < f64::EPSILON => rustgis_geom::ring_pole_turns(ring) != 0,
+        // Another angular unit, such as grads, read in degrees: a copy of the ring, for such a file alone.
+        Some(k) => {
+            let in_degrees: Vec<rustgis_geom::Coord> = ring.iter().map(|c| rustgis_geom::Coord::new(c.x * k, c.y * k)).collect();
+            rustgis_geom::ring_pole_turns(&in_degrees) != 0
+        }
+    };
+    if loops {
         return Wind::Keep;
     }
     match turn(ring) {
@@ -673,10 +686,10 @@ fn wind(i: usize, ring: &[rustgis_geom::Coord], geographic: bool) -> Wind {
     }
 }
 
-/// Which way `ring` turns: `Some(true)` counterclockwise, `None` when it encloses nothing. Taken at
-/// its lowest, then leftmost, vertex, a corner of its convex hull, where even a ring that crosses
-/// itself turns as its outline does; by the signed area when that vertex's neighbours are in line
-/// with it.
+/// Which way `ring` turns: `Some(true)` counterclockwise, `None` when it encloses nothing or
+/// touches itself at that vertex. Taken at its lowest, then leftmost, vertex, a corner of its
+/// convex hull, where even a ring that crosses itself turns as its outline does; by the signed area
+/// when that vertex's neighbours are in line with it.
 fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
     // The closing point repeats the first.
     let points = match (ring.first(), ring.last()) {
@@ -685,6 +698,12 @@ fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
     };
     let n = points.len();
     let (at, low) = points.iter().enumerate().min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))?;
+    // A ring that touches itself there has two corners at that vertex, and which one is read
+    // depends on where the ring starts, so turning it could read the other way the next time: no
+    // way round is given.
+    if points.iter().filter(|p| *p == low).count() > 1 {
+        return None;
+    }
     // The nearest points before and after it that aren't the same point.
     let prev = (1..n).map(|k| points.get((at + n - k) % n)).find(|p| p.is_some_and(|p| p != low))??;
     let next = (1..n).map(|k| points.get((at + k) % n)).find(|p| p.is_some_and(|p| p != low))??;

@@ -29,9 +29,9 @@ use std::path::Path;
 ///    exterior counterclockwise, a hole clockwise, at its lowest, then leftmost, vertex, so a ring
 ///    that crosses itself turns as its outline does), the file's own rings too, is turned, and how
 ///    many were, in how many rows, is said: the shape is the same, its vertices in the other order.
-///    A ring with no way round (its points in a line, or too few) is written as it is, and
-///    counted in the same notice. In longitude and latitude, a ring that loops around a pole is
-///    written as it is, without a notice, as its winding says which side is inside. (A file with
+///    A ring with no way round (its points in a line, too few, or touching itself at that
+///    vertex) is written as it is, and counted in the same notice. In longitude and latitude (in
+///    whatever angular unit), a ring that loops around a pole is written as it is, without a notice, as its winding says which side is inside. (A file with
 ///    spherical edges, whose winding says the same of every ring, doesn't read losslessly and is
 ///    refused under 1.)
 ///
@@ -168,7 +168,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     }
     if written.flat > 0 {
         let (k, s) = (written.flat, plural(written.flat));
-        wound.push(format!("{k} ring{s} with no area left as {}", if k == 1 { "it was" } else { "they were" }));
+        wound.push(format!("{k} ring{s} with no way round left as {}", if k == 1 { "it was" } else { "they were" }));
     }
     if !wound.is_empty() {
         notes.push(crate::loss::Note::plain(format!("{}: {}", path.display(), wound.join("; "))));
@@ -577,9 +577,12 @@ mod tests {
     fn wound_as_declared(path: &Path) -> bool {
         let (ds, _) = read(path);
         (0..ds.features.len()).filter_map(|r| ds.features.geometry(r)).all(|g| match g {
-            crate::Geometry::Polygon(polygons) => {
-                polygons.iter().all(|rings| rings.iter().enumerate().all(|(i, ring)| (crate::geometry::ring_area(ring) > 0.0) == (i == 0)))
-            }
+            crate::Geometry::Polygon(polygons) => polygons.iter().all(|rings| {
+                rings.iter().enumerate().all(|(i, ring)| {
+                    let area = crate::geometry::ring_area(ring);
+                    if i == 0 { area > 0.0 } else { area < 0.0 }
+                })
+            }),
             _ => true,
         })
     }
@@ -663,7 +666,7 @@ mod tests {
         ds.features.set_value(1, n, Value::Int(9));
         let published = geoparquet(&ds, &path, &sync).unwrap();
         let said: Vec<String> = published.notes.iter().map(|note| note.as_str().to_string()).collect();
-        let meant = "2 rings in 2 rows rewound to match the file's declared orientation; 1 ring with no area left as it was";
+        let meant = "2 rings in 2 rows rewound to match the file's declared orientation; 1 ring with no way round left as it was";
         assert!(said.len() == 1 && said[0].ends_with(meant), "{said:?}");
         assert_eq!(read(&path).0.features.geometry(0), Some(&rings(&[&[(0., 0.), (1., 1.), (2., 2.)]])));
 
@@ -676,6 +679,48 @@ mod tests {
         let published = geoparquet(&ds, &path, &sync).unwrap();
         assert!(published.notes.is_empty(), "{:?}", published.notes);
         assert_eq!(read(&path).0.features.geometry(0), Some(&rings(&[&[(0., 0.), (1., 1.), (1., 0.), (0., 1.)]])));
+    }
+
+    /// A ring that touches itself at its lowest, then leftmost, vertex has two corners there, and
+    /// which one is read depends on where it starts: it has no way round, so it is left and
+    /// counted, and publishing again leaves the file as it was, not turned back.
+    #[test]
+    fn a_ring_touching_itself_at_its_lowest_corner_is_left() {
+        let touching = [(-1., 2.), (0., 0.), (-2., 1.), (1., 2.), (0., 0.), (2., 1.), (-1., 2.)];
+        let ccw = |x: f64| polygon(&[(x, 0.), (x + 1., 0.), (x + 1., 1.), (x, 1.), (x, 0.)]);
+        let dir = tempfile::tempdir().unwrap();
+        let declared = r#","orientation":"counterclockwise""#;
+        let path = written_fixture_of(dir.path(), None, false, declared, [polygon(&touching), ccw(3.0), ccw(5.0)], "Polygon", |b| b);
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(1, n, Value::Int(9));
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        let said: Vec<String> = published.notes.iter().map(|note| note.as_str().to_string()).collect();
+        assert!(said.len() == 1 && said[0].ends_with(": 1 ring with no way round left as it was"), "{said:?}");
+        let once = std::fs::read(&path).unwrap();
+        let (ds, sync) = read(&path);
+        geoparquet(&ds, &path, &sync).unwrap();
+        assert!(std::fs::read(&path).unwrap() == once);
+        let open: Vec<(f64, f64)> = touching[..6].to_vec();
+        assert_eq!(read(&path).0.features.geometry(0), Some(&rings(&[&open])));
+    }
+
+    /// A geographic system in grads (EPSG:4807) has its rings read in degrees for a loop around a
+    /// pole: one at 95 to 96 grads (85.5° to 86.4°) is kept as it is, with nothing said.
+    #[test]
+    fn a_pole_loop_in_grads_is_kept() {
+        let ring = [(0., 95.), (-400. / 3., 95.), (400. / 3., 96.), (0., 95.)];
+        let dir = tempfile::tempdir().unwrap();
+        let declared = r#","orientation":"counterclockwise","crs":{"type":"GeographicCRS","name":"NTF (Paris)","id":{"authority":"EPSG","code":4807}}"#;
+        let path =
+            written_fixture_of(dir.path(), None, false, declared, [polygon(&ring), polygon(&ring), polygon(&ring)], "Polygon", |b| b);
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(1, n, Value::Int(9));
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        let open: Vec<(f64, f64)> = ring[..3].to_vec();
+        assert_eq!(read(&path).0.features.geometry(0), Some(&rings(&[&open])));
     }
 
     /// Where a ring's winding says which side is inside, the ring is kept as the layer holds it,
