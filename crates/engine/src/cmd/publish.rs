@@ -24,7 +24,16 @@ pub fn commands() -> Vec<C> {
 /// the file isn't opened (it isn't on this computer).
 fn record(l: &rustgis_map::Layer) -> Result<(&rustgis_data::sync::Synced, &str), String> {
     let (Some(synced), Some(path)) = (&l.synced, &l.dataset.source) else {
-        if l.dataset.source.as_deref().is_some_and(rustgis_data::sync::is_syncable) && !l.is_streamed() {
+        let source = l.dataset.source.as_deref();
+        // A GeoParquet read otherwise than as the file is keeps no record on purpose, and adding
+        // it again the same way gives none either.
+        if source.is_some_and(super::layer::is_parquet_name) && !l.is_streamed() {
+            return Err(format!(
+                "{} kept no record of its GeoParquet to publish to: one copied with chosen columns, from a geometry column other than its main one, in a coordinate system given to Add Data, or split by geometry type can't be written back as it was. Export Features writes its edits to a new file; a layer added before RustGIS kept a record can be added again, as the file is, to compare it",
+                l.name
+            ));
+        }
+        if source.is_some_and(rustgis_data::sync::is_syncable) && !l.is_streamed() {
             return Err(format!(
                 "{} has no record of its file as it was read (it was added before RustGIS kept one, a part of the file couldn't be read, or an older RustGIS saved the project): add the file again to compare it",
                 l.name

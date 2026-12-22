@@ -286,6 +286,12 @@ fn a_geoparquet_read_otherwise_than_it_is_keeps_no_record() {
                 assert!(!synced, "{q}");
                 let note = format!("{why}, so RustGIS keeps no record to publish edits back to it");
                 assert!(said.iter().any(|t| t.contains(&note)), "{q}: {said:?}");
+                // Later, the state points to Export Features, not to adding it again the same way.
+                let e = s.run("source.syncState", &json!({"layer": id})).unwrap_err();
+                assert!(
+                    e.contains("kept no record of its GeoParquet") && e.contains("Export Features writes its edits to a new file"),
+                    "{e}"
+                );
             }
             None => {
                 assert!(synced, "{q}: {said:?}");

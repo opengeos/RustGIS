@@ -54,6 +54,11 @@ pub(crate) struct Form {
     /// Whether its `geo` metadata says polygon rings wind counterclockwise (exteriors) and
     /// clockwise (holes), which the rings written must then do.
     counterclockwise: bool,
+    /// Whether each leaf column has a bloom filter in any row group, built again for it.
+    bloom: Vec<bool>,
+    /// How many columns its row groups say their rows are sorted by (the most of any group): a
+    /// claim the layer's order may no longer keep, so it isn't written again.
+    pub(crate) sorted_by: usize,
     /// The fields it reads, which the layer written must have.
     pub(crate) fields: Vec<Field>,
 }
@@ -119,6 +124,9 @@ impl ParquetSource {
         }
         let group_rows = md.row_groups().iter().map(|g| usize::try_from(g.num_rows()).unwrap_or(0)).max().unwrap_or(0).max(1);
         let version = if md.file_metadata().version() >= 2 { WriterVersion::PARQUET_2_0 } else { WriterVersion::PARQUET_1_0 };
+        let bloom =
+            (0..schema.num_columns()).map(|i| md.row_groups().iter().any(|g| g.column(i).bloom_filter_offset().is_some())).collect();
+        let sorted_by = md.row_groups().iter().filter_map(|g| g.sorting_columns().map(Vec::len)).max().unwrap_or(0);
         Ok(Form {
             schema: schema.root_schema_ptr(),
             leaves,
@@ -128,6 +136,8 @@ impl ParquetSource {
             metadata: md.file_metadata().key_value_metadata().cloned().unwrap_or_default(),
             primary: geometry.path().string(),
             counterclockwise: self.orientation().as_deref() == Some("counterclockwise"),
+            bloom,
+            sorted_by,
             fields: self.info.fields.clone(),
         })
     }
@@ -225,7 +235,9 @@ impl Form {
     }
 
     /// Writes `ds`, whose fields are the form's and whose geometry is in the file's coordinate
-    /// system, in this form. Looks at Cancel between columns and counts its rows as progress.
+    /// system, in this form, with a bloom filter built again for each column that had one. Looks at
+    /// Cancel between columns and every [`BATCH_ROWS`] rows within a row group's passes, and counts
+    /// its rows as progress.
     pub(crate) fn write(&self, ds: &Dataset) -> Result<Written> {
         use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type, Int64Type};
         use parquet::file::writer::SerializedFileWriter;
@@ -233,7 +245,11 @@ impl Form {
         let leaves = SchemaDescriptor::new(self.schema.clone());
         let mut props = WriterProperties::builder().set_writer_version(self.version).set_created_by("RustGIS".to_string());
         for (i, codec) in self.compression.iter().enumerate() {
-            props = props.set_column_compression(ColumnPath::new(leaves.column(i).path().parts().to_vec()), *codec);
+            let path = ColumnPath::new(leaves.column(i).path().parts().to_vec());
+            if self.bloom.get(i).copied().unwrap_or(false) {
+                props = props.set_column_bloom_filter_enabled(path.clone(), true);
+            }
+            props = props.set_column_compression(path, *codec);
         }
         let mut w = SerializedFileWriter::new(Vec::new(), self.schema.clone(), Arc::new(props.build())).map_err(err)?;
         let names: Vec<String> = (0..leaves.num_columns()).map(|i| leaves.column(i).path().string()).collect();
@@ -248,6 +264,9 @@ impl Form {
             // Each row's box, measured once: for the covering's columns and the file's `bbox`.
             let mut boxes: Vec<Option<Extent>> = Vec::with_capacity(rows.len());
             for r in rows.clone() {
+                if (r - start) % BATCH_ROWS == 0 {
+                    crate::progress::check()?;
+                }
                 let Some(g) = ds.features.geometry(r) else {
                     boxes.push(None);
                     continue;
@@ -271,11 +290,18 @@ impl Form {
                 let missed = std::cell::Cell::new(0usize);
                 // A null in a column that takes none, counted once here.
                 if max_def == 0 {
-                    let nulls = match leaf {
-                        Leaf::Geometry => rows.clone().filter(|&r| ds.features.geometry(r).is_none()).count(),
-                        Leaf::Corner(..) => boxes.iter().filter(|b| b.is_none()).count(),
-                        Leaf::Field(f, _) => rows.clone().filter(|&r| ds.features.value(r, f).is_null()).count(),
-                    };
+                    let mut nulls = 0usize;
+                    for (i, r) in rows.clone().enumerate() {
+                        if i % BATCH_ROWS == 0 && i > 0 {
+                            crate::progress::check()?;
+                        }
+                        let null = match leaf {
+                            Leaf::Geometry => ds.features.geometry(r).is_none(),
+                            Leaf::Corner(..) => boxes.get(i).is_some_and(Option::is_none),
+                            Leaf::Field(f, _) => ds.features.value(r, f).is_null(),
+                        };
+                        nulls += usize::from(null);
+                    }
                     missed.set(nulls);
                 }
                 // The present values and their definition levels, a batch of rows at a time so
@@ -286,6 +312,7 @@ impl Form {
                         let mut values = $values;
                         let (mut vals, mut defs) = (Vec::new(), Vec::new());
                         loop {
+                            crate::progress::check()?;
                             vals.clear();
                             defs.clear();
                             let mut taken = 0usize;
@@ -409,7 +436,9 @@ impl Form {
         for kv in &self.metadata {
             w.append_key_value_metadata(match kv.key.as_str() {
                 "geo" => KeyValue::new(kv.key.clone(), kv.value.as_deref().and_then(|v| geo(v, &self.primary, &mut types, &extent))),
-                "pandas" => KeyValue::new(kv.key.clone(), kv.value.as_deref().map(|v| pandas(v, n))),
+                "pandas" => {
+                    KeyValue::new(kv.key.clone(), kv.value.as_deref().map(|v| pandas(v, n)).transpose().map_err(DataError::Format)?)
+                }
                 _ => kv.clone(),
             });
         }
@@ -510,21 +539,28 @@ fn geometry_leaf(c: &parquet::schema::types::ColumnDescriptor) -> std::result::R
 }
 
 /// pandas metadata `text` with a range index's end set for `rows` rows; as it was when it has none.
-fn pandas(text: &str, rows: usize) -> String {
-    let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(text) else { return text.to_string() };
+/// Errs when the end can't be written (past a 64-bit whole number), rather than keep one that
+/// counts other rows.
+fn pandas(text: &str, rows: usize) -> std::result::Result<String, String> {
+    let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(text) else { return Ok(text.to_string()) };
     let mut changed = false;
     for index in meta.get_mut("index_columns").and_then(serde_json::Value::as_array_mut).into_iter().flatten() {
         if index.get("kind").and_then(serde_json::Value::as_str) == Some("range") {
             let start = index.get("start").and_then(serde_json::Value::as_i64).unwrap_or(0);
             let step = index.get("step").and_then(serde_json::Value::as_i64).unwrap_or(1);
-            let stop = i64::try_from(rows).ok().and_then(|n| n.checked_mul(step)).and_then(|n| n.checked_add(start));
-            if let (Some(stop), Some(index)) = (stop, index.as_object_mut()) {
+            let stop = i128::try_from(rows)
+                .ok()
+                .and_then(|n| n.checked_mul(i128::from(step)))
+                .and_then(|n| n.checked_add(i128::from(start)))
+                .and_then(|n| i64::try_from(n).ok())
+                .ok_or_else(|| format!("its pandas metadata's range index can't count {rows} rows from {start} in steps of {step}"))?;
+            if let Some(index) = index.as_object_mut() {
                 index.insert("stop".into(), serde_json::json!(stop));
                 changed = true;
             }
         }
     }
-    if changed { meta.to_string() } else { text.to_string() }
+    Ok(if changed { meta.to_string() } else { text.to_string() })
 }
 
 #[cfg(test)]
@@ -539,5 +575,20 @@ mod tests {
         let e = geometry_leaf(&leaves.column(0)).err().unwrap();
         assert!(e.contains("geometry column geometry isn't binary"), "{e}");
         assert_eq!(geometry_leaf(&leaves.column(1)), Ok(Leaf::Geometry));
+    }
+
+    /// A range index's end is worked out wide enough not to overflow on the way, and one that
+    /// can't be written is refused, never left counting the rows the file had.
+    #[test]
+    fn a_range_index_end_is_set_exactly_or_refused() {
+        let index = |start: i64, step: i64, stop: i64| {
+            serde_json::json!({"index_columns": [{"kind": "range", "start": start, "stop": stop, "step": step}]}).to_string()
+        };
+        // One row, then two: the end is past what `2 * step` holds, though the sum isn't.
+        let (start, step) = (i64::MIN / 2, -(i64::MIN / 2));
+        let written: serde_json::Value = serde_json::from_str(&pandas(&index(start, step, 0), 2).unwrap()).unwrap();
+        assert_eq!(written["index_columns"][0]["stop"], serde_json::json!(i64::MAX / 2 + 1));
+        let e = pandas(&index(0, i64::MAX, i64::MAX), 2).err().unwrap();
+        assert!(e.contains("can't count 2 rows"), "{e}");
     }
 }

@@ -31,9 +31,11 @@ use std::path::Path;
 /// default level: a file doesn't record the level it was written at), its largest row group's
 /// size, its writer version and its key-value metadata, the `geo` metadata's `bbox` and
 /// `geometry_types` and a pandas range index's length set for the rows written. Its rows are the
-/// layer's, in the layer's order. What describes how the old file was laid out and isn't data
-/// (its sorting columns, bloom filters, page indexes and each column's own key-value metadata) is
-/// not carried over.
+/// layer's, in the layer's order. A bloom filter is built again for each column that had one, and
+/// page indexes for every column. The row groups' sort order isn't written again, as edits may
+/// have changed it, and is said (`dropped.sort-order`). Key-value metadata a column chunk keeps
+/// of its own is skipped by the `parquet` crate as it reads a file, so RustGIS neither sees nor
+/// writes it.
 ///
 /// It holds the file's read (as large as the layer) until it is compared, then the file written
 /// (its size) and that file read back (as large as the layer), which becomes the layer's rows: at
@@ -97,7 +99,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
             "the layer's fields aren't the file's (a field was added, removed, renamed or changed type), and a rewrite keeps the file's columns; export a copy instead",
         ));
     }
-    let written = form.write(ds)?;
+    let written = form.write(ds).map_err(|e| map_publish_err(path, e))?;
     if !written.unfit.is_empty() {
         let named: Vec<String> = written.unfit.iter().map(|(column, n)| format!("{column} ({n})")).collect();
         return Err(refused(path, format!("its columns' types can't hold some of the layer's values: {}", named.join(", "))));
@@ -144,7 +146,21 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     })();
     crate::io::unstage(&staged);
     placed?;
-    Ok(Published { files, read, rows, native, features: ds.features.len(), notes: Default::default() })
+    // Its rows are the layer's, in the layer's order: the file's claim that they are sorted isn't
+    // written again, and is said.
+    let mut notes = crate::loss::Notes::default();
+    if form.sorted_by > 0 {
+        let s = if form.sorted_by == 1 { "" } else { "s" };
+        notes.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedSortOrder,
+            format!(
+                "{}: the file no longer says its rows are sorted by {} column{s}, as they are written in the layer's order",
+                path.display(),
+                form.sorted_by
+            ),
+        ));
+    }
+    Ok(Published { files, read, rows, native, features: ds.features.len(), notes })
 }
 
 /// Whether the file at `path` holds `bytes`, read a piece at a time (not a second copy of the
@@ -203,7 +219,7 @@ mod tests {
     /// `geo` metadata (`,"orientation":…`).
     fn written_fixture(dir: &Path, extra: Option<&str>, required: bool, more: &str) -> PathBuf {
         let points = [(0., 0.), (1., 1.), (2., 2.)].map(|(x, y)| point(x, y));
-        written_fixture_of(dir, extra, required, more, points, "Point")
+        written_fixture_of(dir, extra, required, more, points, "Point", |b| b)
     }
 
     /// A little-endian WKB polygon of one ring.
@@ -217,8 +233,17 @@ mod tests {
         b
     }
 
-    /// [`written_fixture`] with the rows' geometry `shapes` (WKB), all of `kind`.
-    fn written_fixture_of(dir: &Path, extra: Option<&str>, required: bool, more: &str, shapes: [Vec<u8>; 3], kind: &str) -> PathBuf {
+    /// [`written_fixture`] with the rows' geometry `shapes` (WKB), all of `kind`, and the writer's
+    /// properties as `tune` leaves them.
+    fn written_fixture_of(
+        dir: &Path,
+        extra: Option<&str>,
+        required: bool,
+        more: &str,
+        shapes: [Vec<u8>; 3],
+        kind: &str,
+        tune: fn(parquet::file::properties::WriterPropertiesBuilder) -> parquet::file::properties::WriterPropertiesBuilder,
+    ) -> PathBuf {
         use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int32Type};
         let schema = format!(
             "message schema {{ optional binary geometry; optional binary name (STRING); {} int32 n; optional double v; {} }}",
@@ -231,7 +256,8 @@ mod tests {
         );
         let props = parquet::file::properties::WriterProperties::builder()
             .set_compression(Compression::ZSTD(Default::default()))
-            .set_column_compression(parquet::schema::types::ColumnPath::from("name"), Compression::SNAPPY)
+            .set_column_compression(parquet::schema::types::ColumnPath::from("name"), Compression::SNAPPY);
+        let props = tune(props)
             .set_key_value_metadata(Some(vec![
                 parquet::file::metadata::KeyValue::new("geo".into(), geo),
                 parquet::file::metadata::KeyValue::new("kept".into(), "as it was".to_string()),
@@ -516,7 +542,7 @@ mod tests {
         let ccw = |x: f64| polygon(&[(x, 0.), (x + 1., 0.), (x + 1., 1.), (x, 1.), (x, 0.)]);
         let cw = polygon(&[(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)]);
         let shapes = [cw, ccw(2.0), ccw(4.0)];
-        let path = written_fixture_of(dir.path(), None, false, r#","orientation":"counterclockwise""#, shapes, "Polygon");
+        let path = written_fixture_of(dir.path(), None, false, r#","orientation":"counterclockwise""#, shapes, "Polygon", |b| b);
         let (mut ds, sync) = read(&path);
         let n = ds.field_index("n").unwrap();
         ds.features.set_value(1, n, Value::Int(9));
@@ -550,6 +576,36 @@ mod tests {
         let geo: serde_json::Value = serde_json::from_str(kv.iter().find(|e| e.key == "geo").unwrap().value.as_deref().unwrap()).unwrap();
         assert_eq!(geo["columns"]["geometry"]["geometry_types"], serde_json::json!(["Point"]));
         assert!(geo["columns"]["geometry"].get("bbox").is_none(), "{geo}");
+    }
+
+    /// A file whose row groups say they are sorted loses that claim when it is written again, which
+    /// is said with its code and how many columns; a bloom filter is built again, nothing said of
+    /// it. A file with neither is published with nothing said (`an_edit_is_written_back_in_the_files_form`).
+    #[test]
+    fn a_files_sort_order_is_said_dropped_and_its_bloom_filters_kept() {
+        use parquet::file::metadata::SortingColumn;
+        let dir = tempfile::tempdir().unwrap();
+        let points = [(0., 0.), (1., 1.), (2., 2.)].map(|(x, y)| point(x, y));
+        let path = written_fixture_of(dir.path(), None, false, "", points, "Point", |b| {
+            b.set_sorting_columns(Some(vec![SortingColumn { column_idx: 2, descending: false, nulls_first: true }]))
+                .set_column_bloom_filter_enabled(parquet::schema::types::ColumnPath::from("name"), true)
+        });
+        let was = metadata(&path);
+        assert_eq!(was.row_group(0).sorting_columns().map(Vec::len), Some(1));
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(0, n, Value::Int(9));
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        let said: Vec<_> = published.notes.iter().map(|note| (note.loss, note.as_str().to_string())).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert_eq!(said[0].0, Some(crate::loss::LossCode::DroppedSortOrder));
+        assert!(said[0].1.contains("no longer says its rows are sorted by 1 column,"), "{said:?}");
+        let md = metadata(&path);
+        assert!(md.row_group(0).sorting_columns().is_none());
+        let name = (0..md.file_metadata().schema_descr().num_columns())
+            .find(|&i| md.file_metadata().schema_descr().column(i).name() == "name")
+            .unwrap();
+        assert!(md.row_group(0).column(name).bloom_filter_offset().is_some());
     }
 
     /// A layer whose fields aren't the file's columns is refused.
