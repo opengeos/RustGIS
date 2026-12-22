@@ -255,6 +255,7 @@ fn read_filtered(
             null_text: summary.null_text,
             notes: summary.notes,
             not_utf8: summary.not_utf8,
+            every_row: false,
         },
         areas,
     ))

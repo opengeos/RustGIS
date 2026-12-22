@@ -2898,16 +2898,15 @@ impl Layer {
             }
         }
         // The rows of a layer drawn a chunk at a time are numbered as it is drawn, not in this window:
-        // a filter by number leaves them in, or a click would miss features that are drawn.
+        // a filter by number leaves in those it may keep, or a click would miss features that are drawn.
         let unnumbered = self.dataset.features.row_numbers() == rustgis_data::RowNumbers::Unknown
             && self.source.as_ref().is_some_and(|source| source.chunk_source().is_some());
         for f in self.display_filters.iter().filter(|f| f.applies(scale)) {
-            if unnumbered && rustgis_data::query::reads_row_number(&f.where_) {
-                continue;
-            }
+            let unknown = unnumbered && rustgis_data::query::reads_row_number(&f.where_);
+            let keeps = if unknown { rustgis_data::query::may_match } else { rustgis_data::query::matches };
             if let Ok(e) = rustgis_data::query::parse_fields(&f.where_, &self.dataset) {
                 for (r, keep) in rows.iter_mut().enumerate() {
-                    *keep = *keep && rustgis_data::query::matches(&e, &self.dataset, r, env);
+                    *keep = *keep && keeps(&e, &self.dataset, r, env);
                 }
             }
         }
@@ -8791,6 +8790,9 @@ mod tests {
         layer.display_filters =
             vec![effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: "@row_number >= 1".into() }];
         assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [true]);
+        // But not what the rest of the filter leaves out.
+        layer.display_filters[0].where_ = "@row_number >= 1 AND $id < 0".into();
+        assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [false]);
         drop(layer);
         for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
             let _ = std::fs::remove_file(path.with_extension(extension));

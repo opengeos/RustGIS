@@ -2052,6 +2052,11 @@ pub fn matches(e: &Expr, ds: &Dataset, row: usize, env: &Env) -> bool {
     Eval::new(ds, row, env).cond(e) == Some(true)
 }
 
+/// Whether the row may match: it does, or what the expression reads isn't known.
+pub fn may_match(e: &Expr, ds: &Dataset, row: usize, env: &Env) -> bool {
+    Eval::new(ds, row, env).cond(e) != Some(false)
+}
+
 /// Tests a row in a chunk whose first row has `offset` preceding rows in the source.
 pub(crate) fn eval_in_chunk(e: &Expr, ds: &Dataset, row: usize, offset: usize) -> bool {
     matches_at(e, ds, row, &Env::default(), offset)

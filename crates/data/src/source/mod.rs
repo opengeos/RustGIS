@@ -289,6 +289,9 @@ pub struct Batch {
     /// ([`FeatureSource::text_encoding`]), so hold U+FFFD in place of those bytes, counted for each
     /// field by its position. Said by [`not_utf8_note`].
     pub not_utf8: Vec<usize>,
+    /// Whether a read of an extent found, in the snapshot that gave `features`, that they are every
+    /// row of the source. Only a source that can tell sets it.
+    pub every_row: bool,
 }
 
 /// What a read says of the `features` that kept only some of their parts

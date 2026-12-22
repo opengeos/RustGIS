@@ -955,22 +955,11 @@ enum Row {
 }
 
 impl GpkgSource {
-    /// Whether the table's rows, in a whole read's order, are `features` and no others, by their
-    /// keys. One statement, so one snapshot of the table; it stops at the first that differs.
-    fn rows_are(&self, features: &[Feature]) -> Result<bool> {
-        let guard = self.conn.lock().map_err(|_| DataError::Format("GeoPackage connection poisoned".into()))?;
-        let conn = guard.as_ref().ok_or_else(|| DataError::Format("GeoPackage connection closed".into()))?;
-        let key = self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into());
-        let mut st = conn.prepare(&format!("SELECT {key} FROM {}{}", quote(&self.table), self.order_by())).map_err(err)?;
-        let mut rows = st.query([]).map_err(err)?;
-        for f in features {
-            let row = rows.next().map_err(err)?;
-            let id = row.map(|r| r.get::<_, Option<i64>>(0)).transpose().map_err(err)?.flatten();
-            if id.map(|id| id as u64) != Some(f.id) {
-                return Ok(false);
-            }
-        }
-        Ok(rows.next().map_err(err)?.is_none())
+    /// Whether the table has a row past the first `n`, as `conn` sees it: SQLite steps over `n` rows
+    /// to answer. One that can't answer is taken to.
+    fn has_rows_past(&self, conn: &Connection, n: u64) -> bool {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
+        i64::try_from(n).ok().and_then(|n| conn.query_row(&sql, [n], |r| r.get(0)).ok()).unwrap_or(true)
     }
 }
 
@@ -995,19 +984,14 @@ impl FeatureSource for GpkgSource {
         if !self.count_kept {
             return None;
         }
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
-        let asked = |offset: i64| {
-            let guard = self.conn.lock().ok()?;
-            guard.as_ref()?.query_row(&sql, [offset], |r| r.get(0)).ok()
-        };
-        Some(i64::try_from(n).ok().and_then(asked).unwrap_or(true))
+        let guard = self.conn.lock().ok();
+        Some(guard.and_then(|conn| Some(self.has_rows_past(conn.as_ref()?, n))).unwrap_or(true))
     }
 
     /// A read of an area gives its rows in a whole read's order ([`Self::order_by`]), so one that
-    /// gave every row numbers them. The table's keys are asked, not its count: another program may
-    /// have added and deleted rows since the read.
+    /// gave every row, as the read itself found ([`Batch::every_row`]), numbers them.
     fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
-        (batch.complete && self.rows_are(&batch.features).unwrap_or(false)).then_some(super::WindowRowOrder::WholeLayer)
+        (batch.complete && batch.every_row).then_some(super::WindowRowOrder::WholeLayer)
     }
 
     /// Its own system, in which it gives its features as the file holds them.
@@ -1052,15 +1036,16 @@ impl FeatureSource for GpkgSource {
         if limit == 0 && req.extent.is_some() && native.is_none() {
             return Err(super::unbounded_count());
         }
+        // One read, so a write between picking the ids and fetching them (and, for a key apart from
+        // the rowid, between looking up their rowids and fetching by them) can't hand back a row
+        // that wasn't picked, and whether they are every row is asked of the table they came from.
+        // A read rolls nothing back.
+        let _read = req.extent.filter(|_| conn.is_autocommit()).map(|_| conn.unchecked_transaction().map_err(err)).transpose()?;
         let mut out = Batch::default();
         let mut part_kept = 0usize;
         match (native, &self.rtree, &self.pk) {
             // A count alone (`limit` 0) fetches no rows, so it needs no order: the index counts it.
             (Some(e), Some(rt), Some(pk)) if limit == 0 || !matches!(self.row_order, RowOrder::Scan) => {
-                // One read, so a write between picking the ids and fetching them (and, for a key
-                // apart from the rowid, between looking up their rowids and fetching by them)
-                // can't hand back a row that wasn't picked. A read rolls nothing back.
-                let _read = conn.unchecked_transaction().map_err(err)?;
                 // The index gives the matching ids; an evenly spread sample of them is fetched.
                 // Counted first, then streamed keeping every `step`-th, so a huge match never sits
                 // in memory as a list of ids.
@@ -1158,6 +1143,7 @@ impl FeatureSource for GpkgSource {
             }
         }
         out.notes.extend(super::part_kept_note(part_kept));
+        out.every_row = req.extent.is_some() && out.complete && !self.has_rows_past(conn, out.features.len() as u64);
         Ok(out)
     }
 
@@ -2714,8 +2700,9 @@ mod tests {
         rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
         let then = read(21.0);
         assert!(src.window_row_order(&then).is_none());
-        // Then deletes one of the three: as many rows as were read, but not the same ones.
-        rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM sites WHERE fid = ?1", [then.features[2].id as i64]).unwrap();
+        // Then deletes it again: the table now holds just the rows read, but when they were read it
+        // held more, so their places then stay unknown.
+        rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM sites WHERE fid = 100", []).unwrap();
         assert!(src.window_row_order(&then).is_none());
     }
 
