@@ -629,6 +629,11 @@ impl WarpPlan {
                 if source.in_physical_units {
                     return Err("keepSource is not for a raster read in physical units (its file gives a scale and offset)".into());
                 }
+                // Past the memory budget a picture is read at reduced size: a fit kept on it would be made from
+                // those pixels, and the project would make it so again on open, with no notice.
+                if source.overview.is_some() {
+                    return Err("keepSource is not for a picture too large to read whole: it is read at reduced size".into());
+                }
                 Arc::new(source)
             }
             None => self.source.clone(),
