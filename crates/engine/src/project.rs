@@ -116,6 +116,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-element-ink",
     "layout-element-wrap",
     "layout-text-block",
+    "layout-text-justify",
     "layout-chart-data",
     "layout-chart-look",
     "layout-chart-classes",
@@ -124,10 +125,12 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-chart-outline",
     "layout-chart-treemap",
     "layout-chart-percent",
+    "layout-chart-range",
     "layout-table-look",
     "layout-table-rows",
     "layout-table-in-frame",
     "layout-colorbar-labels",
+    "layout-colorbar-classes",
     "layout-north-arrow-font",
     "layout-scale-bar-font",
     "layout-scale-bar-halo",
@@ -157,11 +160,14 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-profile",
     NATIVE_COORDINATES,
     CRS_BLOCK,
+    POLYGON_ON_LEFT,
     ENGINEERING_CRS,
     "layout-text-size",
     "layout-legend-fit",
     "layout-legend-class-labels",
     "layout-legend-hidden-classes",
+    "layout-legend-headings",
+    "layout-legend-patches",
     "layout-legend-counts",
     "layout-legend-subtitle",
     "layout-legend-patch-size",
@@ -184,6 +190,7 @@ pub const CAPABILITIES: &[&str] = &[
     DBF_ENCODING,
     LIDAR_CRS_OVERRIDE,
     PARQUET_COLUMNS,
+    PARQUET_GEOMETRY_COLUMN,
     "layout-scale-bar-details",
     "label-guide",
     "label-weight",
@@ -247,6 +254,7 @@ pub const CAPABILITIES: &[&str] = &[
     "raster-classify-manual",
     "layout-element-shadow",
     "layout-ellipse-shadow",
+    FRAME_PICTURE_TEXT_SHADOW,
     KEYFRAME_TURN,
     "shaded-relief-z-scaling",
     EMPTY_GROUP_ORDER,
@@ -257,6 +265,10 @@ pub const CAPABILITIES: &[&str] = &[
 /// A standalone table with a definition query (`Table::definition_query`, #4075): an older reader
 /// would open the table without it and save the project again without the query.
 pub(crate) const TABLE_DEFINITION_QUERY: &str = "table-definition-query";
+/// A soft shadow on a layout map frame, picture or text with a background (`Element::shadow`,
+/// #3458): an older reader whose rectangles and ellipses alone cast one would drop it on load and
+/// save the layout without it.
+pub(crate) const FRAME_PICTURE_TEXT_SHADOW: &str = "layout-frame-picture-text-shadow";
 /// An animation keyframe keeping the view's bearing or pitch (`Keyframe::bearing`,
 /// `Keyframe::pitch`, #4497), north-up and untilted too: an older reader would play and export it
 /// at the camera's own bearing and pitch, and save the project without them, so that it would
@@ -275,6 +287,10 @@ pub(crate) const NATIVE_COORDINATES: &str = "native-coordinates";
 /// A layer or table with a coordinate system block (`Dataset::crs_block`, #1853 piece 7): the
 /// vertical system of its heights, which an older reader would save again without.
 pub(crate) const CRS_BLOCK: &str = "crs-block";
+/// A layer or table whose source says each polygon lies on the left of its rings
+/// (`Dataset::polygon_on_left`, #1354): an older reader would read a ring looping around a pole as
+/// its smaller side, and save the project again without saying which side is inside.
+pub(crate) const POLYGON_ON_LEFT: &str = "polygon-on-left";
 /// A local engineering system (`Crs::Engineering`, `Projection::Engineering`, #1971): an older
 /// reader can't read it.
 pub(crate) const ENGINEERING_CRS: &str = "engineering-crs";
@@ -326,6 +342,9 @@ pub(crate) const LIDAR_CRS_OVERRIDE: &str = "lidar-crs-override";
 /// A GeoParquet layer reading nested columns as fields (`SourceLayer::columns`, #3889): an older
 /// reader would open it without them and save it so.
 pub(crate) const PARQUET_COLUMNS: &str = "parquet-columns";
+/// A GeoParquet layer reading a geometry column it names (`SourceLayer::table`, `"layer"`): an
+/// older reader would open the file's main geometry column instead and save it so.
+pub(crate) const PARQUET_GEOMETRY_COLUMN: &str = "parquet-geometry-column";
 /// Independent marker sizes alongside classified point colours (`Layer::size_by`).
 pub(crate) const SIZE_BY_CAPABILITY: &str = "classified-point-size";
 /// Line widths from a numeric field (`Layer::size_by` on a line layer, #3684): an older reader
@@ -871,6 +890,9 @@ struct TableFile {
     /// The vertical system of its heights (`Dataset::crs_block`).
     #[serde(default)]
     crs_block: Option<rustgis_data::crs_block::CrsBlock>,
+    /// Its source says each polygon lies on the left of its rings (`Dataset::polygon_on_left`).
+    #[serde(default)]
+    polygon_on_left: bool,
     /// SQL where clause filtering the table's rows for tools and exports (`Table::definition_query`).
     #[serde(default)]
     definition_query: Option<String>,
@@ -892,6 +914,7 @@ impl From<TableFile> for Table {
             zm_dropped,
             held_in,
             crs_block,
+            polygon_on_left,
             definition_query,
         } = t;
         Table {
@@ -914,6 +937,7 @@ impl From<TableFile> for Table {
                 held_in: held_in.unwrap_or(rustgis_data::raster::Crs::LonLat),
                 crs_block,
                 shown_in: None,
+                polygon_on_left,
             },
         }
     }
@@ -1403,13 +1427,19 @@ struct FileFormat {
 
 /// What a document's `requires` holds, read without keeping anything else: the names it lists
 /// (at most [`MAX_REQUIRES`]), or that it lists more, or something that isn't a list of names.
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Requires {
     #[default]
     Nothing,
     Names(Vec<String>),
     TooMany,
     NotNames,
+}
+
+impl Requires {
+    fn has(&self, capability: &str) -> bool {
+        matches!(self, Requires::Names(names) if names.iter().any(|n| n == capability))
+    }
 }
 
 impl<'de> Deserialize<'de> for Requires {
@@ -1594,7 +1624,7 @@ pub(crate) fn kept_as_written(text: &str, reads_format_2: bool) -> bool {
 /// unless the document requires a capability this RustGIS doesn't know: that refusal names them.
 /// A change an older reader would lose names a capability in `requires` (see [`CAPABILITIES`]).
 pub(crate) fn check_format(text: &str, kind: &str) -> Result<(), String> {
-    check_header(text.len() as u64, kind, || Ok((!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text))))
+    check_header(text.len() as u64, kind, || Ok((!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text)))).map(|_| ())
 }
 
 /// [`check_format`] for a document of `len` bytes, checking the size limit before calling
@@ -1603,20 +1633,21 @@ fn check_header(
     len: u64,
     kind: &str,
     read_header: impl FnOnce() -> Result<Option<Result<FileFormat, serde_json::Error>>, String>,
-) -> Result<(), String> {
+) -> Result<Requires, String> {
     let max = max_bytes();
     if len > max {
         return Err(format!("the {kind} file is too large (maximum {})", limit_said(max)));
     }
     let Some(header) = read_header()? else {
-        return Ok(());
+        return Ok(Requires::Nothing);
     };
     let header = header.map_err(|e| format!("not a RustGIS {kind}: {e}"))?;
     if header.format > u64::from(READ_FORMAT) {
         let detail = format!("this {kind} was saved by a newer RustGIS (format {}). Update RustGIS to open it.", header.format);
         return Err(rustgis_data::error::ErrorCode::UnsupportedDocumentVersion.message(detail));
     }
-    requires_known(&header.requires, kind, "open")
+    requires_known(&header.requires, kind, "open")?;
+    Ok(header.requires)
 }
 
 /// Refuse a document whose `requires` (`None` when it has none) lists a capability this RustGIS
@@ -1951,8 +1982,8 @@ impl Project {
     /// with their affected part, each saying `when` it was made. Table ids absent from older
     /// formats are filled in for compatibility. The saved point clouds and database layers it is
     /// told to defer are left for a window to open off the frame, and with the point clouds, the
-    /// rasters read from their files (or from the project) and the DuckDB tables whose conversion
-    /// is gone.
+    /// rasters read from their files (or from the project) and the GDAL layers and DuckDB tables
+    /// whose conversion is gone or not kept.
     fn repair(
         &mut self,
         opened: bool,
@@ -2212,17 +2243,6 @@ impl Project {
                     unread_tiles.add(1, &t.name);
                 }
             }
-            // The DEMs saved terrain blocks stand on, read as the project opens ([`defers_at_open`]).
-            let block_dems: Vec<String> = m
-                .view
-                .terrain
-                .iter()
-                .filter(|t| t.block.is_some())
-                .filter_map(|t| match &t.source {
-                    rustgis_map::view::TerrainSource::Layer(n) => Some(n.clone()),
-                    _ => None,
-                })
-                .collect();
             for l in &mut m.layers {
                 if let Some(z) = l.raster.as_mut().and_then(|r| r.time_zarr.as_mut()) {
                     z.repair();
@@ -2252,10 +2272,18 @@ impl Project {
                 }
                 // Read in place, read together below. Those it defers with the point clouds, a window
                 // reads off the frame once the project is in (`cmd::project`, #4383).
+                let deferred = defer_point_clouds
+                    && unresolved.is_none()
+                    && l.raster.as_ref().is_some_and(|rl| raster_needs_read(rl) && defers_at_open(rl));
+                // A large tiled GeoTIFF is found so here, on the thread that reads the project, as a
+                // waited read finds it: the read after the project shows reads it in place.
+                if deferred && let Some(rl) = &mut l.raster {
+                    rl.tiled = rustgis_map::raster::reads_in_place_here(rl);
+                }
                 if let Some(rl) = &mut l.raster
                     && raster_needs_read(rl)
                     && unresolved.is_none()
-                    && !(defer_point_clouds && defers_at_open(rl, &l.name, &block_dems))
+                    && !deferred
                 {
                     let previous_error = rl.error.clone();
                     if let Err(e) = rl.reload() {
@@ -2278,7 +2306,7 @@ impl Project {
                         && !src.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
                         // A window opens these off the frame once the project is in
                         // (`connection_logins::resolve_project` for database layers), and makes
-                        // a DuckDB table's missing conversion again there (#4605).
+                        // a GDAL layer's or DuckDB table's conversion again there (#4605, #5113).
                         && !(defer_point_clouds && (src.reopens_assigned_point_cloud() || src.reconverts_at_open())
                             || defer_databases && crate::connections::defers_database(src))
                     {
@@ -2288,8 +2316,12 @@ impl Project {
                             Err(e) => {
                                 log::warn!("{}: {e}", l.name);
                                 // The session already reports errors that name a local file.
-                                if l.source.as_ref().is_some_and(|src| src.linked_file().is_none()) {
+                                if let Some(src) = l.source.as_mut().filter(|src| src.linked_file().is_none()) {
                                     unread_vectors.add(1, &l.name);
+                                    // Said with the open: the session's pass has nothing more to say of it.
+                                    if src.converted_from_address() {
+                                        let _ = src.error_unsaid();
+                                    }
                                 }
                             }
                         }
@@ -2587,8 +2619,9 @@ impl Project {
         // the project unread, `requires` there, or a newer format. Either way nothing it holds
         // is repaired or opened before a refusal.
         let ahead = matches!(doc, Doc::Text(_));
+        let mut has_parquet_geometry_column = false;
         if ahead {
-            doc.check_format("project")?;
+            has_parquet_geometry_column = doc.check_format("project")?.has(PARQUET_GEOMETRY_COLUMN);
         }
         let refused = |e: serde_json::Error| {
             let msg = e.to_string();
@@ -2603,9 +2636,25 @@ impl Project {
         let mut unknown = UnknownKeys::default();
         let parsed = doc.project(&mut unknown)?;
         if !ahead && (unknown.requires || parsed.as_ref().is_ok_and(|p| p.format > READ_FORMAT) || parsed.is_err()) {
-            doc.check_format("project")?;
+            has_parquet_geometry_column = doc.check_format("project")?.has(PARQUET_GEOMETRY_COLUMN);
         }
         let mut p = parsed.map_err(refused)?;
+        // Projects saved before `parquet-geometry-column` could store an unused `"layer"` value in
+        // `source.table` on a GeoParquet layer while always reading its main column. Clear that
+        // legacy value when normalizing an opened project so upgrading preserves the main column
+        // instead of switching geometry or failing to open, while leaving raw capability inspection
+        // (`normalize = false`) intact.
+        if normalize && !has_parquet_geometry_column {
+            for map in &mut p.maps {
+                for layer in &mut map.layers {
+                    if let Some(source) = &mut layer.source
+                        && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
+                    {
+                        source.table = None;
+                    }
+                }
+            }
+        }
         let mut area_ids = std::collections::HashSet::new();
         let mut offline_map_ids = std::collections::HashSet::new();
         if (!p.origin_id.is_empty() && !valid_field_id(&p.origin_id))
@@ -2921,10 +2970,12 @@ enum Doc<'a, 'b> {
 }
 
 impl Doc<'_, '_> {
-    /// [`check_format`] for the document.
-    fn check_format(&mut self, kind: &str) -> Result<(), String> {
+    /// [`check_format`] for the document, returning its `requires` header.
+    fn check_format(&mut self, kind: &str) -> Result<Requires, String> {
         match self {
-            Doc::Text(text) => check_format(text, kind),
+            Doc::Text(text) => {
+                check_header(text.len() as u64, kind, || Ok((!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text))))
+            }
             Doc::File(file) => check_header(file.size, kind, || {
                 // Only an unread first pass can be a legacy list: a decoded Project is always an
                 // object, so its header must come from the identity-checked pass.
@@ -3351,7 +3402,8 @@ pub(crate) fn read_in_place(m: &mut Map) {
 /// which wait for reads of their own. Nor one whose read off the window failed or was cancelled
 /// (#4383): Reload Data reads it again, not a later repair, waited for on the window.
 pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
-    let unread_off_window = rl.reads_off_window() && !rl.reads_in_place() && rl.error.is_some();
+    // A large tiled GeoTIFF's read off the window too (#4383), which keeps its flag for drawing.
+    let unread_off_window = rl.reads_off_window() && !rl.in_place && rl.error.is_some();
     rl.data.is_none()
         && !rl.is_reading()
         && !rl.in_place
@@ -3359,18 +3411,15 @@ pub(crate) fn raster_needs_read(rl: &rustgis_map::raster::RasterLayer) -> bool {
         && !rl.path.as_deref().is_some_and(crate::s3_connections::is_s3_backed)
 }
 
-/// Whether a window leaves the raster of layer `name` unread as its project opens, for its file to
-/// be read whole off the frame once the project shows (#4383). The rest are read as the project
-/// opens, as before: one the project holds (decoded on the thread that reads the project), a large
-/// tiled GeoTIFF read in place (only a waited read falls back to a whole read when its in-place
-/// read fails), and a saved terrain block's DEM (the block is checked against it as the project
-/// opens, not dropped later as an edit). `block_dems` names those DEMs, matched as
-/// [`rustgis_map::Map::layer_by_name`] matches.
-fn defers_at_open(rl: &rustgis_map::raster::RasterLayer, name: &str, block_dems: &[String]) -> bool {
-    rl.embedded.is_none()
-        && !block_dems.iter().any(|d| d.eq_ignore_ascii_case(name))
-        && !rustgis_map::raster::reads_in_place_here(rl)
-        && !rl.path.as_deref().is_some_and(rustgis_data::login_address::is_wrapper)
+/// Whether a window leaves the raster `rl` unread as its project opens, to be read off the frame
+/// once the project shows (#4383): a file read whole, a raster the project holds (decoded off the
+/// window, `cmd::project`), a large tiled GeoTIFF read in place (found so by the caller, on the
+/// thread that reads the project, as a waited read finds it; one whose in-place read fails is read
+/// whole off the window), and a saved terrain block's DEM (the block is checked against it once it lands, as
+/// the open would have: `cmd::terrain_blocks`). A login-wrapped address is downloaded with the
+/// project, as before.
+fn defers_at_open(rl: &rustgis_map::raster::RasterLayer) -> bool {
+    rl.embedded.is_some() || !rl.path.as_deref().is_some_and(rustgis_data::login_address::is_wrapper)
 }
 
 /// A local file's bytes, refused past `max`. Only a regular file is opened: a device such as
@@ -4352,6 +4401,7 @@ impl Durable for Table {
             held_in: _,
             crs_block: _,
             shown_in: _,
+            polygon_on_left: _,
         } = dataset;
         if let Some(v) = provenance {
             p.string(Leaf::Table, v, true, rustgis_map::paths::is_local(v));

@@ -1405,6 +1405,123 @@ fn the_format_pane_dashes_an_outline() {
     assert_eq!(dash(&h), None);
 }
 
+/// The Format pane's Shadow box gives a rectangle the default shadow in one undo step, shows its
+/// options while it is on, and takes it away; a text's box is greyed until it has a background
+/// (#3458).
+#[test]
+fn the_format_pane_gives_a_shadow() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::layout::Shadow;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Shadows", "template": "blank"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let add = |app: &mut RustGisApp, kind: &str| {
+        let p = json!({"layout": li, "kind": kind, "x": 20, "y": 20, "w": 60, "h": 40});
+        app.run("layout.addElement", p).unwrap()["element"].as_u64().unwrap() as u32
+    };
+    let rect = add(&mut app, "rectangle");
+    let text = add(&mut app, "text");
+    app.layout.selected = Some(rect);
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(420.0, 1400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            let layout = app.session.project.layouts[li].clone();
+            egui::ScrollArea::vertical().show(ui, |ui| super::properties(app, ui, &layout, li));
+        },
+        app,
+    );
+    h.run_steps(2);
+    let shadow = |h: &egui_kittest::Harness<'_, RustGisApp>, id: u32| h.state().session.project.layouts[li].element(id).unwrap().shadow;
+    assert!(h.query_all_by_label("Softness").next().is_none(), "no options while it is off");
+    let depth = h.state().session.undo_depth();
+    h.get_by_role_and_label(Role::CheckBox, "Shadow").click();
+    h.run_steps(3);
+    assert_eq!(shadow(&h, rect), Some(Shadow::default()));
+    assert_eq!(h.state().session.undo_depth(), depth + 1, "one undo step");
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Shadow").accesskit_node().toggled(), Some(Toggled::True));
+    for label in ["Offset across", "Offset down", "Softness", "Opacity", "Color"] {
+        assert!(h.query_all_by_label(label).next().is_some(), "{label} shown");
+    }
+    h.get_by_role_and_label(Role::CheckBox, "Shadow").click();
+    h.run_steps(3);
+    assert_eq!(shadow(&h, rect), None);
+    assert_eq!(h.state().session.undo_depth(), depth + 2);
+    // A text without a background can't cast one: its box is greyed.
+    h.state_mut().layout.selected = Some(text);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Shadow").accesskit_node().is_disabled());
+    h.state_mut().run("layout.update", json!({"layout": li, "element": text, "background": {}})).unwrap();
+    h.run_steps(3);
+    assert!(!h.get_by_role_and_label(Role::CheckBox, "Shadow").accesskit_node().is_disabled());
+    h.get_by_role_and_label(Role::CheckBox, "Shadow").click();
+    h.run_steps(3);
+    assert_eq!(shadow(&h, text), Some(Shadow::default()));
+}
+
+/// The Format pane's Shadow colour button starts from the raw RGB even when the colour is fully
+/// transparent, and a picked RGB keeps the alpha the shadow already had, beside its separate
+/// Opacity field (#5276).
+#[test]
+fn a_shadow_colour_pick_keeps_its_alpha_and_starts_from_its_raw_rgb() {
+    use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::Rgba;
+    for alpha in [0u8, 0x80] {
+        let mut app = RustGisApp::with_sample();
+        app.run("layout.new", json!({"name": "Shadow colour", "template": "blank"})).unwrap();
+        let li = app.session.active_layout.unwrap();
+        let before = Rgba::new(0x33, 0x66, 0x99, alpha);
+        let rect = app
+            .run(
+                "layout.addElement",
+                json!({"layout": li, "kind": "rectangle", "x": 20, "y": 20, "w": 60, "h": 40, "shadow": {"color": before.hex()}}),
+            )
+            .unwrap()["element"]
+            .as_u64()
+            .unwrap() as u32;
+        app.run("ui.pane.format", json!({})).unwrap();
+        app.layout.selected = Some(rect);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                with_format(app, ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        let shadow_color =
+            |h: &egui_kittest::Harness<'_, RustGisApp>| h.state().session.project.layouts[li].element(rect).unwrap().shadow.unwrap().color;
+        assert_eq!(shadow_color(&h), before, "showing the control keeps the colour");
+        let undo = h.state().session.undo_depth();
+        let pane_numbers = h.query_all_by_role(Role::SpinButton).count();
+        let wells: Vec<_> = h.query_all_by_role(Role::ColorWell).collect();
+        assert_eq!(wells.len(), 3, "fill, outline and shadow");
+        assert_eq!(wells[2].value().as_deref(), Some("#336699ff"), "the shadow's swatch starts from its raw RGB");
+        wells[2].click();
+        h.run_steps(3);
+        assert_eq!(shadow_color(&h), before, "opening the picker picks nothing");
+        assert_eq!(h.state().session.undo_depth(), undo);
+        assert_eq!(h.query_all_by_role(Role::SpinButton).count(), pane_numbers + 3, "RGB, with no opacity field");
+        let (node, tree) = h.query_all_by_role(Role::SpinButton).nth(pane_numbers).unwrap().accesskit_node().locate();
+        h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+            action: Action::SetValue,
+            target_tree: tree,
+            target_node: node,
+            data: Some(ActionData::NumericValue(210.0)),
+        }));
+        h.run_steps(3);
+        assert_eq!(shadow_color(&h), Rgba::new(210, 0x66, 0x99, alpha), "the picked RGB, the other channels and alpha {alpha} kept");
+        assert_eq!(h.state().session.undo_depth(), undo + 1, "one undo step");
+        h.state_mut().run("edit.undo", json!(null)).unwrap();
+        assert_eq!(shadow_color(&h), before);
+    }
+}
+
 /// The selected element's Bring to Front and Send to Back buttons move it in the drawing
 /// order; a step it can't take is greyed.
 #[test]
@@ -3676,6 +3793,64 @@ fn a_legends_class_box_leaves_the_class_out() {
     assert!(!ticked(&h, &classes[0]) && ticked(&h, &classes[1]));
 }
 
+/// Each class of a legend's layer has a patch colour button beside its label (#3735); with a patch
+/// of its own, Reset beside it gives the class its symbol again, one undo step.
+#[test]
+fn a_legends_class_has_a_patch_colour_and_a_reset() {
+    use egui_kittest::kittest::Queryable;
+    let (mut h, li, legend) = countries_open(0, json!({}));
+    let countries = h.state().session.map().layers.iter().find(|l| l.name == "Countries").unwrap();
+    let classes = rustgis_engine::render::layout::class_row_labels(countries);
+    let patches = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+        let kind = serde_json::to_value(&h.state().session.project.layouts[li].element(legend).unwrap().kind).unwrap();
+        kind["Legend"]["patches"].clone()
+    };
+    for c in &classes {
+        assert!(h.query_by_label(&format!("Patch colour of {c} in Countries")).is_some(), "{c}");
+    }
+    let reset = format!("Reset the patch of {}", classes[0]);
+    assert!(h.query_by_label(&reset).is_none(), "no reset without a patch");
+    h.state_mut()
+        .run("layout.update", json!({"element": legend, "patches": {"Countries": {classes[0].clone(): {"fill": "#8C8C8C"}}}}))
+        .unwrap();
+    h.run_steps(3);
+    let depth = h.state().session.undo_depth();
+    h.get_by_label(&reset).click();
+    h.run_steps(3);
+    assert_eq!(patches(&h), serde_json::Value::Null);
+    assert_eq!(h.state().session.undo_depth(), depth + 1);
+    assert!(h.query_by_label(&reset).is_none());
+    // Size-by rows also get a patch colour button (#3735).
+    {
+        let cities = h.state_mut().session.map_mut().layers.iter_mut().find(|l| l.name == "Cities").unwrap();
+        let field = cities
+            .dataset
+            .fields
+            .iter()
+            .find(|f| matches!(f.ty, rustgis_engine::data::FieldType::Double | rustgis_engine::data::FieldType::Integer))
+            .unwrap()
+            .name
+            .clone();
+        cities.size_by = Some(rustgis_engine::map::symbol_by::SizeBy {
+            field,
+            min: 0.0,
+            max: 100.0,
+            min_size: 4.0,
+            max_size: 16.0,
+            scaling: Default::default(),
+        });
+    }
+    h.run_steps(2);
+    h.get_by_label("Show the labels of Cities").click();
+    h.run_steps(3);
+    let cities = h.state().session.map().layers.iter().find(|l| l.name == "Cities").unwrap();
+    let sized = rustgis_engine::render::layout::class_row_labels(cities);
+    assert!(!sized.is_empty(), "expected size-by rows");
+    for c in &sized {
+        assert!(h.query_by_label(&format!("Patch colour of {c} in Cities")).is_some(), "{c}");
+    }
+}
+
 /// What the box labelled `label` holds.
 fn box_text(h: &egui_kittest::Harness<'_, RustGisApp>, label: &str) -> String {
     use egui_kittest::kittest::Queryable;
@@ -4329,6 +4504,69 @@ fn a_measured_grid_is_set_in_the_format_pane() {
     h.run_steps(3);
     assert!(grid(&h).mgrs);
     assert!(h.query_by_label("Short labels").is_none());
+}
+
+/// The Format pane's grid colour button starts from the stored RGB even when the colour is fully
+/// transparent, and raising its opacity keeps that RGB in one undo step (#5297).
+#[test]
+fn a_transparent_grid_colour_keeps_its_rgb_when_its_alpha_is_raised() {
+    use egui::accesskit::{Action, ActionData, ActionRequest, Role};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    use rustgis_engine::map::Rgba;
+    use rustgis_engine::map::layout::ElementKind;
+    let mut app = RustGisApp::with_sample();
+    app.run("layout.new", json!({"name": "Grid colour", "template": "blank"})).unwrap();
+    let li = app.session.active_layout.unwrap();
+    let frame = app.run("layout.addFrame", json!({"layout": li, "x": 10, "y": 10, "w": 180, "h": 120})).unwrap()["element"]
+        .as_u64()
+        .unwrap() as u32;
+    app.run("layout.addElement", json!({"layout": li, "kind": "grid", "color": "#33669900"})).unwrap();
+    app.run("ui.pane.format", json!({})).unwrap();
+    app.layout.selected = Some(frame);
+    let before = Rgba::new(0x33, 0x66, 0x99, 0);
+    let mut fonts = false;
+    let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 1400.0)).build_ui_state(
+        move |ui, app: &mut RustGisApp| {
+            if !fonts {
+                crate::theme::install_fonts(ui.ctx(), &[], None);
+                fonts = true;
+                return;
+            }
+            with_format(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let grid_color = |h: &egui_kittest::Harness<'_, RustGisApp>| match &h.state().session.project.layouts[li].element(frame).unwrap().kind {
+        ElementKind::MapFrame { grid: Some(g), .. } => g.color,
+        kind => panic!("{kind:?}"),
+    };
+    assert_eq!(grid_color(&h), before, "showing the control keeps the colour");
+    let undo = h.state().session.undo_depth();
+    let pane_numbers = h.query_all_by_role(Role::SpinButton).count();
+    let wells: Vec<_> = h.query_all_by_role(Role::ColorWell).collect();
+    assert_eq!(wells.len(), 1, "the grid's colour");
+    assert_eq!(wells[0].value().as_deref(), Some("#33669900"), "the swatch starts from the stored blue");
+    wells[0].click();
+    h.run_steps(3);
+    assert_eq!(grid_color(&h), before, "opening the picker picks nothing");
+    assert_eq!(h.state().session.undo_depth(), undo);
+    let spins: Vec<_> = h.query_all_by_role(Role::SpinButton).collect();
+    assert_eq!(spins.len(), pane_numbers + 4, "RGBA fields");
+    let alpha = spins.iter().find(|s| s.value().is_some_and(|v| v.starts_with("A "))).unwrap();
+    assert_eq!(alpha.value().as_deref(), Some("A 0.000"), "the stored opacity");
+    let (node, tree) = alpha.accesskit_node().locate();
+    h.event(egui::Event::AccessKitActionRequest(ActionRequest {
+        action: Action::SetValue,
+        target_tree: tree,
+        target_node: node,
+        data: Some(ActionData::NumericValue(1.0)),
+    }));
+    h.run_steps(3);
+    assert_eq!(grid_color(&h), before.with_alpha(255), "raising opacity reveals the stored blue");
+    assert_eq!(h.state().session.undo_depth(), undo + 1, "one undo step");
+    h.state_mut().run("edit.undo", json!(null)).unwrap();
+    assert_eq!(grid_color(&h), before);
 }
 
 /// Selecting an element opens the Format pane, a tab like the others (#516). Closing it keeps

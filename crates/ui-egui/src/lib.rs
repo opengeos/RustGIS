@@ -414,6 +414,13 @@ pub const SHORTCUT_PICK: &str = "\u{1}shortcuts:";
 /// Script pane's Load….
 pub const SCRIPT_PICK: &str = "\u{1}script:";
 
+/// Starts the name of a control point file the shell's `"georefPoints:<id>"` picker put in the inbox, for the
+/// Georeference section's Load Points…, followed by the request's id and `:` (the table it was for is kept by it).
+pub const GCP_PICK: &str = "\u{1}gcppoints:";
+
+/// The extensions of a control point file, for the pickers of the desktop, the browser and the phone.
+pub const GCP_FILE_EXTENSIONS: &[&str] = &["points", "json", "jsonld", "csv", "txt"];
+
 /// Starts the name of an image the shell's `"marker:<id>"` picker put in the inbox, followed by
 /// `<id>:`: it goes to the marker whose «Image…» asked for it, and only a file so marked, for the
 /// request still waiting, does.
@@ -552,6 +559,15 @@ const OPEN_ITEMS: &[(&str, &str, &[&str], &str, &str)] = &[
 /// The largest script file the Script pane's Load… reads, as the assistant's command file; the
 /// browser's shell refuses a larger one before reading it.
 pub const SCRIPT_FILE_MAX_BYTES: usize = 1024 * 1024;
+
+/// The largest control point file Load Points… reads: what the engine takes, so a shell refuses a larger one before it reads it.
+pub const GCP_FILE_MAX_BYTES: usize = rustgis_engine::data::gcp_file::MAX_BYTES;
+
+/// The notice for a control point file over [`GCP_FILE_MAX_BYTES`], as every shell says it.
+pub fn gcp_file_too_large(file: &str) -> String {
+    let mb = (GCP_FILE_MAX_BYTES >> 20).to_string();
+    i18n::fmt("{file} is larger than {mb} MB", &[("file", file), ("mb", &mb)])
+}
 
 /// Maximum portable shortcut document size: saved overrides plus room for version metadata.
 pub const SHORTCUT_FILE_MAX_BYTES: usize = keymap::MAX_PREF_BYTES + keymap::MAX_PREF_ENVELOPE_BYTES + 100;
@@ -3755,6 +3771,11 @@ impl RustGisApp {
         if name.starts_with(SHORTCUT_PICK) {
             return shortcutfile::picked(self, bytes);
         }
+        if let Some(rest) = name.strip_prefix(GCP_PICK) {
+            // `<request id>:<file name>`; an answer with no name is a cancelled picker.
+            let (id, name) = rest.split_once(':').unwrap_or_default();
+            return analysispane::georef_points_picked(self, id, name, bytes);
+        }
         if let Some(name) = name.strip_prefix(SCRIPT_PICK) {
             // An answer with no name is a cancelled picker.
             return if name.is_empty() { Ok(Value::Null) } else { analysispane::script_picked(self, name, bytes) };
@@ -4076,6 +4097,9 @@ impl RustGisApp {
                 }
             }
             "shapefile" => self.ui.pending_shapefile = None,
+            p if p.starts_with("georefPoints:") => {
+                analysispane::georef_points_cancelled(self, p.strip_prefix("georefPoints:").unwrap_or_default());
+            }
             "item" | "geolibre" | "qgisProject" | "ramp" | "video" => self.ui.pending_open = None,
             "picture" => {
                 self.ui.pending_layout_picture = false;
@@ -4146,7 +4170,7 @@ impl RustGisApp {
             let model_import = purpose == "item" && self.ui.pending_open == Some("model.import");
             let save_asking = saveprompt::waiting(self);
             let model_asking = self.mb.asking() && !model_import;
-            let georef_asking = self.workflow.georef_asking();
+            let georef_asking = self.workflow.georef_blocks_picks();
             if save_asking || model_asking || georef_asking {
                 self.picked_paths_cancelled(&purpose);
                 if georef_asking && !save_asking && !model_asking {
@@ -4289,6 +4313,10 @@ impl RustGisApp {
             "shortcuts" => shortcutfile::run(self, "ui.shortcuts.import", &json!({"path": path})),
             "script" => {
                 analysispane::open_script_path(self, ctx, path.to_string());
+                Ok(Value::Null)
+            }
+            p if p.starts_with("georefPoints:") => {
+                analysispane::georef_points_path(self, p.strip_prefix("georefPoints:").unwrap_or_default(), path);
                 Ok(Value::Null)
             }
             p if p.starts_with(TOOL_FILE_PURPOSE) => {
@@ -9057,16 +9085,21 @@ impl RustGisApp {
             }
             // A byte range of a GRIB file (`"bytes"`), checked as the command checks it: only that
             // range is downloaded (below), never probed, and read as the file.
-            let area = rustgis_engine::cmd::layer::vector_url_extent(p, bound_url).map_err(|e| connectionui::translated(&e))?;
-            let range = rustgis_engine::cmd::layer::byte_range(p, url)?;
-            // "fields" (#3539), checked as the command checks it, so one it would refuse is
-            // refused before anything is probed or fetched.
-            rustgis_engine::cmd::layer::url_fields_heard(p, url)?;
             // A GrADS data file with its descriptor given as text (#3888), checked as the command
             // checks it so invalid or conflicting options are refused before anything is probed or
             // fetched, and an extensionless address isn't probed as a COG.
             let given =
                 rustgis_engine::cmd::layer::grads_given(p, url).map_err(|e| rustgis_engine::sources::message_with_address(url, &e))?;
+            // It has no area (its "bbox" is refused): a "where" given is said ignored when it is read.
+            let area = if given.is_some() {
+                None
+            } else {
+                rustgis_engine::cmd::layer::vector_url_extent(p, bound_url).map_err(|e| connectionui::translated(&e))?
+            };
+            let range = rustgis_engine::cmd::layer::byte_range(p, url)?;
+            // "fields" (#3539), checked as the command checks it, so one it would refuse is
+            // refused before anything is probed or fetched.
+            rustgis_engine::cmd::layer::url_fields_heard(p, url)?;
             // A window of a cloud-optimised GeoTIFF is read off the frame (below), with no
             // probe: it is refused unless it is one. In the browser the command refuses it.
             // With a range, the rows of the box of a GRIB record are read off the frame the same
@@ -9193,6 +9226,15 @@ impl RustGisApp {
             ] {
                 if let Some(v) = p.get(k).filter(|v| !v.is_null()) {
                     q[k] = v.clone();
+                }
+            }
+            // With "ctl", the read options it doesn't read go on as given, for the command adding
+            // the download to say them ignored.
+            if given.is_some() {
+                for k in rustgis_engine::cmd::raster::GRADS_CTL_IGNORES {
+                    if let Some(v) = p.get(*k).filter(|v| !v.is_null()) {
+                        q[*k] = v.clone();
+                    }
                 }
             }
             if claim.is_some() {
@@ -9858,10 +9900,10 @@ impl RustGisApp {
         #[cfg(not(target_arch = "wasm32"))]
         let progress = {
             let leaving = left.clone();
-            // A GRIB record's rows (#3055) are whole requests on this thread: counted, as a download
-            // is, and stopped at their next bytes once cancelled or no longer wanted by their claim
-            // (a window's tiles look at `left` themselves).
-            let rows = rustgis_engine::cmd::layer::asks_rows(p);
+            // A GRIB record's rows (#3055), and a GrADS grid's (#3888), are whole requests on this
+            // thread: counted, as a download is, and stopped at their next bytes once cancelled or no
+            // longer wanted by their claim (a window's tiles look at `left` themselves).
+            let rows = rustgis_engine::cmd::layer::asks_rows(p) || rustgis_engine::cmd::layer::asks_grads_box(p);
             let progress = rows.then(std::sync::Arc::<rustgis_engine::render::rustgis_tiles::cache::Progress>::default);
             let counted = progress.clone();
             let claimed = claim.and_then(|id| self.session.download_still(id)).filter(|_| rows);
@@ -11098,6 +11140,7 @@ impl RustGisApp {
         mapview::confirm_delete(self, &ctx);
         analysispane::confirm_georeference(self, &ctx);
         analysispane::confirm_georef_crs(self, &ctx);
+        analysispane::confirm_georef_load(self, &ctx);
         autosave::offer(self, &ctx);
         saveprompt::show(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
@@ -13293,7 +13336,9 @@ mod record_tests {
             ZDEF 1 LEVELS 1\nTDEF 1 LINEAR 00Z01JAN2000 1dy\nVARS 1\nrr 0 -1,40,2,1 rain\nENDVARS\n";
         let mut app = RustGisApp::with_sample();
         let mark = app.session.notice_mark();
-        app.add_url(&json!({"url": format!("{}/S1.bin", server.origin), "ctl": ctl, "name": "given"}), None, None).unwrap();
+        // Read options it doesn't read reach the command, which says them ignored once.
+        let p = json!({"url": format!("{}/S1.bin", server.origin), "ctl": ctl, "name": "given", "where": "rr > 0", "cellSize": 2, "start": "2000-01-01"});
+        app.add_url(&p, None, None).unwrap();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while app.session.map().layer_by_name("given").is_none() {
             assert!(std::time::Instant::now() < deadline, "the file wasn't added: {:?}", app.session.notices_since(mark));
@@ -13302,6 +13347,10 @@ mod record_tests {
         }
         let grid = app.session.map().layer_by_name("given").and_then(|l| l.raster.as_ref()).and_then(|r| r.data.clone()).unwrap();
         assert_eq!((grid.width, grid.height, grid.value(0, 1, 0)), (4, 3, Some(603.0)));
+        let unread = "S1.bin: \"where\", \"cellSize\", \"start\" given aren't applied: a GrADS data file is read whole with the descriptor given (\"ctl\")";
+        let said: Vec<String> = app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.iter().filter(|t| t.ends_with(unread)).count(), 1, "{said:?}");
+        assert!(!said.iter().any(|t| t.contains("ignores ")), "{said:?}");
 
         // Direct ui.addUrl enforces the engine's ctl refusal rules before probing or downloading.
         for bad in [

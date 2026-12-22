@@ -590,7 +590,7 @@ pub(crate) fn listed_text(v: Vec<notice_text::NoticeText>) -> notice_text::Notic
 }
 
 /// Layer names for a notice: the first [`NAMES_SAID`], each clipped, and how many more.
-fn names_said(names: &[String]) -> String {
+pub(crate) fn names_said(names: &[String]) -> String {
     let shown: Vec<String> = names.iter().take(NAMES_SAID).map(|n| clip(n, 80)).collect();
     match names.len().saturating_sub(NAMES_SAID) {
         0 => shown.join(", "),
@@ -912,10 +912,39 @@ pub(crate) fn bug(what: &str, payload: &(dyn std::any::Any + Send)) -> String {
     rustgis_data::incident::bug(what, payload)
 }
 
-/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
-/// table or an input by name, cut short. File paths are left out, as they can hold a login.
-fn run_target(params: &Value) -> Option<String> {
-    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+impl Session {
+    /// The tool a top-level command runs, by name, with the tool's own parameters: `gp.run`'s, or
+    /// the run on another thread that `gp.finish` lands (only when the current caller owns it).
+    fn run_tool(&self, command: &str, params: &Value) -> Option<(String, Value)> {
+        match command {
+            "gp.run" => {
+                let spec = params.get("tool").and_then(Value::as_str).and_then(crate::cmd::gp::resolve_tool)?;
+                Some((spec.name.to_string(), params.get("params").cloned().unwrap_or(Value::Null)))
+            }
+            "gp.finish" => {
+                let id = params.get("id").and_then(Value::as_u64)?;
+                self.pending
+                    .iter()
+                    .find(|run| run.id == id && self.same_owner(&run.continuation).is_ok())
+                    .map(|run| (run.tool.clone(), run.params.clone()))
+            }
+            _ => None,
+        }
+    }
+
+    /// What a tool's inner parameters worked on: a layer, table or map name in the project, never
+    /// a file path or address (some tools accept an on-disk path in `input`).
+    fn tool_run_target(&self, params: &Value) -> Option<String> {
+        let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+        let name = name.trim();
+        let in_project = !name.is_empty()
+            && (self.project.maps.iter().any(|m| m.name.eq_ignore_ascii_case(name) || m.layer_by_name(name).is_some())
+                || crate::project::find_table(&self.project.tables, name).is_some());
+        in_project.then(|| format_run_target(name)).flatten()
+    }
+}
+
+fn format_run_target(name: &str) -> Option<String> {
     let name = name.trim();
     if name.is_empty() {
         return None;
@@ -927,6 +956,13 @@ fn run_target(params: &Value) -> Option<String> {
         cut.push('…');
     }
     Some(cut)
+}
+
+/// What a command run worked on, as its parameters name it, for the messages it says: a layer, a
+/// table or an input by name, cut short. File paths are left out, as they can hold a login.
+fn run_target(params: &Value) -> Option<String> {
+    let name = ["layer", "table", "input", "map"].iter().find_map(|key| params.get(*key).and_then(Value::as_str))?;
+    format_run_target(name)
 }
 
 /// An undo or redo step: the project before it, the layout open then, its label, who made it,
@@ -988,6 +1024,9 @@ struct PutAside {
     /// the previous project mustn't land in the next one.
     pending: Vec<PendingRun>,
     file_outputs: Vec<cmd::gp::PendingFile>,
+    /// The DEMs its open left to be read after it showed (#4383): a block off one, dropped when it
+    /// lands after a rollback, is dropped as the open would have dropped it.
+    terrain_blocks_opening: std::collections::HashMap<u64, (u64, u64)>,
     #[cfg(feature = "geolibre")]
     started: Vec<(u64, rustgis_geolibre::Job, serde_json::Value, u64, policy::Continuation)>,
     plugin_runs: Vec<cmd::gp::StartedRun>,
@@ -1231,7 +1270,8 @@ pub struct Session {
     /// (`map.addTiles` with `"view": true`), or a PMTiles/MBTiles archive whose bounds it goes to, and the
     /// camera and owning map instance then: moved or switched since, the map stays.
     pub style_view: Option<(rustgis_map::TileLayer, Camera, u64)>,
-    /// Whether commands wait for in-place raster overviews and assigned point cloud opens.
+    /// Whether commands wait for in-place raster overviews, assigned point cloud opens and, as a
+    /// project or layer file opens, its saved conversions.
     /// The command line, Python and tests wait, with bounded waits on native targets.
     /// Desktop and browser sessions take the results as the map draws. Failed raster reads
     /// can retry through [`Session::read_in_place_again`].
@@ -1330,6 +1370,9 @@ pub struct Session {
     cog_headers_seen: u64,
     /// Last loaded DEM and block extent validated for each live map; no pixel buffers retained.
     terrain_blocks_checked: std::collections::HashMap<u64, cmd::terrain_blocks::Checked>,
+    /// The maps whose saved block's DEM the last open left to be read after it showed, with the
+    /// DEM layer and its read (`cmd::terrain_blocks::opened_with_dems_unread`, #4383).
+    terrain_blocks_opening: std::collections::HashMap<u64, (u64, u64)>,
     /// Layer whose attribute table is open.
     pub table_layer: Option<u32>,
     /// The standalone table shown in the attribute table instead of a layer, by its id.
@@ -2085,6 +2128,7 @@ impl Session {
             offers_grid_downloads: false,
             cog_headers_seen: 0,
             terrain_blocks_checked: Default::default(),
+            terrain_blocks_opening: Default::default(),
             table_layer: None,
             table_standalone: None,
             clipboard: None,
@@ -2719,6 +2763,7 @@ impl Session {
         // A run of its own for a top-level command: its messages are grouped by it, and the pane can
         // undo back to before it.
         let previous_run = outermost.then(|| {
+            let tool = self.run_tool(id, params);
             self.runs = self.runs.wrapping_add(1);
             let run = rustgis_data::diagnostics::Run {
                 id: self.runs,
@@ -2727,7 +2772,8 @@ impl Session {
                 command: source.unwrap_or("unknown command").to_string(),
                 before: self.state,
                 after: None,
-                target: run_target(params),
+                target: run_target(params).or_else(|| tool.as_ref().and_then(|(_, inner)| self.tool_run_target(inner))),
+                tool: tool.map(|(name, _)| name),
             };
             let previous = self.run.replace(run);
             if let Some(on_run) = self.on_run.as_mut() {
@@ -3856,6 +3902,7 @@ impl Session {
             model_run: self.model_run.take(),
             pending: take(&mut self.pending),
             file_outputs: take(&mut self.file_outputs),
+            terrain_blocks_opening: take(&mut self.terrain_blocks_opening),
             #[cfg(feature = "geolibre")]
             started: take(&mut self.started),
             plugin_runs: take(&mut self.plugin_runs),
@@ -3920,6 +3967,7 @@ impl Session {
             model_run,
             pending,
             file_outputs,
+            terrain_blocks_opening,
             #[cfg(feature = "geolibre")]
             started,
             plugin_runs,
@@ -3959,6 +4007,7 @@ impl Session {
         (self.path, self.model_run, self.style_view) = (path, model_run, style_view);
         self.opened_package = opened_package;
         self.file_identity = file_identity;
+        self.terrain_blocks_opening = terrain_blocks_opening;
         // The replacement's summaries being read for plugin commands stop: its project is gone.
         self.url_waits.stop_every_summary();
         (self.pending, self.plugin_runs, self.plugin_retries, self.url_waits) = (pending, plugin_runs, plugin_retries, url_waits);
@@ -4072,15 +4121,22 @@ impl Session {
         let mut not_utf8 = Vec::new();
         let mut converted = Vec::new();
         let mut source_errors = notice_text::SourceFailures::default();
+        let mut address_errors = notice_text::SourceFailures::default();
         for map in &mut self.project.maps {
             for layer in &mut map.layers {
-                // Only a source with a local file is said here; others keep their error for their own reports.
+                // Only a source with a local file, or converted from an address, is said here; others
+                // keep their error for their own reports.
                 if let Some(source) = &mut layer.source
                     && source.linked_file().is_some()
                     && let Some(error) = source.error_unsaid()
                     && let Some(path) = source.linked_file()
                 {
                     source_errors.push(&error, format!("{}: {path}", layer.name));
+                }
+                if let Some(source) = layer.source.as_mut().filter(|source| source.converted_from_address())
+                    && let Some(error) = source.error_unsaid()
+                {
+                    address_errors.push(&error, layer.name.clone());
                 }
                 // Values in date fields that weren't dates, once for a layer read in place.
                 let (unread, rounded) = layer.source.as_mut().map(|source| source.take_unread_dates()).unwrap_or_default();
@@ -4138,13 +4194,15 @@ impl Session {
         for note in cmd::project::conversion_notices(converted) {
             self.say(note);
         }
+        // A conversion made again off the frame that failed, its saved one shown instead (#5113).
+        cmd::project::say_conversion_fallbacks(self);
         for (loss, note) in not_utf8 {
             match loss {
                 Some(code) => self.notify_loss(code, note),
                 None => self.notify_text(note, false),
             }
         }
-        for message in source_errors.notices(true) {
+        for message in source_errors.notices(true).chain(address_errors.notices(false)) {
             // The layers stay without their data, so `--strict` stops on it like the other kinds;
             // Warning matches the other `dropped.unreadable-layer` notices because the project
             // still opens and the affected layer is listed under Needs attention (#4792).
@@ -5406,7 +5464,9 @@ impl Session {
     /// Forgets undo/redo and extent history and marks the project clean (after new/open, or a
     /// front end setting up how the project starts): what [`PutAside`] holds, dropped.
     pub fn clear_history(&mut self) {
-        let replaced = self.take_project_state();
+        let mut replaced = self.take_project_state();
+        // So are the DEMs its open left to be read after it showed (#4383).
+        self.terrain_blocks_opening = std::mem::take(&mut replaced.terrain_blocks_opening);
         // The layers still opening are the project's own, which stays. The opens said without
         // their layer go with the history that could bring one back.
         #[cfg(not(target_arch = "wasm32"))]

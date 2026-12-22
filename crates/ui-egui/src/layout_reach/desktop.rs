@@ -283,6 +283,22 @@ fn surfaces() -> Vec<Surface> {
             }
         }),
     );
+    // Add Data's question for a GeoParquet with nested columns (#3889): copy or link, and the columns to read.
+    let parquet = "places.parquet";
+    all.push(
+        Surface::new("add data, GeoParquet with nested columns", vec![], move |_, ctx| {
+            ctx.memory(|m| m.area_rect(Id::unique(("choose_layers", parquet))).is_some())
+        })
+        .then(move |app, _| {
+            let columns: Vec<Value> =
+                ["names", "names.primary", "names.common", "categories", "brand", "sources", "addresses", "socials", "websites"]
+                    .iter()
+                    .map(|p| json!({"path": p, "kind": if p.contains('.') { "value" } else { "list" }}))
+                    .collect();
+            let listing = json!({"count": 1, "layers": ["places"], "link": {"linked": true, "copy": true}, "columns": columns});
+            app.ui.choosing.push(crate::layerchooser::Chooser::landed(app.session.opened, parquet, listing));
+        }),
+    );
     let table = ("table.open", json!({"layer": "Cities"}));
     let layout = ("layout.new", json!({"page": "a4", "template": "map"}));
     let designer = ("ui.modelDesigner", Value::Null);
@@ -418,6 +434,18 @@ fn surfaces() -> Vec<Surface> {
         app.ui.left = Some(LeftPane::Sources);
         app.ui.right = None;
     }));
+    all.push(Surface::new("confirm points file", vec![], |app, _| app.workflow.georef_asking()).then(|app, _| {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.5, pixel_height: -0.5 };
+        let Ok(r) = Raster::new("scan A", 2, 2, vec![vec![0.0; 4]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32") else { return };
+        let a = app.session.map_mut().add_raster("scan A", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        let _ = app.run_ui("ui.georeference", &json!({"layer": a}));
+        let point = (true, ["1", "2", "3", "4"].map(String::from));
+        app.workflow.georef.push(point.clone());
+        crate::analysispane::ask_about_points_file(app, "control-points-of-a-long-file-name.points", vec![point]);
+        app.ui.left = Some(LeftPane::Sources);
+        app.ui.right = None;
+    }));
     all.push(Surface::new("assistant offer", vec![("ui.pane.assistant", Value::Null)], |a, _| {
         a.ui.right == Some(RightPane::Assistant) && a.connect.detected.as_ref().is_some_and(|names| !names.is_empty())
     }));
@@ -440,6 +468,14 @@ fn surfaces() -> Vec<Surface> {
             a.ui.right == Some(RightPane::Format) && a.layout.selected.is_some()
         })
         .then(select_legend),
+    );
+    // A text with a background and a shadow (#3458), so its Background and Shadow rows are checked.
+    let blank = ("layout.new", json!({"page": "a4", "template": "blank"}));
+    all.push(
+        Surface::new("view layout, shadow format", vec![blank, ("ui.pane.format", Value::Null)], |a, _| {
+            a.ui.right == Some(RightPane::Format) && a.layout.selected.is_some()
+        })
+        .then(select_shadowed_text),
     );
     all.push(Surface::new("view designer", vec![designer.clone()], |a, _| a.mb.shown()));
     all.push(Surface::new("view designer, pane", vec![designer, cities, symbology], move |a, _| a.mb.shown() && with_pane(a)));
@@ -517,6 +553,14 @@ fn select_legend(app: &mut RustGisApp, _: &egui::Context) {
     let legend = json!({"kind": "legend", "fit": "adjustColumnsAndSize", "sizes": "nested",
         "wrapWidth": 22.5, "titleBold": false, "layerNameBold": false, "labelBold": false});
     let added = app.run("layout.addElement", legend).expect("a legend is added");
+    app.layout.selected = added["element"].as_u64().map(|id| id as u32);
+}
+
+/// Adds a text with a background and a shadow and selects it, so its Shadow rows are checked
+/// (#3458).
+fn select_shadowed_text(app: &mut RustGisApp, _: &egui::Context) {
+    let text = json!({"kind": "text", "text": "Title", "background": {}, "shadow": {}});
+    let added = app.run("layout.addElement", text).expect("a text is added");
     app.layout.selected = added["element"].as_u64().map(|id| id as u32);
 }
 

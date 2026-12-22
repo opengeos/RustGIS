@@ -360,6 +360,13 @@ reader ignores the keys; giving the defaults (`"top"`, `1`, `"none"`, as the com
 `"1"` too) or `null` needs nothing. A saved `layout.import` whose `text` has such a text once read
 into range requires it as well, and a layout file (`.rgislayout`) with one lists it in its header.
 
+Projects with a justified layout text (`justify` on a text element, #5198) require
+`layout-text-justify`, so an older reader refuses them instead of drawing its lines at the left and
+saving it again without it. Saved `layout.addElement` and `layout.update` commands with
+`"align": "justify"` require it too, since an older reader refuses the alignment; any other
+alignment needs nothing. A saved `layout.import` whose `text` has a justified text requires it as
+well, and a layout file (`.rgislayout`) with one lists it in its header.
+
 Projects with a layout chart grouped by a field, or with a statistic, an order or a number of bars
 other than the defaults, or with an Other bar (`group`, `statistic`, `order`, `bars`, `other` on a
 chart element) require `layout-chart-data`, so an older reader refuses them instead of drawing a
@@ -433,6 +440,14 @@ it is stored, even on a chart that doesn't read it (bars, or values off). Saved
 require it too (only a chart takes the key); `false` and `null` need nothing. A saved
 `layout.import` whose `text` has such a chart requires it as well.
 
+Projects with a layout chart drawn as a range (`"form": "range"` on a chart element), or with a
+range's second field or end colours (`field2`, `end_colors`), require `layout-chart-range`, so an
+older reader refuses them instead of drawing its bars and saving the chart again without them
+(#5314). It is required whenever they are stored, even where the chart draws bars. Saved
+`layout.addElement` commands for a chart and `layout.update` commands that set `"form": "range"`, a
+`field2` other than `""` or `endColors` other than `null` require it too; a saved `layout.import`
+whose `text` has such a chart requires it as well.
+
 Projects saved with a layout open (`open_layout`) require `project-open-layout`, so an older
 reader refuses them instead of saving them again without it (#3446). A project saved on the map
 view has no such key and requires nothing for it.
@@ -477,6 +492,13 @@ drawing the default labels and saving the colorbar again without (#3437). In a h
 text size outside 4 to 100 points or a count of decimals past 6 is brought into range on read, and
 one that is no count reads as automatic. Saved `layout.addElement` commands for a colorbar with
 either require it too, as does a saved `layout.import` whose `text` has such a colorbar.
+
+Projects with a layout colorbar whose `layer` names a vector layer of its frame's map (its
+Graduated Colors classes, #5197) require `layout-colorbar-classes`, so an older reader, which
+takes rasters only, refuses them instead of drawing an empty placeholder; a layout file saved
+from such a project requires it too (the file doesn't hold the maps, so it is told when saved).
+Saved `layout.addElement` and `layout.update` commands naming such a layer need nothing: an older
+reader refuses them, as it has no raster layer of that name.
 
 Projects with a layout north arrow whose `N` has a font of its own (`font` or `font_name` on a
 north arrow) require `layout-north-arrow-font`, so an older reader refuses them instead of drawing
@@ -542,15 +564,20 @@ it was saved with, which the map no longer shows it at (#3925). Saved commands r
 scale bar's halo, and a saved `layout.update` that gives an anchor does too (`null` doesn't), as it
 does for a background.
 
-Projects with a soft shadow on a layout element (`shadow` on a rectangle or an ellipse) require
-`layout-element-shadow`, so an older reader refuses them instead of drawing the layout without
-the shadow and saving it again without (#3458). So does a saved `layout.update` that gives one
-(`null` doesn't), and a saved `layout.import`, `report.existingTemplate` or script step whose
-layout has one on a rectangle or an ellipse. A shadow on another kind needs nothing, as the read
-drops it. One on an ellipse also requires `layout-ellipse-shadow`, in a project and in such an
-import, since a reader whose rectangles alone cast one would drop it. A saved `layout.update`
-doesn't say which kind it changes, and needs no more: that reader refuses the shadow there, saying
-so.
+Projects with a soft shadow on a layout element (`shadow` on a rectangle, an ellipse, a map frame, a
+picture or a text with a background) require `layout-element-shadow`, so an older reader refuses
+them instead of drawing the layout without the shadow and saving it again without (#3458). So does a
+saved `layout.update` or `layout.addElement` that gives one (`null` doesn't), and a saved
+`layout.import`, `report.existingTemplate` or script step whose layout has one on an element that
+casts it. A shadow on another element needs nothing, as the read drops it. One on an ellipse also
+requires `layout-ellipse-shadow`, in a project and in such an import (and a saved
+`layout.addElement` of an ellipse or a circle), since a reader whose rectangles alone cast one would
+drop it. A saved `layout.update` doesn't say which kind it changes, and needs no more: that reader
+refuses the shadow there, saying so. One on a map frame, a picture or a text with a background
+requires `layout-frame-picture-text-shadow` too, in a project, in such an import and in a saved
+`layout.addElement` of a picture or a text that gives one, since a reader whose rectangles and
+ellipses alone cast one would drop it on load and save the layout without it; a saved
+`layout.update` needs no more, for the same reason.
 
 Projects with an animation keyframe keeping the view's bearing or pitch (`bearing` or `pitch` on
 a keyframe, which `animation.add` always sets) require `keyframe-turn`, so an older reader refuses
@@ -655,6 +682,14 @@ and saving the legend again without them (#3735). Saved `layout.addElement` and 
 commands whose `hiddenClasses` name a class require it too; `null`, an empty list and an empty
 object need nothing. A saved `layout.import` whose `text` has such a legend requires it as well,
 and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that gives a layer or class a patch of its own (`patches` on a legend
+element) require `layout-legend-patches`, so an older reader refuses them instead of drawing the
+symbols and saving the legend again without them (#3735). Saved `layout.addElement` and
+`layout.update` commands whose `patches` give a layer or class a patch require it too; `null`, an
+empty object and a layer's or class's `null` or `{}` need nothing. A saved `layout.import` whose
+`text` has such a legend requires it as well, and a layout file (`.rgislayout`) with one lists it
+in its header.
 
 Projects with a legend that has a subtitle (`subtitle` on a legend element) require
 `layout-legend-subtitle`, so an older reader refuses them instead of drawing no subtitle and
@@ -874,6 +909,13 @@ doesn't give it back. A vertical system this version can't use, or a word other 
 taken as unknown, said once as the file is read (`assumed.vertical-crs`), and saved again unchanged.
 Nothing writes the block yet: the reader came first, and heights (#726) and `held_in` (#2032) move
 into it later. A coordinate epoch is left for a capability of its own.
+
+A layer or table whose source says each polygon lies on the left of its rings (GeoParquet's
+`"orientation": "counterclockwise"`, SQL Server's `geography`) is saved with `polygon_on_left: true`
+(`Dataset::polygon_on_left`, #1354), a window onto a streamed source too: a ring that loops around a
+pole then encloses the side on its left rather than its smaller side. Projects, map files and layer
+files with it require `polygon-on-left`, as an older reader would read such a ring as its smaller
+side and save the project again without the flag.
 
 A coordinate system read from WKT is saved with its PROJ definition, which older readers read,
 and its WKT beside it (`wkt`), which this release reads first. Projects, map files and layer
