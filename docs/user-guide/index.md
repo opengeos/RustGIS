@@ -689,12 +689,13 @@ written, when:
 - a value doesn't fit its column (a whole number past a 32-bit column, a number a single-precision
   column rounds, no value in a column that takes none): the message names each column and how
   many values;
-- its `geo` metadata says polygon rings wind counterclockwise and the layer has more polygons
+- its `geo` metadata says polygon rings wind counterclockwise and the layer has more rings
   wound the other way than the file had: the message says how many.
 
-Export Features writes a new file in any of these cases. The new file is written beside the old,
-checked, and renamed over it under the same lock as for a Shapefile; cancellation or failure
-before then leaves the file unchanged.
+A refused publish writes nothing; use Export Features to keep the edits in a new file. A publish
+that goes ahead writes the file beside the old one, checks it, and renames it over the old one
+under the same lock as for a Shapefile; cancellation or failure before then leaves the file
+unchanged.
 
 #### Running a publish
 

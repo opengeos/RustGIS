@@ -46530,6 +46530,31 @@ fn change_detection_leaves_out_see_through_cells() {
     );
 }
 
+/// An uploaded GeoParquet keeps its own rows and no record, whatever `"path"` its parameters
+/// carry: the path names no file of the upload's, so the file there is never read for it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn an_upload_with_a_path_keeps_its_own_rows() {
+    use base64::Engine;
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-upload-path-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (on_disk, uploaded) = (dir.join("on-disk.parquet"), dir.join("uploaded.parquet"));
+    let mut s = world();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": on_disk})).unwrap();
+    let cities = s.map().layers.iter().find(|l| l.name == "Cities").unwrap().id;
+    s.run("edit.setValue", &json!({"layer": cities, "row": 0, "field": "name", "value": "Uploaded"})).unwrap();
+    s.run("share.exportLayer", &json!({"layer": "Cities", "path": uploaded})).unwrap();
+    let data = base64::engine::general_purpose::STANDARD.encode(std::fs::read(&uploaded).unwrap());
+    let p = json!({"fileName": "uploaded.parquet", "data": data, "stream": false, "path": on_disk});
+    let id = s.run("layer.addDataBytes", &p).unwrap()["layer"].as_u64().unwrap() as u32;
+    let layer = s.map().layer(id).unwrap();
+    assert!(layer.synced.is_none());
+    let name = layer.dataset.fields.iter().position(|f| f.name == "name").unwrap();
+    assert_eq!(layer.dataset.value(0, name), rustgis_data::ValueRef::Text("Uploaded"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A layer copied from a GeoParquet publishes its edits to the file: the file then holds them and
 /// the layer reads `inSync`; one read in place has no record to publish with.
 #[cfg(not(target_arch = "wasm32"))]

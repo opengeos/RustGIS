@@ -199,6 +199,23 @@ mod tests {
     /// [`fixture`], with `n` required when `required`, and `more` added to the geometry column's
     /// `geo` metadata (`,"orientation":…`).
     fn written_fixture(dir: &Path, extra: Option<&str>, required: bool, more: &str) -> PathBuf {
+        let points = [(0., 0.), (1., 1.), (2., 2.)].map(|(x, y)| point(x, y));
+        written_fixture_of(dir, extra, required, more, points, "Point")
+    }
+
+    /// A little-endian WKB polygon of one ring.
+    fn polygon(ring: &[(f64, f64)]) -> Vec<u8> {
+        let mut b = vec![1, 3, 0, 0, 0, 1, 0, 0, 0];
+        b.extend(u32::try_from(ring.len()).unwrap().to_le_bytes());
+        for &(x, y) in ring {
+            b.extend(x.to_le_bytes());
+            b.extend(y.to_le_bytes());
+        }
+        b
+    }
+
+    /// [`written_fixture`] with the rows' geometry `shapes` (WKB), all of `kind`.
+    fn written_fixture_of(dir: &Path, extra: Option<&str>, required: bool, more: &str, shapes: [Vec<u8>; 3], kind: &str) -> PathBuf {
         use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int32Type};
         let schema = format!(
             "message schema {{ optional binary geometry; optional binary name (STRING); {} int32 n; optional double v; {} }}",
@@ -207,7 +224,7 @@ mod tests {
         );
         let schema = Arc::new(parquet::schema::parser::parse_message_type(&schema).unwrap());
         let geo = format!(
-            r#"{{"version":"1.1.0","primary_column":"geometry","columns":{{"geometry":{{"encoding":"WKB","geometry_types":["Point"],"bbox":[0,0,2,2]{more}}}}}}}"#
+            r#"{{"version":"1.1.0","primary_column":"geometry","columns":{{"geometry":{{"encoding":"WKB","geometry_types":["{kind}"],"bbox":[0,0,2,2]{more}}}}}}}"#
         );
         let props = parquet::file::properties::WriterProperties::builder()
             .set_compression(Compression::ZSTD(Default::default()))
@@ -223,7 +240,7 @@ mod tests {
         let mut g = w.next_row_group().unwrap();
         let all = [1i16; 3];
         let mut c = g.next_column().unwrap().unwrap();
-        let points: Vec<ByteArray> = [(0., 0.), (1., 1.), (2., 2.)].iter().map(|&(x, y)| point(x, y).into()).collect();
+        let points: Vec<ByteArray> = shapes.into_iter().map(ByteArray::from).collect();
         c.typed::<ByteArrayType>().write_batch(&points, Some(&all), None).unwrap();
         c.close().unwrap();
         let mut c = g.next_column().unwrap().unwrap();
@@ -352,7 +369,8 @@ mod tests {
             fn advance(&self, _: u64) {}
         }
         let dir = tempfile::tempdir().unwrap();
-        let path = fixture(dir.path(), None);
+        // With an orientation, so the count of the file's own rings is cancelled too.
+        let path = written_fixture(dir.path(), None, false, r#","orientation":"counterclockwise""#);
         let (mut ds, sync) = read(&path);
         let name = ds.field_index("name").unwrap();
         ds.features.set_value(0, name, Value::Text("z".into()));
@@ -485,6 +503,50 @@ mod tests {
             assert!(if low { corner <= value } else { corner >= value }, "corner {i}: {corner} for {value}");
             assert!((corner - value).abs() < 1e-6, "corner {i}: {corner}");
         }
+    }
+
+    /// A file that already holds a ring against its orientation publishes as long as the layer has
+    /// no more than it: one more is refused, counted against the file's one.
+    #[test]
+    fn a_files_own_wrongly_wound_rings_are_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let ccw = |x: f64| polygon(&[(x, 0.), (x + 1., 0.), (x + 1., 1.), (x, 1.), (x, 0.)]);
+        let cw = polygon(&[(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)]);
+        let shapes = [cw, ccw(2.0), ccw(4.0)];
+        let path = written_fixture_of(dir.path(), None, false, r#","orientation":"counterclockwise""#, shapes, "Polygon");
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(1, n, Value::Int(9));
+        geoparquet(&ds, &path, &sync).unwrap();
+        let (mut ds, sync) = read(&path);
+        let clockwise =
+            |x: f64| vec![[(x, 0.), (x, 1.), (x + 1., 1.), (x + 1., 0.), (x, 0.)].iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()];
+        ds.features.edit_rows(|rows| rows[2].geometry = Some(crate::Geometry::Polygon(vec![clockwise(4.0)])));
+        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(e.contains("2 of the layer's rings") && e.contains("against 1"), "{e}");
+    }
+
+    /// A layer whose rows were all deleted is published as a file of no rows, which reads back as
+    /// the layer did: its fields, and the geometry type its `geo` metadata declares.
+    #[test]
+    fn a_layer_with_no_rows_left_is_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), None);
+        let (mut ds, sync) = read(&path);
+        let original = ds.clone();
+        ds.features.truncate_rows(0);
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        assert_eq!(metadata(&path).num_row_groups(), 0);
+        let (back, _) = read(&path);
+        assert_eq!(back.features.len(), 0);
+        assert_eq!(back.fields, original.fields);
+        assert_eq!(back.geometry_type, original.geometry_type);
+        let md = metadata(&path);
+        let kv = md.file_metadata().key_value_metadata().unwrap();
+        let geo: serde_json::Value = serde_json::from_str(kv.iter().find(|e| e.key == "geo").unwrap().value.as_deref().unwrap()).unwrap();
+        assert_eq!(geo["columns"]["geometry"]["geometry_types"], serde_json::json!(["Point"]));
+        assert!(geo["columns"]["geometry"].get("bbox").is_none(), "{geo}");
     }
 
     /// A layer whose fields aren't the file's columns is refused.

@@ -202,6 +202,11 @@ pub(crate) struct Written {
     pub(crate) wound: usize,
 }
 
+/// The most rows whose values are staged for a column at once: a row group's column is written
+/// in batches of this many, so a file written as one large group stages no more than one written
+/// in small ones.
+const BATCH_ROWS: usize = 16_384;
+
 impl Form {
     /// How many of `ds`'s rings wind against the orientation the file's `geo` metadata gives (none
     /// when it gives none). Looks at Cancel every few thousand features.
@@ -273,26 +278,37 @@ impl Form {
                     };
                     missed.set(nulls);
                 }
-                // The present values and their definition levels: a null is level 0, which a
-                // column that takes no null can't hold.
+                // The present values and their definition levels, a batch of rows at a time so
+                // what is staged doesn't grow with the file's row groups: a null is level 0, which
+                // a column that takes no null can't hold.
                 macro_rules! put {
                     ($ty:ty, $values:expr) => {{
-                        let (mut vals, mut defs) = (Vec::new(), Vec::with_capacity(rows.len()));
-                        for v in $values {
-                            match v {
-                                Some(v) => {
-                                    vals.push(v);
-                                    defs.push(max_def);
+                        let mut values = $values;
+                        let (mut vals, mut defs) = (Vec::new(), Vec::new());
+                        loop {
+                            vals.clear();
+                            defs.clear();
+                            let mut taken = 0usize;
+                            for v in values.by_ref().take(BATCH_ROWS) {
+                                taken += 1;
+                                match v {
+                                    Some(v) => {
+                                        vals.push(v);
+                                        defs.push(max_def);
+                                    }
+                                    None if max_def > 0 => defs.push(0),
+                                    // A column that takes no null still needs a value in each row:
+                                    // the file isn't kept, as the count refuses it (nulls counted
+                                    // above, values that don't fit by `fit`).
+                                    None => vals.push(Default::default()),
                                 }
-                                None if max_def > 0 => defs.push(0),
-                                // A column that takes no null still needs a value in each row: the
-                                // file isn't kept, as the count refuses it (nulls counted below,
-                                // values that don't fit by `fit`).
-                                None => vals.push(Default::default()),
                             }
+                            if taken == 0 {
+                                break;
+                            }
+                            let defs = (max_def > 0).then_some(defs.as_slice());
+                            col.typed::<$ty>().write_batch(&vals, defs, None).map_err(err)?;
                         }
-                        let defs = (max_def > 0).then_some(defs.as_slice());
-                        col.typed::<$ty>().write_batch(&vals, defs, None).map_err(err)?;
                     }};
                 }
                 match leaf {
@@ -474,7 +490,8 @@ fn geo(text: &str, primary: &str, types: &mut [&'static str], extent: &Extent) -
                 column.insert("bbox".into(), serde_json::json!([extent.min_x, extent.min_y, extent.max_x, extent.max_y]));
             }
         }
-        if column.get("geometry_types").and_then(serde_json::Value::as_array).is_some_and(|t| !t.is_empty()) {
+        // With no geometry written, the types declared stay: an empty list would say "any".
+        if !types.is_empty() && column.get("geometry_types").and_then(serde_json::Value::as_array).is_some_and(|t| !t.is_empty()) {
             types.sort_unstable();
             column.insert("geometry_types".into(), serde_json::json!(types));
         }

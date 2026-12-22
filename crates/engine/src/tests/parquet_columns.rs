@@ -294,8 +294,14 @@ fn a_geoparquet_copied_with_columns_keeps_no_record() {
     std::fs::write(&path, nested_geoparquet()).unwrap();
     let mut s = Session::new(Project::default());
     let id = |out: serde_json::Value| out["layer"].as_u64().unwrap() as u32;
+    let mark = s.notice_mark();
     let with = id(s.run("layer.addData", &json!({"path": path, "stream": false, "columns": ["names.primary"]})).unwrap());
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(said.iter().any(|t| t.contains("copied with chosen columns, so RustGIS keeps no record")), "{said:?}");
+    let mark = s.notice_mark();
     let without = id(s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap());
+    let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert!(!said.iter().any(|t| t.contains("keeps no record")), "{said:?}");
     assert!(s.map().layer(with).unwrap().synced.is_none());
     assert!(s.run("source.syncState", &json!({"layer": with})).is_err());
     assert!(s.map().layer(without).unwrap().synced.is_some());
