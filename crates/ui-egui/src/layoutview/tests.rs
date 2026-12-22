@@ -2214,7 +2214,7 @@ fn a_table_takes_its_header_and_text_size_in_the_format_pane() {
     assert_eq!(h.state().session.undo_depth(), undo + 1, "one step");
 }
 
-/// A bivariate key's titles and orders are set in the Format pane through layout.update,
+/// A bivariate key's title, order and shares are set in the Format pane through layout.update,
 /// each one undo step, and text left in a box is saved by a click on the page (#5197).
 #[test]
 fn a_bivariate_key_is_set_in_the_format_pane() {
@@ -2246,6 +2246,9 @@ fn a_bivariate_key_is_set_in_the_format_pane() {
         k => panic!("{k:?}"),
     };
     let undo = h.state().session.undo_depth();
+    h.get_by_role_and_label(Role::CheckBox, "Shares").click_accesskit();
+    h.run_steps(3);
+    assert!(key(&h).shares);
     let mut type_in = |label: &str, text: &str, enter: bool| {
         h.get_by_role_and_label(Role::TextInput, label).focus();
         h.run_steps(2);
@@ -2272,7 +2275,7 @@ fn a_bivariate_key_is_set_in_the_format_pane() {
     assert_eq!(type_in("Y classes", "2, 1", false).y_classes, ["2", "1"]);
     // Emptied, the usual order again.
     assert!(type_in("X classes", " ", true).x_classes.is_empty());
-    assert_eq!(h.state().session.undo_depth(), undo + 4, "one step each");
+    assert_eq!(h.state().session.undo_depth(), undo + 5, "one step each");
 }
 
 /// A colorbar's text size is typed and its decimals picked in the Format pane through

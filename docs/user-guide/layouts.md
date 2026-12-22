@@ -1090,14 +1090,17 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   by the legend labels given to classes too: `High, Low, Medium`, unless reordered there. A notice
   says that order. The boxes part the classes at commas: a class with a comma in its name is put in
   order by a command, in `"xClasses"` or `"yClasses"`. Another layer whose classes an order doesn't
-  name drops that order, which a notice says.
+  name drops that order, which a notice says. **Shares** writes in each cell its share of the
+  features the map draws in the key's classes, in black or white, whichever stands out; the shares
+  add up to 100%.
   The key follows the layer's colours. A combination that no class has, or whose class is switched
   off, is an empty outlined cell, and a class of missing values (`<Null>`) has no cell: a notice
   says so, as an export does. When the layer is removed, or drawn another way so that it no longer
   fits, the key is an empty placeholder, which an export says, until it is put back or another one
-  is picked. Titles without the room to be written whole are said with the page's cut-off texts.
+  is picked. Titles or shares without the room to be written whole are said with the page's cut-off
+  texts.
   From a command:
-  `layout.addElement={"kind":"bivariate","layer":"Municipalities","xTitle":"Income","yTitle":"Forest cover","xClasses":["Low","Medium","High"]}`.
+  `layout.addElement={"kind":"bivariate","layer":"Municipalities","xTitle":"Income","yTitle":"Forest cover","xClasses":["Low","Medium","High"],"shares":true}`.
 - **Shapes**: **Rectangle**, **Circle**, **Ellipse** and **Line** add a shape in the middle of
   the page, to frame, highlight or divide parts of it. The Line menu starts a horizontal, vertical
   or diagonal line; turn it to any angle with its rotation handle or properties.

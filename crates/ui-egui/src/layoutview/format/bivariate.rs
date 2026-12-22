@@ -72,6 +72,13 @@ pub(super) fn bivariate_rows(
         }
         ui.end_row();
     }
+    let input_label = ui.label(tl!("Shares"));
+    let mut shares = key.shares;
+    let hint = tl!("Write each cell's share of the features drawn");
+    if ui.checkbox(&mut shares, "").labelled_by(input_label.id).on_hover_text(hint).changed() {
+        update(app, json!({"shares": shares}));
+    }
+    ui.end_row();
     if let Some(pt) = text_size_row(ui, tl!("Text size"), number_key(li, id, "textSize"), key.text_size) {
         update(app, json!({"textSize": pt}));
     }

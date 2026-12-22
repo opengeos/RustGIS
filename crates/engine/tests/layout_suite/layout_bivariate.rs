@@ -66,13 +66,14 @@ fn texts(list: &[&str]) -> Vec<String> {
 #[test]
 fn a_key_is_added_with_its_options_and_updated() {
     // With no layer named, the top one that fits.
-    let (mut s, id) = keyed(json!({"xTitle": "Population", "yClasses": ["Low", "Medium", "High"], "textSize": 7}));
+    let (mut s, id) = keyed(json!({"xTitle": "Population", "yClasses": ["Low", "Medium", "High"], "shares": true, "textSize": 7}));
     let added = key(&s, id);
-    assert_eq!((added.layer.as_str(), added.x_title.as_str(), added.text_size), ("Countries", "Population", 7.0));
+    assert_eq!((added.layer.as_str(), added.x_title.as_str(), added.shares, added.text_size), ("Countries", "Population", true, 7.0));
     assert_eq!(added.y_classes, texts(&["Low", "Medium", "High"]));
-    update(&mut s, id, json!({"yTitle": "Name", "xClasses": [3, 2, 1], "yClasses": null, "color": "#336699", "x": 20})).unwrap();
+    update(&mut s, id, json!({"yTitle": "Name", "xClasses": [3, 2, 1], "yClasses": null, "color": "#336699", "x": 20, "shares": false}))
+        .unwrap();
     let changed = key(&s, id);
-    assert_eq!((changed.x_title.as_str(), changed.y_title.as_str()), ("Population", "Name"));
+    assert_eq!((changed.x_title.as_str(), changed.y_title.as_str(), changed.shares), ("Population", "Name", false));
     assert_eq!((changed.x_classes, changed.y_classes), (texts(&["3", "2", "1"]), Vec::new()));
     assert_eq!(changed.color, rustgis_engine::map::Rgba::from_hex("#336699"));
     assert_eq!(s.project.layouts[0].element(id).unwrap().x, 20.0);
@@ -95,10 +96,11 @@ fn what_doesnt_fit_is_refused() {
         (json!({"kind": "bivariate", "title": "Two"}), "a bivariate key takes no \"title\""),
         (json!({"kind": "bivariate", "x": "Population"}), "an axis' title goes in \"xTitle\""),
         (json!({"kind": "bivariate", "xTitle": 5}), "xTitle is text"),
+        (json!({"kind": "bivariate", "shares": "yes"}), "shares is true or false"),
         (json!({"kind": "bivariate", "yClasses": ["Low", "High"]}), "yClasses names each class 'Countries' has on that axis once"),
         (json!({"kind": "bivariate", "yClasses": "Low"}), "yClasses is a list"),
         (json!({"kind": "bivariate", "xClasses": [1, 2, 3, 4, 5, 6, 7]}), "xClasses is a list"),
-        (json!({"kind": "colorbar", "xTitle": "Population"}), "only bivariate keys take xTitle"),
+        (json!({"kind": "colorbar", "shares": true}), "only bivariate keys take xTitle"),
     ] {
         refused(&mut s, "layout.addElement", params, said);
     }
@@ -113,15 +115,20 @@ fn what_doesnt_fit_is_refused() {
     }
 }
 
+/// Every share is written, and they add up to 100%.
 #[test]
-fn the_titles_are_exported_as_text() {
-    let (mut s, _) = keyed(json!({"xTitle": "Population", "yTitle": "Initial"}));
+fn nine_shares_add_up_to_a_hundred_percent() {
+    let (mut s, _) = keyed(json!({"xTitle": "Population", "yTitle": "Initial", "yClasses": ["Low", "Medium", "High"], "shares": true}));
     let (svg, said) = exported(&mut s, "page.svg");
     assert_eq!(said, Vec::<String>::new());
     let svg = String::from_utf8(svg).unwrap();
     let key = svg.split("inkscape:label=\"Bivariate Key\"").nth(1).unwrap();
     // As every surround's text: its glyphs, labelled with what they say.
-    assert!(key.contains("aria-label=\"Population\"") && key.contains("aria-label=\"Initial\""), "{key}");
+    let written: Vec<&str> = key.split("aria-label=\"").skip(1).filter_map(|t| t.split('"').next()).collect();
+    let shares: Vec<f64> = written.iter().filter_map(|t| t.strip_suffix('%')).map(|t| t.parse().unwrap()).collect();
+    assert_eq!(shares.len(), 9, "{written:?}");
+    assert!((shares.iter().sum::<f64>() - 100.0).abs() < 1e-9, "{shares:?}");
+    assert!(written.contains(&"Population") && written.contains(&"Initial"), "{written:?}");
     let (pdf, said) = exported(&mut s, "page.pdf");
     assert!(pdf.starts_with(b"%PDF") && said.is_empty(), "{said:?}");
 }
@@ -217,6 +224,8 @@ fn a_key_requires_its_capability() {
     let requires = |p: &Project| serde_json::to_value(p).unwrap()["requires"].to_string();
     let fixture = Project::from_json(include_str!("../../../../schema/fixtures/layout_bivariate.rgis")).unwrap();
     assert_eq!(requires(&fixture), "[\"layout-bivariate\"]");
+    let shares = Project::from_json(include_str!("../../../../schema/fixtures/layout_bivariate_shares.rgis")).unwrap();
+    assert_eq!(requires(&shares), "[\"layout-bivariate\",\"layout-bivariate-shares\"]");
     let ElementKind::Bivariate(read) = &fixture.layouts[0].element(2).unwrap().kind else { panic!("a key") };
     assert_eq!((read.x_title.as_str(), read.text_size, read.y_classes.len()), ("Income", 7.0, 2));
     let (mut s, id) = keyed(json!({}));
