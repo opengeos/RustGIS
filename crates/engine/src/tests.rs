@@ -33598,6 +33598,41 @@ fn ogc_group_import_refresh_and_persistence() {
     assert!(!s.map().layer(points).unwrap().visible);
 }
 
+/// A service group's name over 200 characters is refused with its length, not cut without a word.
+#[test]
+fn a_service_groups_long_name_is_refused() {
+    use crate::map::{ServiceChild, ServiceGroup};
+    let mut s = Session::new(sample::world_project());
+    let layer = s.map().layers[0].id;
+    let group = s.map_mut().add_service_group(ServiceGroup {
+        id: 0,
+        name: "Survey".into(),
+        url: String::new(),
+        kind: "wms".into(),
+        anonymous: false,
+        expanded: true,
+        children: vec![ServiceChild { layer, collection: "a".into(), source_url: String::new() }],
+    });
+    let was = s.map().layers[0].visible;
+    let refused = |s: &mut Session, name: &str| {
+        let e = s.run("service.group", &json!({"group": group, "name": name, "visible": !was, "expanded": false})).unwrap_err();
+        // A refused name changes nothing else.
+        let g = &s.map().service_groups[0];
+        assert_eq!((g.name.as_str(), g.expanded), ("Survey", true));
+        assert_eq!(s.map().layers[0].visible, was);
+        e.to_string()
+    };
+    let e = refused(&mut s, &"x".repeat(201));
+    assert!(e.contains("201 characters") && e.contains("at most 200"), "{e}");
+    let e = refused(&mut s, " ");
+    assert!(e.contains("name is required"), "{e}");
+    // 200 characters, counted without the spaces around them, are taken.
+    let name = "é".repeat(200);
+    s.run("service.group", &json!({"group": group, "name": format!(" {name} "), "visible": !was})).unwrap();
+    assert_eq!(s.map().service_groups[0].name, name);
+    assert_eq!(s.map().layers[0].visible, !was);
+}
+
 /// Importing a service group frames the first one on an empty map and leaves the view where it is
 /// when the map already shows something.
 #[test]

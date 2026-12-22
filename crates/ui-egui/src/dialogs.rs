@@ -1227,6 +1227,61 @@ fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
+/// The dialogs that rename something, for tests.
+#[cfg(test)]
+pub(crate) const RENAMES: [&str; 5] = ["renameLayer", "renameMap", "renameLayout", "renameGroup", "renameServiceGroup"];
+
+/// Opens the Rename dialog `which` as the app does, making what it renames where the sample has
+/// none; gives the name it offers. For tests.
+#[cfg(test)]
+pub(crate) fn open_rename_for_tests(app: &mut RustGisApp, which: &str) -> String {
+    let group = match which {
+        "renameLayout" => {
+            app.run("layout.new", json!({"name": "Sheet"})).unwrap();
+            None
+        }
+        "renameGroup" => {
+            app.run("group.add", json!({"name": "Water", "layers": ["Rivers"]})).unwrap();
+            app.session.map().groups.last().map(|g| (g.id, g.name.clone()))
+        }
+        "renameServiceGroup" => {
+            let layer = app.session.map().layer_by_name("Rivers").unwrap().id;
+            let child = rustgis_engine::map::ServiceChild { layer, collection: "rivers".into(), source_url: String::new() };
+            let id = app.session.map_mut().add_service_group(rustgis_engine::map::ServiceGroup {
+                id: 0,
+                name: "Service".into(),
+                url: String::new(),
+                kind: "wms".into(),
+                anonymous: false,
+                expanded: true,
+                children: vec![child],
+            });
+            Some((id, "Service".to_string()))
+        }
+        _ => None,
+    };
+    app.run("ui.dialog", json!({"name": which})).unwrap();
+    // As the Layers pane's menus do.
+    if let Some((id, name)) = group {
+        app.dialogs.layer = id.to_string();
+        app.dialogs.text = name;
+    }
+    app.dialogs.text.clone()
+}
+
+/// The name now of what [`open_rename_for_tests`] opened `which` on.
+#[cfg(test)]
+pub(crate) fn renamed_for_tests(app: &RustGisApp, which: &str) -> String {
+    let (s, m) = (&app.session, app.session.map());
+    match which {
+        "renameMap" => m.name.clone(),
+        "renameLayout" => s.project.layouts[s.active_layout.unwrap()].name.clone(),
+        "renameGroup" => m.groups.last().unwrap().name.clone(),
+        "renameServiceGroup" => m.service_groups.last().unwrap().name.clone(),
+        _ => m.layer(s.active_layer.unwrap()).unwrap().name.clone(),
+    }
+}
+
 /// Where Export Features puts a GeoPackage's table: (`share.exportLayer` mode, label shown).
 pub const GPKG_MODES: &[(&str, &str)] =
     &[("newFile", "A new GeoPackage"), ("addTable", "A new table in a GeoPackage"), ("replaceTable", "A table replaced in a GeoPackage")];
@@ -4592,6 +4647,34 @@ mod tests {
         h.run();
         assert_eq!(h.state().dialogs.open, None, "the next Enter ran it");
         assert_eq!(h.state().session.map().layer(id).unwrap().name, "Renamed");
+    }
+
+    /// A Rename dialog opens with the name selected, as Save Project As does: typing replaces it,
+    /// with no click first, and Enter renames (#5374).
+    #[test]
+    fn a_rename_box_opens_with_the_name_selected() {
+        for which in RENAMES.into_iter().chain(["saveProject"]) {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+            let old = open_rename_for_tests(&mut app, which);
+            assert_ne!(old, "Towns", "{which}");
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            h.event(egui::Event::Text("Towns".into()));
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.text, "Towns", "{which}: typing replaces the name");
+            // Only as it opens: what is typed next adds to it.
+            h.event(egui::Event::Text("hip".into()));
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.text, "Township", "{which}");
+            if which == "saveProject" {
+                continue;
+            }
+            h.key_press(egui::Key::Enter);
+            h.run_steps(2);
+            assert_eq!(h.state().dialogs.open, None, "{which}: Enter renames");
+            assert_eq!(renamed_for_tests(h.state(), which), "Township", "{which}");
+        }
     }
 
     /// Enter that another pane's one-line box takes in the very first frame drawing a dialog,

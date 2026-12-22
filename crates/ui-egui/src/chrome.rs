@@ -3797,6 +3797,155 @@ mod tests {
         assert!(!h.state().ui.backstage, "a new press leaves the page");
     }
 
+    /// The whole app as its window runs it, without a right pane.
+    fn whole_app(mut app: RustGisApp) -> egui_kittest::Harness<'static, RustGisApp> {
+        app.ui.right_open.clear();
+        app.ui.right = None;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1200.0, 900.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(6);
+        h
+    }
+
+    /// Escape in a Rename dialog cancels it, and goes no further: the tool in use and a sketch on
+    /// the map stay (#5376). The next Escape is the map's again.
+    #[test]
+    fn escape_cancels_a_rename_dialog() {
+        for which in crate::dialogs::RENAMES {
+            // With the name being typed, and with nothing focused.
+            for typed in [true, false] {
+                let mut app = RustGisApp::with_sample();
+                app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+                app.run("tool.set", json!({"tool": "select"})).unwrap();
+                let select = app.session.tool;
+                let old = crate::dialogs::open_rename_for_tests(&mut app, which);
+                let mut h = whole_app(app);
+                if typed {
+                    h.event(egui::Event::Text("Towns".into()));
+                    h.run_steps(2);
+                } else {
+                    h.ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    h.run_steps(2);
+                }
+                h.key_press(Key::Escape);
+                h.run_steps(2);
+                assert_eq!(h.state().dialogs.open, None, "{which}, typed {typed}: Escape cancels");
+                assert_eq!(crate::dialogs::renamed_for_tests(h.state(), which), old, "{which}, typed {typed}");
+                assert_eq!(h.state().session.tool, select, "{which}, typed {typed}: the same Escape changed the tool");
+                h.key_press(Key::Escape);
+                h.run_steps(2);
+                assert_eq!(h.state().session.tool.code(), "explore", "{which}, typed {typed}: the next Escape is the map's");
+            }
+        }
+
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+        app.run("tool.set", json!({"tool": "measure"})).unwrap();
+        let mut h = whole_app(app);
+        for x in 0..2 {
+            h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
+        }
+        h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
+        h.run_steps(4);
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.open, None);
+        assert_eq!(h.state().map.sketch_len(), 2, "the sketch stays");
+    }
+
+    /// Escape with a Rename dialog open is still a table cell's while one is being edited, held down
+    /// too, and still cancels a graphic being dragged on the map.
+    #[test]
+    fn escape_beside_a_rename_dialog_is_the_cells_or_the_drags() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+        use rustgis_engine::geom::Coord;
+        type App = egui_kittest::Harness<'static, RustGisApp>;
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        let mut app = RustGisApp::with_sample();
+        let mut ds = Dataset::new("Places", GeometryType::Point, vec![Field::new("Name", FieldType::Text)]);
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![V::Text("Alpha".into())]);
+        let id = app.session.map_mut().add_dataset(ds);
+        app.run("layer.select", json!({"layer": id})).unwrap();
+        app.session.table_layer = Some(id);
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        let mut h = whole_app(app);
+        for held in [false, true] {
+            h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
+            h.run_steps(4);
+            let pos = h.get_by_label("Alpha").rect().center();
+            h.event(egui::Event::PointerMoved(pos));
+            h.step();
+            h.input_mut().events.extend([true, false, true, false].map(|pressed| button(pos, pressed)));
+            h.run_steps(3);
+            assert!(h.query_by_label("Alpha").is_none(), "the cell is being edited");
+            h.event(egui::Event::Text("Omega".into()));
+            h.run_steps(2);
+            h.key_down(Key::Escape);
+            h.run_steps(3);
+            if held {
+                h.key_down(Key::Escape);
+                h.run_steps(3);
+            }
+            h.key_up(Key::Escape);
+            h.run_steps(2);
+            assert!(h.query_by_label("Alpha").is_some(), "held {held}: the cell is left as it was");
+            assert_eq!(h.state().session.map().layer(id).unwrap().dataset.value(0, 0).to_string(), "Alpha", "held {held}");
+            assert_eq!(h.state().dialogs.open, Some("renameLayer"), "held {held}: the dialog stays open");
+        }
+
+        // A rectangle, dragged with the Select tool beside the dialog.
+        h.state_mut().session.table_layer = None;
+        h.state_mut().run("tool.set", json!({"tool": "select"})).unwrap();
+        h.run_steps(3);
+        let view = h.state().map.view_rect.unwrap().0;
+        let at = view.right_center() - vec2(120.0, 0.0);
+        let corners = [vec2(-20.0, -20.0), vec2(20.0, 20.0)].map(|d| {
+            let c = crate::mapview::screen_to_lonlat(h.state(), view, at + d).unwrap();
+            [c.x, c.y]
+        });
+        let added = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": corners})).unwrap();
+        let (layer, row) = (added["layer"].as_u64().unwrap() as u32, added["row"].as_u64().unwrap() as usize);
+        let place = |h: &App| h.state().session.map().layer(layer).unwrap().dataset.features.geometry(row).unwrap().extent().min_x;
+        for escape in [true, false] {
+            for l in &mut h.state_mut().session.map_mut().layers {
+                l.selection = if l.id == layer { vec![row] } else { Vec::new() };
+            }
+            h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
+            h.run_steps(4);
+            let before = place(&h);
+            h.event(egui::Event::PointerMoved(at));
+            h.event(button(at, true));
+            for dx in [10.0, 30.0] {
+                h.event(egui::Event::PointerMoved(at - vec2(dx, 0.0)));
+            }
+            h.run_steps(2);
+            if escape {
+                h.key_press(Key::Escape);
+                h.run_steps(2);
+            }
+            h.event(button(at - vec2(30.0, 0.0), false));
+            h.run_steps(3);
+            assert_eq!(h.state().dialogs.open, Some("renameLayer"), "Escape was the drag's");
+            if escape {
+                assert_eq!(place(&h), before, "Escape leaves the rectangle where it was");
+                h.state_mut().run("tool.set", json!({"tool": "select"})).unwrap();
+            } else {
+                assert!(place(&h) < before, "without Escape it moves");
+            }
+        }
+    }
+
     #[test]
     fn a_toast_opens_visible_messages_from_backstage() {
         use egui_kittest::kittest::Queryable;

@@ -713,6 +713,58 @@ mod tests {
         assert_eq!(f2(&mut h), (Some("renameLayer"), "Rivers".to_string()), "on the map");
     }
 
+    /// However Rename Layer is opened, the keys after it are its box's: Backspace clears the name,
+    /// not the layer picked in the layer list, and typing and Enter rename the layer (#5374).
+    #[test]
+    fn typing_after_opening_rename_is_the_boxs() {
+        let mut h = window(RustGisApp::with_sample());
+        let id = h.state().session.map().layer_by_name("Cities").unwrap().id;
+        // The layer's row: a table's window has its name too.
+        let row = |h: &Window| {
+            let list = rect(h, Pane::Layers);
+            h.get_all_by_label("Cities").map(|n| n.rect().center()).find(|at| list.contains(*at)).unwrap()
+        };
+        for way in ["F2", "menu", "Command Search", "menu, the table in its own window"] {
+            if way == "menu, the table in its own window" {
+                // Drawn after the dialogs, in this window, as in the browser.
+                h.state_mut().session.table_layer = Some(id);
+                h.state_mut().run("ui.table.window", json!({"detached": true})).unwrap();
+                h.run_steps(4);
+            }
+            let at = row(&h);
+            press(&mut h, at);
+            assert_eq!(pane(h.state()), Pane::Layers, "{way}");
+            match way {
+                "F2" => key(&mut h, Key::F2),
+                "Command Search" => {
+                    h.state_mut().ui.command_search = Some("layer.rename".into());
+                    h.run_steps(3);
+                    key(&mut h, Key::Enter);
+                }
+                _ => {
+                    for pressed in [true, false] {
+                        h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+                    }
+                    h.run_steps(3);
+                    let rename = h.get_by_label("Rename…").rect().center();
+                    press(&mut h, rename);
+                }
+            }
+            assert_eq!(h.state().dialogs.open, Some("renameLayer"), "{way}");
+            assert_eq!(h.state().dialogs.text, "Cities", "{way}");
+            key(&mut h, Key::Backspace);
+            assert!(h.state().session.map().layer(id).is_some(), "{way}: Backspace removed the layer behind the dialog");
+            assert_eq!(h.state().dialogs.text, "", "{way}: Backspace clears the name");
+            h.event(Event::Text("Towns".into()));
+            h.run_steps(2);
+            key(&mut h, Key::Enter);
+            assert_eq!(h.state().dialogs.open, None, "{way}");
+            assert_eq!(h.state().session.map().layer(id).unwrap().name, "Towns", "{way}");
+            h.state_mut().run("layer.rename", json!({"layer": id, "name": "Cities"})).unwrap();
+            h.run_steps(2);
+        }
+    }
+
     /// First-person keys belong to the map: W held walks it only when the map is the pane in use,
     /// and F2 still renames the layout in the layout's window (#4612).
     #[test]
