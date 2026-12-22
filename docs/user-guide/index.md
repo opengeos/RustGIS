@@ -210,8 +210,8 @@ say why in the field that appears: the reason is required and saved with the pro
 features leave the row's count and the badge; the row says how many are excluded, and goes when
 all of them are. **Show excluded**, under the rows, lists each layer's exclusions by reason, with
 how many features the latest check flagged of them and **Include** to bring them back; for a layer
-not checked since the project opened, it counts shapes, as features with the same shape share one
-exclusion. Undo takes
+not checked whole since the project opened, it counts shapes, as features with the same shape share
+one exclusion. Undo takes
 back an Exclude or Include. A feature is matched by its shape: once you edit it, the next check
 flags it again. After the project is opened again, a layer with excluded features shows **Not
 checked** until you use **Check again**, which applies the exclusions to what it finds; it isn't

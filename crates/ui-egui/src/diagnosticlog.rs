@@ -426,7 +426,7 @@ enum GeometryClick {
 }
 
 /// What Show excluded's heading counts: the features excluded by themselves that the latest check
-/// flagged, the shapes excluded in layers not checked since the project opened (which features
+/// flagged, the shapes excluded in layers not checked whole since the project opened (which features
 /// have them isn't known), and the layers excluded whole.
 #[derive(Clone, Copy, Debug, Default)]
 struct ExcludedCounts {
@@ -540,7 +540,7 @@ fn excluded_groups(ui: &mut Ui, t: &Tokens, session: &Session, finger: Option<f3
             } else {
                 crate::i18n::shaped(&group.layer.name)
             };
-            // Features where the latest check says which; shapes where the layer wasn't checked
+            // Features where the latest check says which; shapes until the whole layer is checked
             // since the project opened, as features with the same shape share one exclusion.
             let line = match (group.scope, group.flagged) {
                 (rustgis_engine::map::exclusions::Scope::Layer, flagged) => {
@@ -559,7 +559,12 @@ fn excluded_groups(ui: &mut Ui, t: &Tokens, session: &Session, finger: Option<f3
                         1 => tl_raw!("1 shape").to_string(),
                         n => crate::i18n::fmt_raw("{count} shapes", &[("count", &thousands(n))]),
                     };
-                    fmt("{what} · {flagged}", &[("what", &shapes), ("flagged", tl_raw!("not checked since the project opened"))])
+                    let checked = if group.partly_checked {
+                        tl_raw!("only some features checked since the project opened")
+                    } else {
+                        tl_raw!("not checked since the project opened")
+                    };
+                    fmt("{what} · {flagged}", &[("what", &shapes), ("flagged", checked)])
                 }
             };
             let text = |ui: &mut Ui| {

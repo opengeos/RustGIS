@@ -198,10 +198,16 @@ pub(crate) fn was_checked(checks: &GeometryChecks, layer: &Layer, opened: u64) -
     checks.of(layer, opened).is_some()
 }
 
+/// Whether the checks since the project opened read every feature of the layer, not only some (a
+/// selection, or a definition query's).
+pub(crate) fn whole_checked(checks: &GeometryChecks, layer: &Layer, opened: u64) -> bool {
+    checks.of(layer, opened).is_some_and(|held| held.findings.covered.is_none())
+}
+
 /// How many of a layer's features its feature exclusions cover, as Show excluded's heading counts
-/// them: those its latest check flagged, or, with no check since the project opened, the shapes
-/// excluded (features with the same shape share one, and which features have them isn't known
-/// until a check). Worked out once per check result and exclusions table, for what is drawn every
+/// them: those its latest check flagged, or, until the whole layer is checked since the project
+/// opened, the shapes excluded (features with the same shape share one, and which features have
+/// them isn't known until a check reads them all). Worked out once per check result and exclusions table, for what is drawn every
 /// frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExcludedFeatures {
@@ -216,8 +222,8 @@ pub fn excluded_features(checks: &GeometryChecks, layer: &Layer, opened: u64) ->
         return ExcludedFeatures::Features(0);
     }
     match checks.of(layer, opened) {
-        Some(held) => ExcludedFeatures::Features(held.left(&layer.exclusions, kind).1),
-        None => ExcludedFeatures::Shapes(layer.exclusions.feature_count(kind)),
+        Some(held) if held.findings.covered.is_none() => ExcludedFeatures::Features(held.left(&layer.exclusions, kind).1),
+        _ => ExcludedFeatures::Shapes(layer.exclusions.feature_count(kind)),
     }
 }
 

@@ -188,14 +188,16 @@ pub struct ExclusionGroup<'a> {
     pub kind: Kind,
     pub scope: Scope,
     pub reason: &'a str,
-    /// The features it excludes that the layer's latest check flagged, or, when the layer wasn't
-    /// checked since the project opened (`flagged` is `None`), the shapes it excludes: features
-    /// with the same shape share one, and which features have them isn't known until a check.
-    /// 1 for the whole layer.
+    /// The features it excludes that the layer's latest check flagged, or, until the whole layer
+    /// is checked since the project opened (`flagged` is `None`), the shapes it excludes: features
+    /// with the same shape share one, and which features have them isn't known until a check reads
+    /// them all. 1 for the whole layer.
     pub count: usize,
     /// How many features the layer's latest check flagged that it covers; `None` when the layer
-    /// wasn't checked since the project opened.
+    /// wasn't checked since the project opened or, for features, not all of it was.
     pub flagged: Option<usize>,
+    /// Checks since the project opened read only some of the layer's features.
+    pub partly_checked: bool,
     map_name_taken: bool,
 }
 
@@ -242,10 +244,12 @@ pub fn groups<'a>(s: &'a Session) -> Vec<ExclusionGroup<'a>> {
             let row = checked.get(&layer.instance_id());
             let by_reason = row.map(geometry::GeometryAttention::excluded_by_feature_reason);
             let was_checked = row.is_some() || geometry::was_checked(&s.geometry_checks, layer, s.opened);
+            let partly_checked = was_checked && !geometry::whole_checked(&s.geometry_checks, layer, s.opened);
             for group in layer.exclusions.groups() {
                 let flagged = match (&by_reason, group.scope) {
                     // The whole layer covers every flagged feature not excluded by itself too.
                     (Some(_), Scope::Layer) => row.map(|row| row.excluded()),
+                    (_, Scope::Feature) if partly_checked => None,
                     (Some(by), Scope::Feature) => Some(by.get(group.reason).copied().unwrap_or(0)),
                     (None, _) => was_checked.then_some(0),
                 };
@@ -260,6 +264,7 @@ pub fn groups<'a>(s: &'a Session) -> Vec<ExclusionGroup<'a>> {
                         Scope::Layer => group.count,
                     },
                     flagged,
+                    partly_checked,
                     map_name_taken: name_taken(&s.project, i, map),
                 });
             }
@@ -627,6 +632,32 @@ mod tests {
         let all = fingerprints(&mut s, false);
         exclude(&mut s, &all, "surveyed");
         assert_eq!(s.run("attention.exclusions", &Value::Null).unwrap()[0]["count"], 3);
+    }
+
+    /// A check of only some features doesn't say which others have an excluded shape: exclusions
+    /// are counted as shapes, those outside the check with them, until the whole layer is checked.
+    #[test]
+    fn a_check_of_a_selection_leaves_exclusions_counted_as_shapes() {
+        let mut s = checked(3);
+        let all = fingerprints(&mut s, false);
+        exclude(&mut s, &all, "surveyed");
+        let text = serde_json::to_string(&s.project).unwrap();
+        let mut s = Session::new(Project::default());
+        s.run("project.openText", &json!({"text": text})).unwrap();
+        let counted = |s: &mut Session| {
+            let group = s.run("attention.exclusions", &Value::Null).unwrap()[0].clone();
+            let layer = s.map().layer_by_name("Parcels").unwrap();
+            let heading = crate::attention::geometry::excluded_features(&s.geometry_checks, layer, s.opened);
+            (group["count"].clone(), group["flagged"].clone(), heading)
+        };
+        s.run("select.rows", &json!({"layer": "Parcels", "rows": [0]})).unwrap();
+        check(&mut s);
+        assert_eq!(counted(&mut s), (json!(3), Value::Null, crate::attention::geometry::ExcludedFeatures::Shapes(3)));
+        assert!(super::groups(&s)[0].partly_checked);
+        s.run("select.clear", &json!({"layer": "Parcels"})).unwrap();
+        check(&mut s);
+        assert_eq!(counted(&mut s), (json!(3), json!(3), crate::attention::geometry::ExcludedFeatures::Features(3)));
+        assert!(!super::groups(&s)[0].partly_checked);
     }
 
     /// What a newer RustGIS saved is kept as it was, never applied, and said once on opening.
