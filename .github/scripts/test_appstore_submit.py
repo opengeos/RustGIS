@@ -1,3 +1,21 @@
+# Adapted from opengeos/GeoLibre's .github/scripts/test_appstore_submit.py, under its MIT licence:
+#
+# Copyright (c) 2026 Qiusheng Wu
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+# and associated documentation files (the "Software"), to deal in the Software without
+# restriction, including without limitation the rights to use, copy, modify, merge, publish,
+# distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+# Software is furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all copies or
+# substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+# BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+# DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 """Tests for appstore_submit.py: ES256 JWT signing and App Store Connect API workflow."""
 
 import base64
@@ -561,12 +579,66 @@ class SubmitFlowTest(unittest.TestCase):
                 }
             raise AssertionError(f"unexpected call: {method} {url}")
 
-        with self.assertRaisesRegex(RuntimeError, "already holds another App Store version"):
+        with self.assertRaisesRegex(RuntimeError, "already holds another item"):
             appstore_submit.submit_version_for_review(
                 "6796039674", "IOS", "V_MINE", lambda: "JWT", request
             )
         # Neither linked this version nor submitted the unrelated one.
         self.assertFalse(any(method in ("POST", "PATCH") for method, _ in calls))
+
+    def test_refuses_existing_review_submission_holding_an_item_that_isnt_a_version(self):
+        calls = []
+
+        def request(method, url, headers, body):
+            calls.append((method, url.replace(appstore_submit.API, "")))
+            if "/reviewSubmissions?" in url:
+                return {"data": [{"id": "SUB_EVENT"}]}
+            if "/reviewSubmissions/SUB_EVENT/items" in url:
+                return {
+                    "data": [
+                        {"id": "ITEM_EVENT", "relationships": {"appEvent": {"data": {"id": "E1"}}}}
+                    ]
+                }
+            raise AssertionError(f"unexpected call: {method} {url}")
+
+        with self.assertRaisesRegex(RuntimeError, "ITEM_EVENT"):
+            appstore_submit.submit_version_for_review(
+                "6796039674", "IOS", "V_MINE", lambda: "JWT", request
+            )
+        self.assertFalse(any(method in ("POST", "PATCH") for method, _ in calls))
+
+    def test_api_list_follows_next_pages(self):
+        pages = {
+            "/apps/1/appStoreVersions?limit=200": {
+                "data": [{"id": "A"}],
+                "links": {"next": f"{appstore_submit.API}/apps/1/appStoreVersions?cursor=2"},
+            },
+            "/apps/1/appStoreVersions?cursor=2": {"data": [{"id": "B"}]},
+        }
+
+        def request(method, url, headers, body):
+            return pages[url.replace(appstore_submit.API, "")]
+
+        items = appstore_submit._api_list("/apps/1/appStoreVersions?limit=200", lambda: "JWT", request)
+        self.assertEqual([item["id"] for item in items], ["A", "B"])
+
+    def test_api_list_refuses_a_next_page_elsewhere(self):
+        def request(method, url, headers, body):
+            return {"data": [], "links": {"next": "https://example.invalid/page2"}}
+
+        with self.assertRaisesRegex(RuntimeError, "isn't under"):
+            appstore_submit._api_list("/apps/1/appStoreVersions", lambda: "JWT", request)
+
+    def test_cut_whats_new_is_said(self):
+        def request(method, url, headers, body):
+            if "appStoreVersionLocalizations" in url:
+                return {"data": []}
+            raise AssertionError(f"unexpected call: {method} {url}")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            appstore_submit.update_whats_new("V1", "word " * 2000, lambda: "JWT", request)
+        self.assertIn("What's New cut to", err.getvalue())
 
     def staged_request(self, release_type: str, staged_build: str | None):
         """Fakes App Store Connect with 3.13.0 staged for review, holding `staged_build`."""

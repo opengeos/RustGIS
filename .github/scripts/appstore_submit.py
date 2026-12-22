@@ -1,4 +1,22 @@
 #!/usr/bin/env python3
+# Adapted from opengeos/GeoLibre's .github/scripts/appstore_submit.py, under its MIT licence:
+#
+# Copyright (c) 2026 Qiusheng Wu
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy of this software
+# and associated documentation files (the "Software"), to deal in the Software without
+# restriction, including without limitation the rights to use, copy, modify, merge, publish,
+# distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the
+# Software is furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all copies or
+# substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING
+# BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+# NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM,
+# DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 """Attaches an uploaded App Store build to a version and submits it for review.
 
 Used by `.github/workflows/ios-submit.yml`, which `.github/workflows/mobile.yml` runs right after
@@ -306,6 +324,26 @@ def _api_call(
     return request(method, f"{API}{path}", headers, body)
 
 
+# A list longer than this many pages is refused rather than read without end.
+MAX_PAGES = 50
+
+
+def _api_list(path: str, token_provider: Callable[[], str], request: Request) -> list:
+    """GETs every page of a list, following `links.next`, and returns all their `data`."""
+    items: list = []
+    page = path
+    for _ in range(MAX_PAGES):
+        answer = _api_call("GET", page, token_provider, request)
+        items.extend(answer.get("data", []))
+        following = (answer.get("links") or {}).get("next")
+        if not following:
+            return items
+        if not following.startswith(API):
+            raise RuntimeError(f"App Store Connect's next page isn't under {API}: {following}")
+        page = following[len(API) :]
+    raise RuntimeError(f"{path}: more than {MAX_PAGES} pages")
+
+
 def wait_for_build(
     app_id: str,
     platform: str,
@@ -384,13 +422,12 @@ def ensure_app_store_version(
     `"ready_for_review"` (already staged in a review submission; resume submission), or
     `"already_submitted"` (in which case `version_id` is None and submission is skipped).
     """
-    query = urllib.parse.urlencode({"filter[platform]": platform, "limit": "50"})
-    versions = _api_call(
-        "GET",
+    query = urllib.parse.urlencode({"filter[platform]": platform, "limit": "200"})
+    versions = _api_list(
         f"/apps/{urllib.parse.quote(app_id)}/appStoreVersions?{query}",
         token_provider,
         request,
-    ).get("data", [])
+    )
 
     # Inspect an existing record for the requested marketing version first so retries
     # never try to POST a duplicate version (or overwrite an unrelated draft).
@@ -504,6 +541,12 @@ def update_whats_new(
     text = format_whats_new(whats_new)
     if not text:
         return []
+    if len(text) < len(whats_new.strip()):
+        print(
+            f"appstore_submit: What's New cut to {len(text)} of {len(whats_new.strip())} "
+            f"characters (App Store Connect takes at most {WHATS_NEW_LIMIT})",
+            file=sys.stderr,
+        )
     locs = _api_call(
         "GET",
         f"/appStoreVersions/{urllib.parse.quote(version_id)}/appStoreVersionLocalizations?limit=50",
@@ -555,15 +598,14 @@ def submit_version_for_review(
         {
             "filter[platform]": platform,
             "filter[state]": "READY_FOR_REVIEW,UNRESOLVED_ISSUES",
-            "limit": "10",
+            "limit": "200",
         }
     )
-    existing = _api_call(
-        "GET",
+    existing = _api_list(
         f"/apps/{urllib.parse.quote(app_id)}/reviewSubmissions?{query}",
         token_provider,
         request,
-    ).get("data", [])
+    )
 
     already_linked = False
     if existing:
@@ -571,21 +613,21 @@ def submit_version_for_review(
         # so a retry never adds it to a second submission.
         linked_ids: dict[str, list[str]] = {}
         for submission in existing:
-            items = _api_call(
-                "GET",
+            items = _api_list(
                 f"/reviewSubmissions/{urllib.parse.quote(submission['id'])}"
-                "/items?limit=50&include=appStoreVersion",
+                "/items?limit=200&include=appStoreVersion",
                 token_provider,
                 request,
-            ).get("data", [])
+            )
+            # An item that isn't an App Store version (an in-app event, a custom product
+            # page, ...) is kept under a name of its own, so it counts as another item below
+            # and is never submitted along with this version.
             linked_ids[submission["id"]] = [
-                linked
-                for item in items
-                if (
-                    linked := (
-                        item.get("relationships", {}).get("appStoreVersion", {}).get("data") or {}
-                    ).get("id")
+                (item.get("relationships", {}).get("appStoreVersion", {}).get("data") or {}).get(
+                    "id"
                 )
+                or f"item {item.get('id', '?')} (not an App Store version)"
+                for item in items
             ]
         submission_id = next(
             (sid for sid, ids in linked_ids.items() if version_id in ids), existing[0]["id"]
@@ -593,10 +635,10 @@ def submit_version_for_review(
         already_linked = version_id in linked_ids[submission_id]
         others = [linked for linked in linked_ids[submission_id] if linked != version_id]
         if others:
-            # Submitting would also send a version this run did not prepare.
+            # Submitting would also send an item this run did not prepare.
             raise RuntimeError(
                 f"{platform} review submission {submission_id} already holds another "
-                f"App Store version ({others[0]}); resolve it in App Store Connect first"
+                f"item ({others[0]}); resolve it in App Store Connect first"
             )
     else:
         created = _api_call(
