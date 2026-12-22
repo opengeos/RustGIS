@@ -607,6 +607,53 @@ class SubmitFlowTest(unittest.TestCase):
             )
         self.assertFalse(any(method in ("POST", "PATCH") for method, _ in calls))
 
+    def test_prefers_an_empty_open_submission_over_one_holding_another_item(self):
+        calls = []
+
+        def request(method, url, headers, body):
+            calls.append((method, url.replace(appstore_submit.API, "")))
+            if "/reviewSubmissions?" in url and method == "GET":
+                return {"data": [{"id": "SUB_BUSY"}, {"id": "SUB_EMPTY"}]}
+            if "/reviewSubmissions/SUB_BUSY/items" in url:
+                return {"data": [{"id": "ITEM_EVENT", "relationships": {}}]}
+            if "/reviewSubmissions/SUB_EMPTY/items" in url:
+                return {"data": []}
+            if method == "POST" and url.endswith("/reviewSubmissionItems"):
+                self.assertEqual(
+                    json.loads(body)["data"]["relationships"]["reviewSubmission"]["data"]["id"],
+                    "SUB_EMPTY",
+                )
+                return {"data": {"id": "ITEM_NEW"}}
+            if method == "PATCH" and "/reviewSubmissions/SUB_EMPTY" in url:
+                return {"data": {"id": "SUB_EMPTY"}}
+            raise AssertionError(f"unexpected call: {method} {url}")
+
+        self.assertEqual(
+            appstore_submit.submit_version_for_review(
+                "6796039674", "IOS", "V_MINE", lambda: "JWT", request
+            ),
+            "SUB_EMPTY",
+        )
+        self.assertFalse(any("SUB_BUSY" in url and m != "GET" for m, url in calls))
+
+    def test_notes_file_that_isnt_utf8_is_a_clean_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            notes = Path(directory) / "notes.txt"
+            notes.write_bytes(b"\xff\xfe bad")
+            env = {
+                "APP_STORE_CONNECT_API_KEY_ID": "K",
+                "APP_STORE_CONNECT_API_ISSUER_ID": "I",
+                "APP_STORE_CONNECT_API_KEY": "P",
+            }
+            err = io.StringIO()
+            with mock.patch.dict("os.environ", env), contextlib.redirect_stderr(err):
+                code = appstore_submit.main(
+                    ["--app-id", "1", "--platform", "IOS", "--version", "1.0.0",
+                     "--build-number", "1", "--notes-file", str(notes)]
+                )
+            self.assertEqual(code, 1)
+            self.assertIn("appstore_submit:", err.getvalue())
+
     def test_api_list_follows_next_pages(self):
         pages = {
             "/apps/1/appStoreVersions?limit=200": {

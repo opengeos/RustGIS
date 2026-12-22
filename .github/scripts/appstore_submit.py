@@ -629,8 +629,10 @@ def submit_version_for_review(
                 or f"item {item.get('id', '?')} (not an App Store version)"
                 for item in items
             ]
+        # Else an empty one, so an unrelated item in the first doesn't stop the run.
         submission_id = next(
-            (sid for sid, ids in linked_ids.items() if version_id in ids), existing[0]["id"]
+            (sid for sid, ids in linked_ids.items() if version_id in ids),
+            next((sid for sid, ids in linked_ids.items() if not ids), existing[0]["id"]),
         )
         already_linked = version_id in linked_ids[submission_id]
         others = [linked for linked in linked_ids[submission_id] if linked != version_id]
@@ -815,7 +817,12 @@ def main(argv: list[str]) -> int:
         )
         return 1
 
-    notes = resolve_notes(args.whats_new, args.notes_file)
+    try:
+        notes = resolve_notes(args.whats_new, args.notes_file)
+    except (OSError, ValueError) as error:
+        # ValueError: a notes file that isn't UTF-8.
+        print(f"appstore_submit: {error}", file=sys.stderr)
+        return 1
     provider = TokenProvider(key_id, issuer_id, private_key)
     try:
         result = release_to_app_store(
@@ -830,7 +837,8 @@ def main(argv: list[str]) -> int:
             poll_interval=args.poll_interval,
             timeout=args.timeout,
         )
-    except (RuntimeError, OSError, KeyError, TypeError, AttributeError) as error:
+    except (RuntimeError, OSError, KeyError, TypeError, AttributeError, ValueError) as error:
+        # ValueError: an answer that isn't UTF-8 or JSON.
         # KeyError/TypeError/AttributeError: an App Store Connect answer of an unexpected shape.
         print(f"appstore_submit: {error}", file=sys.stderr)
         return 1
@@ -848,6 +856,11 @@ def main(argv: list[str]) -> int:
             f"appstore_submit: submitted {args.platform} {args.version} "
             f"(build {args.build_number}, releaseType={args.release_type}, "
             f"submission={result['submission_id']})"
+        )
+    elif result["action"] == "ready_for_review":
+        print(
+            f"appstore_submit: {args.platform} {args.version} is already staged for review "
+            f"with build {args.build_number} (not submitted)"
         )
     else:
         print(
