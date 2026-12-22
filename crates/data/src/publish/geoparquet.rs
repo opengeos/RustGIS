@@ -39,7 +39,11 @@ use std::path::Path;
 ///
 /// It holds the file's read (as large as the layer) until it is compared, then the file written
 /// (its size) and that file read back (as large as the layer), which becomes the layer's rows: at
-/// most two of the layer's size beside the layer. The new file is placed beside the old one,
+/// most two of the layer's size beside the layer, for a file of several row groups. Each read
+/// decodes a whole row group at once, so a file written as one large group peaks at about four
+/// times the layer: before reading, the largest group's size, twice, is planned against what
+/// [`crate::memory::planned`] leaves, and past it the publish is refused, pointing to Export
+/// Features or a file of smaller row groups ([`fits_in_memory`]). The new file is placed beside the old one,
 /// checked against the bytes meant, and renamed over it while the source lock is held. Looks at
 /// Cancel throughout.
 pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
@@ -53,6 +57,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let src = ParquetSource::open_path(path, &name)?;
     let form = src.form().map_err(|why| refused(path, why))?;
+    fits_in_memory(path, form.group_bytes, memory_budget())?;
     let (mut as_read, report) = crate::source::split::materialize(&src)?;
     // What the read said (Z values dropped, dates rounded, a coordinate system assumed) can't be
     // written back as the file had it.
@@ -135,7 +140,8 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     let staged = crate::io::stage_shapefile(&targets)?;
     let placed = (|| -> Result<()> {
         let (temporary, _) = staged.first().ok_or_else(|| refused(path, "no file was staged"))?;
-        if !same_bytes(temporary, targets.first().map(|(_, b)| b.as_slice()).unwrap_or_default())? {
+        let (_, meant) = targets.first().ok_or_else(|| refused(path, "no file was written to stage"))?;
+        if !same_bytes(temporary, meant)? {
             return Err(refused(path, "the staged file didn't read back as written"));
         }
         unchanged()?;
@@ -161,6 +167,38 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
         ));
     }
     Ok(Published { files, read, rows, native, features: ds.features.len(), notes })
+}
+
+/// The reads of the file a publish holds at once, each decoding a whole row group: the file's
+/// read, kept until it is compared, and the file written read back.
+const READS: u64 = 2;
+
+/// The least memory [`memory_budget`] plans for, however much RustGIS holds already.
+const BUDGET_FLOOR: usize = 512 << 20;
+
+/// The memory a publish's reads may take now: what [`crate::memory::planned`] leaves, from
+/// [`BUDGET_FLOOR`] up.
+fn memory_budget() -> u64 {
+    u64::try_from(crate::memory::planned(BUDGET_FLOOR, usize::MAX, 1)).unwrap_or(u64::MAX)
+}
+
+/// Refuses the publish of the file at `path` when its largest row group, `group_bytes`
+/// uncompressed, decoded by each of the [`READS`] it holds, is more than `budget`.
+fn fits_in_memory(path: &Path, group_bytes: u64, budget: u64) -> Result<()> {
+    let need = group_bytes.saturating_mul(READS);
+    if need <= budget {
+        return Ok(());
+    }
+    let mib = |b: u64| b.div_ceil(1 << 20);
+    Err(refused(
+        path,
+        format!(
+            "publishing it would decode its largest row group ({} MiB) {READS} times at once, {} MiB, more than the {} MiB RustGIS can take for it now; write the layer to a new file with Export Features, or write the file again in smaller row groups and add it again",
+            mib(group_bytes),
+            mib(need),
+            mib(budget)
+        ),
+    ))
 }
 
 /// Whether the file at `path` holds `bytes`, read a piece at a time (not a second copy of the
@@ -606,6 +644,35 @@ mod tests {
             .find(|&i| md.file_metadata().schema_descr().column(i).name() == "name")
             .unwrap();
         assert!(md.row_group(0).column(name).bloom_filter_offset().is_some());
+        // The filter is built from the rows written: each name hits it, and one not in the file
+        // misses it (its hash is fixed, so this doesn't flake).
+        use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
+        let props = parquet::file::properties::ReaderProperties::builder().set_read_bloom_filter(true).build();
+        let options = ReadOptionsBuilder::new().with_reader_properties(props).build();
+        let reader = SerializedFileReader::new_with_options(std::fs::File::open(&path).unwrap(), options).unwrap();
+        let group = reader.get_row_group(0).unwrap();
+        let filter = group.get_column_bloom_filter(name).unwrap();
+        for written in ["a", "b", "c"] {
+            assert!(filter.check(written), "{written}");
+        }
+        assert!(!filter.check("not in the file"));
+    }
+
+    /// A file whose largest row group, decoded by both reads a publish holds, is more than the
+    /// memory planned for it is refused before anything is read, pointing to Export Features and
+    /// smaller row groups; within it, the publish goes on.
+    #[test]
+    fn a_publish_past_its_memory_plan_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), None);
+        let src = ParquetSource::open_path(&path, "f.parquet").unwrap();
+        let group = src.form().unwrap().group_bytes;
+        assert!(group > 0);
+        assert!(fits_in_memory(&path, group, group * READS).is_ok());
+        let e = fits_in_memory(&path, group, group * READS - 1).unwrap_err().to_string();
+        assert!(e.contains("would decode its largest row group"), "{e}");
+        assert!(e.contains("Export Features") && e.contains("smaller row groups"), "{e}");
+        assert!(fits_in_memory(&path, u64::MAX, u64::MAX - 1).is_err());
     }
 
     /// A layer whose fields aren't the file's columns is refused.

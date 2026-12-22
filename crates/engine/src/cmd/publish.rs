@@ -25,11 +25,11 @@ pub fn commands() -> Vec<C> {
 fn record(l: &rustgis_map::Layer) -> Result<(&rustgis_data::sync::Synced, &str), String> {
     let (Some(synced), Some(path)) = (&l.synced, &l.dataset.source) else {
         let source = l.dataset.source.as_deref();
-        // A GeoParquet read otherwise than as the file is keeps no record on purpose, and adding
-        // it again the same way gives none either.
+        // A GeoParquet with no record: copied otherwise than as the file is, uploaded, read by web
+        // address, or a record that failed. Which one isn't kept, so the reason isn't guessed.
         if source.is_some_and(super::layer::is_parquet_name) && !l.is_streamed() {
             return Err(format!(
-                "{} kept no record of its GeoParquet to publish to: one copied with chosen columns, from a geometry column other than its main one, in a coordinate system given to Add Data, or split by geometry type can't be written back as it was. Export Features writes its edits to a new file; a layer added before RustGIS kept a record can be added again, as the file is, to compare it",
+                "{} keeps no record of the file it was read from, so it can't be published back; Export Features writes it to a file",
                 l.name
             ));
         }
@@ -121,7 +121,7 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             let lower = path.to_ascii_lowercase();
             let publish = if lower.ends_with(".shp") {
                 rustgis_data::publish::shapefile
-            } else if lower.ends_with(".parquet") || lower.ends_with(".geoparquet") {
+            } else if super::layer::is_parquet_name(&path) {
                 rustgis_data::publish::geoparquet
             } else {
                 rustgis_data::publish::geojson

@@ -46552,6 +46552,10 @@ fn an_upload_with_a_path_keeps_its_own_rows() {
     assert!(layer.synced.is_none());
     let name = layer.dataset.fields.iter().position(|f| f.name == "name").unwrap();
     assert_eq!(layer.dataset.value(0, name), rustgis_data::ValueRef::Text("Uploaded"));
+    // Its state says it has no record, without a reason that is only true of a file's copy.
+    let e = s.run("source.syncState", &json!({"layer": id})).unwrap_err().to_string();
+    assert!(e.contains("keeps no record of the file it was read from, so it can't be published back"), "{e}");
+    assert!(!e.contains("chosen columns"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -59,6 +59,9 @@ pub(crate) struct Form {
     /// How many columns its row groups say their rows are sorted by (the most of any group): a
     /// claim the layer's order may no longer keep, so it isn't written again.
     pub(crate) sorted_by: usize,
+    /// The most bytes any of its row groups holds uncompressed: about what reading that group
+    /// decodes at once, which a publish plans its memory by.
+    pub(crate) group_bytes: u64,
     /// The fields it reads, which the layer written must have.
     pub(crate) fields: Vec<Field>,
 }
@@ -127,6 +130,7 @@ impl ParquetSource {
         let bloom =
             (0..schema.num_columns()).map(|i| md.row_groups().iter().any(|g| g.column(i).bloom_filter_offset().is_some())).collect();
         let sorted_by = md.row_groups().iter().filter_map(|g| g.sorting_columns().map(Vec::len)).max().unwrap_or(0);
+        let group_bytes = md.row_groups().iter().map(|g| u64::try_from(g.total_byte_size()).unwrap_or(0)).max().unwrap_or(0);
         Ok(Form {
             schema: schema.root_schema_ptr(),
             leaves,
@@ -138,6 +142,7 @@ impl ParquetSource {
             counterclockwise: self.orientation().as_deref() == Some("counterclockwise"),
             bloom,
             sorted_by,
+            group_bytes,
             fields: self.info.fields.clone(),
         })
     }
