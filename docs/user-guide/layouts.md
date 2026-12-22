@@ -697,6 +697,13 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     symbol as the map. It follows the frame's definition query and display filters; with
     **All classes**, it lists the symbol even when unused. It is off by default, including in
     older saved layouts. It changes only the legend; other renderer kinds keep their entries.
+  - **Heat maps**: a point layer drawn as a [heat map](cartography.md#layer-effects) is listed
+    under its name with a colour bar of its ramp, the high end at the top, in place of its symbol,
+    classes, sizes and diagram categories, which the map doesn't draw. The bar is labelled High and
+    Low, or with the fixed maximum and 0. The name stays with **Layer names** off. `labels` renames
+    the layer and `exclude` leaves it out; it has no classes for `classLabels` or `hiddenClasses`,
+    and takes no patch (`null` or `{}` still takes away one kept from before). `patchWidth` sizes the
+    bar's width; `patchHeight` doesn't change it.
   - **Rasters drawn by classes** (Colormap, Unique Values, Classify) are listed under their name
     with the rows the Layers pane shows for them: a swatch of each class's colour and its label,
     the class name in the file when it has one, else the value or the range. The legend lists the
@@ -824,7 +831,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     **Fit** don't change. Turned off, the colour and width are kept. PDF and SVG keep it as vector.
   - **Layer names** (`"showLayerNames"`, on by default): off, the name over each layer's classes,
     and over a web layer's legend picture, is left off. A layer drawn in one symbol keeps its name
-    beside its swatch, since that is what labels it; classes that carry no label of their own
+    beside its swatch, since that is what labels it, and a heat map keeps its name over its colour
+    bar; classes that carry no label of their own
     (some raster classes) are then drawn as bare swatches.
     With the names off, a layer's classes start at their column's left edge, in line with those
     layers: each class row takes one indent (about 1.6 mm at the default text size) less room across, so
@@ -1555,20 +1563,28 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Stack by** are hidden while it is one, and kept for its bars. From a command:
   `layout.addElement={"kind":"chart","layer":"solos","field":"km2","group":"grupo","form":"treemap","classes":true,"values":true,"percent":true}`,
   and `layout.update={"element":6,"form":"bars"}` for bars again.
-- **Range**: a chart drawn with `"form": "range"` (#5314) draws a row per bar, running across: a
+- **Range**: a chart drawn with `"form": "range"` (#5314) draws a row per bar, running across, or
+  with **Orientation** vertical a column per bar, standing up: a
   line from its value to a second one, its `field2`'s, with a circle at the first end and a
   diamond at the second, so the ends can be told apart without their colours (`endColors`, green
-  and orange by default; the line takes `barColor`, light grey by default). Grouped, each field
+  and orange by default; the line takes `barColor`, light grey by default). A key under the title
+  gives each end's mark and its field's name, or the names in `endNames` (`["March", "September"]`;
+  `""` keeps a field's name), one too wide for the chart cut short with "…", which a warning says.
+  Grouped, each field
   takes the same statistic (a sum, mean, minimum or maximum; counting is refused, as it is the same
   for both). The scale starts at the smallest value rounded down, not at zero, as a row's position
-  carries its value, and ends at the largest, or at `max` when that is above the smallest. With
-  **Values**, each row's smaller value is written left of its end and its larger right of its end.
+  carries its value, and ends at the largest. `min` and `max`, any two numbers, set its ends by
+  hand, so two ranges given the same two share a scale; a row past either is drawn to that end,
+  which a warning counts. One given alone is used only where it leaves values on the scale (a
+  minimum below the largest, a maximum above the smallest), and a warning says when it isn't. With
+  **Values**, each row's smaller value is written left of its end and its larger right of its end
+  (in a column, under and over).
   A row with only one of its two values is left out, and a warning counts it, as it counts features
   with no number; grouped, a feature with no number in one field is left out of that field's
   statistic only, and said so. A `field2` the layer no longer has draws it as bars, saying so:
   with their stack, a title naming its one field, the bars' colour unless one is given, and the
   Format pane's rows for bars.
-  **Format** shows a range only the rows it reads. A range has no Other row and doesn't read `other`, `orientation`, `mirror`,
+  **Format** shows a range only the rows it reads. A range has no Other row and doesn't read `other`, `mirror`,
   `stack`, `classes` or `barOutline`, kept for its bars, which a notice names; taking its `field2`
   away draws it as bars again, saying so. **Form** offers Range only on a chart with a second
   field, which only commands give for now:
