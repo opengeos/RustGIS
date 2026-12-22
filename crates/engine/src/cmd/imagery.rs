@@ -48,7 +48,13 @@ fn first() -> String {
 
 pub fn commands() -> Vec<C> {
     vec![
-        C::new("raster.georeference", "Georeference", "Imagery › Alignment", georeference).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory()
+        C::new("raster.georeference", "Georeference", "Imagery › Alignment", georeference).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE).param_effects(|p| {
+            if p.get("keepSource") == Some(&Value::Bool(true)) {
+                crate::policy::Effects::NONE.with(crate::policy::Effect::Files)
+            } else {
+                crate::policy::Effects::NONE
+            }
+        }).null_path_in_memory()
             .read_ahead("Georeference", true, |s, p, _| georeference_ahead(s, p).map(Into::into))
             .params(
             r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path and keepSource with transform only}"#,
@@ -322,13 +328,7 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, points: bool) -> Resul
 fn georeference(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
     let r = raster(s, p)?;
-    // Its pixels are an earlier fit's, and the points are in the file's: only keepSource fits it again, from the file.
-    let fitted = s.map().layer_by_name(&layer).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.georef.is_some());
-    if fitted && p.get("keepSource") != Some(&Value::Bool(true)) {
-        return Err(format!(
-            "{layer} is fitted to its control points: Apply Control Points (keepSource with a transform) fits it again from its file"
-        ));
-    }
+    refuse_fitted(s, p, &layer)?;
     if p.get("transform").is_some_and(|v| !v.is_null()) {
         // A transform fits control points: an extent given beside it would be passed over.
         if p.get("extent").is_some_and(|e| !e.is_null()) {
@@ -698,8 +698,13 @@ fn fit_of(p: &Value) -> Value {
 /// read: on the reader's thread, with Cancel looked at as the warp goes. Registered with the map crate.
 pub(crate) fn apply_georef(r: Raster, fit: &Value) -> Result<Raster, String> {
     let (plan, ..) = warp_plan_of(fit, &Arc::new(r))?;
+    let lost = plan.source.lost.clone();
     match plan.run(false)?.out {
-        WarpOut::Raster(out) => Ok(*out),
+        WarpOut::Raster(out) => {
+            let mut out = *out;
+            out.lost = lost;
+            Ok(out)
+        }
         WarpOut::Layer(_) => Err("the warp made a layer, not a raster".into()),
     }
 }
@@ -766,6 +771,10 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
     #[cfg(not(target_arch = "wasm32"))]
     {
         let asked = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
+        // Refused here too, so a read isn't started for a command that will refuse.
+        if let Ok(name) = raster_name(s.map(), p) {
+            refuse_fitted(s, p, name)?;
+        }
         if asked("path") || (asked("extent") && asked("transform")) {
             return Ok(None);
         }
@@ -801,6 +810,17 @@ pub(super) fn georeference_ahead(s: &mut Session, p: &Value) -> Result<Option<su
         let _ = (s, p);
         Ok(None)
     }
+}
+
+/// Its pixels are an earlier fit's and the points are in the file's: only keepSource fits it again, from the file.
+fn refuse_fitted(s: &Session, p: &Value, layer: &str) -> Result<(), String> {
+    let fitted = s.map().layer_by_name(layer).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.georef.is_some());
+    if fitted && p.get("keepSource") != Some(&Value::Bool(true)) {
+        return Err(format!(
+            "{layer} is fitted to its control points: Apply Control Points (keepSource with a transform) fits it again from its file"
+        ));
+    }
+    Ok(())
 }
 
 /// `raster.georeference` with a transform: fits the control points and warps the raster onto a

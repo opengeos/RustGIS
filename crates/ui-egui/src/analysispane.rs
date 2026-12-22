@@ -571,7 +571,8 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
         return Vec::new();
     }
     // Without the scan's pixels only the image points are left out: the map points and residual lines still show.
-    let raster = georef_active_raster(app).and_then(|l| l.raster.as_ref()?.data.as_ref());
+    // A fitted scan holds the warp's pixels, not the file's: its image points can't be placed from them.
+    let raster = georef_active_raster(app).and_then(|l| l.raster.as_ref().filter(|r| r.georef.is_none())?.data.as_ref());
     let image_at = |col: f64, row: f64| {
         let r = raster?;
         let (c, rw) = r.display_position(col, row);
@@ -591,6 +592,10 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
 fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), String> {
     let layer = georef_active_raster(app);
     let raster = layer.and_then(|l| l.raster.as_ref()).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
+    // Its pixels are the warp's, so a click would give a place on them, not in the file.
+    if raster.georef.is_some() {
+        return Err(tl!("This scan is already fitted: type its points in the table, or Undo to pick on the scan").to_string());
+    }
     // A read that failed says why, rather than sounding like a wait.
     let r = raster
         .data
@@ -4805,6 +4810,25 @@ mod tests {
         app.workflow.georef.push((true, ["300.5", "90.5", "1", "2"].map(String::from)));
         let at = georef_marks(&app)[0].image.expect("the point is on the image");
         assert!((at.x + 59.5).abs() < 1e-9, "{at:?}");
+    }
+
+    /// A fitted scan holds the warp's pixels: a click on them is not a place in the file, and its image points are not
+    /// drawn from them, so Pick refuses with a reason and only the map points show.
+    #[test]
+    fn a_fitted_scan_is_not_picked_nor_marked_on_its_warped_pixels() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        assert_eq!(georef_marks(&app).iter().filter(|m| m.image.is_some()).count(), 1);
+        let layer = app.session.map_mut().layer_mut(a).unwrap();
+        layer.raster.as_mut().unwrap().georef = Some(json!({"transform": "affine"}));
+        assert_eq!(georef_marks(&app).iter().filter(|m| m.image.is_some()).count(), 0);
+        assert!(georef_marks(&app)[0].map.is_some(), "the map points stay");
+        app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: vec![rustgis_engine::geom::Coord::new(0.25, 0.75)] });
+        georef_pick(&mut app);
+        assert!(app.workflow.georef_image.is_none(), "no image point is taken from the warped pixels");
+        assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("already fitted")), "{:?}", app.workflow.error);
     }
 
     /// #5324: the map points need no scan, so they stay when the layer is gone and only the image points are left out.

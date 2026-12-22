@@ -1818,6 +1818,11 @@ impl RasterLayer {
     /// of the whole file, with no Cancel look inside it (the caller looks before). A file on this computer
     /// or held bytes: a web address is not read here.
     pub fn read_source(&self) -> Result<Raster, String> {
+        // Its own file is read again under the open guard it kept, as `relinked` does.
+        self.open_guard.with(|| self.read_source_here())
+    }
+
+    fn read_source_here(&self) -> Result<Raster, String> {
         let mut source = self.clone();
         source.georef = None;
         let read = if let Some(bytes) = &source.embedded {
