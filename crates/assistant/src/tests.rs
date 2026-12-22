@@ -285,11 +285,62 @@ fn excluding_from_needs_attention_asks_with_the_reason_at_every_level() {
         assert!(matches!(a.receive(a.generation(), ok(call("c3", "run_command", include)), &mut s), Step::Send(_)));
         assert!(!excluded(&s));
         let one = json!({"command": "attention.exclude", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature",
-            "fingerprints": ["00000000000000000000000000000001"], "reason": "surveyed"}});
+            "fingerprints": ["0000000000000000000000000000000a", " 0000000000000000000000000000000A"], "reason": "surveyed"}});
         assert_eq!(a.receive(a.generation(), ok(call("c4", "run_command", one)), &mut s), Step::Confirm);
         let why = &a.pending_review().expect("a card").why;
         assert!(why.contains("with 1 shape out"), "{why}");
     }
+}
+
+/// Exclusions a script or a task makes are each on the card with their reason, beside what else
+/// the run needs, and a reason the card would have to mask is refused.
+#[test]
+fn every_exclusion_a_script_or_task_makes_is_on_the_card() {
+    let exclude = |layer: &str, reason: &str| json!({"layer": layer, "kind": "geometry-invalid", "scope": "layer", "reason": reason});
+    for full in [false, true] {
+        let mut s = sample();
+        let steps = json!([
+            {"title": "One", "command": "attention.exclude", "params": exclude("Countries", "drawn by hand")},
+            {"title": "Two", "command": "attention.exclude", "params": exclude("Cities", "checked on site")},
+        ]);
+        s.run("task.new", &json!({"name": "Tidy", "steps": steps})).unwrap();
+        let two = format!(
+            "attention.exclude {}\nattention.exclude {}",
+            exclude("Countries", "drawn by hand"),
+            exclude("Cities", "checked on site")
+        );
+        let query = format!("layer.addSql {}\n{two}", json!({"sql": "FROM t", "database": "/data/x.duckdb"}));
+        for (name, args) in [
+            ("run_command", json!({"command": "task.run", "params": {"task": "Tidy"}})),
+            ("run", json!({"script": two})),
+            ("run", json!({"script": query})),
+        ] {
+            let mut a = Agent::new(cfg("openai"), &s);
+            if full {
+                a.set_access(crate::AssistantAccess::Full);
+            }
+            a.ask("tidy up", &s);
+            assert_eq!(a.receive(a.generation(), ok(call("many", name, args.clone())), &mut s), Step::Confirm, "full: {full}, {args}");
+            let review = a.pending_review().expect("a card");
+            for reason in ["drawn by hand", "checked on site"] {
+                assert_eq!(review.why.matches(reason).count(), 1, "full: {full}, {}", review.why);
+                let shown = std::iter::once(&review.explanation).chain(&review.words);
+                assert_eq!(shown.filter(|(_, fields)| fields.iter().any(|(_, v)| v == reason)).count(), 1, "{review:?}");
+            }
+            assert!(!review.secrets_hidden, "{review:?}");
+            answer(&mut a, false, false, &mut s);
+            assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()), "declined: nothing excluded");
+        }
+    }
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.ask("tidy up", &s);
+    let args = json!({"command": "attention.exclude", "params": exclude("Countries", "see https://example.invalid/a?token=RGSYNTH_reason_secret")});
+    assert!(matches!(a.receive(a.generation(), ok(call("masked", "run_command", args)), &mut s), Step::Send(_)));
+    assert!(
+        a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("give the reason without it")))
+    );
+    assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()));
 }
 
 #[test]

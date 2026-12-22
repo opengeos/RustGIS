@@ -61,6 +61,8 @@ pub struct ReviewDetail {
     pub targets: Vec<String>,
     pub places: Vec<String>,
 }
+/// An explanation's template, and the text that goes in it.
+pub type Explanation = (&'static str, Vec<(&'static str, String)>);
 #[derive(Clone, Debug)]
 pub struct Review {
     pub what: String,
@@ -74,7 +76,9 @@ pub struct Review {
     /// Sanitized initial active/selected names, separate from execution identity.
     pub defaults: Option<(Option<String>, Vec<String>)>,
     /// Stable explanation template and sanitized substitutions for translated cards.
-    pub explanation: (&'static str, Vec<(&'static str, String)>),
+    pub explanation: Explanation,
+    /// The same for each further step that saves words as the user's (an Exclude's reason).
+    pub words: Vec<Explanation>,
     /// Script line numbers and command ids needing review, for translated reason prefixes.
     pub lines: Vec<(usize, String)>,
     /// What is shown has secrets taken out (a key, a password, a `CREATE SECRET`'s options), which
@@ -1636,21 +1640,31 @@ impl Plan {
             n.children.iter().fold(n.effects, |e, c| e.union(all_effects(c)))
         }
         let all = all_effects(&self.root);
-        /// Whether a step saves words as the user's, which asks at every level.
-        fn users_word(n: &Node) -> bool {
-            decide::users_word(n.id()) || n.children.iter().any(users_word)
+        /// What each step that saves words as the user's saves, in order: every one is shown, as
+        /// a task's steps are nowhere else on the card.
+        fn users_words(n: &Node, out: &mut Vec<Explanation>, secrets_hidden: &mut bool) {
+            if decide::users_word(n.id()) {
+                *secrets_hidden |= n.masks_reason();
+                out.push(n.explanation(n.effects));
+            }
+            for c in &n.children {
+                users_words(c, out, secrets_hidden);
+            }
         }
+        let mut words = Vec::new();
+        users_words(&self.root, &mut words, &mut secrets_hidden);
+        let only_edits = all.iter().all(|e| matches!(e, Effect::Edits | Effect::History));
         // At full access, an effect alone may not explain why approval is needed.
         let explanation = match full_access {
+            _ if only_edits && !words.is_empty() => words.remove(0),
             true if all.contains(Effect::Replaces) => (decide::reason(Effects::NONE.with(Effect::Replaces)), vec![]),
-            true if users_word(&self.root) => self.root.explanation(all),
             true => ("this operation needs approval at Full access", vec![]),
             false => self.root.explanation(all),
         };
-        let mut why = explanation.0.to_string();
-        for (key, value) in &explanation.1 {
-            why = why.replace(&format!("{{{key}}}"), value);
-        }
+        let filled = |(template, fields): &Explanation| {
+            fields.iter().fold(template.to_string(), |text, (key, value)| text.replace(&format!("{{{key}}}"), value))
+        };
+        let mut why = filled(&explanation);
         // Both reason-only callers and translated cards use the same frozen script locations.
         let lines = self
             .root
@@ -1666,10 +1680,13 @@ impl Plan {
             let locations = lines.iter().map(|(line, id)| format!("line {line} ({id})")).collect::<Vec<_>>();
             why = format!("{}: {why}", locations.join("; "));
         }
-        if bounded_size(&(&what, &why, &steps, &details, &defaults, &explanation, &lines), MAX_REVIEW).is_err() {
+        for word in &words {
+            why = format!("{why}; {}", filled(word));
+        }
+        if bounded_size(&(&what, &why, &steps, &details, &defaults, &explanation, &words, &lines), MAX_REVIEW).is_err() {
             return Err("too long to show in full; run it yourself or ask for a smaller request".into());
         }
-        Ok(Review { what, why, steps, remember, edits, defaults, explanation, details, lines, secrets_hidden })
+        Ok(Review { what, why, steps, remember, edits, defaults, explanation, words, details, lines, secrets_hidden })
     }
 }
 
@@ -1846,8 +1863,14 @@ fn laid_out(text: &str) -> String {
 }
 
 impl Node {
+    /// Whether this or a step of it saves words as the user's that a card can't show whole.
+    pub(super) fn masks_reason(&self) -> bool {
+        let reason = self.params.get("reason").and_then(Value::as_str).filter(|_| decide::users_word(self.id()));
+        reason.is_some_and(|r| rustgis_data::diagnostics::Redacted::new(r).into_string() != r)
+            || self.children.iter().any(Self::masks_reason)
+    }
     /// Preserves the established operation-specific explanation; values are display-only.
-    fn explanation(&self, effects: Effects) -> (&'static str, Vec<(&'static str, String)>) {
+    fn explanation(&self, effects: Effects) -> Explanation {
         let clean = |v: &str| rustgis_data::diagnostics::Redacted::new(v).into_string();
         match self.id() {
             "layer.addSql" | "sql.query" => match self.params.get("database").and_then(Value::as_str).filter(|d| !d.trim().is_empty()) {
@@ -1873,9 +1896,11 @@ impl Node {
                         vec![("reason", clean(reason))],
                     ),
                     (_, Some(reason)) => {
-                        // Each fingerprint is a shape: features with the same shape share one.
+                        // Each fingerprint is a shape: features with the same shape share one. Read as
+                        // the command reads them, so one written two ways counts once.
                         let shapes = self.params.get("fingerprints").and_then(Value::as_array).map_or(0, |f| {
-                            let mut f: Vec<&str> = f.iter().filter_map(Value::as_str).collect();
+                            let mut f: Vec<rustgis_data::subject::Fingerprint> =
+                                f.iter().filter_map(|f| f.as_str()?.parse().ok()).collect();
                             f.sort_unstable();
                             f.dedup();
                             f.len()
@@ -1898,7 +1923,8 @@ impl Node {
                 Op::Plugin(..) => ("it runs a plugin's command", vec![]),
                 Op::Tool(pin) if pin.plugin.is_some() => ("it runs a plugin's tool ({tool})", vec![("tool", clean(pin.spec().id))]),
                 _ => {
-                    for child in &self.children {
+                    // What saves words as the user's is shown apart, each one.
+                    for child in self.children.iter().filter(|c| !decide::users_word(c.id())) {
                         let reason = child.explanation(child.effects);
                         if reason.0 != decide::reason(child.effects) {
                             return reason;
