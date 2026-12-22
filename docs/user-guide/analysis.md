@@ -54,8 +54,10 @@ a table's selection or definition query yet.
 Click a column header to sort by it (a second click reverses the order, a third unsorts), click a row to select it (++ctrl++ or
 ++shift++ toggles it without clearing the other rows), and double-click a cell to change its value. **Selected only**
 keeps to the selected rows and **Filter rows…** keeps rows where any value contains the text typed,
-ignoring letter case. The toolbar opens Select By Attributes and zooms to, switches, clears or
-deletes the selection, adds or calculates a field, and calculates geometry attributes.
+ignoring letter case. While **Selected only** is on or **Filter rows…** has text, the toolbar says
+how many rows are shown (**3 of 24 rows shown**); if none are left, **No rows to show** appears under
+the column names. The toolbar opens Select By Attributes and zooms to, switches, clears or deletes
+the selection, adds or calculates a field, and calculates geometry attributes.
 The first column, **Feature ID**, shows each feature's identifier, not its current row position
 after sorting or filtering. It is not a dataset field: do not use it as a geoprocessing field name.
 
@@ -170,6 +172,15 @@ The dialog offers **M/D/YYYY h:MM:SS AM/PM** for text such as `6/23/2021 5:00:00
 ```json
 {"layer":"Permits","field":"issued","type":"datetime","format":"%-m/%-d/%Y %I:%M:%S %p"}
 ```
+
+To run a conversion from **Analyze › Script**, paste a complete command line such as:
+
+```text
+edit.convertField {"layer":"Permits","field":"issued","type":"date","format":"%-m/%-d/%Y"}
+```
+
+Put `"table"` in place of `"layer"` for a standalone table. The pattern `%-m/%-d/%Y`
+reads month first; use `%-d/%-m/%Y` for day first.
 
 `%y` requires `pivotYear`, the first year of a 100-year window (1 to 9900). For example,
 `"format":"%d/%m/%y","pivotYear":1926` maps `26` to 1926 and `25` to 2025. The dialog's
