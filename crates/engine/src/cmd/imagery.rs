@@ -410,9 +410,11 @@ fn placement_plan(s: &Session, p: &Value, r: &Raster) -> Result<(Placement, Opti
         return Err("give either an extent or control points, not both".into());
     }
     if p.get("keepSource").is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
-        return Err(
+        return Err(if p.get("keepSource") == Some(&Value::Bool(true)) {
             "keepSource goes with a transform, which fits the control points to the scan; without one the layer itself is placed".into()
-        );
+        } else {
+            "keepSource is true or false".into()
+        });
     }
     // Without a transform the raster is placed where it is, its pixels kept: what only a warp
     // uses (a new layer or file for its result, a cell size, a resampling) would be passed over,
