@@ -1391,7 +1391,7 @@ pub struct Editable {
     /// Rows whose geometry had Z or M values, which are dropped ([`crate::zm_note`]).
     pub zm_dropped: u64,
     /// Rows the condition keeps that are left out for their SRID, in a column that doesn't fix it
-    /// ([`PostgisSource::other_srid_note`]); `None` when the condition fails on them.
+    /// ([`PostgisSource::other_srid_note`]); `None` when the server couldn't count them.
     pub other_srid: Option<u64>,
 }
 
@@ -1672,17 +1672,14 @@ impl PostgisSource {
 
     /// What a read to edit says of the rows it left out for their SRID ([`Editable::other_srid`]).
     pub fn other_srid_note(&self, rows: Option<u64>) -> Option<crate::loss::Note> {
-        let what = match rows {
+        let other = format!("in one other than EPSG:{}", self.raw_srid);
+        let text = match rows {
             Some(0) => return None,
-            Some(1) => "1 row in one".to_string(),
-            Some(n) => format!("{n} rows in one"),
-            None => "rows in one (not counted: the condition fails on them)".to_string(),
+            Some(1) => format!("{ANY_SRID}: 1 row {other} is left out"),
+            Some(n) => format!("{ANY_SRID}: {n} rows {other} are left out"),
+            None => format!("{ANY_SRID}: rows {other} are left out, and couldn't be counted"),
         };
-        let left = if rows == Some(1) { "is" } else { "are" };
-        Some(crate::loss::Note::loss(
-            crate::loss::LossCode::DroppedFeature,
-            format!("{ANY_SRID}: {what} other than EPSG:{} {left} left out", self.raw_srid),
-        ))
+        Some(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text))
     }
 
     /// The table's single-column integer primary key, if it has one.
@@ -1734,19 +1731,14 @@ impl PostgisSource {
                 )?
                 .try_get(0)?;
             let rows = t.query_typed(sql.as_str(), &[])?;
-            // Last, as a failure ends the transaction: a condition that compares the geometry with
-            // one in the SRID read fails on the rows in another, and the rows read stand.
+            // Last, as an error ends the transaction, and the rows read stand without this count: a
+            // condition that compares the geometry with one in the SRID read fails on the rows in
+            // another, and the count may time out (Cancel sends no request to a snapshot).
             let other = match &others {
                 None => Some(0),
                 Some(sql) => match t.query_typed_one(sql.as_str(), &[]).and_then(|r| r.try_get::<_, i64>(0)) {
                     Ok(n) => u64::try_from(n).ok(),
-                    Err(e)
-                        if condition.is_some()
-                            && e.code().is_some_and(|c| *c != postgres::error::SqlState::QUERY_CANCELED)
-                            && !t.is_closed() =>
-                    {
-                        None
-                    }
+                    Err(e) if e.code().is_some() && !t.is_closed() => None,
                     Err(e) => return Err(e),
                 },
             };
@@ -3937,6 +3929,30 @@ mod tests {
         let stored: (String, String) =
             writer.with(|c| c.query_one(sql.as_str(), &[]).and_then(|r| Ok((r.try_get(0)?, r.try_get(1)?)))).unwrap();
         assert_eq!(stored, (text.to_string(), "new".to_string()));
+    }
+
+    /// The rows read to edit stand when counting those left out for their SRID times out.
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_rows_stand_when_the_others_cannot_be_counted() {
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let conn = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}other_srid_{}", std::process::id());
+        let setup = format!(
+            "DROP TABLE IF EXISTS {name}; CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry); \
+             INSERT INTO {name} VALUES (1, 'SRID=4326;POINT(1 2)'), (2, 'SRID=3857;POINT(3 4)'); SET statement_timeout = '500ms'"
+        );
+        conn.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+        let src = PostgisSource::open(conn.clone(), find_table(&conn, &name).unwrap(), None, None).unwrap_or_else(|e| panic!("{e}"));
+        let counted = src.read_editable(None, 10);
+        // Slow only on the row in the other system.
+        let timed_out = src.read_editable(Some("ST_SRID(geom) = 4326 OR pg_sleep(60)::text IS NULL"), 10);
+        conn.with(|c| c.batch_execute(&format!("DROP TABLE {name}"))).unwrap_or_else(|e| panic!("{e}"));
+        for (read, others) in [(counted, Some(1)), (timed_out, None)] {
+            let read = read.unwrap_or_else(|e| panic!("{others:?}: {e}"));
+            assert_eq!((read.features.len(), read.matched, read.other_srid), (1, 1, others));
+        }
     }
 
     /// Layers of one server read side by side, each statement on a client of its own, up to the

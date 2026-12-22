@@ -492,7 +492,7 @@ fn postgis_add_layer_says_what_opening_lost_live() {
             let left_out = match name {
                 "Mixed" => Some("2 rows in one other than EPSG:4326 are left out"),
                 "One other" => Some("1 row in one other than EPSG:4326 is left out"),
-                "Near" => Some("rows in one (not counted: the condition fails on them) other than EPSG:4326 are left out"),
+                "Near" => Some("rows in one other than EPSG:4326 are left out, and couldn't be counted"),
                 _ => None,
             };
             let others: Vec<_> = said.iter().filter(|n| n.text.contains("doesn't fix a coordinate system")).collect();
