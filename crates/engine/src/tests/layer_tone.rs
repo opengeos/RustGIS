@@ -84,6 +84,24 @@ fn layer_tone_takes_a_tile_layer_by_its_name_or_index() {
     s.run("layer.tone", &json!({"layer": "OSM", "saturation": 1})).unwrap();
 }
 
+/// The layer a plan binds is the one changed: the raster of a name a feature layer has too.
+#[test]
+fn a_plan_binds_the_raster_the_tone_changes() {
+    let (mut s, dem) = with_layers();
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    s.map_mut().layer_mut(cities).unwrap().name = "dem".into();
+    let first = s.map().layer_by_name("dem").unwrap().id;
+    if first == dem {
+        s.map_mut().layers.reverse();
+    }
+    assert_eq!(s.map().layer_by_name("dem").unwrap().id, cities, "the feature layer comes first");
+    let params = json!({"layer": "dem", "contrast": 5});
+    let bound = crate::cmd::effects::tone_inputs(&crate::cmd::InputSource::input_context(&s), &params).unwrap().layers;
+    assert_eq!(bound, [(s.map().instance_id(), dem)]);
+    s.run("layer.tone", &params).unwrap();
+    assert_eq!(s.map().layer(dem).unwrap().tone, tone(0.0, 0.0, 5.0));
+}
+
 #[test]
 fn a_tone_that_cant_be_drawn_is_refused_and_changes_nothing() {
     let (mut s, dem) = with_layers();

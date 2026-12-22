@@ -449,9 +449,11 @@ fn toned(input: &impl super::InputSource, p: &Value) -> Result<Toned, String> {
 }
 
 /// Binds the layer or tile layer `layer.tone` changes.
-fn tone_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
+pub(crate) fn tone_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     match toned(input, p) {
         Ok(Toned::Tiles(i)) => Ok(super::tiles::tile_inputs(input.map(), [i])),
+        // By its id: a feature layer of its name, which takes no tone, may come first.
+        Ok(Toned::Layer(id)) if p.get("layer").is_some_and(Value::is_string) => super::Inputs::single_layer(input, &json!({"layer": id})),
         _ => super::Inputs::single_layer(input, p),
     }
 }
