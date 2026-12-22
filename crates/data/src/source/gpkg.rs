@@ -1208,7 +1208,7 @@ impl FeatureSource for GpkgSource {
         parts: &mut dyn FnMut(crate::columns::BuiltRows, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
         let split = parallel::Split::auto(self.info.count);
-        Some(self.visit_whole_in_parts(check_workspace, workspace_left, visit, parts, split))
+        Some(self.visit_whole_in_parts(check_workspace, workspace_left, visit, parts, None, split))
     }
 
     /// Only where the read names its order ([`GpkgSource::order_by`]): without an ORDER BY, SQLite
@@ -1238,6 +1238,23 @@ impl FeatureSource for GpkgSource {
             Some(workspace_left),
             Some(&fields),
         ))
+    }
+
+    /// On several threads where it can, as a whole read is ([`GpkgSource::visit_whole_in_parts`]).
+    fn visit_whole_fields_in_parts(
+        &self,
+        keep: &[usize],
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+        parts: &mut dyn FnMut(crate::columns::BuiltRows, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        if !self.reads_fields_alone() {
+            return None;
+        }
+        let fields: Vec<Field> = keep.iter().filter_map(|&k| self.info.fields.get(k).cloned()).collect();
+        let split = parallel::Split::auto(self.info.count);
+        Some(self.visit_whole_in_parts(check_workspace, workspace_left, visit, parts, Some(&fields), split))
     }
 }
 
@@ -2282,26 +2299,6 @@ const INDEX_CHECK_EVERY: usize = 8192;
 /// (1,000 in this crate's tests, so they reach a second load.)
 const INDEX_BATCH: usize = if cfg!(test) { 1000 } else { 1 << 21 };
 
-/// The distance along a Hilbert curve of 2^16 by 2^16 cells at which the cell `(x, y)` lies.
-fn hilbert(mut x: u32, mut y: u32) -> u64 {
-    const SIDE: u32 = 1 << 16;
-    let mut d = 0u64;
-    let mut s = SIDE >> 1;
-    while s > 0 {
-        let (rx, ry) = (u32::from(x & s != 0), u32::from(y & s != 0));
-        d += u64::from(s) * u64::from(s) * u64::from((3 * rx) ^ ry);
-        if ry == 0 {
-            if rx == 1 {
-                x = SIDE - 1 - x;
-                y = SIDE - 1 - y;
-            }
-            std::mem::swap(&mut x, &mut y);
-        }
-        s >>= 1;
-    }
-    d
-}
-
 /// Fills the table's spatial index with `boxes`, one entry for each, in Hilbert order of their
 /// centres. SQLite's R-tree picks a leaf for each entry by walking down from the root, which costs
 /// far more when consecutive entries lie all over the map than when neighbours arrive together.
@@ -2312,24 +2309,14 @@ fn fill_index(conn: &Connection, layout: &Layout, boxes: &mut Vec<IndexBox>) -> 
     if !layout.has_geom || boxes.is_empty() {
         return Ok(());
     }
-    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    let mut grid = crate::hilbert::Grid::EMPTY;
     for b in boxes.iter() {
-        for (axis, (a, z)) in [(0, 1), (2, 3)].into_iter().enumerate() {
-            let centre = (b.bounds[a] + b.bounds[z]) / 2.0;
-            if centre.is_finite() {
-                lo[axis] = lo[axis].min(centre);
-                hi[axis] = hi[axis].max(centre);
-            }
-        }
+        let [x0, x1, y0, y1] = b.bounds;
+        grid.add((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     }
-    let cell = |v: f64, axis: usize| {
-        let span = hi[axis] - lo[axis];
-        // A NaN or an empty span lands in the first cell.
-        if span > 0.0 { (((v - lo[axis]) / span) * 65535.0).clamp(0.0, 65535.0) as u32 } else { 0 }
-    };
     for b in boxes.iter_mut() {
         let [x0, x1, y0, y1] = b.bounds;
-        b.key = hilbert(cell((x0 + x1) / 2.0, 0), cell((y0 + y1) / 2.0, 1));
+        b.key = grid.key((x0 + x1) / 2.0, (y0 + y1) / 2.0);
     }
     crate::progress::check()?;
     boxes.sort_unstable_by_key(|b| (b.key, b.id));
@@ -3122,6 +3109,35 @@ mod tests {
         let source = super::GpkgSource::open(&path, Some("points")).unwrap();
         let small = super::super::materialize_up_to(&source, budget, "row budget").map(|(ds, _)| ds.features.len());
         assert_eq!(small.map_err(|e| e.to_string()), Ok(1), "a small value refused where the large one was: {refused:?}");
+    }
+
+    /// A wide table whose values pack small is read whole within a budget its values alone would
+    /// pass: a full part counts what it keeps, not each value at its size as a value. A budget
+    /// below what it keeps still refuses it.
+    #[test]
+    fn a_wide_packed_table_is_read_within_what_it_keeps() {
+        use crate::{Field, FieldType, Value};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wide.gpkg");
+        let (width, rows) = (24, 12 * crate::columns::PART);
+        let fields = (0..width).map(|i| Field::new(format!("f{i}"), if i % 2 == 0 { FieldType::Integer } else { FieldType::Text }));
+        let mut wide = crate::Dataset::new("wide", crate::GeometryType::Point, fields.collect());
+        for r in 0..rows {
+            let attrs = (0..width).map(|i| if i % 2 == 0 { Value::Int((r % 7) as i64) } else { Value::Text(format!("kind {}", r % 5)) });
+            wide.push_next(Some(crate::Geometry::Point(rustgis_geom::Coord::new(r as f64, 0.0))), attrs.collect());
+        }
+        super::write(&wide, &path).unwrap();
+        drop(wide);
+
+        let source = super::GpkgSource::open(&path, Some("wide")).unwrap();
+        // Half of what the values take as values, before their text.
+        let budget = (rows * width * size_of::<Value>() / 2) as u64;
+        let (loaded, _) = super::super::materialize_up_to(&source, budget, "wide budget").unwrap();
+        assert_eq!(loaded.features.len(), rows);
+        let kept = loaded.features.held_bytes() as u64;
+        assert!(kept < budget / 2, "the layer keeps {kept} bytes");
+        let refused = super::super::materialize_up_to(&source, kept - 1, "wide budget").map(|_| ()).map_err(|e| e.to_string());
+        assert_eq!(refused, Err(crate::DataError::Format("wide budget".into()).to_string()));
     }
 
     /// Inspection, opening and later traversal all retain the one uploaded database.

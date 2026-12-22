@@ -36,7 +36,7 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"tool": "explore"|"select"|"selectPolygon"|"selectLasso"|"selectRadius"|"zoomIn"|"measure"|"measureArea"|"createPoint"|"createLine"|"createPolygon"|"editVertices"|"rotatedBox"|"circle"|"cutPolygon"|"reshape"|"graphicPoint"|"graphicText"|"graphicLine"|"graphicCurve"|"graphicFreehand"|"graphicPolygon"|"graphicLasso"|"graphicRectangle"|"graphicCircle"|"graphicEllipse"|"graphicPicture"}"#),
         C::new("info.project", "Project Info", "Project", info).inputs(super::tiles::listing_inputs).roles(&[]).effects(crate::policy::Effects::NONE).view().params(r#"{"nameFilter"?: string, "includeFields"?: bool}"#),
         C::new("project.needsAttention", "Needs Attention", "Project", needs_attention).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources, and layers whose features Check Geometry flagged this session). kind is the row's stable identity ("source-unreadable", "geometry-invalid"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. One row per layer and kind: count is how many features it covers (1 for a source). status is "open", or "needs-rechecking" when the layer's geometry or rows changed after the check, or "not-checked" for a layer with features excluded and no check since the project opened (count 0, actions: Check again; not counted as needing attention). excluded is how many of a geometry row's flagged features are excluded (attention.exclude), which count leaves out; a row whose features are all excluded isn't listed unless its layer changed after the check (then it is "needs-rechecking" with count 0 and Check again as its only action, counted as needing attention), and one whose layer is excluded whole never is (attention.exclusions lists the exclusions). cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. For source-unreadable, details is {errorCode: the cause's error code (see rustgis-cli explain), null when the error has none; path: the source path; error: the reader's message, null when the error code already says it}. For geometry-invalid, details is {checked, of: the features checked of those the layer had (fewer when it ran on a selection or a definition query), problems: {problem id: features}}, or {excluded} for a not-checked row; attention.features lists the features that aren't excluded, a page at a time ("excluded": true lists those that are). Results of Check Geometry are kept for the session only (run it with gp.run), never saved. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
+            r#"{} → [{kind, map, subject, count, status, cause, action, guide, details, actions: [{cmd, params}]}] (what needs attention in the project: missing or unreadable layer sources, and layers whose features Check Geometry flagged this session). kind is the row's stable identity ("source-unreadable", "geometry-invalid"), not an error code: with map and subject it keys the row (a duplicated map keeps its layer ids), and it stays the same when the cause changes. One row per layer and kind: count is how many features it covers (1 for a source). status is "open", or "needs-rechecking" when the layer's geometry or rows changed after the check, or "not-checked" for a layer with features excluded and no check since the project opened (count 0, actions: Check again; not counted as needing attention). excluded is how many of a geometry row's flagged features are excluded (attention.exclude), which count leaves out (for a not-checked row, how many shapes); a row whose features are all excluded isn't listed unless its layer changed after the check (then it is "needs-rechecking" with count 0 and Check again as its only action, counted as needing attention), and one whose layer is excluded whole never is (attention.exclusions lists the exclusions). cause is one plain sentence. action says what to do: the error code's advice when the cause has a code, otherwise the kind's; guide is the URL of the user guide entry for that advice. For source-unreadable, details is {errorCode: the cause's error code (see rustgis-cli explain), null when the error has none; path: the source path; error: the reader's message, null when the error code already says it}. For geometry-invalid, details is {checked, of: the features checked of those the layer had (fewer when it ran on a selection or a definition query), problems: {problem id: features}}, or {excluded: shapes excluded (features with the same shape share one)} for a not-checked row; attention.features lists the features that aren't excluded, a page at a time ("excluded": true lists those that are). Results of Check Geometry are kept for the session only (run it with gp.run), never saved. Layer subjects are {kind: "layer", id}. Activate the named map before running an action; actions is empty when an earlier map has the same name, until one of them is renamed. Supply a replacement path to run layer.repairSource."#,
         ),
         C::new("attention.features", "Needs Attention Features", "Project", crate::attention::geometry::listed).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
             r#"{"layer": name|id (in the active map), "kind": "geometry-invalid", "offset"?: whole number (default 0), "limit"?: 1 to 500 (default 50), "excluded"?: bool (true: the flagged features that are excluded instead of those that aren't)} → {kind, map, subject, count: flagged features not excluded, excluded: those excluded, status, offset, features: [{subject: {kind: "feature", layer, fingerprint}, id, problems: [problem id], problem: plain words, detail: what is wrong, null unless the feature is as checked and costs at most 500 (vertices, plus one per ring and part), within 25,000 described per request (problem says it otherwise), now: "asChecked"|"notCompared"|"notFound" (notCompared: the layer changed since the check (status "needs-rechecking"), or is read in place, so the feature is listed as the check found it, not compared or described; notFound: it isn't at its row as checked: moved, deleted, or its id changed), reason: why it is excluded, null when it isn't, actions: [{cmd, params}]: Zoom to and Select while asChecked, and attention.include for an excluded one}], omitted: the features this page doesn't list of those it lists from} (the features Check Geometry flagged in a layer of project.needsAttention, in the order it checked them)"#,
@@ -54,7 +54,7 @@ pub fn commands() -> Vec<C> {
             r#"{"layer": name|id (in the active map), "kind": "geometry-invalid", "scope": "feature"|"layer", "fingerprints"?: [a feature's fingerprint] (scope feature: those features), "reason"?: text (scope feature: the features excluded with this reason; with fingerprints, only those of both)} → {included} (takes exclusions back, so their features need attention again; one Undo step. Scope feature needs fingerprints or reason; scope layer takes neither. Refused when it would take back none)"#,
         ),
         C::new("attention.exclusions", "Needs Attention Exclusions", "Project", crate::attention::exclusions::list).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
-            r#"{"layer"?: name|id (in the active map; default: every layer of every map)} → [{map, subject: {kind: "layer", id}, kind, scope: "feature"|"layer", reason, count: features excluded (1 for the layer), flagged: features the layer's latest Check Geometry flagged that it covers, null when the layer wasn't checked since the project opened, status: "applied", actions: [{cmd: "attention.include", params}]}, or {map, subject, kind, scope, reason (each null when not text), status: "unused" (from a newer RustGIS, or damaged: kept unchanged when the project is saved, never applied), actions: []}] (the project's exclusions from Needs attention, grouped per layer, kind, scope and reason)"#,
+            r#"{"layer"?: name|id (in the active map; default: every layer of every map)} → [{map, subject: {kind: "layer", id}, kind, scope: "feature"|"layer", reason, count: features excluded that the layer's latest Check Geometry flagged (1 for the layer) or, when flagged is null, shapes excluded (features with the same shape share one), flagged: features the layer's latest Check Geometry flagged that it covers, null when the layer wasn't checked since the project opened or, for scope feature, when only some of its features were, status: "applied", actions: [{cmd: "attention.include", params}]}, or {map, subject, kind, scope, reason (each null when not text), status: "unused" (from a newer RustGIS, or damaged: kept unchanged when the project is saved, never applied), actions: []}] (the project's exclusions from Needs attention, grouped per layer, kind, scope and reason)"#,
         ),
         C::new("info.commands", "List Commands", "Help", list).roles(&[]).effects(crate::policy::Effects::NONE).view(),
         // The session log (#797): read, written out, emptied, turned on or off. It sits outside
@@ -243,6 +243,26 @@ impl ConversionLoss {
         let text = if layers == 1 { format!("{first}: {text}") } else { format!("{layers} layers: {text}; first: {first}") };
         rustgis_data::loss::Note { text, loss, tally }
     }
+}
+
+/// Waits for the saved conversions still opening off the frame (a date scan), where the session
+/// waits in place ([`Session::in_place_wait`]), all of them sharing one deadline, then says what
+/// they and the others opened lost ([`say_conversion_fallbacks`]): each one's note once it has
+/// opened (#5113). One that failed is said with the other sources' failures as the command ends
+/// (`Session::notice_landed_pixels`). For what opens a project's or a layer file's layers; the
+/// pass after every command waits for nothing.
+pub(crate) fn settle_saved_conversions(s: &mut Session) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.in_place_wait {
+        let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+        for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+            if let Some(source) = l.source.as_mut().filter(|source| source.saved_conversion_opening()) {
+                // The source keeps its failure.
+                let _ = source.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
+            }
+        }
+    }
+    say_conversion_fallbacks(s);
 }
 
 /// Says fresh opening losses once per kind, adding up their counts only when all are known, and
@@ -482,8 +502,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                         unread.add(1, &layer.name);
                     }
                 }
-                // Its DuckDB tables whose conversion is gone are converted in place too, as
-                // before #4605; a failure stays with the layer, which the session says.
+                // Its GDAL layers and DuckDB tables whose conversion is gone or not kept are
+                // converted in place too, as before #4605; a failure stays with the layer, which
+                // the session says.
                 if reconversion_needs_open(layer) {
                     converted = true;
                     // Inside the read's password scope, as when `repair` converted it: the
@@ -582,9 +603,10 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
         });
     }
-    // Its DuckDB tables whose conversion is gone are converted again off the frame, landing as
-    // the window draws with the status row's Cancel; their failures and notes are said then
-    // (`Session::notice_landed_rasters`), as for a layer converted in place (#4605).
+    // Its GDAL layers and DuckDB tables whose conversion is gone or not kept are converted again
+    // off the frame, landing as the window draws with the status row's Cancel; their failures
+    // and notes are said then (`Session::notice_landed_rasters`), as for a layer converted in
+    // place (#4605, #5113).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(still) = deferred_reconversions {
         rustgis_data::source::remote::with_captured_still(Some(still), || {
@@ -712,7 +734,7 @@ fn say_opened_raster_losses(s: &mut Session) {
 }
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
-    say_conversion_fallbacks(s);
+    settle_saved_conversions(s);
     clamp_opened_terrain_exaggeration(s, 0..s.project.maps.len());
     drop_invalid_terrain_blocks(s);
     if report_views {
@@ -1062,7 +1084,8 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
     })
 }
 
-/// A saved DuckDB table whose conversion is gone, which a window converts again off the frame
+/// A saved GDAL layer or DuckDB table whose conversion is gone or not kept, which a window
+/// converts again off the frame
 /// ([`rustgis_map::source::SourceLayer::reconvert_off_frame`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn reconversion_needs_open(layer: &rustgis_map::Layer) -> bool {

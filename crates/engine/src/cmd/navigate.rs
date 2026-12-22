@@ -658,7 +658,10 @@ fn named_system(name: &str) -> Option<Result<(System, Option<f64>), String>> {
     }
     // A code a map projection takes is read as the map draws it, but counted as data names it:
     // its axes and its body are the system's.
-    let crs = rustgis_data::raster::Crs::parse(name).ok();
+    let crs = match rustgis_data::raster::Crs::parse_typed(name) {
+        Err(e) if e.starts_with("too many") => return Some(Err(e)),
+        crs => crs.ok(),
+    };
     match Projection::from_code(name) {
         Ok(Projection::Globe) => None,
         Ok(Projection::Engineering) => Some(Err("ENGINEERING is a local engineering drawing's system, with no place on the globe".into())),
@@ -1418,12 +1421,15 @@ fn basemap(s: &mut Session, p: &Value) -> CmdResult {
     // Omit paper colour to keep it. Null restores the theme's canvas on screen and white in exports.
     let paper = super::opaque_color(p, "color")?;
     s.basemap_choices = s.basemap_choices.wrapping_add(1);
+    let before = super::tiles::names(s);
     let m = s.map_mut();
     m.basemap = basemap;
     // A built-in basemap takes the place of the web basemaps (tile overlays stay).
     if !super::b(p, "keepTiles").unwrap_or(false) {
         m.tiles.retain(|t| t.overlay);
+        super::tiles::legends_drop_gone(s, &before);
     }
+    let m = s.map_mut();
     if basemap != Basemap::Blank {
         // Another basemap draws its own colours: the paper goes, not to be saved unseen.
         m.paper = None;

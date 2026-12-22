@@ -1140,6 +1140,7 @@ fn draw_page(
                 show_layer_names,
                 class_labels,
                 hidden_classes,
+                headings,
                 patches,
                 show_counts,
                 subtitle,
@@ -1206,7 +1207,8 @@ fn draw_page(
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
-                    let (missing, fitted) = legend_missing(&mut pm, r, map, ((title, subtitle), *columns, *fit), drawn, opts, ink, ppp);
+                    let (missing, fitted) =
+                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, &headings.list), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -1359,7 +1361,7 @@ fn draw_page(
                         let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
                         let paper =
                             e.background.as_ref().map_or(paper, |b| paper.lerp(b.fill.with_alpha(255), f64::from(b.fill.a()) / 255.0));
-                        let look = ChartLook { paper, ..e.kind.chart_look().unwrap_or_default() };
+                        let look = ChartLook { paper, ..e.kind.chart_drawn_look(&data).unwrap_or_default() };
                         chart(&mut pm, r, &data, &look, color.unwrap_or(INK), ppp, layout.decimal_comma)
                     }
                     None => placeholder(&mut pm, r, "Chart", ppp),
@@ -1665,11 +1667,17 @@ pub(crate) fn element_shadow(
     let Some((caster, (ax, ay, aw, ah), outline_reach, degrees)) = caster(page, e, sk) else { return Cast::Nothing };
     // The box it is drawn in and the page's part, in `sk` pixels from the page's corner. A map
     // frame's origin is rounded on the page's pixel grid (`k`), as `draw_page` places it, before
-    // converting to `sk`, so recorded output above 300 dpi stays aligned with the frame.
+    // converting to `sk`, so recorded output above 300 dpi stays aligned with the frame. Every
+    // caster but a picture clamps its size to a whole page pixel (`k`) before converting to `sk`,
+    // as `draw_page` does; a picture keeps its unclamped box, as `draw_picture` draws it.
     let to_sk = sk / k;
-    let (ex, ey, ew, eh) = match &caster {
-        Caster::Frame { .. } => ((ax * k).round() * to_sk, (ay * k).round() * to_sk, (aw * sk).max(1.0), (ah * sk).max(1.0)),
-        _ => (ax * sk, ay * sk, (aw * sk).max(1.0), (ah * sk).max(1.0)),
+    let (ex, ey) = match &caster {
+        Caster::Frame { .. } => ((ax * k).round() * to_sk, (ay * k).round() * to_sk),
+        _ => (ax * sk, ay * sk),
+    };
+    let (ew, eh) = match &caster {
+        Caster::Picture { .. } => (aw * sk, ah * sk),
+        _ => ((aw * k).max(1.0) * to_sk, (ah * k).max(1.0) * to_sk),
     };
     let (px0, py0) = ((f64::from(bounds.x()) * to_sk).round(), (f64::from(bounds.y()) * to_sk).round());
     let (px1, py1) = (px0 + (f64::from(bounds.width()) * to_sk).round(), py0 + (f64::from(bounds.height()) * to_sk).round());
@@ -2030,6 +2038,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             show_layer_names: rustgis_map::layout::LayerNames::Shown,
             class_labels: Default::default(),
             hidden_classes: Default::default(),
+            headings: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),

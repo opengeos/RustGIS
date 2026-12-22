@@ -295,7 +295,9 @@ class Layer:
             type: ``"single"`` (one symbol), ``"unique"`` (a colour per value), ``"graduated"``
                 (colours by class) or ``"proportional"`` (symbol sizes by value).
             field: The field the colours or sizes come from (not for ``"single"``).
-            **params: More ``layer.symbology`` parameters: ``classes`` (1 to 12), ``method``
+            **params: More ``layer.symbology`` parameters: ``classes`` (a whole number from 1 to
+                12 for automatic graduated methods, or manual with no bounds to keep; values
+                outside that range are refused), ``method``
                 (``"naturalBreaks"``, ``"equalInterval"``, ``"quantile"``,
                 ``"geometricInterval"``, ``"standardDeviation"``, ``"arithmeticProgression"``,
                 ``"headTailBreaks"``, ``"manual"``),
@@ -436,6 +438,9 @@ class Layer:
         *,
         mode: Optional[str] = None,
         table_name: Optional[str] = None,
+        geoparquet: Optional[str] = None,
+        covering: Optional[bool] = None,
+        spatial_order: Optional[bool] = None,
     ) -> Any:
         """Writes the layer's features to a file (``share.exportLayer``).
 
@@ -452,6 +457,15 @@ class Layer:
                 there is none) or ``"replaceTable"`` (replacing its table of that name, which
                 must be there).
             table_name: The GeoPackage table (the layer's name when left out).
+            geoparquet: For a GeoParquet: ``"1.1"`` (the default, read by more programs) or
+                ``"2.0"`` (Parquet's own geometry type, whose row-group statistics let readers
+                skip the parts of the file outside an area).
+            covering: For a GeoParquet: whether to keep the ``bbox`` column with each row's
+                box (kept in 1.1 and left out in 2.0 when left out).
+            spatial_order: For a GeoParquet: whether to write the rows reordered by location, so
+                reads of an area skip more of the file (reordered in 2.0 and kept in 1.1 when
+                left out; kept, with a notice, for a layer written from its source a chunk at a
+                time or a definition query that reads @row_number).
         """
         params: Dict[str, Any] = {"layer": self.id, "path": os.fspath(path)}
         if crs is not None:
@@ -460,6 +474,12 @@ class Layer:
             params["mode"] = mode
         if table_name is not None:
             params["tableName"] = table_name
+        if geoparquet is not None:
+            params["geoparquet"] = geoparquet
+        if covering is not None:
+            params["covering"] = covering
+        if spatial_order is not None:
+            params["spatialOrder"] = spatial_order
         return self.session.run("share.exportLayer", params)
 
     def __eq__(self, other: object) -> bool:

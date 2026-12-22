@@ -198,9 +198,11 @@ impl Exclusions {
         (self.table.features.len(), self.table.layer.len())
     }
 
-    /// How many features are excluded from `kind` by itself.
+    /// How many fingerprints are excluded from `kind` by themselves: shapes, as features with the
+    /// same shape share one. Without looking at each, for what is drawn every frame.
     pub fn feature_count(&self, kind: Kind) -> usize {
-        self.features_of(kind).count()
+        let t = &*self.table;
+        t.features.partition_point(|e| e.kind <= kind).saturating_sub(t.features.partition_point(|e| e.kind < kind))
     }
 
     fn features_of(&self, kind: Kind) -> impl Iterator<Item = &Excluded> {
@@ -454,7 +456,9 @@ fn disarm_unshadowed_duplicates(t: &mut Table) {
     }
 }
 
-fn checked_reason(reason: &str) -> Result<&str, String> {
+/// `reason` trimmed, or why it can't be saved: it is given, at most [`MAX_REASON`] characters, and
+/// one line.
+pub fn checked_reason(reason: &str) -> Result<&str, String> {
     let reason = reason.trim();
     if reason.is_empty() {
         return Err("reason is required: say why these are fine, in a few words".into());

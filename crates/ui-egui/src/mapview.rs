@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 use crate::theme::{Tokens, c32, regular, semibold};
 use crate::{RustGisApp, icons};
 
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Key {
     rev: u64,
     cam: (i64, i64, i64, i64, i64),
@@ -432,6 +432,23 @@ struct SelectionGesture {
     rect: Rect,
 }
 
+/// The frame key that triggered the last tile-label lock check for a map: the main view's
+/// [`Key`] or the side-by-side view's cache key (as raw bits).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum LockTilesFrame {
+    Main(Option<Key>),
+    Split([u64; 13]),
+}
+
+/// Per-map state for `DroppedLockedTileLabel` notices (#4607, #5115).
+#[derive(Default)]
+struct LockTilesState {
+    /// Runtime ids (`TileLayer::instance_id`) of tile layers already named under the current lock.
+    said: std::collections::HashSet<u64>,
+    /// The revision and frame shown when this map was last checked while holding a lock.
+    seen: Option<(u64, LockTilesFrame)>,
+}
+
 pub struct MapView {
     /// The project whose frames and reported tile errors are kept here.
     project: Option<u64>,
@@ -577,12 +594,9 @@ pub struct MapView {
     /// The frame `motion_frame` is drawing is no longer wanted (the map came to rest, or changed):
     /// it is dropped when it lands, even if it finished before it saw the stop.
     motion_dropped: bool,
-    /// The tile layers (name and address) the label lock held hides the labels of, already named
-    /// (#4607), until the lock goes or another map is made active ([`say_locked_tile_labels`]).
-    lock_tiles_said: Vec<(String, String)>,
-    /// The map (its instance id), revision and frame shown they were last looked for at while a
-    /// lock was held, so they aren't looked for again until one changes.
-    lock_tiles_seen: Option<(u64, u64, Option<Key>)>,
+    /// Per-map tile-label lock notice state (#4607, #5115), keyed by `Map::instance_id()` and
+    /// pruned to live maps ([`say_locked_tile_labels_for`]).
+    lock_tiles: std::collections::HashMap<u64, LockTilesState>,
     /// The change (revision, camera and size) whose frame waits for streamed reads still on their
     /// way, and since when ([`STREAM_WAIT_S`]).
     stream_wait: Option<(StreamWait, f64)>,
@@ -621,8 +635,18 @@ pub struct MapView {
     pub(crate) render_state: Option<egui_wgpu::RenderState>,
     /// The GPU map backend, for now gated on the RUSTGIS_GPU environment variable.
     pub gpu_enabled: bool,
+    /// Whether the user turned the GPU off (`ui.map.gpu`, or its saved preference) or the card ran
+    /// out of memory. Only then is the tilted map's kept mesh placed on the CPU where egui draws
+    /// with wgpu: the CPU map backend, the default, places it on the GPU too
+    /// ([`MapView::places_tilt_on_gpu`]).
+    pub(crate) gpu_turned_off: bool,
     /// What the device's error handler found since the map last looked ([`handle_gpu_errors`]).
     pub(crate) gpu_errors: std::sync::Arc<GpuErrors>,
+    /// Set by an upload of the tilted map's kept mesh that found the card out of memory (its own
+    /// error scope catches it, not the device's handler). Held here and given to each placer, so
+    /// it outlives the placer and the drape (another project, a system short of memory); taken by
+    /// [`leave_gpu_if_out_of_memory`], and replaced when the GPU is turned on.
+    pub(crate) placing_ran_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a graphics card error other than running out of memory was said this session.
     gpu_error_said: bool,
     /// Whether that handler is on the device yet.
@@ -704,8 +728,7 @@ impl Default for MapView {
             tilt_settle: Default::default(),
             motion_frame: Default::default(),
             motion_dropped: false,
-            lock_tiles_said: Vec::new(),
-            lock_tiles_seen: None,
+            lock_tiles: std::collections::HashMap::new(),
             stream_wait: None,
             stream_waiting: false,
             change_waiting: false,
@@ -723,7 +746,9 @@ impl Default for MapView {
             gpu_target_split: std::sync::Arc::new(std::sync::Mutex::new(None)),
             render_state: None,
             gpu_enabled: std::env::var_os("RUSTGIS_GPU").is_some(),
+            gpu_turned_off: false,
             gpu_errors: std::sync::Arc::new(GpuErrors::default()),
+            placing_ran_out: std::sync::Arc::default(),
             gpu_error_said: false,
             gpu_handler_on: false,
             frame_times: std::collections::VecDeque::new(),
@@ -763,8 +788,7 @@ impl MapView {
             self.callout_map.clear();
             self.attribution.clear();
             self.tile_errors.clear();
-            self.lock_tiles_said.clear();
-            self.lock_tiles_seen = None;
+            self.lock_tiles.clear();
             self.drape = Default::default();
             // With their relays: what the old project's frames approximated on workers isn't the
             // new one's. The drape's mesh builds still take turns with the old project's.
@@ -852,6 +876,34 @@ impl MapView {
             *target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         self.invalidate();
+    }
+
+    /// Whether the tilted map's kept mesh is placed on the GPU, given egui's wgpu render state:
+    /// unless the user turned the GPU off or the card ran out of memory ([`MapView::gpu_turned_off`]),
+    /// whichever backend draws the map. egui draws the window with wgpu either way; the card then
+    /// holds the kept mesh (16 bytes a vertex, 4 an index), and the CPU's placement, which held
+    /// each frame of a moving tilted map for about 200 ms on a city's buildings, is left out.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the browser builds the mesh for each view, placing none"))]
+    pub(crate) fn places_tilt_on_gpu(&self) -> bool {
+        !self.gpu_turned_off
+    }
+
+    /// Lets the tilted map's drape place its kept mesh on the GPU, through egui's wgpu render
+    /// state, or stops it, letting go of the placer and its buffers, as
+    /// [`MapView::places_tilt_on_gpu`] says.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hand_tilt_placer(&mut self) {
+        let on = self.places_tilt_on_gpu();
+        self.tilt_drape.set_gpu(self.render_state.as_ref().filter(|_| on).map(|rs| (rs, &self.placing_ran_out)));
+    }
+
+    /// Replaces the upload out-of-memory flag and lets go of any retained placer when GPU
+    /// rendering is turned on: a late report from an earlier worker writes to the replaced flag
+    /// and cannot undo the enable, and a mesh marked failed on the old placer is tried again.
+    pub(crate) fn reset_tilt_placement(&mut self) {
+        self.placing_ran_out = std::sync::Arc::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tilt_drape.set_gpu(None);
     }
 
     /// Forces a re-render on the next frame; also drops the GPU frame (the backend toggle
@@ -1082,7 +1134,9 @@ impl GpuErrors {
 /// pictures, tiles and targets are let go, and a notice says so and how to go back. Turning the
 /// GPU on again from the status bar is up to the user; running out again comes back here.
 /// Another error the card reports is said once a session, as it may leave the map drawn wrong;
-/// so is running out with the map already on the CPU (egui's own textures), for the window.
+/// so is running out with the map already on the CPU (egui's own textures), for the window. On
+/// either backend the tilted map's kept mesh is placed on the CPU from then on, as it is when an
+/// upload of it runs out on its worker, which leaves the map itself on the card.
 pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
     use std::sync::atomic::Ordering;
     let ran_out = app.map.gpu_errors.out_of_memory.swap(false, Ordering::SeqCst);
@@ -1107,6 +1161,34 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
         };
         app.session.notify(text, true);
     }
+    // An upload of the tilted map's kept mesh that ran out caught it itself, leaving the map on
+    // the card: only the placement leaves it, as below.
+    let placing_ran_out = app.map.placing_ran_out.swap(false, Ordering::SeqCst);
+    if placing_ran_out && !ran_out && !app.map.gpu_turned_off {
+        // The phone has no GPU switch: there it lasts until the app starts again. On desktop,
+        // when the map itself stays on the GPU, the switch already reads on, so turning it off
+        // and on again is what tries 3D placement on the card again.
+        let text = if app.chrome.is_some() {
+            tl!(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until the app is restarted."
+            )
+        } else if app.map.gpu_enabled {
+            tl!(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned off and on again."
+            )
+        } else {
+            tl!(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned on again."
+            )
+        };
+        app.session.notify(text, true);
+    }
+    if ran_out || placing_ran_out {
+        // On either map backend, the tilted map's kept mesh is placed on the CPU from now on.
+        app.map.gpu_turned_off = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.map.tilt_drape.set_gpu(None);
+    }
     if !ran_out || !app.map.gpu_enabled {
         return;
     }
@@ -1123,6 +1205,8 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
 /// Shows the active map workspace, discarding stale node gestures after map-tab changes and
 /// before rendering their overlays or consuming pointer releases.
 pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
+    // Again here, as the app checks before what it shows: running out since then (or for a caller
+    // that draws the map by itself, as `ui_shot` does) lets go of the card before the map is drawn.
     leave_gpu_if_out_of_memory(app);
     // Read before the cache was cleared (a sign-out), a picture goes with it: checked on every
     // frame, whatever is shown (a view with no map frame, a catalog or a layout included).
@@ -1319,6 +1403,7 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
         }
     }
     m.paper = saved_paper;
+    say_locked_tile_labels_for(app, other, LockTilesFrame::Split(key.map(f64::to_bits)));
     if let (Some((_, bufs, labels)), Some(gr)) = (&app.map.split_gpu, &app.map.gpu_renderer) {
         painter.add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -2181,10 +2266,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if globe_view {
         app.map.drape.paint_space(ui.ctx(), &painter, rect, app.session.map(), ppp);
     } else if tilt_draped || fade.is_some() {
-        // Only with the map on the GPU: switched to the CPU (or taken off after running out of
-        // memory), the placer and its buffers are let go and the CPU places the kept mesh.
+        // On either map backend, unless the GPU was turned off (or ran out of memory): then the
+        // placer and its buffers are let go and the CPU places the kept mesh.
         #[cfg(not(target_arch = "wasm32"))]
-        app.map.tilt_drape.set_gpu(app.map.render_state.as_ref().filter(|_| app.map.gpu_enabled));
+        app.map.hand_tilt_placer();
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
         // The 3D layers placed from the last view's mesh while the next is built: marked in the
         // top-right corner, below the navigation buttons where there are some, or beside them in
@@ -4885,14 +4970,25 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     crate::spectralui::paint(app, p, t, |c| lonlat_to_screen(app, rect, c));
     // The place of the profile sample the pointer is over on the Profile pane's chart.
     crate::workspacepanes::paint_cursor(app, p, t, |c| lonlat_to_screen(app, rect, c));
+    // The Georeference table's rows, each under its own number.
+    crate::georefmarks::paint(app, p, |c| lonlat_to_screen(app, rect, c));
     // Points picked for a workflow.
     if let Some(pick) = &app.workflow.pick {
         let pts = pick.points.clone();
+        // A Georeference pick's two clicks make the table's next row.
+        let georef = pick.purpose == crate::analysispane::GCP_PURPOSE;
         for (i, c) in pts.iter().enumerate() {
             if let Some(sp) = lonlat_to_screen(app, rect, *c) {
-                p.circle_filled(sp, 6.0, Color32::from_rgb(0xE5, 0x6A, 0x1A));
-                p.circle_stroke(sp, 6.0, Stroke::new(1.5, Color32::WHITE));
-                p.text(sp + vec2(9.0, -9.0), Align2::LEFT_BOTTOM, (i + 1).to_string(), semibold(11.0), Color32::from_rgb(0xE5, 0x6A, 0x1A));
+                let n = if georef { app.workflow.georef.len() + 1 } else { i + 1 };
+                // The second click of a Georeference pick is the map point: a square, as the table's rows draw it.
+                let color = if georef && i == 1 { crate::georefmarks::MAP } else { crate::georefmarks::IMAGE };
+                if georef && i == 1 {
+                    crate::georefmarks::square(p, sp, color, Color32::WHITE);
+                } else {
+                    p.circle_filled(sp, 6.0, color);
+                    p.circle_stroke(sp, 6.0, Stroke::new(1.5, Color32::WHITE));
+                }
+                p.text(sp + vec2(9.0, -9.0), Align2::LEFT_BOTTOM, n.to_string(), semibold(11.0), color);
             }
         }
     }
@@ -6552,59 +6648,66 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
     // The tile labels it hides are named once the frame is painted (`say_locked_tile_labels`).
 }
 
-/// Names the tile layers whose labels the label lock held hides (#4607): every frame drawn with a
-/// lock leaves tile labels out, whether it placed any or not (its tiles still on their way, its
-/// tile labels crowded out by the layers'), on a flat Web Mercator map (`labelled_tile_layers`).
-/// Each is named once while its map stays active and holds the lock, however the lock was taken
-/// (a worker's frame or one drawn on the live map) and whenever the layer starts drawing labels:
-/// there as the lock is taken, or added, shown, raised from opacity 0, picked as the basemap or
-/// flattened from a tilted view while it holds, or an archive or style read at last after a
-/// failed read (one still loading is named at once). A layer is told by its name and address, so
-/// two of one name are named apart, and a layer renamed, or a dated one whose address the time
-/// slider changes, is named again. Looked for again when the revision or the frame shown changes
-/// (a style read, tiles drawn, the camera moved), not each paint; forgotten when the active map
-/// holds no lock, so the next lock names them again, and when another map is made active (a map
-/// made active again names its layers again, though its lock held all along). While Pause is on,
-/// which hides tile labels itself, they are named all the same. (A lock let go and taken again
-/// within one paint, by commands run between two, keeps the names already said: Lock was on
-/// throughout.)
+/// Names the tile layers whose labels the label lock held hides (#4607, #5115): every frame drawn
+/// with a lock leaves tile labels out, whether it placed any or not (its tiles still on their way,
+/// its tile labels crowded out by the layers'), on a flat Web Mercator map
+/// (`labelled_tile_layers`). Each is named once per map while that map holds the lock, however the
+/// lock was taken (a worker's frame or one drawn on the live map, in the main view or in a
+/// side-by-side view) and whenever the layer starts drawing labels: there as the lock is taken, or
+/// added, shown, raised from opacity 0, picked as the basemap or flattened from a tilted view
+/// while it holds, or an archive or style read at last after a failed read (one still loading is
+/// named at once). A layer is told by its runtime identity (`TileLayer::instance_id`), so two of
+/// one name are named apart, while renaming it or stepping its dated URL with the time slider does
+/// not name it again. State is kept per map (`Map::instance_id`, pruned to live locked maps), so
+/// switching to another map and back while the lock holds does not name its layers again. Looked
+/// for again when the revision or the frame shown changes (a style read, tiles drawn, the camera
+/// moved), not each paint; forgotten for that map when its lock goes, so the next lock names them
+/// again. While Pause is on, which hides tile labels itself, they are named all the same. (A lock
+/// let go and taken again within one paint, by commands run between two, keeps the names already
+/// said: Lock was on throughout.)
 fn say_locked_tile_labels(app: &mut RustGisApp) {
+    say_locked_tile_labels_for(app, app.session.project.active_map, LockTilesFrame::Main(app.map.key));
+}
+
+fn say_locked_tile_labels_for(app: &mut RustGisApp, map_index: usize, frame: LockTilesFrame) {
     use rustgis_engine::data::loss::{LossCode, Note};
-    if app.session.map().label_lock.is_none() {
-        app.map.lock_tiles_said.clear();
-        app.map.lock_tiles_seen = None;
+    if !app.map.lock_tiles.is_empty() {
+        app.map.lock_tiles.retain(|id, _| app.session.project.maps.iter().any(|m| m.instance_id() == *id && m.label_lock.is_some()));
+    }
+    let Some(map) = app.session.project.maps.get(map_index) else { return };
+    let map_id = map.instance_id();
+    if map.label_lock.is_none() {
         return;
     }
-    let seen = (app.session.map().instance_id(), app.session.revision, app.map.key);
-    if app.map.lock_tiles_seen == Some(seen) {
+    let seen = (app.session.revision, frame);
+    if app.map.lock_tiles.get(&map_id).is_some_and(|s| s.seen == Some(seen)) {
         return;
     }
-    if app.map.lock_tiles_seen.is_some_and(|(map, _, _)| map != seen.0) {
-        app.map.lock_tiles_said.clear();
-    }
-    app.map.lock_tiles_seen = Some(seen);
-    let said = &app.map.lock_tiles_said;
-    let new: Vec<(String, String)> = labelled_tile_layers(app.session.map()).into_iter().filter(|l| !said.contains(l)).collect();
+    let entry = app.map.lock_tiles.entry(map_id).or_default();
+    entry.seen = Some(seen);
+    let new: Vec<(u64, String)> = labelled_tile_layers(map).into_iter().filter(|(id, _)| !entry.said.contains(id)).collect();
     if new.is_empty() {
         return;
     }
-    let names = new.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+    let names = new.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+    for (id, _) in &new {
+        entry.said.insert(*id);
+    }
     let text = crate::i18n::fmt(
         "While Lock is on, a flat Web Mercator map draws no labels from these tile layers ({count}): {layers}. Turn Lock off to see them again, and Pause too if it is on.",
         &[("count", &new.len().to_string()), ("layers", &names)],
     );
     app.session.say(Note::loss(LossCode::DroppedLockedTileLabel, text));
-    app.map.lock_tiles_said.extend(new);
 }
 
-/// The tile layers of `map` (name and address) that are drawn and can draw labels of their own
-/// (`tile_draws_labels`: not a style of pictures alone, raster tiles or an archive that can't be
-/// read) and whose labels a lock hides. None unless the map is a flat Web Mercator one, the only
-/// one whose tiles are drawn with their labels (the globe and other projections draw them as a
-/// mosaic without); none while it is tilted (a tilted view of a map with tile layers is drawn by
-/// `render_tilted`, which places every label afresh with the lock taken out, tile labels too, so a
-/// lock hides none); and none at opacity 0 (not drawn).
-fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<(String, String)> {
+/// The tile layers of `map` (runtime identity and name) that are drawn and can draw labels of
+/// their own (`tile_draws_labels`: not a style of pictures alone, raster tiles or an archive that
+/// can't be read) and whose labels a lock hides. None unless the map is a flat Web Mercator one,
+/// the only one whose tiles are drawn with their labels (the globe and other projections draw them
+/// as a mosaic without); none while it is tilted (a tilted view of a map with tile layers is drawn
+/// by `render_tilted`, which places every label afresh with the lock taken out, tile labels too,
+/// so a lock hides none); and none at opacity 0 (not drawn).
+fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<(u64, String)> {
     use rustgis_engine::map::projection::Flat;
     if map.projection.is_globe() || !matches!(map.flat(), Flat::Mercator) || map.camera.pitch != 0.0 {
         return Vec::new();
@@ -6612,7 +6715,7 @@ fn labelled_tile_layers(map: &rustgis_engine::map::Map) -> Vec<(String, String)>
     map.tiles
         .iter()
         .filter(|t| t.draws() && t.opacity > 0.0 && rustgis_engine::render::tile_draws_labels(t))
-        .map(|t| (t.name.clone(), t.url.clone()))
+        .map(|t| (t.instance_id(), t.name.clone()))
         .collect()
 }
 
@@ -8007,6 +8110,193 @@ mod tests {
         assert!(said.contains("window may be drawn wrongly") && !said.contains("Clicking GPU"), "{said}");
     }
 
+    /// The card running out of memory while the File menu's backstage is open: the map leaves it
+    /// in that frame, its GPU resources let go, not once the map is shown again.
+    #[test]
+    fn running_out_of_gpu_memory_with_the_backstage_open_leaves_the_card_then() {
+        let mut app = RustGisApp::with_sample();
+        app.fonts_frames = 2;
+        app.map.gpu_enabled = true;
+        app.ui.backstage = true;
+        app.map.gpu_errors.note(&egui_wgpu::wgpu::Error::OutOfMemory { source: "no room".into() });
+        let ctx = egui::Context::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| app.ui(ui));
+        frame.textures_delta.clear();
+        assert!(app.ui.backstage && !app.map.gpu_enabled);
+        assert!(format!("{:?}", app.session.notices.last()).contains("ran out of memory"));
+    }
+
+    /// A click on the status bar's GPU switch in the frame the card runs out of memory: the map
+    /// leaves the GPU and stays off it, rather than the click turning it back on after the switch
+    /// to the CPU.
+    #[test]
+    fn the_gpu_switch_clicked_as_the_card_runs_out_of_memory_leaves_the_gpu() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = true;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(2);
+        // Through AccessKit: one event, so the click is handled in the one frame that finds the
+        // card out of memory (a pointer click takes a frame for each of its three events).
+        h.get_by_label("GPU").click_accesskit();
+        h.state().map.gpu_errors.note(&egui_wgpu::wgpu::Error::OutOfMemory { source: "no room".into() });
+        h.step();
+        assert!(!h.state().map.gpu_enabled && !h.state().map.places_tilt_on_gpu(), "off the GPU");
+    }
+
+    /// The tilted map's kept mesh is placed on the GPU with the map on the CPU too (the default),
+    /// unless the user turned the GPU off, now or in the saved preference, or the card ran out of
+    /// memory. Turned on again, it is placed there again.
+    #[test]
+    fn the_kept_mesh_is_placed_on_the_gpu_unless_the_gpu_was_turned_off() {
+        let forced = std::env::var_os("RUSTGIS_GPU").is_some();
+        let with = |saved: Option<&'static str>| {
+            let load_pref: Box<dyn Fn(&str) -> Option<String>> =
+                Box::new(move |key| saved.filter(|_| key == "ui.map.gpu").map(String::from));
+            RustGisApp::with_sample().with_services(crate::Services { load_pref: Some(load_pref), ..crate::Services::default() })
+        };
+        let mut app = with(None);
+        assert!(app.map.places_tilt_on_gpu(), "never saved: the GPU isn't turned off");
+        assert!(with(Some("1")).map.places_tilt_on_gpu());
+        assert_eq!(with(Some("0")).map.places_tilt_on_gpu(), forced, "saved off");
+        // Turned off and on again, for this visit only too.
+        app.run("ui.map.gpu", serde_json::json!({"on": false, "remember": false})).unwrap();
+        assert!(!app.map.places_tilt_on_gpu());
+        app.run("ui.map.gpu", serde_json::json!({"on": true, "remember": false})).unwrap();
+        assert!(app.map.places_tilt_on_gpu());
+        // Running out of memory, with the map on the CPU or on the GPU.
+        for on_gpu in [false, true] {
+            let mut app = with(None);
+            app.map.gpu_enabled = on_gpu;
+            app.map.gpu_errors.note(&egui_wgpu::wgpu::Error::OutOfMemory { source: "no room".into() });
+            leave_gpu_if_out_of_memory(&mut app);
+            assert!(!app.map.places_tilt_on_gpu() && !app.map.gpu_enabled, "on the GPU: {on_gpu}");
+        }
+    }
+
+    /// An upload of the tilted map's kept mesh that runs out of memory on its worker (its own
+    /// error scope catches it, leaving the map on the card): the map view lets go of the placer,
+    /// so no mesh kept after it is sent, until GPU rendering is turned on again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_upload_out_of_memory_leaves_placement_on_the_cpu_until_the_gpu_is_turned_on() {
+        use crate::tilt_place::ToPlace;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew::without_display_handle());
+        let instance = pollster::block_on(setup.new_instance());
+        let Ok(rs) = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        )) else {
+            return;
+        };
+        let mut mesh = egui::Mesh::default();
+        for (x, y) in [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)] {
+            mesh.colored_vertex(egui::pos2(x, y), egui::Color32::RED);
+        }
+        mesh.add_triangle(0, 1, 2);
+        let (mesh, ground, up) = (Arc::new(mesh), Arc::new(vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]]), Arc::new(vec![0.0; 3]));
+        let (ctx, rect, cam) = (egui::Context::default(), Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)), Camera::world());
+        let ran_out = |phone: bool, gpu_enabled: bool| {
+            let mut app = RustGisApp::with_sample();
+            if phone {
+                app.chrome = Some(|_, _| {});
+            }
+            app.map.gpu_enabled = gpu_enabled;
+            app.map.render_state = Some(rs.clone());
+            app.map.hand_tilt_placer();
+            let placer = app.map.tilt_drape.placer().expect("placed on the GPU");
+            placer.fail_uploads(true);
+            assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 1, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_none());
+            leave_gpu_if_out_of_memory(&mut app);
+            assert!(!app.map.places_tilt_on_gpu() && app.map.gpu_enabled == gpu_enabled, "placed on the CPU, the map as it was");
+            app
+        };
+        // The phone has no GPU switch: until the app starts again.
+        let phone = ran_out(true, false);
+        assert_eq!(
+            phone.session.notices.last().map(|n| n.text.as_str()),
+            Some(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until the app is restarted."
+            )
+        );
+        // Desktop with GPU map rendering on: the switch already reads on, so off and on again.
+        let gpu_on = ran_out(false, true);
+        assert_eq!(
+            gpu_on.session.notices.last().map(|n| n.text.as_str()),
+            Some(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned off and on again."
+            )
+        );
+        let mut app = ran_out(false, false);
+        assert_eq!(
+            app.session.notices.last().map(|n| n.text.as_str()),
+            Some(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned on again."
+            )
+        );
+        // The next frame: no placer, so the next mesh kept is sent nowhere.
+        app.map.hand_tilt_placer();
+        assert!(app.map.tilt_drape.placer().is_none(), "nothing sent to the GPU");
+        // GPU rendering turned on: placed on the GPU again.
+        app.run("ui.map.gpu", serde_json::json!({"on": true, "remember": false})).unwrap();
+        app.map.hand_tilt_placer();
+        let placer = app.map.tilt_drape.placer().expect("placed on the GPU again");
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 2, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_some());
+        // A mesh that failed on the current placer, or a late OOM report from an upload started
+        // before GPU rendering is turned on, cannot undo the enable or keep that mesh on the CPU.
+        let old_flag = Arc::clone(&app.map.placing_ran_out);
+        placer.fail_uploads(true);
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 20, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_none());
+        app.run("ui.map.gpu", serde_json::json!({"on": true, "remember": false})).unwrap();
+        assert!(app.map.tilt_drape.placer().is_none(), "retained placer dropped on enable");
+        old_flag.store(true, Ordering::SeqCst);
+        leave_gpu_if_out_of_memory(&mut app);
+        assert!(app.map.places_tilt_on_gpu(), "late OOM from earlier enable ignored");
+        app.map.hand_tilt_placer();
+        let placer = app.map.tilt_drape.placer().expect("fresh placer on enable");
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 20, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_some());
+        // The placer gone while its upload runs (another project opened, or a system short of
+        // memory), and the upload then running out: still said, and nothing placed on the GPU.
+        for gone in ["another project", "short of memory"] {
+            let mut app = RustGisApp::with_sample();
+            app.map.render_state = Some(rs.clone());
+            app.map.hand_tilt_placer();
+            let placer = app.map.tilt_drape.placer().expect("placed on the GPU");
+            placer.hold_uploads(true);
+            placer.fail_uploads(true);
+            let kept = ToPlace { id: 3, mesh: &mesh, ground: &ground, up: &up, cam };
+            assert!(placer.shape(&ctx, kept, rect, &cam).is_none(), "{gone}: nothing on the GPU yet");
+            if gone == "another project" {
+                app.map.project = Some(1);
+                app.map.follow_project(2);
+            } else {
+                app.release_memory();
+            }
+            drop(placer);
+            assert!(app.map.tilt_drape.placer().is_none(), "{gone}: the placer let go");
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !app.map.placing_ran_out.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < end, "{gone}: the upload never ran out");
+                std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: the upload's worker has no signal a test can wait on.
+            }
+            leave_gpu_if_out_of_memory(&mut app);
+            assert!(!app.map.places_tilt_on_gpu(), "{gone}: placed on the CPU");
+            assert!(app.session.notices.last().is_some_and(|n| n.text.contains("3D layers")), "{gone}: said");
+            app.map.hand_tilt_placer();
+            assert!(app.map.tilt_drape.placer().is_none(), "{gone}: nothing sent to the GPU");
+        }
+    }
+
     /// A map whose relief casts shadows is drawn again as the tile cache's generation moves, which
     /// the shadows' landing moves, though it fetches no tiles: a map of a DEM alone gets its
     /// shadows without being moved. Without shadows (or hidden) it isn't.
@@ -8561,7 +8851,7 @@ mod tests {
         assert!(h.query_by_label("Convert to Shape…").is_none());
         h.get_by_label("Change class").click();
         h.run();
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "shrub").click();
+        h.get_by_role_and_label(egui::accesskit::Role::RadioButton, "shrub").click();
         h.run();
         assert_eq!(crate::annotation_classes::drawing_attributes(h.state()).unwrap(), json!({"class":"tree"}));
         let after = geojson(h.state());
@@ -10368,6 +10658,114 @@ mod tests {
         say_locked_tile_labels(&mut app);
         let said = said_with(&app, mark, LossCode::DroppedLockedTileLabel);
         assert!(said.len() == 2 && said[1].contains("Places"), "named for the first map too: {said:?}");
+        // #5115 (9a): switching back under the same lock does not name already-named layers again.
+        app.run("map.activate", json!({"name": "Second"})).expect("activate the second map again");
+        say_locked_tile_labels(&mut app);
+        assert_eq!(
+            said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(),
+            2,
+            "returning to the second map under the same lock must not name its tile layers again"
+        );
+        app.run("map.activate", json!({"name": name})).expect("activate the first map again");
+        say_locked_tile_labels(&mut app);
+        assert_eq!(
+            said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(),
+            2,
+            "returning to the first map under the same lock must not name its tile layers again"
+        );
+        // Unlocking an inactive map while another map paints clears its notice state, so a later
+        // lock on it names its tile layers again.
+        app.run("map.activate", json!({"name": "Second"})).expect("activate the second map");
+        app.session.map_mut().label_lock = None;
+        let Some(m) = app.session.project.maps.get_mut(first) else { panic!("the first map") };
+        m.label_lock = None;
+        say_locked_tile_labels(&mut app);
+        let Some(m) = app.session.project.maps.get_mut(first) else { panic!("the first map") };
+        m.label_lock = Some(Vec::new());
+        app.run("map.activate", json!({"name": name})).expect("activate the first map for new lock");
+        say_locked_tile_labels(&mut app);
+        let said = said_with(&app, mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 3 && said[2].contains("Places"), "a new lock after unlocking while inactive names again: {said:?}");
+    }
+
+    /// #5115 (9b): renaming a tile layer or changing its URL (as the time slider does) while the
+    /// same lock holds does not name it again; unlocking and locking again names it once more.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn renaming_or_stepping_a_tile_layer_under_a_lock_does_not_name_it_again() {
+        let mut app = RustGisApp::with_sample();
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        app.run("map.addTiles", json!({"url": "https://rename-lock.test/2026-01-01/{z}/{x}/{y}.pbf", "kind": "vector", "name": "Places"}))
+            .expect("vector tiles");
+        let mark = app.session.notice_mark();
+        app.session.map_mut().label_lock = Some(Vec::new());
+        say_locked_tile_labels(&mut app);
+        assert_eq!(said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(), 1, "named once when locked");
+        app.run("map.setTiles", json!({"index": 0, "rename": "Renamed Places"})).expect("rename tile layer");
+        say_locked_tile_labels(&mut app);
+        assert_eq!(
+            said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(),
+            1,
+            "renaming a tile layer under the same lock must not name it again"
+        );
+        app.session.map_mut().tiles[0].url = "https://rename-lock.test/2026-01-02/{z}/{x}/{y}.pbf".into();
+        app.session.revision += 1;
+        say_locked_tile_labels(&mut app);
+        assert_eq!(
+            said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(),
+            1,
+            "changing a tile layer's URL under the same lock must not name it again"
+        );
+        app.session.map_mut().label_lock = None;
+        say_locked_tile_labels(&mut app);
+        app.session.map_mut().label_lock = Some(Vec::new());
+        say_locked_tile_labels(&mut app);
+        let said = said_with(&app, mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 2 && said[1].contains("Renamed Places"), "a new lock names the layer again: {said:?}");
+    }
+
+    /// #5115 (4): the second map of a side-by-side view holding a lock over tile labels emits
+    /// `dropped.locked-tile-label` once, and does not repeat it when repainted or made active.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_side_by_side_map_with_a_held_lock_names_its_tile_layers() {
+        use rustgis_engine::map::tiles::{TileKind, TileLayer};
+        use rustgis_engine::render::rustgis_tiles::{cache, mvt};
+        let _turn = crate::fetching::turn();
+        let empty = mvt::encode(&mvt::Tile { layers: Vec::new() });
+        cache::set_fetcher(move |_, done| done(Ok(empty.clone())));
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = false;
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        let first = app.session.project.active_map;
+        app.run("map.new", json!({"name": "Second"})).expect("a second map");
+        app.run("map.projection", json!({"type": "mercator"})).expect("mercator");
+        let Some(m) = app.session.project.maps.get_mut(first) else { panic!("the first map") };
+        m.tiles.push(TileLayer::new("Split Places", TileKind::Vector, "https://split-lock.test/{z}/{x}/{y}.pbf"));
+        m.label_display.locked = true;
+        m.label_lock = Some(Vec::new());
+        let mark = app.session.notice_mark();
+        let ctx = egui::Context::default();
+        let paint_other = |app: &mut RustGisApp| {
+            let input = egui::RawInput { max_texture_side: Some(4096), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                split_view(app, ui, first, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+            });
+            output.textures_delta.clear();
+        };
+        paint_other(&mut app);
+        let said = said_with(&app, mark, LossCode::DroppedLockedTileLabel);
+        assert!(said.len() == 1 && said[0].contains("Split Places"), "the side-by-side map names its tile layers: {said:?}");
+        paint_other(&mut app);
+        assert_eq!(said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(), 1, "not named again on repaint");
+        let first_name = app.session.project.maps.get(first).map(|m| m.name.clone()).unwrap_or_default();
+        app.run("map.activate", json!({"name": first_name})).expect("activate the first map");
+        say_locked_tile_labels(&mut app);
+        assert_eq!(
+            said_with(&app, mark, LossCode::DroppedLockedTileLabel).len(),
+            1,
+            "not named again when made active under the same lock"
+        );
     }
 
     /// #4607: a tilted view places its labels afresh, tile labels too, so a lock held there hides

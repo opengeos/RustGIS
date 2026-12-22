@@ -15,7 +15,7 @@ use super::{GpkgSource, PAGE_CACHE_KIB, err, quote};
 use crate::columns::{BuiltRows, ReadBuilder};
 use crate::source::Batch;
 use crate::source::chunk_memory::ReadRows;
-use crate::{DataError, Feature, Result};
+use crate::{DataError, Feature, Field, Result};
 use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
@@ -161,12 +161,16 @@ impl GpkgSource {
     /// at a time, and keeps a column's encoding within it as the read on one connection does; one
     /// that can't take more stops, and the rows from its range on are read on one connection,
     /// which refuses them as it would have.
+    ///
+    /// With `only`, every connection reads just those fields and no geometry, as
+    /// [`GpkgSource::visit_rows`] does with them.
     pub(super) fn visit_whole_in_parts(
         &self,
         check_workspace: &dyn Fn(usize) -> Result<()>,
         workspace_left: &dyn Fn() -> usize,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
         parts: &mut dyn FnMut(BuiltRows, usize) -> Result<()>,
+        only: Option<&[Field]>,
         split: Split,
     ) -> Result<Batch> {
         let mut sink = ReadRows::Whole { check_workspace, workspace_left: None, visit, split: None };
@@ -179,12 +183,12 @@ impl GpkgSource {
             planned = self.plan(range_rows, check_workspace)?;
         }
         let Some((snapshot, ranges, fixed)) = planned.filter(|(_, ranges, _)| ranges.len() >= 2) else {
-            let (mut out, part_kept) = self.visit_rows_in(None, &mut sink, Some(workspace_left), None, Scope::WHOLE)?;
+            let (mut out, part_kept) = self.visit_rows_in(None, &mut sink, Some(workspace_left), only, Scope::WHOLE)?;
             out.notes.extend(super::super::split::lost_note(&sink, part_kept));
             return Ok(out);
         };
         let threads = threads.min(ranges.len());
-        let width = self.info.fields.len();
+        let width = only.unwrap_or(&self.info.fields).len();
         let mut out = Batch { complete: true, ..Batch::default() };
         let counts = sink.reserve_counts(width, [&mut out.unread_dates, &mut out.rounded_dates, &mut out.not_utf8], fixed)?;
         let fixed = fixed.saturating_add(counts);
@@ -192,26 +196,31 @@ impl GpkgSource {
         let room = AtomicUsize::new(workspace_left().saturating_sub(fixed));
         let stop = Arc::new(AtomicBool::new(false));
         let probe = crate::progress::current();
+        // Each worker opens the database again, so the run's guard goes with it.
+        let guard = crate::open_guard::current();
         let mut part_kept = 0usize;
         let ended = std::thread::scope(|scope| {
             let mut taken = Vec::with_capacity(threads);
             for first in 0..threads {
                 let (tx, rx) = mpsc::sync_channel::<Done>(1);
                 taken.push(rx);
-                let (ranges, room, stop, probe) = (&ranges, &room, stop.clone(), probe.clone());
+                let (ranges, room, stop, probe, guard) = (&ranges, &room, stop.clone(), probe.clone(), guard.clone());
                 // A thread the system refuses drops its sender: its first range ends the split.
                 let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
-                    self.work(
-                        ranges,
-                        first,
-                        threads,
-                        room,
-                        stop,
-                        probe,
-                        #[cfg(test)]
-                        split.stop_at,
-                        &tx,
-                    );
+                    crate::open_guard::with_guard(guard, || {
+                        self.work(
+                            ranges,
+                            first,
+                            threads,
+                            room,
+                            stop,
+                            probe,
+                            only,
+                            #[cfg(test)]
+                            split.stop_at,
+                            &tx,
+                        );
+                    });
                 });
             }
             let ended = self.join(&taken, &ranges, &room, fixed, workspace_left, parts, &mut out, &mut part_kept);
@@ -223,7 +232,7 @@ impl GpkgSource {
         if let Some(keys) = ended? {
             // On the reading thread's connection, in the snapshot the workers read.
             let scope = Scope { keys, conn: Some(&snapshot.0), cache_kib: PAGE_CACHE_KIB, begun: true };
-            let (rest, kept) = self.visit_rows_in(None, &mut sink, Some(workspace_left), None, scope)?;
+            let (rest, kept) = self.visit_rows_in(None, &mut sink, Some(workspace_left), only, scope)?;
             add(&mut out, rest);
             part_kept = part_kept.saturating_add(kept);
         }
@@ -367,6 +376,7 @@ impl GpkgSource {
         room: &AtomicUsize,
         stop: Arc<AtomicBool>,
         probe: Option<Arc<dyn crate::progress::Probe>>,
+        only: Option<&[Field]>,
         #[cfg(test)] stop_at: Option<i64>,
         tx: &mpsc::SyncSender<Done>,
     ) {
@@ -380,6 +390,7 @@ impl GpkgSource {
                 a,
                 b,
                 room,
+                only,
                 #[cfg(test)]
                 stop_at,
                 &counting,
@@ -397,8 +408,16 @@ impl GpkgSource {
 
     /// Range `a..=b` built into columns, taking from `room` what it holds; `None` when it can't be
     /// read whole.
-    fn read_range(&self, a: i64, b: i64, room: &AtomicUsize, #[cfg(test)] stop_at: Option<i64>, counting: &Counting) -> Option<Done> {
-        let fields = &self.info.fields;
+    fn read_range(
+        &self,
+        a: i64,
+        b: i64,
+        room: &AtomicUsize,
+        only: Option<&[Field]>,
+        #[cfg(test)] stop_at: Option<i64>,
+        counting: &Counting,
+    ) -> Option<Done> {
+        let fields = only.unwrap_or(&self.info.fields);
         let builder = RefCell::new(ReadBuilder::new(fields));
         let held = Cell::new(ReadBuilder::empty_bytes());
         let allowance = Cell::new(0usize);
@@ -446,7 +465,7 @@ impl GpkgSource {
         let mut sink = ReadRows::Whole { check_workspace: &check, workspace_left: None, visit: &mut push, split: None };
         let scope = Scope { keys: Keys::Between(a, b), conn: None, cache_kib: SMALL_CACHE_KIB, begun: true };
         counting.rows.store(0, Relaxed);
-        let read = self.visit_rows_in(None, &mut sink, Some(&left), None, scope);
+        let read = self.visit_rows_in(None, &mut sink, Some(&left), only, scope);
         drop(sink);
         let Ok((batch, part_kept)) = read else {
             drop(builder);
@@ -577,10 +596,14 @@ mod tests {
 
     /// The whole read of `path` into columns, within `budget`, split as `split` says.
     fn read(path: &std::path::Path, split: Split, budget: u64) -> crate::Result<Read> {
-        let source = super::GpkgSource::open(path, None).unwrap();
+        read_source(&super::GpkgSource::open(path, None).unwrap(), split, budget)
+    }
+
+    /// [`read`] of a source already open.
+    fn read_source(source: &super::GpkgSource, split: Split, budget: u64) -> crate::Result<Read> {
         let before = JOINED.with(Cell::get);
         SPLIT.with(|s| s.set(Some(split)));
-        let read = crate::source::read_chunks(&source, budget, None);
+        let read = crate::source::read_chunks(source, budget, None);
         SPLIT.with(|s| s.set(None));
         let (batch, features) = read?;
         let counts = vec![
@@ -628,6 +651,41 @@ mod tests {
         assert!(split.joined > 0 && split.joined < one.features.len() as u64, "{} of {}", split.joined, one.features.len());
         assert!(split.features == one.features, "a worker stopped: other features");
         assert_eq!(split.counts, one.counts, "a worker stopped");
+    }
+
+    /// A read of some fields alone ([`crate::source::materialize_fields`]) is split as a whole read
+    /// is, and gives what it gives on one connection: the same rows, ids and values, the same
+    /// counts and notes; and so when a worker stops part way. Asked for every field, too.
+    #[test]
+    fn a_split_read_of_some_fields_gives_what_one_connection_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), true);
+        let source = super::GpkgSource::open(&path, None).unwrap();
+        let fields = |split: Split, keep: &[usize]| {
+            let before = JOINED.with(Cell::get);
+            SPLIT.with(|s| s.set(Some(split)));
+            let read = crate::source::materialize_fields(&source, keep).unwrap();
+            SPLIT.with(|s| s.set(None));
+            let (ds, report) = read.unwrap();
+            (ds, report, JOINED.with(Cell::get) - before)
+        };
+        for keep in [&[0usize, 3, 5][..], &[1], &[0, 1, 2, 3, 4, 5]] {
+            let (one, report, joined) = fields(threads(1), keep);
+            assert_eq!(joined, 0);
+            assert!(one.features.len() > 16_000, "{}", one.features.len());
+            assert!((0..one.features.len()).all(|r| one.features.geometry(r).is_none()));
+            assert!(report.skipped > 0, "{report:?}");
+            for n in [2, 3, 4] {
+                let (split, split_report, joined) = fields(threads(n), keep);
+                assert!(joined > 0, "{keep:?} on {n} threads: no rows from the workers");
+                assert!(split == one, "{keep:?} on {n} threads: other rows");
+                assert_eq!(split_report, report, "{keep:?} on {n} threads");
+            }
+            let (split, split_report, joined) = fields(Split { stop_at: Some(12_000), ..threads(3) }, keep);
+            assert!(joined > 0 && joined < one.features.len() as u64, "{joined} of {}", one.features.len());
+            assert!(split == one, "{keep:?}, a worker stopped: other rows");
+            assert_eq!(split_report, report, "{keep:?}, a worker stopped");
+        }
     }
 
     /// Where every row is read, the parts are those one connection builds, row for row.
@@ -702,6 +760,45 @@ mod tests {
         assert!(matches!(error, crate::DataError::Cancelled), "{error}");
         let done = probe.done.load(Relaxed);
         assert!(done < 17_000, "{done} rows counted");
+    }
+
+    /// A probe that makes a folder where the database's shared-memory index goes as the read
+    /// begins to count: the reading thread's connection is open then, and no worker has started.
+    struct Swapped(std::path::PathBuf);
+
+    impl crate::progress::Probe for Swapped {
+        fn cancelled(&self) -> bool {
+            false
+        }
+        fn begin(&self, _total: u64) {
+            std::fs::create_dir(&self.0).unwrap();
+        }
+        fn advance(&self, _n: u64) {}
+    }
+
+    /// The workers open the database under the guard of the run that reads it, not only the one it
+    /// was opened under: a file beside it swapped after the reading thread's check stops them, and
+    /// the rows are read on the connection that passed.
+    #[test]
+    fn a_split_reads_workers_open_under_the_runs_guard() {
+        use crate::open_guard::{Guard, with_guard};
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), true);
+        let one = read(&path, threads(1), 1 << 40).unwrap();
+        // Opened with no guard, so the source keeps none for its workers to check.
+        let source = super::GpkgSource::open(&path, None).unwrap();
+        let guard = Guard::new(Vec::new(), std::slice::from_ref(&path), "run it yourself").inside(dir.path().canonicalize().unwrap());
+
+        let plain = with_guard(Some(guard.clone()), || read_source(&source, threads(4), 1 << 40)).unwrap();
+        assert!(plain.joined > 0, "the guard lets workers open an unchanged database");
+
+        let shm = dir.path().join("split.gpkg-shm");
+        let _probe = crate::progress::install(Some(std::sync::Arc::new(Swapped(shm.clone()))));
+        let swapped = with_guard(Some(guard), || read_source(&source, threads(4), 1 << 40)).unwrap();
+        assert!(shm.is_dir());
+        assert_eq!(swapped.joined, 0, "rows joined from workers the run's guard refuses");
+        assert!(swapped.features == one.features);
+        assert_eq!(swapped.counts, one.counts);
     }
 
     /// The memory budget: a split read takes what one connection takes, and past it refuses as

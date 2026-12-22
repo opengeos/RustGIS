@@ -2730,10 +2730,10 @@ fn flatgeobuf_area_temporal_filter_agrees_with_and_without_ranges() {
     let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
     let filter = "issued = '2026-03-05T00:00:00Z' AND raw <> '2026-03-05T00:00:00Z'";
     let (send, receive) = std::sync::mpsc::channel();
-    read_url_extent(url, extent, Some(filter.into()), Vec::new(), Box::new(move |result| send.send(result).unwrap()));
+    read_url_extent(url, extent, Some(filter.into()), Vec::new(), None, Box::new(move |result| send.send(result).unwrap()));
     // test-wait: a range reader that fails to deliver its result should fail the test.
     let (ranged, _) = receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap().unwrap();
-    let (fallback, _) = read_downloaded_extent(url, bytes, extent, Some(filter), &[]).unwrap();
+    let (fallback, _) = read_downloaded_extent(url, bytes, extent, Some(filter), &[], None).unwrap();
     for result in [ranged, fallback] {
         assert_eq!(result.features.len(), 1);
         assert_eq!(result.fields[0].ty, FieldType::DateTime);
@@ -2757,11 +2757,11 @@ fn vector_area_query_refuses_an_ambiguous_area_as_a_definition_query_does() {
         remote::testing::serve(&url, bytes.clone());
         let ranged = |filter: &str| {
             let (send, receive) = std::sync::mpsc::channel();
-            read_url_extent(&url, extent, Some(filter.into()), Vec::new(), Box::new(move |result| send.send(result).unwrap()));
+            read_url_extent(&url, extent, Some(filter.into()), Vec::new(), None, Box::new(move |result| send.send(result).unwrap()));
             // test-wait: a range reader that fails to deliver its result should fail the test.
             receive.recv_timeout(std::time::Duration::from_secs(5)).unwrap()
         };
-        let fallback = |filter: &str| read_downloaded_extent(&url, bytes.clone(), extent, Some(filter), &[]);
+        let fallback = |filter: &str| read_downloaded_extent(&url, bytes.clone(), extent, Some(filter), &[], None);
         let (loaded, _) = fallback("kind > 0").unwrap();
         assert_eq!(loaded.features.len(), 2, "{ext}");
         // A measure the expression never reaches for a row still counts it, as on the layer.
@@ -2787,14 +2787,14 @@ fn vector_area_query_refuses_row_numbers_and_unknown_files() {
     let extent = Extent::new(0.0, 0.0, 2.0, 2.0);
     let url = "https://test.example/numbered.fgb";
     // The file's order isn't the layer's, and there is no layer yet to number.
-    let error = read_downloaded_extent(url, bytes.clone(), extent, Some("@row_number = 1"), &[]).unwrap_err().to_string();
+    let error = read_downloaded_extent(url, bytes.clone(), extent, Some("@row_number = 1"), &[], None).unwrap_err().to_string();
     assert!(error.contains("@row_number"), "{error}");
-    assert!(read_downloaded_extent(url, bytes.clone(), extent, Some("kind = 1"), &[]).is_ok());
+    assert!(read_downloaded_extent(url, bytes.clone(), extent, Some("kind = 1"), &[], None).is_ok());
     // A FlatGeobuf has no nested columns to read: refused, not left unread.
     let columns = ["names.primary".to_string()];
-    let error = read_downloaded_extent(url, bytes.clone(), extent, None, &columns).unwrap_err().to_string();
+    let error = read_downloaded_extent(url, bytes.clone(), extent, None, &columns, None).unwrap_err().to_string();
     assert!(error.contains(ONLY_GEOPARQUET_COLUMNS), "{error}");
-    let error = read_downloaded_extent("https://test.example/points.csv", bytes, extent, None, &[]).unwrap_err().to_string();
+    let error = read_downloaded_extent("https://test.example/points.csv", bytes, extent, None, &[], None).unwrap_err().to_string();
     assert!(error.contains("only FlatGeobuf and GeoParquet"), "{error}");
 }
 
@@ -2832,6 +2832,46 @@ fn vector_area_query_counts_only_matching_rows() {
             local.read_url_area(&req, filter.as_ref())
         });
     }
+}
+
+/// A GeoParquet whose row groups' own statistics bound them, with no covering, is read by range:
+/// only the row groups a view meets are fetched, with the features the file on disk gives and
+/// nothing said. One whose statistics leave a group unbounded is downloaded whole instead.
+#[test]
+fn geoparquet_by_address_by_its_statistics() {
+    // 20 strips of 2 000 points, one a row group.
+    let mut groups = Vec::new();
+    let mut boxes = Vec::new();
+    for s in 0..20 {
+        let x = f64::from(s) * 5.0;
+        groups.push((0..2000).map(|i| Some(Geometry::Point(Coord::new(x + f64::from(i % 50) * 0.1, f64::from(i / 50) * 0.1)))).collect());
+        boxes.push(Some([x, x + 4.9, 0.0, 3.9]));
+    }
+    let bytes = parquet::native_test_file(&groups, false, &boxes);
+    let url = "https://test.example/native-stats.parquet";
+    let sent = remote::testing::serve(url, bytes.clone());
+    let src = open_driven(url);
+    assert!(src.info().notes.is_empty(), "{:?}", src.info().notes);
+    assert_eq!(src.info().extent, Extent::new(0.0, 0.0, 95.0 + 4.9, 3.9));
+    let opened = sent.load(std::sync::atomic::Ordering::Relaxed);
+    let req = Request { extent: Some(Extent::new(50.0, 0.0, 51.0, 1.0)), limit: 10_000, own: None };
+    let got = src.read(&req).unwrap();
+    let local = open_bytes("native-stats.parquet", bytes.clone(), None).unwrap().read(&req).unwrap();
+    let ids = |b: &Batch| b.features.iter().map(|f| f.id).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(got.features.len(), 121);
+    assert_eq!(ids(&got), ids(&local));
+    // The footer, then one row group's geometry.
+    let fetched = sent.load(std::sync::atomic::Ordering::Relaxed) - opened;
+    assert!(fetched < bytes.len() / 8, "fetched {fetched} of {} bytes", bytes.len());
+    // Opening and reading together, footer included, take well under the whole file.
+    let total = sent.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(total < bytes.len() / 2, "sent {total} of {} bytes", bytes.len());
+
+    boxes[7] = None;
+    let url = "https://test.example/native-stats-unbounded.parquet";
+    remote::testing::serve(url, parquet::native_test_file(&groups, false, &boxes));
+    let e = open_url_blocking(url).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains(remote::READ_WHOLE), "{e}");
 }
 
 #[test]
@@ -4738,9 +4778,9 @@ fn a_sampled_geoparquet_says_only_what_its_features_lose() {
     }
 }
 
-/// A GeoParquet whose columns RustGIS has no field type for (a decimal too wide for a 64-bit
-/// integer, binary, a list, a struct, a leaf beside the bbox covering's box) are said and left
-/// out, while dates and timestamps become native values; the box's
+/// A GeoParquet whose columns RustGIS has no field type for (binary, a list, a struct, a leaf
+/// beside the bbox covering's box) are said and left out, while dates and timestamps become native
+/// values and a decimal stored as bytes a number; the box's
 /// zmin and zmax aren't, and a file of ordinary columns says nothing.
 #[test]
 fn geoparquet_columns_not_kept_or_read_as_numbers_are_said() {
@@ -4801,15 +4841,15 @@ fn geoparquet_columns_not_kept_or_read_as_numbers_are_said() {
     w.write(&RecordBatch::try_new(schema, cols).unwrap()).unwrap();
     w.close().unwrap();
 
-    let left_out = "5 columns of types RustGIS has no field for were left out: \
-                    price (decimal), photo (binary), tags (list), extra (struct), geometry_bbox (struct)";
+    let left_out = "4 columns of types RustGIS has no field for were left out: \
+                    photo (binary), tags (list), extra (struct), geometry_bbox (struct)";
     // Read in place: the source's notes, which adding the layer gives as notices.
     let src = open_path(&path, None).unwrap();
     let info = src.info();
     assert_eq!(info.notes[0].loss, Some(crate::loss::LossCode::DroppedColumn));
     assert_eq!(info.notes.texts().collect::<Vec<_>>(), vec![left_out.to_string()]);
     let names: Vec<&str> = info.fields.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["name", "seen", "logged", "day"]);
+    assert_eq!(names, ["name", "price", "seen", "logged", "day"]);
     // Read whole: the same, in the read's report, and the values as said.
     let (ds, report) = materialize(src.as_ref()).unwrap();
     assert_eq!(report.messages.texts().collect::<Vec<_>>(), vec![format!("columns: {left_out}")]);
@@ -4817,6 +4857,7 @@ fn geoparquet_columns_not_kept_or_read_as_numbers_are_said() {
         ds.features[0].attrs,
         vec![
             Value::Text("a".into()),
+            Value::Float(123.45),
             Value::DateTime(crate::DateTime::with_offset(1_790_856_000_000_000, 0).unwrap()),
             Value::DateTime(crate::DateTime::local(1_790_856_000_000_000).unwrap()),
             Value::Date(crate::Date::from_days(20_727).unwrap())
@@ -7301,7 +7342,7 @@ fn geoparquet_field_range_refuses_unsigned_and_missing_statistics() {
     assert!(kinds.contains(&("count", FieldType::Integer)) && kinds.contains(&("bare", FieldType::Double)), "{kinds:?}");
     assert_eq!(source.field_range("count"), None);
     assert_eq!(source.field_range("bare"), None);
-    assert_eq!(source.field_range("price"), Some((-50.0 * 10f64.powi(-2), 12_345.0 * 10f64.powi(-2))));
+    assert_eq!(source.field_range("price"), Some((-0.5, 123.45)));
     let (lo, hi) = source.field_range("big").unwrap();
     assert!(i128::from(big) <= hi as i128 && lo as i128 <= -i128::from(big), "{lo} {hi}");
 }

@@ -832,6 +832,19 @@ pub trait FeatureSource: Send + Sync {
     ) -> Option<Result<Batch>> {
         None
     }
+    /// Like `visit_whole_fields_with_workspace`, for a source that may also build rows into
+    /// columns on threads of its own, as [`FeatureSource::visit_whole_rows_in_parts`] does.
+    #[doc(hidden)]
+    fn visit_whole_fields_in_parts(
+        &self,
+        keep: &[usize],
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+        _parts: &mut dyn FnMut(crate::columns::BuiltRows, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        self.visit_whole_fields_with_workspace(keep, check_workspace, workspace_left, visit)
+    }
     /// Whether [`FeatureSource::visit_ids_chunks`] is available.
     fn visits_ids(&self) -> bool {
         false
@@ -1009,6 +1022,26 @@ pub trait FeatureSource: Send + Sync {
     fn read_columns(&mut self, _paths: &[String]) -> bool {
         false
     }
+    /// The nested columns [`FeatureSource::read_columns`] can read that aren't read yet, each by
+    /// its path with its kind (a GeoParquet's, [`parquet::ParquetSource::nested_columns`]): none
+    /// for a source that has none.
+    fn nested_columns(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// The non-main geometry column this source was opened at (a GeoParquet's `"layer"`, when it
+    /// differs from the file's main column), kept in `SourceLayer::table` so a saved project
+    /// reopens at that column. `None` for any other source, or a GeoParquet opened at its main
+    /// column.
+    fn geometry_column(&self) -> Option<&str> {
+        None
+    }
+
+    /// Reads the source's coordinates in `crs`, whatever its file declares (`crs` of Add Data).
+    /// Only a GeoParquet can; its notes then name a usable system the file declared that `crs` sets
+    /// aside. Whether the source changed: `false` when it can't take a system or reads in `crs` already.
+    fn assign_crs(&mut self, _crs: crate::raster::Crs) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Opens a file through its provider. `layer` names a table in a GeoPackage (default: the first).
@@ -1019,25 +1052,26 @@ pub fn open_path(path: &Path, layer: Option<&str>) -> Result<Box<dyn FeatureSour
 /// Opens a linked file. GeoJSON reads properties by name and presents the saved names first.
 /// Formats with a declared column order retain that order.
 pub fn open_path_for_fields(path: &Path, layer: Option<&str>, saved: &[crate::Field]) -> Result<Box<dyn FeatureSource>> {
-    open_path_with_lidar_crs(path, layer, saved, None)
+    open_path_with_crs(path, layer, saved, None)
 }
 
-/// Opens a linked file, interpreting LAS/LAZ coordinates in the supplied CRS when given.
-pub fn open_path_with_lidar_crs(
+/// Opens a linked file, its LAS/LAZ or GeoParquet coordinates read in `crs` when given, whatever
+/// the file declares (other files take no system here).
+pub fn open_path_with_crs(
     path: &Path,
     layer: Option<&str>,
     saved: &[crate::Field],
-    lidar_crs: Option<crate::raster::Crs>,
+    crs: Option<crate::raster::Crs>,
 ) -> Result<Box<dyn FeatureSource>> {
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => parquet::open_any_path(path, &name),
+        "parquet" | "geoparquet" => parquet::open_any_path(path, &name, layer, crs),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_path(path, &name)?)),
-        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path_with_crs(path, &name, lidar_crs)?)),
+        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_path_with_crs(path, &name, crs)?)),
         "vpc" => {
             // A saved layer's colour fields are kept, though no tile the list names now has any.
             let colours = saved.iter().any(|f| f.name == "red");
-            Ok(Box::new(lidar::LidarSource::open_vpc(path, &name, lidar_crs, colours)?))
+            Ok(Box::new(lidar::LidarSource::open_vpc(path, &name, crs, colours)?))
         }
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => Ok(Box::new(gpkg::GpkgSource::open(path, layer)?)),
@@ -1072,23 +1106,24 @@ impl AsRef<[u8]> for Shared {
 
 /// Opens a file held in memory, sharing its bytes rather than copying them.
 pub fn open_shared(file_name: &str, bytes: std::sync::Arc<Vec<u8>>, layer: Option<&str>) -> Result<Box<dyn FeatureSource>> {
-    open_shared_with_lidar_crs(file_name, bytes, layer, None)
+    open_shared_with_crs(file_name, bytes, layer, None)
 }
 
-/// Opens a shared upload, interpreting LAS/LAZ coordinates in the supplied CRS when given.
-pub fn open_shared_with_lidar_crs(
+/// Opens a shared upload, its LAS/LAZ or GeoParquet coordinates read in `crs` when given
+/// ([`open_path_with_crs`]).
+pub fn open_shared_with_crs(
     file_name: &str,
     bytes: std::sync::Arc<Vec<u8>>,
     layer: Option<&str>,
-    lidar_crs: Option<crate::raster::Crs>,
+    crs: Option<crate::raster::Crs>,
 ) -> Result<Box<dyn FeatureSource>> {
     let path = Path::new(file_name);
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
     let bytes = Shared(bytes);
     match ext(path).as_str() {
-        "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name),
+        "parquet" | "geoparquet" => parquet::open_any_shared(bytes, &name, layer, crs),
         "fgb" => Ok(Box::new(fgb::FgbSource::open_shared(bytes, &name)?)),
-        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes_with_crs(bytes.as_ref(), &name, lidar_crs)?)),
+        "las" | "laz" => Ok(Box::new(lidar::LidarSource::open_bytes_with_crs(bytes.as_ref(), &name, crs)?)),
         "vpc" => Err(DataError::Format(crate::vpc::NEEDS_ITS_TILES.into())),
         // The desktop reads GeoPackages with SQLite (and its R-tree); the browser, which has no
         // SQLite, with the pure-Rust reader.
@@ -1127,16 +1162,21 @@ fn url_name(url: &str) -> String {
 /// One attempt at opening a file by its web address from what is fetched of it so far: fails
 /// with [`remote::NEED`] until its header (or footer) is in. See [`open_url`].
 pub fn open_url_now(url: &str) -> Result<Box<dyn FeatureSource>> {
-    open_file_now(remote::file(url))
+    open_url_now_in(url, None)
 }
 
-/// [`open_url_now`] from `file`: a drive's reads note what they miss on the file it fetches for,
+/// [`open_url_now`], a GeoParquet's coordinates read in `crs` when given, whatever it declares.
+pub fn open_url_now_in(url: &str, crs: Option<crate::raster::Crs>) -> Result<Box<dyn FeatureSource>> {
+    open_file_now(remote::file(url), crs)
+}
+
+/// [`open_url_now_in`] from `file`: a drive's reads note what they miss on the file it fetches for,
 /// even after other files pushed it out of those kept.
-fn open_file_now(file: std::sync::Arc<remote::Remote>) -> Result<Box<dyn FeatureSource>> {
-    open_file_for(file, false)
+fn open_file_now(file: std::sync::Arc<remote::Remote>, crs: Option<crate::raster::Crs>) -> Result<Box<dyn FeatureSource>> {
+    open_file_for(file, false, crs)
 }
 
-fn open_file_for(file: std::sync::Arc<remote::Remote>, area: bool) -> Result<Box<dyn FeatureSource>> {
+fn open_file_for(file: std::sync::Arc<remote::Remote>, area: bool, crs: Option<crate::raster::Crs>) -> Result<Box<dyn FeatureSource>> {
     let url = crate::login_address::inner(crate::s3_address::inner(file.url()));
     let name = url_name(url);
     let lower = url.to_ascii_lowercase();
@@ -1144,7 +1184,7 @@ fn open_file_for(file: std::sync::Arc<remote::Remote>, area: bool) -> Result<Box
     if path.ends_with(".fgb") {
         Ok(Box::new(fgb::FgbSource::open_remote_for(file, &name, area)?))
     } else if path.ends_with(".parquet") || path.ends_with(".geoparquet") {
-        Ok(Box::new(parquet::ParquetSource::open_remote(file, &name)?))
+        Ok(Box::new(parquet::ParquetSource::open_remote_in(file, &name, crs)?))
     } else {
         Err(DataError::Unsupported(crate::diagnostics::message_with_address(
             url,
@@ -1155,17 +1195,28 @@ fn open_file_for(file: std::sync::Arc<remote::Remote>, area: bool) -> Result<Box
 
 /// Opens a file by its web address, fetching what it needs (off the caller's thread).
 pub fn open_url(url: &str, done: Box<dyn FnOnce(Result<Box<dyn FeatureSource>>) + Send>) {
+    open_url_in(url, None, done);
+}
+
+/// [`open_url`], a GeoParquet's coordinates read in `crs` when given ([`open_url_now_in`]).
+pub fn open_url_in(url: &str, crs: Option<crate::raster::Crs>, done: Box<dyn FnOnce(Result<Box<dyn FeatureSource>>) + Send>) {
     let file = remote::file(url);
     let f = file.clone();
-    remote::drive(file, std::sync::Arc::new(move || open_file_now(f.clone())), done);
+    remote::drive(file, std::sync::Arc::new(move || open_file_now(f.clone(), crs)), done);
 }
 
 /// [`open_url`], waiting for it (the command line and tools).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn open_url_blocking(url: &str) -> Result<Box<dyn FeatureSource>> {
+    open_url_blocking_in(url, None)
+}
+
+/// [`open_url_blocking`], a GeoParquet's coordinates read in `crs` when given ([`open_url_now_in`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub fn open_url_blocking_in(url: &str, crs: Option<crate::raster::Crs>) -> Result<Box<dyn FeatureSource>> {
     let file = remote::file(url);
     let f = file.clone();
-    remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone())))
+    remote::drive_blocking(file, std::sync::Arc::new(move || open_file_now(f.clone(), crs)))
 }
 
 /// A definition-query expression evaluated against decoded rows in file order.
@@ -1214,12 +1265,14 @@ impl AreaQuery {
 
 /// Reads an ordinary vector dataset within a box in the file's coordinates. The range driver
 /// retries the reader as bytes land, on the fetcher's callback thread or the browser event loop.
-/// `columns` are a GeoParquet's nested columns read as fields too ([`FeatureSource::read_columns`]).
+/// `columns` are a GeoParquet's nested columns read as fields too ([`FeatureSource::read_columns`]),
+/// and `crs` the system a GeoParquet's coordinates are read in whatever it declares.
 pub fn read_url_extent(
     url: &str,
     extent: Extent,
     filter: Option<String>,
     columns: Vec<String>,
+    crs: Option<crate::raster::Crs>,
     done: Box<dyn FnOnce(Result<(Dataset, ReadReport)>) + Send>,
 ) {
     let file = remote::file(url);
@@ -1229,7 +1282,7 @@ pub fn read_url_extent(
         file,
         std::sync::Arc::new(move || {
             read_area_with_progress(progress.clone(), || {
-                let mut src = open_file_for(input.clone(), true)?;
+                let mut src = open_file_for(input.clone(), true, crs)?;
                 read_columns_of(src.as_mut(), &columns)?;
                 read_area(src.as_ref(), extent, filter.as_deref(), true)
             })
@@ -1250,13 +1303,14 @@ fn read_columns_of(src: &mut dyn FeatureSource, columns: &[String]) -> Result<()
 }
 
 /// Reads the same area after a server or file that cannot be read by range was downloaded, with
-/// the nested `columns` of a GeoParquet.
+/// the nested `columns` of a GeoParquet, in the system `crs` gives it.
 pub fn read_downloaded_extent(
     url: &str,
     bytes: Vec<u8>,
     extent: Extent,
     filter: Option<&str>,
     columns: &[String],
+    crs: Option<crate::raster::Crs>,
 ) -> Result<(Dataset, ReadReport)> {
     read_area_with_progress(crate::progress::current(), || {
         let name = url_name(url);
@@ -1267,7 +1321,7 @@ pub fn read_downloaded_extent(
             read_columns_of(&mut src, columns)?;
             read_area(&src, extent, filter, false)
         } else if lower.ends_with(".parquet") || lower.ends_with(".geoparquet") {
-            let mut src = parquet::ParquetSource::open_bytes(bytes, &name)?;
+            let mut src = parquet::ParquetSource::open_shared_in(Shared(std::sync::Arc::new(bytes)), &name, crs)?;
             read_columns_of(&mut src, columns)?;
             read_area(&src, extent, filter, false)
         } else {
@@ -1489,6 +1543,15 @@ impl FeatureSource for Fetching {
     fn read(&self, req: &Request) -> Result<Batch> {
         read_blocking(&self.0, req)
     }
+
+    /// The source's own, when this holds it alone; a source shared with another holder can't be
+    /// changed under it, and says so.
+    fn assign_crs(&mut self, crs: crate::raster::Crs) -> Result<bool> {
+        match std::sync::Arc::get_mut(&mut self.0) {
+            Some(source) => source.assign_crs(crs),
+            None => Err(DataError::Format(format!("{}: a shared source can't be given a coordinate system", self.0.info().name))),
+        }
+    }
 }
 
 /// A source read for only some of its fields and no geometry ([`materialize_fields`]).
@@ -1542,8 +1605,24 @@ impl FeatureSource for FieldsOnly<'_> {
         self.source.visit_whole_fields_with_workspace(self.keep, check_workspace, workspace_left, visit)
     }
 
+    fn visit_whole_rows_in_parts(
+        &self,
+        check_workspace: &dyn Fn(usize) -> Result<()>,
+        workspace_left: &dyn Fn() -> usize,
+        visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
+        parts: &mut dyn FnMut(crate::columns::BuiltRows, usize) -> Result<()>,
+    ) -> Option<Result<Batch>> {
+        self.source.visit_whole_fields_in_parts(self.keep, check_workspace, workspace_left, visit, parts)
+    }
+
     fn read(&self, _req: &Request) -> Result<Batch> {
         Err(DataError::Format(format!("{}: a read of some fields is read whole", self.info.name)))
+    }
+
+    /// Refused rather than left as it is: it reads its source through a shared reference, which a
+    /// system can't be given through.
+    fn assign_crs(&mut self, _crs: crate::raster::Crs) -> Result<bool> {
+        Err(DataError::Format(format!("{}: a read of some fields can't be given a coordinate system", self.info.name)))
     }
 }
 
@@ -1573,6 +1652,11 @@ pub fn layers(path: &Path) -> Result<Vec<String>> {
     match ext(path).as_str() {
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => gpkg::layers(path),
+        // A file of several geometry columns lists them, each a layer of its own.
+        "parquet" | "geoparquet" => match parquet::geometry_columns(path)? {
+            columns if columns.len() > 1 => Ok(columns),
+            _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
+        },
         _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
     }
 }
@@ -1586,7 +1670,9 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
 
 /// [`materialize`] for a caller that can hold only `budget` bytes of features: a larger source is
 /// refused with the error `refusal`. It is refused before it is read when the count it gives says
-/// its rows and their values alone are larger. A source that can be walked whole a chunk at a time
+/// its rows alone are larger, or with their values for a source read at once, which holds them as
+/// values: one read a part at a time keeps them packed, typed or in a dictionary, a byte a value
+/// or less, so only what it reads counts them. A source that can be walked whole a chunk at a time
 /// ([`FeatureSource::visits_extent_chunks`], a GeoJSON read in place too) is refused as soon as
 /// what is read passes the budget, having held no more than a chunk, or one larger feature, past
 /// it. A file by its web address that can't be walked is refused before it is read, as neither its
@@ -1594,7 +1680,9 @@ pub fn materialize(src: &dyn FeatureSource) -> Result<(Dataset, ReadReport)> {
 /// can't be stopped partway: it is measured once read.
 pub fn materialize_up_to(src: &dyn FeatureSource, budget: u64, refusal: &str) -> Result<(Dataset, ReadReport)> {
     let info = src.info();
-    let row = std::mem::size_of::<Feature>().saturating_add(info.fields.len().saturating_mul(std::mem::size_of::<crate::Value>()));
+    let in_parts = src.visits_chunks() || src.visits_extent_chunks();
+    let values = if in_parts { 0 } else { info.fields.len().saturating_mul(std::mem::size_of::<crate::Value>()) };
+    let row = std::mem::size_of::<Feature>().saturating_add(values);
     if info.count.is_some_and(|n| n.saturating_mul(row as u64) > budget) {
         return Err(DataError::Format(refusal.to_string()));
     }
@@ -1935,25 +2023,30 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
     // Each chunk is kept as columns as it comes (#2431), so the rows a chunk was read as are freed
     // before the next is read, and the layer is never held as rows and columns at once.
     let mut features = crate::Features::default();
-    let mut held = 0u64;
+    let mut counted = crate::columns::Counted::default();
     let chunk_bytes = READ_CHUNK_BYTES.min(usize::try_from(budget).unwrap_or(usize::MAX)).max(1);
     let batch = src.visit_chunks(None, chunk_bytes, &mut |chunk| {
         let old_width = features.width();
         let width = chunk.iter().map(|f| f.attrs.len()).fold(old_width, usize::max);
         let cell_bytes = size_of::<crate::Value>() as u64;
-        // Existing rows gain padding when a later batch widens the table. New rows may
-        // need padding even when the width stays the same.
-        let widened = (features.len() as u64).saturating_mul((width - old_width) as u64);
-        held = chunk.iter().fold(held.saturating_add(widened.saturating_mul(cell_bytes)), |n, f| {
-            let pad = ((width - f.attrs.len()) as u64).saturating_mul(cell_bytes);
-            n.saturating_add(chunk_memory::feature_bytes(f) as u64).saturating_add(pad)
+        // What the rows already read keep: a full part typed or packed, not as values.
+        let kept = features.held_bytes_counted(&mut counted) as u64;
+        // Existing rows gain padding when a later batch widens the table.
+        let widened = (features.len() as u64).saturating_mul((width - old_width) as u64).saturating_mul(cell_bytes);
+        // The chunk as rows, and beside them the columns its values move into: an id, a geometry
+        // slot and a value for each field, a row, for every row of the chunk. A full part is typed
+        // then, but a column it can't type (all null, as padding a ragged row) stays as values.
+        let part = size_of::<u64>()
+            .saturating_add(size_of::<Option<crate::Geometry>>())
+            .saturating_add(width.saturating_mul(size_of::<crate::Value>()));
+        let part = (chunk.len() as u64).saturating_mul(part as u64);
+        let rows = chunk.iter().fold((chunk.len() as u64).saturating_mul(row_bytes).saturating_add(part), |n, f| {
+            n.saturating_add(chunk_memory::feature_bytes(f) as u64)
         });
-        let needed = features.len().saturating_add(chunk.len());
         // An unfinished last part's typed columns stay held while it is decoded to take the
-        // chunk's first rows. `held` already counts that part's rows as values, so they count
-        // twice: on the safe side, as is the tail the decode briefly holds both ways.
-        let tail = features.encoded_tail_bytes() as u64;
-        let estimate = held.saturating_add((needed as u64).saturating_mul(row_bytes)).saturating_add(tail);
+        // chunk's first rows: `kept` counts them typed, and this as values beside them.
+        let decoded = features.decoded_tail_bytes() as u64;
+        let estimate = kept.saturating_add(widened).saturating_add(rows).saturating_add(decoded);
         if estimate > budget {
             return Err(too_large());
         }
@@ -1985,6 +2078,11 @@ pub fn budget_setting() -> &'static str {
 /// What refusing a whole read past `budget` says: where the cap is changed, and, when the cap set
 /// as the read started (`cap`) was more, that the budget is less.
 fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> String {
+    whole_read_refusal_of(&info.name, budget, cap)
+}
+
+/// [`whole_read_refusal`] of the layer `name`.
+pub(crate) fn whole_read_refusal_of(name: &str, budget: u64, cap: Option<u64>) -> String {
     let change = budget_setting();
     let mib = 1 << 20;
     let limit = if budget.is_multiple_of(mib) { format!("{} MiB", budget / mib) } else { format!("{budget} bytes") };
@@ -1992,7 +2090,7 @@ fn whole_read_refusal(info: &SourceInfo, budget: u64, cap: Option<u64>) -> Strin
     let lowered = cap
         .filter(|&cap| budget < cap)
         .map_or_else(String::new, |cap| format!(", less than the {} MiB cap: the most the memory allowed", cap >> 20));
-    format!("{}: the whole-read budget is {limit}{lowered}. {WHOLE_READ_ADVICE}, or change the cap in {change}.", info.name)
+    format!("{name}: the whole-read budget is {limit}{lowered}. {WHOLE_READ_ADVICE}, or change the cap in {change}.")
 }
 
 /// Reads the rows a source gives one at a time; with `split`, as [`FeatureSource::visit_every_kind`]
@@ -2110,7 +2208,14 @@ impl Reproject {
 
     /// From an EPSG code; an unknown or missing code is taken as longitude/latitude, with a note.
     pub(crate) fn from_epsg(code: Option<u32>, notes: &mut crate::loss::Notes) -> Reproject {
-        let crs = match code {
+        let crs = Self::epsg_system(code, notes);
+        Reproject::from_crs(crs, notes)
+    }
+
+    /// The system of an EPSG code, as [`Reproject::from_epsg`] reads it, without what converts from
+    /// it: longitude/latitude for an unknown or missing code, with a note.
+    pub(crate) fn epsg_system(code: Option<u32>, notes: &mut crate::loss::Notes) -> Crs {
+        match code {
             None | Some(0) => Crs::LonLat,
             Some(c) => match Crs::from_epsg(c) {
                 Some(crs) => crs,
@@ -2124,8 +2229,7 @@ impl Reproject {
                     Crs::LonLat
                 }
             },
-        };
-        Reproject::from_crs(crs, notes)
+        }
     }
 
     /// From a coordinate system; one that can't be converted is taken as longitude/latitude, with

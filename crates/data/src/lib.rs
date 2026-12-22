@@ -27,10 +27,12 @@ pub mod export;
 pub mod filegdb;
 mod footprint;
 pub mod formats;
+pub mod gcp_file;
 pub mod geometry;
 pub mod georss;
 pub mod gml;
 pub mod gpx;
+mod hilbert;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
 pub mod incident;

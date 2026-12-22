@@ -32,6 +32,11 @@ const MARGIN: f64 = render::TILT_DRAPE_MARGIN;
 const MAX_ZOOM_IN: f64 = 2.0;
 /// Seconds between drawing the drape again for tiles that have arrived meanwhile.
 const TILE_REFRESH: f64 = 0.5;
+/// How long a view stays unchanged before it has come to rest. It is told by the clock alone: a
+/// drag that holds still this long, its button still down, has come to rest too, while a frame
+/// with the same camera sooner (a tile landing as the pointer moves on) hasn't.
+#[cfg(not(target_arch = "wasm32"))]
+const REST: std::time::Duration = std::time::Duration::from_millis(100);
 /// Mesh cells along each side of a band: fine enough that the texture's straight-line
 /// interpolation across a cell doesn't show the perspective.
 const CELLS: usize = 16;
@@ -82,6 +87,11 @@ struct Extruded {
     up: Arc<Vec<f32>>,
     /// Which mesh this is while kept (counted up from 1 as each is kept): the GPU holds one at a time.
     id: u64,
+    /// How far `mesh`'s vertices still have to move to stand where `of.rect` is: moved in place
+    /// by a frame that paints it as it is once nothing else holds it. While a worker sends it to
+    /// the GPU (which places it from `ground` and `up`), moving them would copy the whole mesh, so
+    /// such a frame paints it where it stands.
+    shift: egui::Vec2,
 }
 
 /// What an extrusion mesh was built for: the drape (`Drape::serial`) whose shapes it holds, that
@@ -254,6 +264,10 @@ pub(crate) struct TiltDrape {
     /// The next one, being built.
     #[cfg(not(target_arch = "wasm32"))]
     mesh_job: Option<MeshJob>,
+    /// The view the last frame's extruded features were for, and when a frame was first for it:
+    /// one unchanged for [`REST`] has come to rest.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_view: Option<(MeshOf, web_time::Instant)>,
     /// Taken by each build off the UI thread: one at a time in the process.
     #[cfg(not(target_arch = "wasm32"))]
     slot: MeshSlot,
@@ -329,9 +343,17 @@ impl TiltDrape {
     /// Keeps `e` as the drape's mesh, unless it is past the drape's planned limit: then none is
     /// kept, and each frame builds its own (`too_big`).
     fn keep(&mut self, mut e: Extruded) {
-        // The last mesh sent to the GPU isn't placed again.
+        // The mesh on the GPU stands in for this one while it is sent, if it can be placed for
+        // this one's view (the same drape and fog, not turned); otherwise it goes now. An empty
+        // one is never sent, so nothing stands in for it.
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(p) = &self.placer {
+        if let Some(p) = &self.placer
+            && (e.mesh.indices.is_empty()
+                || !self
+                    .extruded
+                    .as_ref()
+                    .is_some_and(|last| last.of.serial == e.of.serial && last.of.fog == e.of.fog && moved_not_turned(&last.of, &e.of)))
+        {
             p.release();
         }
         if self.keeps(&e.mesh) {
@@ -375,14 +397,24 @@ impl TiltDrape {
     }
 
     /// egui's wgpu render state, for placing the kept mesh on the GPU: its pipeline is made once.
-    /// Without one (another renderer, or none, as in tests) the mesh is placed on the CPU.
+    /// Without one (another renderer, or none, as in tests) the mesh is placed on the CPU. With it
+    /// comes the flag its uploads' workers set when they find the card out of memory, held by the
+    /// map view, so it outlives this placer and this drape.
     #[cfg(not(target_arch = "wasm32"))]
-    pub fn set_gpu(&mut self, rs: Option<&egui_wgpu::RenderState>) {
-        match rs {
-            Some(rs) if self.placer.is_none() => self.placer = Some(Arc::new(crate::tilt_place::Placer::new(rs))),
+    pub fn set_gpu(&mut self, gpu: Option<(&egui_wgpu::RenderState, &Arc<AtomicBool>)>) {
+        match gpu {
+            Some((rs, ran_out)) if self.placer.is_none() => {
+                self.placer = Some(Arc::new(crate::tilt_place::Placer::new(rs).reporting_ran_out_to(Arc::clone(ran_out))));
+            }
             Some(_) => {}
             None => self.placer = None,
         }
+    }
+
+    /// Tests: what places the kept mesh on the GPU, if anything does.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn placer(&self) -> Option<Arc<crate::tilt_place::Placer>> {
+        self.placer.clone()
     }
 
     /// Whether a drape is being drawn off the UI thread, or one let go is still stopping before it
@@ -544,7 +576,14 @@ impl TiltDrape {
         self.drape = Some(Drape { key, ppp, res: camera.res, tiles, built, bands, relief, shapes, markers, serial, mesh_limit });
         if let Some((rect, fog, r)) = extruded {
             let of = MeshOf { serial, key, cam: camera, rect, fog };
-            self.keep(Extruded { of, mesh: Arc::new(r.mesh), ground: Arc::new(r.ground), up: Arc::new(r.up), id: 0 });
+            self.keep(Extruded {
+                of,
+                mesh: Arc::new(r.mesh),
+                ground: Arc::new(r.ground),
+                up: Arc::new(r.up),
+                id: 0,
+                shift: egui::Vec2::ZERO,
+            });
         }
     }
 
@@ -788,27 +827,72 @@ impl TiltDrape {
     /// is built off the UI thread. Placed, it holds what the last build held: a feature that was
     /// past the view's reach or behind the eye then is missing until the next lands, and after a
     /// tilt the walls facing the eye and the fog are the last view's. With egui's wgpu render
-    /// state it is placed on the GPU (`tilt_place`); without, or past the device's buffer size,
-    /// here. Built here: the browser's, the first mesh of a drape drawn on the UI thread, one for
-    /// a view turned or resized (placed, the walls' light and the shadows would turn with it), one
-    /// past the drape's planned limit (not kept) and one a worker couldn't build.
+    /// state it is drawn from the GPU (`tilt_place`), the kept mesh for its own view too, the one
+    /// sent before it standing in until a worker has sent it; without, or past the device's
+    /// buffer size, it is placed here. Built here: the browser's, the first mesh of a drape drawn
+    /// on the UI thread, one for a view turned or resized (placed, the walls' light and the
+    /// shadows would turn with it), one past the drape's planned limit (not kept) and one a
+    /// worker couldn't build.
     fn extrusion_shape(&mut self, ctx: &egui::Context, rect: Rect, cam: &Camera, fog: rustgis_engine::map::Rgba) -> Option<Shape> {
         self.standing_in = false;
         let d = self.drape.as_ref()?;
         let of = MeshOf { serial: d.serial, key: d.key, cam: *cam, rect, fog };
         let shapes = Arc::clone(&d.shapes);
         #[cfg(not(target_arch = "wasm32"))]
+        let still = match self.last_view {
+            Some((last, since)) if last == of => since.elapsed(),
+            _ => {
+                self.last_view = Some((of, web_time::Instant::now()));
+                std::time::Duration::ZERO
+            }
+        };
+        #[cfg(not(target_arch = "wasm32"))]
         self.take_mesh(&of);
         // The same view at another place on the screen (a drape's own mesh is built at the
-        // origin): its vertices moved there once.
+        // origin): its vertices moved there once, now if nothing else holds the mesh, or else by
+        // the frame that paints it as it is (see `Extruded::shift`).
         if let Some(e) =
             self.extruded.as_mut().filter(|e| e.of.rect.min != rect.min && e.of.rect.size() == rect.size() && MeshOf { rect, ..e.of } == of)
         {
-            Arc::make_mut(&mut e.mesh).translate(rect.min - e.of.rect.min);
+            let by = e.shift + (rect.min - e.of.rect.min);
+            match Arc::get_mut(&mut e.mesh) {
+                Some(mesh) => {
+                    mesh.translate(by);
+                    e.shift = egui::Vec2::ZERO;
+                }
+                None => e.shift = by,
+            }
             e.of.rect = rect;
         }
+        // Back on the kept mesh's view: a build for another view stops once the view has rested,
+        // as below.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.extruded.as_ref().is_some_and(|e| e.of == of) {
+            self.stop_left_build_at_rest(ctx, &of, still);
+        }
         if let Some(e) = self.extruded.as_ref().filter(|e| e.of == of) {
-            return (!e.mesh.indices.is_empty()).then(|| Shape::Mesh(Arc::clone(&e.mesh)));
+            if e.mesh.indices.is_empty() {
+                return None;
+            }
+            // On the GPU it isn't sent again each frame, as egui sends its own meshes; until it
+            // is there, the mesh sent before it stands in.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(placed) = self.placed_on_gpu(ctx, rect, cam) {
+                self.standing_in = matches!(placed, crate::tilt_place::Placed::StandingIn(_));
+                return Some(placed.into_shape());
+            }
+            let e = self.extruded.as_mut()?;
+            // Moved on the screen while its first upload's worker holds it (nothing on the GPU yet
+            // to place it): painted where it stands for those frames (about a tenth of a second)
+            // rather than copied on the UI thread, the whole mesh, about 220 MB on a city's
+            // buildings. Once nothing else holds it, it is moved in place.
+            if e.shift != egui::Vec2::ZERO
+                && let Some(mesh) = Arc::get_mut(&mut e.mesh)
+            {
+                mesh.translate(e.shift);
+                e.shift = egui::Vec2::ZERO;
+            }
+            return Some(Shape::Mesh(Arc::clone(&e.mesh)));
         }
         #[cfg(not(target_arch = "wasm32"))]
         if self.mesh_failed != Some(of.serial)
@@ -816,17 +900,19 @@ impl TiltDrape {
         {
             // One build off the UI thread at a time; a drape being drawn comes with its own. One
             // that can't be started leaves the mesh to this frame. One running for a view since
-            // left goes on: what it builds is placed as this one is, and stopping each for the
-            // next would build none while the map moves.
+            // left goes on while the map moves: what it builds is placed as this one is, and
+            // stopping each for the next would build none until the map rests. Once the view has
+            // come to rest (unchanged for `REST`, looked at again then) it is stopped, and the
+            // next is built for this view: what it would build only stands in, and this view's
+            // would be built after it, as at the end of each wheel zoom, which built for the view
+            // after its first step.
+            self.stop_left_build_at_rest(ctx, &of, still);
             if self.mesh_job.is_some() || self.busy() || self.slot.busy() || self.start_mesh(ctx, Arc::clone(&shapes), of) {
-                let last = self.extruded.as_ref()?;
                 self.standing_in = true;
-                let kept =
-                    crate::tilt_place::ToPlace { id: last.id, mesh: &last.mesh, ground: &last.ground, up: &last.up, cam: last.of.cam };
-                if let Some(shape) = self.placer.as_ref().and_then(|p| p.shape(ctx, kept, rect, cam)) {
-                    return Some(shape);
+                if let Some(placed) = self.placed_on_gpu(ctx, rect, cam) {
+                    return Some(placed.into_shape());
                 }
-                let placed = place(last, rect, cam);
+                let placed = place(self.extruded.as_ref()?, rect, cam);
                 return (!placed.indices.is_empty()).then(|| Shape::Mesh(Arc::new(placed)));
             }
             self.mesh_failed = Some(of.serial);
@@ -854,9 +940,37 @@ impl TiltDrape {
         let r = built?;
         let mesh = Arc::new(r.mesh);
         if placing {
-            self.keep(Extruded { of, mesh: Arc::clone(&mesh), ground: Arc::new(r.ground), up: Arc::new(r.up), id: 0 });
+            self.keep(Extruded {
+                of,
+                mesh: Arc::clone(&mesh),
+                ground: Arc::new(r.ground),
+                up: Arc::new(r.up),
+                id: 0,
+                shift: egui::Vec2::ZERO,
+            });
         }
         (!mesh.indices.is_empty()).then_some(Shape::Mesh(mesh))
+    }
+
+    /// Stops the mesh being built for a view other than `of` once the view has been `of` for
+    /// [`REST`] (`still`); until then asks for the frame that looks again.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn stop_left_build_at_rest(&mut self, ctx: &egui::Context, of: &MeshOf, still: std::time::Duration) {
+        if self.mesh_job.as_ref().is_some_and(|j| j.of != *of) {
+            match REST.checked_sub(still).filter(|left| !left.is_zero()) {
+                None => self.stop_mesh_job(),
+                Some(left) => ctx.request_repaint_after(left),
+            }
+        }
+    }
+
+    /// The kept mesh placed on the GPU for `cam` in `rect`: the kept mesh itself, or the one sent
+    /// before it standing in while it is sent (see `tilt_place`). `None` for the CPU to place it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn placed_on_gpu(&self, ctx: &egui::Context, rect: Rect, cam: &Camera) -> Option<crate::tilt_place::Placed> {
+        let last = self.extruded.as_ref()?;
+        let kept = crate::tilt_place::ToPlace { id: last.id, mesh: &last.mesh, ground: &last.ground, up: &last.up, cam: last.of.cam };
+        self.placer.as_ref()?.shape(ctx, kept, rect, cam)
     }
 
     /// Takes the mesh a worker built, when it is of the drape and fog `of` asks for and no mesh
@@ -907,6 +1021,7 @@ impl TiltDrape {
                 ground: Arc::new(r.ground),
                 up: Arc::new(r.up),
                 id: 0,
+                shift: egui::Vec2::ZERO,
             })
         })
     }
@@ -2093,7 +2208,8 @@ mod tests {
         }
     }
 
-    /// egui's wgpu render state on a headless device; `None` where there is no adapter.
+    /// egui's wgpu render state on a headless device; `None`, saying the test is skipped, where
+    /// there is no adapter (as on CI's Linux runners).
     #[cfg(not(target_arch = "wasm32"))]
     fn headless_render_state() -> Option<egui_wgpu::RenderState> {
         let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew::without_display_handle());
@@ -2104,6 +2220,7 @@ mod tests {
             None,
             egui_wgpu::RendererOptions::PREDICTABLE,
         ))
+        .inspect_err(|e| eprintln!("skipped: no GPU adapter ({e:?})"))
         .ok()
     }
 
@@ -2123,8 +2240,8 @@ mod tests {
         // 800 × 600 window through egui's wgpu renderer.
         let placer = Arc::new(crate::tilt_place::Placer::new(&rs));
         let last = d.extruded.as_ref().expect("kept");
-        let kept = crate::tilt_place::ToPlace { id: last.id, mesh: &last.mesh, ground: &last.ground, up: &last.up, cam: last.of.cam };
-        let gpu = placer.shape(&ctx, kept, rect, &cam).expect("fits the device");
+        let kept = || crate::tilt_place::ToPlace { id: last.id, mesh: &last.mesh, ground: &last.ground, up: &last.up, cam: last.of.cam };
+        let gpu = placer.shape_once_sent(&ctx, kept, rect, &cam).expect("fits the device");
         let cpu = Shape::mesh(place(last, rect, &cam));
         let shown = Arc::new(std::sync::Mutex::new(Shape::Noop));
         let mut h = egui_kittest::Harness::builder()
@@ -2195,6 +2312,219 @@ mod tests {
         assert!(stop.load(Ordering::Relaxed) && d.mesh_job.is_none() && !d.standing_in, "stopped, built in the frame");
         drop(release);
         assert_eq!(*built, at_once(&d, rect, &m.camera, fog()));
+    }
+
+    /// A build for a view the map has moved on from goes on while it moves, a frame with the view
+    /// unchanged too (a repaint during a drag), and is stopped once the view has rested on another
+    /// for `REST`: the next is built for the view it rests on.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_build_for_a_view_left_stops_once_the_view_rests_and_the_next_is_for_it() {
+        let ctx = egui::Context::default();
+        let (mut m, mut d) = blocks(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        // Zoomed by a wheel step: a build for that view, held here until it is stopped.
+        slot_free(&d);
+        m.camera.res /= 1.05;
+        let of = MeshOf { cam: m.camera, ..d.extruded.as_ref().map(|e| e.of).expect("kept") };
+        assert!(d.start_mesh_with(&ctx, of, move |stop| {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: a build held until it is stopped
+            }
+            None
+        }));
+        let stop = d.mesh_job.as_ref().map(|j| Arc::clone(&j.stop.0)).expect("being built");
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        // Zooming on: still moving, the build goes on.
+        m.camera.res /= 1.05;
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        assert!(d.standing_in && !stop.load(Ordering::Relaxed), "placed, the build going on");
+        // A frame with the view unchanged at once, as a repaint mid-drag: not yet at rest.
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        assert!(d.standing_in && !stop.load(Ordering::Relaxed), "an unchanged frame mid-drag doesn't stop it");
+        // At rest on that view for `REST`: the build for the view left stops, and the next is for
+        // this one.
+        if let Some((_, since)) = d.last_view.as_mut() {
+            *since = since.checked_sub(REST).expect("a moment back");
+        }
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        assert!(stop.load(Ordering::Relaxed) && d.standing_in, "stopped, the last still standing in");
+        slot_free(&d);
+        assert!(d.extrusions(&ctx, rect, &m.camera, fog()).is_some());
+        assert!(d.mesh_job.as_ref().is_some_and(|j| j.of.cam == m.camera), "built for the view at rest");
+        let _ = landed(&mut d);
+        let placed = d.extrusions(&ctx, rect, &m.camera, fog()).expect("landed");
+        assert!(!d.standing_in);
+        assert_eq!(*placed, at_once(&d, rect, &m.camera, fog()));
+    }
+
+    /// Back on the kept mesh's view, a build for the view left stops once the view has rested
+    /// there for `REST`, and none other starts: the kept one is this view's.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_build_for_a_view_left_stops_once_the_view_rests_back_on_the_kept_one() {
+        let ctx = egui::Context::default();
+        let (m, mut d) = blocks(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let first = d.extrusions(&ctx, rect, &m.camera, fog()).expect("the blocks stand up");
+        slot_free(&d);
+        let mut zoomed = m.camera;
+        zoomed.res /= 1.05;
+        let of = MeshOf { cam: zoomed, ..d.extruded.as_ref().map(|e| e.of).expect("kept") };
+        assert!(d.start_mesh_with(&ctx, of, move |stop| {
+            while !stop.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: a build held until it is stopped
+            }
+            None
+        }));
+        let stop = d.mesh_job.as_ref().map(|j| Arc::clone(&j.stop.0)).expect("being built");
+        assert!(d.extrusions(&ctx, rect, &zoomed, fog()).is_some());
+        // Back at once: not yet at rest, the build goes on.
+        let back = d.extrusions(&ctx, rect, &m.camera, fog()).expect("kept");
+        assert!(Arc::ptr_eq(&first, &back) && !stop.load(Ordering::Relaxed), "the kept mesh, the build going on");
+        // At rest there for `REST`: stopped, and nothing more is built.
+        if let Some((_, since)) = d.last_view.as_mut() {
+            *since = since.checked_sub(REST).expect("a moment back");
+        }
+        let rested = d.extrusions(&ctx, rect, &m.camera, fog()).expect("kept");
+        assert!(Arc::ptr_eq(&first, &rested) && stop.load(Ordering::Relaxed) && d.mesh_job.is_none(), "stopped");
+    }
+
+    /// The map view moving on the screen while the first mesh's upload is held (nothing on the GPU
+    /// yet, so egui paints the mesh): the mesh isn't copied, its move waits, and it is moved in
+    /// place once nothing else holds it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mesh_moved_on_the_screen_during_its_first_upload_isnt_copied() {
+        let Some(rs) = headless_render_state() else { return };
+        let ctx = egui::Context::default();
+        let (m, mut d) = blocks(&ctx);
+        d.set_gpu(Some((&rs, &Arc::default())));
+        let placer = d.placer.clone().expect("made");
+        placer.hold_uploads(true);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let first = d.extrusion_shape(&ctx, rect, &m.camera, fog());
+        assert!(matches!(first, Some(Shape::Mesh(_))), "built and painted by egui");
+        drop(first);
+        // The next frame on that view starts its upload, held.
+        let held = d.extrusion_shape(&ctx, rect, &m.camera, fog());
+        assert!(matches!(held, Some(Shape::Mesh(_))), "painted by egui while the upload is held");
+        drop(held);
+        let (kept, at) = {
+            let e = d.extruded.as_ref().expect("kept");
+            assert_eq!(Arc::strong_count(&e.mesh), 2, "held by the upload");
+            (Arc::as_ptr(&e.mesh), e.mesh.vertices.first().map(|v| v.pos).expect("a vertex"))
+        };
+        let there = rect.translate(egui::vec2(10.0, 20.0));
+        let moved = d.extrusion_shape(&ctx, there, &m.camera, fog());
+        let Some(Shape::Mesh(painted)) = &moved else { panic!("painted by egui") };
+        assert!(std::ptr::eq(Arc::as_ptr(painted), kept), "not copied");
+        assert!(d.extruded.as_ref().is_some_and(|e| e.shift == egui::vec2(10.0, 20.0)), "the move waits");
+        drop(moved);
+        // Nothing else holds it: moved in place.
+        placer.hold_uploads(false);
+        d.set_gpu(None);
+        drop(placer);
+        let mut moved = None;
+        for _ in 0..5_000 {
+            moved = d.extrusion_shape(&ctx, there, &m.camera, fog());
+            if d.extruded.as_ref().is_some_and(|e| e.shift == egui::Vec2::ZERO) {
+                break;
+            }
+            moved = None;
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: the stopped upload's worker lets go of the mesh with no signal a test can wait on.
+        }
+        let Some(Shape::Mesh(painted)) = &moved else { panic!("moved and painted by egui") };
+        assert!(std::ptr::eq(Arc::as_ptr(painted), kept), "moved in place");
+        assert_eq!(painted.vertices.first().map(|v| v.pos), Some(at + egui::vec2(10.0, 20.0)));
+    }
+
+    /// A failed upload lets go of the kept mesh before waking the next frame, so a pending screen
+    /// shift is moved in place on that woken frame rather than left displaced. (The repaint
+    /// callback holds the worker until the test has run the woken frame.)
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_failed_upload_lets_the_woken_frame_move_a_shifted_mesh_in_place() {
+        let Some(rs) = headless_render_state() else { return };
+        let ctx = egui::Context::default();
+        let (m, mut d) = blocks(&ctx);
+        d.set_gpu(Some((&rs, &Arc::default())));
+        let placer = d.placer.clone().expect("made");
+        placer.hold_uploads(true);
+        placer.fail_uploads(true);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let first = d.extrusion_shape(&ctx, rect, &m.camera, fog());
+        assert!(matches!(first, Some(Shape::Mesh(_))), "built and painted by egui");
+        drop(first);
+        // The next frame starts the upload, held while the map view moves on the screen.
+        let held = d.extrusion_shape(&ctx, rect, &m.camera, fog());
+        assert!(matches!(held, Some(Shape::Mesh(_))), "painted by egui while the upload is held");
+        drop(held);
+        let (kept, at) = {
+            let e = d.extruded.as_ref().expect("kept");
+            assert_eq!(Arc::strong_count(&e.mesh), 2, "held by the upload");
+            (Arc::as_ptr(&e.mesh), e.mesh.vertices.first().map(|v| v.pos).expect("a vertex"))
+        };
+        let there = rect.translate(egui::vec2(10.0, 20.0));
+        let moved = d.extrusion_shape(&ctx, there, &m.camera, fog());
+        assert!(matches!(moved, Some(Shape::Mesh(_))), "painted where it stands while held");
+        drop(moved);
+        let (woken, wake) = std::sync::mpsc::channel::<()>();
+        let (open, gate) = std::sync::mpsc::channel::<()>();
+        let (woken, gate) = (std::sync::Mutex::new(woken), std::sync::Mutex::new(gate));
+        ctx.set_request_repaint_callback(move |_| {
+            if let Ok(w) = woken.lock() {
+                let _ = w.send(());
+            }
+            if let Ok(g) = gate.lock() {
+                let _ = g.recv_timeout(std::time::Duration::from_secs(30));
+            }
+        });
+        placer.hold_uploads(false);
+        assert!(wake.recv_timeout(std::time::Duration::from_secs(30)).is_ok(), "never woken");
+        let landed = d.extrusion_shape(&ctx, there, &m.camera, fog());
+        let shift = d.extruded.as_ref().map(|e| e.shift);
+        drop(open);
+        let Some(Shape::Mesh(painted)) = &landed else { panic!("moved and painted by egui") };
+        assert!(std::ptr::eq(Arc::as_ptr(painted), kept), "moved in place");
+        assert_eq!(shift, Some(egui::Vec2::ZERO), "no shift left pending");
+        assert_eq!(painted.vertices.first().map(|v| v.pos), Some(at + egui::vec2(10.0, 20.0)));
+    }
+
+    /// With the kept mesh on the GPU: the map view moving on the screen while something else
+    /// holds the mesh (an upload's worker) copies none of it, and a mesh kept with nothing in it
+    /// (everything panned out of reach) lets go of the GPU's buffers.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_gpu_mesh_isnt_copied_when_the_view_moves_and_goes_when_an_empty_one_is_kept() {
+        let Some(rs) = headless_render_state() else { return };
+        let ctx = egui::Context::default();
+        let (mut m, mut d) = blocks(&ctx);
+        d.set_gpu(Some((&rs, &Arc::default())));
+        let placer = d.placer.clone().expect("made");
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let _ = d.extrusion_shape(&ctx, rect, &m.camera, fog());
+        let kept = d.extruded.as_ref().map(|e| e.id);
+        for _ in 0..5_000 {
+            if matches!(d.extrusion_shape(&ctx, rect, &m.camera, fog()), Some(Shape::Callback(_))) && placer.on_gpu() == kept {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: the upload's worker has no signal a test can wait on.
+        }
+        assert!(kept.is_some() && placer.on_gpu() == kept, "on the GPU");
+        let held = d.extruded.as_ref().map(|e| Arc::clone(&e.mesh)).expect("kept");
+        let there = rect.translate(egui::vec2(10.0, 20.0));
+        assert!(matches!(d.extrusion_shape(&ctx, there, &m.camera, fog()), Some(Shape::Callback(_))), "drawn from the GPU");
+        assert!(d.extruded.as_ref().is_some_and(|e| Arc::ptr_eq(&e.mesh, &held) && e.shift == egui::vec2(10.0, 20.0)), "not copied");
+        drop(held);
+        // Panned far past the blocks: the mesh built for that view is empty.
+        m.camera.pan_px(1.0e6, 0.0);
+        let _ = d.extrusion_shape(&ctx, there, &m.camera, fog());
+        let _ = landed(&mut d);
+        assert!(d.extrusion_shape(&ctx, there, &m.camera, fog()).is_none());
+        assert!(d.extruded.as_ref().is_some_and(|e| e.mesh.indices.is_empty() && e.of.cam == m.camera), "the empty mesh kept");
+        assert!(placer.on_gpu().is_none(), "the GPU's buffers let go");
     }
 
     #[test]
@@ -2277,6 +2607,17 @@ mod tests {
         let kept = d.extrusions(&ctx, there, &m.camera, fog).expect("the blocks stand up");
         assert!(d.mesh_job.is_none(), "nothing more to build for the view it was drawn for");
         assert_eq!(*kept, at_once(&d, there, &m.camera, fog));
+        // Moved again while something else holds the mesh (`kept` here, an upload's worker in the
+        // app): painted where it stands, not copied, the move waiting; once nothing else holds
+        // it, moved in place.
+        let further = there.translate(egui::vec2(5.0, -3.0));
+        let moved = d.extrusions(&ctx, further, &m.camera, fog).expect("the blocks stand up");
+        assert!(Arc::ptr_eq(&moved, &kept), "not copied");
+        assert_eq!(*kept, at_once(&d, there, &m.camera, fog), "the one held isn't moved");
+        drop((moved, kept));
+        let moved = d.extrusions(&ctx, further, &m.camera, fog).expect("the blocks stand up");
+        assert_eq!(*moved, at_once(&d, further, &m.camera, fog));
+        drop(moved);
         for l in &mut m.layers {
             l.min_scale = Some(1.0);
         }

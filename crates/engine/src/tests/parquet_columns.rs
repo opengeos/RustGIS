@@ -7,7 +7,7 @@ use crate::{Project, Session};
 
 /// Two points with a bbox covering, a struct `names` and a list of structs `address_levels`, as
 /// Overture's files hold them. The second row's `names` is null and its list empty.
-fn nested_geoparquet() -> Vec<u8> {
+pub(super) fn nested_geoparquet() -> Vec<u8> {
     use parquet::data_type::{ByteArray, ByteArrayType, DoubleType, Int32Type};
     let message = "message schema { required binary geometry; optional int32 n; \
         required group bbox { required double xmin; required double ymin; required double xmax; required double ymax; } \
@@ -85,6 +85,10 @@ fn a_linked_geoparquets_columns_are_read_and_kept_with_the_layer() {
     let path = dir.join("addresses.parquet");
     std::fs::write(&path, nested_geoparquet()).unwrap();
     let mut s = Session::new(Project::default());
+    // Listing the file offers what "columns" can read (Add Data's checkboxes, #3889).
+    let listed = s.run("info.fileLayers", &json!({"path": path, "link": true})).unwrap();
+    let offered = json!([{"path": "names", "kind": "struct"}, {"path": "names.primary", "kind": "value"}, {"path": "address_levels", "kind": "list"}]);
+    assert_eq!(listed["columns"], offered, "{listed}");
     let mark = s.notice_mark();
     s.run("layer.addData", &json!({"path": path, "stream": true, "columns": COLUMNS})).unwrap();
     said_left_out(&s, mark);

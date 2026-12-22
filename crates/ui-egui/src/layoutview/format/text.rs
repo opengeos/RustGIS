@@ -38,11 +38,10 @@ fn outline_rows(
     ui.end_row();
     let Some(o) = outline else { return };
     ui.label(tl!("Outline color"));
-    let mut c = crate::theme::c32(o.color);
-    let r = crate::widgets::color_button(ui, &mut c);
-    if r.changed() {
+    let (r, picked) = crate::widgets::rgba_button(ui, o.color);
+    if let Some(c) = picked {
         crate::widgets::one_step_per_press(app, &r);
-        update(app, json!({"outline": {"color": crate::theme::rgba(c).hex()}}));
+        update(app, json!({"outline": {"color": c.hex()}}));
     }
     ui.end_row();
     let input_label = ui.label(tl!("Outline width"));
@@ -168,7 +167,7 @@ pub(super) fn text_section(
     {
         let key = (li, id, Field::Own("text"));
         let mut buf = draft(app, &key, text);
-        let (mut sz, mut c, mut bb) = (*size, crate::theme::c32(*color), *bold);
+        let (mut sz, mut c, mut bb) = (*size, *color, *bold);
         let (mut it, mut al, mut ls, mut fam, mut named) = (*italic, *align, *letter_spacing, *font, font_name.clone());
         let (mut wr, mut va, mut line_sp, mut cs) = (*wrap, valign.kept(), *line_spacing, case.kept());
         let mut just = *justify;
@@ -215,7 +214,7 @@ pub(super) fn text_section(
         }
         if let Some(resp) = &settled.color {
             crate::widgets::one_step_per_press(app, resp);
-            update(app, json!({"color": crate::theme::rgba(c).hex()}));
+            update(app, json!({"color": c.hex()}));
         }
         if settled.bold {
             update(app, json!({"bold": bb}));

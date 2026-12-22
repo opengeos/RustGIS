@@ -2391,7 +2391,7 @@ too, so a file that opened earlier in the session can be refused later.
 | `bufferBytes`: memory for Buffer's output and Select Layer By Location's buffered selectors | 512 MiB (128 MiB in the web app) | the bytes themselves | 8 GiB |
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
 | `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
-| `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 5 bytes for each byte of the file (about 800 MiB for every 16 GB) | 4 GiB |
+| `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 3 bytes for each byte of the file (about 1.3 GiB for every 16 GB) | 4 GiB |
 | `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF, GeoJSON not read in place, and the like; KML, KMZ, LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
 RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
@@ -2745,6 +2745,14 @@ commands described here aren't on the tab or part of the extension, and run whet
   it holds: each point's residual in pixels and map units, the RMSE, and each point's error when
   it is left out of the fit. With `compare` it fits them all and recommends the simplest whose
   leave-one-out error is close to the best.
+- **Load Points…** and **Save Points…** in the Georeference section read and write the control points
+  table as a QGIS `.points` file, an IIIF Georeference Annotation (`.json`) or a CSV/TXT file, in
+  the desktop app, the browser and on a phone (see Control point files in [Rasters](data-formats.md#rasters)).
+  A table with typed points asks first: **Replace**, **Add** (the file's points are brought to the
+  table's system) or **Cancel**. Numbers in a CSV/TXT file take a decimal point; a file with decimal
+  commas is refused. **Read Control Points** (`raster.gcpRead`, the file's text in, the
+  points out) and **Write Control Points** (`raster.gcpWrite`, the points in, the text out) are the
+  commands behind them, for the command line, Python and MCP.
 - **Spectral Analysis** (`raster.spectral`) charts a multiband raster's spectral profile: every
   band's value at points on the map, to compare the signatures of water, vegetation, soil or roofs
   before drawing training samples for a classification. Pick the raster, turn on **Pick Points** and

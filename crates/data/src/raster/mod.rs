@@ -1771,6 +1771,13 @@ impl Raster {
         Ok(self)
     }
 
+    /// The size of the whole file in its own pixels: what an `overview` read stands for (or the pixels held), with the
+    /// sides swapped for a scan turned by its EXIF orientation, which is drawn the other way round.
+    pub fn file_size(&self) -> (u32, u32) {
+        let (w, h) = self.overview.unwrap_or((self.width, self.height));
+        oriented_size(self.scan_orientation.unwrap_or(Orientation::NoTransforms), w, h)
+    }
+
     /// Maps control points in file order to the samples held in display order.
     pub fn file_grid(&self) -> SampleGrid {
         SampleGrid { width: self.width, height: self.height, orientation: self.scan_orientation.unwrap_or(Orientation::NoTransforms) }
@@ -1790,6 +1797,15 @@ impl Raster {
         let (sx, sy) = self.file_pixels();
         let (ox, oy) = self.file_origin();
         (x * sx + ox, y * sy + oy)
+    }
+
+    /// The displayed column and row of a point given in the original file's pixels: the way back of
+    /// [`Raster::file_position`], for drawing a control point on the image.
+    pub fn display_position(&self, file_col: f64, file_row: f64) -> (f64, f64) {
+        let (sx, sy) = self.file_pixels();
+        let (ox, oy) = self.file_origin();
+        let (x, y) = ((file_col - ox) / sx, (file_row - oy) / sy);
+        from_stored(self.file_grid().orientation, f64::from(self.width), f64::from(self.height), x, y)
     }
 
     /// Whether this scan's box is for the EXIF-oriented pixels (#5100).
@@ -3090,6 +3106,20 @@ fn to_stored<T: Copy + std::ops::Sub<Output = T>>(orientation: Orientation, righ
     }
 }
 
+/// The displayed coordinates of a point on the stored grid: [`to_stored`] undone.
+fn from_stored(orientation: Orientation, right: f64, bottom: f64, x: f64, y: f64) -> (f64, f64) {
+    match orientation {
+        Orientation::NoTransforms => (x, y),
+        Orientation::FlipHorizontal => (right - x, y),
+        Orientation::Rotate180 => (right - x, bottom - y),
+        Orientation::FlipVertical => (x, bottom - y),
+        Orientation::Rotate90FlipH => (y, x),
+        Orientation::Rotate90 => (right - y, x),
+        Orientation::Rotate270FlipH => (right - y, bottom - x),
+        Orientation::Rotate270 => (y, bottom - x),
+    }
+}
+
 /// The mapping back to a scan's file pixels when an extent placement embeds
 /// a GeoTIFF of the displayed pixels. The TIFF itself has no JPEG orientation.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -3864,6 +3894,20 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A scan names its file's own size: the overview's for a reduced read, with the sides swapped when the file is
+    /// stored turned (what is drawn is the other way round), the pixels held otherwise.
+    #[test]
+    fn a_scans_file_size_is_in_the_files_own_pixels() {
+        let mut r = Raster::new("s", 5, 3, vec![vec![0.0; 15]], unreferenced(5, 3), Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        assert_eq!(r.file_size(), (5, 3));
+        r.overview = Some((10, 6));
+        assert_eq!(r.file_size(), (10, 6));
+        r.scan_orientation = Some(Orientation::Rotate90);
+        assert_eq!(r.file_size(), (6, 10));
+        r.scan_orientation = Some(Orientation::Rotate180);
+        assert_eq!(r.file_size(), (10, 6));
+    }
 
     /// A part given in whole pixels of the full image is those pixels at the full size, whatever
     /// its fractions round to: blocks of a file next to each other share no pixel (#2865). A part
@@ -5334,6 +5378,25 @@ mod scan_tests {
             let r = read_scan_limited("scan", Cursor::new(oriented_jpeg(tag)), 1000).unwrap();
             assert_eq!(r.file_grid().index(20, 2), Some(row * r.width as usize + col));
             assert_eq!(r.file_position(col as f64 + 0.5, row as f64 + 0.5), (41., 5.), "EXIF {tag}");
+        }
+    }
+
+    /// The way back from a control point's file pixels to the displayed image, for drawing it (#5324).
+    #[test]
+    fn scan_display_positions_undo_file_positions() {
+        let sizes = [None, Some(1000)];
+        for limit in sizes {
+            for tag in 1..=8 {
+                let scan = match limit {
+                    None => read_bytes("portrait.jpg", &oriented_jpeg(tag)).unwrap(),
+                    Some(l) => read_scan_limited("scan", Cursor::new(oriented_jpeg(tag)), l).unwrap(),
+                };
+                for (col, row) in [(1.25, 2.5), (0.5, 0.5), (3.0, 7.75)] {
+                    let (fc, fr) = scan.file_position(col, row);
+                    let (c, r) = scan.display_position(fc, fr);
+                    assert!((c - col).abs() < 1e-9 && (r - row).abs() < 1e-9, "EXIF {tag} limit {limit:?}: ({col}, {row}) -> ({c}, {r})");
+                }
+            }
         }
     }
 

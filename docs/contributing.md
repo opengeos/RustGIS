@@ -290,6 +290,15 @@ is reorganised, is an interim exception: record it in the issue that tracks the 
 - Put everyday actions and quick adjustments on the ribbon; keep deeper, less frequent options
   in a pane. A pane holds the full set of settings; its ribbon controls are shortcuts to the
   same settings and selected layer or class, not separate state.
+- A pick closes a menu only when the whole menu sets that one thing. If the menu holds other
+  settings too, a pick leaves it open, as a check box or slider does, and a click outside closes
+  it. A button that runs a command closes the menu in either kind, with `ui.close()`. Say that a
+  menu holds several settings where it is opened (`widgets::holds_settings`), and close on a pick
+  with `widgets::picked`.
+- Mark a menu's current choice by what a pick does. Where picking closes the menu, put a dot
+  before the current choice (`widgets::choice_row`) and don't fill its row, so a filled choice
+  there means the pointer or the keyboard. Where picking leaves the menu open, use radio buttons.
+  A gallery of tiles highlights the current tile. Dropdowns (`ComboBox`) keep their own look.
 - Use a split button only when there is a clear everyday default. The main action stays fixed;
   choosing an alternative never changes it to “last used”. The arrow opens related alternatives.
   Without an obvious default, use a plain dropdown. For example, Select's main action is click

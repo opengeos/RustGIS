@@ -209,14 +209,17 @@ When a flagged feature is fine as it is (drawn that way on purpose, or checked o
 say why in the field that appears: the reason is required and saved with the project. Excluded
 features leave the row's count and the badge; the row says how many are excluded, and goes when
 all of them are. **Show excluded**, under the rows, lists each layer's exclusions by reason, with
-how many features the latest check flagged of them and **Include** to bring them back. Undo takes
+how many features the latest check flagged of them and **Include** to bring them back; for a layer
+not checked whole since the project opened, it counts shapes, as features with the same shape share
+one exclusion. Undo takes
 back an Exclude or Include. A feature is matched by its shape: once you edit it, the next check
 flags it again. After the project is opened again, a layer with excluded features shows **Not
 checked** until you use **Check again**, which applies the exclusions to what it finds; it isn't
 counted in the badge. A copy of the layer (Duplicate Map, Copy and Paste) keeps its exclusions; an
 export of its features doesn't carry them. A project with exclusions needs this version of RustGIS
 or later to open. Scripts and agents use `attention.exclude`, `attention.include` and
-`attention.exclusions`. On the phone the rows show, without Exclude yet.
+`attention.exclusions`. On the phone, the reason is typed in the phone's own text field, opened from
+the box under **Exclude…**.
 
 #### History
 
@@ -340,8 +343,11 @@ rustgis-cli run --sample --cmd extension.list \
 `extension.enable` takes `"enabled": true` or `false` (default `true`) and refuses other values.
 
 Menus with checkboxes stay open while you change options: stack or show web basemaps, combine
-Visual and Camera Effects, or customize Ribbon tabs and Quick Access buttons. Click outside
-the menu to dismiss it. The time slider's Layers menu likewise stays open while binding layers.
+Visual and Camera Effects, or customize Ribbon tabs and Quick Access buttons. **View ›
+Graticule ▾**, **Publish › Page Size** and **Settings › Language › Worldview** hold several
+settings, so picking one leaves them open too; **Use System**, or a system taken from its list,
+still closes the Graticule menu. Click outside a menu, or press ++esc++, to dismiss it. The time
+slider's Layers menu likewise stays open while binding layers.
 
 ## Projects
 
