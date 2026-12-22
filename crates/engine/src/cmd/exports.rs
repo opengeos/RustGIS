@@ -827,14 +827,14 @@ pub(crate) fn drawn(
             Some((l.instance_id(), l.name.clone(), src.error.clone()?, src.clone()))
         })
         .collect();
-    // What the export's own reads of its layers lost or assumed, for the live layers to say.
+    // What the export's own reads of its layers lost or assumed, said of this export even when the
+    // screen or an earlier one already said it.
     let noted: Vec<_> = maps
         .iter()
         .flat_map(|m| &m.layers)
         .filter_map(|l| {
-            let mut src = l.source.clone()?;
-            let notes = src.take_read_notes();
-            (!notes.is_empty()).then(|| (l.instance_id(), src, notes))
+            let src = l.source.as_ref().filter(|src| written.is_ok() && !src.read_notes().is_empty())?;
+            Some((l.instance_id(), l.name.clone(), src.clone()))
         })
         .collect();
     use crate::notice_text::NoticeText;
@@ -887,15 +887,19 @@ pub(crate) fn drawn(
                 }
             }
         }
-        for (instance, copied, notes) in noted {
+        let mark = s.notice_mark();
+        for (instance, name, mut copied) in noted {
+            let notes = copied.take_read_notes();
             let live = s.project.maps.iter_mut().flat_map(|m| m.layers.iter_mut()).find(|l| l.instance_id() == instance);
             if let Some(src) = live.and_then(|l| l.source.as_mut())
                 && src.same_opening(&copied)
             {
-                src.saw_read_notes(&notes);
+                src.read_notes_said(&notes);
+            }
+            for note in notes {
+                s.say(note.prefixed(&name));
             }
         }
-        let mark = s.notice_mark();
         for text in lost {
             s.notify_loss(rustgis_data::loss::LossCode::DroppedGeometry, text);
         }
@@ -1344,14 +1348,17 @@ mod tests {
             if command == "layout.export" {
                 s.run("layout.new", &json!({})).unwrap();
             }
-            let mark = s.notice_mark();
-            s.run(command, &json!({"path": dir.join("out.png"), "dpi": 36})).unwrap();
-            let coded = rustgis_data::loss::LossCode::DroppedCalculationResult;
-            let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(coded)).map(|n| n.text.clone()).collect();
-            assert!(
-                said.len() == lost && said.iter().all(|t| t.starts_with("sites: ") && t.contains("@row_number")),
-                "{command} {text}: {said:?}"
-            );
+            // Each export says it, though the one before it already has.
+            for run in 1..=2 {
+                let mark = s.notice_mark();
+                s.run(command, &json!({"path": dir.join("out.png"), "dpi": 36})).unwrap();
+                let coded = rustgis_data::loss::LossCode::DroppedCalculationResult;
+                let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(coded)).map(|n| n.text.clone()).collect();
+                assert!(
+                    said.len() == lost && said.iter().all(|t| t.starts_with("sites: ") && t.contains("@row_number")),
+                    "{command} {text}, export {run}: {said:?}"
+                );
+            }
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

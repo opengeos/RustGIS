@@ -1872,9 +1872,14 @@ impl Layer {
         texts.push(self.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()));
         texts.extend(self.display_filters.iter().map(|f| Some(f.where_.as_str())));
         texts.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
-        for class in self.labels.in_order().filter(|_| self.labels.enabled) {
+        let shown = self.labels.enabled && self.labels.in_order().any(|class| class.visible);
+        for class in self.labels.in_order().filter(|_| shown) {
+            // A hidden class still takes the features it matches from the classes after it.
+            texts.push(class.where_.as_deref());
+            if !class.visible {
+                continue;
+            }
             texts.extend([
-                class.where_.as_deref(),
                 class.by.text.as_deref(),
                 class.by.size.as_deref(),
                 class.by.color.as_deref(),
@@ -2892,7 +2897,14 @@ impl Layer {
                 *r = *r && *k;
             }
         }
+        // The rows of a layer drawn a chunk at a time are numbered as it is drawn, not in this window:
+        // a filter by number leaves them in, or a click would miss features that are drawn.
+        let unnumbered = self.dataset.features.row_numbers() == rustgis_data::RowNumbers::Unknown
+            && self.source.as_ref().is_some_and(|source| source.chunk_source().is_some());
         for f in self.display_filters.iter().filter(|f| f.applies(scale)) {
+            if unnumbered && rustgis_data::query::reads_row_number(&f.where_) {
+                continue;
+            }
             if let Ok(e) = rustgis_data::query::parse_fields(&f.where_, &self.dataset) {
                 for (r, keep) in rows.iter_mut().enumerate() {
                     *keep = *keep && rustgis_data::query::matches(&e, &self.dataset, r, env);
@@ -3927,8 +3939,15 @@ impl Map {
     /// identities, and its streamed layers read for themselves (see [`source::SourceLayer::detach_read`]).
     pub fn detached(&self) -> Map {
         let mut copy = self.clone();
-        copy.detach_reads();
+        copy.detach_output();
         copy
+    }
+
+    /// [`Map::detach_reads`] for a copy an output is drawn on: its layers say again what their reads
+    /// lose, whatever the map's own have said, as each output reports its own losses.
+    pub fn detach_output(&mut self) {
+        self.detach_reads();
+        self.layers.iter_mut().filter_map(|l| l.source.as_mut()).for_each(source::SourceLayer::forget_read_notes);
     }
 
     /// [`Map::detached`] for a map that is already a copy: its streamed layers leave a read under
@@ -8675,6 +8694,17 @@ mod tests {
         layer.sync_source(&around(2), true);
         assert_eq!(numbers(&layer), [Value::Null]);
         assert!(said(&mut layer).is_empty());
+        // Nor by the text of a label class that is hidden, though what it matches still counts.
+        layer.labels.enabled = true;
+        layer.labels.classes.push(LabelClass { visible: false, ..layer.labels.default.clone() });
+        layer.labels.classes[0].by.text = Some("@row_number".into());
+        layer.sync_source(&around(2), true);
+        assert!(said(&mut layer).is_empty());
+        assert!(!layer.drawing_expressions().contains(&"@row_number"));
+        layer.labels.classes[0].where_ = Some("@row_number = 3".into());
+        assert!(layer.drawing_expressions().contains(&"@row_number = 3"));
+        layer.labels.classes.clear();
+        layer.labels.enabled = false;
 
         // Said when the expression is given, without another read, and once.
         layer.symbol_by.size = Some("@row_number * 2".into());
@@ -8709,6 +8739,10 @@ mod tests {
         layer.sync_source(&Extent::new(19.0, -1.0, 21.0, 1.0), true);
         assert_eq!(layer.dataset.features.row_numbers(), rustgis_data::RowNumbers::Unknown);
         assert!(layer.source.as_mut().unwrap().take_read_notes().is_empty());
+        // A click still finds what a filter by number may have drawn.
+        layer.display_filters =
+            vec![effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: "@row_number >= 1".into() }];
+        assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [true]);
         drop(layer);
         for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
             let _ = std::fs::remove_file(path.with_extension(extension));

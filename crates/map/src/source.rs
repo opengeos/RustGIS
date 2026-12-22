@@ -1735,8 +1735,19 @@ impl SourceLayer {
         std::mem::take(&mut self.read_notes)
     }
 
+    /// What [`SourceLayer::take_read_notes`] would take.
+    pub fn read_notes(&self) -> &rustgis_data::loss::Notes {
+        &self.read_notes
+    }
+
+    /// Marks `notes` said elsewhere (an export's own notices), so a view read doesn't say them again.
+    pub fn read_notes_said(&mut self, notes: &[rustgis_data::loss::Note]) {
+        self.saw_read_notes(notes);
+        self.read_notes.retain(|waiting| !notes.iter().any(|said| said.text == waiting.text && said.loss == waiting.loss));
+    }
+
     /// Forgets which read notes were said, so the next view read says them again: the source was
-    /// opened anew or its file written. A page copy made before the command gives none of its own
+    /// opened anew, its file written, or it is a copy an output is drawn on. A page copy made before the command gives none of its own
     /// back, but not because of this: the engine lands a copy's notes only when it was made at the
     /// project's current revision (`Session::land_noted`).
     pub fn forget_read_notes(&mut self) {

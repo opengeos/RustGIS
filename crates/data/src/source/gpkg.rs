@@ -954,6 +954,18 @@ enum Row {
     Bad,
 }
 
+impl GpkgSource {
+    /// Whether the table has a row past the first `n`; one that can't answer is taken to.
+    fn has_rows_past(&self, n: u64) -> bool {
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
+        let asked = |offset: i64| {
+            let guard = self.conn.lock().ok()?;
+            guard.as_ref()?.query_row(&sql, [offset], |r| r.get(0)).ok()
+        };
+        i64::try_from(n).ok().and_then(asked).unwrap_or(true)
+    }
+}
+
 impl FeatureSource for GpkgSource {
     /// Text that isn't valid UTF-8 is said as GeoPackage text ([`super::not_utf8_note`]).
     fn text_encoding(&self) -> &'static str {
@@ -972,22 +984,15 @@ impl FeatureSource for GpkgSource {
     /// without counting the rest. A file that can't answer is taken to hold more, so what depends
     /// on it says it may not have every feature rather than going by a count that may be wrong.
     fn holds_more_than(&self, n: u64) -> Option<bool> {
-        if !self.count_kept {
-            return None;
-        }
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
-        let asked = |offset: i64| {
-            let guard = self.conn.lock().ok()?;
-            guard.as_ref()?.query_row(&sql, [offset], |r| r.get(0)).ok()
-        };
-        Some(i64::try_from(n).ok().and_then(asked).unwrap_or(true))
+        self.count_kept.then(|| self.has_rows_past(n))
     }
 
     /// A read of an area gives its rows in a whole read's order ([`Self::order_by`]), so one that
-    /// gave every row numbers them.
+    /// gave every row numbers them. The table is asked too: rows may have been added since it was
+    /// counted.
     fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
         let n = batch.features.len() as u64;
-        (batch.complete && self.info.count == Some(n) && self.holds_more_than(n) != Some(true)).then_some(super::WindowRowOrder::WholeLayer)
+        (batch.complete && self.info.count == Some(n) && !self.has_rows_past(n)).then_some(super::WindowRowOrder::WholeLayer)
     }
 
     /// Its own system, in which it gives its features as the file holds them.
@@ -2689,6 +2694,10 @@ mod tests {
         assert_eq!(all.features, src.read(&Request::all()).unwrap().features);
         assert!(matches!(src.window_row_order(&all), Some(crate::source::WindowRowOrder::WholeLayer)));
         assert!(src.window_row_order(&read(11.0)).is_none());
+        // Another program adds a row outside the view: the three read are no longer every row.
+        let sql = "DROP TRIGGER rtree_sites_geom_insert; INSERT INTO sites (fid) VALUES (100);";
+        rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
+        assert!(src.window_row_order(&read(21.0)).is_none());
     }
 
     /// Rows fetched together that hold more than the budget leaves for features: read whole they
