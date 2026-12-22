@@ -4697,9 +4697,10 @@ mod tests {
     fn a_rename_box_behind_another_window_takes_the_focus_once() {
         let mut app = RustGisApp::with_sample();
         app.run("layer.select", json!({"layer": "Cities"})).unwrap();
-        open_rename_for_tests(&mut app, "renameLayer");
         let mut h = app_harness(app);
         h.input_mut().focused = false;
+        h.run_steps(2);
+        open_rename_for_tests(h.state_mut(), "renameLayer");
         h.run_steps(4);
         assert!(!h.ctx.input(|i| i.focused), "the window is behind");
         let focused = h.ctx.memory(|m| m.focused()).expect("the box has the focus");
@@ -4720,6 +4721,7 @@ mod tests {
         app.dialogs.text = "Renamed".into();
         let ctx = egui::Context::default();
         let (mut other, other_id) = (String::new(), egui::Id::unique("cold_other_box"));
+        let mut took_enter = false;
         ctx.memory_mut(|m| m.request_focus(other_id));
         let enter =
             egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
@@ -4727,14 +4729,14 @@ mod tests {
         let input = egui::RawInput { screen_rect, events: vec![enter], ..Default::default() };
         ctx.run_ui(input, |ui| {
             egui::Area::new(egui::Id::unique("cold_other_pane")).show(ui.ctx(), |ui| {
-                ui.add(egui::TextEdit::singleline(&mut other).id(other_id));
+                took_enter |= ui.add(egui::TextEdit::singleline(&mut other).id(other_id)).lost_focus();
             });
             super::show(&mut app, ui.ctx());
         })
         // Nothing renders this pass: its textures are dropped.
         .textures_delta
         .clear();
-        assert_ne!(ctx.memory(|m| m.focused()), Some(other_id), "the box took the Enter");
+        assert!(took_enter, "the box took the Enter");
         assert_eq!(app.dialogs.open, Some("renameLayer"), "the dialog didn't run");
         assert_eq!(app.session.map().layer(id).unwrap().name, old);
     }
