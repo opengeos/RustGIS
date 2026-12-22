@@ -407,6 +407,19 @@ impl TiltDrape {
         }
     }
 
+    /// Whether an upload's worker found the card out of memory since this was last asked (see
+    /// `tilt_place`'s `ran_out`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn placing_ran_out_of_memory(&self) -> bool {
+        self.placer.as_ref().is_some_and(|p| p.take_ran_out())
+    }
+
+    /// Tests: what places the kept mesh on the GPU, if anything does.
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn placer(&self) -> Option<Arc<crate::tilt_place::Placer>> {
+        self.placer.clone()
+    }
+
     /// Whether a drape is being drawn off the UI thread, or one let go is still stopping before it
     /// can start: with none of this map change shown, the caller shows its last frame meanwhile
     /// rather than draw the view on the UI thread. Reaps a finished let-go worker so callers that
