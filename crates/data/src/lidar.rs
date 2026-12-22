@@ -459,9 +459,13 @@ fn points_of<R: Read + Seek + Send + Sync>(mut r: R, name: &str, given: Given<'_
     let mut said = false;
     let mut declared = None;
     let override_given = given.over.is_some();
-    // The list's system, taken for a tile that gives none it can use: said, with what reading it lost.
+    // The list's system, taken for a tile that gives none it can use: assumed, so said with a code
+    // (#5300), with what reading it lost.
     let listed = |why: String, report: &mut ReadReport| {
-        report.messages.push(crate::loss::Note::plain(format!("{name}: {why}; the coordinate system its list gives for it is taken")));
+        report.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::AssumedCrs,
+            format!("{name}: {why}; the coordinate system its list gives for it is taken"),
+        ));
         for note in given.listed_notes.iter().cloned() {
             report.messages.push(note.prefixed(&format!("{name}: the coordinate system its list gives")));
         }

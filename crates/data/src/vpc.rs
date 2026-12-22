@@ -363,7 +363,12 @@ mod parse {
                 }
                 "proj:code" => {
                     let code = map.next_value::<Text>()?.0.filter(|c| !c.trim().is_empty());
-                    let epsg = code.as_deref().and_then(|c| c.strip_prefix("EPSG:")).and_then(|n| n.trim().parse().ok());
+                    // The authority in any case ("epsg:32616" too).
+                    let epsg = code
+                        .as_deref()
+                        .and_then(|c| c.split_once(':'))
+                        .filter(|(authority, _)| authority.trim().eq_ignore_ascii_case("EPSG"))
+                        .and_then(|(_, n)| n.trim().parse().ok());
                     if let Some(code) = code {
                         self.crs.declared = Some(code);
                     }
@@ -1594,13 +1599,15 @@ mod tests {
             json!({"proj:projjson": {"type": "ProjectedCRS", "id": {"authority": "EPSG", "code": 32616}}}),
             json!({"proj:epsg": 32616}),
             json!({"proj:code": "EPSG:32616"}),
+            json!({"proj:code": "epsg:32616"}),
         ] {
             let feature = json!({"type": "Feature", "properties": properties, "assets": {"data": {"href": "../tiles/a.las"}}});
             let list = list_of(&dir, vec![feature]);
             let cloud = read(&list, "area", None).unwrap();
             assert_eq!((cloud.ds.crs, Some(cloud.ds.held_in)), (utm, utm), "{properties}");
-            assert!(losses(&cloud).iter().all(|(code, _)| *code != LossCode::AssumedCrs), "{properties}");
-            assert!(cloud.report.messages.iter().any(|n| n.loss.is_none() && n.text.contains("its list gives")), "{properties}");
+            // The list's system is assumed for the tile: said once, with a code (#5300).
+            let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
+            assert!(assumed.len() == 1 && assumed[0].1.contains("its list gives for it is taken"), "{properties}: {assumed:?}");
             let other = Crs::from_epsg(32617);
             assert_eq!(read(&list, "area", other).unwrap().ds.crs, other);
         }
@@ -1639,16 +1646,18 @@ mod tests {
         let cloud = read(&list_of(&dir, vec![none]), "area", None).unwrap();
         let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
         assert!(assumed.len() == 1 && assumed[0].1.contains("doesn't say its coordinate system"), "{assumed:?}");
-        // With an EPSG code beside it, the code is taken, and that its definition couldn't be read
-        // is said once.
+        // With an EPSG code beside it, the code is taken for the tile, which says so, with that the
+        // list's definition couldn't be read.
         let coded = json!({"type": "Feature", "properties": {"proj:wkt2": bogus, "proj:epsg": 32616}, "assets": {"data": {"href": "../tiles/a.las"}}});
         let cloud = read(&list_of(&dir, vec![coded]), "area", None).unwrap();
         let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
-        assert!(assumed.len() == 1 && assumed[0].1.contains("the one its code gives is taken"), "{assumed:?}");
-        // A readable definition beside the code says nothing assumed.
+        assert!(assumed.iter().any(|(_, text)| text.contains("the one its code gives is taken")), "{assumed:?}");
+        assert!(assumed.iter().any(|(_, text)| text.contains("its list gives for it is taken")), "{assumed:?}");
+        // A readable definition beside the code: only that the tile takes it.
         let clean = json!({"type": "Feature", "properties": {"proj:wkt2": "EPSG:32616", "proj:epsg": 32616}, "assets": {"data": {"href": "../tiles/a.las"}}});
         let cloud = read(&list_of(&dir, vec![clean]), "area", None).unwrap();
-        assert!(losses(&cloud).iter().all(|(code, _)| *code != LossCode::AssumedCrs), "{:?}", cloud.report.messages);
+        let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
+        assert!(assumed.len() == 1 && assumed[0].1.contains("its list gives for it is taken"), "{assumed:?}");
     }
 
     /// A tile that declares no system takes the one its list gives, and says so, with what reading
