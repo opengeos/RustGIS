@@ -329,6 +329,8 @@ mod parse {
         pub(super) wkt2: Option<String>,
         pub(super) projjson: Option<u64>,
         pub(super) epsg: Option<u64>,
+        /// The last system given by code or PROJJSON, as a notice names it when none can be used.
+        pub(super) declared: Option<String>,
     }
 
     #[derive(Default)]
@@ -342,11 +344,29 @@ mod parse {
             match key {
                 "pc:count" => self.listed = map.next_value::<Num>()?.0.unwrap_or(0),
                 "proj:wkt2" => self.crs.wkt2 = map.next_value::<Text>()?.0.filter(|w| !w.is_empty()),
-                "proj:projjson" => self.crs.projjson = map.next_value::<Lenient<ProjJson>>()?.0.epsg,
-                "proj:epsg" => self.crs.epsg = self.crs.epsg.or(map.next_value::<Num>()?.0),
+                "proj:projjson" => {
+                    let given = map.next_value::<Lenient<ProjJson>>()?.0;
+                    if given.seen {
+                        self.crs.declared = Some(match given.epsg {
+                            Some(code) => format!("a PROJJSON definition naming EPSG:{code}"),
+                            None => "a PROJJSON definition without an EPSG code".into(),
+                        });
+                    }
+                    self.crs.projjson = given.epsg;
+                }
+                "proj:epsg" => {
+                    let code = map.next_value::<Num>()?.0;
+                    if let Some(code) = code {
+                        self.crs.declared = Some(format!("EPSG:{code}"));
+                    }
+                    self.crs.epsg = self.crs.epsg.or(code);
+                }
                 "proj:code" => {
-                    let code = map.next_value::<Text>()?.0;
+                    let code = map.next_value::<Text>()?.0.filter(|c| !c.trim().is_empty());
                     let epsg = code.as_deref().and_then(|c| c.strip_prefix("EPSG:")).and_then(|n| n.trim().parse().ok());
+                    if let Some(code) = code {
+                        self.crs.declared = Some(code);
+                    }
                     self.crs.epsg = epsg.or(self.crs.epsg);
                 }
                 _ => {
@@ -361,10 +381,13 @@ mod parse {
     #[derive(Default)]
     pub(super) struct ProjJson {
         epsg: Option<u64>,
+        /// It is an object: a definition was given.
+        seen: bool,
     }
 
     impl Keys for ProjJson {
         fn take<'de, A: MapAccess<'de>>(&mut self, key: &str, map: &mut A) -> Result<(), A::Error> {
+            self.seen = true;
             if key == "id" {
                 let id = map.next_value::<Lenient<Id>>()?.0;
                 if id.authority.as_deref().is_some_and(|a| a.eq_ignore_ascii_case("EPSG")) {
@@ -458,7 +481,9 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
     }
     let (mut found, mut left) = (Vec::new(), Vec::new());
     // A list gives every tile the same system, as a rule: each definition is read once.
-    let mut read_wkt: Vec<(String, std::result::Result<(Crs, Vec<crate::loss::Note>), String>)> = Vec::new();
+    // Each list's system read once, found by its text (a list of thousands of tiles repeats one).
+    let mut read_wkt: std::collections::HashMap<String, std::result::Result<(Crs, Vec<crate::loss::Note>), String>> =
+        std::collections::HashMap::new();
     for (i, feature) in features.kept.into_iter().enumerate() {
         let listed = feature.listed;
         let Some(href) = feature.lidar.or(feature.data).filter(|h| !h.is_empty()) else {
@@ -484,19 +509,18 @@ fn tiles(text: &[u8], name: &str, folder: &Path) -> Result<(Vec<Tile>, Vec<LeftO
 /// code, the first that RustGIS converts. Definitions already read are in `read`.
 fn listed_crs(
     listed: parse::Listed,
-    read: &mut Vec<(String, std::result::Result<(Crs, Vec<crate::loss::Note>), String>)>,
+    read: &mut std::collections::HashMap<String, std::result::Result<(Crs, Vec<crate::loss::Note>), String>>,
 ) -> (Option<Crs>, Vec<crate::loss::Note>) {
-    let from_wkt = listed.wkt2.map(|wkt| match read.iter().find(|(w, _)| *w == wkt) {
-        Some((_, crs)) => crs.clone(),
-        None => {
-            let crs = if wkt.contains('[') {
-                crate::raster::wkt::read_wkt_noted(&wkt)
-            } else {
-                Crs::parse(&wkt).map(|c| (c, Vec::new())).map_err(|e| e.to_string())
-            };
-            read.push((wkt, crs.clone()));
-            crs
-        }
+    let from_wkt = listed.wkt2.map(|wkt| {
+        read.entry(wkt)
+            .or_insert_with_key(|wkt| {
+                if wkt.contains('[') {
+                    crate::raster::wkt::read_wkt_noted(wkt)
+                } else {
+                    Crs::parse(wkt).map(|c| (c, Vec::new())).map_err(|e| e.to_string())
+                }
+            })
+            .clone()
     });
     let epsg = |code: Option<u64>| code.and_then(|c| u32::try_from(c).ok()).and_then(Crs::from_epsg);
     match from_wkt {
@@ -508,10 +532,11 @@ fn listed_crs(
                 None,
                 unread
                     .and_then(std::result::Result::err)
+                    .or_else(|| listed.declared.map(|code| format!("{code}, which isn't a system RustGIS knows")))
                     .map(|why| {
                         crate::loss::Note::loss(
                             crate::loss::LossCode::AssumedCrs,
-                            format!("it declares no coordinate system, and the one its list gives can't be read ({why}): coordinates are kept as they are"),
+                            format!("it declares no coordinate system, and the one its list gives can't be used ({why}): coordinates are kept as they are"),
                         )
                     })
                     .into_iter()
@@ -1580,10 +1605,27 @@ mod tests {
         assert!(
             losses(&cloud)
                 .iter()
-                .any(|(code, text)| *code == LossCode::AssumedCrs && text.contains("the one its list gives can't be read")),
+                .any(|(code, text)| *code == LossCode::AssumedCrs && text.contains("the one its list gives can't be used")),
             "{:?}",
             cloud.report.messages
         );
+        // A code or definition this doesn't know is said too, whichever form gives it.
+        for properties in [
+            json!({"proj:epsg": 999_999}),
+            json!({"proj:code": "ESRI:999999"}),
+            json!({"proj:projjson": {"type": "ProjectedCRS", "name": "custom"}}),
+        ] {
+            let feature = json!({"type": "Feature", "properties": properties, "assets": {"data": {"href": "../tiles/a.las"}}});
+            let cloud = read(&list_of(&dir, vec![feature]), "area", None).unwrap();
+            let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
+            assert!(assumed.len() == 1 && assumed[0].1.contains("isn't a system RustGIS knows"), "{properties}: {assumed:?}");
+        }
+        // A list that gives none says nothing of it ("proj:epsg": null is how STAC says so): only
+        // that the tile says no system, once.
+        let none = json!({"type": "Feature", "properties": {"proj:epsg": null}, "assets": {"data": {"href": "../tiles/a.las"}}});
+        let cloud = read(&list_of(&dir, vec![none]), "area", None).unwrap();
+        let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
+        assert!(assumed.len() == 1 && assumed[0].1.contains("doesn't say its coordinate system"), "{assumed:?}");
         // With an EPSG code beside it, the code is taken and nothing is assumed.
         let coded = json!({"type": "Feature", "properties": {"proj:wkt2": bogus, "proj:epsg": 32616}, "assets": {"data": {"href": "../tiles/a.las"}}});
         let cloud = read(&list_of(&dir, vec![coded]), "area", None).unwrap();
