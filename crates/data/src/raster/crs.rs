@@ -4036,6 +4036,17 @@ mod tests {
         }
     }
 
+    /// Every ESRI code can be used in one run, and a file's own system is still read after them.
+    #[test]
+    fn esri_systems_take_no_room_from_files() {
+        assert!(esri_codes().count() > MAX_CUSTOM);
+        let refused: Vec<u32> = esri_codes().filter(|&c| esri_crs(c).is_none()).collect();
+        assert!(refused.is_empty(), "{} refused, from ESRI:{:?}", refused.len(), refused.first());
+        let own = "+proj=tmerc +lat_0=0 +lon_0=13.4567 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs";
+        let own = Crs::custom(CustomCrs { proj4: own.into(), label: "Mine".into(), ..CustomCrs::default() });
+        assert!(own.is_ok(), "{own:?}");
+    }
+
     /// Codes terrio-crs's catalog doesn't compute that RustGIS read before still read, by the
     /// definitions they had, and the catalog doesn't have them now (else they'd go).
     #[test]

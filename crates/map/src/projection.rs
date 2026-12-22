@@ -1368,6 +1368,9 @@ mod tests {
             let p = Projector::new(&code);
             assert!(p.is_ok(), "{code}: {:?}", p.err());
         }
+        // And leaves the room files' own systems need.
+        let own = Crs::parse("+proj=tmerc +lat_0=0 +lon_0=13.4568 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs");
+        assert!(own.is_ok(), "{own:?}");
     }
 
     /// How closely a projection brings a place back, in degrees: Robinson's inverse settles
