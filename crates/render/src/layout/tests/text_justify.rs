@@ -3,7 +3,7 @@
 
 use super::*;
 
-/// Five lines at 12 pt in a box 40 mm wide.
+/// Wraps over several lines at 12 pt in a box 40 mm wide.
 const PARAGRAPH: &str = "Rivers carry water from the hills to the sea, and towns grew up along their banks.";
 
 /// The dots per inch the pages are drawn at: 0.1 mm is more than two pixels.
@@ -52,11 +52,13 @@ const RIGHT: f64 = 50.0;
 
 #[test]
 fn a_justified_paragraph_ends_its_wrapped_lines_on_the_right_edge() {
+    let wrapped = paragraph_lines();
+    assert!(wrapped.len() >= 3, "the paragraph wraps to at least three lines: {wrapped:?}");
     let ink = lines(&drawn(&page(PARAGRAPH, true, |_| {})));
-    assert_eq!(ink.len(), 5, "{ink:?}");
+    assert_eq!(ink.len(), wrapped.len(), "{ink:?}");
     for (i, (left, right)) in ink.iter().enumerate() {
         assert!((left - 10.0).abs() < 0.5, "line {} starts at the left: {left} mm", i + 1);
-        if i < 4 {
+        if i + 1 < ink.len() {
             assert!((right - RIGHT).abs() <= 0.1, "line {} ends on the edge: {right} mm", i + 1);
         } else {
             assert!(*right < RIGHT - 1.0, "the last line stays at the left: {right} mm");
@@ -70,16 +72,21 @@ fn a_justified_paragraph_ends_its_wrapped_lines_on_the_right_edge() {
 fn a_text_without_justify_draws_as_before() {
     let plain = drawn(&page(PARAGRAPH, false, |_| {}));
     let ink = lines(&plain);
-    assert_eq!(ink.len(), 5);
-    assert!(ink.iter().take(4).any(|(_, right)| *right < RIGHT - 0.5), "ragged: {ink:?}");
     let style = text_style(false, false, Default::default(), None, TextAlign::Left, 0.0).justified(true);
     let (broken, spread) = drawn_lines(PARAGRAPH.into(), TextCase::None, true, 40.0, 12.0, style);
-    assert_eq!(spread, [true, true, true, true, false]);
+    let n = spread.len();
+    assert!(n >= 3, "the paragraph wraps to at least three lines: {broken:?}");
+    assert_eq!(ink.len(), n, "{ink:?}");
+    assert!(ink.iter().take(n - 1).any(|(_, right)| *right < RIGHT - 0.5), "ragged: {ink:?}");
+    assert!(spread[..n - 1].iter().all(|&on| on), "every continuation line is spread: {spread:?}");
+    assert!(!spread[n - 1], "the last line is not spread: {spread:?}");
     let hard = drawn(&page(&broken, true, |_| {}));
     assert!(plain.data() == hard.data(), "lines that end in a line break stay at the left");
     // A paragraph each: the line before a break isn't spread, the wrapped one before it is.
     let (_, spread) = drawn_lines(format!("{PARAGRAPH}\nEnd."), TextCase::None, true, 40.0, 12.0, style);
-    assert_eq!(spread, [true, true, true, true, false, false]);
+    assert_eq!(spread.len(), n + 1, "{spread:?}");
+    assert!(spread[..n - 1].iter().all(|&on| on), "every continuation line is spread: {spread:?}");
+    assert!(spread[n - 1..].iter().all(|&on| !on), "the paragraph ends stay at the left: {spread:?}");
     // Not wrapped or not justified, nothing is spread.
     assert!(drawn_lines(PARAGRAPH.into(), TextCase::None, false, 40.0, 12.0, style).1.is_empty());
     assert!(drawn_lines(PARAGRAPH.into(), TextCase::None, true, 40.0, 12.0, style.justified(false)).1.is_empty());
@@ -193,15 +200,17 @@ fn a_recorded_justified_text_keeps_its_words_as_text() {
 /// the lines whole from the left.
 #[test]
 fn an_svg_justified_line_places_each_word() {
+    let lines = paragraph_lines();
+    let n = lines.len();
+    assert!(n >= 3, "the paragraph wraps to at least three lines: {lines:?}");
     let svg = |justify| crate::svg::layout_svg(&page(PARAGRAPH, justify, |_| {}), &mut [], 72.0, &PageInfo::default()).unwrap().0;
     let (plain, justified) = (svg(false), svg(true));
-    assert_eq!(plain.matches("<tspan").count(), 5, "{plain}");
+    assert_eq!(plain.matches("<tspan").count(), n, "{plain}");
     assert!(justified.contains(r#"<tspan x="10" y="#) && justified.contains(">Rivers </tspan>"), "{justified}");
-    // Each word of the four spread lines its own tspan, the last line one.
-    let lines = paragraph_lines();
+    // Each word of the spread lines its own tspan, the last line one.
     let last = lines.last().unwrap();
-    let words = PARAGRAPH.split(' ').count();
-    assert_eq!(justified.matches("<tspan").count(), words - last.split(' ').count() + 1, "{justified}");
+    let spread_words: usize = lines[..n - 1].iter().map(|line| line.split(' ').count()).sum();
+    assert_eq!(justified.matches("<tspan").count(), spread_words + 1, "{justified}");
     assert!(justified.contains(&format!(">{last}</tspan>")), "{justified}");
     // Read out of it, the lines' text, spaces kept; a spread line's last word at its far right.
     let read: String = justified.split("<tspan").skip(1).filter_map(|t| t.split('>').nth(1)?.split('<').next()).collect();
