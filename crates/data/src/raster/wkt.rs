@@ -1313,7 +1313,7 @@ fn bound(b: Node, depth: usize) -> Result<Node, String> {
     let to = target.as_ref().map(|t| t.title().trim()).filter(|t| !t.is_empty()).unwrap_or("its target").to_string();
     let Some(t) = transformation.as_ref() else {
         // A source on WGS 84 (or a datum read as it) needs no transformation: nothing is lost.
-        if wgs84_like(geogcs(&crs).and_then(|g| g.child("DATUM"))).is_none() {
+        if !geogcs(&crs).and_then(|g| g.child("DATUM")).is_some_and(near_wgs84) {
             put_mark(&mut crs, UNTRANSFORMED, &to);
         }
         return Ok(crs);
@@ -2271,8 +2271,14 @@ fn refusal(p: &Node, method: &str) -> Option<String> {
 /// Whether WKT `text` names its datum as WGS 84 or one whose longitudes and latitudes are read as
 /// its own ([`wgs84_like`], [`county_harn`]).
 pub(crate) fn names_wgs84_datum(text: &str) -> bool {
-    tree(text)
-        .is_ok_and(|root| geogcs(&root).and_then(|g| g.child("DATUM")).is_some_and(|d| wgs84_like(Some(d)).is_some() || county_harn(d)))
+    tree(text).is_ok_and(|root| geogcs(&root).and_then(|g| g.child("DATUM")).is_some_and(near_wgs84))
+}
+
+/// Whether positions on the datum are within a metre or so of WGS 84's, so that reading them as WGS
+/// 84's approximates nothing worth saying: a datum read as it ([`wgs84_like`]) or a county's
+/// ([`county_harn`]), which keeps its own ellipsoid.
+fn near_wgs84(datum: &Node) -> bool {
+    wgs84_like(Some(datum)).is_some() || county_harn(datum)
 }
 
 /// Whether the datum is one of the county datums of Minnesota and Wisconsin
@@ -2280,7 +2286,7 @@ pub(crate) fn names_wgs84_datum(text: &str) -> bool {
 /// county's ground. The enlarged ellipsoid only scales the projection: longitudes and latitudes
 /// are NAD 83 (HARN)'s own, about a metre from WGS 84's, as the EPSG and ESRI catalogs relate them
 /// (`NAD_1983_HARN_To_HARN_Adjusted_WCCS_Chippewa` is null). By name, and only on such an
-/// ellipsoid: the catalog's are up to 534 m larger, with an inverse flattening up to 0.025 more.
+/// ellipsoid: the catalog's are up to 533.4 m larger, with an inverse flattening up to 0.0243 more.
 fn county_harn(datum: &Node) -> bool {
     let name = norm(datum.title());
     let name = name.trim_start_matches("D_");
@@ -2714,11 +2720,7 @@ pub(crate) const OFF_BY: &str = "so positions may be off by up to a few hundred 
 /// A datum whose file gives a shift that can't be applied has [`read_wkt`] say that instead.
 fn datum_note(geog: Option<&Node>) -> Option<Note> {
     let datum = geog?.child("DATUM")?;
-    if wgs84_like(Some(datum)).is_some()
-        || towgs84(Some(datum)).is_some()
-        || national_datum(Some(datum)).is_some()
-        || unapplied(Some(datum)).is_some()
-    {
+    if near_wgs84(datum) || towgs84(Some(datum)).is_some() || national_datum(Some(datum)).is_some() || unapplied(Some(datum)).is_some() {
         return None;
     }
     Some(Note::loss(
@@ -2728,11 +2730,11 @@ fn datum_note(geog: Option<&Node>) -> Option<Note> {
 }
 
 /// [`datum_note`] for a system terrio-crs finds no transformation of: said unless the file names
-/// a datum read as WGS 84 ([`wgs84_like`]) or gives a shift (applied, or said not to be by
+/// a datum read as WGS 84 ([`near_wgs84`]) or gives a shift (applied, or said not to be by
 /// [`unapplied_note`]).
 fn unshifted_datum_note(geog: Option<&Node>) -> Option<Note> {
     let datum = geog?.child("DATUM")?;
-    if wgs84_like(Some(datum)).is_some() || towgs84(Some(datum)).is_some() || unapplied(Some(datum)).is_some() {
+    if near_wgs84(datum) || towgs84(Some(datum)).is_some() || unapplied(Some(datum)).is_some() {
         return None;
     }
     Some(Note::loss(
@@ -3912,6 +3914,9 @@ pub(crate) mod tests {
         let at = crs.transformer().unwrap().to_lonlat(Coord::new(530_000.0, 170_000.0)).unwrap();
         assert!((at.x - -93.267400447765).abs() < 1e-9 && (at.y - 44.983036179840).abs() < 1e-9, "{at:?}");
         assert!(!Crs::parse("ESRI:103734").unwrap().lacks_datum_shift());
+        // Bound to WGS 84 with no transformation given: none is missing.
+        let bound = |wkt: &str| format!(r#"BOUNDCRS[SOURCECRS[{wkt}],TARGETCRS[GEOGCRS["WGS 84"]]]"#);
+        assert_eq!(read_wkt(&bound(hennepin)).unwrap().1, None);
         // The name alone isn't enough, nor another datum on that ellipsoid.
         for other in [
             hennepin.replace("6378418.941,298.257222100883", "6378206.4,294.9786982"),
@@ -3922,6 +3927,7 @@ pub(crate) mod tests {
             let (crs, note) = read_wkt(&other).unwrap();
             assert!(note.is_some_and(|n| n.contains("has no conversion to WGS 84")));
             assert!(crs.lacks_datum_shift());
+            assert!(read_wkt(&bound(&other)).unwrap().1.is_some());
         }
     }
 
