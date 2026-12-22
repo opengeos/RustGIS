@@ -488,6 +488,9 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             if let Some(link) = &mut c.link {
                 link_choice(ui, link, &t);
             }
+            if !c.columns.is_empty() {
+                column_choice(ui, &mut c.columns, &t);
+            }
             let chosen: Vec<String> = c.layers.iter().filter(|(_, on)| *on).map(|(n, _)| n.clone()).collect();
             ui.horizontal(|ui| {
                 let n = chosen.len().to_string();

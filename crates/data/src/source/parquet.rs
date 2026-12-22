@@ -146,6 +146,8 @@ pub struct ParquetSource {
     reader: Arc<dyn FileReader>,
     /// Leaf column index of the geometry.
     geom_col: usize,
+    /// The non-main geometry column chosen by name, kept so saved projects reopen at it.
+    chosen_column: Option<String>,
     /// Leaf column index of each field, in `info.fields` order: for a field read as JSON text
     /// ([`nested`]), its first leaf column.
     field_cols: Vec<usize>,
@@ -525,14 +527,22 @@ impl ParquetSource {
     }
 
     /// [`ParquetSource::new`], reading the geometry column `chosen` names ([`geometry_columns`]),
-    /// as a layer named after the file and the column. A name that is the file's own and no
-    /// column's (what `info.fileLayers` listed for a file of one geometry column) is the main one.
+    /// as a layer named after the file and the column. For a file of one geometry column, its file
+    /// name (what `info.fileLayers` lists) or that sole column's name both open it under the file's
+    /// own name.
     fn new_chosen(reader: Arc<dyn FileReader>, name: &str, remote: Option<Arc<Remote>>, chosen: Option<&str>) -> Result<Self> {
         let md = reader.metadata();
         validate_chunks(md)?;
         let schema = md.file_metadata().schema_descr();
-        let chosen = chosen.filter(|c| *c != name || declared::geometry_columns(md).iter().any(|g| g == c));
+        let chosen = match chosen {
+            Some(c) => {
+                let columns = declared::geometry_columns(md);
+                if columns.len() == 1 && (c == name || c == columns[0]) { None } else { Some(c) }
+            }
+            None => None,
+        };
         let column = declared::Column::find_chosen(md, chosen)?;
+        let chosen_column = column.is_secondary.then(|| column.name.clone());
         let name = match chosen {
             Some(_) => format!("{name} ({})", column.name),
             None => name.to_string(),
@@ -644,6 +654,7 @@ impl ParquetSource {
             info,
             reader,
             geom_col,
+            chosen_column,
             field_cols,
             nested: Vec::new(),
             left_out,
@@ -868,6 +879,10 @@ impl ParquetSource {
 impl FeatureSource for ParquetSource {
     fn info(&self) -> &SourceInfo {
         &self.info
+    }
+
+    fn geometry_column(&self) -> Option<&str> {
+        self.chosen_column.as_deref()
     }
 
     fn polygon_on_left(&self) -> bool {

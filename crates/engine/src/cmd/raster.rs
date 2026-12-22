@@ -1525,7 +1525,8 @@ pub fn read_download_rows(name: &str, bytes: Arc<Vec<u8>>, p: &Value) -> Result<
     let opened = if rustgis_data::lidar::is_lidar_name(name) {
         open_cloud(name, bytes, super::layer::parse_lidar_crs(p)?, b(p, "stream"))
     } else {
-        super::layer::open_read(name, bytes, fields.as_deref(), p)
+        let (params, _) = super::layer::without_parquet_layer(p, name);
+        super::layer::open_read(name, bytes, fields.as_deref(), params.as_ref())
     };
     opened.map(|read| DownloadRead::Rows(Box::new(read))).map_err(|e| e.with_context(name))
 }

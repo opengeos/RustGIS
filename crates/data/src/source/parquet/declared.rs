@@ -74,6 +74,8 @@ pub(super) struct Column {
     pub plain_bbox: bool,
     /// The file says that its coordinate system is unknown ([`unknown_note`]).
     pub unknown_crs: bool,
+    /// Whether this column was chosen by name and differs from the file's main geometry column.
+    pub is_secondary: bool,
 }
 
 impl Column {
@@ -89,63 +91,48 @@ impl Column {
     /// other geometry columns are left out as they are for the main one.
     pub(super) fn find_chosen(md: &ParquetMetaData, chosen: Option<&str>) -> Result<Column> {
         let schema = md.file_metadata().schema_descr();
-        let mut notes = Notes::new();
         let geo_text = key(md, "geo");
         let geo = geo_text.and_then(|v| serde_json::from_str::<Value>(v).ok()).filter(Value::is_object);
         if let Some(geo) = &geo {
             check_version(geo)?;
         }
-        // The top-level columns, which may hold the geometry, with their leaf index.
-        let columns: Vec<(usize, &str)> = (0..schema.num_columns())
-            .filter_map(|i| {
-                let c = schema.columns().get(i)?;
-                (c.path().parts().len() == 1 && c.max_rep_level() == 0).then(|| (i, c.name()))
-            })
-            .collect();
         let binary = |i: usize| schema.column(i).physical_type() == Physical::BYTE_ARRAY;
-        let (leaf, name, plain_bbox) = match geo.as_ref().and_then(|g| g.get("primary_column")).and_then(Value::as_str) {
-            Some(primary) => {
-                // A GeoArrow encoding is a struct or list, not one top-level column: say what it is
-                // rather than that there's no such column.
-                let meta = geo.as_ref().and_then(|g| g.get("columns")).and_then(|c| c.get(primary));
-                check_encoding(meta)?;
-                let (leaf, name) = columns
-                    .iter()
-                    .copied()
-                    .find(|(_, c)| *c == primary)
-                    .ok_or_else(|| DataError::Format(format!("no column '{primary}'")))?;
-                (leaf, name, true)
-            }
-            None => {
-                let natives: Vec<(usize, &str)> =
-                    columns.iter().copied().filter(|&(i, _)| binary(i) && native(schema.column(i).logical_type_ref()).is_some()).collect();
-                let named: Vec<(usize, &str)> = columns.iter().copied().filter(|&(i, _)| binary(i)).collect();
-                let found = usual(&natives)
-                    .or_else(|| natives.first().copied())
-                    .or_else(|| usual(&named))
-                    .ok_or_else(|| DataError::Format(NO_GEOMETRY.into()))?;
-                if natives.len() > 1 {
-                    notes.push(format!(
-                        "it has {} geometry columns and nothing says which is the main one: '{}' is read",
-                        natives.len(),
-                        clip(found.1)
-                    ));
-                }
-                let plain_bbox = usual(&named).map_or(natives.len() == 1, |usual| usual == found);
-                (found.0, found.1, plain_bbox)
-            }
-        };
+        let main = main_column(md, geo.as_ref(), chosen.is_none());
         // A column chosen by name: a plain `bbox` struct stays the main column's.
-        let (leaf, name, plain_bbox) = match chosen {
-            Some(chosen) if chosen != name => {
-                let listed = listed(md, geo.as_ref());
-                let leaf = listed.iter().find(|(_, c)| c == chosen).map(|&(i, _)| i).ok_or_else(|| {
-                    let names: Vec<String> = geometry_columns(md).iter().map(|c| format!("'{}'", clip(c))).collect();
-                    DataError::Format(format!("no geometry column '{}': its geometry columns are {}", clip(chosen), names.join(", ")))
-                })?;
-                (leaf, chosen, false)
+        let (leaf, name, plain_bbox, mut notes, is_secondary) = match chosen {
+            Some(chosen) => match main {
+                Ok((leaf, main_name, plain_bbox, notes)) if chosen == main_name => (leaf, main_name, plain_bbox, notes, false),
+                Ok(_) | Err(_) => {
+                    let listed = listed(md, geo.as_ref());
+                    if let Some(leaf) = listed.iter().find(|(_, c)| c == chosen).map(|&(i, _)| i) {
+                        (leaf, chosen, false, Notes::new(), true)
+                    } else if let Err(e) = main {
+                        if no_geometry(&e) {
+                            return Err(e);
+                        }
+                        let names: Vec<String> = geometry_columns(md).iter().map(|c| format!("'{}'", clip(c))).collect();
+                        if names.is_empty() {
+                            return Err(e);
+                        }
+                        return Err(DataError::Format(format!(
+                            "no geometry column '{}': its geometry columns are {}",
+                            clip(chosen),
+                            names.join(", ")
+                        )));
+                    } else {
+                        let names: Vec<String> = geometry_columns(md).iter().map(|c| format!("'{}'", clip(c))).collect();
+                        return Err(DataError::Format(format!(
+                            "no geometry column '{}': its geometry columns are {}",
+                            clip(chosen),
+                            names.join(", ")
+                        )));
+                    }
+                }
+            },
+            None => {
+                let (leaf, name, plain_bbox, notes) = main?;
+                (leaf, name, plain_bbox, notes, false)
             }
-            _ => (leaf, name, plain_bbox),
         };
         // Chosen by name, nothing needs saying of which column is read.
         if chosen.is_some() {
@@ -153,8 +140,17 @@ impl Column {
         }
         let native = native(schema.column(leaf).logical_type_ref());
         let name = name.to_string();
-        let mut column =
-            Column { name, leaf, geo, native, reproject: Reproject { crs: Crs::LonLat, t: None }, notes, plain_bbox, unknown_crs: false };
+        let mut column = Column {
+            name,
+            leaf,
+            geo,
+            native,
+            reproject: Reproject { crs: Crs::LonLat, t: None },
+            notes,
+            plain_bbox,
+            unknown_crs: false,
+            is_secondary,
+        };
         check_encoding(column.meta())?;
         if !binary(leaf) {
             return Err(DataError::Format(format!("geometry column '{}' is not binary", column.name)));
@@ -499,7 +495,53 @@ impl Said {
     }
 }
 
-/// The column with the first of the usual names, among columns with their leaf index.
+/// Finds the file's main geometry column (without resolving its coordinate system): the `geo`
+/// metadata's `primary_column`, else a native-typed binary column, else a binary column with a
+/// usual name.
+fn main_column<'a>(md: &'a ParquetMetaData, geo: Option<&Value>, check_primary_encoding: bool) -> Result<(usize, &'a str, bool, Notes)> {
+    let schema = md.file_metadata().schema_descr();
+    let mut notes = Notes::new();
+    // The top-level columns, which may hold the geometry, with their leaf index.
+    let columns: Vec<(usize, &str)> = (0..schema.num_columns())
+        .filter_map(|i| {
+            let c = schema.columns().get(i)?;
+            (c.path().parts().len() == 1 && c.max_rep_level() == 0).then(|| (i, c.name()))
+        })
+        .collect();
+    let binary = |i: usize| schema.column(i).physical_type() == Physical::BYTE_ARRAY;
+    match geo.and_then(|g| g.get("primary_column")).and_then(Value::as_str) {
+        Some(primary) => {
+            if check_primary_encoding {
+                // A GeoArrow encoding is a struct or list, not one top-level column: say what it is
+                // rather than that there's no such column.
+                let meta = geo.and_then(|g| g.get("columns")).and_then(|c| c.get(primary));
+                check_encoding(meta)?;
+            }
+            let (leaf, name) =
+                columns.iter().copied().find(|(_, c)| *c == primary).ok_or_else(|| DataError::Format(format!("no column '{primary}'")))?;
+            Ok((leaf, name, true, notes))
+        }
+        None => {
+            let natives: Vec<(usize, &str)> =
+                columns.iter().copied().filter(|&(i, _)| binary(i) && native(schema.column(i).logical_type_ref()).is_some()).collect();
+            let named: Vec<(usize, &str)> = columns.iter().copied().filter(|&(i, _)| binary(i)).collect();
+            let found = usual(&natives)
+                .or_else(|| natives.first().copied())
+                .or_else(|| usual(&named))
+                .ok_or_else(|| DataError::Format(NO_GEOMETRY.into()))?;
+            if natives.len() > 1 {
+                notes.push(format!(
+                    "it has {} geometry columns and nothing says which is the main one: '{}' is read",
+                    natives.len(),
+                    clip(found.1)
+                ));
+            }
+            let plain_bbox = usual(&named).map_or(natives.len() == 1, |usual| usual == found);
+            Ok((found.0, found.1, plain_bbox, notes))
+        }
+    }
+}
+
 /// The top-level binary columns the `geo` metadata declares geometry or whose native type is one,
 /// with their leaf index, in the file's order.
 fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
@@ -516,17 +558,33 @@ fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
 }
 
 /// The geometry columns of a file, which open as layers of their own (`"layer"`): the one read
-/// when none is named first ([`Column::find`]), then the others the `geo` metadata declares or
-/// whose native type is one, in the file's order. Empty for a file with no geometry column, or one
-/// whose main column can't be read.
+/// when none is named first ([`main_column`]), then the others the `geo` metadata declares or
+/// whose native type is one, in the file's order. Does not resolve the primary column's coordinate
+/// system so a refused primary system cannot hide readable secondary columns. Empty for a file
+/// with no geometry column or an unsupported GeoParquet version.
 pub(super) fn geometry_columns(md: &ParquetMetaData) -> Vec<String> {
-    let Ok(main) = Column::find(md) else { return Vec::new() };
     let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok()).filter(Value::is_object);
-    let mut out = vec![main.name.clone()];
-    out.extend(listed(md, geo.as_ref()).into_iter().map(|(_, c)| c).filter(|c| *c != main.name));
+    if let Some(geo) = &geo
+        && check_version(geo).is_err()
+    {
+        return Vec::new();
+    }
+    let schema = md.file_metadata().schema_descr();
+    let mut out = Vec::new();
+    if let Ok((leaf, main, _, _)) = main_column(md, geo.as_ref(), false)
+        && schema.column(leaf).physical_type() == Physical::BYTE_ARRAY
+    {
+        out.push(main.to_string());
+    }
+    for (_, c) in listed(md, geo.as_ref()) {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
     out
 }
 
+/// The column with the first of the usual names, among columns with their leaf index.
 fn usual<'a>(among: &[(usize, &'a str)]) -> Option<(usize, &'a str)> {
     USUAL_NAMES.iter().find_map(|n| among.iter().copied().find(|(_, c)| c == n))
 }
@@ -667,33 +725,46 @@ mod tests {
         assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
         let open = |layer: Option<&str>| super::super::open_any_shared(crate::source::Shared(Arc::new(bytes.clone())), "t", layer);
         let said = |s: &dyn FeatureSource| s.info().notes.iter().map(|n| n.text.clone()).collect::<Vec<_>>();
-        for main in [None, Some("t")] {
-            let s = open(main).unwrap();
-            assert_eq!((s.info().name.as_str(), s.coord_crs()), ("t", Crs::from_epsg(26916).unwrap()));
-            assert!(
-                said(s.as_ref()).iter().any(|t| t.contains("2 geometry columns") && t.contains("'geometry' is read")),
-                "{:?}",
-                said(s.as_ref())
-            );
-            assert!(said(s.as_ref()).iter().any(|t| t.contains("centroid (geometry)")), "{:?}", said(s.as_ref()));
-        }
+        let s = open(None).unwrap();
+        assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t", Crs::from_epsg(26916).unwrap(), None));
+        assert!(
+            said(s.as_ref()).iter().any(|t| t.contains("2 geometry columns") && t.contains("'geometry' is read")),
+            "{:?}",
+            said(s.as_ref())
+        );
+        assert!(said(s.as_ref()).iter().any(|t| t.contains("centroid (geometry)")), "{:?}", said(s.as_ref()));
+        // On a multi-column file, the file stem is not accepted as an alias for the main column.
+        let e = open(Some("t")).err().unwrap().to_string();
+        assert!(e.contains("no geometry column 't': its geometry columns are 'geometry', 'centroid'"), "{e}");
         let s = open(Some("centroid")).unwrap();
-        assert_eq!((s.info().name.as_str(), s.coord_crs()), ("t (centroid)", Crs::LonLat));
+        assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t (centroid)", Crs::LonLat, Some("centroid")));
         let batch = s.read(&Request { extent: None, limit: 10, own: None }).unwrap();
         assert_eq!(batch.features[0].geometry, Some(Geometry::Point(DEGREES)));
         assert!(!said(s.as_ref()).iter().any(|t| t.contains("geometry columns")), "{:?}", said(s.as_ref()));
         assert!(said(s.as_ref()).iter().any(|t| t.contains("geometry (geometry)")), "{:?}", said(s.as_ref()));
         let s = open(Some("geometry")).unwrap();
-        assert_eq!(s.info().name, "t (geometry)");
+        assert_eq!((s.info().name.as_str(), s.geometry_column()), ("t (geometry)", None));
         let e = open(Some("nope")).err().unwrap().to_string();
         assert!(e.contains("no geometry column 'nope': its geometry columns are 'geometry', 'centroid'"), "{e}");
-        // A file of one geometry column lists it alone, and its file name is that layer.
+        // A file of one geometry column lists it alone; both its file name and its sole column
+        // name read the main column without renaming or recording a secondary column.
         let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
         let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(one.clone())).unwrap();
         assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry"]);
-        let s = super::super::open_any_shared(crate::source::Shared(Arc::new(one)), "t", Some("t")).unwrap();
-        assert_eq!(s.info().name, "t");
-        assert_eq!(said(s.as_ref()), Vec::<String>::new());
+        for (stem, picked) in [("t", Some("t")), ("t", Some("geometry")), ("geometry", Some("geometry"))] {
+            let s = super::super::open_any_shared(crate::source::Shared(Arc::new(one.clone())), stem, picked).unwrap();
+            assert_eq!((s.info().name.as_str(), s.geometry_column()), (stem, None));
+            assert_eq!(said(s.as_ref()), Vec::<String>::new());
+        }
+        let e = super::super::open_any_shared(crate::source::Shared(Arc::new(one)), "t", Some("nope")).err().unwrap().to_string();
+        assert!(e.contains("no geometry column 'nope': its geometry columns are 'geometry'"), "{e}");
+        // A refused primary column CRS does not hide a readable secondary column.
+        let mars_primary = [("geometry", geometry(Some("IAU_2015:49910"))), ("centroid", geometry(None))];
+        let mars_bytes = file(&mars_primary, DEGREES, &[]);
+        let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(mars_bytes.clone())).unwrap();
+        assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
+        let s = super::super::open_any_shared(crate::source::Shared(Arc::new(mars_bytes)), "t", Some("centroid")).unwrap();
+        assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t (centroid)", Crs::LonLat, Some("centroid")));
     }
 
     #[test]

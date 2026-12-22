@@ -1015,6 +1015,13 @@ pub trait FeatureSource: Send + Sync {
     fn nested_columns(&self) -> Vec<(String, String)> {
         Vec::new()
     }
+    /// The non-main geometry column this source was opened at (a GeoParquet's `"layer"`, when it
+    /// differs from the file's main column), kept in `SourceLayer::table` so a saved project
+    /// reopens at that column. `None` for any other source, or a GeoParquet opened at its main
+    /// column.
+    fn geometry_column(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// Opens a file through its provider. `layer` names a table in a GeoPackage (default: the first).

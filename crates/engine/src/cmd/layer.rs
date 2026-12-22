@@ -4227,15 +4227,22 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
     } else {
         // What is left to ask about is a source read in place ([`asks_link`]).
         let gpkg = lower.ends_with(".gpkg");
+        let parquet = is_parquet_name(&lower);
         let feature_tables: Vec<String> = if gpkg { rustgis_data::source::layers(Path::new(path)).ok()? } else { tables.to_vec() };
         if gpkg && feature_tables.is_empty() {
             return None;
         }
         let mut linked = false;
-        for table in feature_tables.iter().map(|t| gpkg.then_some(t.as_str())) {
+        let mut opened_any = false;
+        for table in feature_tables.iter().map(|t| (gpkg || parquet).then_some(t.as_str())) {
             // Cancel (the chooser closed) is looked at between tables: an open may count its rows.
             rustgis_data::progress::check().ok()?;
-            let src = rustgis_data::source::open_path(Path::new(path), table).ok()?;
+            let src = match rustgis_data::source::open_path(Path::new(path), table) {
+                Ok(src) => src,
+                Err(_) if parquet => continue,
+                Err(_) => return None,
+            };
+            opened_any = true;
             // One table read in place links them all, so those after it aren't opened.
             // A Parquet file with no geometry column is a table, always read whole: nothing to ask (#3539).
             if src.info().format == rustgis_data::source::parquet::TABLE_FORMAT {
@@ -4245,6 +4252,13 @@ fn link_choice(path: &str, tables: &[String]) -> Option<Value> {
                 linked = true;
                 break;
             }
+            // Every geometry column of a GeoParquet shares the same row count.
+            if parquet {
+                break;
+            }
+        }
+        if parquet && !opened_any {
+            return None;
         }
         // And after the last one opened: a Cancel that came while it opened gives no question.
         rustgis_data::progress::check().ok()?;
@@ -4424,10 +4438,30 @@ fn take_opened(s: &mut Session, path: &str, crs: Option<&str>, encoding: Option<
     (opened.stamp.is_some() && opened.stamp == file_stamp(path)).then_some(opened)
 }
 
-/// The `"layer"` given for a GeoParquet named `name`: the geometry column it reads.
+/// The `"layer"` given for a GeoParquet named `name`: the geometry column it reads, keeping its
+/// exact identifier (a whitespace-only value is ignored, as on other commands).
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn parquet_layer<'a>(p: &'a Value, name: &str) -> Option<&'a str> {
-    ps(p, "layer").map(str::trim).filter(|l| !l.is_empty()).filter(|_| is_parquet_name(name))
+    ps(p, "layer").filter(|l| !l.trim().is_empty()).filter(|_| is_parquet_name(name))
+}
+
+/// Returns `p` without `"layer"`, and whether a non-blank `"layer"` was present, so a GeoParquet
+/// fetched by its web address always reads its main geometry column (matching range reads).
+pub(super) fn without_parquet_layer<'a>(p: &'a Value, name: &str) -> (std::borrow::Cow<'a, Value>, bool) {
+    if is_parquet_name(name) && ps(p, "layer").is_some_and(|l| !l.trim().is_empty()) {
+        let mut stripped = p.clone();
+        if let Some(obj) = stripped.as_object_mut() {
+            obj.remove("layer");
+        }
+        (std::borrow::Cow::Owned(stripped), true)
+    } else {
+        (std::borrow::Cow::Borrowed(p), false)
+    }
+}
+
+/// Announces that `"layer"` is ignored for a GeoParquet opened by its web address.
+fn parquet_url_layer_ignored(s: &mut Session, label: &str) {
+    s.notify(format!("{label}: \"layer\" isn't used for a GeoParquet by its web address; reading its main geometry column"), false);
 }
 
 /// What a Parquet or FlatGeobuf file opened ahead is known by: its path, and for a GeoParquet the
@@ -5913,7 +5947,9 @@ fn add_source_prepared(
     // and the AI Assistant know the file holds more than was added.
     let mut skipped: Vec<String> = Vec::new();
     let mut total = None;
-    let selected = ps(p, "layer").map(str::trim).filter(|t| !t.is_empty());
+    let is_parquet = matches!(&origin, Origin::Path(path) | Origin::Bytes(path, _) if is_parquet_name(path));
+    let selected =
+        if is_parquet { ps(p, "layer").filter(|t| !t.trim().is_empty()) } else { ps(p, "layer").map(str::trim).filter(|t| !t.is_empty()) };
     let is_gpkg = matches!(&origin, Origin::Path(path) | Origin::Bytes(path, _) if rustgis_data::raster::is_gpkg_name(path));
     #[cfg(not(target_arch = "wasm32"))]
     let mut gpkg_bytes = match (&origin, gpkg_bytes) {
@@ -6129,12 +6165,13 @@ fn add_source_prepared(
             _ => info.name.clone(),
         };
         if stream {
+            let saved_table = if is_parquet { src.geometry_column().map(str::to_string) } else { table.clone() };
             let mut layer = match &origin {
                 Origin::Path(path) => {
                     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
-                    rustgis_map::source::SourceLayer::from_path(full, table.clone(), src)
+                    rustgis_map::source::SourceLayer::from_path(full, saved_table, src)
                 }
-                Origin::Bytes(file, bytes) => rustgis_map::source::SourceLayer::from_bytes(*file, bytes.clone(), table.clone(), src),
+                Origin::Bytes(file, bytes) => rustgis_map::source::SourceLayer::from_bytes(*file, bytes.clone(), saved_table, src),
                 Origin::Postgis(o) => rustgis_map::source::SourceLayer::from_postgis((*o).clone(), src),
                 Origin::Mysql(o) => rustgis_map::source::SourceLayer::from_mysql((*o).clone(), src),
                 Origin::Sqlserver(o) => rustgis_map::source::SourceLayer::from_sqlserver((*o).clone(), src),
@@ -9023,6 +9060,9 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         #[cfg(not(target_arch = "wasm32"))]
         if ordered || (!s.leave_downloads && !s.vector_area_off_frame) {
             dbf_encoding_ignored(s, encoding.as_deref());
+            if is_parquet_name(&url_file_name_parts(url).0) && ps(p, "layer").is_some_and(|l| !l.trim().is_empty()) {
+                parquet_url_layer_ignored(s, &crate::sources::address_in_message(url));
+            }
             let address = crate::service_logins::fetch_url(anonymous, url);
             let columns = chosen_columns(p)?.unwrap_or_default();
             let read = wait_for_vector_url_extent(&address, extent, ps(p, "where").map(str::to_string), columns)?;
@@ -9257,9 +9297,10 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
         let unread = unread_pages_note(p, url, &bytes);
         // A WCS coverage's own system it was asked for in, for an answer that doesn't say it.
         let asked = if b(p, "coverage") == Some(true) { super::raster::coverage_system(s, p, url) } else { None };
+        let (params, layer_ignored) = without_parquet_layer(p, &name);
         let r = super::raster::add_named_bytes_read(
             s,
-            p,
+            params.as_ref(),
             name,
             bytes,
             b(p, "zoom"),
@@ -9272,6 +9313,9 @@ fn add_url_as_given(s: &mut Session, p: &Value) -> CmdResult {
             },
         )
         .map_err(named)?;
+        if layer_ignored {
+            parquet_url_layer_ignored(s, &crate::sources::address_in_message(url));
+        }
         super::zip_range::say_left_out(s, unfetched);
         for note in [left_out, cut].into_iter().flatten() {
             s.notify(note, false);
@@ -10332,6 +10376,9 @@ fn add_remote(s: &mut Session, p: &Value, url: &str, src: Box<dyn rustgis_data::
     let mut layer = rustgis_map::source::SourceLayer::from_path(url.to_string(), None, src);
     layer.columns = columns.unwrap_or_default();
     let unique = unique_name(s, &name);
+    if info.format == "GeoParquet" && ps(p, "layer").is_some_and(|l| !l.trim().is_empty()) {
+        parquet_url_layer_ignored(s, &unique);
+    }
     for n in &info.notes {
         s.say(n.clone().prefixed(&unique));
     }
@@ -12234,14 +12281,18 @@ fn add_download_ready(s: &mut Session, p: &Value, id: u64, url: &str, encoding: 
     let asked = if coverage { super::raster::coverage_system(s, p, url) } else { None };
     // A service's answer said so already ([`features_answer`](super::service::features_answer)).
     let unread = if service || coverage { None } else { unread_pages_note(p, url, &bytes) };
+    let (params, layer_ignored) = without_parquet_layer(p, &name);
     let r = super::raster::add_named_bytes_read(
         s,
-        p,
+        params.as_ref(),
         name,
         bytes,
         b(p, "zoom"),
         super::raster::ByteRead { drawn, asked, encoding, fetched: is_grads_address(url), given: given.map(|g| g.1) },
     )?;
+    if layer_ignored {
+        parquet_url_layer_ignored(s, &crate::sources::address_in_message(url));
+    }
     // The members of a zip the app's read by range left out (#5084), said once it is added: an add
     // that failed leaves them to the next.
     let unfetched = super::zip_range::take_left_out(url, ps(p, "layer"));

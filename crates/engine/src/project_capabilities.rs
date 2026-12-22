@@ -4687,7 +4687,9 @@ fn command_uses_parquet_geometry_column(id: &str, params: &Value) -> bool {
     let parquet = match id {
         "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_parquet_geometry_column)),
         "layer.addData" => text("path").is_some_and(crate::cmd::layer::is_parquet_name),
-        "layer.addDataBytes" => text("fileName").is_some_and(crate::cmd::layer::is_parquet_name),
+        "layer.addDataBytes" => {
+            text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(crate::cmd::layer::is_parquet_name)
+        }
         _ => false,
     };
     parquet && text("layer").is_some_and(|layer| !layer.trim().is_empty())
@@ -6094,6 +6096,11 @@ mod tests {
             (&[crate::project::PARQUET_COLUMNS], "layer.addUrl", json!({"url": "https://x.org/a.parquet", "columns": ["names.primary"]})),
             (&[crate::project::PARQUET_COLUMNS], "overture.add", json!({"theme": "addresses"})),
             (&[crate::project::PARQUET_GEOMETRY_COLUMN], "layer.addData", json!({"path": "a.parquet", "layer": "centroid"})),
+            (
+                &[crate::project::PARQUET_GEOMETRY_COLUMN],
+                "layer.addDataBytes",
+                json!({"fileName": " buildings.parquet ", "layer": "centroid"}),
+            ),
             (&[], "layer.addData", json!({"path": "a.parquet", "layer": " "})),
             (&[], "overture.add", json!({"theme": "addresses", "columns": []})),
             (&[], "overture.add", json!({"theme": "buildings"})),
