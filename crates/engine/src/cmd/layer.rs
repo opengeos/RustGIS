@@ -4198,9 +4198,12 @@ fn materialize_copy(
     p: &Value,
 ) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)> {
     use rustgis_data::source::split::materialize;
-    // Only a file on this computer: a web address is copied with no record to publish to.
+    // Only a file on this computer: a web address is copied with no record to publish to. Nor is
+    // one read with `columns`, whose layer has fields the file's columns aren't.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(path) = ps(p, "path").filter(|path| super::publish::local_file(path) && src.info().format == "GeoParquet") {
+    if let Some(path) =
+        ps(p, "path").filter(|path| super::publish::local_file(path) && src.info().format == "GeoParquet" && !columns_asked(p))
+    {
         let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), || materialize(src))?;
         let (ds, mut report) = read?;
         if !report.split.is_empty() {
