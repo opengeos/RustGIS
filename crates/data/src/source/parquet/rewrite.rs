@@ -223,22 +223,6 @@ pub(crate) struct Written {
 const BATCH_ROWS: usize = 16_384;
 
 impl Form {
-    /// How many of `ds`'s rings wind against the orientation the file's `geo` metadata gives (none
-    /// when it gives none). Looks at Cancel every few thousand features.
-    pub(crate) fn wound(&self, ds: &Dataset) -> Result<usize> {
-        if !self.counterclockwise {
-            return Ok(0);
-        }
-        let mut wound = 0;
-        for r in 0..ds.features.len() {
-            if r % 4096 == 0 {
-                crate::progress::check()?;
-            }
-            wound += ds.features.geometry(r).map_or(0, opposed);
-        }
-        Ok(wound)
-    }
-
     /// Writes `ds`, whose fields are the form's and whose geometry is in the file's coordinate
     /// system, in this form, with a bloom filter built again for each column that had one. Looks at
     /// Cancel between columns and every [`BATCH_ROWS`] rows within a row group's passes, and counts

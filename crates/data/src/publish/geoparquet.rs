@@ -24,8 +24,8 @@ use std::path::Path;
 /// 4. The layer, written, reads back as the layer: every value its column couldn't hold (a whole
 ///    number past an INT32, a decimal single precision rounds, a time between a column's
 ///    milliseconds) is named, and anything else that reads back otherwise refuses the write.
-/// 5. When the `geo` metadata says rings wind counterclockwise, the layer has no more rings wound
-///    against it than the file had (a file may already hold some).
+/// 5. When the `geo` metadata says rings wind counterclockwise, no ring written winds against it:
+///    a file whose own rings already do contradicts its metadata, and is refused too.
 ///
 /// The file keeps its columns, their order and types, each column's codec (at that codec's
 /// default level: a file doesn't record the level it was written at), its largest row group's
@@ -92,9 +92,6 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     if synced.digest_of(&as_read)? != synced.digest() {
         return Err(refused(path, "it reads otherwise now than when the layer was read; add the file again to compare it"));
     }
-    // A file may already hold rings that wind against its own `geo` metadata; a rewrite mustn't
-    // add any.
-    let wound_before = form.wound(&as_read)?;
     drop(as_read);
     let same_fields =
         ds.fields.len() == form.fields.len() && ds.fields.iter().zip(&form.fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
@@ -109,11 +106,11 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
         let named: Vec<String> = written.unfit.iter().map(|(column, n)| format!("{column} ({n})")).collect();
         return Err(refused(path, format!("its columns' types can't hold some of the layer's values: {}", named.join(", "))));
     }
-    if written.wound > wound_before {
+    if written.wound > 0 {
         return Err(refused(
             path,
             format!(
-                "its `geo` metadata says polygon rings wind counterclockwise, and {} of the layer's rings don't, against {wound_before} in the file; export a copy instead",
+                "its `geo` metadata says polygon rings wind counterclockwise, and {} of the layer's rings wind the other way, which the file would contradict (as it already does, if they were in the file); write the layer to a new file with Export Features",
                 written.wound
             ),
         ));
@@ -436,7 +433,7 @@ mod tests {
             fn advance(&self, _: u64) {}
         }
         let dir = tempfile::tempdir().unwrap();
-        // With an orientation, so the count of the file's own rings is cancelled too.
+        // With an orientation, so the rings are counted as they are written.
         let path = written_fixture(dir.path(), None, false, r#","orientation":"counterclockwise""#);
         let (mut ds, sync) = read(&path);
         let name = ds.field_index("name").unwrap();
@@ -520,7 +517,7 @@ mod tests {
             |ring: [(f64, f64); 5]| crate::Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()]]);
         ds.features.edit_rows(|rows| rows[1].geometry = Some(square([(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)])));
         let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
-        assert!(e.contains("wind counterclockwise") && e.contains("1 of the layer's rings") && e.contains("against 0"), "{e}");
+        assert!(e.contains("wind counterclockwise") && e.contains("1 of the layer's rings"), "{e}");
         // A layer of one geometry type, as one of points and polygons reads back as two layers.
         ds.features.edit_rows(|rows| {
             for (k, row) in rows.iter_mut().enumerate() {
@@ -536,7 +533,7 @@ mod tests {
             |x: f64| vec![[(x, 0.), (x, 1.), (x + 1., 1.), (x + 1., 0.), (x, 0.)].iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()];
         ds.features.edit_rows(|rows| rows[0].geometry = Some(crate::Geometry::Polygon(vec![clockwise(0.0), clockwise(10.0)])));
         let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
-        assert!(e.contains("2 of the layer's rings") && e.contains("against 0"), "{e}");
+        assert!(e.contains("2 of the layer's rings"), "{e}");
     }
 
     /// A bounding-box covering in single precision, as GDAL writes one, is written so again,
@@ -572,25 +569,34 @@ mod tests {
         }
     }
 
-    /// A file that already holds a ring against its orientation publishes as long as the layer has
-    /// no more than it: one more is refused, counted against the file's one.
+    /// A file that already holds a ring against its orientation contradicts its own metadata: a
+    /// publish is refused, even of an edit that doesn't touch it, and so is one that moves the
+    /// ring to another row (a swap keeps the count, not the rule).
     #[test]
-    fn a_files_own_wrongly_wound_rings_are_counted() {
+    fn a_ring_against_the_orientation_is_refused_wherever_it_is() {
         let dir = tempfile::tempdir().unwrap();
         let ccw = |x: f64| polygon(&[(x, 0.), (x + 1., 0.), (x + 1., 1.), (x, 1.), (x, 0.)]);
         let cw = polygon(&[(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)]);
         let shapes = [cw, ccw(2.0), ccw(4.0)];
         let path = written_fixture_of(dir.path(), None, false, r#","orientation":"counterclockwise""#, shapes, "Polygon", |b| b);
+        let before = std::fs::read(&path).unwrap();
         let (mut ds, sync) = read(&path);
         let n = ds.field_index("n").unwrap();
         ds.features.set_value(1, n, Value::Int(9));
-        geoparquet(&ds, &path, &sync).unwrap();
-        let (mut ds, sync) = read(&path);
-        let clockwise =
-            |x: f64| vec![[(x, 0.), (x, 1.), (x + 1., 1.), (x + 1., 0.), (x, 0.)].iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()];
-        ds.features.edit_rows(|rows| rows[2].geometry = Some(crate::Geometry::Polygon(vec![clockwise(4.0)])));
         let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
-        assert!(e.contains("2 of the layer's rings") && e.contains("against 1"), "{e}");
+        assert!(e.contains("1 of the layer's rings wind the other way") && e.contains("Export Features"), "{e}");
+        // Row 0 put right and row 2 turned: still one ring against it, refused.
+        let ring = |pts: [(f64, f64); 5]| crate::Geometry::Polygon(vec![vec![pts.iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()]]);
+        ds.features.edit_rows(|rows| {
+            rows[0].geometry = Some(ring([(0., 0.), (1., 0.), (1., 1.), (0., 1.), (0., 0.)]));
+            rows[2].geometry = Some(ring([(4., 0.), (4., 1.), (5., 1.), (5., 0.), (4., 0.)]));
+        });
+        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(e.contains("1 of the layer's rings wind the other way"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        // Every ring as the metadata says: published.
+        ds.features.edit_rows(|rows| rows[2].geometry = Some(ring([(4., 0.), (5., 0.), (5., 1.), (4., 1.), (4., 0.)])));
+        geoparquet(&ds, &path, &sync).unwrap();
     }
 
     /// A layer whose rows were all deleted is published as a file of no rows, which reads back as
@@ -630,9 +636,24 @@ mod tests {
         });
         let was = metadata(&path);
         assert_eq!(was.row_group(0).sorting_columns().map(Vec::len), Some(1));
+        let name = (0..was.file_metadata().schema_descr().num_columns())
+            .find(|&i| was.file_metadata().schema_descr().column(i).name() == "name")
+            .unwrap();
+        // The name column's filter, read back: the reader skips filters unless asked.
+        let filter = |path: &Path| {
+            use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
+            let props = parquet::file::properties::ReaderProperties::builder().set_read_bloom_filter(true).build();
+            let options = ReadOptionsBuilder::new().with_reader_properties(props).build();
+            let reader = SerializedFileReader::new_with_options(std::fs::File::open(path).unwrap(), options).unwrap();
+            reader.get_row_group(0).unwrap().get_column_bloom_filter(name).unwrap().clone()
+        };
+        // A name the file's own filter says it hasn't (its hash is fixed, so this doesn't flake).
+        assert!(!filter(&path).check("renamed"));
         let (mut ds, sync) = read(&path);
         let n = ds.field_index("n").unwrap();
         ds.features.set_value(0, n, Value::Int(9));
+        let name_field = ds.field_index("name").unwrap();
+        ds.features.set_value(1, name_field, Value::Text("renamed".into()));
         let published = geoparquet(&ds, &path, &sync).unwrap();
         let said: Vec<_> = published.notes.iter().map(|note| (note.loss, note.as_str().to_string())).collect();
         assert_eq!(said.len(), 1, "{said:?}");
@@ -640,22 +661,14 @@ mod tests {
         assert!(said[0].1.contains("no longer says its rows are sorted by 1 column,"), "{said:?}");
         let md = metadata(&path);
         assert!(md.row_group(0).sorting_columns().is_none());
-        let name = (0..md.file_metadata().schema_descr().num_columns())
-            .find(|&i| md.file_metadata().schema_descr().column(i).name() == "name")
-            .unwrap();
         assert!(md.row_group(0).column(name).bloom_filter_offset().is_some());
-        // The filter is built from the rows written: each name hits it, and one not in the file
-        // misses it (its hash is fixed, so this doesn't flake).
-        use parquet::file::serialized_reader::{ReadOptionsBuilder, SerializedFileReader};
-        let props = parquet::file::properties::ReaderProperties::builder().set_read_bloom_filter(true).build();
-        let options = ReadOptionsBuilder::new().with_reader_properties(props).build();
-        let reader = SerializedFileReader::new_with_options(std::fs::File::open(&path).unwrap(), options).unwrap();
-        let group = reader.get_row_group(0).unwrap();
-        let filter = group.get_column_bloom_filter(name).unwrap();
-        for written in ["a", "b", "c"] {
-            assert!(filter.check(written), "{written}");
+        // The filter is built from the rows written: the new name and the names kept hit it, and
+        // one not in the file misses it.
+        let built = filter(&path);
+        for written in ["a", "renamed", "c"] {
+            assert!(built.check(written), "{written}");
         }
-        assert!(!filter.check("not in the file"));
+        assert!(!built.check("not in the file"));
     }
 
     /// A file whose largest row group, decoded by both reads a publish holds, is more than the

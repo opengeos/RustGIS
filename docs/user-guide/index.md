@@ -691,11 +691,14 @@ written, when:
 - a value doesn't fit its column (a whole number past a 32-bit column, a number a single-precision
   column rounds, no value in a column that takes none): the message names each column and how
   many values;
-- its `geo` metadata says polygon rings wind counterclockwise and the layer has more rings
-  wound the other way than the file had: the message says how many;
+- its `geo` metadata says polygon rings wind counterclockwise and any of the layer's rings winds
+  the other way, even one the file already held (the file then contradicts its own metadata):
+  the message says how many;
 - its largest row group, read twice at once (the file, and the file written), is more than the
   memory RustGIS can take for it now. A file written as one large group can need about four
-  times the layer's memory; write it again in smaller row groups to publish to it.
+  times the layer's memory; write it again in smaller row groups to publish to it. The edited
+  layer then no longer matches its file: keep the edits first (Export Features, for example),
+  add the rewritten file, and make the edits again in that layer.
 
 A refused publish writes nothing; use Export Features to keep the edits in a new file. A publish
 that goes ahead writes the file beside the old one, checks it, and renames it over the old one
