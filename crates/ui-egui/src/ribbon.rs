@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 
 use crate::theme::{Tokens, regular, semibold};
 use crate::widgets::{
-    CONTENT_H, Dragged, LABEL_H, big, big_form_menu, big_menu, big_split_form_menu, big_split_menu, choice_row, col, group, menu_item,
-    small, small_form_menu, small_menu, submenu, submenu_row, text_w,
+    CONTENT_H, Dragged, LABEL_H, big, big_form_menu, big_menu, big_split_form_menu, big_split_menu, choice_button, choice_row, col, group,
+    menu_item, small, small_form_menu, small_menu, submenu, submenu_row, text_w,
 };
 use crate::{RightPane, RustGisApp, icons};
 
@@ -2306,6 +2306,14 @@ fn graticule_menu(ui: &mut Ui, app: &mut RustGisApp) {
     });
 }
 
+/// The date and time, to the minute, of an illumination `time` in seconds since 1970, which may be before it.
+fn sun_time_label(time: f64) -> String {
+    let secs = time.floor() as i64;
+    let (y, m, d) = rustgis_engine::data::date::civil_from_days(secs.div_euclid(86_400));
+    let minutes = secs.rem_euclid(86_400) / 60;
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", minutes / 60, minutes % 60)
+}
+
 fn view_tab(app: &mut RustGisApp, ui: &mut Ui) {
     // On a phone that left its touch interface for this one: the way back, first so a
     // phone's narrow ribbon shows it.
@@ -2409,23 +2417,35 @@ fn view_tab(app: &mut RustGisApp, ui: &mut Ui) {
     let v = app.session.map().view.clone();
     group(ui, "Effects", |ui| {
         col(ui, |ui| {
-            let sun = v.effects.sun_time.is_some();
+            let sun = v.effects.sun_time;
             small_menu(ui, app, "brightness", "Illumination", "Day and night shading for a time.", move |ui, app| {
-                if choice_row(ui, !sun, tl!("Off")).clicked() {
+                if choice_row(ui, sun.is_none(), tl!("Off")).clicked() {
                     let _ = app.run("map.effects", json!({"sunTime": null}));
                     ui.close();
                 }
-                if ui.button(tl!("Now")).clicked() {
+                // Never the current choice: it keeps the moment it is picked, which has a row below.
+                if ui.add(choice_button(ui, false, tl!("Now"))).clicked() {
                     let _ = app.run("map.effects", json!({"sunTime": "now"}));
                     ui.close();
                 }
                 let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0);
                 let day = (now / 86_400.0).floor() * 86_400.0;
+                let mut listed = false;
                 for (label, h) in [("06:00 UTC", 6.0), ("12:00 UTC", 12.0), ("18:00 UTC", 18.0), ("00:00 UTC", 0.0)] {
-                    if ui.button(label).clicked() {
-                        let _ = app.run("map.effects", json!({"sunTime": day + h * 3600.0}));
+                    let time = day + h * 3600.0;
+                    let on = sun == Some(time);
+                    listed |= on;
+                    if choice_row(ui, on, label).clicked() {
+                        let _ = app.run("map.effects", json!({"sunTime": time}));
                         ui.close();
                     }
+                }
+                // Any other moment, such as the one Now kept or a row picked on another day.
+                if let Some(time) = sun
+                    && !listed
+                    && choice_row(ui, true, sun_time_label(time)).clicked()
+                {
+                    ui.close();
                 }
             });
             let wx = v.effects.weather;
