@@ -623,7 +623,13 @@ impl WarpPlan {
             // One step with no look inside it: Cancel is looked at before.
             Some(layer) => {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                Arc::new(layer.read_source()?)
+                let source = layer.read_source()?;
+                // A file's own scale is applied after a read: the warp a project makes as it opens, before that,
+                // would not equal the one made here.
+                if source.in_physical_units {
+                    return Err("keepSource is not for a raster read in physical units (its file gives a scale and offset)".into());
+                }
+                Arc::new(source)
             }
             None => self.source.clone(),
         };

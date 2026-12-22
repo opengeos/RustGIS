@@ -12515,6 +12515,11 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     assert!(again.georef.is_some() && again.embedded.is_none());
     let rebuilt = again.data.clone().unwrap();
     assert!(rebuilt.georeferenced && rebuilt.transform == twice.transform);
+    assert_eq!(
+        rebuilt.bands.iter().map(|b| b.data.clone()).collect::<Vec<_>>(),
+        twice.bands.iter().map(|b| b.data.clone()).collect::<Vec<_>>(),
+        "the rebuilt pixels are the ones an Apply makes"
+    );
     // Applied again after the project opens, it starts from the file too, not from the rebuilt pixels.
     apply(&mut t, 7.5, 0.5);
     apply(&mut t, 10.0, 0.0);
