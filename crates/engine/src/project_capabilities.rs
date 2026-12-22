@@ -3747,7 +3747,6 @@ fn raster_scaled(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scaled && r.data.as_ref().is_none_or(|d| d.in_physical_units))
 }
 
-/// An older reader would draw the stored JPEG pixels in a box chosen for the turned ones.
 /// Whether a scan keeps the control points it was fitted to (`raster.georeference` with
 /// `keepSource`): an older reader would read its file as laid over the view and save it so,
 /// dropping the fit.
@@ -3755,6 +3754,7 @@ fn scan_fit(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.georef.is_some())
 }
 
+/// An older reader would draw the stored JPEG pixels in a box chosen for the turned ones.
 fn scan_exif(layer: &Layer) -> bool {
     layer.raster.as_ref().is_some_and(|r| r.scan_exif.is_some())
 }

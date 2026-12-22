@@ -402,6 +402,11 @@ fn placement_plan(s: &Session, p: &Value, r: &Raster) -> Result<(Placement, Opti
     if extent.is_some() && p.get("points").is_some_and(|v| !v.is_null()) {
         return Err("give either an extent or control points, not both".into());
     }
+    if p.get("keepSource") == Some(&Value::Bool(true)) {
+        return Err(
+            "keepSource goes with a transform, which fits the control points to the scan; without one the layer itself is placed".into()
+        );
+    }
     // Without a transform the raster is placed where it is, its pixels kept: what only a warp
     // uses (a new layer or file for its result, a cell size, a resampling) would be passed over,
     // and the layer placed in place of a new one. Refused before anything is copied.
@@ -608,7 +613,11 @@ impl WarpPlan {
         // The fit grows with the points (a spline's is cubic): made here, off the window.
         let fit = georef::fit(self.kind, &self.points)?;
         let source = match &self.from_file {
-            Some(layer) => Arc::new(layer.read_source()?),
+            // One step with no look inside it: Cancel is looked at before.
+            Some(layer) => {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+                Arc::new(layer.read_source()?)
+            }
             None => self.source.clone(),
         };
         let mut out = warp::warp(&source, &fit, &self.options)?;
@@ -644,8 +653,12 @@ fn keep_source_check(s: &Session, p: &Value) -> Result<(), String> {
         return Err("keepSource fits the layer itself: give no name or path".into());
     }
     let scan = raster_name(s.map(), p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.as_ref());
-    if scan.is_none_or(|r| r.placement.is_none() || (r.path.is_none() && r.embedded.is_none())) {
-        return Err("keepSource is for a scan with no coordinates, read from its file: this layer is not one".into());
+    if scan.is_none_or(|r| r.placement.is_none() || (r.embedded.is_none() && !r.path.as_deref().is_some_and(rustgis_map::paths::is_local)))
+    {
+        return Err(
+            "keepSource is for a scan with no coordinates, read from a file on this computer or held in the project: this layer is not one"
+                .into(),
+        );
     }
     Ok(())
 }

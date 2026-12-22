@@ -1814,7 +1814,9 @@ impl RasterLayer {
     }
 
     /// The scan as its file reads, laid as it was when added and not yet fitted ([`RasterLayer::georef`]
-    /// left out): the pixels its control points are in. Waited for, so for a thread of its own.
+    /// left out): the pixels its control points are in. Waited for, so for a thread of its own; one read
+    /// of the whole file, with no Cancel look inside it (the caller looks before). A file on this computer
+    /// or held bytes: a web address is not read here.
     pub fn read_source(&self) -> Result<Raster, String> {
         let mut source = self.clone();
         source.georef = None;

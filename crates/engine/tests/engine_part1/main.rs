@@ -12476,6 +12476,11 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     let mut s = world();
     s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
     apply(&mut s, 7.5, 0.5);
+    // Without a transform the flag would be passed over: refused, the layer as it was.
+    let e = s
+        .run("raster.georeference", &json!({"layer": "plate", "points": [[0, 0, 10, 50], [40, 20, 11, 49]], "keepSource": true}))
+        .unwrap_err();
+    assert!(e.contains("keepSource goes with a transform"), "{e}");
     let layers = s.map().layers.len();
     let id = s.map().layer_by_name("plate").unwrap().instance_id();
     let first = raster(&s).data.clone().unwrap().transform;
