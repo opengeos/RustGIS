@@ -588,6 +588,9 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             let versions =
                 rustgis_map::source::versions_of(editable.features.iter().map(rustgis_data::Feature::as_row), &Default::default(), &read);
             ds.features = editable.features.into();
+            let id = super::layer::add_dataset(s, ds);
+            // The name it has on the map, which numbers one already taken.
+            let layer_name = s.map().layer(id).map_or(layer_name, |l| l.name.clone());
             emit_source_notes(s, &layer_name, &src, editable.zm_dropped);
             emit_load_limit_notice(s, &layer_name, n, editable.matched, limit);
             let unread = rustgis_data::source::unread_dates_note(&info.fields, &editable.unread_dates);
@@ -596,7 +599,6 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             if !editable.writable {
                 s.notify(format!("{layer_name}: this user can't insert, update or delete its rows, so edits can't be saved to it"), false);
             }
-            let id = super::layer::add_dataset(s, ds);
             if let Some(l) = s.map_mut().layer_mut(id) {
                 l.postgis = Some(PostgisEdit {
                     origin: PostgisOrigin {

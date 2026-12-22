@@ -485,6 +485,12 @@ fn postgis_add_layer_says_what_opening_lost_live() {
             assert_eq!(layer.dataset.zm_dropped, lost == [DroppedZm], "{command} {name}");
         }
     }
+    // A layer whose name is taken is said by the name it gets.
+    let mark = s.notice_mark();
+    s.run("pg.addLayer", &json!({"table": z, "name": "Heights"})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.text.starts_with("Heights (2): 1 feature had Z or M values")), "{said:?}");
+    assert!(!said.iter().any(|n| n.text.starts_with("Heights: ")), "{said:?}");
     // Add From Database reads its `crs` the same way.
     let mark = s.notice_mark();
     s.run("layer.addDatabase", &json!({"database": live.url, "layer": flat, "crs": shifted})).unwrap();
