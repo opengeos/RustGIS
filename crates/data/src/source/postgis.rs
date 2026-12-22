@@ -676,9 +676,25 @@ fn connect_config_at(
     if let Some(v) = config.get_application_name() {
         one.application_name(v);
     }
+    one.ssl_mode(config.get_ssl_mode());
+    one.ssl_negotiation(config.get_ssl_negotiation());
     if let Some(v) = config.get_connect_timeout() {
         one.connect_timeout(*v);
     }
+    if let Some(v) = config.get_tcp_user_timeout() {
+        one.tcp_user_timeout(*v);
+    }
+    one.keepalives(config.get_keepalives());
+    one.keepalives_idle(config.get_keepalives_idle());
+    if let Some(v) = config.get_keepalives_interval() {
+        one.keepalives_interval(v);
+    }
+    if let Some(v) = config.get_keepalives_retries() {
+        one.keepalives_retries(v);
+    }
+    one.target_session_attrs(config.get_target_session_attrs());
+    one.channel_binding(config.get_channel_binding());
+    one.load_balance_hosts(config.get_load_balance_hosts());
     if let Some(host) = host {
         one.host(host);
     }
@@ -4000,8 +4016,15 @@ mod tests {
     #[test]
     fn connect_candidates_give_each_address_of_a_host_one_attempt() {
         use std::net::ToSocketAddrs;
-        let config: postgres::Config = "host=localhost port=5432 user=me".parse().unwrap();
+        let (config, _) = config("host=localhost port=5432 user=me sslmode=verify-full").unwrap();
         let addresses = ("localhost", 5432).to_socket_addrs().unwrap().count().max(1);
-        assert_eq!(connect_candidates(&config).len(), addresses);
+        let candidates = connect_candidates(&config);
+        assert_eq!(candidates.len(), addresses);
+        for candidate in &candidates {
+            assert_eq!(candidate.get_ssl_mode(), postgres::config::SslMode::Require);
+            assert_eq!(candidate.get_ports().first(), Some(&5432));
+            assert_eq!(candidate.get_hosts().len(), 1);
+            assert_eq!(candidate.get_hostaddrs().len(), 1);
+        }
     }
 }
