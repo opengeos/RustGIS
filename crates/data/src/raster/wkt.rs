@@ -2268,9 +2268,29 @@ fn refusal(p: &Node, method: &str) -> Option<String> {
     }
 }
 
-/// Whether WKT `text` names its datum as WGS 84 or one read as it ([`wgs84_like`]).
+/// Whether WKT `text` names its datum as WGS 84 or one whose longitudes and latitudes are read as
+/// its own ([`wgs84_like`], [`county_harn`]).
 pub(crate) fn names_wgs84_datum(text: &str) -> bool {
-    tree(text).is_ok_and(|root| geogcs(&root).and_then(|g| g.child("DATUM")).is_some_and(|d| wgs84_like(Some(d)).is_some()))
+    tree(text)
+        .is_ok_and(|root| geogcs(&root).and_then(|g| g.child("DATUM")).is_some_and(|d| wgs84_like(Some(d)).is_some() || county_harn(d)))
+}
+
+/// Whether the datum is one of the county datums of Minnesota and Wisconsin
+/// (`D_NAD_1983_HARN_Adj_MN_Hennepin`): NAD 83 (HARN) with GRS 80's ellipsoid enlarged to the
+/// county's ground. The enlarged ellipsoid only scales the projection: longitudes and latitudes
+/// are NAD 83 (HARN)'s own, about a metre from WGS 84's, as the EPSG and ESRI catalogs relate them
+/// (`NAD_1983_HARN_To_HARN_Adjusted_WCCS_Chippewa` is null). By name, and only on such an
+/// ellipsoid: the catalog's are up to 534 m larger, with an inverse flattening up to 0.025 more.
+fn county_harn(datum: &Node) -> bool {
+    let name = norm(datum.title());
+    let name = name.trim_start_matches("D_");
+    let axes = || {
+        let sph = datum.child_of(&["SPHEROID", "ELLIPSOID"])?;
+        Some((sph.num(0)?, sph.num(1)?))
+    };
+    ["NAD_1983_HARN_ADJ_MN_", "NAD_1983_HARN_ADJ_WI_"].iter().any(|n| name.starts_with(n))
+        && !shifted(Some(datum))
+        && axes().is_some_and(|(a, rf)| (6_378_136.99..6_378_670.5).contains(&a) && (298.257..298.2815).contains(&rf))
 }
 
 /// The centre of the area of use of the EPSG geographic system a WKT's datum is, by the
@@ -3877,6 +3897,31 @@ pub(crate) mod tests {
             ("+proj=longlat +R=6378137", true),
         ] {
             assert_eq!(Crs::parse(typed).unwrap().lacks_datum_shift(), lacks, "{typed}");
+        }
+    }
+
+    /// The county systems of Minnesota and Wisconsin are on NAD 83 (HARN) with an enlarged
+    /// ellipsoid (#1998): their positions are right, so neither reading nor exporting calls them
+    /// approximate. The place is PROJ 9.9.0's (`cs2cs ESRI:103734 EPSG:4326`).
+    #[test]
+    fn a_county_harn_datum_is_not_called_approximate() {
+        let hennepin = r#"PROJCS["NAD_1983_HARN_Adj_MN_Hennepin_Feet",GEOGCS["GCS_NAD_1983_HARN_Adj_MN_Hennepin",DATUM["D_NAD_1983_HARN_Adj_MN_Hennepin",SPHEROID["S_GRS_1980_Adj_MN_Hennepin",6378418.941,298.257222100883]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Lambert_Conformal_Conic"],PARAMETER["False_Easting",500000.0],PARAMETER["False_Northing",100000.0],PARAMETER["Central_Meridian",-93.3833333333333],PARAMETER["Standard_Parallel_1",44.8833333333333],PARAMETER["Standard_Parallel_2",45.1333333333333],PARAMETER["Latitude_Of_Origin",44.7911111111111],UNIT["Foot_US",0.304800609601219]]"#;
+        let (crs, note) = read_wkt(hennepin).unwrap();
+        assert_eq!(note, None);
+        assert!(!crs.lacks_datum_shift());
+        let at = crs.transformer().unwrap().to_lonlat(Coord::new(530_000.0, 170_000.0)).unwrap();
+        assert!((at.x - -93.267400447765).abs() < 1e-9 && (at.y - 44.983036179840).abs() < 1e-9, "{at:?}");
+        assert!(!Crs::parse("ESRI:103734").unwrap().lacks_datum_shift());
+        // The name alone isn't enough, nor another datum on that ellipsoid.
+        for other in [
+            hennepin.replace("6378418.941,298.257222100883", "6378206.4,294.9786982"),
+            hennepin.replace("6378418.941", "6378700"),
+            hennepin.replace("D_NAD_1983_HARN_Adj_MN_Hennepin", "D_Local_Survey"),
+        ] {
+            assert_ne!(other, hennepin);
+            let (crs, note) = read_wkt(&other).unwrap();
+            assert!(note.is_some_and(|n| n.contains("has no conversion to WGS 84")));
+            assert!(crs.lacks_datum_shift());
         }
     }
 
