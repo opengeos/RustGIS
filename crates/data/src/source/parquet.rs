@@ -477,6 +477,16 @@ pub fn geometry_columns(path: &Path) -> Result<Vec<String>> {
     Ok(declared::geometry_columns(reader.metadata()))
 }
 
+/// The layer names `source::layers` lists for a Parquet file when its geometry columns must be
+/// named directly: either several geometry columns, or a single readable secondary column whose
+/// primary column is not top-level binary (e.g. GeoArrow). `None` for a single-column file whose
+/// sole column is its main column, or a standalone table (both listed by file name).
+pub(super) fn listed_layers(path: &Path) -> Result<Option<Vec<String>>> {
+    let reader = SerializedFileReader::new(crate::provenance::open(path)?).map_err(err)?;
+    let (main, columns) = declared::geometry_columns_info(reader.metadata());
+    Ok((columns.len() > 1 || (columns.len() == 1 && main.is_none())).then_some(columns))
+}
+
 /// What opening a Parquet table by its web address as a layer says: it is read whole instead,
 /// by range ([`read_table_now`]) or downloaded.
 pub const TABLE_BY_ADDRESS: &str = "a Parquet file with no geometry column (a table)";
@@ -536,8 +546,12 @@ impl ParquetSource {
         let schema = md.file_metadata().schema_descr();
         let chosen = match chosen {
             Some(c) => {
-                let columns = declared::geometry_columns(md);
-                if columns.len() == 1 && (c == name || c == columns[0]) { None } else { Some(c) }
+                let (main, columns) = declared::geometry_columns_info(md);
+                if columns.len() == 1 && main.as_deref() == Some(columns[0].as_str()) && (c == name || c == columns[0]) {
+                    None
+                } else {
+                    Some(c)
+                }
             }
             None => None,
         };

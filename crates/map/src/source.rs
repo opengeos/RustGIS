@@ -1934,8 +1934,7 @@ impl SourceLayer {
             conversion_zm_dropped = false;
             new.path = Some(path.into());
             new.table = table.map(String::from).or_else(|| self.table.clone());
-            let lower = path.to_ascii_lowercase();
-            if lower.ends_with(".gpkg")
+            if path.to_ascii_lowercase().ends_with(".gpkg")
                 && let Ok(layers) = rustgis_data::source::layers(std::path::Path::new(path))
             {
                 let list = layers.join(", ");
@@ -1947,15 +1946,6 @@ impl SourceLayer {
                 {
                     return Err(format!("{path} has no table '{t}' (it has {list}): choose one (\"table\")"));
                 }
-            }
-            if (lower.ends_with(".parquet") || lower.ends_with(".geoparquet"))
-                && let Some(t) = &new.table
-                && let Ok(cols) = rustgis_data::source::parquet::geometry_columns(std::path::Path::new(path))
-                && !cols.is_empty()
-                && !cols.iter().any(|c| c == t)
-            {
-                let list = cols.iter().map(|c| format!("'{c}'")).collect::<Vec<_>>().join(", ");
-                return Err(format!("{path}: no geometry column '{t}': its geometry columns are {list}"));
             }
         }
         let named = |e: &str| rustgis_data::diagnostics::message_with_address(path, e);

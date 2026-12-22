@@ -1582,10 +1582,11 @@ pub fn layers(path: &Path) -> Result<Vec<String>> {
     match ext(path).as_str() {
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => gpkg::layers(path),
-        // A file of several geometry columns lists them, each a layer of its own.
-        "parquet" | "geoparquet" => match parquet::geometry_columns(path)? {
-            columns if columns.len() > 1 => Ok(columns),
-            _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
+        // A file of several geometry columns (or a readable secondary beside an unreadable primary)
+        // lists them, each a layer of its own.
+        "parquet" | "geoparquet" => match parquet::listed_layers(path)? {
+            Some(columns) => Ok(columns),
+            None => Ok(vec![open_path(path, None)?.info().name.clone()]),
         },
         _ => Ok(vec![open_path(path, None)?.info().name.clone()]),
     }
