@@ -5,8 +5,8 @@
 //! (Parquet's GEOMETRY and GEOGRAPHY types, which GeoParquet 2.0 writes in place of a covering), else
 //! by those of the bbox covering column (GeoParquet 1.1, `covering.bbox`). A covering also filters
 //! rows by their bounding boxes before any geometry is decoded. Only the columns needed are read.
-//! Files with neither still work: their geometry is decoded and tested row by row, as it is in the
-//! row groups kept by their own statistics alone.
+//! Files with neither still work: their geometry is decoded and tested row by row, as is every row
+//! group that its own statistics keep.
 //!
 //! A file by its web address is read by range: its footer (from the end), then for a read the
 //! covering's column chunks of the row groups that meet the extent, then the geometry and field
@@ -663,7 +663,9 @@ impl ParquetSource {
         }
         // Types without Z are looked at too, as some writers give them for rows that have it: but not
         // of a file read by its address, of which nothing is fetched for it.
-        // Types every row group's statistics list are the writer's own count, Z and M included.
+        // `untyped`: neither the `geo` metadata nor every row group's statistics give the geometry types.
+        // Statistics' types are trusted for Z and M, as a conformant writer lists a Z type (1001
+        // for a point with Z) when its rows have Z.
         let untyped = types.is_empty() && !column.native_typed(md);
         let look = !zm && (untyped || remote.is_none());
         let mut src = ParquetSource {
@@ -2866,10 +2868,10 @@ impl GroupBox {
 
 /// Row group `g`'s box by the statistics of its geometry column `col` (Parquet's GEOMETRY and
 /// GEOGRAPHY types), which bounds every geometry in it that isn't null or empty. `None` when they
-/// give no box, or one with a NaN or infinite bound or a minimum past its maximum: the group is then read. A
-/// geography's `xmin` past its `xmax` crosses the antimeridian: a group of points alone is bounded
-/// on either side of it, but a line or polygon across it is tested by its box in plane, which spans
-/// every longitude, so a group that may hold one takes the whole width.
+/// give no box, or one with a NaN or infinite bound or a minimum past its maximum: the group is
+/// then read. A geography's `xmin` past its `xmax` crosses the antimeridian: a group of points
+/// alone is bounded on either side of it, but a line or polygon across it is tested by its box in
+/// plane, which spans every longitude, so a group that may hold one takes the whole width.
 fn native_box(md: &ParquetMetaData, g: usize, col: usize, geography: bool) -> Option<GroupBox> {
     let stats = md.row_groups().get(g)?.columns().get(col)?.geo_statistics()?;
     let b = stats.bounding_box()?;
