@@ -535,12 +535,13 @@ pub(in crate::cmd::layout) fn chart_update(
     };
     // Whether its stored form is drawn now: one that isn't (a hand-edited file) is left as it is.
     let drawn = refusal(&look).is_none();
-    // Told only how to draw, it reads nothing of its layer, which may be gone.
+    // Told only how to draw, it reads its layer only to see whether a range's second field is
+    // still there (a layer that is gone counts as having it).
     if checked.is_none() && !gives_chart_data(p) {
         let mut o = chart_look_options(p, look)?;
         // What it doesn't read is said for the form it is drawn in: bars, its field2 gone (#5314).
         let ds = frame_dataset(s, l, *frame, layer);
-        o.field2_gone = o.field2.as_deref().is_some_and(|f| ds.is_some_and(|ds| ds.field_index(f).is_none()));
+        o.field2_gone = o.form == ChartForm::Range && o.field2.as_deref().is_some_and(|f| ds.is_some_and(|ds| ds.field_index(f).is_none()));
         let said = form_or_refuse(p, &mut o, drawn)?.into_iter().collect();
         return Ok(Some((o, None, said)));
     }
@@ -654,8 +655,7 @@ pub(in crate::cmd::layout) fn chart_notices(
     use rustgis_data::loss::LossCode;
     use rustgis_render::layout::Crowded;
     let ElementKind::Chart { layer, field, .. } = &e.kind else { return Vec::new() };
-    let mut said: Vec<ChartNote> =
-        if crowded_only { Vec::new() } else { chart_losses(&e.kind, data, layer, field).into_iter().map(|t| (t, None)).collect() };
+    let mut said: Vec<ChartNote> = if crowded_only { Vec::new() } else { chart_losses(&e.kind, data, layer, field) };
     // Refused for its tally (#4191): it draws as a placeholder, and no bar is there to be crowded.
     if data.too_many_values {
         return said;
@@ -757,11 +757,14 @@ pub(in crate::cmd::layout) fn chart_losses(
     data: &rustgis_map::layout::ChartData,
     layer: &str,
     field: &str,
-) -> Vec<String> {
+) -> Vec<ChartNote> {
+    use rustgis_data::loss::LossCode;
+    // A range's losses (#5314) carry their code, so `--strict`, Python and MCP see them; the bars'
+    // older ones are still plain warnings.
     let mut said = Vec::new();
     // No bars were read: nothing else of the chart is true to say.
     if data.too_many_values {
-        return vec![format!("the chart is not drawn: its group or stack field {}", rustgis_map::layout::TOO_MANY_VALUES)];
+        return vec![(format!("the chart is not drawn: its group or stack field {}", rustgis_map::layout::TOO_MANY_VALUES), None)];
     }
     // Drawn as a range (#5314), its rows and their second field; one whose second field is gone
     // from its layer is drawn as bars, and said.
@@ -774,30 +777,42 @@ pub(in crate::cmd::layout) fn chart_losses(
     if data.field2_gone
         && let ElementKind::Chart { field2: Some(f2), .. } = kind
     {
-        said.push(format!("the chart is drawn as bars, not as a range: {layer} has no field '{f2}' to draw each row to"));
+        said.push((
+            format!("the chart is drawn as bars, not as a range: {layer} has no field '{f2}' to draw each row to"),
+            Some(LossCode::DroppedChartShape),
+        ));
     }
     if data.left_out > 0 {
         let drawn = data.bars.len();
         let other = if range { "" } else { ", \"other\": true gathers the rest in an Other bar" };
-        said.push(format!(
-            "the chart draws {drawn} of {} {}s: {} left out (\"bars\" draws up to {MAX_CHART_BARS}{other})",
-            drawn + data.left_out,
-            if range { "row" } else { "bar" },
-            data.left_out
+        said.push((
+            format!(
+                "the chart draws {drawn} of {} {}s: {} left out (\"bars\" draws up to {MAX_CHART_BARS}{other})",
+                drawn + data.left_out,
+                if range { "row" } else { "bar" },
+                data.left_out
+            ),
+            None,
         ));
     }
     if data.one_end > 0 {
         let n = data.one_end;
         let (plural, has) = if n == 1 { ("", "has") } else { ("s", "have") };
-        said.push(format!("{n} row{plural} of the chart left out: {has} a value in only one of {field} and {field2}"));
+        said.push((
+            format!("{n} row{plural} of the chart left out: {has} a value in only one of {field} and {field2}"),
+            Some(LossCode::DroppedFeature),
+        ));
     }
     if data.out_of_range > 0 {
         let n = data.out_of_range;
-        said.push(format!(
-            "{n} {}{} of the chart left out: {} statistic is past a number's range",
-            if range { "row" } else { "bar" },
-            if n == 1 { "" } else { "s" },
-            if n == 1 { "its" } else { "their" }
+        said.push((
+            format!(
+                "{n} {}{} of the chart left out: {} statistic is past a number's range",
+                if range { "row" } else { "bar" },
+                if n == 1 { "" } else { "s" },
+                if n == 1 { "its" } else { "their" }
+            ),
+            None,
         ));
     }
     // Not grouped, a range's feature with a number in neither field is left out of the chart
@@ -810,13 +825,16 @@ pub(in crate::cmd::layout) fn chart_losses(
     for (n, field) in [(data.no_number, field), (data.no_number2, field2)] {
         if n > 0 {
             let plural = if n == 1 { "" } else { "s" };
-            said.push(match &grouped_by {
-                Some(stat) => format!("{n} feature{plural} of {layer} with no number in {field} left out of the {stat} of {field}"),
-                None if range => {
-                    format!("{n} feature{plural} of {layer} with no number in either {field} or {field2} left out of the chart")
-                }
-                None => format!("{n} feature{plural} of {layer} with no number in {field} left out of the chart"),
-            });
+            said.push((
+                match &grouped_by {
+                    Some(stat) => format!("{n} feature{plural} of {layer} with no number in {field} left out of the {stat} of {field}"),
+                    None if range => {
+                        format!("{n} feature{plural} of {layer} with no number in either {field} or {field2} left out of the chart")
+                    }
+                    None => format!("{n} feature{plural} of {layer} with no number in {field} left out of the chart"),
+                },
+                range.then_some(LossCode::DroppedFeature),
+            ));
         }
     }
     // Coloured by classes, the bars that keep the bar colour all the same.
@@ -824,7 +842,7 @@ pub(in crate::cmd::layout) fn chart_losses(
         if n > 0 {
             let (plural, its) = if n == 1 { ("", "its") } else { ("s", "their") };
             let keep = if n == 1 { "keeps" } else { "keep" };
-            said.push(format!("{n} bar{plural} {keep} the chart's bar colour: {its} features {why} on the map"));
+            said.push((format!("{n} bar{plural} {keep} the chart's bar colour: {its} features {why} on the map"), None));
         }
     }
     // Stacked, the values gathered in its key's Other, and coloured by classes, those that keep
@@ -833,25 +851,28 @@ pub(in crate::cmd::layout) fn chart_losses(
         let n = data.key_gathered;
         let named = data.key.len().saturating_sub(1);
         let stack = drawn.and_then(|f| kind.chart_stack_in(f)).unwrap_or_default();
-        said.push(format!(
-            "the chart's key names {named} of the {} values of {stack} on its bars: {n} {} gathered in its grey Other",
-            named + n,
-            if n == 1 { "is" } else { "are" }
+        said.push((
+            format!(
+                "the chart's key names {named} of the {} values of {stack} on its bars: {n} {} gathered in its grey Other",
+                named + n,
+                if n == 1 { "is" } else { "are" }
+            ),
+            None,
         ));
     }
     if data.key_kept > 0 {
         let n = data.key_kept;
         let (plural, its, keep) = if n == 1 { ("", "its", "keeps") } else { ("s", "their", "keep") };
-        said.push(format!(
+        said.push((format!(
             "{n} value{plural} of the chart's key {keep} {its} palette colour: {its} features have several colours on the map, or show none"
-        ));
+        ), None));
     }
     // A form stored that it can't take (from a file: commands refuse it or turn it back) is drawn
     // as bars, and said (#2860).
     if let ElementKind::Chart { form: stored, group, statistic, field2, .. } = kind
         && let Some(why) = rustgis_map::layout::chart_form_refusal(*stored, group.as_deref(), *statistic, field2.as_deref())
     {
-        said.push(format!("the chart is drawn as bars, not as a {}: {why}", stored.code()));
+        said.push((format!("the chart is drawn as bars, not as a {}: {why}", stored.code()), None));
     }
     // A range's maximum (#5314) ends its scale only above the start, its smallest value rounded down.
     let max = kind.chart_look().and_then(|l| l.max);
@@ -862,10 +883,13 @@ pub(in crate::cmd::layout) fn chart_losses(
         let n = data.bars.iter().zip(&data.ends).filter(|((a, _), b)| *a > max || **b > max).count();
         if lo.is_finite() && !rustgis_map::layout::range_reads_max(lo, max) {
             let lo = rustgis_map::layout::chart_value_text(lo, None);
-            said.push(format!("the chart's maximum of {text} isn't above its smallest value, {lo}: its scale ends at its rows' own"));
+            said.push((
+                format!("the chart's maximum of {text} isn't above its smallest value, {lo}: its scale ends at its rows' own"),
+                None,
+            ));
         } else if n > 0 {
             let (plural, run) = if n == 1 { ("", "runs") } else { ("s", "run") };
-            said.push(format!("{n} row{plural} of the chart {run} past its maximum of {text}: drawn to the end of its scale"));
+            said.push((format!("{n} row{plural} of the chart {run} past its maximum of {text}: drawn to the end of its scale"), None));
         }
     }
     if let Some(max) = max.filter(|_| drawn == Some(ChartForm::Bars)) {
@@ -875,17 +899,20 @@ pub(in crate::cmd::layout) fn chart_losses(
         if n > 0 {
             let (plural, run) = if n == 1 { ("", "runs") } else { ("s", "run") };
             let max = rustgis_map::layout::chart_value_text(max, None);
-            said.push(format!("{n} bar{plural} of the chart {run} past its maximum of {max}: drawn to the end of its bars' room"));
+            said.push((format!("{n} bar{plural} of the chart {run} past its maximum of {max}: drawn to the end of its bars' room"), None));
         }
     }
     if data.stack_gone {
         let stack = drawn.and_then(|f| kind.chart_stack_in(f)).unwrap_or_default();
-        said.push(format!("the chart draws its bars whole: {layer} has no field '{stack}' to stack them by"));
+        said.push((format!("the chart draws its bars whole: {layer} has no field '{stack}' to stack them by"), None));
     }
     if data.whole > 0 {
         let n = data.whole;
         let (plural, is, its) = if n == 1 { ("", "is", "its") } else { ("s", "are", "their") };
-        said.push(format!("{n} bar{plural} of the chart {is} drawn whole, not stacked: {its} stretches add up past the largest number"));
+        said.push((
+            format!("{n} bar{plural} of the chart {is} drawn whole, not stacked: {its} stretches add up past the largest number"),
+            None,
+        ));
     }
     said
 }
@@ -903,7 +930,7 @@ mod tests {
             serde_json::from_value(json!({"Chart": {"frame": 1, "layer": "Parcels", "field": "area", "group": "id"}})).unwrap();
         let refused = ChartData { too_many_values: true, ..ChartData::default() };
         assert_eq!(
-            chart_losses(&kind, &refused, "Parcels", "area"),
+            chart_losses(&kind, &refused, "Parcels", "area").into_iter().map(|(t, _)| t).collect::<Vec<_>>(),
             [
                 "the chart is not drawn: its group or stack field has more distinct values than this computer can tally now: group by a field with fewer values, or filter first"
             ]

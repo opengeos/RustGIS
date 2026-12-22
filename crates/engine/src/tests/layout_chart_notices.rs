@@ -604,14 +604,17 @@ fn a_range_draws_two_fields_and_says_what_it_leaves_out() {
                    "values": true, "endColors": ["#FF0000", "#0000FF"], "w": 120, "h": 60});
     let mark = s.notice_mark();
     let id = s.run("layout.addElement", &p).unwrap()["element"].as_u64().unwrap();
-    let t: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    // The rows and features it leaves out are one loss, with its code, so `--strict` sees it.
+    let t: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
     let one = "1 row of the chart left out: has a value in only one of mar and sep";
     let neither = "1 feature of Biomes with no number in either mar or sep left out of the chart";
-    assert_eq!(t, [one, neither]);
+    let left_out = format!("{one}; {neither}");
+    assert_eq!(t, [(left_out.clone(), Some(rustgis_data::loss::LossCode::DroppedFeature))]);
     s.run("layout.update", &json!({"element": id, "max": 0.75})).unwrap();
     let past = "1 row of the chart runs past its maximum of 0.75: drawn to the end of its scale";
     for ext in ["png", "pdf", "svg"] {
-        assert_eq!(exported(&mut s, ext), [of(&s, id, one), of(&s, id, neither), of(&s, id, past)], "{ext}");
+        // Plain warnings come first on export, then losses with their codes.
+        assert_eq!(exported(&mut s, ext), [of(&s, id, past), of(&s, id, &left_out)], "{ext}");
     }
     // Its ends are drawn in their colours, through the same path as every other shape.
     let dir = std::env::temp_dir().join(format!("rustgis-5314-{}", std::process::id()));
@@ -681,14 +684,18 @@ fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
     s.run("layout.new", &json!({"name": "Zones"})).unwrap();
     let p = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "group": "zone", "statistic": "mean",
                    "form": "range", "w": 120, "h": 60});
-    let t = said(&mut s, "layout.addElement", p.clone());
-    assert_eq!(
-        t,
-        [
-            "1 feature of Zones with no number in mar left out of the mean of mar",
-            "2 features of Zones with no number in sep left out of the mean of sep"
-        ]
+    use rustgis_data::loss::LossCode;
+    let coded = |s: &mut Session, command: &str, p: Value| {
+        let mark = s.notice_mark();
+        s.run(command, &p).unwrap();
+        s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect::<Vec<_>>()
+    };
+    let t = coded(&mut s, "layout.addElement", p.clone());
+    let (mar, sep) = (
+        "1 feature of Zones with no number in mar left out of the mean of mar",
+        "2 features of Zones with no number in sep left out of the mean of sep",
     );
+    assert_eq!(t, [(format!("{mar}; {sep}"), Some(LossCode::DroppedFeature))]);
     let mut sum = p.clone();
     (sum["field"], sum["statistic"]) = (json!("huge"), json!("sum"));
     let t = said(&mut s, "layout.addElement", sum);
@@ -698,10 +705,16 @@ fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
     let ungrouped = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "range"});
     let id = s.run("layout.addElement", &ungrouped).unwrap()["element"].as_u64().unwrap();
     s.run("layout.update", &json!({"element": id, "form": "bars"})).unwrap();
+    // A treemap keeping a second field reads it as a treemap still once it is gone.
+    let treemap = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "treemap"});
+    let tm = s.run("layout.addElement", &treemap).unwrap()["element"].as_u64().unwrap();
     s.run("edit.deleteField", &json!({"layer": "Zones", "field": "sep"})).unwrap();
-    let t = said(&mut s, "layout.update", json!({"element": id, "form": "range"}));
+    let t = said(&mut s, "layout.update", json!({"element": tm, "orientation": "vertical"}));
+    assert!(t.iter().any(|t| t.starts_with("a treemap doesn't read orientation")), "{t:?}");
+    s.run("layout.removeElement", &json!({"element": tm})).unwrap();
+    let t = coded(&mut s, "layout.update", json!({"element": id, "form": "range"}));
     let gone = "the chart is drawn as bars, not as a range: Zones has no field 'sep' to draw each row to";
-    assert!(t.iter().any(|t| t == gone), "{t:?}");
+    assert!(t.iter().any(|(t, c)| t == gone && *c == Some(LossCode::DroppedChartShape)), "{t:?}");
     // Drawn as bars, it reads its orientation: no notice says a range doesn't.
     let t = said(&mut s, "layout.update", json!({"element": id, "orientation": "vertical"}));
     assert!(!t.iter().any(|t| t.contains("doesn't read")), "{t:?}");
