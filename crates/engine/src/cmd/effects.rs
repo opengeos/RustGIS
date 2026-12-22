@@ -21,9 +21,10 @@ fn need_raster(s: &Session) -> Option<&'static str> {
     }
 }
 
-/// The map has a layer `layer.tone` takes: a raster, or a tile layer, which is never active.
+/// The map has a layer `layer.tone` takes: a raster, a tile layer, which is never active, or a
+/// feature layer saved with a tone, which it clears.
 fn need_toned(s: &Session) -> Option<&'static str> {
-    let any = !s.map().tiles.is_empty() || s.map().layers.iter().any(|l| l.is_raster());
+    let any = !s.map().tiles.is_empty() || s.map().layers.iter().any(|l| l.is_raster() || l.tone.is_some());
     (!any).then_some("a tone is for raster and tile layers, and the map has none")
 }
 
@@ -427,15 +428,16 @@ fn toned(input: &impl super::InputSource, p: &Value) -> Result<Toned, String> {
     }
     if let Some(name) = p.get("layer").and_then(Value::as_str) {
         let named = |n: &str| n.eq_ignore_ascii_case(name.trim());
-        let mut tiles = map.tiles.iter().enumerate().filter(|(_, t)| named(&t.name)).map(|(i, _)| i);
-        if let Some(i) = tiles.next() {
-            // (A feature layer of that name takes no tone, so the tile layer is meant.)
-            if tiles.next().is_some() || map.layers.iter().any(|l| l.is_raster() && named(&l.name)) {
+        let tiles = map.tiles.iter().enumerate().filter(|(_, t)| named(&t.name)).map(|(i, _)| Toned::Tiles(i));
+        let mut found = tiles.chain(map.layers.iter().filter(|l| l.is_raster() && named(&l.name)).map(|l| Toned::Layer(l.id)));
+        if let Some(one) = found.next() {
+            // (A feature layer of that name takes no tone, so the other is meant.)
+            if found.next().is_some() {
                 return Err(format!(
                     "more than one raster or tile layer is named '{name}': give the raster layer's id, or the tile layer's index (0 = top)"
                 ));
             }
-            return Ok(Toned::Tiles(i));
+            return Ok(one);
         }
     } else if !given("layer")
         && context.active_layer.is_none()

@@ -1636,11 +1636,12 @@ back behind the data drawn over it, or behind a copy of itself in natural colour
 the study area with **Masking**. The numbers mean what they do in **View › Postprocessing**, which
 changes the whole view. What is transparent stays so, the layer's transparency, blend and mask work
 as before, and a page, a PNG, a PDF, an SVG and the web app draw it alike. A tile layer draws its
-labels in the tone too. The legend keeps the layer's own colours, and **Export Raster** its own
-values. Feature layers take no tone: their symbols have colours of their own. Name a raster by
-`"layer"`, and a tile layer by its name in `"layer"` or by its `"index"`:
-`{"layer": "OpenStreetMap", "saturation": -100, "brightness": 25}`. `"reset": true` takes the tone
-off.
+labels in the tone too. A toned tile layer is slower to pan and zoom in the window, as a masked one
+is: it is drawn as a picture instead of tile by tile on the graphics card. The legend keeps the
+layer's own colours, and **Export Raster** its own values. Feature layers take no tone: their
+symbols have colours of their own. Name a raster by `"layer"`, and a tile layer by its name in
+`"layer"` or by its `"index"`: `{"layer": "OpenStreetMap", "saturation": -100, "brightness": 25}`.
+`"reset": true` takes the tone off.
 
 **Masking** can also show a layer only where a raster's values are in a range, such as a rock
 texture on slopes above 25° or a shading on the plains below 300 m. Pick the **Raster** (a slope

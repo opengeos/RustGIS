@@ -1034,7 +1034,8 @@ pub(crate) fn cog_tiles_to_rasters(m: &mut rustgis_map::Map, mut say: impl FnMut
             l.visible = t.visible;
             l.transparency = (1.0 - t.opacity.clamp(0.0, 1.0)) * 100.0;
             l.blend = t.blend;
-            l.tone = t.tone;
+            // One that changes nothing isn't kept; one out of range is, and is said as a raster's is.
+            l.tone = t.tone.filter(rustgis_map::effects::Tone::shows);
             // Read again through the saved connection it came from, as the tile layer was; one an
             // anonymous plugin command added takes no saved login, as before.
             l.connection = t.connection.clone();

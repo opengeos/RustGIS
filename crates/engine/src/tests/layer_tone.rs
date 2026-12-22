@@ -71,6 +71,12 @@ fn layer_tone_takes_a_tile_layer_by_its_name_or_index() {
     assert!(err.contains("more than one raster or tile layer is named 'OSM'"), "{err}");
     s.run("layer.tone", &json!({"layer": dem, "contrast": 1})).unwrap();
     assert_eq!((s.map().layer(dem).unwrap().tone, s.map().tiles[0].tone), (tone(0.0, 0.0, 1.0), tone(-100.0, 0.0, 10.0)));
+    // So is one two rasters have.
+    s.map_mut().tiles.clear();
+    s.run("layer.addDataBytes", &json!({"fileName": "other.tif", "data": super::dem_b64()})).unwrap();
+    s.map_mut().layers.iter_mut().filter(|l| l.name == "other").for_each(|l| l.name = "osm".into());
+    let err = s.run("layer.tone", &json!({"layer": "OSM", "contrast": 3})).unwrap_err();
+    assert!(err.contains("more than one raster or tile layer is named 'OSM'"), "{err}");
     // A map of tile layers alone takes it too; one with neither says so.
     let mut s = Session::new(Project::default());
     assert!(s.run("layer.tone", &json!({"saturation": 1})).unwrap_err().contains("and the map has none"));
@@ -141,7 +147,12 @@ fn a_saved_tone_opens_and_one_not_drawn_as_saved_is_said() {
     let mut p = Project::from_json(&text.to_string()).unwrap();
     assert_eq!(p.maps[0].tiles[0].tone, tone(-100.0, 0.0, 0.0));
     let held = "Layer tone: 1 tile coverage or numeric setting(s) removed or brought into range while opening the project (\"Imagery\")";
-    assert_eq!(said(&mut p), [(None, held.to_string())], "as an opacity out of range is");
+    assert_eq!(said(&mut p), [(Some(LossCode::ChangedRepaired), held.to_string())]);
+    // An opacity out of range is said with its code too.
+    text["maps"][0]["tiles"][0]["tone"] = json!({"saturation": -100});
+    text["maps"][0]["tiles"][0]["opacity"] = json!(7);
+    let mut p = Project::from_json(&text.to_string()).unwrap();
+    assert_eq!(said(&mut p), [(Some(LossCode::ChangedRepaired), held.to_string())]);
 
     let (mut s, dem) = with_layers();
     s.map_mut().layer_mut(dem).unwrap().tone = tone(0.0, 300.0, 0.0);
@@ -156,6 +167,29 @@ fn a_saved_tone_opens_and_one_not_drawn_as_saved_is_said() {
     assert_eq!(s.map().layer(dem).unwrap().tone, tone(0.0, 100.0, 5.0));
     s.run("layer.tone", &json!({"layer": "Cities", "reset": true})).unwrap();
     assert_eq!(s.map().layer(cities).unwrap().tone, None);
+    // On a map of feature layers alone too, where the command is offered only for that.
+    let mut s = super::world();
+    assert!(s.run("layer.tone", &json!({"layer": "Cities", "reset": true})).unwrap_err().contains("the map has none"));
+    let cities = s.map().layer_by_name("Cities").unwrap().id;
+    s.map_mut().layer_mut(cities).unwrap().tone = tone(-10.0, 0.0, 0.0);
+    s.run("layer.tone", &json!({"layer": "Cities", "reset": true})).unwrap();
+    assert_eq!(s.map().layer(cities).unwrap().tone, None);
+}
+
+/// A COG tile layer read into a raster keeps its tone, but not one that changes nothing.
+#[test]
+fn a_cog_layer_read_as_a_raster_keeps_a_tone_that_shows() {
+    let read = |t: Option<Tone>| {
+        let mut m = rustgis_map::Map::new("Map");
+        let mut cog = TileLayer::new("Cog", TileKind::Cog, "https://tiles.example/a.tif");
+        cog.tone = t;
+        m.tiles.push(cog);
+        crate::cmd::tiles::cog_tiles_to_rasters(&mut m, |_| {});
+        m.layers.iter().find(|l| l.name == "Cog").expect("a raster layer").tone
+    };
+    assert_eq!(read(tone(-40.0, 0.0, 0.0)), tone(-40.0, 0.0, 0.0));
+    assert_eq!(read(tone(0.0, 300.0, 0.0)), tone(0.0, 300.0, 0.0), "kept as saved, drawn held, and said");
+    assert_eq!(read(tone(0.0, 0.0, 0.0)), None);
 }
 
 /// The archive Raster To PMTiles writes is in the layer's tone, as in its style and opacity.
