@@ -1369,7 +1369,8 @@ mod tests {
             assert!(p.is_ok(), "{code}: {:?}", p.err());
         }
         // And leaves the room files' own systems need.
-        let own = Crs::parse("+proj=tmerc +lat_0=0 +lon_0=13.4568 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs");
+        let own = "+proj=tmerc +lat_0=0 +lon_0=13.4568 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs";
+        let own = Crs::custom(rustgis_data::raster::crs::CustomCrs { proj4: own.into(), label: "Mine".into(), ..Default::default() });
         assert!(own.is_ok(), "{own:?}");
     }
 
