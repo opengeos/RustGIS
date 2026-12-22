@@ -651,7 +651,14 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
         .default_size(250.0)
         .size_range(120.0..=600.0)
         .frame(egui::Frame::NONE.fill(t.pane))
-        .show(ui, |ui| contents(app, ui, keys, layer_id, &t, pass, false));
+        .show(ui, |ui| {
+            // The pane is as tall as the user made it. egui would keep the panel's edge where the
+            // content ends, so a table of few rows would shrink it, and it would stay small (#5408).
+            let rect = ui.available_rect_before_wrap();
+            let mut body = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(*ui.layout()));
+            contents(app, &mut body, keys, layer_id, &t, pass, false);
+            ui.advance_cursor_after_rect(rect);
+        });
     app.ui.in_use.drawn(crate::inuse::Pane::Table, layer, panel.response.rect);
     statistics_window(app, ui.ctx());
 }
