@@ -743,7 +743,7 @@ fn lonlat_box(geometry: &Geometry, crs: Crs) -> Option<Extent> {
 /// points of a table or a grid of a box, or, for Assign Projection Vector, in place of the input's.
 fn told_crs(id: &str, epsg: Option<&Value>) -> Option<Option<Crs>> {
     let takes = matches!(id, "assign_projection_vector" | "csv_points_to_vector" | "grid_index_features");
-    epsg.filter(|_| takes).map(|v| Crs::parse(arg_text(v).trim()).ok())
+    epsg.filter(|_| takes).map(|v| Crs::parse_typed(arg_text(v).trim()).ok())
 }
 
 /// What a run says of the system the map's vector layers were staged in by [`working_crs`] with no

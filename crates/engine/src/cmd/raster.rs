@@ -1265,11 +1265,17 @@ pub(crate) fn scan_ignores_crs(p: &Value, name: &str, scan: bool) -> Option<Stri
     }
 }
 
-/// The `"crs"` parameter's text, trimmed; `None` when absent, null or blank.
+/// The `"crs"` parameter's text, trimmed; `None` when absent, null or blank. WKT counts against the
+/// systems typed in commands ([`super::count_typed_wkt`]).
 fn crs_text(p: &Value) -> Result<Option<&str>, String> {
     match p.get("crs") {
         None | Some(Value::Null) => Ok(None),
-        Some(Value::String(text)) => Ok(Some(text.trim()).filter(|c| !c.is_empty())),
+        Some(Value::String(text)) => {
+            let text = text.trim();
+            let text = (!text.is_empty()).then_some(text);
+            text.map(super::count_typed_wkt).transpose()?;
+            Ok(text)
+        }
         Some(_) => Err("crs must be coordinate-system text (such as EPSG:32630) or null".into()),
     }
 }

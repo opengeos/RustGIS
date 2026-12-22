@@ -171,7 +171,7 @@ fn crs_of(text: &str) -> Result<(Crs, Option<Note>), String> {
     if t.is_empty() {
         return Err("the system is empty".into());
     }
-    let crs = Crs::parse(t)?;
+    let crs = Crs::parse_typed(t)?;
     Ok((crs, crate::raster::wkt::typed_crs_note(t, crs).map(|note| note.prefixed("#CRS"))))
 }
 

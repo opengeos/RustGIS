@@ -2987,7 +2987,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let now = if typed.is_empty() {
                     Some(None)
                 } else {
-                    rustgis_engine::data::raster::Crs::parse(typed)
+                    rustgis_engine::data::raster::Crs::parse_typed(typed)
                         .ok()
                         .map(|c| Some(c).filter(|c| *c != rustgis_engine::data::raster::Crs::LonLat))
                 };
