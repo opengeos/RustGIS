@@ -621,14 +621,16 @@ fn redacted(config: &postgres::Config, error: DataError) -> DataError {
 }
 
 /// Every address the configured hosts name, one connection setting each: libpq stops trying a
-/// host's addresses once one reaches authentication, so a refused login is not hidden by a later
+/// host's addresses once one gives an answer, so a refused login is not hidden by a later
 /// address that refuses the connection (#5371).
 fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
     use std::net::ToSocketAddrs;
     let ports = config.get_ports();
     let port_for = |i: usize| ports.get(i).or_else(|| ports.first()).copied().unwrap_or(5432);
     if !config.get_hostaddrs().is_empty() {
-        if !config.get_hosts().is_empty() && config.get_hosts().len() != config.get_hostaddrs().len() {
+        if (!config.get_hosts().is_empty() && config.get_hosts().len() != config.get_hostaddrs().len())
+            || (ports.len() > 1 && ports.len() != config.get_hostaddrs().len())
+        {
             return vec![config.clone()];
         }
         return config
@@ -4041,14 +4043,14 @@ mod tests {
     fn connect_candidates_give_each_address_of_a_host_one_attempt() {
         use std::net::ToSocketAddrs;
         let (config, _) = config("host=localhost port=5432 user=me sslmode=verify-full").unwrap();
-        let addresses = ("localhost", 5432).to_socket_addrs().unwrap().count().max(1);
+        let addresses: Vec<_> = ("localhost", 5432).to_socket_addrs().unwrap().map(|addr| addr.ip()).collect();
         let candidates = connect_candidates(&config);
-        assert_eq!(candidates.len(), addresses);
-        for candidate in &candidates {
+        assert_eq!(candidates.len(), addresses.len().max(1));
+        for (candidate, addr) in candidates.iter().zip(&addresses) {
             assert_eq!(candidate.get_ssl_mode(), postgres::config::SslMode::Require);
             assert_eq!(candidate.get_ports().first(), Some(&5432));
             assert_eq!(candidate.get_hosts().len(), 1);
-            assert_eq!(candidate.get_hostaddrs().len(), 1);
+            assert_eq!(candidate.get_hostaddrs(), std::slice::from_ref(addr));
         }
     }
 }
