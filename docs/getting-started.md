@@ -56,6 +56,7 @@ say where it is.
    Features* to *Cities* and *Selecting Features* to *Countries*, leave *Relationship* at
    *Intersects* and *Selection Type* at *new*, then press *Run*. The tool uses only the selected
    countries, so the cities that lie in Asia are selected and draw in cyan. A notice says how many.
+   The new selection replaces the old one, so the countries are no longer selected afterward.
 3. **Check the list.** Click *Cities* in the Layers pane and press ++ctrl+t++ to open its
    attribute table. The selected rows are highlighted and stay in sync with the map.
 4. **Make a layer of them.** Choose **Data › Selection › Make Layer From Selected Features**.

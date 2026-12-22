@@ -54234,15 +54234,19 @@ fn the_getting_started_select_and_export_walkthrough_gives_the_cities_in_the_sel
     s.run("select.byAttributes", &json!({"layer": "Countries", "where": "continent = 'Asia'"})).unwrap();
     let countries = selected(&s, "Countries");
     assert!(countries > 0 && countries < rows(&s, "Countries"), "{countries} countries");
-    // Each selected country is in Asia.
+    // Each selected country is in Asia. Running the tool below selects on Cities, which leaves
+    // Countries unselected, so the countries are kept here to check the cities against.
     let world = s.map().layer_by_name("Countries").unwrap();
     let ci = world.dataset.field_index("continent").unwrap();
     assert!(world.selection.iter().all(|&row| world.dataset.value(row, ci).to_string() == "Asia"), "a selected country is not in Asia");
+    let asia: Vec<usize> = world.selection.iter().copied().collect();
     s.run(
         "gp.run",
         &json!({"tool": "selectByLocation", "params": {"input": "Cities", "select": "Countries", "relationship": "Intersects", "mode": "new"}}),
     )
     .unwrap();
+    // The new selection replaces the countries' (Getting Started says so).
+    assert_eq!(selected(&s, "Countries"), 0, "the countries are no longer selected");
     let cities = selected(&s, "Cities");
     assert!(cities > 0 && cities < rows(&s, "Cities"), "{cities} cities selected, not every one");
     // The cities selected, by name, to compare with the layer made from them.
@@ -54250,6 +54254,18 @@ fn the_getting_started_select_and_export_walkthrough_gives_the_cities_in_the_sel
     let ai = all.dataset.field_index("name").unwrap();
     let mut chosen: Vec<String> = all.selection.iter().map(|&row| all.dataset.value(row, ai).to_string()).collect();
     chosen.sort();
+    // Each selected city lies in one of those countries, worked out here from the polygons themselves.
+    let world = s.map().layer_by_name("Countries").unwrap();
+    for &row in &all.selection {
+        let Some(rustgis_data::Geometry::Point(at)) = all.dataset.features[row].geometry.as_ref() else {
+            panic!("a city that isn't a point");
+        };
+        let inside = asia.iter().any(|&c| match world.dataset.features[c].geometry.as_ref() {
+            Some(rustgis_data::Geometry::Polygon(parts)) => parts.iter().any(|rings| rustgis_data::geometry::polygon_contains(rings, *at)),
+            _ => false,
+        });
+        assert!(inside, "city {} is selected but lies in none of the Asian countries", all.dataset.value(row, ai));
+    }
     let before: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
     s.run("select.layerFromSelection", &json!({"layer": "Cities"})).unwrap();
     let new: Vec<String> = s.map().layers.iter().filter(|l| !before.contains(&l.id)).map(|l| l.name.clone()).collect();
