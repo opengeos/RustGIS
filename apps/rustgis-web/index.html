@@ -71,45 +71,27 @@
       document.getElementById("rustgis_loading").remove();
       document.getElementById("rustgis_local").hidden = false;
     }
-    // Trunk puts the app's module script in the page head, which the browser runs after this
-    // script has set these listeners. If the module or its WebAssembly cannot be fetched (a cached
-    // page naming a file a new deploy removed, or a blocked download), the loading spinner would
-    // turn forever with the reason only in the developer console. Show a message and a reload
-    // that asks for a fresh page past the cache, keeping the query options and fragment. Ignore
-    // failures once the app has started (the spinner is gone) or the local-file notice is up.
+    // A stale cached page can name a Wasm file a new deploy removed. Trunk injects the app's
+    // module script in the page head; its loader catches bootstrap failures and shows
+    // #rustgis_load_failed. Reload asks for a fresh page past the cache, replacing this visit's
+    // marker while keeping the other query options and fragment.
     (function () {
-      var booted = false;
-      window.addEventListener("TrunkApplicationStarted", function () { booted = true; });
-      function failed() {
-        var loading = document.getElementById("rustgis_loading");
-        if (!loading) return;
-        loading.remove();
-        var notice = document.getElementById("rustgis_load_failed");
-        if (!notice) return;
-        notice.hidden = false;
-        var button = document.getElementById("rustgis_reload");
-        if (button) button.focus();
-      }
-      window.addEventListener("error", function (event) {
-        var target = event.target;
-        if (target && target !== window && target.tagName) {
-          // A module script that could not be fetched fails on the script element; other
-          // resources (such as the loading logo) failing must not hide the loading screen.
-          if (target.tagName === "SCRIPT") failed();
-          return;
-        }
-        failed();
-      }, true);
-      window.addEventListener("unhandledrejection", function () {
-        if (!booted) failed();
-      });
       var reload = document.getElementById("rustgis_reload");
-      if (reload) reload.addEventListener("click", function () {
+      if (!reload) return;
+      reload.addEventListener("click", function () {
         var href = location.href;
         var hash = location.hash;
         var base = hash ? href.slice(0, href.length - hash.length) : href;
-        var sep = base.indexOf("?") < 0 ? "?" : "&";
-        location.replace(base + sep + "rustgis-reload=" + Date.now().toString(36) + hash);
+        var queryAt = base.indexOf("?");
+        var path = queryAt < 0 ? base : base.slice(0, queryAt);
+        var query = queryAt < 0 ? "" : base.slice(queryAt + 1);
+        var parts = query ? query.split("&") : [];
+        var kept = [];
+        for (var i = 0; i < parts.length; i++) {
+          if (parts[i].split("=")[0] !== "rustgis-reload") kept.push(parts[i]);
+        }
+        kept.push("rustgis-reload=" + Date.now().toString(36));
+        location.replace(path + "?" + kept.join("&") + hash);
       });
     })();
     // The service worker (sw.js, written by `cargo xtask web-pwa` for deployed builds) lets the app

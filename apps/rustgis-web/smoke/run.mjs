@@ -63,9 +63,11 @@ mkdirSync(downloads);
 const failures = [];
 let crashed = false;
 // The deliberate failed WebAssembly load below runs on its own origin and expects exactly its
-// wasm 404 and bootstrap exception; nothing else is exempt from failing the smoke test.
+// wasm 404; nothing else is exempt from failing the smoke test.
 let failureOrigin = null;
 let expectedWasmFailureUrl = null;
+// The deliberate early errors below check that unrelated page errors don't cover a healthy start.
+let expectedStrayErrors = new Set();
 const external = new Set();
 const step = (s) => console.log(`smoke: ${s}`);
 
@@ -248,25 +250,35 @@ const event = (method, what, test = () => true) => {
   waiting.catch(() => {});
   return waiting;
 };
+// Waits for the next page load, bounded by LIMIT_MS.
+const pageLoad = () => new Promise((ok, fail) => {
+  const timer = setTimeout(() => {
+    listeners.delete(l);
+    fail(new Error(`no page load within ${LIMIT_MS / 1000} s`));
+  }, LIMIT_MS);
+  const l = (msg) => {
+    if (msg.sessionId === session && msg.method === "Page.loadEventFired") {
+      clearTimeout(timer);
+      listeners.delete(l);
+      ok();
+    }
+  };
+  listeners.add(l);
+});
 
 const local = (url) => !url || url.startsWith(origin) || (failureOrigin && url.startsWith(failureOrigin + "/"))
   || /^(data|blob|about|chrome-error):/.test(url);
-const expectedWasmFailure = ({ method, params }) => {
-  if (!failureOrigin || !expectedWasmFailureUrl) return false;
-  if (method === "Log.entryAdded" && params.entry.level === "error" && params.entry.source === "network") {
-    return params.entry.url === expectedWasmFailureUrl;
-  }
-  if (method === "Runtime.exceptionThrown") {
-    const d = params.exceptionDetails;
-    const description = d.exception?.description ?? d.text ?? "";
-    return (d.url ?? "").startsWith(failureOrigin + "/")
-      && description.includes(expectedWasmFailureUrl)
-      && /failed to fetch Wasm/i.test(description);
-  }
-  return false;
+const expectedWasmFailure = ({ method, params }) => !!expectedWasmFailureUrl
+  && method === "Log.entryAdded" && params.entry.level === "error" && params.entry.source === "network"
+  && params.entry.url === expectedWasmFailureUrl;
+const expectedStrayError = ({ method, params }) => {
+  if (!expectedStrayErrors.size || method !== "Runtime.exceptionThrown") return false;
+  const d = params.exceptionDetails;
+  const description = d.exception?.description ?? d.text ?? "";
+  return [...expectedStrayErrors].some((message) => description.includes(`Error: ${message}`));
 };
 listeners.add((msg) => {
-  if (expectedWasmFailure(msg)) return;
+  if (expectedWasmFailure(msg) || expectedStrayError(msg)) return;
   const { method, params } = msg;
   if (method === "Runtime.exceptionThrown") {
     crashed = true;
@@ -688,6 +700,55 @@ try {
   const fallen = await save();
   if (fallen.project.maps?.[0]?.layers?.length !== 2) failures.push("the save the host left to the browser didn't download the project");
 
+  step("an unrelated early error and rejection don't cover a healthy start");
+  {
+    const stray = ["stray early error", "stray early rejection"];
+    expectedStrayErrors = new Set(stray);
+    const added = await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      window.__trunkStarted = false;
+      addEventListener("TrunkApplicationStarted", () => { window.__trunkStarted = true; });
+      setTimeout(() => { throw new Error(${JSON.stringify(stray[0])}); }, 0);
+      Promise.reject(new Error(${JSON.stringify(stray[1])}));
+    ` }, session);
+    const loaded = pageLoad();
+    await send("Page.navigate", { url: `${origin}/?blank` }, session);
+    await loaded;
+    await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.identifier }, session);
+    await until(`document.getElementById("rustgis_loading") === null`, "the app after an early error and rejection");
+    await frames();
+    expectedStrayErrors.clear();
+    const state = JSON.parse(await js(`JSON.stringify({
+      failureHidden: document.getElementById("rustgis_load_failed").hidden,
+      localHidden: document.getElementById("rustgis_local").hidden,
+      started: window.__trunkStarted === true,
+      bindings: typeof window.wasmBindings === "object" && window.wasmBindings !== null,
+    })`));
+    if (!state.failureHidden) failures.push("an unrelated early error covered a healthy start");
+    if (!state.localHidden) failures.push("the local-file notice showed on a served page");
+    if (!state.started || !state.bindings) failures.push(`the healthy bootstrap contract was lost: ${JSON.stringify(state)}`);
+  }
+
+  step("the app's own start-failure message stays in the loading notice");
+  {
+    const added = await send("Page.addScriptToEvaluateOnNewDocument", { source: `
+      Object.defineProperty(navigator, "gpu", { value: undefined, configurable: true });
+      HTMLCanvasElement.prototype.getContext = function () { return null; };
+    ` }, session);
+    const loaded = pageLoad();
+    await send("Page.navigate", { url: `${origin}/?embed&blank` }, session);
+    await loaded;
+    await send("Page.removeScriptToEvaluateOnNewDocument", { identifier: added.identifier }, session);
+    await until(`document.getElementById("rustgis_loading")?.textContent.includes("RustGIS failed to start:")`, "the app's start-failure message");
+    const state = JSON.parse(await js(`JSON.stringify({
+      text: document.getElementById("rustgis_loading").innerText,
+      failureHidden: document.getElementById("rustgis_load_failed").hidden,
+    })`));
+    if (!state.text.includes("RustGIS failed to start:") || !state.text.includes("A browser with WebGPU or WebGL2 is required.")) {
+      failures.push(`the app's start-failure message changed: ${state.text}`);
+    }
+    if (!state.failureHidden) failures.push("the load-failure notice covered the app's start-failure message");
+  }
+
   step("a failed WebAssembly load shows a message, and Reload fetches a fresh page keeping query options");
   {
     let failWasm = true;
@@ -709,27 +770,14 @@ try {
     });
     await new Promise((ok) => failureServer.listen(0, "127.0.0.1", ok));
     failureOrigin = `http://127.0.0.1:${failureServer.address().port}`;
-    const pageLoad = () => new Promise((ok, fail) => {
-      const timer = setTimeout(() => {
-        listeners.delete(l);
-        fail(new Error(`no page load within ${LIMIT_MS / 1000} s`));
-      }, LIMIT_MS);
-      const l = (msg) => {
-        if (msg.sessionId === session && msg.method === "Page.loadEventFired") {
-          clearTimeout(timer);
-          listeners.delete(l);
-          ok();
-        }
-      };
-      listeners.add(l);
-    });
     let loaded = pageLoad();
-    await send("Page.navigate", { url: `${failureOrigin}/?embed&blank#about` }, session);
+    await send("Page.navigate", { url: `${failureOrigin}/?embed&blank&keep=one%20two#about` }, session);
     await loaded;
-    await until(`(() => {
+    const failureState = `(() => {
       const notice = document.getElementById("rustgis_load_failed");
       return !!notice && !notice.hidden && document.getElementById("rustgis_loading") === null;
-    })()`, "the WebAssembly load-failure message");
+    })()`;
+    await until(failureState, "the WebAssembly load-failure message");
     const failure = JSON.parse(await js(`(() => {
       const notice = document.getElementById("rustgis_load_failed");
       const button = document.getElementById("rustgis_reload");
@@ -744,6 +792,18 @@ try {
     if (!/couldn't load/i.test(failure.text)) failures.push(`the load-failure message doesn't say RustGIS couldn't load: ${failure.text}`);
     if (failure.button !== "Reload") failures.push(`the load-failure button is ${failure.button}, not Reload`);
     if (!failure.focused) failures.push("the load-failure message didn't focus its Reload button");
+    // Reload once while the Wasm still fails: the cache-busting marker replaces itself.
+    loaded = pageLoad();
+    await js(`document.getElementById("rustgis_reload").click(), true`);
+    await loaded;
+    await until(failureState, "the WebAssembly load-failure message after Reload");
+    const firstReload = JSON.parse(await js(`JSON.stringify({ search: location.search, hash: location.hash })`));
+    const firstQuery = new URLSearchParams(firstReload.search);
+    if (firstQuery.getAll("rustgis-reload").length !== 1) failures.push(`Reload accumulated its marker: ${firstReload.search}`);
+    if (firstQuery.get("embed") === null || firstQuery.get("blank") === null || firstQuery.get("keep") !== "one two") {
+      failures.push(`Reload lost query options: ${firstReload.search}`);
+    }
+    if (firstReload.hash !== "#about") failures.push(`Reload lost the fragment: ${firstReload.hash}`);
     await frames();
     failWasm = false;
     expectedWasmFailureUrl = null;
@@ -761,10 +821,14 @@ try {
     })`));
     const query = new URLSearchParams(reload.search);
     if (reload.hidden !== true) failures.push("the load-failure message stayed visible after Reload");
-    if (query.get("embed") === null || query.get("blank") === null) failures.push(`Reload lost query options: ${reload.search}`);
+    if (query.getAll("rustgis-reload").length !== 1) failures.push(`Reload accumulated its marker: ${reload.search}`);
+    if (query.get("embed") === null || query.get("blank") === null || query.get("keep") !== "one two") {
+      failures.push(`Reload lost query options: ${reload.search}`);
+    }
+    if (!reload.search.includes("keep=one%20two")) failures.push(`Reload changed another query option: ${reload.search}`);
     if (reload.hash !== "#about") failures.push(`Reload lost the fragment: ${reload.hash}`);
-    if (query.get("rustgis-reload") === null || indexRequests.length < 2) {
-      failures.push(`Reload didn't request a fresh page past the cache: ${JSON.stringify(indexRequests)}`);
+    if (indexRequests.length < 3 || !indexRequests.slice(1).every((q) => new URLSearchParams(q).getAll("rustgis-reload").length === 1)) {
+      failures.push(`Reload didn't request fresh pages past the cache: ${JSON.stringify(indexRequests)}`);
     }
   }
 } catch (e) {
