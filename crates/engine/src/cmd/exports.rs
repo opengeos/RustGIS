@@ -871,7 +871,8 @@ pub(crate) fn drawn(
     }
     let source_notice = NoticeText::source_errors(failed.len(), source_errors, linked)
         .map(|message| NoticeText::format("{path}: {message}", [("path", path.clone().into()), ("message", message)]));
-    let refused_notes = lost.iter().chain(&source_notice).map(NoticeText::english).collect();
+    let mut refused_notes: Vec<String> = lost.iter().chain(&source_notice).map(NoticeText::english).collect();
+    refused_notes.extend(noted.iter().flat_map(|(_, name, src)| src.read_notes().clone().prefixed(name)).map(|note| note.text));
     let written_path = written.is_ok().then(|| path.clone());
     let answer = written.as_ref().map_or(Value::Null, Value::clone);
     let then: Then = Box::new(move |s: &mut Session, _: &mut Value| {
@@ -1348,6 +1349,11 @@ mod tests {
             if command == "layout.export" {
                 s.run("layout.new", &json!({})).unwrap();
             }
+            // One whose delivery is refused lists it with the file it wrote.
+            let (_, _, start) = background_export(command).unwrap();
+            let wrote = start(&s, &json!({"path": dir.join("out.png"), "dpi": 36})).unwrap()().unwrap();
+            let listed = wrote.completion_notes().iter().filter(|t| t.starts_with("sites: ") && t.contains("@row_number")).count();
+            assert_eq!(listed, lost, "{command} {text}");
             // Each export says it, though the one before it already has.
             for run in 1..=2 {
                 let mark = s.notice_mark();

@@ -955,14 +955,22 @@ enum Row {
 }
 
 impl GpkgSource {
-    /// Whether the table has a row past the first `n`; one that can't answer is taken to.
-    fn has_rows_past(&self, n: u64) -> bool {
-        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
-        let asked = |offset: i64| {
-            let guard = self.conn.lock().ok()?;
-            guard.as_ref()?.query_row(&sql, [offset], |r| r.get(0)).ok()
-        };
-        i64::try_from(n).ok().and_then(asked).unwrap_or(true)
+    /// Whether the table's rows, in a whole read's order, are `features` and no others, by their
+    /// keys. One statement, so one snapshot of the table; it stops at the first that differs.
+    fn rows_are(&self, features: &[Feature]) -> Result<bool> {
+        let guard = self.conn.lock().map_err(|_| DataError::Format("GeoPackage connection poisoned".into()))?;
+        let conn = guard.as_ref().ok_or_else(|| DataError::Format("GeoPackage connection closed".into()))?;
+        let key = self.pk.as_deref().map(quote).unwrap_or_else(|| "rowid".into());
+        let mut st = conn.prepare(&format!("SELECT {key} FROM {}{}", quote(&self.table), self.order_by())).map_err(err)?;
+        let mut rows = st.query([]).map_err(err)?;
+        for f in features {
+            let row = rows.next().map_err(err)?;
+            let id = row.map(|r| r.get::<_, Option<i64>>(0)).transpose().map_err(err)?.flatten();
+            if id.map(|id| id as u64) != Some(f.id) {
+                return Ok(false);
+            }
+        }
+        Ok(rows.next().map_err(err)?.is_none())
     }
 }
 
@@ -984,15 +992,22 @@ impl FeatureSource for GpkgSource {
     /// without counting the rest. A file that can't answer is taken to hold more, so what depends
     /// on it says it may not have every feature rather than going by a count that may be wrong.
     fn holds_more_than(&self, n: u64) -> Option<bool> {
-        self.count_kept.then(|| self.has_rows_past(n))
+        if !self.count_kept {
+            return None;
+        }
+        let sql = format!("SELECT EXISTS(SELECT 1 FROM {} LIMIT 1 OFFSET ?1)", quote(&self.table));
+        let asked = |offset: i64| {
+            let guard = self.conn.lock().ok()?;
+            guard.as_ref()?.query_row(&sql, [offset], |r| r.get(0)).ok()
+        };
+        Some(i64::try_from(n).ok().and_then(asked).unwrap_or(true))
     }
 
     /// A read of an area gives its rows in a whole read's order ([`Self::order_by`]), so one that
-    /// gave every row numbers them. The table is asked too: rows may have been added since it was
-    /// counted.
+    /// gave every row numbers them. The table's keys are asked, not its count: another program may
+    /// have added and deleted rows since the read.
     fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
-        let n = batch.features.len() as u64;
-        (batch.complete && self.info.count == Some(n) && !self.has_rows_past(n)).then_some(super::WindowRowOrder::WholeLayer)
+        (batch.complete && self.rows_are(&batch.features).unwrap_or(false)).then_some(super::WindowRowOrder::WholeLayer)
     }
 
     /// Its own system, in which it gives its features as the file holds them.
@@ -2697,7 +2712,11 @@ mod tests {
         // Another program adds a row outside the view: the three read are no longer every row.
         let sql = "DROP TRIGGER rtree_sites_geom_insert; INSERT INTO sites (fid) VALUES (100);";
         rusqlite::Connection::open(&path).unwrap().execute_batch(sql).unwrap();
-        assert!(src.window_row_order(&read(21.0)).is_none());
+        let then = read(21.0);
+        assert!(src.window_row_order(&then).is_none());
+        // Then deletes one of the three: as many rows as were read, but not the same ones.
+        rusqlite::Connection::open(&path).unwrap().execute("DELETE FROM sites WHERE fid = ?1", [then.features[2].id as i64]).unwrap();
+        assert!(src.window_row_order(&then).is_none());
     }
 
     /// Rows fetched together that hold more than the budget leaves for features: read whole they

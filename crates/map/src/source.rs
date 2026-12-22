@@ -1747,9 +1747,9 @@ impl SourceLayer {
     }
 
     /// Forgets which read notes were said, so the next view read says them again: the source was
-    /// opened anew, its file written, or it is a copy an output is drawn on. A page copy made before the command gives none of its own
-    /// back, but not because of this: the engine lands a copy's notes only when it was made at the
-    /// project's current revision (`Session::land_noted`).
+    /// opened anew, its file written, or it is a copy an output is drawn on. A page copy made before
+    /// the command gives none of its own back, but not because of this: the engine lands a copy's
+    /// notes only when it was made at the project's current revision (`Session::land_noted`).
     pub fn forget_read_notes(&mut self) {
         self.read_notes.clear();
         self.read_note_kinds.clear();
@@ -3654,8 +3654,12 @@ impl SourceLayer {
             let (batch, mut cache) = window::read_mode(source, &req, budget, &projection, estimate, full_read, fields, query.as_ref())?;
             // A complete window can still cover just one part of the source. Ask on the worker:
             // a GeoPackage may need to step over its rows to verify its stored count.
-            cache.whole = batch.complete && source_holds_only(source, count, batch.features.len() as u64);
-            cache.numbers = match source.window_row_order(&batch) {
+            // Its rows are placed once, for the definition query and the numbers alike: asked again,
+            // the source could answer otherwise.
+            let order = cache.row_order.or_else(|| source.window_row_order(&batch));
+            cache.whole = batch.complete
+                && (matches!(order, Some(WindowRowOrder::WholeLayer)) || source_holds_only(source, count, batch.features.len() as u64));
+            cache.numbers = match order {
                 Some(WindowRowOrder::WholeLayer) => rustgis_data::RowNumbers::Rows,
                 Some(WindowRowOrder::IdsStartingAt(first)) => rustgis_data::RowNumbers::IdsStartingAt(first),
                 None => rustgis_data::RowNumbers::Unknown,

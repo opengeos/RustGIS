@@ -1872,14 +1872,9 @@ impl Layer {
         texts.push(self.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()));
         texts.extend(self.display_filters.iter().map(|f| Some(f.where_.as_str())));
         texts.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
-        let shown = self.labels.enabled && self.labels.in_order().any(|class| class.visible);
-        for class in self.labels.in_order().filter(|_| shown) {
-            // A hidden class still takes the features it matches from the classes after it.
-            texts.push(class.where_.as_deref());
-            if !class.visible {
-                continue;
-            }
+        for class in self.labels.in_order().filter(|class| self.labels.enabled && class.visible) {
             texts.extend([
+                class.where_.as_deref(),
                 class.by.text.as_deref(),
                 class.by.size.as_deref(),
                 class.by.color.as_deref(),
@@ -3944,10 +3939,14 @@ impl Map {
     }
 
     /// [`Map::detach_reads`] for a copy an output is drawn on: its layers say again what their reads
-    /// lose, whatever the map's own have said, as each output reports its own losses.
+    /// lose, whatever the map's own have said, as each output reports its own losses. A window an
+    /// earlier output left on the map isn't drawn from: its losses were that output's.
     pub fn detach_output(&mut self) {
         self.detach_reads();
-        self.layers.iter_mut().filter_map(|l| l.source.as_mut()).for_each(source::SourceLayer::forget_read_notes);
+        for source in self.layers.iter_mut().filter_map(|l| l.source.as_mut()) {
+            source.forget_read_notes();
+            source.full_read = false;
+        }
     }
 
     /// [`Map::detached`] for a map that is already a copy: its streamed layers leave a read under
@@ -8694,15 +8693,15 @@ mod tests {
         layer.sync_source(&around(2), true);
         assert_eq!(numbers(&layer), [Value::Null]);
         assert!(said(&mut layer).is_empty());
-        // Nor by the text of a label class that is hidden, though what it matches still counts.
+        // Nor by a label class that is hidden.
         layer.labels.enabled = true;
         layer.labels.classes.push(LabelClass { visible: false, ..layer.labels.default.clone() });
         layer.labels.classes[0].by.text = Some("@row_number".into());
+        layer.labels.classes[0].where_ = Some("@row_number = 3".into());
         layer.sync_source(&around(2), true);
         assert!(said(&mut layer).is_empty());
-        assert!(!layer.drawing_expressions().contains(&"@row_number"));
-        layer.labels.classes[0].where_ = Some("@row_number = 3".into());
-        assert!(layer.drawing_expressions().contains(&"@row_number = 3"));
+        layer.labels.classes[0].visible = true;
+        assert!(["@row_number", "@row_number = 3"].iter().all(|text| layer.drawing_expressions().contains(text)));
         layer.labels.classes.clear();
         layer.labels.enabled = false;
 
@@ -8721,6 +8720,25 @@ mod tests {
         assert_eq!(numbers(&layer), [Value::Int(1)]);
         layer.sync_source(&Extent::WORLD_LONLAT, true);
         assert_eq!(numbers(&layer), [1, 2, 3].map(Value::Int));
+    }
+
+    /// An output drawn on a copy reads its layers itself, though an earlier one left the map a window
+    /// that would serve: what that read lost is this output's to say too (#1998).
+    #[test]
+    fn an_outputs_copy_reads_its_layers_again() {
+        let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+        ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), Vec::new());
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let handle = rustgis_data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let mut map = Map::new("Map");
+        map.layers.push(Layer::new_streamed(1, source::SourceLayer::from_bytes("sites.fgb", bytes, None, handle)));
+        let reads = |map: &mut Map| {
+            map.sync_sources(&Extent::new(-1.0, -1.0, 1.0, 1.0), 1e6, true);
+            map.layers[0].source.as_ref().unwrap().reads
+        };
+        let drawn = reads(&mut map);
+        assert_eq!(reads(&mut map), drawn, "the same output's next page keeps its window");
+        assert_eq!(reads(&mut map.detached()), drawn + 1);
     }
 
     /// A Shapefile is drawn a chunk at a time from its first record, which numbers its features, so
