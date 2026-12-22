@@ -1077,7 +1077,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Unique Values**, by a field or by an expression, each class value naming its class of both
   variables, the horizontal one first, joined by one mark: `1-1` to `3-3`, `Low|High` or
   `0-10_High`; 2 to 6 classes each. Where more than one mark could join them, the key takes the one
-  that leaves the fewest cells empty. An expression that classes two fields is
+  that leaves the fewest cells empty, and of those that leave as few the first of `|`, `;`, `/`, `\`,
+  `:`, `_`, `-`, `–`, `,`, `+` and `&`, then a space and `.`. An expression that classes two fields is
   `case when income < 20 then '1' when income < 50 then '2' else '3' end || '-' || case when forest < 0.3 then '1' when forest < 0.6 then '2' else '3' end`.
   A layer that doesn't fit, one drawn with stacked strokes or fills, or one whose colours an
   expression sets (`layer.symbolBy`), is refused, saying why.

@@ -849,6 +849,7 @@ pub fn named_off_page_notice(named: Vec<String>) -> Option<String> {
 /// leaves unwritten, not being numbers; each with the colorbar's id. And what its bivariate keys
 /// say ([`rustgis_map::layout::bivariate_said`]). An export says them, as it says its other losses.
 pub fn colorbars_said(layout: &Layout, maps: &[Map]) -> Vec<(u32, rustgis_data::loss::Note)> {
+    use rustgis_data::loss::{LossCode, Note};
     use rustgis_map::layout::{colorbar_bounds_unwritten, colorbar_refusal, colorbar_scale};
     let mut said = Vec::new();
     for e in &layout.elements {
@@ -866,13 +867,10 @@ pub fn colorbars_said(layout: &Layout, maps: &[Map]) -> Vec<(u32, rustgis_data::
         let Some(l) = map_index(maps, map).and_then(|i| maps.get(i)).and_then(|m| m.layer_by_name(name)).filter(|l| !l.is_raster()) else {
             continue;
         };
-        let why = match colorbar_refusal(l) {
-            Some(why) => Some(why),
-            None if colorbar_scale(l).is_none() => Some(format!("every class of '{}' is switched off", l.name)),
-            None => None,
-        };
-        match why {
-            Some(why) => said.push((e.id, format!("the colorbar \"{}\" draws an empty placeholder: {why}", e.name).into())),
+        let empty = |why: String| format!("the colorbar \"{}\" draws an empty placeholder: {why}", e.name);
+        match colorbar_refusal(l) {
+            Some(why) => said.push((e.id, Note::loss(LossCode::DroppedColorKey, empty(why)))),
+            None if colorbar_scale(l).is_none() => said.push((e.id, empty(format!("every class of '{}' is switched off", l.name)).into())),
             None => said.extend(colorbar_bounds_unwritten(l).map(|n| (e.id, n.into()))),
         }
     }

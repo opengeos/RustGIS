@@ -354,8 +354,9 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
                 inputs.extend(crate::cmd::Inputs::named(frame_map(input, l, *frame)?, [name.as_str()])?);
             }
         }
-        // A bivariate key's new layer, or its own, whose classes a new order names (#5197).
-        Some(ElementKind::Bivariate(key)) if gives(p, "layer") || gives(p, "xClasses") || gives(p, "yClasses") => {
+        // A bivariate key's new layer, or its own, whose classes a new order names, or null puts
+        // back in their usual order (#5197).
+        Some(ElementKind::Bivariate(key)) if gives(p, "layer") || p.get("xClasses").is_some() || p.get("yClasses").is_some() => {
             let map = frame_map(input, l, key.frame)?;
             let name = if gives(p, "layer") { added_bivariate_layer(map, p)? } else { key.layer.clone() };
             inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);

@@ -189,7 +189,7 @@ fn a_layer_that_no_longer_fits_leaves_a_placeholder() {
     };
     let drawn = said(std::slice::from_ref(&map));
     let single = "the bivariate key \"Key\" draws an empty placeholder: 'Two' is drawn by a single symbol: ";
-    assert!(drawn.loss == Some(rustgis_data::loss::LossCode::DroppedBivariateKey) && drawn.text.starts_with(single), "{drawn:?}");
+    assert!(drawn.loss == Some(rustgis_data::loss::LossCode::DroppedColorKey) && drawn.text.starts_with(single), "{drawn:?}");
     map.layers.clear();
     assert!(grey(&map));
     // The layer gone, then the map.

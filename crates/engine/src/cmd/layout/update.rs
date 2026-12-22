@@ -1475,7 +1475,7 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some((_, dropped)) = &new_key {
         if let Some(said) = dropped {
-            s.notify(said.clone(), false);
+            s.say_warning(crate::data::loss::Note::loss(crate::data::loss::LossCode::DroppedReference, said.clone()));
         }
         if changes_bivariate(p) {
             say_bivariate(s, li, id, p);

@@ -30,7 +30,8 @@ pub(in crate::cmd::layout) const ADD_BIVARIATE_KEYS: &[&str] = &[
 /// The keys only a bivariate key reads.
 pub(crate) const BIVARIATE_ONLY_KEYS: &[&str] = &["xTitle", "yTitle", "xClasses", "yClasses"];
 const ONLY_BIVARIATE: &str = "only bivariate keys take xTitle, yTitle, xClasses and yClasses";
-/// What `layout.update` reads for one besides [`ADD_BIVARIATE_KEYS`]; `shadow`, to refuse it.
+/// What `layout.update` reads for one besides [`ADD_BIVARIATE_KEYS`]; `shadow`, which is refused
+/// with the elements that cast none.
 const UPDATE_BIVARIATE_KEYS: &[&str] = &["element", "name", "visible", "locked", "anchor", "shadow"];
 
 /// The layer a bivariate key shows, by its name in `map`: the one `p` names, or else the top layer
@@ -53,7 +54,8 @@ fn axis_classes(p: &Value, k: &str) -> Result<Option<Vec<String>>, String> {
     };
     let text = |v: &Value| match v {
         Value::String(s) => crate::cmd::within(k, "an axis' class", s.trim(), MAX_BIVARIATE_TEXT),
-        Value::Number(n) => Ok(n.to_string()),
+        // 2.0 names the class "2".
+        Value::Number(n) => Ok(n.as_i64().map(|i| i.to_string()).or_else(|| n.as_f64().map(|v| v.to_string())).unwrap_or_default()),
         _ => Err(bad()),
     };
     list.iter().map(text).collect::<Result<_, _>>().map(Some)
@@ -189,8 +191,15 @@ mod tests {
         let (default, first) = (default.name.clone(), default.id);
         let other = if default == "Cities" { "Countries" } else { "Cities" };
         let id = s.run("layout.addElement", &json!({"kind": "bivariate", "layer": other})).unwrap()["element"].clone();
-        for (given, bound) in [("", first), (other, s.map().layer_by_name(other).unwrap().id)] {
-            let p = json!({"element": id, "layer": given, "xClasses": ["2", "1"]});
+        let own = s.map().layer_by_name(other).unwrap().id;
+        for (given, bound) in [
+            (json!({"layer": "", "xClasses": ["2", "1"]}), first),
+            (json!({"layer": other, "xClasses": ["2", "1"]}), own),
+            // Its own layer's classes are read to put them back in their usual order.
+            (json!({"yClasses": null}), own),
+        ] {
+            let mut p = given.clone();
+            p["element"] = id.clone();
             let inputs = update_inputs(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
             assert_eq!(inputs.layers, [(s.map().instance_id(), bound)], "{given:?}");
         }

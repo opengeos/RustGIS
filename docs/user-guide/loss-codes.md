@@ -466,8 +466,9 @@ Unsupported details of a saved data source were left out when this session repla
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
 
 **Where you see it:** opening a project or importing a layout file; exporting a layout, or changing
-the element, when a bivariate key's layer, or its frame's map, is no longer there, so the key draws
-an empty placeholder.
+the titles, text size or order of a bivariate key, when the key's layer, or its frame's map, is no
+longer there, so the key draws an empty placeholder; giving a bivariate key another layer, whose
+classes its order doesn't name.
 
 **What to do:** Correct the file so it holds the item referred to, or add what was left out again.
 
@@ -649,15 +650,16 @@ this loss; the skipped note says that the symbols were left out.
 
 **What to do:** Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.
 
-### `dropped.bivariate-key` { #dropped.bivariate-key }
+### `dropped.color-key` { #dropped.color-key }
 
-A layout's bivariate key was drawn as an empty placeholder, as its layer is no longer drawn in a way the key can show.
+A layout's colorbar or bivariate key was drawn as an empty placeholder, as its layer is no longer drawn in a way it can show.
 
-**Where you see it:** exporting a layout, or changing the element, after its layer was given another
-symbology, stacked strokes or fills, colours set by an expression, or classes the key's order doesn't
-name. A layer that is gone is [`dropped.reference`](#dropped.reference).
+**Where you see it:** exporting a layout, after the element's layer was given another symbology or
+stacked strokes or fills, and, for a bivariate key, colours set by an expression or classes the key's
+order doesn't name, also when the key's titles, text size, layer or order is changed. A key whose
+layer is gone is [`dropped.reference`](#dropped.reference).
 
-**What to do:** Draw the layer by Unique Values again, each class value naming its two classes and its colours set by the classes, or pick another layer for the key.
+**What to do:** Draw the layer again in a way the element shows, which its notice says, or pick another layer for it. For a bivariate key whose order no longer names the classes, give the order again, or null for the usual one.
 
 ### `dropped.element` { #dropped.element }
 

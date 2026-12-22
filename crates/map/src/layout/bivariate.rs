@@ -16,7 +16,7 @@ pub const MAX_BIVARIATE_TEXT: usize = 200;
 
 /// What a class value's two parts can be joined by, in the order preferred: the marks seldom found
 /// inside a part first.
-const MARKS: [char; 11] = ['|', ';', '/', '\\', ':', '-', '\u{2013}', '_', ',', '+', '&'];
+const MARKS: [char; 11] = ['|', ';', '/', '\\', ':', '_', '-', '\u{2013}', ',', '+', '&'];
 /// Marks that also split classes of one variable, words and decimal numbers: the last preferred,
 /// and not enough for a layer to be taken as one of two variables unless named ([`bivariate_layer`]).
 const LOOSE_MARKS: [char; 2] = [' ', '.'];
@@ -97,6 +97,7 @@ impl BivariateKey {
         let mut cut = false;
         for list in [&mut self.x_classes, &mut self.y_classes] {
             // One past the most is kept, so a list too long is refused rather than read as its start.
+            cut |= list.len() > BIVARIATE_CLASSES.end() + 1;
             list.truncate(BIVARIATE_CLASSES.end() + 1);
         }
         for text in [&mut self.x_title, &mut self.y_title].into_iter().chain(&mut self.x_classes).chain(&mut self.y_classes) {
@@ -240,11 +241,12 @@ fn grid_split_at(l: &Layer, x_classes: &[String], y_classes: &[String], more: &[
 }
 
 /// Whether an expression sets the colour a key would show for some class of `l`: a line's stroke, a
-/// polygon's or point's fill, or the stroke of a class drawn without a fill ([`plain_colour`]).
+/// polygon's or point's fill, or the stroke of a class drawn without a fill ([`plain_colour`]). Not
+/// the class of missing values, which has no cell.
 fn coloured_by_expression(l: &Layer, classes: &[(String, crate::Symbol)]) -> bool {
     let (fill, stroke) = (l.symbol_by.draws_fill(&l.dataset), l.symbol_by.draws_stroke(&l.dataset));
     let line = l.geometry_type() == rustgis_data::GeometryType::Polyline;
-    (fill && !line) || (stroke && (line || classes.iter().any(|(_, symbol)| symbol.fill.a() == 0)))
+    (fill && !line) || (stroke && (line || classes.iter().any(|(value, symbol)| value != NULL_CLASS && symbol.fill.a() == 0)))
 }
 
 /// A class value's two parts around `separator`; `None` when it doesn't split in exactly two, or
@@ -312,7 +314,7 @@ pub fn bivariate_said(l: Option<&Layer>, key: &BivariateKey, name: &str) -> Vec<
     let grid = match bivariate_grid(l, &key.x_classes, &key.y_classes) {
         Ok(grid) if grid.all_off() => return vec![empty(format!("every class of '{}' is switched off", l.name)).into()],
         Ok(grid) => grid,
-        Err(why) => return vec![Note::loss(LossCode::DroppedBivariateKey, empty(why))],
+        Err(why) => return vec![Note::loss(LossCode::DroppedColorKey, empty(why))],
     };
     let mut said: Vec<Note> = Vec::new();
     let cells = |n: usize| if n == 1 { "an empty outlined cell" } else { "empty outlined cells" };
@@ -433,6 +435,8 @@ mod tests {
         assert_eq!(read(&["0-10|a", "10-20|a", "0-10|b"]).unwrap().0, texts(&["0-10", "10-20"]));
         assert_eq!(read(&["Very low - a", "Low - a", "Low - b"]).unwrap().0, texts(&["Low", "Very low"]));
         assert_eq!(read(&["1.1", "1.2", "2.1"]).unwrap().1, texts(&["1", "2"]));
+        // Both leave two cells empty: "_" is seldom inside a part, and "-" often.
+        assert_eq!(read(&["0-10_High", "10-20_Low"]).unwrap().0, texts(&["0-10", "10-20"]));
         // "_" would leave one class on x, so "-" is taken.
         assert_eq!(read(&["c_1-1", "c_2-1", "c_1-2"]).unwrap().0, texts(&["c_1", "c_2"]));
     }
@@ -550,11 +554,25 @@ mod tests {
         l.symbol_by.fill = red;
         let why = format!("'Two' has its colours set by an expression (layer.symbolBy), which a key doesn't follow: {BIVARIATE_SHOWS}");
         assert_eq!(fits(&l), Err(why.clone()));
-        // Without a fill, a class shows its outline's colour.
+        // Without a fill, a class shows its outline's colour; the Null class has no cell to show it.
         l.symbol_by.fill = None;
+        let Renderer::Unique { classes, .. } = &mut l.renderer else { panic!() };
+        classes.push((NULL_CLASS.into(), Symbol { fill: Rgba([0, 0, 0, 0]), ..Symbol::default_for(GeometryType::Polygon, 0) }));
+        assert_eq!(fits(&l), Ok(()));
         let Renderer::Unique { classes, .. } = &mut l.renderer else { panic!() };
         classes[0].1.fill = Rgba([0, 0, 0, 0]);
         assert_eq!(fits(&l), Err(why));
+    }
+
+    /// An order past what is kept of it is counted as cut, as a text is.
+    #[test]
+    fn a_file_with_too_long_an_order_is_said_to_be_cut() {
+        let mut key = BivariateKey::new(1, "Two".into());
+        key.y_classes = vec!["Low".to_string(); 7];
+        assert!(!key.clamp());
+        key.y_classes = vec!["Low".to_string(); 8];
+        assert!(key.clamp());
+        assert_eq!(key.y_classes.len(), 7);
     }
 
     #[test]

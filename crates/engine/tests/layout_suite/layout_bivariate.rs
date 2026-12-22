@@ -150,7 +150,7 @@ fn an_empty_cell_is_said_when_the_key_is_added_and_exported() {
 
 #[test]
 fn a_key_follows_its_layers_name_and_drops_an_order_another_layer_doesnt_have() {
-    let (mut s, id) = keyed(json!({"xClasses": [3, 2, 1], "yClasses": ["Low", "Medium", "High"]}));
+    let (mut s, id) = keyed(json!({"xClasses": [3, 2.0, 1], "yClasses": ["Low", "Medium", "High"]}));
     s.run("layer.rename", &json!({"layer": "Countries", "name": "Nations"})).unwrap();
     assert_eq!(key(&s, id).layer, "Nations");
     let words = CLASSES.replace("'Medium'", "'Middle'");
@@ -162,6 +162,8 @@ fn a_key_follows_its_layers_name_and_drops_an_order_another_layer_doesnt_have() 
     assert_eq!((moved.layer.as_str(), moved.x_classes, moved.y_classes), ("Cities", texts(&["3", "2", "1"]), Vec::new()));
     let said = said_since(&s, mark);
     assert_eq!(said[0], "the bivariate key drops its yClasses, which don't name the classes of 'Cities'");
+    let dropped = s.notices_since(mark).iter().find(|n| n.text == said[0]).unwrap();
+    assert_eq!(dropped.loss(), Some(rustgis_engine::data::loss::LossCode::DroppedReference));
     let order = "the bivariate key \"Bivariate Key\" has the classes of 'Cities' in the order the layer lists them, low to high: High, Low, \
                  Middle on y; give \"yClasses\" for another order";
     assert_eq!(said.last().map(String::as_str), Some(order));
