@@ -102,18 +102,30 @@ fn each_geometry_column_of_a_geoparquet_is_a_layer() {
         let e = c.run("layer.addData", &json!({"path": path, "layer": bad})).unwrap_err();
         assert!(e.contains("its geometry columns are 'geometry', 'centroid'"), "{bad}: {e}");
     }
-    // Repairing a layer linked to `centroid` against a file lacking `centroid` is refused.
-    let single = dir.join("other.parquet");
-    std::fs::write(&single, buildings(true)).unwrap();
+    // Repairing a layer linked to `centroid` against a file lacking `centroid` is refused, even
+    // when the replacement file's stem is `centroid`.
+    let mismatch = dir.join("centroid.parquet");
+    std::fs::write(&mismatch, buildings(true)).unwrap();
     let source = s.map().layers[0].source.as_ref().unwrap();
-    let err = source.relinked(single.to_str().unwrap(), None).err().unwrap();
-    assert!(err.contains("no geometry column 'centroid'"), "{err}");
-    // Repairing a legacy single-column layer whose `source.table` saved the file stem succeeds.
-    let mut legacy = source.clone();
-    legacy.path = Some(single.display().to_string());
-    legacy.table = Some("other".to_string());
-    let repaired = legacy.relinked(single.to_str().unwrap(), None).unwrap();
-    assert!(repaired.info().is_some());
+    for table in [None, Some("centroid")] {
+        let err = source.relinked(mismatch.to_str().unwrap(), table).err().unwrap();
+        assert!(err.contains("no geometry column 'centroid'"), "{table:?}: {err}");
+    }
+    // Explicitly choosing a single-column replacement's file stem succeeds and clears `table`.
+    let other = dir.join("other.parquet");
+    std::fs::write(&other, buildings(true)).unwrap();
+    let repaired = source.relinked(other.to_str().unwrap(), Some("other")).unwrap();
+    assert_eq!(repaired.table, None);
+    // A legacy project (without `parquet-geometry-column` in `requires`) that saved a GeoParquet
+    // `source.table` reopens at the main column and clears the legacy table so Reload/Repair work.
+    let mut legacy_saved = saved.clone();
+    legacy_saved.as_object_mut().unwrap().remove("requires");
+    let mut legacy = Session::new(Project::default());
+    legacy.run("project.openText", &json!({"text": legacy_saved.to_string()})).unwrap();
+    let legacy_layer = legacy.map().layers.iter().find(|l| l.is_streamed()).unwrap();
+    assert_eq!(first_point(&legacy_layer.load_all().unwrap()), (1.0, 2.0));
+    assert_eq!(legacy_layer.source.as_ref().unwrap().table, None);
+    assert!(legacy_layer.source.as_ref().unwrap().relinked(path.to_str().unwrap(), None).is_ok());
     std::fs::remove_dir_all(&dir).ok();
 }
 

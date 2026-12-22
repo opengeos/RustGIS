@@ -554,39 +554,30 @@ fn listed(md: &ParquetMetaData, geo: Option<&Value>) -> Vec<(usize, String)> {
         .collect()
 }
 
-/// The file's main geometry column (when it is a readable top-level binary column) and all
-/// geometry columns of the file, which open as layers of their own (`"layer"`): the main one
+/// The geometry columns of a file, which open as layers of their own (`"layer"`): the main one
 /// first ([`main_column`]), then the others the `geo` metadata declares or whose native type is
 /// one, in the file's order. Does not resolve the primary column's coordinate system so a refused
-/// primary system cannot hide readable secondary columns. Empty for a file with no geometry column
-/// or an unsupported GeoParquet version.
-pub(super) fn geometry_columns_info(md: &ParquetMetaData) -> (Option<String>, Vec<String>) {
+/// primary system cannot hide readable secondary columns. Empty for a file with no geometry column,
+/// an unsupported GeoParquet version, or a primary column that is not WKB binary.
+pub(super) fn geometry_columns(md: &ParquetMetaData) -> Vec<String> {
     let geo = key(md, "geo").and_then(|v| serde_json::from_str::<Value>(v).ok()).filter(Value::is_object);
     if let Some(geo) = &geo
         && check_version(geo).is_err()
     {
-        return (None, Vec::new());
+        return Vec::new();
     }
     let schema = md.file_metadata().schema_descr();
-    let main = main_column(md, geo.as_ref(), false)
-        .ok()
-        .filter(|&(leaf, _, _, _)| schema.column(leaf).physical_type() == Physical::BYTE_ARRAY)
-        .map(|(_, name, _, _)| name.to_string());
-    let mut out = Vec::new();
-    if let Some(ref m) = main {
-        out.push(m.clone());
+    let Ok((leaf, main, _, _)) = main_column(md, geo.as_ref(), true) else { return Vec::new() };
+    if schema.column(leaf).physical_type() != Physical::BYTE_ARRAY {
+        return Vec::new();
     }
+    let mut out = vec![main.to_string()];
     for (_, c) in listed(md, geo.as_ref()) {
         if !out.contains(&c) {
             out.push(c);
         }
     }
-    (main, out)
-}
-
-/// The geometry columns of a file (see [`geometry_columns_info`]).
-pub(super) fn geometry_columns(md: &ParquetMetaData) -> Vec<String> {
-    geometry_columns_info(md).1
+    out
 }
 
 /// The column with the first of the usual names, among columns with their leaf index.
@@ -770,22 +761,6 @@ mod tests {
         assert_eq!(geometry_columns(parquet::file::reader::FileReader::metadata(&reader)), ["geometry", "centroid"]);
         let s = super::super::open_any_shared(crate::source::Shared(Arc::new(mars_bytes)), "t", Some("centroid")).unwrap();
         assert_eq!((s.info().name.as_str(), s.coord_crs(), s.geometry_column()), ("t (centroid)", Crs::LonLat, Some("centroid")));
-        // A GeoArrow-encoded (non-top-level) primary column with one WKB secondary column does
-        // not treat that sole discovered column as the main column.
-        let geoarrow_geo = json!({
-            "version": "1.1.0",
-            "primary_column": "geometry",
-            "columns": {
-                "geometry": {"encoding": "point", "geometry_types": ["Point"]},
-                "centroid": {"encoding": "WKB", "geometry_types": ["Point"]}
-            }
-        })
-        .to_string();
-        let ga_bytes = file(&[("centroid", None)], DEGREES, &[("geo", geoarrow_geo)]);
-        let reader = parquet::file::reader::SerializedFileReader::new(bytes::Bytes::from(ga_bytes.clone())).unwrap();
-        assert_eq!(geometry_columns_info(parquet::file::reader::FileReader::metadata(&reader)), (None, vec!["centroid".to_string()]));
-        let s = super::super::open_any_shared(crate::source::Shared(Arc::new(ga_bytes)), "t", Some("centroid")).unwrap();
-        assert_eq!((s.info().name.as_str(), s.geometry_column()), ("t (centroid)", Some("centroid")));
     }
 
     #[test]

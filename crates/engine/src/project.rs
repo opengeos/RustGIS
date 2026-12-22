@@ -1426,13 +1426,19 @@ struct FileFormat {
 
 /// What a document's `requires` holds, read without keeping anything else: the names it lists
 /// (at most [`MAX_REQUIRES`]), or that it lists more, or something that isn't a list of names.
-#[derive(Default)]
+#[derive(Debug, Default)]
 enum Requires {
     #[default]
     Nothing,
     Names(Vec<String>),
     TooMany,
     NotNames,
+}
+
+impl Requires {
+    fn has(&self, capability: &str) -> bool {
+        matches!(self, Requires::Names(names) if names.iter().any(|n| n == capability))
+    }
 }
 
 impl<'de> Deserialize<'de> for Requires {
@@ -1617,7 +1623,7 @@ pub(crate) fn kept_as_written(text: &str, reads_format_2: bool) -> bool {
 /// unless the document requires a capability this RustGIS doesn't know: that refusal names them.
 /// A change an older reader would lose names a capability in `requires` (see [`CAPABILITIES`]).
 pub(crate) fn check_format(text: &str, kind: &str) -> Result<(), String> {
-    check_header(text.len() as u64, kind, || Ok((!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text))))
+    check_header(text.len() as u64, kind, || Ok((!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text)))).map(|_| ())
 }
 
 /// [`check_format`] for a document of `len` bytes, checking the size limit before calling
@@ -1626,20 +1632,21 @@ fn check_header(
     len: u64,
     kind: &str,
     read_header: impl FnOnce() -> Result<Option<Result<FileFormat, serde_json::Error>>, String>,
-) -> Result<(), String> {
+) -> Result<Requires, String> {
     let max = max_bytes();
     if len > max {
         return Err(format!("the {kind} file is too large (maximum {})", limit_said(max)));
     }
     let Some(header) = read_header()? else {
-        return Ok(());
+        return Ok(Requires::Nothing);
     };
     let header = header.map_err(|e| format!("not a RustGIS {kind}: {e}"))?;
     if header.format > u64::from(READ_FORMAT) {
         let detail = format!("this {kind} was saved by a newer RustGIS (format {}). Update RustGIS to open it.", header.format);
         return Err(rustgis_data::error::ErrorCode::UnsupportedDocumentVersion.message(detail));
     }
-    requires_known(&header.requires, kind, "open")
+    requires_known(&header.requires, kind, "open")?;
+    Ok(header.requires)
 }
 
 /// Refuse a document whose `requires` (`None` when it has none) lists a capability this RustGIS
@@ -2611,8 +2618,9 @@ impl Project {
         // the project unread, `requires` there, or a newer format. Either way nothing it holds
         // is repaired or opened before a refusal.
         let ahead = matches!(doc, Doc::Text(_));
+        let mut has_parquet_geometry_column = false;
         if ahead {
-            doc.check_format("project")?;
+            has_parquet_geometry_column = doc.check_format("project")?.has(PARQUET_GEOMETRY_COLUMN);
         }
         let refused = |e: serde_json::Error| {
             let msg = e.to_string();
@@ -2627,9 +2635,24 @@ impl Project {
         let mut unknown = UnknownKeys::default();
         let parsed = doc.project(&mut unknown)?;
         if !ahead && (unknown.requires || parsed.as_ref().is_ok_and(|p| p.format > READ_FORMAT) || parsed.is_err()) {
-            doc.check_format("project")?;
+            has_parquet_geometry_column = doc.check_format("project")?.has(PARQUET_GEOMETRY_COLUMN);
         }
         let mut p = parsed.map_err(refused)?;
+        // Projects saved before `parquet-geometry-column` could store an unused `"layer"` value in
+        // `source.table` on a GeoParquet layer while always reading its main column. Clear that
+        // legacy value so upgrading preserves the main column instead of switching geometry or
+        // failing to open.
+        if !has_parquet_geometry_column {
+            for map in &mut p.maps {
+                for layer in &mut map.layers {
+                    if let Some(source) = &mut layer.source
+                        && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
+                    {
+                        source.table = None;
+                    }
+                }
+            }
+        }
         let mut area_ids = std::collections::HashSet::new();
         let mut offline_map_ids = std::collections::HashSet::new();
         if (!p.origin_id.is_empty() && !valid_field_id(&p.origin_id))
@@ -2945,10 +2968,12 @@ enum Doc<'a, 'b> {
 }
 
 impl Doc<'_, '_> {
-    /// [`check_format`] for the document.
-    fn check_format(&mut self, kind: &str) -> Result<(), String> {
+    /// [`check_format`] for the document, returning its `requires` header.
+    fn check_format(&mut self, kind: &str) -> Result<Requires, String> {
         match self {
-            Doc::Text(text) => check_format(text, kind),
+            Doc::Text(text) => {
+                check_header(text.len() as u64, kind, || Ok((!text.trim_start().starts_with('[')).then(|| serde_json::from_str(text))))
+            }
             Doc::File(file) => check_header(file.size, kind, || {
                 // Only an unread first pass can be a legacy list: a decoded Project is always an
                 // object, so its header must come from the identity-checked pass.
