@@ -4076,7 +4076,10 @@ mod tests {
     /// Files' own systems and typed ones still have their limits, whatever ESRI codes were used.
     #[test]
     fn files_and_typed_systems_keep_their_limits() {
-        let of = |n: usize, label: &str| vec![std::sync::Arc::new(CustomCrs { label: label.into(), ..CustomCrs::default() }); n];
+        let of = |n: usize, label: &str| {
+            let one = std::sync::Arc::new(CustomCrs { label: label.into(), ..CustomCrs::default() });
+            vec![one; n]
+        };
         let files = "too many coordinate systems defined by files";
         for catalog in [0, 2 * MAX_CUSTOM] {
             let table = |n: usize, label: &str| CustomTable { defs: [of(catalog, "ESRI:1"), of(n, label)].concat(), catalog };
