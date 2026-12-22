@@ -61,11 +61,11 @@ say where it is.
 4. **Make a layer of them.** Choose **Data › Selection › Make Layer From Selected Features**.
    It adds a new layer made from the selected cities.
 5. **Export it.** Click the new layer in the Layers pane, choose **Data › Export › Export
-   Features…**, pick CSV as the format and a place to save the file. Open the file in a
-   spreadsheet to see the cities as rows.
+   Features…**, pick CSV as the format and press **Export…** (**Download** in the web app). The
+   desktop then asks where to save the file. Open the file in a spreadsheet to see the cities as rows.
 
-For other formats, the same dialog writes GeoJSON, GeoPackage, GeoParquet, Shapefile, FlatGeobuf,
-KML and GPX; see [Supported Data Formats](user-guide/data-formats.md#writing).
+For other formats, the same dialog writes GeoJSON, GeoParquet, Shapefile, FlatGeobuf, KML and GPX,
+and on the desktop GeoPackage too; see [Supported Data Formats](user-guide/data-formats.md#writing).
 
 ## Your own data
 
