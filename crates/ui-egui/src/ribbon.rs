@@ -2307,8 +2307,12 @@ fn graticule_menu(ui: &mut Ui, app: &mut RustGisApp) {
 }
 
 /// The date and time, to the minute, of an illumination `time` in seconds since 1970, which may be before it.
+/// A command or a project may hold a time too far off for whole seconds, which the cast would cap to another date.
 fn sun_time_label(time: f64) -> String {
     let secs = time.floor() as i64;
+    if secs == i64::MIN || secs == i64::MAX {
+        return tl!("Time out of range").to_string();
+    }
     let (y, m, d) = rustgis_engine::data::date::civil_from_days(secs.div_euclid(86_400));
     let minutes = secs.rem_euclid(86_400) / 60;
     format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", minutes / 60, minutes % 60)
@@ -7146,10 +7150,12 @@ mod tests {
         let (date, time) = rustgis_engine::map::graphics::civil(app.session.map().view.effects.sun_time.unwrap() as u64);
         assert_eq!(marked(&mut tab_harness(app, view_tab)), [format!("{date} {time} UTC")], "the moment Now kept");
 
-        // A time past any calendar is drawn, not a panic.
-        let mut app = RustGisApp::with_sample();
-        app.session.run("map.effects", &json!({"sunTime": 1e300})).unwrap();
-        assert_eq!(marked(&mut tab_harness(app, view_tab)).len(), 1);
+        // A time past what a date can count to says so, and shows no other date.
+        for time in [1e300, -1e300, 9_223_372_036_854_775_808.0] {
+            let mut app = RustGisApp::with_sample();
+            app.session.run("map.effects", &json!({"sunTime": time})).unwrap();
+            assert_eq!(marked(&mut tab_harness(app, view_tab)), ["Time out of range"], "sunTime {time}");
+        }
     }
 
     /// Settings' long Worldview menu uses the ribbon menu's solid scroll bar, and a press on that
