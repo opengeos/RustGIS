@@ -11256,12 +11256,18 @@ pub(crate) mod tests {
         );
         h.run_steps(3);
         let before = h.state().session.undo_depth();
+        let notices_before = h.state().session.notices.len();
         h.get_by_role(Role::CheckBox).click();
         h.run_steps(3);
         let (tones, ramped, sun) = relief(h.state());
         assert_eq!(tones.map(|t| t.flat), Some(Some(Rgba::rgb(0xE8, 0xE0, 0xD0))), "tones are on");
         assert!(!ramped && sun.is_none(), "the ramp and the light color were taken off with it");
         assert_eq!(h.state().session.undo_depth(), before + 1);
+        let loss_notices: Vec<_> = h.state().session.notices[notices_before..]
+            .iter()
+            .filter(|n| n.loss() == Some(rustgis_engine::data::loss::LossCode::DroppedReliefColor))
+            .collect();
+        assert_eq!(loss_notices.len(), 1, "replacing ramp and colored light with tones reports one loss: {loss_notices:?}");
 
         h.get_all_by_role(Role::ColorWell).next().unwrap().click();
         h.run_steps(3);
