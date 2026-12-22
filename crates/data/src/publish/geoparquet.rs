@@ -45,7 +45,9 @@ use std::path::Path;
 /// decodes a whole row group at once, so a file written as one large group peaks at about four
 /// times the layer: before reading, the largest group's size, twice, is planned against what
 /// [`crate::memory::planned`] leaves, and past it the publish is refused, pointing to Export
-/// Features or a file of smaller row groups ([`fits_in_memory`]). The new file is placed beside the old one,
+/// Features or a file of smaller row groups ([`fits_in_memory`]). The file written, held whole
+/// until it is read back, takes what is left of that plan beside one decoded group, and the
+/// write is refused once it holds more. The new file is placed beside the old one,
 /// checked against the bytes meant, and renamed over it while the source lock is held. Looks at
 /// Cancel throughout.
 pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
@@ -59,7 +61,8 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let src = ParquetSource::open_path(path, &name)?;
     let form = src.form().map_err(|why| refused(path, why))?;
-    fits_in_memory(path, form.group_bytes, memory_budget())?;
+    let budget = memory_budget();
+    fits_in_memory(path, form.group_bytes, budget)?;
     let (mut as_read, report) = crate::source::split::materialize(&src)?;
     // What the read said (Z values dropped, dates rounded, a coordinate system assumed) can't be
     // written back as the file had it.
@@ -103,7 +106,8 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
             "the layer's fields aren't the file's (a field was added, removed, renamed or changed type), and a rewrite keeps the file's columns; export a copy instead",
         ));
     }
-    let written = form.write(ds).map_err(|e| map_publish_err(path, e))?;
+    // The file written is held until it is read back, a group decoded beside it.
+    let written = form.write(ds, budget.saturating_sub(form.group_bytes)).map_err(|e| map_publish_err(path, e))?;
     if !written.unfit.is_empty() {
         let named: Vec<String> = written.unfit.iter().map(|(column, n)| format!("{column} ({n})")).collect();
         return Err(refused(path, format!("its columns' types can't hold some of the layer's values: {}", named.join(", "))));
@@ -327,6 +331,12 @@ mod tests {
             // A bounding-box corner: each point's own coordinate.
             if let parquet::column::writer::ColumnWriter::FloatColumnWriter(w) = c.untyped() {
                 w.write_batch(&[0.0, 1.0, 2.0], Some(&all), None).unwrap();
+                c.close().unwrap();
+                continue;
+            }
+            // A JSON column: a JSON value in the first row.
+            if c.typed::<ByteArrayType>().get_descriptor().converted_type() == parquet::basic::ConvertedType::JSON {
+                c.typed::<ByteArrayType>().write_batch(&[ByteArray::from(&br#"{"a":1}"#[..])], Some(&[1, 0, 0]), None).unwrap();
                 c.close().unwrap();
                 continue;
             }
@@ -688,6 +698,60 @@ mod tests {
         assert!(e.contains("would decode its largest row group"), "{e}");
         assert!(e.contains("Export Features") && e.contains("smaller row groups"), "{e}");
         assert!(fits_in_memory(&path, u64::MAX, u64::MAX - 1).is_err());
+    }
+
+    /// An orientation spelled in another case, which the reader takes, still refuses a ring wound
+    /// against it.
+    #[test]
+    fn an_orientation_spelled_otherwise_is_kept_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = written_fixture(dir.path(), None, false, r#","orientation":"Counterclockwise""#);
+        let (mut ds, sync) = read(&path);
+        let ring: Vec<crate::Coord> =
+            [(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)].iter().map(|&(x, y)| crate::Coord::new(x, y)).collect();
+        ds.features.edit_rows(|rows| rows[1].geometry = Some(crate::Geometry::Polygon(vec![vec![ring]])));
+        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(e.contains("1 of the layer's rings"), "{e}");
+    }
+
+    /// A `geo` value that isn't JSON is refused, not written again without it.
+    #[test]
+    fn geo_metadata_that_isnt_json_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = written_fixture(dir.path(), None, false, ",not json");
+        let e = ParquetSource::open_path(&path, "sites.parquet").unwrap().form().err().unwrap();
+        assert!(e.contains("`geo` metadata isn't JSON"), "{e}");
+    }
+
+    /// A column annotated JSON takes only JSON: other text is counted and refused, nothing
+    /// written; JSON is published.
+    #[test]
+    fn a_json_column_takes_only_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = written_fixture(dir.path(), Some("optional binary doc (JSON);"), false, "");
+        let before = std::fs::read(&path).unwrap();
+        let (mut ds, sync) = read(&path);
+        let doc = ds.field_index("doc").unwrap();
+        ds.features.set_value(1, doc, Value::Text("not-json".into()));
+        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(e.contains("doc (1)"), "{e}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        ds.features.set_value(1, doc, Value::Text("[1, 2]".into()));
+        geoparquet(&ds, &path, &sync).unwrap();
+        let (back, _) = read(&path);
+        assert_eq!(back.features.value(1, doc), crate::ValueRef::Text("[1, 2]"));
+    }
+
+    /// The file written is refused once it holds more than the bytes it is given.
+    #[test]
+    fn a_write_past_its_bytes_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path(), None);
+        let (ds, _) = read(&path);
+        let form = ParquetSource::open_path(&path, "sites.parquet").unwrap().form().unwrap();
+        let Err(e) = form.write(&ds, 16) else { panic!("written") };
+        assert!(e.to_string().contains("grew past"), "{e}");
+        assert!(form.write(&ds, u64::MAX).is_ok());
     }
 
     /// A layer whose fields aren't the file's columns is refused.

@@ -28,6 +28,8 @@ enum Enc {
     /// A timestamp in an INT64 column, in this unit, the UTC instant when `true`.
     Timestamp(TimeUnit, bool),
     Text,
+    /// Text in a column annotated JSON: each value must be JSON, or it doesn't fit.
+    Json,
 }
 
 /// What a leaf column of the file holds.
@@ -93,6 +95,13 @@ impl ParquetSource {
         if matches!(geometry.logical_type_ref(), Some(LogicalType::Geography(_))) {
             return Err("its geometry column is Parquet's GEOGRAPHY type, whose edges RustGIS doesn't write; export a copy instead".into());
         }
+        // A `geo` value that isn't JSON can't have its bbox set for the rows written, and the
+        // reader ignores it: refused rather than written again without it.
+        if self.geo_json().is_none() && md.file_metadata().key_value_metadata().is_some_and(|kv| kv.iter().any(|e| e.key == "geo")) {
+            return Err(
+                "its `geo` metadata isn't JSON, so a rewrite couldn't set its bbox for the rows written; export a copy instead".into()
+            );
+        }
         if let Some(v) = self.geo_version().filter(|v| !["0", "1", "2"].iter().any(|major| v.split('.').next() == Some(*major))) {
             return Err(format!("it is GeoParquet {v}, which this version of RustGIS doesn't write; export a copy instead"));
         }
@@ -145,7 +154,8 @@ impl ParquetSource {
             version,
             metadata: md.file_metadata().key_value_metadata().cloned().unwrap_or_default(),
             primary: geometry.path().string(),
-            counterclockwise: self.orientation().as_deref() == Some("counterclockwise"),
+            // Spelled in any case, as the reader takes it.
+            counterclockwise: self.orientation().is_some_and(|o| o.eq_ignore_ascii_case("counterclockwise")),
             native,
             bloom,
             sorted_by,
@@ -209,6 +219,11 @@ fn encoding(c: &parquet::schema::types::ColumnDescPtr) -> Option<Enc> {
             (_, parquet::basic::ConvertedType::TIMESTAMP_MILLIS) => Enc::Timestamp(TimeUnit::MILLIS, true),
             _ => Enc::Timestamp(TimeUnit::MICROS, true),
         },
+        (FieldType::Text, Physical::BYTE_ARRAY)
+            if matches!(logical, Some(LogicalType::Json)) || c.converted_type() == parquet::basic::ConvertedType::JSON =>
+        {
+            Enc::Json
+        }
         (FieldType::Text, Physical::BYTE_ARRAY) if is_text(c) => Enc::Text,
         _ => return None,
     })
@@ -234,7 +249,10 @@ impl Form {
     /// system, in this form, with a bloom filter built again for each column that had one. Looks at
     /// Cancel between columns and every [`BATCH_ROWS`] rows within a row group's passes, and counts
     /// its rows as progress.
-    pub(crate) fn write(&self, ds: &Dataset) -> Result<Written> {
+    ///
+    /// The file is written in memory, and refused once it holds more than `most` bytes, checked
+    /// after each row group and before a GEOMETRY column's encoded chunk is added.
+    pub(crate) fn write(&self, ds: &Dataset, most: u64) -> Result<Written> {
         use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type, Int64Type};
         use parquet::file::writer::SerializedFileWriter;
 
@@ -255,30 +273,38 @@ impl Form {
         let mut extent = Extent::EMPTY;
         let mut wound = 0;
         let n = ds.features.len();
+        // A row's box, for the covering's columns: none for a row with no geometry or an empty one.
+        let bx = |r: usize| ds.features.geometry(r).map(|g| g.extent()).filter(|e| !e.is_empty());
+        // The file written is held whole until it is read back: refused once it holds more than `most`.
+        let past = || {
+            DataError::Format(format!(
+                "the file written grew past the {} MiB RustGIS can take for it now; write the layer to a new file with Export Features",
+                most.div_ceil(1 << 20)
+            ))
+        };
         crate::progress::begin(n);
         for start in (0..n).step_by(self.group_rows) {
             let rows = start..n.min(start.saturating_add(self.group_rows));
-            // Each row's box, measured once: for the covering's columns and the file's `bbox`.
-            let mut boxes: Vec<Option<Extent>> = Vec::with_capacity(rows.len());
+            // The group's geometry types, the file's `bbox` and rings wound against the metadata.
+            // Each row's box is measured again where a covering column takes it, rather than kept
+            // for the whole group.
             for r in rows.clone() {
                 if (r - start) % BATCH_ROWS == 0 {
                     crate::progress::check()?;
                 }
                 let Some(g) = ds.features.geometry(r) else {
-                    boxes.push(None);
                     continue;
                 };
                 let t = wkb_type_name(g);
                 if !types.contains(&t) {
                     types.push(t);
                 }
-                let b = g.extent();
-                extent = extent.union(&b);
-                boxes.push(Some(b).filter(|e| !e.is_empty()));
+                extent = extent.union(&g.extent());
                 if self.counterclockwise {
                     wound += opposed(g);
                 }
             }
+            let held = w.bytes_written();
             let mut rg = w.next_row_group().map_err(err)?;
             for (k, &(leaf, max_def)) in self.leaves.iter().enumerate() {
                 crate::progress::check()?;
@@ -292,7 +318,7 @@ impl Form {
                         }
                         let null = match leaf {
                             Leaf::Geometry => ds.features.geometry(r).is_none(),
-                            Leaf::Corner(..) => boxes.get(i).is_some_and(Option::is_none),
+                            Leaf::Corner(..) => bx(r).is_none(),
                             Leaf::Field(f, _) => ds.features.value(r, f).is_null(),
                         };
                         nulls += usize::from(null);
@@ -332,6 +358,9 @@ impl Form {
                         return Err(DataError::Cancelled);
                     }
                     let (bytes, mut closed) = encoded?;
+                    if u64::try_from(held.saturating_add(bytes.len())).unwrap_or(u64::MAX) > most {
+                        return Err(past());
+                    }
                     let stats = super::geo_statistics(rows.clone().filter_map(|r| ds.features.geometry(r)));
                     closed.metadata = closed.metadata.into_builder().set_geo_statistics(Box::new(stats)).build().map_err(err)?;
                     rg.append_column(&bytes, closed).map_err(err)?;
@@ -388,9 +417,9 @@ impl Form {
                             _ => e.max_y,
                         };
                         if single {
-                            put!(FloatType, boxes.iter().map(|b| b.map(|e| outward(corner(e), c < 2))))
+                            put!(FloatType, rows.clone().map(|r| bx(r).map(|e| outward(corner(e), c < 2))))
                         } else {
-                            put!(DoubleType, boxes.iter().map(|b| b.map(&corner)))
+                            put!(DoubleType, rows.clone().map(|r| bx(r).map(&corner)))
                         }
                     }
                     Leaf::Field(f, enc) => {
@@ -459,6 +488,20 @@ impl Form {
                                     if let ValueRef::Text(s) = v { Some(ByteArray::from(s.as_bytes().to_vec())) } else { None }
                                 ))
                             ),
+                            // Text that isn't JSON doesn't fit a JSON column: counted, and refused.
+                            Enc::Json => put!(
+                                ByteArrayType,
+                                cells.map(|v| fit(
+                                    &missed,
+                                    v,
+                                    match v {
+                                        ValueRef::Text(s) if serde_json::from_str::<serde::de::IgnoredAny>(s).is_ok() => {
+                                            Some(ByteArray::from(s.as_bytes().to_vec()))
+                                        }
+                                        _ => None,
+                                    }
+                                ))
+                            ),
                         }
                     }
                 }
@@ -468,6 +511,9 @@ impl Form {
                 }
             }
             rg.close().map_err(err)?;
+            if u64::try_from(w.bytes_written()).unwrap_or(u64::MAX) > most {
+                return Err(past());
+            }
             crate::progress::step(rows.len())?;
         }
         crate::progress::check()?;

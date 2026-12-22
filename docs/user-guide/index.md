@@ -695,8 +695,9 @@ refuses, with nothing written, when:
   coordinate system was changed since it was read;
 - a column is compressed differently in different row groups;
 - a value doesn't fit its column (a whole number past a 32-bit column, a number a single-precision
-  column rounds, no value in a column that takes none): the message names each column and how
-  many values;
+  column rounds, no value in a column that takes none, text that isn't JSON in a JSON column): the
+  message names each column and how many values;
+- its `geo` metadata isn't JSON, so its `bbox` can't be set for the rows written;
 - its `geo` metadata says polygon rings wind counterclockwise and any of the layer's rings winds
   the other way, even one the file already held (the file then contradicts its own metadata):
   the message says how many;
