@@ -215,8 +215,8 @@ pub(crate) fn parse_crs(s: &mut Session, text: &str) -> Result<rustgis_data::ras
 }
 
 /// Counts a coordinate system a command is given against those typed in commands, before a reader
-/// that takes it as a file's: only the limit error is returned, and any other is left to the reader
-/// to report.
+/// that takes it as a file's: limit and length errors are returned, and any other is left to the
+/// reader to report.
 pub(crate) fn count_typed_crs(text: &str) -> Result<(), String> {
     let text = text.trim();
     let read = if text.contains('[') {
@@ -225,7 +225,7 @@ pub(crate) fn count_typed_crs(text: &str) -> Result<(), String> {
         rustgis_data::raster::Crs::parse_typed(text).map(drop)
     };
     match read {
-        Err(e) if e.starts_with("too many") => Err(e),
+        Err(e) if e.starts_with("too many") || e.starts_with("coordinate system definition is too long") => Err(e),
         _ => Ok(()),
     }
 }

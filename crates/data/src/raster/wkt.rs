@@ -691,6 +691,9 @@ fn set_aside_by_code(root: &Node, text: &str, crs: Crs) -> Option<Note> {
     if places_as(text, crs) {
         return (shift.iter().any(|v| *v != 0.0) && code_with_shift(crs).is_none()).then(|| no_shift_of_code(code));
     }
+    if matches_bundled_shift(code, &shift) {
+        return None;
+    }
     read_system(root, text, false).err().map(|why| set_aside_note(code, crs, &why))
 }
 
@@ -744,7 +747,10 @@ fn read_root(root: &Node, code: Option<u32>, text: &str, typed: bool) -> Result<
     // [`set_aside_by_code`] reads the text again as a file's, which would keep the system refused here.
     match read_system(root, text, typed) {
         Err(e) if typed && e.starts_with("too many") => Err(e),
-        Err(e) => Ok((by_code, with_projection_note(Some(set_aside_note(code, by_code, &e)), root, by_code))),
+        Err(e) => {
+            let aside = files_shift.as_deref().is_some_and(|s| !matches_bundled_shift(code, s)).then(|| set_aside_note(code, by_code, &e));
+            Ok((by_code, with_projection_note(aside, root, by_code)))
+        }
         // A shift of zero, where the code has one, may be a writer's placeholder: said, as the
         // positions then differ from the code's by that shift.
         Ok((crs, note)) if files_shift.is_some_and(|s| s.iter().all(|v| *v == 0.0)) => {
@@ -4722,6 +4728,13 @@ pub(crate) mod tests {
         let foo = r#"PROJCS["x",GEOGCS["OSGB 1936",DATUM["OSGB_1936",SPHEROID["Airy 1830",6377563.396,299.3249646],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Foo"],UNIT["metre",1],AUTHORITY["EPSG","27700"]]"#;
         let said = "the definition's own shift to WGS 84 is set aside for EPSG:27700's, because the Foo projection isn't supported";
         assert_eq!(shifted(foo), (Crs::Epsg(27700), Some(said.into())));
+        // A shift of zero on a code whose own shift is non-zero is still set aside for the code's.
+        let foo_zero_osgb = foo.replace("1,2,3", "0,0,0");
+        assert_eq!(shifted(&foo_zero_osgb), (Crs::Epsg(27700), Some(said.into())));
+        // A shift matching the code's bundled shift (including zero on WGS 84) is not set aside.
+        let foo_zero_wgs84 = r#"PROJCS["x",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Foo"],UNIT["metre",1],AUTHORITY["EPSG","32630"]]"#;
+        assert_eq!(shifted(foo_zero_wgs84), (Crs::Epsg(32630), None));
+        assert_eq!(read_wkt(foo_zero_wgs84), Ok((Crs::Epsg(32630), None)));
         let wgs84 = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
         let said = "the definition's own shift to WGS 84 is set aside, as EPSG:4326 has none, as in PROJ";
         assert_eq!(shifted(wgs84), (Crs::LonLat, Some(said.into())));

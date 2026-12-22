@@ -101,6 +101,10 @@ fn command_wkt_is_refused_past_the_typed_limit() {
     };
     refused_proj(&mut s, "layer.addData", json!({"path": image, "crs": custom_proj(300)}));
     refused_proj(&mut s, "layer.addDataBytes", json!({"fileName": "scene.jp2", "data": grid, "crs": custom_proj(301)}));
+    // An overlong PROJ string is refused before GDAL can take it uncounted.
+    let long_proj = format!("{}{}", custom_proj(304), " +no_defs".repeat(120));
+    let e = s.run("layer.addData", &json!({"path": image, "crs": long_proj})).unwrap_err();
+    assert!(e.contains("too long"), "{e}");
     // DuckDB converts a file's tables itself: a system given for one takes no place, and isn't refused for want of it.
     let duckdb = dir.join("none.duckdb").display().to_string();
     let e = s.run("layer.addDatabase", &json!({"database": duckdb, "crs": custom_proj(303)}));
