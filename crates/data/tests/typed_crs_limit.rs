@@ -9,11 +9,12 @@ fn custom_proj(i: usize) -> String {
     format!("+proj=tmerc +lat_0=0 +lon_0={lon} +k=0.9996 +x_0={x0} +y_0=0 +datum=WGS84 +units=m +no_defs")
 }
 
+/// Titled as a system typed as a PROJ string is: the title doesn't take the PROJ strings' room.
 fn custom_wkt(i: usize) -> String {
     let lon = 10.0 + i as f64 * 0.01;
     let fe = 500_000 + i * 10;
     format!(
-        r#"PROJCS["Custom {i}",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",{lon}],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",{fe}],PARAMETER["false_northing",0],UNIT["metre",1]]"#
+        r#"PROJCS["Custom PROJ",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["latitude_of_origin",0],PARAMETER["central_meridian",{lon}],PARAMETER["scale_factor",0.9996],PARAMETER["false_easting",{fe}],PARAMETER["false_northing",0],UNIT["metre",1]]"#
     )
 }
 

@@ -1670,7 +1670,7 @@ fn gcp_read(s: &mut Session, p: &Value) -> CmdResult {
         Some(f) => Some(gcp_file::Format::parse(f).ok_or_else(|| format!("unknown format '{f}': give points, iiif or csv"))?),
         None => None,
     };
-    let loaded = gcp_file::read(text, format)?;
+    let loaded = if s.picked_file_text { gcp_file::read(text, format) } else { gcp_file::read_typed(text, format) }?;
     for note in loaded.notes {
         s.say(note);
     }

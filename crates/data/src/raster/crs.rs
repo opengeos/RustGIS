@@ -374,11 +374,28 @@ const MAX_TYPED: usize = 256;
 /// The name a system typed as a PROJ string gets.
 const TYPED_LABEL: &str = "Custom PROJ";
 
-/// The custom systems kept for the run, and how many of them were typed as WKT.
+/// The custom systems kept for the run, and how many of them were typed as WKT and as PROJ strings.
 #[derive(Default)]
 struct CustomTable {
     entries: Vec<std::sync::Arc<CustomCrs>>,
     typed_wkt: usize,
+    typed_proj: usize,
+}
+
+impl CustomTable {
+    /// Refuses one more system, `typed` in a command as WKT (`wkt`) or a PROJ string, when there is no room for it.
+    fn room(&self, typed: bool, wkt: bool) -> Result<(), String> {
+        if self.entries.len() >= MAX_CUSTOM {
+            return Err("too many coordinate systems defined by files".into());
+        }
+        if typed && wkt && self.typed_wkt >= MAX_TYPED {
+            return Err("too many coordinate systems typed as WKT".into());
+        }
+        if typed && !wkt && self.typed_proj >= MAX_TYPED {
+            return Err("too many coordinate systems typed as PROJ strings".into());
+        }
+        Ok(())
+    }
 }
 
 fn custom_table() -> &'static std::sync::Mutex<CustomTable> {
@@ -476,20 +493,12 @@ impl Crs {
     /// lock as the insertion. A definition already in the table is returned as it is, without
     /// counting again.
     pub(super) fn register(def: CustomCrs, typed: bool) -> Result<Crs, String> {
-        let typed_wkt = def.wkt.is_some();
+        let wkt = def.wkt.is_some();
         // Room in the table first, so a definition refused for want of it isn't built (and kept).
         {
             let t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
             if !t.entries.iter().any(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
-                if t.entries.len() >= MAX_CUSTOM {
-                    return Err("too many coordinate systems defined by files".into());
-                }
-                if typed && typed_wkt && t.typed_wkt >= MAX_TYPED {
-                    return Err("too many coordinate systems typed as WKT".into());
-                }
-                if typed && !typed_wkt && t.entries.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
-                    return Err("too many coordinate systems typed as PROJ strings".into());
-                }
+                t.room(typed, wkt)?;
             }
         }
         def.transformer().map(|_| ()).map_err(|e| format!("{}: {e}", def.proj4))?;
@@ -505,18 +514,9 @@ impl Crs {
             }
             return index(i);
         }
-        if t.entries.len() >= MAX_CUSTOM {
-            return Err("too many coordinate systems defined by files".into());
-        }
-        if typed && typed_wkt && t.typed_wkt >= MAX_TYPED {
-            return Err("too many coordinate systems typed as WKT".into());
-        }
-        if typed && !typed_wkt && t.entries.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
-            return Err("too many coordinate systems typed as PROJ strings".into());
-        }
-        if typed && typed_wkt {
-            t.typed_wkt += 1;
-        }
+        t.room(typed, wkt)?;
+        t.typed_wkt += usize::from(typed && wkt);
+        t.typed_proj += usize::from(typed && !wkt);
         t.entries.push(std::sync::Arc::new(def));
         index(t.entries.len() - 1)
     }

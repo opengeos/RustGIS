@@ -33,13 +33,15 @@ fn command_wkt_is_refused_past_the_typed_limit() {
     let e = s.run("raster.gcpRead", &json!({"text": gcp_text(&custom_wkt(301)), "format": "csv"})).unwrap_err();
     assert!(e.contains("too many") && e.contains("WKT"), "{e}");
 
-    // A control point file picked in the Georeference section keeps its own system: the last `#CRS:` line's.
-    let file = format!("\u{feff}#CRS: {}\n{}#CRS:\n", custom_wkt(309), gcp_text(&custom_wkt(310)));
-    rustgis_engine::data::gcp_file::keep_file_system(&file);
-    let read = s.run("raster.gcpRead", &json!({"text": file, "format": "csv"})).unwrap_or_else(|e| panic!("picked file: {e}"));
-    assert!(read["crs"].as_str().is_some_and(|c| c.contains("Custom 310")), "{read}");
-    let e = s.run("raster.gcpRead", &json!({"text": gcp_text(&custom_wkt(309)), "format": "csv"})).unwrap_err();
-    assert!(e.contains("too many"), "only the last system is kept: {e}");
+    // A control point file picked in the Georeference section is read as a file, one whose WKT is rewritten (no datum) too.
+    let no_datum = custom_wkt(310).replace(r#"DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],"#, "");
+    for wkt in [custom_wkt(309), no_datum] {
+        let params = json!({"text": gcp_text(&wkt), "format": "csv"});
+        s.picked_file_text = true;
+        let read = s.run("raster.gcpRead", &params);
+        s.picked_file_text = false;
+        assert!(read.is_ok_and(|r| r["crs"].as_str().is_some_and(|c| c.contains("Custom 3"))), "{wkt}");
+    }
 
     // A system already typed in a command is found in the table, not refused again.
     s.run("layer.addDataBytes", &json!({"fileName": "grid.asc", "data": grid, "crs": custom_wkt(0)}))
@@ -74,5 +76,12 @@ fn command_wkt_is_refused_past_the_typed_limit() {
     let zip = dir.join("junk.zip").display().to_string();
     std::fs::write(&zip, b"not a zip").unwrap();
     refused(&mut s, "layer.addData", json!({"path": zip, "crs": custom_wkt(308)}));
+    // A raster GDAL converts, by its path and as bytes: refused before GDAL is looked for.
+    let image = dir.join("scene.img").display().to_string();
+    std::fs::write(&image, b"not an image").unwrap();
+    let params = json!({"path": image, "crs": custom_wkt(311)});
+    drop(read_ahead(&mut s, "layer.addData", &params));
+    refused(&mut s, "layer.addData", params);
+    refused(&mut s, "layer.addDataBytes", json!({"fileName": "scene.jp2", "data": grid, "crs": custom_wkt(312)}));
     std::fs::remove_dir_all(&dir).ok();
 }
