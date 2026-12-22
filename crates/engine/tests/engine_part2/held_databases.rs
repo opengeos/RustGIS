@@ -440,6 +440,58 @@ impl Drop for ExportDb {
     }
 }
 
+/// What opening a table loses is said when it is loaded for editing and when its rows are read
+/// again: the system assumed when none is given, a shift its `crs` gives that isn't applied, and
+/// the Z values of the rows loaded, not of those the condition leaves out (#5426).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_add_layer_says_what_opening_lost_live() {
+    use rustgis_data::loss::LossCode::{self, ApproximatedTransformation, AssumedCrs, DroppedZm};
+    let bound = r#"BOUNDCRS[SOURCECRS[PROJCRS["ED50 / UTM zone 31N",BASEGEOGCRS["ED50",DATUM["European Datum 1950",ELLIPSOID["International 1924",6378388,297]]],CONVERSION["UTM zone 31N",METHOD["Transverse Mercator"],PARAMETER["Latitude of natural origin",0],PARAMETER["Longitude of natural origin",3],PARAMETER["Scale factor at natural origin",0.9996],PARAMETER["False easting",500000],PARAMETER["False northing",0]],CS[Cartesian,2],AXIS["easting",east],AXIS["northing",north],LENGTHUNIT["metre",1],ID["EPSG",23031]]],TARGETCRS[GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["latitude",north],AXIS["longitude",east],ANGLEUNIT["degree",0.0174532925199433],ID["EPSG",4326]]],ABRIDGEDTRANSFORMATION["ED50 to WGS 84 (NTv2)",METHOD["NTv2"],PARAMETERFILE["Latitude and longitude difference file","SPED2ETV2.gsb"]]]"#;
+    let shifted = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
+    let Some(mut live) = ExportDb::open(&["notes_flat", "notes_z"]) else { return };
+    let (flat, z) = (format!("public.{}", live.tables[0]), format!("public.{}", live.tables[1]));
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {flat} (id int PRIMARY KEY, geom geometry);
+             INSERT INTO {flat} VALUES (1, ST_MakePoint(5, 6));
+             CREATE TABLE {z} (id int PRIMARY KEY, geom geometry);
+             INSERT INTO {z} VALUES (1, ST_SetSRID(ST_MakePoint(1, 2, 7), 4326)), (2, ST_SetSRID(ST_MakePoint(3, 4), 4326));"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    let cases: [(&str, serde_json::Value, &[LossCode]); 6] = [
+        ("None", json!({"table": flat}), &[AssumedCrs]),
+        ("Grid", json!({"table": flat, "crs": bound}), &[ApproximatedTransformation]),
+        ("Shift", json!({"table": flat, "crs": shifted}), &[ApproximatedTransformation]),
+        ("Code", json!({"table": flat, "crs": "EPSG:23031"}), &[]),
+        ("Heights", json!({"table": z}), &[DroppedZm]),
+        ("Flat row", json!({"table": z, "where": "id = 2"}), &[]),
+    ];
+    for (name, mut params, lost) in cases {
+        params["name"] = json!(name);
+        for (command, params) in [("pg.addLayer", params), ("pg.discardEdits", json!({"layer": name}))] {
+            let mark = s.notice_mark();
+            s.run(command, &params).unwrap();
+            let said = s.notices_since(mark);
+            assert_eq!(said.iter().filter_map(|n| n.loss()).collect::<Vec<_>>(), lost, "{command} {name}: {said:?}");
+            if name == "Heights" {
+                assert!(said.iter().any(|n| n.text.starts_with("Heights: 1 feature had Z or M values")), "{said:?}");
+                // Not a loss known yet: said, without a code.
+                assert!(said.iter().any(|n| n.text.contains("rows in one other than EPSG:4326 are left out")), "{said:?}");
+            }
+            let layer = s.map().layers.iter().find(|l| l.name == name).unwrap();
+            assert_eq!(layer.dataset.zm_dropped, lost == [DroppedZm], "{command} {name}");
+        }
+    }
+    // Add From Database reads its `crs` the same way.
+    let mark = s.notice_mark();
+    s.run("layer.addDatabase", &json!({"database": live.url, "layer": flat, "crs": shifted})).unwrap();
+    let said = s.notices_since(mark);
+    assert!(said.iter().any(|n| n.loss() == Some(ApproximatedTransformation)), "{said:?}");
+}
+
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
 #[cfg(not(target_arch = "wasm32"))]
 fn squares(s: &mut Session, name: &str, field: &str, rows: &[&str]) {

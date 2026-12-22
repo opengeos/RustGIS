@@ -1364,6 +1364,9 @@ pub fn families(conn: &Conn, table: &Table) -> Result<Vec<Family>> {
 // ---------------------------------------------------------------------------------------------
 // The source
 
+/// What opening a table says when looking for Z and M values failed.
+const ZM_UNKNOWN: &str = "couldn't tell whether it has Z or M values, which RustGIS doesn't keep";
+
 /// A table's rows read to be edited ([`PostgisSource::read_editable`]).
 #[derive(Debug, Default)]
 pub struct Editable {
@@ -1382,6 +1385,8 @@ pub struct Editable {
     pub unread_dates: Vec<usize>,
     /// Rows whose geometry kept only some of its parts ([`super::part_kept_note`]).
     pub part_kept: usize,
+    /// Rows whose geometry had Z or M values, which are dropped ([`crate::zm_note`]).
+    pub zm_dropped: u64,
 }
 
 impl Editable {
@@ -1646,9 +1651,15 @@ impl PostgisSource {
         match zm {
             Some(true) => src.info.drop_zm(None),
             Some(false) => {}
-            None => src.info.notes.push("couldn't tell whether it has Z or M values, which RustGIS doesn't keep"),
+            None => src.info.notes.push(ZM_UNKNOWN),
         }
         Ok(src)
+    }
+
+    /// What opening the table noted, for rows read to be edited: without its Z and M values, which
+    /// it looks for in the whole table and [`Editable::zm_dropped`] counts in those rows.
+    pub fn notes_beside_rows(&self) -> impl Iterator<Item = &crate::loss::Note> {
+        self.info.notes.iter().filter(|note| note.loss != Some(crate::loss::LossCode::DroppedZm) && note.text != ZM_UNKNOWN)
     }
 
     /// The table's single-column integer primary key, if it has one.
@@ -1709,13 +1720,16 @@ impl PostgisSource {
             writable,
             unread_dates: Vec::new(),
             part_kept: 0,
+            zm_dropped: 0,
         };
         for r in &rows {
             // Dates that aren't ones are counted in the rows kept.
             let mut unread = Vec::new();
             let decoded = self.feature(r, &mut unread);
             let row_version = r.try_get::<_, Option<i64>>(version).ok().flatten();
+            let kept = out.features.len();
             out.push_decoded(decoded, row_version, &unread);
+            out.zm_dropped += u64::from(out.features.len() > kept && row_wkb(r).is_some_and(wkb::has_zm));
         }
         Ok(out)
     }
