@@ -4710,9 +4710,10 @@ mod tests {
     #[test]
     fn a_refused_name_gives_the_box_the_focus_back() {
         use egui_kittest::kittest::Queryable;
-        let long = "é".repeat(201);
         for which in RENAMES.into_iter().chain(["saveProject"]) {
-            for (typed, button) in [("", false), ("", true), (long.as_str(), false), (long.as_str(), true)] {
+            // Save Project As takes a long name, but no folder.
+            let bad = if which == "saveProject" { "a/b".to_string() } else { "é".repeat(201) };
+            for (typed, button) in [("", false), ("", true), (bad.as_str(), false), (bad.as_str(), true)] {
                 // A map or a layout closes on an empty name.
                 if typed.is_empty() && matches!(which, "renameMap" | "renameLayout") {
                     continue;
@@ -4727,6 +4728,10 @@ mod tests {
                 h.run_steps(2);
                 h.event(egui::Event::Text(typed.into()));
                 h.run_steps(2);
+                // Before the last letter, where typing goes on.
+                h.key_press(egui::Key::ArrowLeft);
+                h.run_steps(2);
+                let (before, after) = typed.split_at(typed.char_indices().next_back().map_or(0, |(i, _)| i));
                 if button {
                     h.get_by_role_and_label(egui::accesskit::Role::Button, if which == "saveProject" { "Save" } else { "Rename" }).click();
                 } else {
@@ -4737,7 +4742,7 @@ mod tests {
                 assert_eq!((h.state().dialogs.open, h.state().dialogs.text.as_str()), (Some(which), typed), "{case}");
                 h.event(egui::Event::Text("ab".into()));
                 h.run_steps(2);
-                assert_eq!(h.state().dialogs.text, format!("{typed}ab"), "{case}: typing goes on in the box");
+                assert_eq!(h.state().dialogs.text, format!("{before}ab{after}"), "{case}: typing goes on in the box");
                 if which == "saveProject" {
                     continue;
                 }
