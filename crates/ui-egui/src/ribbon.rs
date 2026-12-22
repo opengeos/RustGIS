@@ -7117,9 +7117,18 @@ mod tests {
         };
         let mut h = tab_harness(RustGisApp::with_sample(), view_tab);
         assert_eq!(marked(&mut h), ["Off"]);
-        h.get_by_label("12:00 UTC").click();
-        h.run_steps(3);
-        assert_eq!(marked(&mut h), ["12:00 UTC"], "the row just picked");
+        let today = || web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).unwrap().as_secs() / 86_400;
+        let picked = loop {
+            let day = today();
+            h.get_by_label("12:00 UTC").click();
+            h.run_steps(3);
+            let rows = marked(&mut h);
+            // Past midnight UTC the noon picked is yesterday's: pick today's.
+            if today() == day {
+                break rows;
+            }
+        };
+        assert_eq!(picked, ["12:00 UTC"], "the row just picked");
 
         for (time, row) in [
             (json!(null), "Off"),
