@@ -54,6 +54,9 @@ pub(crate) struct Form {
     /// Whether its `geo` metadata says polygon rings wind counterclockwise (exteriors) and
     /// clockwise (holes), which the rings written must then do.
     counterclockwise: bool,
+    /// Whether the geometry column is Parquet's `GEOMETRY` type (GeoParquet 2.0), whose row
+    /// groups' statistics give their box and geometry types.
+    native: bool,
     /// Whether each leaf column has a bloom filter in any row group, built again for it.
     bloom: Vec<bool>,
     /// How many columns its row groups say their rows are sorted by (the most of any group): a
@@ -71,7 +74,8 @@ impl ParquetSource {
     /// something: a column RustGIS doesn't read, one read as JSON text, one whose type it doesn't
     /// write as it was (decimals, unsigned integers, INT96 and time-of-day values, a covering that
     /// isn't floating-point), a column compressed differently in different row groups, or a
-    /// geometry column of Parquet's own `GEOMETRY` type (GeoParquet 2.0).
+    /// geometry column of Parquet's `GEOGRAPHY` type. A GeoParquet 2.0 file (Parquet's own
+    /// `GEOMETRY` type) is written as 2.0, its geometry column's statistics set for each row group.
     pub(crate) fn form(&self) -> std::result::Result<Form, String> {
         if self.remote.is_some() || self.converted {
             return Err("it isn't a file on this computer".into());
@@ -86,11 +90,13 @@ impl ParquetSource {
             return Err(format!("the layer reads {} as JSON text, which a rewrite would write as text in their place", named.join(", ")));
         }
         let geometry = schema.column(self.geom_col);
-        if matches!(geometry.logical_type_ref(), Some(LogicalType::Geometry(_) | LogicalType::Geography(_)))
-            || self.geo_version().is_some_and(|v| !v.starts_with('0') && !v.starts_with('1'))
-        {
-            return Err("it is a GeoParquet 2.0 file, which RustGIS doesn't write yet; export a copy instead".into());
+        if matches!(geometry.logical_type_ref(), Some(LogicalType::Geography(_))) {
+            return Err("its geometry column is Parquet's GEOGRAPHY type, whose edges RustGIS doesn't write; export a copy instead".into());
         }
+        if let Some(v) = self.geo_version().filter(|v| !["0", "1", "2"].iter().any(|major| v.split('.').next() == Some(*major))) {
+            return Err(format!("it is GeoParquet {v}, which this version of RustGIS doesn't write; export a copy instead"));
+        }
+        let native = matches!(geometry.logical_type_ref(), Some(LogicalType::Geometry(_)));
         let mut leaves = Vec::with_capacity(schema.num_columns());
         for i in 0..schema.num_columns() {
             let c = schema.column(i);
@@ -140,6 +146,7 @@ impl ParquetSource {
             metadata: md.file_metadata().key_value_metadata().cloned().unwrap_or_default(),
             primary: geometry.path().string(),
             counterclockwise: self.orientation().as_deref() == Some("counterclockwise"),
+            native,
             bloom,
             sorted_by,
             group_bytes,
@@ -240,7 +247,8 @@ impl Form {
             }
             props = props.set_column_compression(path, *codec);
         }
-        let mut w = SerializedFileWriter::new(Vec::new(), self.schema.clone(), Arc::new(props.build())).map_err(err)?;
+        let props = Arc::new(props.build());
+        let mut w = SerializedFileWriter::new(Vec::new(), self.schema.clone(), props.clone()).map_err(err)?;
         let names: Vec<String> = (0..leaves.num_columns()).map(|i| leaves.column(i).path().string()).collect();
         let mut unfit = vec![0usize; self.leaves.len()];
         let mut types: Vec<&'static str> = Vec::new();
@@ -274,8 +282,6 @@ impl Form {
             let mut rg = w.next_row_group().map_err(err)?;
             for (k, &(leaf, max_def)) in self.leaves.iter().enumerate() {
                 crate::progress::check()?;
-                let mut col =
-                    rg.next_column().map_err(err)?.ok_or_else(|| DataError::Format("GeoParquet: the schema ended early".into()))?;
                 let missed = std::cell::Cell::new(0usize);
                 // A null in a column that takes none, counted once here.
                 if max_def == 0 {
@@ -293,6 +299,49 @@ impl Form {
                     }
                     missed.set(nulls);
                 }
+                // A GEOMETRY column (2.0) is encoded apart, so its statistics, the group's box and
+                // geometry types, can be set on it as it goes in; in batches too.
+                if self.native && leaf == Leaf::Geometry {
+                    // Cancel, looked at before each batch, ends the column's encoding.
+                    let mut cancelled = false;
+                    let encoded = super::encode_column(leaves.column(k), &props, &mut |c| {
+                        let (mut vals, mut defs) = (Vec::new(), Vec::new());
+                        for start in rows.clone().step_by(BATCH_ROWS) {
+                            if crate::progress::check().is_err() {
+                                cancelled = true;
+                                return Err(parquet::errors::ParquetError::General("cancelled".into()));
+                            }
+                            vals.clear();
+                            defs.clear();
+                            for g in (start..rows.end.min(start.saturating_add(BATCH_ROWS))).map(|r| ds.features.geometry(r)) {
+                                match g {
+                                    Some(g) => {
+                                        vals.push(ByteArray::from(crate::wkb::encode(g)));
+                                        defs.push(max_def);
+                                    }
+                                    None if max_def > 0 => defs.push(0),
+                                    // Counted above; the file isn't kept.
+                                    None => vals.push(ByteArray::default()),
+                                }
+                            }
+                            c.typed::<ByteArrayType>().write_batch(&vals, (max_def > 0).then_some(defs.as_slice()), None)?;
+                        }
+                        Ok(())
+                    });
+                    if cancelled {
+                        return Err(DataError::Cancelled);
+                    }
+                    let (bytes, mut closed) = encoded?;
+                    let stats = super::geo_statistics(rows.clone().filter_map(|r| ds.features.geometry(r)));
+                    closed.metadata = closed.metadata.into_builder().set_geo_statistics(Box::new(stats)).build().map_err(err)?;
+                    rg.append_column(&bytes, closed).map_err(err)?;
+                    if let Some(u) = unfit.get_mut(k) {
+                        *u += missed.get();
+                    }
+                    continue;
+                }
+                let mut col =
+                    rg.next_column().map_err(err)?.ok_or_else(|| DataError::Format("GeoParquet: the schema ended early".into()))?;
                 // The present values and their definition levels, a batch of rows at a time so
                 // what is staged doesn't grow with the file's row groups: a null is level 0, which
                 // a column that takes no null can't hold.

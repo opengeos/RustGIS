@@ -18,8 +18,9 @@ use std::path::Path;
 ///    ([`ParquetSource::form`]): a list, map or struct, a binary column, another geometry column, a
 ///    decimal, an unsigned integer, an INT96 or time-of-day value would be lost or changed, so the
 ///    file is refused, naming them. Carrying such columns through needs Arrow, which RustGIS
-///    doesn't build in. A GeoParquet 2.0 file (Parquet's own `GEOMETRY` type) is refused too, as
-///    RustGIS writes 1.x only.
+///    doesn't build in. A geometry column of Parquet's `GEOGRAPHY` type is refused too. A
+///    GeoParquet 2.0 file (Parquet's own `GEOMETRY` type) is written as 2.0: the type, with its
+///    coordinate system inline, and each row group's box and geometry types in its statistics.
 /// 3. The layer has the file's fields, with their types, in the file's coordinate system.
 /// 4. The layer, written, reads back as the layer: every value its column couldn't hold (a whole
 ///    number past an INT32, a decimal single precision rounds, a time between a column's
@@ -30,11 +31,12 @@ use std::path::Path;
 /// The file keeps its columns, their order and types, each column's codec (at that codec's
 /// default level: a file doesn't record the level it was written at), its largest row group's
 /// size, its writer version and its key-value metadata, the `geo` metadata's `bbox` and
-/// `geometry_types` and a pandas range index's length set for the rows written. Its rows are the
-/// layer's, in the layer's order. A bloom filter is built again for each column that had one, and
-/// page indexes for every column. The row groups' sort order isn't written again, as edits may
-/// have changed it, and is said (`dropped.sort-order`). Key-value metadata a column chunk keeps
-/// of its own is skipped by the `parquet` crate as it reads a file, so RustGIS neither sees nor
+/// `geometry_types` and a pandas range index's length set for the rows written. A bbox covering is
+/// kept only where the file had one. Its rows are the layer's, in the layer's order, never sorted
+/// in space as an export sorts them. A bloom filter is built again for each column that had one,
+/// and page indexes for every column. The row groups' sort order isn't written again, as edits may
+/// have changed it, and is said (`dropped.sort-order`). Key-value metadata a column chunk keeps of
+/// its own is skipped by the `parquet` crate as it reads a file, so RustGIS neither sees nor
 /// writes it.
 ///
 /// It holds the file's read (as large as the layer) until it is compared, then the file written
@@ -697,5 +699,118 @@ mod tests {
         ds.fields[0].name = "renamed".into();
         let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
         assert!(e.contains("the layer's fields aren't the file's"), "{e}");
+    }
+
+    /// A GeoParquet 2.0 file of six points in UTM zone 15N, in two row groups of three, as RustGIS
+    /// writes it: the GEOMETRY type with its coordinate system inline and no covering.
+    fn v2_fixture(dir: &Path) -> PathBuf {
+        use crate::source::parquet::{GeoParquetVersion, ParquetLayout, write_features_laid};
+        use crate::{Coord, Feature, Field, FieldType, Geometry, GeometryType};
+        let rows: Vec<Feature> = (0..6)
+            .map(|i| {
+                let at = Geometry::Point(Coord::new(500_000.0 + 10.0 * i as f64, 4_000_000.0 + 10.0 * i as f64));
+                Feature::new(i + 1, Some(at), vec![Value::Text(format!("site {i}")), Value::Int(i as i64)])
+            })
+            .collect();
+        let fields = [Field::new("name", FieldType::Text), Field::new("n", FieldType::Integer)];
+        let layout = ParquetLayout { version: GeoParquetVersion::V2_0, covering: None, spatial_order: Some(false) };
+        let utm = crate::raster::Crs::from_epsg(26915).unwrap();
+        let (bytes, _, _) = write_features_laid(layout, GeometryType::Point, &fields, utm, Vec::new(), &mut |add| {
+            add(&rows[..3])?;
+            add(&rows[3..])
+        })
+        .unwrap();
+        let path = dir.join("sites.parquet");
+        std::fs::write(&path, bytes).unwrap();
+        path
+    }
+
+    /// Each row's geometry as the file holds it, in file order.
+    fn wkb(path: &Path) -> Vec<Vec<u8>> {
+        use parquet::column::reader::get_typed_column_reader;
+        use parquet::data_type::ByteArrayType;
+        let reader = parquet::file::reader::SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+        let schema = reader.metadata().file_metadata().schema_descr_ptr();
+        let column = (0..schema.num_columns()).find(|&i| schema.column(i).name() == "geometry").unwrap();
+        let mut all = Vec::new();
+        for g in 0..reader.num_row_groups() {
+            let group = reader.get_row_group(g).unwrap();
+            let mut c = get_typed_column_reader::<ByteArrayType>(group.get_column_reader(column).unwrap());
+            let (mut values, mut defs) = (Vec::new(), Vec::new());
+            c.read_records(usize::MAX, Some(&mut defs), None, &mut values).unwrap();
+            all.extend(values.iter().map(|v| v.data().to_vec()));
+        }
+        all
+    }
+
+    /// A 2.0 file is published as 2.0: the GEOMETRY type with the same coordinate system, each row
+    /// group's statistics, no covering added and the rows in their order, unchanged rows byte for
+    /// byte; and RustGIS reads it back by area, taking only what lies in the box.
+    #[test]
+    fn a_geoparquet_2_file_stays_2_0() {
+        use crate::source::Request;
+        let dir = tempfile::tempdir().unwrap();
+        let path = v2_fixture(dir.path());
+        let was = metadata(&path);
+        let wkb_was = wkb(&path);
+        let (mut ds, sync) = read(&path);
+        let original = ds.clone();
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(1, n, Value::Int(70));
+        let moved = crate::Geometry::Point(crate::Coord::new(600_000.0, 4_100_000.0));
+        ds.features.edit_rows(|rows| rows[4].geometry = Some(moved.clone()));
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+
+        let md = metadata(&path);
+        let schema = md.file_metadata().schema_descr();
+        let column = |md: &parquet::file::metadata::ParquetMetaData| {
+            let s = md.file_metadata().schema_descr();
+            (0..s.num_columns()).find(|&i| s.column(i).name() == "geometry").unwrap()
+        };
+        let geometry = column(&md);
+        let logical = schema.column(geometry).logical_type_ref().cloned();
+        assert!(matches!(&logical, Some(parquet::basic::LogicalType::Geometry(t)) if t.crs.is_some()), "{logical:?}");
+        assert_eq!(logical.as_ref(), was.file_metadata().schema_descr().column(column(&was)).logical_type_ref());
+        assert!(!(0..schema.num_columns()).any(|i| schema.column(i).path().string().starts_with("bbox")));
+        let kv = md.file_metadata().key_value_metadata().unwrap();
+        let geo: serde_json::Value = serde_json::from_str(kv.iter().find(|e| e.key == "geo").unwrap().value.as_deref().unwrap()).unwrap();
+        assert_eq!(geo["version"], "2.0.0");
+        assert!(geo["columns"]["geometry"].get("covering").is_none(), "{geo}");
+        assert_eq!(md.num_row_groups(), 2);
+        let boxes: Vec<_> = (0..2)
+            .map(|g| {
+                let stats = md.row_group(g).column(geometry).geo_statistics().unwrap();
+                let b = stats.bounding_box().unwrap();
+                ([b.get_xmin(), b.get_ymin(), b.get_xmax(), b.get_ymax()], stats.geospatial_types().cloned())
+            })
+            .collect();
+        assert_eq!(boxes[0], ([500_000.0, 4_000_000.0, 500_020.0, 4_000_020.0], Some(vec![1])));
+        assert_eq!(boxes[1], ([500_030.0, 4_000_030.0, 600_000.0, 4_100_000.0], Some(vec![1])));
+
+        // The rows in their order, those not edited as they were, to the byte.
+        let wkb_now = wkb(&path);
+        assert_eq!(wkb_now.len(), wkb_was.len());
+        for (row, (now, was)) in wkb_now.iter().zip(&wkb_was).enumerate() {
+            assert_eq!(now == was, row != 4, "row {row}");
+        }
+        let (back, _) = read(&path);
+        assert_eq!(back.fields, original.fields);
+        for row in 0..6 {
+            let (a, b) = (back.features.row(row).unwrap(), ds.features.row(row).unwrap());
+            assert_eq!(a.geometry(), b.geometry(), "row {row}");
+            for f in 0..ds.fields.len() {
+                assert_eq!(a.value(f), b.value(f), "row {row}, field {f}");
+            }
+        }
+
+        // Read by area in the file's own system: only the moved point.
+        let src = ParquetSource::open_path(&path, "sites").unwrap();
+        let utm = crate::raster::Crs::from_epsg(26915).unwrap();
+        let near = crate::Extent::new(599_990.0, 4_099_990.0, 600_010.0, 4_100_010.0);
+        let world = crate::Extent::new(-180.0, -90.0, 180.0, 90.0);
+        let batch = src.read(&Request { extent: Some(world), limit: 100, own: Some((utm, near)) }).unwrap();
+        let found: Vec<_> = batch.features.iter().map(|f| f.geometry.clone()).collect();
+        assert_eq!(found, [Some(moved)]);
     }
 }
