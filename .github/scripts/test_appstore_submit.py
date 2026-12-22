@@ -685,6 +685,19 @@ class SubmitFlowTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "isn't under"):
             appstore_submit._api_list("/apps/1/appStoreVersions", lambda: "JWT", request)
 
+    def test_whats_new_without_a_localization_is_said(self):
+        def request(method, url, headers, body):
+            if "appStoreVersionLocalizations" in url:
+                return {"data": []}
+            raise AssertionError(f"unexpected call: {method} {url}")
+
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertEqual(
+                appstore_submit.update_whats_new("V1", "Notes", lambda: "JWT", request), []
+            )
+        self.assertIn("no localization", err.getvalue())
+
     def test_cut_whats_new_is_said(self):
         def request(method, url, headers, body):
             if "appStoreVersionLocalizations" in url:

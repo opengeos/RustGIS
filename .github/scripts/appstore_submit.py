@@ -557,6 +557,10 @@ def update_whats_new(
         request,
     ).get("data", [])
     if not locs:
+        print(
+            "appstore_submit: the version has no localization, so What's New wasn't set",
+            file=sys.stderr,
+        )
         return []
 
     # App Store Connect rejects an update submission if any localization has a
