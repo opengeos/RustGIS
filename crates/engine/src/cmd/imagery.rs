@@ -322,6 +322,13 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, points: bool) -> Resul
 fn georeference(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
     let r = raster(s, p)?;
+    // Its pixels are an earlier fit's, and the points are in the file's: only keepSource fits it again, from the file.
+    let fitted = s.map().layer_by_name(&layer).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.georef.is_some());
+    if fitted && p.get("keepSource") != Some(&Value::Bool(true)) {
+        return Err(format!(
+            "{layer} is fitted to its control points: Apply Control Points (keepSource with a transform) fits it again from its file"
+        ));
+    }
     if p.get("transform").is_some_and(|v| !v.is_null()) {
         // A transform fits control points: an extent given beside it would be passed over.
         if p.get("extent").is_some_and(|e| !e.is_null()) {
@@ -402,7 +409,7 @@ fn placement_plan(s: &Session, p: &Value, r: &Raster) -> Result<(Placement, Opti
     if extent.is_some() && p.get("points").is_some_and(|v| !v.is_null()) {
         return Err("give either an extent or control points, not both".into());
     }
-    if p.get("keepSource") == Some(&Value::Bool(true)) {
+    if p.get("keepSource").is_some_and(|v| !v.is_null() && v != &Value::Bool(false)) {
         return Err(
             "keepSource goes with a transform, which fits the control points to the scan; without one the layer itself is placed".into()
         );
@@ -840,7 +847,8 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
     // A file written is the layer's source; without one the pixels are kept in the project.
     let rl = match (out, &path) {
         (WarpOut::Raster(out), None) if keep => kept_source(s, layer, Arc::new(*out), p)?,
-        (WarpOut::Layer(rl), None) if keep => kept_source(s, layer, rl.data.ok_or("the warp has no pixels")?, p)?,
+        // The plan makes no layer for a kept scan.
+        (WarpOut::Layer(_), None) if keep => return Err("the warp was made for a layer; ask again".into()),
         (WarpOut::Raster(out), Some(path)) => {
             let wrote = super::raster::write_and_report(s, &out, 0, path)?;
             info["path"] = json!(path);

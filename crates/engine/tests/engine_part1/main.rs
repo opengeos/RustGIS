@@ -12481,6 +12481,14 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
         .run("raster.georeference", &json!({"layer": "plate", "points": [[0, 0, 10, 50], [40, 20, 11, 49]], "keepSource": true}))
         .unwrap_err();
     assert!(e.contains("keepSource goes with a transform"), "{e}");
+    // A fitted scan is not warped again as it is: its pixels are an earlier fit's and the points are in the file's.
+    for p in [
+        json!({"layer": "plate", "transform": "affine", "pointsCrs": 32613, "points": points(7.5, 0.0)}),
+        json!({"layer": "plate", "points": [[0, 0, 10, 50], [40, 20, 11, 49]]}),
+    ] {
+        let e = s.run("raster.georeference", &p).unwrap_err();
+        assert!(e.contains("fitted to its control points"), "{e}");
+    }
     let layers = s.map().layers.len();
     let id = s.map().layer_by_name("plate").unwrap().instance_id();
     let first = raster(&s).data.clone().unwrap().transform;
