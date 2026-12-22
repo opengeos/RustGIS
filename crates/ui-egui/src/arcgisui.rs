@@ -229,6 +229,7 @@ mod tests {
         assert_eq!(s.client_id, "mine");
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_cancelled_or_timed_out_sign_in_is_said_in_every_language() {
         use crate::i18n::{self, Lang};
