@@ -645,7 +645,7 @@ pub struct MapView {
     /// Set by an upload of the tilted map's kept mesh that found the card out of memory (its own
     /// error scope catches it, not the device's handler). Held here and given to each placer, so
     /// it outlives the placer and the drape (another project, a system short of memory); taken by
-    /// [`leave_gpu_if_out_of_memory`], and cleared when the GPU is turned on.
+    /// [`leave_gpu_if_out_of_memory`], and replaced when the GPU is turned on.
     pub(crate) placing_ran_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a graphics card error other than running out of memory was said this session.
     gpu_error_said: bool,
@@ -895,6 +895,15 @@ impl MapView {
     pub(crate) fn hand_tilt_placer(&mut self) {
         let on = self.places_tilt_on_gpu();
         self.tilt_drape.set_gpu(self.render_state.as_ref().filter(|_| on).map(|rs| (rs, &self.placing_ran_out)));
+    }
+
+    /// Replaces the upload out-of-memory flag and lets go of any retained placer when GPU
+    /// rendering is turned on: a late report from an earlier worker writes to the replaced flag
+    /// and cannot undo the enable, and a mesh marked failed on the old placer is tried again.
+    pub(crate) fn reset_tilt_placement(&mut self) {
+        self.placing_ran_out = std::sync::Arc::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tilt_drape.set_gpu(None);
     }
 
     /// Forces a re-render on the next frame; also drops the GPU frame (the backend toggle
@@ -1156,10 +1165,16 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
     // the card: only the placement leaves it, as below.
     let placing_ran_out = app.map.placing_ran_out.swap(false, Ordering::SeqCst);
     if placing_ran_out && !ran_out && !app.map.gpu_turned_off {
-        // The phone has no GPU switch: there it lasts until the app starts again.
+        // The phone has no GPU switch: there it lasts until the app starts again. On desktop,
+        // when the map itself stays on the GPU, the switch already reads on, so turning it off
+        // and on again is what tries 3D placement on the card again.
         let text = if app.chrome.is_some() {
             tl!(
                 "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until the app is restarted."
+            )
+        } else if app.map.gpu_enabled {
+            tl!(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned off and on again."
             )
         } else {
             tl!(
@@ -8180,29 +8195,38 @@ mod tests {
         mesh.add_triangle(0, 1, 2);
         let (mesh, ground, up) = (Arc::new(mesh), Arc::new(vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]]), Arc::new(vec![0.0; 3]));
         let (ctx, rect, cam) = (egui::Context::default(), Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)), Camera::world());
-        let ran_out = |phone: bool| {
+        let ran_out = |phone: bool, gpu_enabled: bool| {
             let mut app = RustGisApp::with_sample();
             if phone {
                 app.chrome = Some(|_, _| {});
             }
+            app.map.gpu_enabled = gpu_enabled;
             app.map.render_state = Some(rs.clone());
             app.map.hand_tilt_placer();
-            let placer = app.map.tilt_drape.placer().expect("placed on the GPU with the map on the CPU");
+            let placer = app.map.tilt_drape.placer().expect("placed on the GPU");
             placer.fail_uploads(true);
             assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 1, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_none());
             leave_gpu_if_out_of_memory(&mut app);
-            assert!(!app.map.places_tilt_on_gpu() && !app.map.gpu_enabled, "placed on the CPU, the map as it was");
+            assert!(!app.map.places_tilt_on_gpu() && app.map.gpu_enabled == gpu_enabled, "placed on the CPU, the map as it was");
             app
         };
         // The phone has no GPU switch: until the app starts again.
-        let phone = ran_out(true);
+        let phone = ran_out(true, false);
         assert_eq!(
             phone.session.notices.last().map(|n| n.text.as_str()),
             Some(
                 "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until the app is restarted."
             )
         );
-        let mut app = ran_out(false);
+        // Desktop with GPU map rendering on: the switch already reads on, so off and on again.
+        let gpu_on = ran_out(false, true);
+        assert_eq!(
+            gpu_on.session.notices.last().map(|n| n.text.as_str()),
+            Some(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned off and on again."
+            )
+        );
+        let mut app = ran_out(false, false);
         assert_eq!(
             app.session.notices.last().map(|n| n.text.as_str()),
             Some(
@@ -8217,11 +8241,19 @@ mod tests {
         app.map.hand_tilt_placer();
         let placer = app.map.tilt_drape.placer().expect("placed on the GPU again");
         assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 2, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_some());
-        // Running out reported before the GPU was turned on doesn't undo it.
-        app.map.placing_ran_out.store(true, Ordering::SeqCst);
+        // A mesh that failed on the current placer, or a late OOM report from an upload started
+        // before GPU rendering is turned on, cannot undo the enable or keep that mesh on the CPU.
+        let old_flag = Arc::clone(&app.map.placing_ran_out);
+        placer.fail_uploads(true);
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 20, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_none());
         app.run("ui.map.gpu", serde_json::json!({"on": true, "remember": false})).unwrap();
+        assert!(app.map.tilt_drape.placer().is_none(), "retained placer dropped on enable");
+        old_flag.store(true, Ordering::SeqCst);
         leave_gpu_if_out_of_memory(&mut app);
-        assert!(app.map.places_tilt_on_gpu(), "turned on after it ran out");
+        assert!(app.map.places_tilt_on_gpu(), "late OOM from earlier enable ignored");
+        app.map.hand_tilt_placer();
+        let placer = app.map.tilt_drape.placer().expect("fresh placer on enable");
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 20, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_some());
         // The placer gone while its upload runs (another project opened, or a system short of
         // memory), and the upload then running out: still said, and nothing placed on the GPU.
         for gone in ["another project", "short of memory"] {
