@@ -21,6 +21,8 @@ mod drop_shadow;
 mod empty_group_order;
 #[path = "tests/parquet_columns.rs"]
 mod parquet_columns;
+#[path = "tests/parquet_crs.rs"]
+mod parquet_crs;
 #[path = "tests/parquet_geometry_columns.rs"]
 mod parquet_geometry_columns;
 #[path = "tests/shared_raster_files.rs"]
@@ -2306,7 +2308,6 @@ fn a_style_exported_as_qgis_reads_back() {
     let mut s = world();
     let id = s.map().layer_by_name("Cities").unwrap().id;
     let symbol = |s: &Session| s.map().layer(id).unwrap().symbol(0);
-    // (The sample's cities are sized by population, which the style writes as one size, and says.)
     let one = rustgis_map::Symbol { size: 9.5, ..rustgis_map::Symbol::default_for(rustgis_data::GeometryType::Point, 3) };
     let l = s.map_mut().layer_mut(id).unwrap();
     l.renderer = rustgis_map::Renderer::Single(one);
@@ -2334,6 +2335,32 @@ fn a_style_exported_as_qgis_reads_back() {
     let after = symbol(&s);
     assert_eq!((after.fill, after.stroke, after.marker), (before.fill, before.stroke, before.marker));
     assert!((after.size - before.size).abs() < 1e-4 && (after.stroke_width - before.stroke_width).abs() < 1e-4, "{after:?} {before:?}");
+    // Sized by a field's values, on a layer that has the field and on one that hasn't: said there.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "proportional", "field": "pop_max"})).unwrap();
+    let sized = s.map().layer(id).unwrap().renderer.clone();
+    s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "single"})).unwrap();
+    s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    assert_eq!(s.map().layer(id).unwrap().renderer, sized);
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, written.replace("value=\"pop_max\"", "value=\"gone\"")).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    let said = |r: &serde_json::Value| {
+        r["notes"].as_array().unwrap().iter().any(|n| {
+            n["loss"] == "approximated.qgis-import" && n["text"].as_str().unwrap().starts_with("its sizes by the values of the field gone")
+        })
+    };
+    assert!(said(&r), "{r}");
+    assert!(matches!(s.map().layer(id).unwrap().renderer, rustgis_map::Renderer::Single(_)));
+    // Beside classes too.
+    s.run("layer.symbology", &json!({"layer": "Cities", "type": "unique", "field": "name"})).unwrap();
+    s.run("layer.sizeBy", &json!({"layer": "Cities", "field": "pop_max"})).unwrap();
+    s.run("style.exportQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    let written = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, written.replace("value=\"pop_max\"", "value=\"gone\"")).unwrap();
+    let r = s.run("style.importQgis", &json!({"layer": "Cities", "path": path})).unwrap();
+    assert!(said(&r), "{r}");
+    assert!(s.map().layer(id).unwrap().size_by.is_none());
 }
 
 /// A QGIS style's raster image markers draw their PNG or JPEG file, read from the style's folder;
@@ -18251,12 +18278,12 @@ fn scopeguard_remove(path: &std::path::Path) -> impl Drop + use<'_> {
     Remove(path.to_path_buf())
 }
 
-/// Exploratory Analysis, Data Engineering and Domains answer from the features read for the view
-/// of a layer read in place, and say how many of the layer's they looked at (#4940). A layer read
-/// in full or loaded whole says nothing.
+/// Exploratory Analysis, Data Engineering, Domains and Find Similar answer from the features read
+/// for the view of a layer read in place, and say how many of the layer's they looked at (#4940). A
+/// layer read in full or loaded whole says nothing.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn explore_profile_and_domain_on_a_streamed_layer_say_how_much_they_looked_at() {
+fn explore_profile_domain_and_similar_on_a_streamed_layer_say_how_much_they_looked_at() {
     let path = grid_fgb("exploreprofile", 50);
     let _file = scopeguard_remove(&path);
     let mut s = Session::new(Project::default());
@@ -18270,6 +18297,7 @@ fn explore_profile_and_domain_on_a_streamed_layer_say_how_much_they_looked_at() 
         ("data.explore", json!({"layer": layer}), "analyzed"),
         ("data.profile", json!({"layer": layer}), "analyzed"),
         ("data.domain", json!({"layer": layer, "field": "x", "min": -200, "max": 200}), "checked"),
+        ("data.similar", json!({"layer": layer, "row": 0, "fields": ["x"], "select": false}), "analyzed"),
     ];
     for (command, params, verb) in &commands {
         let mark = s.notice_mark();
@@ -48453,6 +48481,37 @@ fn similar_zoom_keeps_results_until_the_active_filter_set_changes() {
     }
 }
 
+/// Find Similar prepared ahead for a partly read streamed layer says how much of the layer it
+/// ranked once, when the read lands.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn prepared_similar_on_a_streamed_layer_says_how_much_it_looked_at_once() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+    let path = grid_fgb("streamedsimilar", 50);
+    let _file = scopeguard_remove(&path);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 60.0, 40.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    let read_count = s.map().layer(layer).unwrap().dataset.features.len();
+    assert!(read_count > 0 && read_count < 2500, "part of the layer is read: {read_count}");
+    let p = json!({"layer": layer, "row": 0, "fields": ["x"], "select": false});
+    let mark = s.notice_mark();
+    let read = read_ahead(&mut s, "data.similar", &p).unwrap().run(&Control::stoppable()).unwrap();
+    assert!(s.notices_since(mark).is_empty(), "prepared work says nothing until it lands");
+    read_land(&mut s, read).unwrap();
+    let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+    assert_eq!(notices.len(), 1, "landing: {notices:?}");
+    assert!(
+        notices[0].contains("streamedsimilar")
+            && notices[0].contains(&format!("only {read_count} of its 2500 features read for the view were analyzed"))
+            && notices[0].contains("layer.loadAll"),
+        "{notices:?}"
+    );
+}
+
 #[test]
 fn prepared_similar_preserves_newer_selection_on_any_layer() {
     use crate::cmd::reads::{read_ahead, read_land};
@@ -50829,10 +50888,15 @@ fn database_login_codes_reach_saved_connection_commands() {
     use rustgis_data::{DataError, error::ErrorCode, source::postgis};
     let server = HeldPostgres::starting(0, true);
     let address = server.dsn();
+    // `connect` takes the address without its `postgres:`. With it, the host isn't read and `localhost`
+    // serves instead: where that is also `::1`, its refused connection hides the server's answer.
+    let rustgis_data::source::duckdb::Database::Postgres(key) = rustgis_data::source::duckdb::Database::parse(&address) else {
+        panic!("the fixture must name PostgreSQL");
+    };
     // The mock's first connection drops without replying: transport isn't a login refusal.
-    let transport = postgis::connect(&address, false).err().unwrap();
+    let transport = postgis::connect(&key, false).err().unwrap();
     assert_eq!(transport.code(), None);
-    let missing = postgis::connect(&address, false).err().unwrap();
+    let missing = postgis::connect(&key, false).err().unwrap();
     assert!(missing.to_string().contains("password missing"), "{missing}");
     assert_eq!(missing.code(), Some(ErrorCode::SourceAccessDenied));
     assert!(!missing.to_string().starts_with("[error."));
@@ -50841,9 +50905,6 @@ fn database_login_codes_reach_saved_connection_commands() {
     assert_eq!(ErrorCode::from_message(&plain.with_context("source")), None);
 
     // Command paths use only the fixture credential, including Browse's fallback.
-    let rustgis_data::source::duckdb::Database::Postgres(key) = rustgis_data::source::duckdb::Database::parse(&address) else {
-        panic!("the fixture must name PostgreSQL");
-    };
     rustgis_data::source::duckdb::remember_password(&key, "mock-password");
     let mut session = Session::new(Project::default());
     session.run("connection.new", &json!({"kind":"postgres", "name":"Access test", "address":address})).unwrap();
@@ -54213,4 +54274,59 @@ fn every_unreadable_layer_notice_uses_warning_severity() {
             assert_eq!(record.severity, Severity::Warning, "{record:?}");
         }
     }
+}
+
+/// Getting Started's "Select and export a list": Asian countries selected, the cities that
+/// intersect only those selected, a layer made from them, and that layer written as CSV.
+#[test]
+fn the_getting_started_select_and_export_walkthrough_gives_the_cities_in_the_selected_countries() {
+    let mut s = world();
+    // The folder goes even when an assertion fails.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Folder(std::env::temp_dir().join(format!("rustgis-walkthrough-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let rows = |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().dataset.features.len();
+    let selected = |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().selection.len();
+    s.run("select.byAttributes", &json!({"layer": "Countries", "where": "continent = 'Asia'"})).unwrap();
+    let countries = selected(&s, "Countries");
+    assert!(countries > 0 && countries < rows(&s, "Countries"), "{countries} countries");
+    // Each selected country is in Asia.
+    let world = s.map().layer_by_name("Countries").unwrap();
+    let ci = world.dataset.field_index("continent").unwrap();
+    assert!(world.selection.iter().all(|&row| world.dataset.value(row, ci).to_string() == "Asia"), "a selected country is not in Asia");
+    s.run(
+        "gp.run",
+        &json!({"tool": "selectByLocation", "params": {"input": "Cities", "select": "Countries", "relationship": "Intersects", "mode": "new"}}),
+    )
+    .unwrap();
+    let cities = selected(&s, "Cities");
+    assert!(cities > 0 && cities < rows(&s, "Cities"), "{cities} cities selected, not every one");
+    // The cities selected, by name, to compare with the layer made from them.
+    let all = s.map().layer_by_name("Cities").unwrap();
+    let ai = all.dataset.field_index("name").unwrap();
+    let mut chosen: Vec<String> = all.selection.iter().map(|&row| all.dataset.value(row, ai).to_string()).collect();
+    chosen.sort();
+    let before: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    s.run("select.layerFromSelection", &json!({"layer": "Cities"})).unwrap();
+    let new: Vec<String> = s.map().layers.iter().filter(|l| !before.contains(&l.id)).map(|l| l.name.clone()).collect();
+    assert_eq!(new.len(), 1, "a layer was made: {new:?}");
+    let made = new[0].clone();
+    assert_eq!(rows(&s, &made), cities, "the new layer holds the selected cities");
+    // They are the cities in Asia: Tokyo is among them and Paris is not.
+    let layer = s.map().layer_by_name(&made).unwrap();
+    let ni = layer.dataset.field_index("name").unwrap();
+    let mut names: Vec<String> = (0..layer.dataset.features.len()).map(|i| layer.dataset.value(i, ni).to_string()).collect();
+    names.sort();
+    assert_eq!(names, chosen, "the new layer holds the cities that were selected, no others");
+    assert!(names.iter().any(|n| n == "Tokyo"), "Tokyo is in Asia: {names:?}");
+    assert!(!names.iter().any(|n| n == "Paris"), "Paris isn't in Asia");
+    let path = dir.0.join("cities.csv");
+    s.run("share.exportLayer", &json!({"layer": made, "path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), cities + 1, "a header and a row for each city");
 }
