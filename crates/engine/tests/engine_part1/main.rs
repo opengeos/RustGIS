@@ -12548,13 +12548,19 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
         .unwrap();
     let e = u.run("layer.repairSource", &json!({"layer": "plate", "path": wider.display().to_string()}));
     assert!(e.as_ref().is_err_and(|e| e.contains("its fit was made on")), "{e:?}");
-    // A fit without its size, or with one that isn't two whole numbers, is refused too, not warped unchecked.
+    // A fit without its size, or with one that isn't two whole numbers, is refused too, not warped unchecked: the
+    // file is there now, so only the size can be what refuses it.
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
     for size in [json!(null), json!([40]), json!([40, 20, 1]), json!(["40", 20])] {
         let mut text: Value = serde_json::from_str(&text).unwrap();
         text.pointer_mut("/maps/0/layers/0/raster/georef").expect("the fit is saved")["sourceSize"] = size.clone();
         let mut v = new_session(Project::default());
         let _ = v.run("project.openText", &json!({"text": text.to_string()}));
-        assert!(raster(&v).data.is_none() && raster(&v).georef.is_some(), "{size}");
+        let l = raster(&v);
+        assert!(l.data.is_none() && l.georef.is_some(), "{size}");
+        assert!(l.error.as_deref().is_some_and(|e| e.contains("its fit was made on")), "{size}: {:?}", l.error);
     }
     std::fs::remove_dir_all(&dir).ok();
 }

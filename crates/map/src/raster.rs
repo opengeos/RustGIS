@@ -1818,7 +1818,7 @@ impl RasterLayer {
     pub fn is_keepable_scan(&self) -> bool {
         // One read at reduced size is not the file's pixels: kept for a fit only when read whole.
         self.placement.is_some()
-            && self.data.as_ref().is_none_or(|d| d.overview.is_none())
+            && self.data.as_ref().is_none_or(|d| d.overview.is_none() && !d.in_physical_units)
             && (self.embedded.is_some() || self.path.as_deref().is_some_and(crate::paths::is_local))
     }
 
@@ -2575,11 +2575,18 @@ struct ScanPlacement {
     exif: Option<rustgis_data::raster::ScanExif>,
     /// The fit the scan is warped by once placed ([`RasterLayer::georef`]).
     georef: Option<Arc<serde_json::Value>>,
+    /// Its values are read in physical units (their file's scale and offset applied after the read).
+    scaled: bool,
 }
 
 impl RasterLayer {
     fn scan_placement(&self) -> Option<ScanPlacement> {
-        self.placement.map(|bbox| ScanPlacement { bbox, exif: self.scan_exif, georef: self.georef.clone().map(Arc::new) })
+        self.placement.map(|bbox| ScanPlacement {
+            bbox,
+            exif: self.scan_exif,
+            georef: self.georef.clone().map(Arc::new),
+            scaled: self.scaled,
+        })
     }
 }
 
@@ -3104,9 +3111,14 @@ pub fn physical_units(raster: &mut Raster, scaled: bool) -> rustgis_data::raster
 /// Reapplies a scan's placement to pixels read again, without copying their bands.
 fn placed(raster: Raster, placement: Option<ScanPlacement>) -> rustgis_data::Result<Raster> {
     match placement {
-        Some(ScanPlacement { bbox, exif, georef }) => {
+        Some(ScanPlacement { bbox, exif, georef, scaled }) => {
             let laid = raster.into_saved_scan(bbox, exif)?;
             match georef {
+                // Its file's scale and offset come after the read, so the fit would be made on stored values: not
+                // what the Apply (which refuses such a file) warped.
+                Some(_) if scaled && laid.pending_scales().iter().any(Option::is_some) => Err(rustgis_data::DataError::of_conversion(
+                    "this file gives a scale and offset: a scan fitted to control points is not read in physical units".to_string(),
+                )),
                 Some(fit) => apply_georef(laid, &fit).map_err(rustgis_data::DataError::of_conversion),
                 None => Ok(laid),
             }
