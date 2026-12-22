@@ -262,8 +262,9 @@ impl Form {
     ///
     /// The file is written in memory, and refused once it holds more than `most` bytes: before
     /// each column chunk, when the file's own chunk of that column, uncompressed, would take it
-    /// past, and after each chunk. So the most it can go past is one column chunk of one row
-    /// group, which the read already held as rows.
+    /// past, after each chunk, and once the file is closed (its footer, page indexes and bloom
+    /// filters). So the most it can go past is one column chunk of one row group, which the read
+    /// already held as rows, or what closing it writes.
     pub(crate) fn write(&self, ds: &Dataset, most: u64) -> Result<Written> {
         use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type, Int64Type};
         use parquet::file::writer::SerializedFileWriter;
@@ -561,6 +562,8 @@ impl Form {
             });
         }
         let bytes = w.into_inner().map_err(err)?.buf;
+        // What closing the file writes counts too: its footer, page indexes and bloom filters.
+        after()?;
         let unfit = names.into_iter().zip(unfit).filter(|(_, n)| *n > 0).collect();
         Ok(Written { bytes, unfit, wound })
     }
