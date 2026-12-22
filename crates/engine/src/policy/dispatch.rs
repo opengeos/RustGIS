@@ -643,6 +643,10 @@ impl Session {
                     }
                 ));
             }
+            // Not a call the command refuses whatever the user answers.
+            if matches!(scope.kind, Kind::Assistant(_)) {
+                plan.root.exclusions_asked()?;
+            }
             // The user approves the words saved as theirs, so they must see all of them.
             if matches!(scope.kind, Kind::Assistant(_)) && plan.root.masks_reason() {
                 return Err(

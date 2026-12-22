@@ -340,6 +340,17 @@ fn every_exclusion_a_script_or_task_makes_is_on_the_card() {
     assert!(
         a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("give the reason without it")))
     );
+    // One the command refuses is refused before the card, with the command's words.
+    for (fingerprints, said) in [(Value::Null, "fingerprints is required"), (json!(["zz"]), "32 hexadecimal digits")] {
+        let mut params = exclude("Countries", "surveyed");
+        params["scope"] = json!("feature");
+        params["fingerprints"] = fingerprints;
+        let args = json!({"command": "attention.exclude", "params": params});
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("tidy up", &s);
+        assert!(matches!(a.receive(a.generation(), ok(call("bad", "run_command", args)), &mut s), Step::Send(_)), "{said}");
+        assert!(a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains(said))), "{said}");
+    }
     assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()));
 }
 

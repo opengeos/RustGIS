@@ -83,14 +83,10 @@ fn vector_layer(s: &Session, p: &Value) -> Result<u32, String> {
     Ok(id)
 }
 
-/// `attention.exclude`: excludes features of a layer by their fingerprints, or the whole layer,
-/// from a kind, with a reason. One Undo step. Fingerprints the latest check didn't flag are kept
-/// too (an earlier check, or one to come, may), and the result says how many matched.
-/// Runs on the window's thread: it mutates the live layer's exclusion table in place as one atomic
-/// Undo step (no background command registry handles layer-metadata edits) and reads no feature
-/// geometries, attributes, or files. Its work is bounded by [`MAX_FINGERPRINTS`] (parsing, sorting,
-/// and merging the fingerprints given, plus a lookup per flagged feature).
-pub(crate) fn exclude(s: &mut Session, p: &Value) -> CmdResult {
+/// What an `attention.exclude` asks for: its kind, scope, reason and the shapes it names, each once.
+/// The Assistant's approval card reads them here too, so it never asks about one the command
+/// refuses.
+pub(crate) fn asked(p: &Value) -> Result<(Kind, Scope, String, Option<Vec<Fingerprint>>), String> {
     let kind = kind(p)?;
     let scope = scope(p)?;
     let reason = match p.get("reason") {
@@ -101,6 +97,26 @@ pub(crate) fn exclude(s: &mut Session, p: &Value) -> CmdResult {
         Some(_) => return Err(ErrorCode::InvalidParameter.message("reason must be text")),
     };
     let fingerprints = fingerprints(p)?;
+    match (scope, &fingerprints) {
+        (Scope::Feature, None) => {
+            Err(ErrorCode::MissingParameter.message("fingerprints is required for scope \"feature\": the features' fingerprints"))
+        }
+        (Scope::Layer, Some(_)) => {
+            Err(ErrorCode::InvalidParameter.message("fingerprints is for scope \"feature\": scope \"layer\" excludes every feature"))
+        }
+        _ => Ok((kind, scope, reason, fingerprints)),
+    }
+}
+
+/// `attention.exclude`: excludes features of a layer by their fingerprints, or the whole layer,
+/// from a kind, with a reason. One Undo step. Fingerprints the latest check didn't flag are kept
+/// too (an earlier check, or one to come, may), and the result says how many matched.
+/// Runs on the window's thread: it mutates the live layer's exclusion table in place as one atomic
+/// Undo step (no background command registry handles layer-metadata edits) and reads no feature
+/// geometries, attributes, or files. Its work is bounded by [`MAX_FINGERPRINTS`] (parsing, sorting,
+/// and merging the fingerprints given, plus a lookup per flagged feature).
+pub(crate) fn exclude(s: &mut Session, p: &Value) -> CmdResult {
+    let (kind, scope, reason, fingerprints) = asked(p)?;
     let id = vector_layer(s, p)?;
     let (matched, checked) = {
         let layer = s.map().layer(id).ok_or("no such layer")?;
@@ -114,15 +130,8 @@ pub(crate) fn exclude(s: &mut Session, p: &Value) -> CmdResult {
     let layer = s.map_mut().layer_mut(id).ok_or("no such layer")?;
     let changed = match (scope, &fingerprints) {
         (Scope::Feature, Some(f)) => layer.exclusions.exclude_features(kind, f, &reason),
-        (Scope::Feature, None) => {
-            return Err(ErrorCode::MissingParameter.message("fingerprints is required for scope \"feature\": the features' fingerprints"));
-        }
-        (Scope::Layer, None) => layer.exclusions.exclude_layer(kind, &reason),
-        (Scope::Layer, Some(_)) => {
-            return Err(
-                ErrorCode::InvalidParameter.message("fingerprints is for scope \"feature\": scope \"layer\" excludes every feature")
-            );
-        }
+        // [`asked`] refuses either scope with the other's parameters.
+        _ => layer.exclusions.exclude_layer(kind, &reason),
     }
     .map_err(|e| ErrorCode::InvalidParameter.message(e))?;
     if changed.added == 0 && changed.reworded == 0 {

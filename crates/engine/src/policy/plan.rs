@@ -1863,6 +1863,13 @@ fn laid_out(text: &str) -> String {
 }
 
 impl Node {
+    /// Refuses what the command would of each exclusion this or a step of it asks for.
+    pub(super) fn exclusions_asked(&self) -> Result<(), String> {
+        if decide::users_word(self.id()) {
+            crate::attention::exclusions::asked(&self.params)?;
+        }
+        self.children.iter().try_for_each(Self::exclusions_asked)
+    }
     /// Whether this or a step of it saves words as the user's that a card can't show whole.
     pub(super) fn masks_reason(&self) -> bool {
         let reason = self.params.get("reason").and_then(Value::as_str).filter(|_| decide::users_word(self.id()));
@@ -1898,13 +1905,7 @@ impl Node {
                     (_, Some(reason)) => {
                         // Each fingerprint is a shape: features with the same shape share one. Read as
                         // the command reads them, so one written two ways counts once.
-                        let shapes = self.params.get("fingerprints").and_then(Value::as_array).map_or(0, |f| {
-                            let mut f: Vec<rustgis_data::subject::Fingerprint> =
-                                f.iter().filter_map(|f| f.as_str()?.parse().ok()).collect();
-                            f.sort_unstable();
-                            f.dedup();
-                            f.len()
-                        });
+                        let shapes = crate::attention::exclusions::asked(&self.params).ok().and_then(|a| a.3).map_or(0, |f| f.len());
                         if shapes == 1 {
                             return (
                                 "it takes the features with 1 shape out of Needs attention and saves this as your reason: {reason}",
