@@ -4444,17 +4444,15 @@ fn file_stamp_beside(path: &str) -> Option<Vec<(std::ffi::OsString, u64, Option<
 /// names them ([`Opened::tiles`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn stamped(path: &str) -> (Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>>, Vec<std::path::PathBuf>) {
-    // The list's own stamp first: a list rewritten while its tiles are found changes it.
+    // The list's own stamp first: a list rewritten while its tiles are found changes it. A list
+    // whose tiles can't be found keeps only that stamp: the reader refuses what `tile_paths`
+    // does, so an opening that succeeds is of a list changed since, and the stamp no longer matches.
     let Some(mut stamp) = file_stamp_beside(path) else { return (None, Vec::new()) };
-    let tiles = if rustgis_data::vpc::is_vpc_name(path) { rustgis_data::vpc::tile_paths(Path::new(path)) } else { Some(Vec::new()) };
-    match tiles {
-        Some(tiles) => {
-            stamp.extend(rustgis_data::vpc::tile_stamps(&tiles));
-            stamp.sort();
-            (Some(stamp), tiles)
-        }
-        None => (None, Vec::new()),
-    }
+    let tiles =
+        if rustgis_data::vpc::is_vpc_name(path) { rustgis_data::vpc::tile_paths(Path::new(path)).unwrap_or_default() } else { Vec::new() };
+    stamp.extend(rustgis_data::vpc::tile_stamps(&tiles));
+    stamp.sort();
+    (Some(stamp), tiles)
 }
 
 /// [`file_stamp`] with a virtual point cloud's tiles as `tiles` names them, without reading its

@@ -615,6 +615,10 @@ fn allocate(counts: &[u64], max: u64) -> Vec<u64> {
     let rest = u128::from(max.saturating_sub(with_points));
     // What is spread past each tile's first point; more than `rest`, as `total` is past `max`.
     let pool = total - u128::from(with_points);
+    // Every tile with points has one: each keeps it, and there is nothing to spread.
+    if pool == 0 {
+        return counts.iter().map(|&c| u64::from(c > 0)).collect();
+    }
     let mut remainders = Vec::with_capacity(counts.len());
     let mut shares: Vec<u64> = counts
         .iter()
@@ -1369,6 +1373,8 @@ mod tests {
         assert_eq!(allocate(&[7, 0, 5], 4), [2, 0, 2]);
         // More tiles than the cap: one each.
         assert_eq!(allocate(&[5, 5, 5], 2), [1, 1, 1]);
+        // Tiles of one point each, past the cap: nothing to spread, and no division by it (#5300).
+        assert_eq!(allocate(&[1, 0, 1, 1], 2), [1, 0, 1, 1]);
     }
 
     /// A tile's share is picked whole from its count: a share just under the count isn't halved
