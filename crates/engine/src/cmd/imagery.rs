@@ -569,6 +569,8 @@ struct WarpPlan {
     /// A scan kept adjustable (`keepSource`): its pixels are read from its file as the warp runs,
     /// not taken from the layer, whose own are an earlier fit's.
     from_file: Option<Box<RasterLayer>>,
+    /// `keepSource`: the result stays the layer's own raster, with the fit kept (no layer is made).
+    keep: bool,
     kind: Kind,
     points: Vec<Gcp>,
     options: warp::Options,
@@ -623,24 +625,40 @@ impl WarpPlan {
             // One step with no look inside it: Cancel is looked at before.
             Some(layer) => {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
-                let source = layer.read_source()?;
-                // A file's own scale is applied after a read: the warp a project makes as it opens, before that,
-                // would not equal the one made here.
-                if source.in_physical_units {
-                    return Err("keepSource is not for a raster read in physical units (its file gives a scale and offset)".into());
+                // The layer holds an earlier fit's pixels, and the file's are read beside them and the output:
+                // refused, with a way out, where the memory planned for a job can't hold the two.
+                let made_on = layer.georef.as_ref().and_then(|g| g["sourceSize"].as_array()).and_then(|a| match a.as_slice() {
+                    [w, h] => Some((w.as_u64()?, h.as_u64()?)),
+                    _ => None,
+                });
+                if let (Some((w, h)), Some(data)) = (made_on, &layer.data) {
+                    let copy = w.saturating_mul(h).saturating_mul(data.band_count() as u64).saturating_mul(4);
+                    if copy.saturating_mul(2) > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
+                        return Err(format!(
+                            "this scan is too large to fit again with the memory free now ({} MiB for the file's pixels and the result): close other layers or crop the file first",
+                            copy.saturating_mul(2) >> 20
+                        ));
+                    }
                 }
-                // Past the memory budget a picture is read at reduced size: a fit kept on it would be made from
-                // those pixels, and the project would make it so again on open, with no notice.
-                if source.overview.is_some() {
-                    return Err("keepSource is not for a picture too large to read whole: it is read at reduced size".into());
-                }
-                Arc::new(source)
+                Arc::new(layer.read_source()?)
             }
             None => self.source.clone(),
         };
+        if self.keep {
+            // A file's own scale is applied after a read: the warp a project makes as it opens, before that,
+            // would not equal the one made here.
+            if source.in_physical_units {
+                return Err("keepSource is not for a raster read in physical units (its file gives a scale and offset)".into());
+            }
+            // Past the memory budget a picture is read at reduced size: a fit kept on it would be made from
+            // those pixels, and the project would make it so again on open, with no notice.
+            if source.overview.is_some() {
+                return Err("keepSource is not for a picture too large to read whole: it is read at reduced size".into());
+            }
+        }
         let mut out = warp::warp(&source, &fit, &self.options)?;
         // What the file's read lost is the layer's too, as when the project opens it again.
-        if self.from_file.is_some() {
+        if self.keep {
             out.lost = source.lost.clone();
         }
         let used = warp::Method::Sample(self.options.resampling).used_on(&source).id().to_string();
@@ -652,11 +670,11 @@ impl WarpPlan {
             "resampling": used, "width": out.width, "height": out.height, "bands": out.band_count(),
             "cellSize": out.transform.pixel_width, "extent": [e.min_x, e.min_y, e.max_x, e.max_y],
         });
-        if self.from_file.is_some() {
+        if self.keep {
             info["sourceSize"] = json!([source.width, source.height]);
         }
         // A kept scan's pixels are not encoded: only the raster is held.
-        let encode = encode && self.from_file.is_none();
+        let encode = encode && !self.keep;
         let out = if encode {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             WarpOut::Layer(Box::new(layer_of(out)?))
@@ -762,7 +780,11 @@ fn warp_plan(
         // Never the layer's own warped pixels: a missing layer is an error, not a second warp over the first.
         let layer = raster_name(s.map(), p)?;
         let raster = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or("keepSource: no such raster layer")?;
-        plan.from_file = Some(Box::new(raster));
+        plan.keep = true;
+        // A first fit warps the layer's own pixels (the file's, as it was read); a later one reads the file again.
+        if raster.georef.is_some() {
+            plan.from_file = Some(Box::new(raster));
+        }
     }
     Ok((plan, path, new_layer, notes))
 }
@@ -797,7 +819,7 @@ fn warp_plan_of(p: &Value, r: &Arc<Raster>) -> Result<(WarpPlan, Option<String>,
         ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(|n| super::within("name", "a layer's name", n, 200)).transpose()?;
     let name = new_layer.clone().unwrap_or_else(|| r.name.clone());
     let options = warp::Options { crs, points_crs, resampling, cell, name };
-    Ok((WarpPlan { source: r.clone(), from_file: None, kind, points, options }, path, new_layer, notes))
+    Ok((WarpPlan { source: r.clone(), from_file: None, keep: false, kind, points, options }, path, new_layer, notes))
 }
 
 /// On desktop, prepare a warp, a shift or an extent placement on a

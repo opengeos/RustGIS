@@ -12559,6 +12559,58 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// The browser's route: a scan held in the project (`embedded` bytes) keeps its fit, saves the bytes and `georef`
+/// and no warped pixels, and the project makes the same warp as it opens; a second Apply after that starts from
+/// the held file, not from the rebuilt pixels.
+#[test]
+fn a_held_scan_keeps_its_fit_through_a_save_and_reopen() {
+    use base64::Engine;
+    let mut bytes = Vec::new();
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png)
+        .unwrap();
+    let points = |m: f64| -> Vec<Value> {
+        [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0), (10.0, 15.0)]
+            .iter()
+            .map(|&(c, r)| json!([c, r, 500_000.0 + m * c, 4_000_000.0 - m * r]))
+            .collect()
+    };
+    let apply = |s: &mut Session, m: f64| {
+        s.run(
+            "raster.georeference",
+            &json!({"layer": "plate", "transform": "affine", "pointsCrs": 32613, "points": points(m), "resampling": "nearest", "keepSource": true}),
+        )
+        .unwrap()
+    };
+    let raster = |s: &Session| s.map().layer_by_name("plate").unwrap().raster.clone().unwrap();
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "plate.png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}))
+        .unwrap();
+    apply(&mut s, 7.5);
+    let kept = raster(&s);
+    assert!(kept.embedded.is_some() && kept.georef.is_some(), "the bytes and the fit are kept");
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut t = new_session(Project::default());
+    t.run("project.openText", &json!({"text": text})).unwrap();
+    let again = raster(&t);
+    assert!(again.georef.is_some() && again.embedded.is_some());
+    let (a, b) = (kept.data.clone().unwrap(), again.data.clone().unwrap());
+    assert!(b.georeferenced && a.transform == b.transform);
+    assert_eq!(
+        a.bands.iter().map(|x| x.data.clone()).collect::<Vec<_>>(),
+        b.bands.iter().map(|x| x.data.clone()).collect::<Vec<_>>(),
+        "the rebuilt pixels are the ones the Apply made"
+    );
+    // Again after the project opens: from the held file, so it equals one fit made on a scan never fitted.
+    apply(&mut t, 10.0);
+    let mut fresh = world();
+    fresh
+        .run("layer.addDataBytes", &json!({"fileName": "plate.png", "data": base64::engine::general_purpose::STANDARD.encode(&bytes)}))
+        .unwrap();
+    apply(&mut fresh, 10.0);
+    assert_eq!(raster(&t).data.clone().unwrap().transform, raster(&fresh).data.clone().unwrap().transform);
+}
+
 /// A one-in-one plane returns 45 degrees by default or 100 percent when requested, with its
 /// unit kept through both function paths, GeoTIFF export and project reopening. A following
 /// function clears that label. Geographic grids use the centre-latitude approximation and
