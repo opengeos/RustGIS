@@ -792,7 +792,7 @@ pub(in crate::cmd::layout) fn chart_losses(
                 if range { "row" } else { "bar" },
                 data.left_out
             ),
-            None,
+            range.then_some(LossCode::DroppedFeature),
         ));
     }
     if data.one_end > 0 {
@@ -812,7 +812,7 @@ pub(in crate::cmd::layout) fn chart_losses(
                 if n == 1 { "" } else { "s" },
                 if n == 1 { "its" } else { "their" }
             ),
-            None,
+            range.then_some(LossCode::DroppedFeature),
         ));
     }
     // Not grouped, a range's feature with a number in neither field is left out of the chart
@@ -889,7 +889,9 @@ pub(in crate::cmd::layout) fn chart_losses(
             ));
         } else if n > 0 {
             let (plural, run) = if n == 1 { ("", "runs") } else { ("s", "run") };
-            said.push((format!("{n} row{plural} of the chart {run} past its maximum of {text}: drawn to the end of its scale"), None));
+            // A value not drawn in full: its row stops at the scale's end.
+            let text = format!("{n} row{plural} of the chart {run} past its maximum of {text}: drawn to the end of its scale");
+            said.push((text, Some(LossCode::DroppedChartShape)));
         }
     }
     if let Some(max) = max.filter(|_| drawn == Some(ChartForm::Bars)) {

@@ -610,11 +610,14 @@ fn a_range_draws_two_fields_and_says_what_it_leaves_out() {
     let neither = "1 feature of Biomes with no number in either mar or sep left out of the chart";
     let left_out = format!("{one}; {neither}");
     assert_eq!(t, [(left_out.clone(), Some(rustgis_data::loss::LossCode::DroppedFeature))]);
+    // A row past its maximum isn't drawn in full: a loss of its shape.
+    let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "max": 0.75})).unwrap();
     let past = "1 row of the chart runs past its maximum of 0.75: drawn to the end of its scale";
+    let t: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+    assert!(t.contains(&(past.to_string(), Some(rustgis_data::loss::LossCode::DroppedChartShape))), "{t:?}");
     for ext in ["png", "pdf", "svg"] {
-        // Plain warnings come first on export, then losses with their codes.
-        assert_eq!(exported(&mut s, ext), [of(&s, id, past), of(&s, id, &left_out)], "{ext}");
+        assert_eq!(exported(&mut s, ext), [of(&s, id, &left_out), of(&s, id, past)], "{ext}");
     }
     // Its ends are drawn in their colours, through the same path as every other shape.
     let dir = std::env::temp_dir().join(format!("rustgis-5314-{}", std::process::id()));
@@ -698,8 +701,15 @@ fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
     assert_eq!(t, [(format!("{mar}; {sep}"), Some(LossCode::DroppedFeature))]);
     let mut sum = p.clone();
     (sum["field"], sum["statistic"]) = (json!("huge"), json!("sum"));
-    let t = said(&mut s, "layout.addElement", sum);
-    assert!(t.iter().any(|t| t == "1 row of the chart left out: its statistic is past a number's range"), "{t:?}");
+    let t = coded(&mut s, "layout.addElement", sum);
+    let past = "1 row of the chart left out: its statistic is past a number's range";
+    // Joined with the other features it leaves out, of the same code.
+    assert!(t.iter().any(|(t, c)| t.contains(past) && *c == Some(LossCode::DroppedFeature)), "{t:?}");
+    // Past its limit of rows, those left out are a loss too, said with the others of their code.
+    let one_row = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "range", "bars": 1});
+    let t = coded(&mut s, "layout.addElement", one_row);
+    let limit = "the chart draws 1 of 2 rows: 1 left out (\"bars\" draws up to 100)";
+    assert!(t.iter().any(|(t, c)| t.starts_with(limit) && *c == Some(LossCode::DroppedFeature)), "{t:?}");
     // Its second field gone from the layer, it is drawn as bars and says so; a stale one kept on
     // bars made a range again says so too.
     let ungrouped = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "range"});
@@ -720,5 +730,5 @@ fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
     assert!(!t.iter().any(|t| t.contains("doesn't read")), "{t:?}");
     let e = exported(&mut s, "png");
     // Said on export too, joined with the other charts whose field2 is gone.
-    assert!(e.iter().any(|t| t.starts_with("3 charts") && t.ends_with(gone)), "{e:?}");
+    assert!(e.iter().any(|t| t.starts_with("4 charts") && t.ends_with(gone)), "{e:?}");
 }
