@@ -680,7 +680,10 @@ record), row groups of its largest group's size, its Parquet version and its met
 `geo` metadata's `bbox` and geometry types set for the rows written. A GeoParquet 2.0 file stays
 2.0: its geometry column keeps Parquet's `GEOMETRY` type with its coordinate system, each row
 group's statistics give its box and geometry types, and it has a bbox column only if it had one.
-The rows stay in the layer's order: unlike Export, a publish doesn't sort them in space. It
+The rows stay in the layer's order: unlike Export, a publish doesn't sort them in space. A
+pandas range index is updated for the rows written. A row group's declared sort order isn't kept,
+and the publish says so; key-value metadata kept on a column chunk is lost without a notice, as
+RustGIS can't read it yet ([#5421](https://github.com/opengeos/RustGIS/issues/5421)). It
 refuses, with nothing written, when:
 
 - the file changed since the layer was read, or reads otherwise now;

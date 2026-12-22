@@ -328,6 +328,12 @@ mod tests {
         c.typed::<DoubleType>().write_batch(&[0.5, 1.5, 2.5], Some(&all), None).unwrap();
         c.close().unwrap();
         while let Some(mut c) = g.next_column().unwrap() {
+            // A whole-number column: no values (as one annotated UNKNOWN holds).
+            if let parquet::column::writer::ColumnWriter::Int32ColumnWriter(w) = c.untyped() {
+                w.write_batch(&[], Some(&[0, 0, 0]), None).unwrap();
+                c.close().unwrap();
+                continue;
+            }
             // A bounding-box corner: each point's own coordinate.
             if let parquet::column::writer::ColumnWriter::FloatColumnWriter(w) = c.untyped() {
                 w.write_batch(&[0.0, 1.0, 2.0], Some(&all), None).unwrap();
@@ -750,8 +756,70 @@ mod tests {
         let (ds, _) = read(&path);
         let form = ParquetSource::open_path(&path, "sites.parquet").unwrap().form().unwrap();
         let Err(e) = form.write(&ds, 16) else { panic!("written") };
-        assert!(e.to_string().contains("grew past"), "{e}");
+        assert!(e.to_string().contains("grow past"), "{e}");
         assert!(form.write(&ds, u64::MAX).is_ok());
+    }
+
+    /// A column whose chunk would take the file written past its bytes is refused before it is
+    /// encoded: here a GEOMETRY column after a text one, planned from the file's own chunk.
+    #[test]
+    fn a_column_that_would_go_past_the_bytes_is_refused_before_it_is_encoded() {
+        use parquet::basic::{LogicalType, Repetition, Type as Physical};
+        use parquet::data_type::{ByteArray, ByteArrayType};
+        use parquet::schema::types::Type;
+        let dir = tempfile::tempdir().unwrap();
+        let column = |name: &str, logical: LogicalType| {
+            Arc::new(
+                Type::primitive_type_builder(name, Physical::BYTE_ARRAY)
+                    .with_repetition(Repetition::OPTIONAL)
+                    .with_logical_type(Some(logical))
+                    .build()
+                    .unwrap(),
+            )
+        };
+        let fields = vec![column("name", LogicalType::String), column("geometry", LogicalType::geometry(None))];
+        let schema = Arc::new(Type::group_type_builder("schema").with_fields(fields).build().unwrap());
+        let geo =
+            r#"{"version":"2.0.0","primary_column":"geometry","columns":{"geometry":{"encoding":"WKB","geometry_types":["Polygon"]}}}"#;
+        let props = parquet::file::properties::WriterProperties::builder()
+            .set_key_value_metadata(Some(vec![parquet::file::metadata::KeyValue::new("geo".into(), geo.to_string())]))
+            .build();
+        let path = dir.path().join("large.parquet");
+        let mut w =
+            parquet::file::writer::SerializedFileWriter::new(std::fs::File::create(&path).unwrap(), schema, Arc::new(props)).unwrap();
+        let mut g = w.next_row_group().unwrap();
+        let mut c = g.next_column().unwrap().unwrap();
+        let names: Vec<ByteArray> = ["a", "b", "c"].iter().map(|s| (*s).into()).collect();
+        c.typed::<ByteArrayType>().write_batch(&names, Some(&[1, 1, 1]), None).unwrap();
+        c.close().unwrap();
+        // Rings of 2,000 points: a geometry chunk of about 100 KB.
+        let ring = |at: f64| -> Vec<(f64, f64)> {
+            let mut ring: Vec<(f64, f64)> =
+                (0..2000).map(|i| f64::from(i) * std::f64::consts::TAU / 2000.0).map(|a| (at + a.cos(), a.sin())).collect();
+            ring.push(ring[0]);
+            ring
+        };
+        let shapes: Vec<ByteArray> = [0.0, 3.0, 6.0].iter().map(|&at| ByteArray::from(polygon(&ring(at)))).collect();
+        let mut c = g.next_column().unwrap().unwrap();
+        c.typed::<ByteArrayType>().write_batch(&shapes, Some(&[1, 1, 1]), None).unwrap();
+        c.close().unwrap();
+        g.close().unwrap();
+        w.close().unwrap();
+        let (ds, _) = read(&path);
+        let form = ParquetSource::open_path(&path, "large.parquet").unwrap().form().unwrap();
+        let Err(e) = form.write(&ds, 8 << 10) else { panic!("written") };
+        assert!(e.to_string().contains("would grow past") && e.to_string().contains("column geometry"), "{e}");
+        assert!(form.write(&ds, u64::MAX).is_ok());
+    }
+
+    /// A column annotated UNKNOWN (nulls only) isn't written back: a value in it would contradict
+    /// its type.
+    #[test]
+    fn a_column_annotated_unknown_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = written_fixture(dir.path(), Some("optional int32 u (UNKNOWN);"), false, "");
+        let e = ParquetSource::open_path(&path, "sites.parquet").unwrap().form().err().unwrap();
+        assert!(e.contains("its column u has a type RustGIS doesn't write as it was"), "{e}");
     }
 
     /// A layer whose fields aren't the file's columns is refused.

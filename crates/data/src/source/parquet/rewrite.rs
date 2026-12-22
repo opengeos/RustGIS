@@ -67,6 +67,8 @@ pub(crate) struct Form {
     /// The most bytes any of its row groups holds uncompressed: about what reading that group
     /// decodes at once, which a publish plans its memory by.
     pub(crate) group_bytes: u64,
+    /// Each leaf column's largest chunk, uncompressed: what writing it is planned to add.
+    chunk_bytes: Vec<u64>,
     /// The fields it reads, which the layer written must have.
     pub(crate) fields: Vec<Field>,
 }
@@ -146,6 +148,9 @@ impl ParquetSource {
             (0..schema.num_columns()).map(|i| md.row_groups().iter().any(|g| g.column(i).bloom_filter_offset().is_some())).collect();
         let sorted_by = md.row_groups().iter().filter_map(|g| g.sorting_columns().map(Vec::len)).max().unwrap_or(0);
         let group_bytes = md.row_groups().iter().map(|g| u64::try_from(g.total_byte_size()).unwrap_or(0)).max().unwrap_or(0);
+        let chunk_bytes = (0..schema.num_columns())
+            .map(|i| md.row_groups().iter().map(|g| u64::try_from(g.column(i).uncompressed_size()).unwrap_or(0)).max().unwrap_or(0))
+            .collect();
         Ok(Form {
             schema: schema.root_schema_ptr(),
             leaves,
@@ -160,6 +165,7 @@ impl ParquetSource {
             bloom,
             sorted_by,
             group_bytes,
+            chunk_bytes,
             fields: self.info.fields.clone(),
         })
     }
@@ -191,6 +197,10 @@ fn encoding(c: &parquet::schema::types::ColumnDescPtr) -> Option<Enc> {
     }
     let ty = field_type(c)?;
     let logical = c.logical_type_ref();
+    // A column of nulls only: a value written under it would contradict its type.
+    if matches!(logical, Some(LogicalType::Unknown)) {
+        return None;
+    }
     if matches!(logical, Some(LogicalType::Integer(t)) if !t.is_signed)
         || matches!(
             c.converted_type(),
@@ -250,8 +260,10 @@ impl Form {
     /// Cancel between columns and every [`BATCH_ROWS`] rows within a row group's passes, and counts
     /// its rows as progress.
     ///
-    /// The file is written in memory, and refused once it holds more than `most` bytes, checked
-    /// after each row group and before a GEOMETRY column's encoded chunk is added.
+    /// The file is written in memory, and refused once it holds more than `most` bytes: before
+    /// each column chunk, when the file's own chunk of that column, uncompressed, would take it
+    /// past, and after each chunk. So the most it can go past is one column chunk of one row
+    /// group, which the read already held as rows.
     pub(crate) fn write(&self, ds: &Dataset, most: u64) -> Result<Written> {
         use parquet::data_type::{BoolType, ByteArray, ByteArrayType, DoubleType, FloatType, Int32Type, Int64Type};
         use parquet::file::writer::SerializedFileWriter;
@@ -266,7 +278,9 @@ impl Form {
             props = props.set_column_compression(path, *codec);
         }
         let props = Arc::new(props.build());
-        let mut w = SerializedFileWriter::new(Vec::new(), self.schema.clone(), props.clone()).map_err(err)?;
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut w = SerializedFileWriter::new(Counted { buf: Vec::new(), count: count.clone() }, self.schema.clone(), props.clone())
+            .map_err(err)?;
         let names: Vec<String> = (0..leaves.num_columns()).map(|i| leaves.column(i).path().string()).collect();
         let mut unfit = vec![0usize; self.leaves.len()];
         let mut types: Vec<&'static str> = Vec::new();
@@ -280,13 +294,22 @@ impl Form {
             .enumerate()
             .filter_map(|(k, &(leaf, max_def))| if let Leaf::Corner(c, single) = leaf { Some((k, c, single, max_def)) } else { None })
             .collect();
-        // The file written is held whole until it is read back: refused once it holds more than `most`.
-        let past = || {
-            DataError::Format(format!(
-                "the file written grew past the {} MiB RustGIS can take for it now; write the layer to a new file with Export Features",
-                most.div_ceil(1 << 20)
-            ))
+        // The file written is held whole until it is read back: refused once it holds more than
+        // `most`, and before a column whose chunk in the file, uncompressed, would take it past.
+        let written = || u64::try_from(count.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(u64::MAX);
+        let past = |column: Option<&str>| {
+            let mib = most.div_ceil(1 << 20);
+            DataError::Format(match column {
+                Some(column) => format!(
+                    "the file written would grow past the {mib} MiB RustGIS can take for it now with its column {column}; write the layer to a new file with Export Features"
+                ),
+                None => format!(
+                    "the file written grew past the {mib} MiB RustGIS can take for it now; write the layer to a new file with Export Features"
+                ),
+            })
         };
+        let ahead = |planned: u64, column: &str| if written().saturating_add(planned) > most { Err(past(Some(column))) } else { Ok(()) };
+        let after = || if written() > most { Err(past(None)) } else { Ok(()) };
         crate::progress::begin(n);
         for start in (0..n).step_by(self.group_rows) {
             let rows = start..n.min(start.saturating_add(self.group_rows));
@@ -308,7 +331,6 @@ impl Form {
                     wound += opposed(g);
                 }
             }
-            let held = w.bytes_written();
             let mut rg = w.next_row_group().map_err(err)?;
             // The covering's columns, encoded together at the first of them, each appended in turn.
             let mut corners: Option<Vec<(usize, super::Chunk, usize)>> = None;
@@ -316,22 +338,23 @@ impl Form {
                 crate::progress::check()?;
                 if let Leaf::Corner(..) = leaf {
                     if corners.is_none() {
-                        let encoded = encode_corners(&corner_leaves, &leaves, &props, ds, rows.clone())?;
-                        let size = encoded.iter().fold(held, |n, (_, (bytes, _), _)| n.saturating_add(bytes.len()));
-                        if u64::try_from(size).unwrap_or(u64::MAX) > most {
-                            return Err(past());
-                        }
-                        corners = Some(encoded);
+                        let planned = corner_leaves
+                            .iter()
+                            .fold(0u64, |n, &(leaf, ..)| n.saturating_add(self.chunk_bytes.get(leaf).copied().unwrap_or(0)));
+                        ahead(planned, names.get(k).map_or("", String::as_str))?;
+                        corners = Some(encode_corners(&corner_leaves, &leaves, &props, ds, rows.clone())?);
                     }
                     let mine = corners.as_mut().and_then(|all| all.iter().position(|e| e.0 == k).map(|at| all.swap_remove(at)));
                     let (_, (bytes, closed), nulls) =
                         mine.ok_or_else(|| DataError::Format("GeoParquet: a covering column wasn't encoded".into()))?;
                     rg.append_column(&bytes, closed).map_err(err)?;
+                    after()?;
                     if let Some(u) = unfit.get_mut(k) {
                         *u += nulls;
                     }
                     continue;
                 }
+                ahead(self.chunk_bytes.get(k).copied().unwrap_or(0), names.get(k).map_or("", String::as_str))?;
                 let missed = std::cell::Cell::new(0usize);
                 // A null in a column that takes none, counted once here.
                 if max_def == 0 {
@@ -383,12 +406,10 @@ impl Form {
                         return Err(DataError::Cancelled);
                     }
                     let (bytes, mut closed) = encoded?;
-                    if u64::try_from(held.saturating_add(bytes.len())).unwrap_or(u64::MAX) > most {
-                        return Err(past());
-                    }
                     let stats = super::geo_statistics(rows.clone().filter_map(|r| ds.features.geometry(r)));
                     closed.metadata = closed.metadata.into_builder().set_geo_statistics(Box::new(stats)).build().map_err(err)?;
                     rg.append_column(&bytes, closed).map_err(err)?;
+                    after()?;
                     if let Some(u) = unfit.get_mut(k) {
                         *u += missed.get();
                     }
@@ -520,14 +541,13 @@ impl Form {
                     }
                 }
                 col.close().map_err(err)?;
+                after()?;
                 if let Some(u) = unfit.get_mut(k) {
                     *u += missed.get();
                 }
             }
             rg.close().map_err(err)?;
-            if u64::try_from(w.bytes_written()).unwrap_or(u64::MAX) > most {
-                return Err(past());
-            }
+            after()?;
             crate::progress::step(rows.len())?;
         }
         crate::progress::check()?;
@@ -540,7 +560,7 @@ impl Form {
                 _ => kv.clone(),
             });
         }
-        let bytes = w.into_inner().map_err(err)?;
+        let bytes = w.into_inner().map_err(err)?.buf;
         let unfit = names.into_iter().zip(unfit).filter(|(_, n)| *n > 0).collect();
         Ok(Written { bytes, unfit, wound })
     }
@@ -672,6 +692,25 @@ fn encode_corners(
         return Err(DataError::Cancelled);
     }
     Ok(corners.iter().zip(encoded?).zip(missed).map(|((&(k, ..), chunk), nulls)| (k, chunk, nulls)).collect())
+}
+
+/// The file being written, in memory, with how many bytes it holds, which a column's writer
+/// borrowing the file can't be asked.
+struct Counted {
+    buf: Vec<u8>,
+    count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl std::io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.buf.extend_from_slice(bytes);
+        self.count.store(self.buf.len(), std::sync::atomic::Ordering::Relaxed);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// `value`, the value `v` takes in its column, counted in `missed` when there is none for a value.
