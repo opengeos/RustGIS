@@ -2722,12 +2722,11 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                         // The points are in the source's pixels, so each Apply must start from it, not
                                         // from an earlier warp. A scan keeps its file and the fit in its own layer
                                         // (`keepSource`); any other raster gets a new layer and keeps its own.
-                                        let scan = app
-                                            .session
-                                            .map()
-                                            .layer(id)
-                                            .and_then(|l| l.raster.as_ref())
-                                            .is_some_and(|r| r.placement.is_some() && (r.path.is_some() || r.embedded.is_some()));
+                                        let scan = app.session.map().layer(id).and_then(|l| l.raster.as_ref()).is_some_and(|r| {
+                                            r.placement.is_some()
+                                                && (r.embedded.is_some()
+                                                    || r.path.as_deref().is_some_and(rustgis_engine::map::paths::is_local))
+                                        });
                                         let mut p = json!({"layer": id, "points": pts, "transform": t});
                                         if scan {
                                             p["keepSource"] = json!(true);

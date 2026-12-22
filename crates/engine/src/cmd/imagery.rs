@@ -630,6 +630,8 @@ impl WarpPlan {
             "resampling": used, "width": out.width, "height": out.height, "bands": out.band_count(),
             "cellSize": out.transform.pixel_width, "extent": [e.min_x, e.min_y, e.max_x, e.max_y],
         });
+        // A kept scan's pixels are not encoded: only the raster is held.
+        let encode = encode && self.from_file.is_none();
         let out = if encode {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             WarpOut::Layer(Box::new(layer_of(out)?))
@@ -664,9 +666,11 @@ fn keep_source_check(s: &Session, p: &Value) -> Result<(), String> {
 }
 
 /// The layer's own raster with the warped pixels in it and the fit kept: what replaces it.
-fn kept_source(s: &Session, layer: &str, warped: RasterLayer, p: &Value) -> Result<RasterLayer, String> {
+fn kept_source(s: &Session, layer: &str, warped: Arc<Raster>, p: &Value) -> Result<RasterLayer, String> {
     let mut kept = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or_else(|| format!("no raster layer '{layer}'"))?;
-    kept.data = warped.data;
+    // A read still under way for the old fit must not land over this one.
+    kept.reset_replacement_read();
+    kept.data = Some(warped);
     kept.georef = Some(fit_of(p));
     Ok(kept)
 }
@@ -831,8 +835,12 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         );
         info["warpedFromOverview"] = json!({"width": r.width, "height": r.height, "of": [fw, fh]});
     }
+    // A kept scan holds only the warp's pixels (no GeoTIFF is made of them); its file and the fit stay.
+    let keep = p.get("keepSource") == Some(&Value::Bool(true));
     // A file written is the layer's source; without one the pixels are kept in the project.
     let rl = match (out, &path) {
+        (WarpOut::Raster(out), None) if keep => kept_source(s, layer, Arc::new(*out), p)?,
+        (WarpOut::Layer(rl), None) if keep => kept_source(s, layer, rl.data.ok_or("the warp has no pixels")?, p)?,
         (WarpOut::Raster(out), Some(path)) => {
             let wrote = super::raster::write_and_report(s, &out, 0, path)?;
             info["path"] = json!(path);
@@ -844,8 +852,6 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         (WarpOut::Raster(out), None) => layer_of(*out)?,
         (WarpOut::Layer(_), Some(_)) => return Err("the warp was made for a layer; ask again".into()),
     };
-    // The layer keeps its file, placement and the fit; only the pixels it draws are the warp's.
-    let rl = if p.get("keepSource") == Some(&Value::Bool(true)) { kept_source(s, layer, rl, p)? } else { rl };
     let v = match new_layer {
         Some(n) => super::raster::add_raster(s, &n, rl)?,
         None => replace_layer(s, layer, rl)?,
