@@ -12482,7 +12482,9 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
         .unwrap_err();
     assert!(e.contains("keepSource goes with a transform"), "{e}");
     // A value that isn't a boolean is said to be one, not blamed on the missing transform.
-    let e = s
+    let mut plain = world();
+    plain.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    let e = plain
         .run("raster.georeference", &json!({"layer": "plate", "points": [[0, 0, 10, 50], [40, 20, 11, 49]], "keepSource": "yes"}))
         .unwrap_err();
     assert!(e.contains("keepSource is true or false"), "{e}");
