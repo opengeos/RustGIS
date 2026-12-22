@@ -327,8 +327,8 @@ fn rebuild(r: &Raster, transform: GeoTransform, crs: Crs, points: bool) -> Resul
 /// and y), or stretches the raster over an extent.
 fn georeference(s: &mut Session, p: &Value) -> CmdResult {
     let layer = raster_name(s.map(), p)?.to_string();
-    let r = raster(s, p)?;
     refuse_fitted(s, p, &layer)?;
+    let r = raster(s, p)?;
     if p.get("transform").is_some_and(|v| !v.is_null()) {
         // A transform fits control points: an extent given beside it would be passed over.
         if p.get("extent").is_some_and(|e| !e.is_null()) {
@@ -633,10 +633,12 @@ impl WarpPlan {
                 });
                 if let (Some((w, h)), Some(data)) = (made_on, &layer.data) {
                     let copy = w.saturating_mul(h).saturating_mul(data.band_count() as u64).saturating_mul(4);
-                    if copy.saturating_mul(2) > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
+                    // The layer's own pixels (an earlier fit's, held until the warp ends), the file's read and the
+                    // output are alive together: three copies of the file's size.
+                    if copy.saturating_mul(3) > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
                         return Err(format!(
-                            "this scan is too large to fit again with the memory free now ({} MiB for the file's pixels and the result): close other layers or crop the file first",
-                            copy.saturating_mul(2) >> 20
+                            "this scan is too large to fit again with the memory free now ({} MiB for the layer's pixels, the file's and the result): close other layers or crop the file first",
+                            copy.saturating_mul(3) >> 20
                         ));
                     }
                 }
@@ -736,16 +738,26 @@ fn fit_of(p: &Value) -> Value {
 /// Lets the map crate warp a scan onto its fit as it is read: set again by every project read and session,
 /// so no read runs before it.
 pub(crate) fn register_georef() {
-    rustgis_map::raster::set_georef_applier(apply_georef);
+    rustgis_map::raster::set_georef_applier(warp_fitted_scan);
 }
 
 /// A scan warped onto the fit its layer keeps ([`rustgis_map::RasterLayer::georef`]), as its file is
 /// read: on the reader's thread, with Cancel looked at as the warp goes. Registered with the map crate.
-pub(crate) fn apply_georef(r: Raster, fit: &Value) -> Result<Raster, String> {
+pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String> {
     // Read at a reduced size (over this machine's memory budget, which can differ from the one that saved the
     // fit), the saved points are in pixels the picture doesn't have: refused, not warped.
     if r.overview.is_some() {
         return Err("the picture is too large to read whole here: its fit is in the pixels of the whole picture".into());
+    }
+    // The scan as read and the warped output are alive together: refused, with the layer opening with no pixels
+    // and its notice, where the memory planned for a job can't hold the two.
+    let bands = r.band_count() as u64;
+    let both = u64::from(r.width).saturating_mul(u64::from(r.height)).saturating_mul(bands).saturating_mul(4).saturating_mul(2);
+    if both > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
+        return Err(format!(
+            "this scan is too large to fit again as the project opens with the memory free now ({} MiB for the file's pixels and the result): close other layers, or open the project with fewer layers",
+            both >> 20
+        ));
     }
     // The points are in the pixels of the file the fit was made on: another size is another picture. A fit
     // without its size, or with one that isn't two whole numbers, is refused too, not warped unchecked.
