@@ -54,7 +54,8 @@ pub(crate) struct Form {
     metadata: Vec<KeyValue>,
     primary: String,
     /// Whether its `geo` metadata says polygon rings wind counterclockwise (exteriors) and
-    /// clockwise (holes), which the rings written must then do.
+    /// clockwise (holes) with planar edges, which the rings written must then do. With spherical
+    /// edges a ring's winding says which side is inside, so the rings are written as they are.
     counterclockwise: bool,
     /// Whether the geometry column is Parquet's `GEOMETRY` type (GeoParquet 2.0), whose row
     /// groups' statistics give their box and geometry types.
@@ -160,7 +161,8 @@ impl ParquetSource {
             metadata: md.file_metadata().key_value_metadata().cloned().unwrap_or_default(),
             primary: geometry.path().string(),
             // Spelled in any case, as the reader takes it.
-            counterclockwise: self.orientation().is_some_and(|o| o.eq_ignore_ascii_case("counterclockwise")),
+            counterclockwise: self.orientation().is_some_and(|o| o.eq_ignore_ascii_case("counterclockwise"))
+                && !self.edges().is_some_and(|e| e.eq_ignore_ascii_case("spherical")),
             native,
             bloom,
             sorted_by,
@@ -187,6 +189,13 @@ impl ParquetSource {
         let md = self.reader.metadata();
         let primary = md.file_metadata().schema_descr().column(self.geom_col).path().string();
         self.geo_json()?.get("columns")?.get(primary)?.get("orientation")?.as_str().map(str::to_string)
+    }
+
+    /// The `edges` its `geo` metadata gives the primary geometry column (`planar` where it gives none).
+    fn edges(&self) -> Option<String> {
+        let md = self.reader.metadata();
+        let primary = md.file_metadata().schema_descr().column(self.geom_col).path().string();
+        self.geo_json()?.get("columns")?.get(primary)?.get("edges")?.as_str().map(str::to_string)
     }
 }
 
@@ -245,8 +254,12 @@ fn encoding(c: &parquet::schema::types::ColumnDescPtr) -> Option<Enc> {
 pub(crate) struct Written {
     pub(crate) bytes: Vec<u8>,
     pub(crate) unfit: Vec<(String, usize)>,
-    /// The rings that wind against the orientation the file's `geo` metadata gives.
-    pub(crate) wound: usize,
+    /// The rings written wound the other way to match the orientation the file's `geo` metadata
+    /// gives, and the rows they are in.
+    pub(crate) rewound: (usize, usize),
+    /// The rings with no net area (a figure-eight whose lobes cancel, a ring that encloses
+    /// nothing), written as they were: no way round is theirs.
+    pub(crate) flat: usize,
 }
 
 /// The most rows whose values are staged for a column at once: a row group's column is written
@@ -255,6 +268,49 @@ pub(crate) struct Written {
 const BATCH_ROWS: usize = 16_384;
 
 impl Form {
+    /// How many of `g`'s rings writing it turns, and how many it leaves as they are for having
+    /// no net area ([`wind`]), without building anything.
+    fn winding(&self, g: &crate::Geometry) -> (usize, usize) {
+        let crate::Geometry::Polygon(polygons) = g else { return (0, 0) };
+        if !self.counterclockwise {
+            return (0, 0);
+        }
+        let rings = polygons.iter().flat_map(|rings| rings.iter().enumerate());
+        rings.fold((0, 0), |(turned, flat), (i, ring)| match wind(i, ring) {
+            Wind::Turn => (turned + 1, flat),
+            Wind::Flat => (turned, flat + 1),
+            Wind::Keep => (turned, flat),
+        })
+    }
+
+    /// `g` wound as the file's `geo` metadata says ([`wind`]), when it says rings wind
+    /// counterclockwise and `g` has a ring writing it turns; `None` otherwise.
+    pub(crate) fn rewind(&self, g: &crate::Geometry) -> Option<crate::Geometry> {
+        if self.winding(g).0 == 0 {
+            return None;
+        }
+        let crate::Geometry::Polygon(polygons) = g else { return None };
+        let turned = polygons
+            .iter()
+            .map(|rings| {
+                rings
+                    .iter()
+                    .enumerate()
+                    .map(|(i, ring)| if wind(i, ring) == Wind::Turn { ring.iter().rev().copied().collect() } else { ring.clone() })
+                    .collect()
+            })
+            .collect();
+        Some(crate::Geometry::Polygon(turned))
+    }
+
+    /// `g`'s WKB as it is written: wound as the file says ([`Form::rewind`]).
+    fn encode(&self, g: &crate::Geometry) -> Vec<u8> {
+        match self.rewind(g) {
+            Some(turned) => crate::wkb::encode(&turned),
+            None => crate::wkb::encode(g),
+        }
+    }
+
     /// Writes `ds`, whose fields are the form's and whose geometry is in the file's coordinate
     /// system, in this form, with a bloom filter built again for each column that had one. Looks at
     /// Cancel between columns and every [`BATCH_ROWS`] rows within a row group's passes, and counts
@@ -286,7 +342,8 @@ impl Form {
         let mut unfit = vec![0usize; self.leaves.len()];
         let mut types: Vec<&'static str> = Vec::new();
         let mut extent = Extent::EMPTY;
-        let mut wound = 0;
+        let mut turned = (0, 0);
+        let mut flat = 0;
         let n = ds.features.len();
         // The covering's corner columns: (leaf, corner, single precision, definition level).
         let corner_leaves: Vec<(usize, usize, bool, i16)> = self
@@ -328,9 +385,11 @@ impl Form {
                     types.push(t);
                 }
                 extent = extent.union(&g.extent());
-                if self.counterclockwise {
-                    wound += opposed(g);
+                let (rings, none) = self.winding(g);
+                if rings > 0 {
+                    turned = (turned.0 + rings, turned.1 + 1);
                 }
+                flat += none;
             }
             let mut rg = w.next_row_group().map_err(err)?;
             // The covering's columns, encoded together at the first of them, each appended in turn.
@@ -391,7 +450,7 @@ impl Form {
                             for g in (start..rows.end.min(start.saturating_add(BATCH_ROWS))).map(|r| ds.features.geometry(r)) {
                                 match g {
                                     Some(g) => {
-                                        vals.push(ByteArray::from(crate::wkb::encode(g)));
+                                        vals.push(ByteArray::from(self.encode(g)));
                                         defs.push(max_def);
                                     }
                                     None if max_def > 0 => defs.push(0),
@@ -454,7 +513,7 @@ impl Form {
                 }
                 match leaf {
                     Leaf::Geometry => {
-                        put!(ByteArrayType, rows.clone().map(|r| ds.features.geometry(r).map(|g| ByteArray::from(crate::wkb::encode(g)))))
+                        put!(ByteArrayType, rows.clone().map(|r| ds.features.geometry(r).map(|g| ByteArray::from(self.encode(g)))))
                     }
                     // Appended above, encoded together.
                     Leaf::Corner(..) => return Err(DataError::Format("GeoParquet: a covering column out of place".into())),
@@ -565,7 +624,7 @@ impl Form {
         // What closing the file writes counts too: its footer, page indexes and bloom filters.
         after()?;
         let unfit = names.into_iter().zip(unfit).filter(|(_, n)| *n > 0).collect();
-        Ok(Written { bytes, unfit, wound })
+        Ok(Written { bytes, unfit, rewound: turned, flat })
     }
 }
 
@@ -580,42 +639,37 @@ fn outward(x: f64, low: bool) -> f32 {
     }
 }
 
-/// How many of `g`'s rings wind against GeoParquet's `"orientation": "counterclockwise"`, an
-/// exterior ring counterclockwise and its holes clockwise; anything but a polygon has none.
-fn opposed(g: &crate::Geometry) -> usize {
-    match g {
-        crate::Geometry::Polygon(polygons) => polygons
-            .iter()
-            .map(|rings| rings.iter().enumerate().filter(|(i, ring)| turn(ring).is_some_and(|left| left != (*i == 0))).count())
-            .sum(),
-        _ => 0,
+/// What writing ring `i` of a polygon (0 its exterior) does where the file says rings wind
+/// counterclockwise: an exterior counterclockwise, a hole clockwise, by its signed area.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wind {
+    /// Wound the other way: turned.
+    Turn,
+    /// Wound as the file says, or a ring that loops around a pole
+    /// ([`rustgis_geom::ring_pole_turns`]), whose winding says which side is inside: written as it is.
+    Keep,
+    /// No net area, so no way round: written as it is, and counted.
+    Flat,
+}
+
+/// How ring `i` of a polygon is written ([`Wind`]).
+fn wind(i: usize, ring: &[rustgis_geom::Coord]) -> Wind {
+    if rustgis_geom::ring_pole_turns(ring) != 0 {
+        return Wind::Keep;
+    }
+    match turn(ring) {
+        None => Wind::Flat,
+        Some(left) if left != (i == 0) => Wind::Turn,
+        Some(_) => Wind::Keep,
     }
 }
 
-/// Which way `ring` turns: `Some(true)` counterclockwise, `None` when it encloses nothing. Taken at
-/// its lowest, then leftmost, vertex, a corner of its convex hull, where even a ring that crosses
-/// itself turns as its outline does; by the signed area when that vertex's neighbours are in line
-/// with it.
+/// Which way `ring` turns, by its signed area: `Some(true)` counterclockwise, `None` when it
+/// encloses nothing (a ring that crosses itself counts as its net area does). Measured from the
+/// first point, so large projected coordinates don't round a small ring's area away.
 fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
-    // The closing point repeats the first.
-    let points = match (ring.first(), ring.last()) {
-        (Some(a), Some(b)) if ring.len() > 1 && a == b => ring.get(..ring.len() - 1)?,
-        _ => ring,
-    };
-    let n = points.len();
-    let (at, low) = points.iter().enumerate().min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))?;
-    // The nearest points before and after it that aren't the same point.
-    let prev = (1..n).map(|k| points.get((at + n - k) % n)).find(|p| p.is_some_and(|p| p != low))??;
-    let next = (1..n).map(|k| points.get((at + k) % n)).find(|p| p.is_some_and(|p| p != low))??;
-    let cross = (low.x - prev.x) * (next.y - low.y) - (low.y - prev.y) * (next.x - low.x);
-    if cross != 0.0 {
-        return Some(cross > 0.0);
-    }
-    // Twice the signed area, from the first point, so large projected coordinates don't round a
-    // small ring's area away.
-    let o = points.first()?;
-    let area: f64 =
-        points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum();
+    let o = ring.first()?;
+    let area: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum();
     (area != 0.0).then_some(area > 0.0)
 }
 
@@ -794,6 +848,31 @@ mod tests {
         let e = geometry_leaf(&leaves.column(0)).err().unwrap();
         assert!(e.contains("geometry column geometry isn't binary"), "{e}");
         assert_eq!(geometry_leaf(&leaves.column(1)), Ok(Leaf::Geometry));
+    }
+
+    /// A GeoParquet 2.0 file's geometry column, encoded apart for its statistics, has its rings
+    /// wound as the file declares too, and counted. RustGIS's own 2.0 files declare no
+    /// orientation, so the form is told it here.
+    #[test]
+    fn a_2_0_geometry_column_is_wound_as_declared() {
+        use crate::source::parquet::{GeoParquetVersion, ParquetLayout, ParquetSource, write_features_laid};
+        use crate::{Coord, Feature, Field, FieldType, Geometry, GeometryType};
+        let cw: Vec<Coord> = [(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)].iter().map(|&(x, y)| Coord::new(x, y)).collect();
+        let rows = vec![Feature::new(1, Some(Geometry::Polygon(vec![vec![cw.clone()]])), vec![crate::Value::Int(1)])];
+        let layout = ParquetLayout { version: GeoParquetVersion::V2_0, covering: None, spatial_order: Some(false) };
+        let fields = [Field::new("n", FieldType::Integer)];
+        let crs = crate::raster::Crs::from_epsg(4326).unwrap();
+        let (bytes, _, _) = write_features_laid(layout, GeometryType::Polygon, &fields, crs, Vec::new(), &mut |add| add(&rows)).unwrap();
+        let src = ParquetSource::open_bytes(bytes, "t.parquet").unwrap();
+        let mut form = src.form().unwrap();
+        assert!(form.native);
+        form.counterclockwise = true;
+        let (ds, _) = crate::source::materialize(&src).unwrap();
+        let written = form.write(&ds).unwrap();
+        assert_eq!(written.rewound, (1, 1));
+        let (back, _) = crate::source::materialize(&ParquetSource::open_bytes(written.bytes, "t.parquet").unwrap()).unwrap();
+        let ccw: Vec<Coord> = cw.iter().rev().copied().collect();
+        assert_eq!(back.features.geometry(0), Some(&Geometry::Polygon(vec![vec![ccw]])));
     }
 
     /// A range index's end is worked out wide enough not to overflow on the way, and one that
