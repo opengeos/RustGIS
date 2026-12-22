@@ -152,9 +152,13 @@ pub(crate) struct Placer {
     /// Workers started so far: each one's number in `working`.
     workers: AtomicU64,
     /// The mesh that couldn't be sent (the card ran out of memory, or no thread could be started),
-    /// by its `id` (0: none): the CPU places that one, and the next mesh kept is tried on the GPU
-    /// again, so one failed send doesn't leave the card unused for the session.
+    /// by its `id` (0: none): the CPU places that one. After any other failure the next mesh kept
+    /// is tried on the GPU again, so one failed send doesn't leave the card unused for the session.
     failed: AtomicU64,
+    /// Set when a worker finds the card out of memory, caught by its own error scope rather than
+    /// the device's handler: the map view's ([`Placer::reporting_ran_out_to`]), which it takes to
+    /// place on the CPU from then on, until the GPU is turned on.
+    ran_out: Arc<AtomicBool>,
     #[cfg(test)]
     test: TestHooks,
 }
@@ -323,6 +327,7 @@ impl Placer {
             working: Arc::new(AtomicU64::new(0)),
             workers: AtomicU64::new(0),
             failed: AtomicU64::new(0),
+            ran_out: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             test: TestHooks::default(),
         }
@@ -406,7 +411,8 @@ impl Placer {
         let stop = Arc::new(AtomicBool::new(false));
         let id = kept.id;
         let job = Job { id, cam: kept.cam, mesh: Arc::clone(kept.mesh), ground: Arc::clone(kept.ground), up: Arc::clone(kept.up) };
-        let (device, layout, flag) = (self.device.clone(), self.layout.clone(), Arc::clone(&stop));
+        let (device, layout, flag, out_of_memory) =
+            (self.device.clone(), self.layout.clone(), Arc::clone(&stop), Arc::clone(&self.ran_out));
         let ended = Ended {
             working: Arc::clone(&self.working),
             worker,
@@ -426,6 +432,7 @@ impl Placer {
         self.test.started.fetch_add(1, Ordering::Relaxed);
         let spawned = std::thread::Builder::new().name("rustgis-tilt-upload".into()).spawn(move || {
             let ended = ended;
+            let job = job;
             #[cfg(test)]
             while hold.load(Ordering::Relaxed) && !flag.load(Ordering::Relaxed) {
                 std::thread::sleep(std::time::Duration::from_millis(1)); // test-wait: a test holds the upload until it has kept a newer mesh.
@@ -442,8 +449,14 @@ impl Placer {
                 let ran_out = ready(scope.pop()).flatten().is_some();
                 #[cfg(test)]
                 let ran_out = ran_out || run_out.load(Ordering::Relaxed);
+                if ran_out {
+                    out_of_memory.store(true, Ordering::SeqCst);
+                }
                 made.filter(|_| !ran_out)
             }));
+            // Let go of the kept mesh before answering or letting `ended` ask for the next frame,
+            // so a woken frame that falls back to the CPU can move a pending screen shift in place.
+            drop(job);
             // Superseded (or the placer let go): what it made goes with it, nobody waits for it.
             if flag.load(Ordering::Relaxed) {
                 #[cfg(test)]
@@ -468,6 +481,12 @@ impl Placer {
             // The closure, `ended` with it, is dropped: this worker's turn is over.
             Err(_) => self.failed.store(id, Ordering::Relaxed),
         }
+    }
+
+    /// Has the workers report running out of memory to `ran_out`, which outlives this placer.
+    pub(crate) fn reporting_ran_out_to(mut self, ran_out: Arc<AtomicBool>) -> Self {
+        self.ran_out = ran_out;
+        self
     }
 
     /// Lets go of the mesh on the GPU and stops the one being sent (no longer kept, or the map
@@ -647,6 +666,17 @@ impl Placer {
 
     pub(crate) fn on_gpu(&self) -> Option<u64> {
         lock(&self.sent).as_ref().map(|s| s.id)
+    }
+
+    /// Holds the uploads started from now on before they write (`true`), until let go (`false`).
+    pub(crate) fn hold_uploads(&self, on: bool) {
+        self.test.hold.store(on, Ordering::Relaxed);
+    }
+
+    /// Tells the upload worker to treat the card as out of memory (`true`), leaving the mesh to
+    /// the CPU.
+    pub(crate) fn fail_uploads(&self, on: bool) {
+        self.test.run_out.store(on, Ordering::Relaxed);
     }
 }
 

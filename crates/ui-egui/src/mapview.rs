@@ -635,8 +635,18 @@ pub struct MapView {
     pub(crate) render_state: Option<egui_wgpu::RenderState>,
     /// The GPU map backend, for now gated on the RUSTGIS_GPU environment variable.
     pub gpu_enabled: bool,
+    /// Whether the user turned the GPU off (`ui.map.gpu`, or its saved preference) or the card ran
+    /// out of memory. Only then is the tilted map's kept mesh placed on the CPU where egui draws
+    /// with wgpu: the CPU map backend, the default, places it on the GPU too
+    /// ([`MapView::places_tilt_on_gpu`]).
+    pub(crate) gpu_turned_off: bool,
     /// What the device's error handler found since the map last looked ([`handle_gpu_errors`]).
     pub(crate) gpu_errors: std::sync::Arc<GpuErrors>,
+    /// Set by an upload of the tilted map's kept mesh that found the card out of memory (its own
+    /// error scope catches it, not the device's handler). Held here and given to each placer, so
+    /// it outlives the placer and the drape (another project, a system short of memory); taken by
+    /// [`leave_gpu_if_out_of_memory`], and replaced when the GPU is turned on.
+    pub(crate) placing_ran_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a graphics card error other than running out of memory was said this session.
     gpu_error_said: bool,
     /// Whether that handler is on the device yet.
@@ -736,7 +746,9 @@ impl Default for MapView {
             gpu_target_split: std::sync::Arc::new(std::sync::Mutex::new(None)),
             render_state: None,
             gpu_enabled: std::env::var_os("RUSTGIS_GPU").is_some(),
+            gpu_turned_off: false,
             gpu_errors: std::sync::Arc::new(GpuErrors::default()),
+            placing_ran_out: std::sync::Arc::default(),
             gpu_error_said: false,
             gpu_handler_on: false,
             frame_times: std::collections::VecDeque::new(),
@@ -864,6 +876,34 @@ impl MapView {
             *target.lock().unwrap_or_else(|e| e.into_inner()) = None;
         }
         self.invalidate();
+    }
+
+    /// Whether the tilted map's kept mesh is placed on the GPU, given egui's wgpu render state:
+    /// unless the user turned the GPU off or the card ran out of memory ([`MapView::gpu_turned_off`]),
+    /// whichever backend draws the map. egui draws the window with wgpu either way; the card then
+    /// holds the kept mesh (16 bytes a vertex, 4 an index), and the CPU's placement, which held
+    /// each frame of a moving tilted map for about 200 ms on a city's buildings, is left out.
+    #[cfg_attr(target_arch = "wasm32", expect(dead_code, reason = "the browser builds the mesh for each view, placing none"))]
+    pub(crate) fn places_tilt_on_gpu(&self) -> bool {
+        !self.gpu_turned_off
+    }
+
+    /// Lets the tilted map's drape place its kept mesh on the GPU, through egui's wgpu render
+    /// state, or stops it, letting go of the placer and its buffers, as
+    /// [`MapView::places_tilt_on_gpu`] says.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn hand_tilt_placer(&mut self) {
+        let on = self.places_tilt_on_gpu();
+        self.tilt_drape.set_gpu(self.render_state.as_ref().filter(|_| on).map(|rs| (rs, &self.placing_ran_out)));
+    }
+
+    /// Replaces the upload out-of-memory flag and lets go of any retained placer when GPU
+    /// rendering is turned on: a late report from an earlier worker writes to the replaced flag
+    /// and cannot undo the enable, and a mesh marked failed on the old placer is tried again.
+    pub(crate) fn reset_tilt_placement(&mut self) {
+        self.placing_ran_out = std::sync::Arc::default();
+        #[cfg(not(target_arch = "wasm32"))]
+        self.tilt_drape.set_gpu(None);
     }
 
     /// Forces a re-render on the next frame; also drops the GPU frame (the backend toggle
@@ -1094,7 +1134,9 @@ impl GpuErrors {
 /// pictures, tiles and targets are let go, and a notice says so and how to go back. Turning the
 /// GPU on again from the status bar is up to the user; running out again comes back here.
 /// Another error the card reports is said once a session, as it may leave the map drawn wrong;
-/// so is running out with the map already on the CPU (egui's own textures), for the window.
+/// so is running out with the map already on the CPU (egui's own textures), for the window. On
+/// either backend the tilted map's kept mesh is placed on the CPU from then on, as it is when an
+/// upload of it runs out on its worker, which leaves the map itself on the card.
 pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
     use std::sync::atomic::Ordering;
     let ran_out = app.map.gpu_errors.out_of_memory.swap(false, Ordering::SeqCst);
@@ -1118,6 +1160,34 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
             tl!("The graphics card reported an error, so the window may be drawn wrongly.")
         };
         app.session.notify(text, true);
+    }
+    // An upload of the tilted map's kept mesh that ran out caught it itself, leaving the map on
+    // the card: only the placement leaves it, as below.
+    let placing_ran_out = app.map.placing_ran_out.swap(false, Ordering::SeqCst);
+    if placing_ran_out && !ran_out && !app.map.gpu_turned_off {
+        // The phone has no GPU switch: there it lasts until the app starts again. On desktop,
+        // when the map itself stays on the GPU, the switch already reads on, so turning it off
+        // and on again is what tries 3D placement on the card again.
+        let text = if app.chrome.is_some() {
+            tl!(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until the app is restarted."
+            )
+        } else if app.map.gpu_enabled {
+            tl!(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned off and on again."
+            )
+        } else {
+            tl!(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned on again."
+            )
+        };
+        app.session.notify(text, true);
+    }
+    if ran_out || placing_ran_out {
+        // On either map backend, the tilted map's kept mesh is placed on the CPU from now on.
+        app.map.gpu_turned_off = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        app.map.tilt_drape.set_gpu(None);
     }
     if !ran_out || !app.map.gpu_enabled {
         return;
@@ -2196,10 +2266,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     } else if globe_view {
         app.map.drape.paint_space(ui.ctx(), &painter, rect, app.session.map(), ppp);
     } else if tilt_draped || fade.is_some() {
-        // Only with the map on the GPU: switched to the CPU (or taken off after running out of
-        // memory), the placer and its buffers are let go and the CPU places the kept mesh.
+        // On either map backend, unless the GPU was turned off (or ran out of memory): then the
+        // placer and its buffers are let go and the CPU places the kept mesh.
         #[cfg(not(target_arch = "wasm32"))]
-        app.map.tilt_drape.set_gpu(app.map.render_state.as_ref().filter(|_| app.map.gpu_enabled));
+        app.map.hand_tilt_placer();
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
         // The 3D layers placed from the last view's mesh while the next is built: marked in the
         // top-right corner, below the navigation buttons where there are some, or beside them in
@@ -8043,6 +8113,177 @@ mod tests {
         frame.textures_delta.clear();
         assert!(app.ui.backstage && !app.map.gpu_enabled);
         assert!(format!("{:?}", app.session.notices.last()).contains("ran out of memory"));
+    }
+
+    /// A click on the status bar's GPU switch in the frame the card runs out of memory: the map
+    /// leaves the GPU and stays off it, rather than the click turning it back on after the switch
+    /// to the CPU.
+    #[test]
+    fn the_gpu_switch_clicked_as_the_card_runs_out_of_memory_leaves_the_gpu() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = true;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1280.0, 800.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(2);
+        // Through AccessKit: one event, so the click is handled in the one frame that finds the
+        // card out of memory (a pointer click takes a frame for each of its three events).
+        h.get_by_label("GPU").click_accesskit();
+        h.state().map.gpu_errors.note(&egui_wgpu::wgpu::Error::OutOfMemory { source: "no room".into() });
+        h.step();
+        assert!(!h.state().map.gpu_enabled && !h.state().map.places_tilt_on_gpu(), "off the GPU");
+    }
+
+    /// The tilted map's kept mesh is placed on the GPU with the map on the CPU too (the default),
+    /// unless the user turned the GPU off, now or in the saved preference, or the card ran out of
+    /// memory. Turned on again, it is placed there again.
+    #[test]
+    fn the_kept_mesh_is_placed_on_the_gpu_unless_the_gpu_was_turned_off() {
+        let forced = std::env::var_os("RUSTGIS_GPU").is_some();
+        let with = |saved: Option<&'static str>| {
+            let load_pref: Box<dyn Fn(&str) -> Option<String>> =
+                Box::new(move |key| saved.filter(|_| key == "ui.map.gpu").map(String::from));
+            RustGisApp::with_sample().with_services(crate::Services { load_pref: Some(load_pref), ..crate::Services::default() })
+        };
+        let mut app = with(None);
+        assert!(app.map.places_tilt_on_gpu(), "never saved: the GPU isn't turned off");
+        assert!(with(Some("1")).map.places_tilt_on_gpu());
+        assert_eq!(with(Some("0")).map.places_tilt_on_gpu(), forced, "saved off");
+        // Turned off and on again, for this visit only too.
+        app.run("ui.map.gpu", serde_json::json!({"on": false, "remember": false})).unwrap();
+        assert!(!app.map.places_tilt_on_gpu());
+        app.run("ui.map.gpu", serde_json::json!({"on": true, "remember": false})).unwrap();
+        assert!(app.map.places_tilt_on_gpu());
+        // Running out of memory, with the map on the CPU or on the GPU.
+        for on_gpu in [false, true] {
+            let mut app = with(None);
+            app.map.gpu_enabled = on_gpu;
+            app.map.gpu_errors.note(&egui_wgpu::wgpu::Error::OutOfMemory { source: "no room".into() });
+            leave_gpu_if_out_of_memory(&mut app);
+            assert!(!app.map.places_tilt_on_gpu() && !app.map.gpu_enabled, "on the GPU: {on_gpu}");
+        }
+    }
+
+    /// An upload of the tilted map's kept mesh that runs out of memory on its worker (its own
+    /// error scope catches it, leaving the map on the card): the map view lets go of the placer,
+    /// so no mesh kept after it is sent, until GPU rendering is turned on again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn an_upload_out_of_memory_leaves_placement_on_the_cpu_until_the_gpu_is_turned_on() {
+        use crate::tilt_place::ToPlace;
+        use std::sync::Arc;
+        use std::sync::atomic::Ordering;
+        let setup = egui_wgpu::WgpuSetup::CreateNew(egui_wgpu::WgpuSetupCreateNew::without_display_handle());
+        let instance = pollster::block_on(setup.new_instance());
+        let Ok(rs) = pollster::block_on(egui_wgpu::RenderState::create(
+            &egui_wgpu::WgpuConfiguration { wgpu_setup: setup, ..Default::default() },
+            &instance,
+            None,
+            egui_wgpu::RendererOptions::PREDICTABLE,
+        )) else {
+            return;
+        };
+        let mut mesh = egui::Mesh::default();
+        for (x, y) in [(0.0, 0.0), (10.0, 0.0), (0.0, 10.0)] {
+            mesh.colored_vertex(egui::pos2(x, y), egui::Color32::RED);
+        }
+        mesh.add_triangle(0, 1, 2);
+        let (mesh, ground, up) = (Arc::new(mesh), Arc::new(vec![[0.0, 0.0], [10.0, 0.0], [0.0, 10.0]]), Arc::new(vec![0.0; 3]));
+        let (ctx, rect, cam) = (egui::Context::default(), Rect::from_min_size(Pos2::ZERO, vec2(100.0, 100.0)), Camera::world());
+        let ran_out = |phone: bool, gpu_enabled: bool| {
+            let mut app = RustGisApp::with_sample();
+            if phone {
+                app.chrome = Some(|_, _| {});
+            }
+            app.map.gpu_enabled = gpu_enabled;
+            app.map.render_state = Some(rs.clone());
+            app.map.hand_tilt_placer();
+            let placer = app.map.tilt_drape.placer().expect("placed on the GPU");
+            placer.fail_uploads(true);
+            assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 1, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_none());
+            leave_gpu_if_out_of_memory(&mut app);
+            assert!(!app.map.places_tilt_on_gpu() && app.map.gpu_enabled == gpu_enabled, "placed on the CPU, the map as it was");
+            app
+        };
+        // The phone has no GPU switch: until the app starts again.
+        let phone = ran_out(true, false);
+        assert_eq!(
+            phone.session.notices.last().map(|n| n.text.as_str()),
+            Some(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until the app is restarted."
+            )
+        );
+        // Desktop with GPU map rendering on: the switch already reads on, so off and on again.
+        let gpu_on = ran_out(false, true);
+        assert_eq!(
+            gpu_on.session.notices.last().map(|n| n.text.as_str()),
+            Some(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned off and on again."
+            )
+        );
+        let mut app = ran_out(false, false);
+        assert_eq!(
+            app.session.notices.last().map(|n| n.text.as_str()),
+            Some(
+                "The graphics card ran out of memory for the tilted map's 3D layers, so they are now placed without it (CPU), which is slower, until GPU rendering is turned on again."
+            )
+        );
+        // The next frame: no placer, so the next mesh kept is sent nowhere.
+        app.map.hand_tilt_placer();
+        assert!(app.map.tilt_drape.placer().is_none(), "nothing sent to the GPU");
+        // GPU rendering turned on: placed on the GPU again.
+        app.run("ui.map.gpu", serde_json::json!({"on": true, "remember": false})).unwrap();
+        app.map.hand_tilt_placer();
+        let placer = app.map.tilt_drape.placer().expect("placed on the GPU again");
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 2, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_some());
+        // A mesh that failed on the current placer, or a late OOM report from an upload started
+        // before GPU rendering is turned on, cannot undo the enable or keep that mesh on the CPU.
+        let old_flag = Arc::clone(&app.map.placing_ran_out);
+        placer.fail_uploads(true);
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 20, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_none());
+        app.run("ui.map.gpu", serde_json::json!({"on": true, "remember": false})).unwrap();
+        assert!(app.map.tilt_drape.placer().is_none(), "retained placer dropped on enable");
+        old_flag.store(true, Ordering::SeqCst);
+        leave_gpu_if_out_of_memory(&mut app);
+        assert!(app.map.places_tilt_on_gpu(), "late OOM from earlier enable ignored");
+        app.map.hand_tilt_placer();
+        let placer = app.map.tilt_drape.placer().expect("fresh placer on enable");
+        assert!(placer.shape_once_sent(&ctx, || ToPlace { id: 20, mesh: &mesh, ground: &ground, up: &up, cam }, rect, &cam).is_some());
+        // The placer gone while its upload runs (another project opened, or a system short of
+        // memory), and the upload then running out: still said, and nothing placed on the GPU.
+        for gone in ["another project", "short of memory"] {
+            let mut app = RustGisApp::with_sample();
+            app.map.render_state = Some(rs.clone());
+            app.map.hand_tilt_placer();
+            let placer = app.map.tilt_drape.placer().expect("placed on the GPU");
+            placer.hold_uploads(true);
+            placer.fail_uploads(true);
+            let kept = ToPlace { id: 3, mesh: &mesh, ground: &ground, up: &up, cam };
+            assert!(placer.shape(&ctx, kept, rect, &cam).is_none(), "{gone}: nothing on the GPU yet");
+            if gone == "another project" {
+                app.map.project = Some(1);
+                app.map.follow_project(2);
+            } else {
+                app.release_memory();
+            }
+            drop(placer);
+            assert!(app.map.tilt_drape.placer().is_none(), "{gone}: the placer let go");
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            while !app.map.placing_ran_out.load(Ordering::SeqCst) {
+                assert!(std::time::Instant::now() < end, "{gone}: the upload never ran out");
+                std::thread::sleep(std::time::Duration::from_millis(2)); // test-wait: the upload's worker has no signal a test can wait on.
+            }
+            leave_gpu_if_out_of_memory(&mut app);
+            assert!(!app.map.places_tilt_on_gpu(), "{gone}: placed on the CPU");
+            assert!(app.session.notices.last().is_some_and(|n| n.text.contains("3D layers")), "{gone}: said");
+            app.map.hand_tilt_placer();
+            assert!(app.map.tilt_drape.placer().is_none(), "{gone}: nothing sent to the GPU");
+        }
     }
 
     /// A map whose relief casts shadows is drawn again as the tile cache's generation moves, which

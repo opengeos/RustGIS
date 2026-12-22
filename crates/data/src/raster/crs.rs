@@ -367,47 +367,36 @@ pub struct CustomCrs {
     pub wkt: Option<String>,
 }
 
-/// The most custom systems one run keeps, besides ESRI's codes ([`Origin::Catalog`]).
+/// The most custom systems one run keeps, besides ESRI codes' own ([`CustomCrs::is_esri`]): there are
+/// only so many of those, so they need no limit.
 const MAX_CUSTOM: usize = 1024;
-/// The most of them typed as PROJ strings (`Crs::parse`): text from commands can't take the room
-/// files' own systems need.
+/// The most of them typed in a command, as WKT and as PROJ strings each: text from commands can't
+/// take the room files' own systems need.
 const MAX_TYPED: usize = 256;
 /// The name a system typed as a PROJ string gets.
 const TYPED_LABEL: &str = "Custom PROJ";
 
-/// Where a system in the run's table came from.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Origin {
-    /// A file, or WKT.
-    File,
-    /// A PROJ string typed by a user: counts against [`MAX_TYPED`] too.
-    Typed,
-    /// An ESRI code's own system, by its code or its definition ([`CustomCrs::is_esri`]): there are
-    /// only so many, so they need no limit, and don't count against [`MAX_CUSTOM`]. One read from a
-    /// file's WKT or GeoTIFF keys is a file's.
-    Catalog,
-}
-
-/// The run's custom systems; a [`Crs::Custom`] is a place in `entries`.
+/// The custom systems kept for the run, and how many of them were typed as WKT and as PROJ strings,
+/// and are ESRI codes' own.
 #[derive(Default)]
 struct CustomTable {
     entries: Vec<std::sync::Arc<CustomCrs>>,
-    /// How many of them were added as [`Origin::Catalog`].
-    catalog: usize,
+    typed_wkt: usize,
+    typed_proj: usize,
+    esri: usize,
 }
 
 impl CustomTable {
-    /// The place of `def`, when it is there already.
-    fn find(&self, def: &CustomCrs) -> Option<usize> {
-        self.entries.iter().position(|d| d.proj4 == def.proj4 && d.wkt == def.wkt)
-    }
-
-    /// An error when there is no room for one more system from `origin`.
-    fn room(&self, origin: Origin) -> Result<(), String> {
-        if origin != Origin::Catalog && self.entries.len().saturating_sub(self.catalog) >= MAX_CUSTOM {
+    /// Refuses one more system, `typed` in a command as WKT (`wkt`) or a PROJ string, when there is no room for it.
+    /// An ESRI code's own system needs none.
+    fn room(&self, typed: bool, wkt: bool) -> Result<(), String> {
+        if self.entries.len().saturating_sub(self.esri) >= MAX_CUSTOM {
             return Err("too many coordinate systems defined by files".into());
         }
-        if origin == Origin::Typed && self.entries.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
+        if typed && wkt && self.typed_wkt >= MAX_TYPED {
+            return Err("too many coordinate systems typed as WKT".into());
+        }
+        if typed && !wkt && self.typed_proj >= MAX_TYPED {
             return Err("too many coordinate systems typed as PROJ strings".into());
         }
         Ok(())
@@ -505,25 +494,23 @@ impl Crs {
         Crs::register(def, false)
     }
 
-    /// Adds a system to the run's table, once per definition, when there is room for one of its
-    /// [`Origin`] (`typed` as a PROJ string or not), checked under the same lock as the insertion.
-    fn register(def: CustomCrs, typed: bool) -> Result<Crs, String> {
-        let origin = match (def.is_esri(), typed) {
-            (true, _) => Origin::Catalog,
-            (_, true) => Origin::Typed,
-            _ => Origin::File,
-        };
+    /// Adds a system to the run's table; one `typed` as WKT counts against the WKT allowance and
+    /// one as a PROJ string against the PROJ strings' (`MAX_TYPED` each), checked under the same
+    /// lock as the insertion. A definition already in the table is returned as it is, without
+    /// counting again.
+    pub(super) fn register(def: CustomCrs, typed: bool) -> Result<Crs, String> {
+        let (wkt, esri) = (def.wkt.is_some(), def.is_esri());
         // Room in the table first, so a definition refused for want of it isn't built (and kept).
         {
             let t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
-            if t.find(&def).is_none() {
-                t.room(origin)?;
+            if !esri && !t.entries.iter().any(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
+                t.room(typed, wkt)?;
             }
         }
         def.transformer().map(|_| ()).map_err(|e| format!("{}: {e}", def.proj4))?;
         let mut t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
         let index = |i: usize| u32::try_from(i).map(Crs::Custom).map_err(|_| "too many coordinate systems defined by files".to_string());
-        if let Some(i) = t.find(&def) {
+        if let Some(i) = t.entries.iter().position(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
             // Keys a file brings fill in a system first known without them (from a saved project).
             if let Some(slot) = t.entries.get_mut(i)
                 && slot.geokeys.is_empty()
@@ -533,8 +520,13 @@ impl Crs {
             }
             return index(i);
         }
-        t.room(origin)?;
-        t.catalog += usize::from(origin == Origin::Catalog);
+        if esri {
+            t.esri += 1;
+        } else {
+            t.room(typed, wkt)?;
+            t.typed_wkt += usize::from(typed && wkt);
+            t.typed_proj += usize::from(typed && !wkt);
+        }
         t.entries.push(std::sync::Arc::new(def));
         index(t.entries.len() - 1)
     }
@@ -572,19 +564,24 @@ impl Crs {
     /// `VN-2000 / TM-3` (EPSG:5897, central meridian 105°), or `ENGINEERING` (any case) for a
     /// local engineering system in metres ([`Crs::Engineering`]). A bare `VN-2000` is ambiguous.
     pub fn parse(text: &str) -> Result<Crs, String> {
-        Self::parse_impl(text, std::convert::identity)
+        Self::parse_impl(text, std::convert::identity, false)
+    }
+
+    /// Like [`Crs::parse`], for text a command is given: WKT counts against `MAX_TYPED`.
+    pub fn parse_typed(text: &str) -> Result<Crs, String> {
+        Self::parse_impl(text, std::convert::identity, true)
     }
 
     /// Like [`Crs::parse`], with stable codes for malformed or ambiguous identifiers.
     /// Unknown catalog entries, WKT/PROJ failures and registration limits remain unclassified.
     pub fn parse_coded(text: &str) -> Result<Crs, String> {
-        Self::parse_impl(text, |detail| crate::error::ErrorCode::InvalidCrs.message(detail))
+        Self::parse_impl(text, |detail| crate::error::ErrorCode::InvalidCrs.message(detail), true)
     }
 
-    fn parse_impl(text: &str, invalid: impl Fn(String) -> String) -> Result<Crs, String> {
+    fn parse_impl(text: &str, invalid: impl Fn(String) -> String, typed_wkt: bool) -> Result<Crs, String> {
         let t = text.trim();
         if t.contains('[') {
-            return super::wkt::crs_from_wkt(t);
+            return super::wkt::crs_from_wkt_as(t, typed_wkt);
         }
         if t.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("+proj=")) {
             if t.len() > 1024 {
@@ -4117,21 +4114,25 @@ mod tests {
     /// Files' own systems and typed ones still have their limits, whatever ESRI codes were used.
     #[test]
     fn files_and_typed_systems_keep_their_limits() {
-        let of = |n: usize, label: &str| {
-            let one = std::sync::Arc::new(CustomCrs { label: label.into(), ..CustomCrs::default() });
-            vec![one; n]
-        };
-        let files = "too many coordinate systems defined by files";
-        for catalog in [0, 2 * MAX_CUSTOM] {
-            let table = |n: usize, label: &str| CustomTable { entries: [of(catalog, "ESRI:1"), of(n, label)].concat(), catalog };
-            let (last, full) = (table(MAX_CUSTOM - 1, "f"), table(MAX_CUSTOM, "f"));
-            assert_eq!((last.room(Origin::File), full.room(Origin::File)), (Ok(()), Err(files.to_string())), "{catalog}");
-            assert_eq!((last.room(Origin::Typed), full.room(Origin::Typed)), (Ok(()), Err(files.to_string())), "{catalog}");
-            assert_eq!(full.room(Origin::Catalog), Ok(()), "{catalog}");
-            let (last, full) = (table(MAX_TYPED - 1, TYPED_LABEL), table(MAX_TYPED, TYPED_LABEL));
-            let typed = "too many coordinate systems typed as PROJ strings".to_string();
-            assert_eq!((last.room(Origin::Typed), full.room(Origin::Typed)), (Ok(()), Err(typed)), "{catalog}");
-            assert_eq!(full.room(Origin::File), Ok(()), "{catalog}");
+        for esri in [0, 2 * MAX_CUSTOM] {
+            let table = |n: usize, typed_wkt: usize, typed_proj: usize| CustomTable {
+                entries: vec![Default::default(); esri + n],
+                typed_wkt,
+                typed_proj,
+                esri,
+            };
+            let kinds = [(false, false), (false, true), (true, false), (true, true)];
+            let files = Err("too many coordinate systems defined by files".to_string());
+            for (typed, wkt) in kinds {
+                assert_eq!(table(MAX_CUSTOM - 1, 0, 0).room(typed, wkt), Ok(()), "{esri} {typed} {wkt}");
+                assert_eq!(table(MAX_CUSTOM, 0, 0).room(typed, wkt), files, "{esri} {typed} {wkt}");
+            }
+            let full = |what: &str| Err(format!("too many coordinate systems typed as {what}"));
+            let last = table(2 * MAX_TYPED, MAX_TYPED - 1, MAX_TYPED - 1);
+            assert_eq!((last.room(true, true), last.room(true, false)), (Ok(()), Ok(())), "{esri}");
+            let typed = table(2 * MAX_TYPED, MAX_TYPED, MAX_TYPED);
+            assert_eq!((typed.room(true, true), typed.room(true, false)), (full("WKT"), full("PROJ strings")), "{esri}");
+            assert_eq!((typed.room(false, true), typed.room(false, false)), (Ok(()), Ok(())), "{esri}");
         }
     }
 

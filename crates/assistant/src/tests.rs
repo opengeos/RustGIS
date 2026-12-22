@@ -251,6 +251,123 @@ fn file_access_needs_approval() {
     assert!(tool_msg["content"].as_str().is_some_and(|t| t.contains("declined")));
 }
 
+/// Excluding from Needs attention saves the reason as the user's: the assistant asks before each,
+/// at every level, with the reason and how much it excludes on the card (#5245). Including runs
+/// as other project edits do.
+#[test]
+fn excluding_from_needs_attention_asks_with_the_reason_at_every_level() {
+    for full in [false, true] {
+        let mut s = sample();
+        let mut a = Agent::new(cfg("openai"), &s);
+        if full {
+            a.set_access(crate::AssistantAccess::Full);
+        }
+        assert!(matches!(a.ask("these are fine", &s), Step::Send(_)));
+        let excluded = |s: &Session| !s.map().layer_by_name("Countries").unwrap().exclusions.is_empty();
+        let whole = json!({"command": "attention.exclude", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "layer", "reason": "drawn by hand"}});
+        assert_eq!(a.receive(a.generation(), ok(call("c1", "run_command", whole.clone())), &mut s), Step::Confirm, "full: {full}");
+        let review = a.pending_review().expect("a card");
+        assert!(review.why.contains("whole layer") && review.why.ends_with("drawn by hand"), "{}", review.why);
+        assert!(review.details.iter().any(|d| d.targets.iter().any(|t| t.ends_with("Countries"))), "{:?}", review.details);
+        assert!(!a.pending(&s).unwrap().2, "asked each time, never for the whole conversation");
+        assert!(matches!(answer(&mut a, false, false, &mut s), Step::Send(_)));
+        assert!(!excluded(&s), "declined: nothing excluded");
+        // By shape: the card counts them.
+        let shapes = json!({"command": "attention.exclude", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature",
+            "fingerprints": ["00000000000000000000000000000001", "00000000000000000000000000000002"], "reason": "surveyed"}});
+        assert_eq!(a.receive(a.generation(), ok(call("c2", "run_command", shapes)), &mut s), Step::Confirm);
+        let why = &a.pending_review().expect("a card").why;
+        assert!(why.contains("2 shapes") && why.ends_with("surveyed"), "{why}");
+        assert!(matches!(answer(&mut a, true, false, &mut s), Step::Send(_)));
+        assert!(excluded(&s), "allowed: excluded");
+        // Taking it back runs without asking.
+        let include = json!({"command": "attention.include", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature", "reason": "surveyed"}});
+        assert!(matches!(a.receive(a.generation(), ok(call("c3", "run_command", include)), &mut s), Step::Send(_)));
+        assert!(!excluded(&s));
+        let one = json!({"command": "attention.exclude", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature",
+            "fingerprints": ["0000000000000000000000000000000a", " 0000000000000000000000000000000A"], "reason": "surveyed"}});
+        assert_eq!(a.receive(a.generation(), ok(call("c4", "run_command", one)), &mut s), Step::Confirm);
+        let why = &a.pending_review().expect("a card").why;
+        assert!(why.contains("with 1 shape out"), "{why}");
+    }
+}
+
+/// Exclusions a script or a task makes are each on the card with their reason, beside what else
+/// the run needs, and a reason the card would have to mask is refused.
+#[test]
+fn every_exclusion_a_script_or_task_makes_is_on_the_card() {
+    let exclude = |layer: &str, reason: &str| json!({"layer": layer, "kind": "geometry-invalid", "scope": "layer", "reason": reason});
+    for full in [false, true] {
+        let mut s = sample();
+        let steps = json!([
+            {"title": "One", "command": "attention.exclude", "params": exclude("Countries", "drawn by hand")},
+            {"title": "Two", "command": "attention.exclude", "params": exclude("Cities", "checked on site")},
+        ]);
+        s.run("task.new", &json!({"name": "Tidy", "steps": steps})).unwrap();
+        let two = format!(
+            "attention.exclude {}\nattention.exclude {}",
+            exclude("Countries", "drawn by hand"),
+            exclude("Cities", "checked on site")
+        );
+        let query = format!("layer.addSql {}\n{two}", json!({"sql": "FROM t", "database": "/data/x.duckdb"}));
+        for (name, args) in [
+            ("run_command", json!({"command": "task.run", "params": {"task": "Tidy"}})),
+            ("run", json!({"script": two})),
+            ("run", json!({"script": query})),
+        ] {
+            let mut a = Agent::new(cfg("openai"), &s);
+            if full {
+                a.set_access(crate::AssistantAccess::Full);
+            }
+            a.ask("tidy up", &s);
+            assert_eq!(a.receive(a.generation(), ok(call("many", name, args.clone())), &mut s), Step::Confirm, "full: {full}, {args}");
+            let review = a.pending_review().expect("a card");
+            for reason in ["drawn by hand", "checked on site"] {
+                assert_eq!(review.why.matches(reason).count(), 1, "full: {full}, {}", review.why);
+                let shown = std::iter::once(&review.explanation).chain(&review.words);
+                assert_eq!(shown.filter(|(_, fields)| fields.iter().any(|(_, v)| v == reason)).count(), 1, "{review:?}");
+            }
+            assert!(!review.secrets_hidden, "{review:?}");
+            answer(&mut a, false, false, &mut s);
+            assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()), "declined: nothing excluded");
+        }
+    }
+    let mut s = sample();
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.ask("tidy up", &s);
+    let args = json!({"command": "attention.exclude", "params": exclude("Countries", "see https://example.invalid/a?token=RGSYNTH_reason_secret")});
+    assert!(matches!(a.receive(a.generation(), ok(call("masked", "run_command", args)), &mut s), Step::Send(_)));
+    assert!(
+        a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("give the reason without it")))
+    );
+    // One the command refuses is refused before the card, with the command's words.
+    let long = "x".repeat(501);
+    for (fingerprints, reason, said) in [
+        (Value::Null, "surveyed", "fingerprints is required"),
+        (json!(["zz"]), "surveyed", "32 hexadecimal digits"),
+        (json!(["00000000000000000000000000000001"]), " ", "reason is required"),
+        (json!(["00000000000000000000000000000001"]), long.as_str(), "at most 500"),
+    ] {
+        let mut params = exclude("Countries", reason);
+        params["scope"] = json!("feature");
+        params["fingerprints"] = fingerprints;
+        let args = json!({"command": "attention.exclude", "params": params});
+        let mut a = Agent::new(cfg("openai"), &s);
+        a.ask("tidy up", &s);
+        assert!(matches!(a.receive(a.generation(), ok(call("bad", "run_command", args)), &mut s), Step::Send(_)), "{said}");
+        assert!(a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains(said))), "{said}");
+    }
+    // One that leaves the layer to whichever is active, which the card couldn't name.
+    let mut params = exclude("Countries", "surveyed");
+    params["layer"] = Value::Null;
+    let mut a = Agent::new(cfg("openai"), &s);
+    a.ask("tidy up", &s);
+    let args = json!({"command": "attention.exclude", "params": params});
+    assert!(matches!(a.receive(a.generation(), ok(call("active", "run_command", args)), &mut s), Step::Send(_)));
+    assert!(a.transcript.iter().any(|e| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("layer is required"))));
+    assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()));
+}
+
 #[test]
 fn connection_management_requires_fresh_approval_but_can_run_in_app() {
     let mut s = Session::new(Project::default());
@@ -3603,6 +3720,45 @@ fn tool_output_truncation_is_valid_json() {
     }
 }
 
+/// #5323: GCP commands can opt into pages that remain structured MCP results instead of the generic 40 KB preview.
+#[test]
+fn large_gcp_command_pages_fit_the_mcp_result_budget() {
+    let mut s = sample();
+    let points: Vec<Value> = (0..rustgis_engine::data::gcp_file::MAX_POINTS)
+        .map(|i| {
+            let n = i as f64;
+            json!([n + 0.123_456_789, n + 0.987_654_321, -123.456_789_012_345 + n / 10_000.0, 45.678_901_234_567 + n / 10_000.0])
+        })
+        .collect();
+    let command =
+        |id: &str, params: Value| ToolCall { id: "gcp".into(), name: "run_command".into(), args: json!({"command": id, "params": params}) };
+
+    let write = command("raster.gcpWrite", json!({"points": &points, "crs": "EPSG:4326", "format": "csv"}));
+    let preview: Value = serde_json::from_str(&run_tool_call(&mut s, &write).unwrap()).unwrap();
+    assert_eq!(preview["truncated"], true, "the unchanged full answer still follows the shared MCP budget");
+
+    let page = command("raster.gcpWrite", json!({"points": &points, "crs": "EPSG:4326", "format": "csv", "offset": 0, "limit": 6000}));
+    let page_text = run_tool_call(&mut s, &page).unwrap();
+    assert!(page_text.len() <= tools::MAX_RESULT);
+    let page: Value = serde_json::from_str(&page_text).unwrap();
+    assert_eq!((page["offset"].as_u64(), page["next_offset"].as_u64()), (Some(0), Some(6000)));
+    assert!(page["total_bytes"].as_u64().is_some_and(|bytes| bytes > tools::MAX_RESULT as u64));
+
+    let full = s.run("raster.gcpWrite", &json!({"points": &points, "crs": "EPSG:4326", "format": "csv"})).unwrap();
+    let text = full["text"].as_str().unwrap();
+    let read = command("raster.gcpRead", json!({"text": text, "format": "csv"}));
+    let preview: Value = serde_json::from_str(&run_tool_call(&mut s, &read).unwrap()).unwrap();
+    assert_eq!(preview["truncated"], true);
+
+    let read_page = command("raster.gcpRead", json!({"text": text, "format": "csv", "offset": 900, "limit": 100}));
+    let page_text = run_tool_call(&mut s, &read_page).unwrap();
+    assert!(page_text.len() <= tools::MAX_RESULT);
+    let page: Value = serde_json::from_str(&page_text).unwrap();
+    assert_eq!((page["offset"].as_u64(), page["total_points"].as_u64()), (Some(900), Some(1000)));
+    assert_eq!(page["points"].as_array().map(Vec::len), Some(100));
+    assert!(page.get("next_offset").is_none());
+}
+
 /// A client with a small output budget can recover an entire document through complete-line continuation.
 #[test]
 fn documentation_reads_resume_without_gaps() {
@@ -6033,6 +6189,22 @@ fn permission_policy_real_plugin_approval_and_changed_first_card() {
     answer(&mut a, true, false, &mut s);
     assert!(s.map().layer_by_name("No stale rename").is_none());
     assert!(a.transcript.iter().any(|e| matches!(e,Entry::Tool{error:true,result,..} if result.contains("changed"))));
+    // An exclusion a plugin forwards isn't in the plan approved, so it is refused at each level.
+    for full in [false, true] {
+        let mut a = Agent::new(cfg("openai"), &s);
+        if full {
+            a.set_access(crate::AssistantAccess::Full);
+        }
+        a.ask("tidy up", &s);
+        let exclude = json!({"layer":"Countries","kind":"geometry-invalid","scope":"layer","reason":"fine"});
+        let args = json!({"command":"plugin:assistant-policy-real/f","params":{"op":"attention.exclude","params":exclude}});
+        if a.receive(a.generation(), ok(call("forwarded", "run_command", args)), &mut s) == Step::Confirm {
+            answer(&mut a, true, false, &mut s);
+        }
+        assert!(s.map().layers.iter().all(|l| l.exclusions.is_empty()), "full: {full}");
+        let refused = |e: &Entry| matches!(e, Entry::Tool { error: true, result, .. } if result.contains("it saves a reason as yours"));
+        assert!(a.transcript.iter().any(refused), "full: {full}, {:?}", a.transcript);
+    }
     // The actual first shown item card also retains its original executable content.
     s.run("task.new", &json!({"name":"Shown item","steps":[{"title":"Visibility","command":"layer.visibility","params":{"layer":"Cities","visible":false}}]}))
         .unwrap();
