@@ -7,7 +7,7 @@ use crate::widgets::Dragged;
 use egui::Ui;
 use rustgis_engine::map::layout::{
     ChartForm, ChartOrder, Element, ElementKind, Layout, MAX_CHART_BARS, MAX_CHART_DECIMALS, Orientation, TextAlign, chart_form_refusal,
-    chart_stack_refusal,
+    chart_stack_refusal, range_axis,
 };
 use rustgis_engine::map::report::StatKind;
 use serde_json::{Value, json};
@@ -346,7 +346,8 @@ fn facing_rows(
     let input_label = ui.label(tl!("Maximum"));
     ui.horizontal(|ui| {
         // As the chart reads it: a maximum not above 0 isn't used but by a range (#5314).
-        let fixed = e.kind.chart_look_in(drawn).and_then(|l| l.max);
+        let look = e.kind.chart_look_in(drawn).unwrap_or_default();
+        let fixed = look.max;
         let mut auto = fixed.is_none();
         if ui.checkbox(&mut auto, tl!("Automatic")).labelled_by(input_label.id).changed() {
             // Fixed, it starts from where its bars reach, so none runs past it yet.
@@ -356,12 +357,10 @@ fn facing_rows(
                 };
                 let data = m.layer_by_name(layer).and_then(|layer| e.kind.chart_data_of(layer, &env));
                 // A range reaches its second values too, and may end at or below 0 (#5314).
-                Ok(data
-                    .map(|data| match drawn {
-                        ChartForm::Range => data.range_span().1,
-                        _ => rustgis_engine::render::layout::chart_span(&data).1,
-                    })
-                    .filter(|v| v.is_finite() && (*v > 0.0 || drawn == ChartForm::Range)))
+                Ok(data.and_then(|data| match drawn {
+                    ChartForm::Range => range_limit(data.range_span(), look.min, look.max, false),
+                    _ => Some(rustgis_engine::render::layout::chart_span(&data).1).filter(|v| *v > 0.0),
+                }))
             };
             let to = if auto { Ok(json!("auto")) } else { reach().map(|reach| json!(reach.unwrap_or(100.0))) };
             match to {
@@ -384,4 +383,33 @@ fn facing_rows(
         }
     });
     ui.end_row();
+}
+
+/// Where a range (#5314) of values from `lo` to `hi` starts (`minimum`) or ends its scale now, to fix
+/// it there: clear of the other end where that one is fixed past it. None without values.
+fn range_limit((lo, hi): (f64, f64), min: Option<f64>, max: Option<f64>, minimum: bool) -> Option<f64> {
+    let (start, end) = range_axis(lo, hi, min, max)?;
+    let step = (hi - lo).max(1.0);
+    Some(if minimum {
+        max.filter(|m| start >= *m).map_or(start, |m| m - step)
+    } else {
+        min.filter(|m| end <= *m).map_or(end, |m| m + step)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::range_limit;
+
+    /// Fixed from the Format pane, a range's end (#5314) is where its scale is now, or clear of the
+    /// other end where that is fixed past it.
+    #[test]
+    fn a_ranges_fixed_end_is_clear_of_its_other() {
+        assert_eq!(range_limit((12.0, 20.0), None, None, true), Some(12.0));
+        assert_eq!(range_limit((12.0, 20.0), None, None, false), Some(20.0));
+        assert_eq!(range_limit((5.0, 5.0), None, None, false), Some(6.0), "above equal ends");
+        assert_eq!(range_limit((12.0, 20.0), Some(30.0), None, false), Some(38.0));
+        assert_eq!(range_limit((12.0, 20.0), None, Some(2.0), true), Some(-6.0));
+        assert_eq!(range_limit((f64::INFINITY, f64::NEG_INFINITY), None, None, true), None);
+    }
 }
