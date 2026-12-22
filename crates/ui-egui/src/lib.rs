@@ -9988,7 +9988,7 @@ impl RustGisApp {
 
     /// Says why a download or a window's read failed, and answers the command waiting for it.
     /// Its toast says it as the command that asked for the download: what it was to add, and that
-    /// nothing was added.
+    /// nothing was added when that is all the command does.
     fn landed_failed(&mut self, id: u64, url: &str, p: &Value, e: String) {
         // Asked before the claim is given up below.
         let asked = self.session.download_asked(id);
@@ -10002,7 +10002,10 @@ impl RustGisApp {
         self.session.notify(why.clone(), true);
         if let Some((Some(command), on)) = asked {
             let file = diagnosticlog::added_file("layer.addDownload", &json!({ "url": url }));
-            self.session.keep_failure_as(mark, command, &why, on, file, rustgis_engine::data::cmd_error::Outcome::NotAdded);
+            // Another command may have added something before it asked for this.
+            use rustgis_engine::data::cmd_error::Outcome;
+            let outcome = if diagnosticlog::ADDS.contains(&command) { Outcome::NotAdded } else { Outcome::NotStated };
+            self.session.keep_failure_as(mark, command, &why, on, file, outcome);
         }
     }
 

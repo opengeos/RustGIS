@@ -1435,7 +1435,7 @@ pub(crate) fn failure_heading(session: &Session, command: &str, failed: &Failed,
 }
 
 /// The commands that add a file to the map, whose failure names that file while no layer does.
-const ADDS: [&str; 8] = [
+pub(crate) const ADDS: [&str; 8] = [
     "layer.addData",
     "layer.addDataBytes",
     "layer.addDataText",
@@ -1790,8 +1790,10 @@ fn entry(
                 }
                 if standalone {
                     // A source is a command id (kept as written) or one of the history's own words.
+                    // Work that failed before a command ran has the command it was asked for by.
+                    let asked = record.failed.as_ref().and_then(|failed| failed.asked);
                     let source = match record.source.as_str() {
-                        "Application" => tl!("Application"),
+                        "Application" => asked.unwrap_or(tl!("Application")),
                         "Network" => tl!("Network"),
                         "Plugin" => tl!("Plugin"),
                         command => command,
@@ -2101,6 +2103,26 @@ edit.addPoint {"x":7.44,"y":46.95}"#,
             assert!(h.query_by_label("What happened").is_none());
             assert!(h.query_by_label_contains(command).is_some());
         }
+    }
+
+    #[test]
+    fn a_failure_before_any_run_has_the_command_asked_for_in_history() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::cmd_error::Outcome;
+        let mut session = rustgis_engine::Session::new(rustgis_engine::Project::default());
+        let on = session.started_on(session.opened, session.map().instance_id(), None);
+        let mark = session.notice_mark();
+        session.notify("roads.geojson: HTTP 404", true);
+        session.keep_failure_as(mark, "layer.addUrl", "roads.geojson: HTTP 404", on, None, Outcome::NotAdded);
+        let record = session.diagnostics.records().pop().unwrap();
+        assert!(record.run.is_none());
+        let id = record.id;
+        let mut h = egui_kittest::Harness::new_ui(move |ui| {
+            super::entry(ui, &record, &crate::theme::Tokens::light(), true, None, &mut None, &mut Some(id));
+        });
+        h.run();
+        assert!(h.query_by_label("layer.addUrl").is_some());
+        assert!(h.query_by_label("Application").is_none());
     }
 
     #[test]

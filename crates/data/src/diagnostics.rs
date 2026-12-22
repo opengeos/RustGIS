@@ -559,6 +559,18 @@ pub(crate) fn path_secrets_redacted(address: &str) -> String {
     out
 }
 
+/// Whether a schemeless value given as a file's path holds a credential, as a connection string or
+/// in a folder's name. Asked before its last part is taken as a file name: that drops the name that
+/// marks the credential, and [`redact`] could no longer tell it.
+pub fn path_holds_secret(path: &str) -> bool {
+    // A drive's colon isn't a login's (`C:\data\roads@2x.geojson`).
+    let path = match path.trim().as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => path.trim().get(2..).unwrap_or(path),
+        _ => path,
+    };
+    redact_parameter(path) != path || path.rsplit_once('/').is_some_and(|(parent, _)| path_secrets_redacted(parent) != parent)
+}
+
 /// Text that has been through [`redact`]. Only [`Redacted::new`] makes one, so a path that takes
 /// a `Redacted` (the history's bound-only [`History::push_redacted`]) can't be handed raw text.
 #[derive(Clone, Debug, PartialEq, Eq)]
