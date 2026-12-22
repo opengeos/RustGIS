@@ -7114,6 +7114,10 @@ impl RustGisApp {
             "ui.map.gpu" => {
                 self.map.gpu_enabled = p.get("on").and_then(Value::as_bool).unwrap_or(!self.map.gpu_enabled);
                 self.map.gpu_turned_off = !self.map.gpu_enabled;
+                // An upload that ran out before this doesn't undo turning it on.
+                if self.map.gpu_enabled {
+                    self.map.placing_ran_out.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
                 // `"remember": false` turns it on or off for this visit only (a `?gpu` link).
                 if p.get("remember").and_then(Value::as_bool) != Some(false) {
                     self.save_pref("ui.map.gpu", if self.map.gpu_enabled { "1" } else { "0" });

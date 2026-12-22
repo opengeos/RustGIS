@@ -155,9 +155,9 @@ pub(crate) struct Placer {
     /// by its `id` (0: none): the CPU places that one. After any other failure the next mesh kept
     /// is tried on the GPU again, so one failed send doesn't leave the card unused for the session.
     failed: AtomicU64,
-    /// A worker found the card out of memory, caught by its own error scope rather than the
-    /// device's handler: taken by the map view ([`Placer::take_ran_out`]), which places on the CPU
-    /// from then on, until the GPU is turned on.
+    /// Set when a worker finds the card out of memory, caught by its own error scope rather than
+    /// the device's handler: the map view's ([`Placer::reporting_ran_out_to`]), which it takes to
+    /// place on the CPU from then on, until the GPU is turned on.
     ran_out: Arc<AtomicBool>,
     #[cfg(test)]
     test: TestHooks,
@@ -483,9 +483,10 @@ impl Placer {
         }
     }
 
-    /// Whether a worker found the card out of memory since this was last asked.
-    pub(crate) fn take_ran_out(&self) -> bool {
-        self.ran_out.swap(false, Ordering::SeqCst)
+    /// Has the workers report running out of memory to `ran_out`, which outlives this placer.
+    pub(crate) fn reporting_ran_out_to(mut self, ran_out: Arc<AtomicBool>) -> Self {
+        self.ran_out = ran_out;
+        self
     }
 
     /// Lets go of the mesh on the GPU and stops the one being sent (no longer kept, or the map
