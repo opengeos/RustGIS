@@ -198,7 +198,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read. A layout chart drawn as a range gives it for the rows it leaves out with a value in only one of its two fields, past its "bars" limit or past a number's range, and the features with no number in them.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -212,9 +212,10 @@ A feature's geometry could not be read or written, or its place can't be given i
 
 ### `dropped.mask` { #dropped.mask }
 
-A layer's mask was cleared because the destination map has no compatible mask layer by that name.
+A layer's mask was cleared because its map no longer has a compatible mask layer by that name.
 
-**Where you see it:** Paste Layers and Add Layer File.
+**Where you see it:** Paste Layers, Add Layer File, and removing a polygon or raster layer that
+masks another layer (including as part of removing a group).
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
@@ -586,7 +587,7 @@ Labels were locked while a labelled layer drawn from the rows read for the view 
 
 A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map that isn't tilted: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.
 
-**Where you see it:** in the map view, for the active map (not yet for the second map of a side-by-side view), when it is a flat Web Mercator map not tilted, for each tile layer drawn at an opacity above 0 that can draw labels: vector tiles, a vector tile archive or a map style whose style has a shown symbol layer, or is still loading, and an archive whose type isn't known yet. A layer is named when Lock takes its lock, or when it starts drawing while Lock holds (added, shown, raised from opacity 0, picked as the basemap, read at last after a failed read, or the view flattened), once for each lock while the map stays active (a map made active again names its layers again), whether or not any of its labels show yet. A layer renamed, or a dated one whose address the time slider changes, is named again. While Pause is on, tile labels are hidden by Pause, and the notice names them all the same. Not named: raster tiles, vector tiles drawn in shapes alone (layers a service named, or your own style layers without a symbol layer), or a style of pictures alone, such as a satellite basemap's. A style whose label layers take their data from a source the style doesn't have is still named, though it draws no labels: the style's own notice says what it left out. Labels already on screen can stay until the map next redraws; a tilted view places every label afresh, so it still shows them.
+**Where you see it:** in the map view, for the active map and the second map of a side-by-side view, when it is a flat Web Mercator map not tilted, for each tile layer drawn at an opacity above 0 that can draw labels: vector tiles, a vector tile archive or a map style whose style has a shown symbol layer drawing from a source in the style (with a `source-layer` for vector sources), or is still loading, and an archive whose type isn't known yet. A layer is named when Lock takes its lock, or when it starts drawing while Lock holds (added, shown, raised from opacity 0, picked as the basemap, read at last after a failed read, or the view flattened), once for each lock on that map (switching to another map and back while the lock holds does not name its layers again), whether or not any of its labels show yet. Renaming a layer or stepping its dated address with the time slider does not name it again. While Pause is on, tile labels are hidden by Pause, and the notice names them all the same. Not named: raster tiles, vector tiles drawn in shapes alone (layers a service named, or your own style layers without a symbol layer), a style of pictures alone (such as a satellite basemap's), or a style whose symbol layers lack a matching vector source or `source-layer` (the style's own notice says what it left out). Labels already on screen can stay until the map next redraws; a tilted view places every label afresh, so it still shows them.
 
 **What to do:** Turn Lock off to see them again, and Pause too if it is on.
 
@@ -665,6 +666,14 @@ Elevation tiles of a hillshade or color-relief layer couldn't be read (a server 
 
 **What to do:** Check the layer's elevation tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for).
 
+### `dropped.raster-tiles` { #dropped.raster-tiles }
+
+Tiles of a raster-dem source drawn by a plain raster layer (not hillshade or color relief) couldn't be read (a server error, a timeout or a tile that isn't a picture), so their parts of the layer's picture were left out.
+
+**Where you see it:** the map view, an export or a layout map frame when a plain `raster` style layer draws a `raster-dem` source and a tile in view fails. Ordinary raster tile failures aren't this loss: they remain plain tiles-left-out notices with no loss code. A tile the server has no data for (HTTP 404 or 410) also isn't this loss: the notice for those says how many tiles had no data. The notice gives how many tiles failed and why the first did.
+
+**What to do:** Check the raster-dem source's tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for).
+
 ### `dropped.elevation-tiles` { #dropped.elevation-tiles }
 
 Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.
@@ -703,12 +712,15 @@ Changed means data is still there but was altered, such as cut short or rounded.
 
 ### `dropped.chart-shape` { #dropped.chart-shape }
 
-A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.
+A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.
 
 **Where you see it:** adding or changing a layout chart drawn as a treemap, and exporting a layout
 or a report that shows one. The notice says how many bars got no box, how many boxes are drawn
 under a point across, how many lines of its key are cut short, or that its title or its key leaves
 its boxes no room. A box too small for its text isn't a loss: the key under the boxes names it.
+
+A layout chart drawn as a range says it too when its second field is gone from its layer, so it is
+drawn as bars, when a row runs past its maximum, and when its box leaves its rows no room.
 
 **What to do:** Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower "bars" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum.
 
@@ -1175,6 +1187,22 @@ The file says its coordinates are on a flat local plane without saying their uni
 **Where you see it:** reading a GeoPackage table in the undefined Cartesian system (srs_id -1), or a GeoTIFF or a coordinate system given as WKT (a .prj file, a GeoPackage's definition, a command's crs) that names a local system without a unit; a plugin tool's result, run on a local engineering drawing, that names no coordinate system.
 
 **What to do:** If the coordinates are in another unit, or have a place on the globe, give the coordinate system ("crs" when adding the data, or Define Projection).
+
+### `assumed.image-size` { #assumed.image-size }
+
+A control point file says the size of the image it was made for, and the layer's file has another size, so RustGIS read the points' pixel positions as they are.
+
+**Where you see it:** loading an IIIF Georeference Annotation, whose target names the width and height of its image, in the Georeference section (`raster.gcpRead` gives the size as `target`).
+
+**What to do:** Check the points on the layer. If the layer is a scaled copy of that image, scale the columns and rows of the points by the ratio of the two sizes, or load the points on the image they were made for.
+
+### `assumed.points-format` { #assumed.points-format }
+
+A control point file starts its header with mapX, as a QGIS points file does, but has no residual column, so RustGIS read it as a CSV: the rows are the sourceY it holds, not with their sign changed.
+
+**Where you see it:** loading a control point file whose name doesn't end in .points, or a `raster.gcpRead` with no `format`, in the Georeference section.
+
+**What to do:** If the file is a QGIS points file, load it as a QGIS points file (format "points" in raster.gcpRead; the pane does this for a .points name).
 
 ### `assumed.band-colours` { #assumed.band-colours }
 

@@ -779,13 +779,18 @@ fn small_menu_with(
 }
 
 /// Shows the menu `opener` opens, closed as `close` says. Where the menu was taller than the
-/// window has room for under `opener`, its body scrolls, with a scroll bar beside its rows, so it
-/// opens there with its last rows in reach in a short window or a long language; a menu that fits
-/// is laid out as it always was.
+/// window has room for on the roomier side of `opener`, its body scrolls, with a scroll bar beside
+/// its rows, so it opens there with its last rows in reach in a short window or a long language; a
+/// menu that fits is laid out as it always was.
 pub(crate) fn show_menu<R>(opener: &Response, close: egui::PopupCloseBehavior, add: impl FnOnce(&mut Ui) -> R) -> Option<R> {
     let ctx = opener.ctx.clone();
-    // Less the menu's frame, above and below, and a gap from the window's edge.
-    let room = (ctx.content_rect().bottom() - opener.rect.bottom() - 24.0).max(120.0);
+    // Less the menu's frame and a gap from the window's edge. egui opens the popup on whichever
+    // side fits, so a button in a bottom bar must lend it the room above rather than the sliver
+    // below the button.
+    let window = ctx.content_rect();
+    let above = opener.rect.top() - window.top();
+    let below = window.bottom() - opener.rect.bottom();
+    let room = (above.max(below) - 24.0).max(120.0);
     // The menu's height last frame.
     let tall = opener.id.with("menu_body_height");
     // Whether the press under way began on the scroll bar: egui forgets where a press was by the
@@ -1033,6 +1038,40 @@ pub(crate) fn selectable_menu_row(ui: &mut Ui, icon: &str, label: &str, selected
     menu_icon(ui, &response, icon);
     response
 }
+
+/// A row of a menu that closes on a pick: a dot before the current choice, and no fill of its own
+/// (a filled row is the one under the pointer or the keyboard). A menu that stays open has radio
+/// buttons instead.
+pub(crate) fn choice_row(ui: &mut Ui, selected: bool, label: impl Into<egui::WidgetText>) -> Response {
+    let label = label.into();
+    let text = label.text().to_string();
+    let response = ui.add(choice_button(ui, selected, label));
+    choice_info(ui, &response, selected, &text);
+    response
+}
+
+/// The button of [`choice_row`], for a row with more than a label. Give its response to
+/// [`choice_info`].
+pub(crate) fn choice_button<'a>(ui: &Ui, selected: bool, atoms: impl egui::IntoAtoms<'a>) -> egui::Button<'a> {
+    // As wide with no dot, so that the labels line up.
+    let dot = egui::Atom::paint(vec2(ui.spacing().icon_width, 0.0), move |ui, args| {
+        if selected {
+            ui.painter().circle_filled(args.rect.center(), CHOICE_DOT_R, args.fallback_text_color);
+        }
+    });
+    let mut atoms = atoms.into_atoms();
+    atoms.push_left(dot);
+    // Not `selected`, which fills the row.
+    egui::Button::new(atoms).frame(true).frame_when_inactive(false)
+}
+
+/// Tells screen readers that a [`choice_button`] named `text` is one of several choices.
+pub(crate) fn choice_info(ui: &Ui, response: &Response, selected: bool, text: &str) {
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, ui.is_enabled(), selected, text));
+}
+
+/// The radius of the dot before a menu's current choice.
+const CHOICE_DOT_R: f32 = 3.2;
 
 /// A menu row with an icon that opens a submenu of `add`'s rows, at least [`SUBMENU_MIN_W`]
 /// wide: in a menu of [`menu_item`] rows, as tall as they are.
@@ -1936,3 +1975,29 @@ mod tests {
 
 #[cfg(test)]
 mod split_tests;
+
+/// The shapes a menu holding `rows` drew over its own frame, in the last frame: not those of what
+/// lies under the menu.
+#[cfg(test)]
+pub(crate) fn menu_shapes(output: &egui::FullOutput, rows: Rect) -> Vec<egui::Shape> {
+    fn flatten(shape: &egui::Shape, out: &mut Vec<egui::Shape>) {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| flatten(s, out)),
+            s => out.push(s.clone()),
+        }
+    }
+    let mut shapes = Vec::new();
+    output.shapes.iter().for_each(|s| flatten(&s.shape, &mut shapes));
+    let frame = shapes.iter().rposition(|s| matches!(s, egui::Shape::Rect(r) if r.fill.a() > 0 && r.rect.contains_rect(rows)));
+    shapes.split_off(frame.expect("the menu has a frame") + 1)
+}
+
+/// The centre and radius of each filled circle of `shapes` in `row`.
+#[cfg(test)]
+pub(crate) fn dots_in(shapes: &[egui::Shape], row: Rect) -> Vec<(egui::Pos2, f32)> {
+    let dot = |s: &egui::Shape| match s {
+        egui::Shape::Circle(c) if c.fill.a() > 0 && row.contains(c.center) => Some((c.center, c.radius)),
+        _ => None,
+    };
+    shapes.iter().filter_map(dot).collect()
+}

@@ -881,6 +881,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-chart-outline", command_uses_chart_outline),
     ("layout-chart-treemap", command_uses_chart_treemap),
     ("layout-chart-percent", command_uses_chart_percent),
+    ("layout-chart-range", command_uses_chart_range),
     ("layout-table-look", command_uses_table_look),
     ("layout-table-rows", command_uses_table_rows),
     ("layout-table-in-frame", command_uses_table_in_frame),
@@ -933,6 +934,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::DBF_ENCODING, command_uses_dbf_encoding),
     (super::LIDAR_CRS_OVERRIDE, command_uses_lidar_crs_override),
     (super::PARQUET_COLUMNS, command_uses_parquet_columns),
+    (super::PARQUET_GEOMETRY_COLUMN, command_uses_parquet_geometry_column),
     ("layout-scale-bar-details", command_uses_scale_bar_details),
     ("dggs-system", command_uses_dggs_system),
     ("label-weight", command_weighs_labels),
@@ -2668,6 +2670,33 @@ fn command_uses_chart_form(
     }
 }
 
+fn charts_range(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.chart_uses_range()
+}
+
+/// A layout command that draws a chart as a range, or gives a chart a range's second field or end
+/// colours (#5314): an older reader ignores the keys, draws its bars and saves it again without
+/// them. `"bars"`, `""` and null keep a chart as an older reader draws it; only a chart takes the
+/// keys, so a `layout.update` is read by it alone.
+fn command_uses_chart_range(id: &str, params: &Value) -> bool {
+    let given = || {
+        command_uses_chart_form(rustgis_map::layout::ChartForm::Range, charts_range, command_uses_chart_range, id, params)
+            || params.get("field2").and_then(Value::as_str).is_some_and(|f| !f.trim().is_empty())
+            || params.get("endColors").is_some_and(|c| !c.is_null())
+    };
+    match id {
+        "layout.addElement" => {
+            params.get("kind").and_then(Value::as_str).is_some_and(|k| k.trim().eq_ignore_ascii_case("chart")) && given()
+        }
+        "layout.update" => given(),
+        "layout.import" | "report.existingTemplate" => {
+            imported_layout_uses(id, params, &["\"form\"", "\"field2\"", "\"end_colors\""], charts_range)
+        }
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_chart_range)),
+        _ => false,
+    }
+}
+
 fn charts_percent(e: &rustgis_map::layout::Element) -> bool {
     e.kind.chart_uses_percent()
 }
@@ -3947,6 +3976,13 @@ fn has_parquet_columns(layer: &Layer) -> bool {
     layer.source.as_ref().is_some_and(|source| !source.columns.is_empty())
 }
 
+/// A GeoParquet read in place at a geometry column it names, by its path or its uploaded file.
+fn has_parquet_geometry_column(layer: &Layer) -> bool {
+    layer.source.as_ref().is_some_and(|source| {
+        source.table.is_some() && source.path.as_deref().or(source.file_name.as_deref()).is_some_and(crate::cmd::layer::is_parquet_name)
+    })
+}
+
 /// The capabilities a layer needs, in [`map_capabilities`]'s order.
 fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
     [
@@ -4012,6 +4048,7 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (has_dbf_encoding(layer), super::DBF_ENCODING),
         (has_lidar_crs_override(layer), super::LIDAR_CRS_OVERRIDE),
         (has_parquet_columns(layer), super::PARQUET_COLUMNS),
+        (has_parquet_geometry_column(layer), super::PARQUET_GEOMETRY_COLUMN),
         (ascii_grid_crs(layer), "ascii-grid-crs"),
         (geotiff_crs(layer), "geotiff-crs"),
         (grads_undef_kept(layer), "grads-undef-kept"),
@@ -4064,6 +4101,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut polygon_on_left = false;
     let mut lidar_crs = false;
     let mut parquet_columns = false;
+    let mut parquet_geometry = false;
     let (mut crisp, mut bed, mut walls_top, mut soft, mut aerial, mut terrain_type, mut flats, mut generalize) =
         (false, false, false, false, false, false, false, false);
     let mut style_file = false;
@@ -4112,6 +4150,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         dbf_encoding |= map.layers.iter().any(has_dbf_encoding);
         lidar_crs |= map.layers.iter().any(has_lidar_crs_override);
         parquet_columns |= map.layers.iter().any(has_parquet_columns);
+        parquet_geometry |= map.layers.iter().any(has_parquet_geometry_column);
         // A tile layer drawn nearest (#2804), which an older reader would draw and save blended.
         crisp |= map.tiles.iter().any(|t| t.resampling != rustgis_map::raster::Resampling::Bilinear);
         // A tile layer masked by a polygon layer (#2530), which an older reader would draw whole.
@@ -4262,6 +4301,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (dbf_encoding, super::DBF_ENCODING),
         (lidar_crs, super::LIDAR_CRS_OVERRIDE),
         (parquet_columns, super::PARQUET_COLUMNS),
+        (parquet_geometry, super::PARQUET_GEOMETRY_COLUMN),
         (mgrs, "graticule-mgrs"),
         (on_top, "graticule-on-top"),
         (grid_color, "graticule-color"),
@@ -4464,6 +4504,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(charts_outlined), "layout-chart-outline"),
         (elements().any(charts_treemap), "layout-chart-treemap"),
         (elements().any(charts_percent), "layout-chart-percent"),
+        (elements().any(charts_range), "layout-chart-range"),
         (elements().any(tables_with_a_look), "layout-table-look"),
         (elements().any(tables_with_rows), "layout-table-rows"),
         (elements().any(tables_in_frame), "layout-table-in-frame"),
@@ -4667,6 +4708,20 @@ fn command_uses_parquet_columns(id: &str, params: &Value) -> bool {
         }
         _ => false,
     }
+}
+
+/// `layer.addData` or `layer.addDataBytes` naming a GeoParquet's geometry column (`"layer"`).
+fn command_uses_parquet_geometry_column(id: &str, params: &Value) -> bool {
+    let text = |key| params.get(key).and_then(Value::as_str);
+    let parquet = match id {
+        "script.run" => return text("script").is_some_and(|s| script_uses(s, command_uses_parquet_geometry_column)),
+        "layer.addData" => text("path").is_some_and(crate::cmd::layer::is_parquet_name),
+        "layer.addDataBytes" => {
+            text("fileName").and_then(crate::cmd::raster::bytes_file_name).is_some_and(crate::cmd::layer::is_parquet_name)
+        }
+        _ => false,
+    };
+    parquet && text("layer").is_some_and(|layer| !layer.trim().is_empty())
 }
 
 /// Only executable export options require the capability, not fields in unrelated data.
@@ -6003,6 +6058,7 @@ mod tests {
             (&["layout-chart-outline"], "layout.update", json!({"element": 1, "barOutline": {"width": 1}})),
             (&["layout-chart-treemap"], "layout.update", json!({"element": 1, "form": "treemap"})),
             (&["layout-chart-percent"], "layout.update", json!({"element": 1, "percent": true})),
+            (&["layout-chart-range"], "layout.update", json!({"element": 1, "field2": "Kind"})),
             (&["layout-table-look"], "layout.update", json!({"element": 1, "header": false})),
             (&["layout-table-rows"], "layout.update", json!({"element": 1, "selectedOnly": true})),
             (&["layout-table-in-frame"], "layout.update", json!({"element": 1, "inFrameOnly": true})),
@@ -6069,6 +6125,13 @@ mod tests {
             (&[crate::project::DBF_ENCODING], "layer.addData", json!({"path": "places.shp", "encoding": 932})),
             (&[crate::project::PARQUET_COLUMNS], "layer.addUrl", json!({"url": "https://x.org/a.parquet", "columns": ["names.primary"]})),
             (&[crate::project::PARQUET_COLUMNS], "overture.add", json!({"theme": "addresses"})),
+            (&[crate::project::PARQUET_GEOMETRY_COLUMN], "layer.addData", json!({"path": "a.parquet", "layer": "centroid"})),
+            (
+                &[crate::project::PARQUET_GEOMETRY_COLUMN],
+                "layer.addDataBytes",
+                json!({"fileName": " buildings.parquet ", "layer": "centroid"}),
+            ),
+            (&[], "layer.addData", json!({"path": "a.parquet", "layer": " "})),
             (&[], "overture.add", json!({"theme": "addresses", "columns": []})),
             (&[], "overture.add", json!({"theme": "buildings"})),
             (&[], "overture.add", json!({"theme": "addresses", "tiles": true})),
@@ -8134,6 +8197,44 @@ mod tests {
                 let expected = if required { json!(["layout-chart-treemap"]) } else { Value::Null };
                 assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
             }
+        }
+    }
+
+    /// A chart drawn as a range, or keeping a range's second field or end colours (#5314), requires
+    /// `layout-chart-range`, in a saved layout and in the commands that give one; bars without them
+    /// need nothing.
+    #[test]
+    fn chart_range_capability_follows_saved_layouts_and_commands() {
+        use rustgis_map::layout::{ChartForm, ElementKind};
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_range.rgis")).unwrap();
+        let saved = serde_json::to_value(&fixture).unwrap();
+        assert_eq!(saved["requires"], json!(["layout-chart-range"]));
+        assert!(matches!(&fixture.layouts[0].elements[1].kind, ElementKind::Chart { form: ChartForm::Range, field2: Some(_), .. }));
+        // Drawn as bars, its second field kept still requires it; without its own keys, nothing.
+        let mut kept = fixture;
+        if let ElementKind::Chart { form, end_colors, .. } = &mut kept.layouts[0].elements[1].kind {
+            (*form, *end_colors) = (ChartForm::Bars, None);
+        }
+        assert_eq!(serde_json::to_value(&kept).unwrap()["requires"], json!(["layout-chart-range"]));
+        if let ElementKind::Chart { field2, .. } = &mut kept.layouts[0].elements[1].kind {
+            *field2 = None;
+        }
+        let base = serde_json::to_value(&kept).unwrap();
+        assert!(base.get("requires").is_none(), "{base}");
+        for (id, params, required) in [
+            ("layout.addElement", json!({"kind": "chart", "form": "range"}), true),
+            ("layout.addElement", json!({"kind": "chart", "field2": "b"}), true),
+            ("layout.addElement", json!({"kind": "chart", "field2": ""}), false),
+            ("layout.addElement", json!({"kind": "legend", "field2": "b"}), false),
+            ("layout.update", json!({"element": 2, "endColors": ["#000000", "#FFFFFF"]}), true),
+            ("layout.update", json!({"element": 2, "endColors": null, "form": "bars"}), false),
+            ("layout.import", json!({"text": saved["layouts"][0].to_string()}), true),
+        ] {
+            let mut document = base.clone();
+            document["tasks"] = json!([{"name": "Task", "steps": [{"title": "Chart", "command": id, "params": params}]}]);
+            let saved = serde_json::to_value(Project::from_json(&document.to_string()).unwrap()).unwrap();
+            let expected = if required { json!(["layout-chart-range"]) } else { Value::Null };
+            assert_eq!(saved.get("requires").cloned().unwrap_or(Value::Null), expected, "{id} {params}");
         }
     }
 

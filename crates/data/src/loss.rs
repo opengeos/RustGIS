@@ -242,7 +242,7 @@ loss_codes! {
     DroppedMask => (
         "dropped.mask",
         Dropped,
-        "A layer's mask was cleared because the destination map has no compatible mask layer by that name.",
+        "A layer's mask was cleared because its map no longer has a compatible mask layer by that name.",
         "Copy or add the mask layer with the layer it masks."
     ),
     DroppedMaskCoverage => (
@@ -308,7 +308,7 @@ loss_codes! {
     DroppedChartShape => (
         "dropped.chart-shape",
         Dropped,
-        "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.",
+        "A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.",
         "Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower \"bars\" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum."
     ),
     DroppedCurve => (
@@ -454,6 +454,12 @@ loss_codes! {
         Dropped,
         "Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.",
         "Check the layer's elevation tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
+    ),
+    DroppedRasterTiles => (
+        "dropped.raster-tiles",
+        Dropped,
+        "Tiles of a raster-dem source drawn by a plain raster layer (not hillshade or color relief) couldn't be read (a server error, a timeout or a tile that isn't a picture), so their parts of the layer's picture were left out.",
+        "Check the raster-dem source's tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
     ),
     DroppedElevationTiles => (
         "dropped.elevation-tiles",
@@ -832,6 +838,18 @@ loss_codes! {
         Assumed,
         "The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.",
         "If the coordinates are in another unit, or have a place on the globe, give the coordinate system (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedImageSize => (
+        "assumed.image-size",
+        Assumed,
+        "A control point file says the size of the image it was made for, and the layer's file has another size, so RustGIS read the points' pixel positions as they are.",
+        "Check the points on the layer. If the layer is a scaled copy of that image, scale the columns and rows of the points by the ratio of the two sizes, or load the points on the image they were made for."
+    ),
+    AssumedPointsFormat => (
+        "assumed.points-format",
+        Assumed,
+        "A control point file starts its header with mapX, as a QGIS points file does, but has no residual column, so RustGIS read it as a CSV: the rows are the sourceY it holds, not with their sign changed.",
+        "If the file is a QGIS points file, load it as a QGIS points file (format \"points\" in raster.gcpRead; the pane does this for a .points name)."
     ),
     AssumedBandColours => (
         "assumed.band-colours",
