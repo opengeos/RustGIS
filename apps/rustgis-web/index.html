@@ -28,12 +28,15 @@
       gap: 14px; color: #4a5563; font: 14px system-ui, sans-serif; pointer-events: none; }
     #rustgis_loading img { width: 96px; height: 96px; animation: spin 6s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
-    #rustgis_local { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
-      box-sizing: border-box; color: #2b313b; font: 14px/1.5 system-ui, sans-serif; }
-    #rustgis_local[hidden] { display: none; }
-    #rustgis_local div { max-width: 560px; }
-    #rustgis_local h1 { margin: 0 0 8px; font-size: 20px; }
+    #rustgis_local, #rustgis_load_failed { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 24px;
+      box-sizing: border-box; color: #2b313b; font: 14px/1.5 system-ui, sans-serif; background: #e4e8ee; }
+    #rustgis_local[hidden], #rustgis_load_failed[hidden] { display: none; }
+    #rustgis_local div, #rustgis_load_failed div { max-width: 560px; }
+    #rustgis_local h1, #rustgis_load_failed h1 { margin: 0 0 8px; font-size: 20px; }
     #rustgis_local code { display: block; margin: 8px 0; padding: 8px 12px; border-radius: 6px; background: #2b313b; color: #f2f4f7; }
+    #rustgis_load_failed p { margin: 0 0 16px; }
+    #rustgis_load_failed button { font: inherit; font-weight: 600; padding: 8px 16px; border: 0; border-radius: 6px; background: #2b313b; color: #fff; cursor: pointer; }
+    #rustgis_load_failed button:focus-visible { outline: 2px solid #e4783d; outline-offset: 2px; }
     #rustgis_update { position: absolute; left: 50%; transform: translateX(-50%); bottom: calc(40px + env(safe-area-inset-bottom, 0px));
       display: flex; align-items: center; gap: 12px; padding: 8px 8px 8px 14px; border-radius: 8px; z-index: 10;
       background: #2b313b; color: #f2f4f7; font: 13px system-ui, sans-serif; box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25); white-space: nowrap; }
@@ -51,6 +54,11 @@
     <code>python3 -m http.server 8080</code>
     <p>Then open <a href="http://localhost:8080/">http://localhost:8080/</a>. Or use RustGIS at <a href="https://web.rustgis.app">web.rustgis.app</a>; there is <a href="https://rustgis.app/installation/#self-host-the-static-build">more on self-hosting</a> in the documentation.</p>
   </div></div>
+  <div id="rustgis_load_failed" role="alert" hidden><div>
+    <h1>RustGIS couldn't load</h1>
+    <p>The app's WebAssembly file could not be loaded. A new version may have been published since this page was cached, or the download was blocked. Reload to fetch a fresh copy of the page.</p>
+    <button type="button" id="rustgis_reload">Reload</button>
+  </div></div>
   <div id="rustgis_update" role="status" hidden>
     <span>A new version of RustGIS is available.</span>
     <button type="button" class="reload">Reload</button>
@@ -63,6 +71,47 @@
       document.getElementById("rustgis_loading").remove();
       document.getElementById("rustgis_local").hidden = false;
     }
+    // Trunk puts the app's module script in the page head, which the browser runs after this
+    // script has set these listeners. If the module or its WebAssembly cannot be fetched (a cached
+    // page naming a file a new deploy removed, or a blocked download), the loading spinner would
+    // turn forever with the reason only in the developer console. Show a message and a reload
+    // that asks for a fresh page past the cache, keeping the query options and fragment. Ignore
+    // failures once the app has started (the spinner is gone) or the local-file notice is up.
+    (function () {
+      var booted = false;
+      window.addEventListener("TrunkApplicationStarted", function () { booted = true; });
+      function failed() {
+        var loading = document.getElementById("rustgis_loading");
+        if (!loading) return;
+        loading.remove();
+        var notice = document.getElementById("rustgis_load_failed");
+        if (!notice) return;
+        notice.hidden = false;
+        var button = document.getElementById("rustgis_reload");
+        if (button) button.focus();
+      }
+      window.addEventListener("error", function (event) {
+        var target = event.target;
+        if (target && target !== window && target.tagName) {
+          // A module script that could not be fetched fails on the script element; other
+          // resources (such as the loading logo) failing must not hide the loading screen.
+          if (target.tagName === "SCRIPT") failed();
+          return;
+        }
+        failed();
+      }, true);
+      window.addEventListener("unhandledrejection", function () {
+        if (!booted) failed();
+      });
+      var reload = document.getElementById("rustgis_reload");
+      if (reload) reload.addEventListener("click", function () {
+        var href = location.href;
+        var hash = location.hash;
+        var base = hash ? href.slice(0, href.length - hash.length) : href;
+        var sep = base.indexOf("?") < 0 ? "?" : "&";
+        location.replace(base + sep + "rustgis-reload=" + Date.now().toString(36) + hash);
+      });
+    })();
     // The service worker (sw.js, written by `cargo xtask web-pwa` for deployed builds) lets the app
     // start offline. A new deploy waits until the user reloads from the notice, so the page never
     // changes under them. The notebook widget (?embed) runs without one.
