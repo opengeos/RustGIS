@@ -12525,6 +12525,16 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     apply(&mut t, 7.5, 0.5);
     apply(&mut t, 10.0, 0.0);
     assert_eq!(raster(&t).data.clone().unwrap().transform, twice.transform);
+    // A saved fit without its size is not fitted again unchecked: the file's size can't be told from another's.
+    let id = t.map().layer_by_name("plate").unwrap().id;
+    t.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef.as_mut().unwrap()["sourceSize"] = Value::Null;
+    let e = t
+        .run(
+            "raster.georeference",
+            &json!({"layer": "plate", "transform": "affine", "pointsCrs": 32613, "points": points(10.0, 0.0), "keepSource": true}),
+        )
+        .unwrap_err();
+    assert!(e.contains("its fit was made on"), "{e}");
 
     // Without the file the layer opens with no pixels and keeps the fit, to be relocated.
     std::fs::remove_file(&png).unwrap();

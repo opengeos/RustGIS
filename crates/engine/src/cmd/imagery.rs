@@ -627,24 +627,17 @@ impl WarpPlan {
                 rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 // The layer holds an earlier fit's pixels, and the file's are read beside them and the output:
                 // refused, with a way out, where the memory planned for a job can't hold the two.
-                let made_on = layer.georef.as_ref().and_then(|g| g["sourceSize"].as_array()).and_then(|a| match a.as_slice() {
-                    [w, h] => Some((w.as_u64()?, h.as_u64()?)),
-                    _ => None,
-                });
+                let made_on = layer.georef.as_ref().and_then(fit_source_size);
                 if let (Some((w, h)), Some(data)) = (made_on, &layer.data) {
-                    let copy = w.saturating_mul(h).saturating_mul(data.band_count() as u64).saturating_mul(4);
                     // The layer's own pixels (an earlier fit's, held until the warp ends), the file's read and the
                     // output are alive together: three copies of the file's size.
-                    if copy.saturating_mul(3) > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
-                        return Err(format!(
-                            "this scan is too large to fit again with the memory free now ({} MiB for the layer's pixels, the file's and the result): close other layers or crop the file first",
-                            copy.saturating_mul(3) >> 20
-                        ));
-                    }
+                    let file_bytes = w.saturating_mul(h).saturating_mul(data.band_count() as u64).saturating_mul(4);
+                    refuse_unplanned(file_bytes, 3, "fit again")?;
                 }
                 let source = layer.read_source()?;
-                // The file may have been replaced since the fit: its points are not in another picture's pixels.
-                if made_on.is_some_and(|size| size != (u64::from(source.width), u64::from(source.height))) {
+                // The file may have been replaced since the fit: its points are not in another picture's pixels. A fit
+                // without its size is refused too, not warped unchecked.
+                if made_on != Some((u64::from(source.width), u64::from(source.height))) {
                     return Err("the file is not the size its fit was made on: Repair Data Source to the picture it was made on".into());
                 }
                 Arc::new(source)
@@ -741,6 +734,27 @@ pub(crate) fn register_georef() {
     rustgis_map::raster::set_georef_applier(warp_fitted_scan);
 }
 
+/// The width and height of the picture a saved fit was made on, when it holds two whole numbers for them.
+fn fit_source_size(fit: &Value) -> Option<(u64, u64)> {
+    match fit.get("sourceSize")?.as_array()?.as_slice() {
+        [w, h] => Some((w.as_u64()?, h.as_u64()?)),
+        _ => None,
+    }
+}
+
+/// Refuses a fit that holds `copies` times `file_bytes` where the memory planned for a job can't hold them, with
+/// a way out.
+fn refuse_unplanned(file_bytes: u64, copies: u64, what: &str) -> Result<(), String> {
+    let need = file_bytes.saturating_mul(copies);
+    if need > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
+        return Err(format!(
+            "this scan is too large to {what} with the memory free now ({} MiB for its pixels held together): close other layers or crop the file first",
+            need >> 20
+        ));
+    }
+    Ok(())
+}
+
 /// A scan warped onto the fit its layer keeps ([`rustgis_map::RasterLayer::georef`]), as its file is
 /// read: on the reader's thread, with Cancel looked at as the warp goes. Registered with the map crate.
 pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String> {
@@ -751,21 +765,11 @@ pub(crate) fn warp_fitted_scan(r: Raster, fit: &Value) -> Result<Raster, String>
     }
     // The scan as read and the warped output are alive together: refused, with the layer opening with no pixels
     // and its notice, where the memory planned for a job can't hold the two.
-    let bands = r.band_count() as u64;
-    let both = u64::from(r.width).saturating_mul(u64::from(r.height)).saturating_mul(bands).saturating_mul(4).saturating_mul(2);
-    if both > rustgis_data::memory::planned(256 << 20, usize::MAX, 1) as u64 {
-        return Err(format!(
-            "this scan is too large to fit again as the project opens with the memory free now ({} MiB for the file's pixels and the result): close other layers, or open the project with fewer layers",
-            both >> 20
-        ));
-    }
+    let file_bytes = u64::from(r.width).saturating_mul(u64::from(r.height)).saturating_mul(r.band_count() as u64).saturating_mul(4);
+    refuse_unplanned(file_bytes, 2, "fit as the project opens")?;
     // The points are in the pixels of the file the fit was made on: another size is another picture. A fit
     // without its size, or with one that isn't two whole numbers, is refused too, not warped unchecked.
-    let made_on = fit.get("sourceSize").and_then(Value::as_array).and_then(|a| match a.as_slice() {
-        [w, h] => Some((w.as_u64()?, h.as_u64()?)),
-        _ => None,
-    });
-    if made_on != Some((u64::from(r.width), u64::from(r.height))) {
+    if fit_source_size(fit) != Some((u64::from(r.width), u64::from(r.height))) {
         return Err(format!(
             "the file is {} × {} pixels, not the size its fit was made on: Repair Data Source to the picture it was made on",
             r.width, r.height
