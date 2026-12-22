@@ -155,6 +155,12 @@ loss_codes! {
         "Unsupported details of a saved data source were left out when this session replaced its configuration.",
         "Review the saved data source and re-enter its details in a version of RustGIS that supports them.",
     ),
+    DroppedSortOrder => (
+        "dropped.sort-order",
+        Dropped,
+        "A file written again no longer says its rows are sorted: they are written in the layer's order, which edits may have changed.",
+        "If a program relies on the file's sort order, sort the file again with that program after publishing.",
+    ),
     DroppedCells => (
         "dropped.cells",
         Dropped,
@@ -813,7 +819,7 @@ loss_codes! {
         "approximated.qgis-import",
         Approximated,
         "A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a layer's look otherwise than QGIS draws it: a heat map's radius, its colour ramp where RustGIS's fade from clear can't follow it, its render quality or its legend's colour bar, or the heat map left out on a layer that isn't of points or is drawn as tiles; point clusters' or displacement's colour, opacity, shape, distances, placement or labels, or grouping left out on a layer that isn't of points, is drawn as tiles or is under a heat map; or a 2.5D renderer's features drawn flat, some (a height of 0 or less, or no number) or all (a height or symbol RustGIS's extrusion doesn't take, a layer in degrees or not of polygons, a field the layer hasn't); sizes or widths by a field the layer hasn't are drawn at its symbols' own; or a curve drawn by hand in a size, width or angle assistant isn't followed.",
-        "Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and shows its legend as the layer's point symbol, which can't be set).",
+        "Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and draws its own colour bar in legends, which takes no QGIS legend settings).",
     ),
     ApproximatedServiceStyle => (
         "approximated.service-style",

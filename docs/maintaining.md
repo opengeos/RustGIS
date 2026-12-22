@@ -127,6 +127,8 @@ diagram cut to a circle or to polygons), `terrain-block-polygon` (one cut to pol
 `layer.mask` step whose `"mask"` is an object),
 `layer-shadow` (a vector layer's drop shadow, stored as `shadow` or set by a saved `layer.shadow` step),
 `layer-glow` (a vector layer's outer glow, stored as `glow` or set by a saved `layer.glow` step),
+`layer-tone` (a raster or tile layer's own saturation, brightness and contrast, stored as `tone` or
+set by a saved `layer.tone` step),
 `layer-credit` (a layer's own credit, stored as `credit` or set by a saved `layer.credit` step),
 `unique-keep-order` (Unique Values classes kept in the order they are listed in, stored as
 `keep_order` on a layer or in a saved style, or brought by a saved `style.add`, `style.import`,
@@ -442,14 +444,14 @@ require it too (only a chart takes the key); `false` and `null` need nothing. A 
 `layout.import` whose `text` has such a chart requires it as well.
 
 Projects with a layout chart drawn as a range (`"form": "range"` on a chart element), or with a
-range's second field, end colours, end names or minimum (`field2`, `end_colors`, `end_names`,
-`min`), require `layout-chart-range`, so an
+range's second field, end colours, end names, minimum or order by difference (`field2`,
+`end_colors`, `end_names`, `min`, `"order": "difference"`), require `layout-chart-range`, so an
 older reader refuses them instead of drawing its bars and saving the chart again without them
 (#5314). It is required whenever they are stored, even where the chart draws bars. Saved
 `layout.addElement` commands for a chart and `layout.update` commands that set `"form": "range"`, a
-`field2` other than `""`, or `endColors` or `endNames` other than `null` require it too, as does a
-`min` in a chart's `layout.addElement` (in a `layout.update` it may be a profile's); a saved
-`layout.import` whose `text` has such a chart requires it as well.
+`field2` other than `""`, `"order": "difference"`, or `endColors` or `endNames` other than `null`
+require it too, as does a `min` in a chart's `layout.addElement` (in a `layout.update` it may be a
+profile's); a saved `layout.import` whose `text` has such a chart requires it as well.
 
 Projects saved with a layout open (`open_layout`) require `project-open-layout`, so an older
 reader refuses them instead of saving them again without it (#3446). A project saved on the map

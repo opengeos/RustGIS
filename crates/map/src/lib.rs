@@ -269,6 +269,9 @@ pub struct Layer {
     /// A soft glow drawn round the layer (#3734); vector layers only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<effects::OuterGlow>,
+    /// Its colours greyed, lightened or changed in contrast (#5200); raster layers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<effects::Tone>,
     /// Scale-dependent feature filters.
     #[serde(default)]
     pub display_filters: Vec<effects::DisplayFilter>,
@@ -366,7 +369,7 @@ pub struct Layer {
     /// The GeoPackage table this layer's edits save to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gpkg: Option<source::GpkgEdit>,
-    /// Set for a layer read whole from a Shapefile or GeoJSON file (its `dataset.source`): the
+    /// Set for a layer read whole from a Shapefile, GeoJSON file or GeoParquet (its `dataset.source`): the
     /// file and the layer as they were when last in step, to tell edits the file lacks and
     /// changes made to the file since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -611,6 +614,7 @@ impl Layer {
             raster_mask: _,
             shadow: _,
             glow: _,
+            tone: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -924,6 +928,7 @@ impl Layer {
             raster_mask: None,
             shadow: None,
             glow: None,
+            tone: None,
             display_filters: Vec::new(),
             aggregation: None,
             extrusion: None,
@@ -2010,6 +2015,12 @@ impl Layer {
     /// draw a point with no other near it.
     pub fn bins_points(&self) -> bool {
         self.aggregation.as_ref().is_some_and(effects::Aggregation::hides_points) && self.geometry_type() == GeometryType::Point
+    }
+
+    /// The layer's heat map, if its points are drawn as one: only a point layer's.
+    pub fn heat_map(&self) -> Option<&effects::HeatMap> {
+        let heat = self.aggregation.as_ref().and_then(|a| a.heat.as_ref());
+        heat.filter(|_| self.geometry_type() == GeometryType::Point)
     }
 
     /// The layer's clusters, if its points are drawn as clusters (#882 piece 8c): only a point
@@ -6489,6 +6500,7 @@ impl Layer {
             raster_mask: _,
             shadow: _,
             glow: _,
+            tone: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,

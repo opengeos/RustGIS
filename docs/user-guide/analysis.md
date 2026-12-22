@@ -111,6 +111,13 @@ tooltip gives. Clear the alias and press Enter to show the field's name again. A
 renamed column is saved with the project and kept when Reload Data reads the layer again, and
 Undo takes the rename back. Scripts and the Assistant rename a column with `edit.fieldAlias`.
 
+**Delete Field** in the same menu removes the field and its values from the layer, with editing on
+or off. A notice says when labels, symbology, a diagram or attribute rules lose it. It is refused
+while the definition query, a display filter or the time slider uses the field. It is greyed on a
+layer read in place from its file (**Load All Features** first) and on a column that shares its
+name with an earlier one but for case. Undo brings it all back. The file or database table the
+layer came from keeps the field.
+
 **Statistics…** in the same menu shows the count, sum, mean, minimum, maximum and standard
 deviation of a number column in a small window, without making a table. With **Selected only** on
 it covers the selected rows, otherwise every row; the window says which. Rows the layer's
@@ -136,6 +143,8 @@ A text column's menu also has **Convert to Date** and **Convert to Date and Time
 (`edit.convertField`, `"type"`: `date` or `datetime`). A dialog lists only presets that read
 every non-empty value, with a few rows showing the result for each format. Choose a format and
 click **Convert**: `03/05/2026` means March 5 with **MM/DD/YYYY**, May 3 with **DD/MM/YYYY**.
+Formats that separate the year, month and day also read them without leading zeros, so
+**MM/DD/YYYY** reads `6/3/2021` too; formats without separators, such as **YYYYMMDD**, need both digits.
 No format is selected for you. Checking the column and converting run in the background on the
 desktop, with progress and **Cancel**. Changing the column while its dialog is open closes the
 dialog, so an old preview can't convert new text.

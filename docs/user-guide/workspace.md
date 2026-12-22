@@ -22,7 +22,9 @@ project can be saved and opened follows the computer's memory: on the desktop, a
 quarter of it holds open (about 1.3 GiB of project for every 16 GB), from 512 MiB up to 4 GiB; in
 the web app and a 32-bit build, 512 MiB. Save refuses a project past it, rather than writing one that can't be opened
 again, and Open refuses a larger file, saying its size, the limit, and how much memory a computer
-needs to open it. A project saved on a
+needs to open it. Save and Open also refuse a project whose shapes take over four times
+that limit in memory, as a file with millions of empty or one-point parts does (Open applies the same
+limit to map and layer files). A project saved on a
 computer with more memory may need one like it to open. A project package (`.rgispkg`) holds
 at most 1 GiB once unzipped (256 MiB in the web app), its project and its files together, as zip
 archives do here; the package file itself is smaller. `gp.env` reports the limit as
@@ -475,7 +477,8 @@ Each layer keeps its look:
   first colour over the whole view, RustGIS still fades it. RustGIS
   picks its own render quality (noted where QGIS's isn't its default), draws no diagram over a
   heat map and
-  shows the layer's point symbol in the legend, not a colour bar: each noted. A negative weight
+  draws its own colour bar in the legend, without QGIS's legend settings and labels: each noted. A
+  negative weight
   adds nothing in RustGIS, where QGIS takes it off (noted for a heat map with a weight). A layer
   that isn't of points, or a raster, takes no heat map, noted, and a style with another renderer
   takes a heat map's place, noted, as does a heat map style replacing a layer's own heat map

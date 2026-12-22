@@ -1363,6 +1363,7 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
         && m.view.color_vision == rustgis_engine::map::view::ColorVision::Normal;
     // Fresh GPU scene? Keep it. Stale? Rebuild. Either way `rendered_gpu` tracks whether the
     // split map draws from `split_gpu` this frame.
+    let unlocked = m.label_lock.is_none();
     let mut rendered_gpu = gpu_ok && app.map.split_gpu.as_ref().is_some_and(|(k, _, _)| *k == key);
     if gpu_ok && !rendered_gpu {
         if app.map.gpu_renderer.is_none()
@@ -1402,7 +1403,11 @@ fn paint_split_view(app: &mut RustGisApp, ui: &mut Ui, other: usize, rect: Rect,
             }
         }
     }
+    let took_lock = unlocked && m.label_lock.is_some();
     m.paper = saved_paper;
+    if took_lock {
+        say_locked_loading_labels_for(&mut app.session, other, &view.camera);
+    }
     say_locked_tile_labels_for(app, other, LockTilesFrame::Split(key.map(f64::to_bits)));
     if let (Some((_, bufs, labels)), Some(gr)) = (&app.map.split_gpu, &app.map.gpu_renderer) {
         painter.add(egui_wgpu::Callback::new_paint_callback(
@@ -1906,7 +1911,19 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 app.map.preview_attempt = Some(key);
                 let preview_ppp = f64::from(ppp.min(0.75)).min((524_288.0 / (w * h)).sqrt());
                 let view = View { width: w, height: h, pixels_per_point: preview_ppp, camera: cam, sky: true };
-                if let Some(r) = rustgis_engine::render::render(app.session.map_mut(), &view) {
+                // A coarse preview must not take a label lock before the exact settled frame
+                // arrives (#5115), the way globe drafts skip `take_lock`. If a lock is already
+                // held, keep `locked` on so the preview draws with it.
+                let map = app.session.map_mut();
+                let skip_lock = map.label_lock.is_none() && map.label_display.locked;
+                if skip_lock {
+                    map.label_display.locked = false;
+                }
+                let rendered = rustgis_engine::render::render(map, &view);
+                if skip_lock {
+                    map.label_display.locked = true;
+                }
+                if let Some(r) = rendered {
                     app.map.gpu_frame = None;
                     // With the reads the preview took in as it drew (`Layer::sync_source`).
                     let shown = shown_layers(&app.session);
@@ -2161,6 +2178,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         let t0 = web_time::Instant::now();
         let shown_before = app.map.last_render;
         let view = View { width: vw, height: vh, pixels_per_point: vppp as f64, camera: cam, sky: true };
+        let unlocked = app.session.map().label_lock.is_none();
         let mut rendered_gpu = false;
         // Tile pictures already drawn stand in for missing ones mid-motion, and pictures are
         // drawn a frame's worth at a time: then the frame is a draft, drawn again.
@@ -2218,6 +2236,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 let key = Key { draft: key.draft || motion.is_some() || lacks.is_some(), ..key };
                 show_frame(app, ui.ctx(), r, &view, (w, h), key, time, globe_view);
             }
+        }
+        if unlocked && app.session.map().label_lock.is_some() {
+            let active = app.session.project.active_map;
+            say_locked_loading_labels_for(&mut app.session, active, &view.camera);
         }
         app.map.filling = lacks == Some(Unfinished::Next);
         app.map.render_ms = t0.elapsed().as_millis() as u64;
@@ -3524,6 +3546,7 @@ fn selection_mode(ui: &Ui) -> &'static str {
 
 fn finish_area_selection(app: &mut RustGisApp, ui: &Ui, rect: Rect) {
     let mut points = std::mem::take(&mut app.map.sketch);
+    let mark = app.session.notice_mark();
     let result = (|| {
         if let Some(first) = points.first().and_then(|c| lonlat_to_screen(app, rect, *c)) {
             append_selection_point(app, rect, &mut points, first)?;
@@ -3533,8 +3556,9 @@ fn finish_area_selection(app: &mut RustGisApp, ui: &Ui, rect: Rect) {
         app.run("select.byPolygon", json!({"points": coords, "mode": selection_mode(ui)})).map(|_| ())
     })();
     app.map.cancel_sketch();
+    // A failure the command said is kept with what it left; the shape's own check is said here.
     if let Err(error) = result {
-        app.session.notify(error, true);
+        app.command_failed("select.byPolygon", &error, mark);
     }
 }
 
@@ -4198,10 +4222,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             if moved.is_some() && to.is_none() {
                 app.session.notify(tl!("No place there to move the label to; it stays where it was."), true);
             }
-            if let (Some(c), Some(m)) = (to, app.map.moving_label.take())
-                && let Err(e) = app.run("labels.move", json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y]}))
-            {
-                app.session.notify(e, true);
+            if let (Some(c), Some(m)) = (to, app.map.moving_label.take()) {
+                let _ = app.run_said("labels.move", json!({"layer": m.layer, "class": m.class, "feature": m.feature, "to": [c.x, c.y]}));
             }
             app.map.moving_label = None;
             return;
@@ -4558,9 +4580,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 if shift
                     && let Some((layer, feature, class)) = pinned_label_at(app, rect, p).and_then(|l| l.collide.source)
                     && let Some(name) = label_class_name(app, layer, class)
-                    && let Err(error) = app.run("labels.move", json!({"layer": layer, "class": name, "feature": feature, "to": null}))
                 {
-                    app.session.notify(error, true);
+                    let _ = app.run_said("labels.move", json!({"layer": layer, "class": name, "feature": feature, "to": null}));
                 }
             }
             Tool::Explore => {
@@ -4628,8 +4649,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             // Placed, selected and open in the Format pane, as a layout's text (#516).
             Tool::Graphic("text") => {
                 let text = app.ui.dynamic_text;
+                let mark = app.session.notice_mark();
                 if let Err(e) = crate::graphicformat::place(app, c.x, c.y, text) {
-                    app.session.notify(e, true);
+                    app.command_failed("graphics.add", &e, mark);
                 }
             }
             // Dragged shapes ignore plain clicks.
@@ -6602,7 +6624,7 @@ type StreamWait = (u64, (i64, i64, i64, i64, i64), [usize; 2]);
 
 /// Whether a layer drawn from the rows read for the view still has a read on its way. One drawn
 /// from its whole file doesn't wait for its own ([`shown_layers`]).
-fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
+pub(crate) fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
     let scale = map.ground_res_at(&map.camera) / rustgis_engine::geom::PIXEL_M;
     map.layers
         .iter()
@@ -6626,7 +6648,6 @@ fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
 /// while the lock holds, and a notice says so. The tile labels a lock hides are named by
 /// [`say_locked_tile_labels`].
 fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, camera: &Camera) {
-    use rustgis_engine::data::loss::{LossCode, Note};
     // The cheap checks first: `shown_layers` hashes every layer.
     if !app.session.map().takes_label_lock_from(drawn) {
         return;
@@ -6637,15 +6658,33 @@ fn take_lock(app: &mut RustGisApp, key: Key, drawn: &rustgis_engine::map::Map, c
     if !app.session.map_mut().adopt_label_lock(drawn) {
         return;
     }
-    let loading = labels_still_loading(drawn, camera);
-    if !loading.is_empty() {
-        let text = crate::i18n::fmt(
-            "Labels were locked while these layers were still loading or couldn't be read ({count}): {layers}. Features that arrive later have no label; turn Lock off and on once they have loaded.",
-            &[("count", &loading.len().to_string()), ("layers", &loading.join(", "))],
-        );
-        app.session.say(Note::loss(LossCode::DroppedLockedLabel, text));
-    }
+    say_locked_loading_labels(&mut app.session, drawn, camera);
     // The tile labels it hides are named once the frame is painted (`say_locked_tile_labels`).
+}
+
+/// Reports `LossCode::DroppedLockedLabel` when a frame takes a label lock while any labelled
+/// layer drawn at `camera`'s scale still has rows on their way or a failed read (#4607, #5115).
+fn say_locked_loading_labels(session: &mut rustgis_engine::Session, drawn: &rustgis_engine::map::Map, camera: &Camera) {
+    say_locked_loading(session, &labels_still_loading(drawn, camera));
+}
+
+/// [`say_locked_loading_labels`] for a live map in `session.project.maps`.
+fn say_locked_loading_labels_for(session: &mut rustgis_engine::Session, map_index: usize, camera: &Camera) {
+    let Some(map) = session.project.maps.get(map_index) else { return };
+    let loading = labels_still_loading(map, camera);
+    say_locked_loading(session, &loading);
+}
+
+fn say_locked_loading(session: &mut rustgis_engine::Session, loading: &[String]) {
+    use rustgis_engine::data::loss::{LossCode, Note};
+    if loading.is_empty() {
+        return;
+    }
+    let text = crate::i18n::fmt(
+        "Labels were locked while these layers were still loading or couldn't be read ({count}): {layers}. Features that arrive later have no label; turn Lock off and on once they have loaded.",
+        &[("count", &loading.len().to_string()), ("layers", &loading.join(", "))],
+    );
+    session.say(Note::loss(LossCode::DroppedLockedLabel, text));
 }
 
 /// Names the tile layers whose labels the label lock held hides (#4607, #5115): every frame drawn
@@ -11014,6 +11053,158 @@ mod tests {
         }
     }
 
+    /// #5115 (8): a coarse preview drawn while the exact settled frame is still on the worker
+    /// (`draft: true`, `preview_ppp <= 0.75`) must not take the label lock: the exact settled
+    /// frame takes it instead, the way globe drafts skip `take_lock`. A lock already held is kept.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_is_not_taken_by_a_coarse_preview() {
+        use rustgis_engine::render::rustgis_tiles::cache;
+        let _turn = crate::fetching::turn();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(256, 256, image::Rgba([90, 140, 90, 255])).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+        let tile = bytes.into_inner();
+        cache::set_fetcher(move |_, done| done(Ok(tile.clone())));
+        let mut app = RustGisApp::with_sample();
+        app.map.gpu_enabled = false;
+        app.map.inline_frames = true;
+        app.run("labels.enable", json!({"layer": "Cities", "on": true})).expect("labels");
+        app.run("map.addTiles", json!({"url": "https://preview-lock.test/{z}/{x}/{y}.png", "name": "Tiles"})).expect("tiles");
+        let mut h = app_harness(app);
+        h.step();
+        land(&mut h);
+        assert!(h.state().map.key.is_some_and(|k| !k.draft), "initial exact frame");
+        // Slow frame: `keep_frame` is false, so a coarse preview runs while the worker draws the
+        // exact frame for Lock.
+        h.state_mut().map.render_ms = KEEP_FRAME_MS + 1;
+        h.state_mut().run("labels.lock", json!({"on": true})).expect("lock");
+        h.step();
+        assert!(h.state().map.tilt_settle.busy(), "the exact frame is on the worker");
+        assert!(h.state().map.key.is_some_and(|k| k.rev == h.state().session.revision && k.draft), "the coarse preview ran");
+        assert!(h.state().session.map().label_lock.is_none(), "a coarse preview must not take a lock");
+        assert!(h.state().session.map().label_display.locked, "Lock stays on after the preview");
+        land(&mut h);
+        assert!(h.state().map.key.is_some_and(|k| k.rev == h.state().session.revision && !k.draft), "the exact frame settled");
+        let settled_lock = h.state().session.map().label_lock.clone().expect("the exact settled frame takes the lock");
+        // With a lock already held, a subsequent coarse preview keeps that lock intact.
+        h.state_mut().map.render_ms = KEEP_FRAME_MS + 1;
+        h.state_mut().run("layer.transparency", json!({"layer": "Countries", "value": 50})).expect("transparency");
+        h.step();
+        assert!(h.state().map.key.is_some_and(|k| k.rev == h.state().session.revision && k.draft), "the coarse preview ran for the change");
+        assert_eq!(h.state().session.map().label_lock, Some(settled_lock), "a held lock is preserved across a coarse preview");
+        land(&mut h);
+    }
+
+    /// #5115 (2): a label lock taken directly by a live-map frame (inline/fallback renders and the
+    /// side-by-side second map) must emit `DroppedLockedLabel` for labelled layers whose rows are
+    /// still loading or failed, emit it once per lock, and stay quiet when all rows are in.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_lock_taken_on_a_live_frame_names_loading_layers() {
+        let _turn = crate::fetching::turn();
+
+        // 1. Live inline frame while a labelled layer's read is still pending.
+        let (mut app, state) = held_map(false);
+        app.map.inline_frames = true;
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        state.hold(true);
+        only(&mut app, "k = 1");
+        let mark = app.session.notice_mark();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        assert!(stepper.step(&mut app, 0.5).is_some(), "live frame rendered inline");
+        assert!(!app.map.tilt_settle.busy(), "not drawn on a worker");
+        let still_reading = reading(&app);
+        let took_lock = app.session.map().label_lock.is_some();
+        let said_once = said_with(&app, mark, LossCode::DroppedLockedLabel);
+        // Repainting while the same lock holds must not repeat the notice.
+        app.session.map_mut().camera.res *= 1.5;
+        stepper.step(&mut app, 0.5);
+        let said_after_repaint = said_with(&app, mark, LossCode::DroppedLockedLabel);
+        state.hold(false);
+        assert!(still_reading, "read was still pending");
+        assert!(took_lock, "the live frame took the lock");
+        assert!(said_once.len() == 1 && said_once[0].contains("Sites"), "pending layer named: {said_once:?}");
+        assert_eq!(said_after_repaint.len(), 1, "not repeated while the same lock holds: {said_after_repaint:?}");
+
+        // 2. Live inline frame after a labelled layer's read failed.
+        let (mut app, state) = held_map(false);
+        app.map.inline_frames = true;
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        state.fails.store(true, std::sync::atomic::Ordering::SeqCst);
+        only(&mut app, "k = 1");
+        stepper.settled(&mut app);
+        let mark = app.session.notice_mark();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        assert!(stepper.step(&mut app, 0.5).is_some(), "live frame rendered inline");
+        assert!(app.session.map().label_lock.is_some(), "the live frame took the lock");
+        let said = said_with(&app, mark, LossCode::DroppedLockedLabel);
+        assert!(said.len() == 1 && said[0].contains("Sites"), "failed layer named: {said:?}");
+
+        // 3. Live inline frame when all rows are already in: no notice.
+        let (mut app, _state) = held_map(false);
+        app.map.inline_frames = true;
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let mut stepper = Stepper::new();
+        stepper.settled(&mut app);
+        assert!(!reading(&app));
+        let mark = app.session.notice_mark();
+        app.run("labels.lock", json!({"on": true})).expect("lock");
+        assert!(stepper.step(&mut app, 0.5).is_some(), "live frame rendered inline");
+        assert!(app.session.map().label_lock.is_some(), "the live frame took the lock");
+        assert_eq!(said_with(&app, mark, LossCode::DroppedLockedLabel), Vec::<String>::new(), "clean layer gives no notice");
+
+        // 4. Side-by-side second map (`paint_split_view`) taking a lock while pending, then clean.
+        let (mut app, state) = held_map(false);
+        app.run("labels.enable", json!({"layer": "Sites", "on": true})).expect("labels");
+        let first = app.session.project.active_map;
+        app.run("map.new", json!({"name": "Second"})).expect("a second map");
+        state.hold(true);
+        let Some(m) = app.session.project.maps.get_mut(first) else { panic!("the first map") };
+        m.label_display.locked = true;
+        let ctx = egui::Context::default();
+        let paint_other = |app: &mut RustGisApp| {
+            let input = egui::RawInput { max_texture_side: Some(4096), ..Default::default() };
+            let mut output = ctx.run_ui(input, |ui| {
+                split_view(app, ui, first, Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0)), &Tokens::light());
+            });
+            output.textures_delta.clear();
+        };
+        let mark = app.session.notice_mark();
+        paint_other(&mut app);
+        let split_locked = app.session.project.maps[first].label_lock.is_some();
+        let split_said = said_with(&app, mark, LossCode::DroppedLockedLabel);
+        // Repaint with cache miss while the same lock holds: still one notice.
+        app.session.revision += 1;
+        paint_other(&mut app);
+        let split_said_again = said_with(&app, mark, LossCode::DroppedLockedLabel);
+        state.hold(false);
+        assert!(split_locked, "the side-by-side map took the lock");
+        assert!(split_said.len() == 1 && split_said[0].contains("Sites"), "side-by-side pending layer named: {split_said:?}");
+        assert_eq!(split_said_again.len(), 1, "side-by-side notice not repeated while lock holds: {split_said_again:?}");
+
+        // Once the first map's rows are in, a new lock on the side-by-side map gives no notice.
+        let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera: app.session.project.maps[first].camera, sky: true };
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: a bound on the read's completion, not a timer
+        while rustgis_engine::render::sync_view(&mut app.session.project.maps[first], &view) {
+            assert!(std::time::Instant::now() < end, "the read never landed");
+            std::thread::yield_now();
+        }
+        app.session.project.maps[first].label_lock = None;
+        app.session.revision += 1;
+        let clean_mark = app.session.notice_mark();
+        paint_other(&mut app);
+        assert!(app.session.project.maps[first].label_lock.is_some(), "the side-by-side map took a clean lock");
+        assert_eq!(
+            said_with(&app, clean_mark, LossCode::DroppedLockedLabel),
+            Vec::<String>::new(),
+            "side-by-side clean layer gives no notice"
+        );
+    }
+
     /// A change to what is drawn (a selection, a definition query, a layer hidden or moved) or to the
     /// view's size is drawn off the UI thread: no frame draws the map meanwhile, the frame on screen
     /// stands in, and the frame that lands is the one the UI thread draws for the change.
@@ -11173,8 +11364,9 @@ mod tests {
         held: std::sync::Mutex<bool>,
         freed: std::sync::Condvar,
         fails: std::sync::atomic::AtomicBool,
-        /// The reads of a view started, and the times the whole file was drawn.
+        /// The reads of a view started, finished, and the times the whole file was drawn.
         reads: std::sync::atomic::AtomicUsize,
+        finished: std::sync::atomic::AtomicUsize,
         drawn: std::sync::atomic::AtomicUsize,
     }
 
@@ -11185,6 +11377,9 @@ mod tests {
         }
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn finished(&self) -> usize {
+            self.finished.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn drawn(&self) -> usize {
             self.drawn.load(std::sync::atomic::Ordering::SeqCst)
@@ -11219,9 +11414,12 @@ mod tests {
             let held = self.state.held.lock().unwrap();
             drop(self.state.freed.wait_while(held, |held| *held).unwrap());
             if self.state.fails.load(std::sync::atomic::Ordering::SeqCst) {
+                self.state.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(rustgis_engine::data::DataError::Format("the server went away".into()));
             }
-            Ok(self.batch(self.rows.clone()))
+            let batch = self.batch(self.rows.clone());
+            self.state.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(batch)
         }
         fn streams_chunks(&self) -> bool {
             self.whole
@@ -11484,6 +11682,105 @@ mod tests {
         stepper.settled(&mut app);
         assert_eq!(state.drawn() - drawn, 2, "once for the query, once for the failure");
         assert_eq!(app.session.map().layers[0].source.as_ref().unwrap().error, None);
+    }
+
+    /// A streamed GeoParquet on a globe view settles, loads its features, and draws them: the
+    /// globe drape must not switch the live map's projection and reset its streamed window (#4370).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn globe_streamed_geoparquet_settles_and_draws_points() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _turn = crate::fetching::turn();
+        let dir = TempDir(std::env::temp_dir().join(format!("rustgis-globe-parquet-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).expect("temp dir");
+        let path = dir.0.join("points_200.parquet");
+        let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+        for i in 0..200 {
+            let lon = -10.0 + (i % 20) as f64;
+            let lat = 35.0 + (i / 20) as f64 * 2.0;
+            ds.push(Some(Geometry::Point(Coord::new(lon, lat))), vec![Value::Int(i)]);
+        }
+        let bytes = rustgis_engine::data::source::parquet::write(&ds).expect("write geoparquet 1.1");
+        std::fs::write(&path, bytes).expect("save geoparquet");
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.map.hide_overlays = true;
+        app.map.gpu_enabled = false;
+        app.session.map_mut().basemap = rustgis_engine::map::Basemap::Blank;
+        app.session.view_size = (300.0, 200.0);
+        assert!(app.session.zoom_to(&Extent::new(-15.0, 30.0, 15.0, 60.0)));
+
+        let mut stepper = Stepper::new();
+        app.run("map.projection", json!({"projection": "globe"})).expect("globe");
+        let blank_globe = stepper.settled(&mut app).expect("blank globe frame");
+
+        app.run("map.projection", json!({"projection": "web_mercator"})).expect("mercator");
+        stepper.settled(&mut app);
+        app.session
+            .run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "Points200", "zoom": false}))
+            .expect("addData");
+        stepper.settled(&mut app);
+
+        app.run("map.projection", json!({"projection": "globe"})).expect("globe again");
+        let with_points = stepper.settled(&mut app).expect("globe frame with points");
+        let loaded = app.session.map().layer_by_name("Points200").expect("layer").dataset.features.len();
+        assert!(loaded > 0, "streamed GeoParquet must load rows on globe (loaded={loaded})");
+        assert!(with_points != blank_globe, "globe must draw the streamed GeoParquet points");
+    }
+
+    /// A screen snapshot is not settled while a streamed layer's view rows are still being read or
+    /// have landed and have not yet been drawn (#4370).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn relayshot_settled_waits_for_pending_streamed_reads() {
+        let _turn = crate::fetching::turn();
+        // (a) Streamed layer added before the first frame (`has_frame = false`): the inline first
+        // frame starts the read without setting `stream_waiting`, so `settled` must still be false.
+        let (mut app, state) = held_map(false);
+        state.hold(true);
+        let mut stepper = Stepper::new();
+        let _ = stepper.step(&mut app, 0.05);
+        assert!(reading(&app), "initial read should be in flight");
+        assert!(!crate::relayshot::map_drawn(&app), "not settled while initial streamed read is pending");
+        state.hold(false);
+        stepper.settled(&mut app);
+        assert!(crate::relayshot::map_drawn(&app), "settled once initial read landed and drew");
+        assert_eq!(app.session.map().layer_by_name("Sites").expect("Sites").dataset.features.len(), 2);
+
+        // (b) Streamed read held past `STREAM_WAIT_S`: once the worker draws the stale frame,
+        // `drawing()` is false, yet `settled` must remain false while the read is pending and until
+        // the landed rows are drawn.
+        state.hold(true);
+        only(&mut app, "k = 1");
+        assert_eq!(stepper.step(&mut app, 0.05), None);
+        assert!(!crate::relayshot::map_drawn(&app), "not settled during stream wait");
+        stepper.step(&mut app, STREAM_WAIT_S + 0.1);
+        stepper.worker_frame(&mut app);
+        stepper.step(&mut app, 0.01);
+        assert!(reading(&app) && !app.map.drawing(), "drawn stale frame while read still pending");
+        assert!(!crate::relayshot::map_drawn(&app), "not settled after STREAM_WAIT_S while read is pending");
+
+        // Once this read finishes on its background thread (`state.finished()` and `generation()`
+        // both advance), `settled` stays false until the UI installs and draws the rows.
+        let finished_before = state.finished();
+        let shown_sources = app.map.key.expect("frame key").sources;
+        state.hold(false);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.finished() == finished_before || rustgis_engine::map::source::generation() == shown_sources {
+            assert!(std::time::Instant::now() < end, "background read never finished");
+            std::thread::yield_now();
+        }
+        assert!(!crate::relayshot::map_drawn(&app), "not settled while landed rows are not yet drawn");
+
+        stepper.settled(&mut app);
+        assert!(crate::relayshot::map_drawn(&app), "settled after landed rows are drawn");
+        assert_eq!(app.session.map().layer_by_name("Sites").expect("Sites").dataset.features.len(), 2);
     }
 
     /// A tilted view the GPU declines (over the device's limits) is tried off the UI thread, its

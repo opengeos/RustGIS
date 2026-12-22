@@ -368,14 +368,16 @@ fn layer_text_requires(text: &str) -> Option<Vec<&'static str>> {
                 .unwrap_or_default(),
         );
     }
-    serde_json::from_str::<Layer>(text).ok().map(|layer| layer_file_requires(&layer))
+    crate::project::parsed::<Layer>(text, "layer file").ok()?.ok().map(|layer| layer_file_requires(&layer))
 }
 
 /// What the map file or else the project in `text` requires, as `map.import` reads them.
 fn map_text_requires(text: &str, depth: usize, reads: &OpenedReads) -> Vec<&'static str> {
-    match serde_json::from_str::<Map>(text) {
-        Ok(map) => map_file_requires(&map),
-        Err(_) => opened_capabilities(Opened::Project, text, depth, reads),
+    match crate::project::parsed::<Map>(text, "map file") {
+        Ok(Ok(map)) => map_file_requires(&map),
+        // Too large: refused by the command too, so it requires nothing.
+        Err(_) => Vec::new(),
+        Ok(Err(_)) => opened_capabilities(Opened::Project, text, depth, reads),
     }
 }
 
@@ -960,6 +962,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     (super::FILL_LEVELS, command_sets_fill_levels),
     (super::LINE_ARROWS, command_draws_arrows),
     ("layer-glow", command_casts_glow),
+    ("layer-tone", command_sets_tone),
     ("tile-resampling", command_resamples_tiles),
     ("tile-mask", command_masks_tiles),
     ("raster-scaled", command_scales_tiles),
@@ -1416,6 +1419,16 @@ fn command_casts_glow(id: &str, params: &Value) -> bool {
     match id {
         "layer.glow" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_casts_glow)),
+        _ => false,
+    }
+}
+
+/// A saved `layer.tone` step, whatever it sets (a tone or none): an older reader has no such
+/// command, so the step would fail where it runs (#5200).
+fn command_sets_tone(id: &str, params: &Value) -> bool {
+    match id {
+        "layer.tone" => true,
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_sets_tone)),
         _ => false,
     }
 }
@@ -2688,15 +2701,17 @@ fn charts_range(e: &rustgis_map::layout::Element) -> bool {
 }
 
 /// A layout command that draws a chart as a range, or gives a chart a range's second field, end
-/// colours or names, or minimum (#5314): an older reader ignores the keys, draws its bars and saves it again without
+/// colours or names, minimum or order by difference (#5314): an older reader ignores the keys, draws its bars and saves it again without
 /// them. `"bars"`, `""`, `"auto"` and null keep a chart as an older reader draws it; only a chart
 /// takes the keys, so a `layout.update` is read by them alone, but for `min`, which a profile takes
 /// too: there it is a range's only beside one of the others, or on a chart its project already
 /// requires it for.
 fn command_uses_chart_range(id: &str, params: &Value) -> bool {
+    use rustgis_map::layout::ChartOrder;
     let given = || {
         command_uses_chart_form(rustgis_map::layout::ChartForm::Range, charts_range, command_uses_chart_range, id, params)
             || params.get("field2").and_then(Value::as_str).is_some_and(|f| !f.trim().is_empty())
+            || params.get("order").and_then(Value::as_str).and_then(ChartOrder::from_code) == Some(ChartOrder::Difference)
             || ["endColors", "endNames"].iter().any(|k| params.get(*k).is_some_and(|c| !c.is_null()))
     };
     match id {
@@ -2705,9 +2720,12 @@ fn command_uses_chart_range(id: &str, params: &Value) -> bool {
                 && (given() || params.get("min").is_some_and(Value::is_number))
         }
         "layout.update" => given(),
-        "layout.import" | "report.existingTemplate" => {
-            imported_layout_uses(id, params, &["\"form\"", "\"field2\"", "\"end_colors\"", "\"end_names\"", "\"min\""], charts_range)
-        }
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(
+            id,
+            params,
+            &["\"form\"", "\"field2\"", "\"end_colors\"", "\"end_names\"", "\"min\"", "\"order\""],
+            charts_range,
+        ),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_chart_range)),
         _ => false,
     }
@@ -4045,6 +4063,8 @@ fn layer_capabilities(layer: &Layer) -> Vec<&'static str> {
         (layer.shadow.is_some(), "layer-shadow"),
         // An outer glow (#3734): an older reader would draw the layer without it and save it so.
         (layer.glow.is_some(), "layer-glow"),
+        // Its own tone (#5200): an older reader would draw it in its own colours and save it so.
+        (layer.tone.is_some(), "layer-tone"),
         // A credit of its own: an older reader would show the file's, or none, and save it so.
         (layer.credit.is_some(), "layer-credit"),
         // Exclusions from Needs attention: an older reader would drop them on saving.
@@ -4116,7 +4136,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
     let mut fill_levels = false;
     let mut arrows = false;
     let mut centre_outline = false;
-    let (mut shadow, mut glow) = (false, false);
+    let (mut shadow, mut glow, mut tone) = (false, false, false);
     let (mut offline_area_id, mut paper, mut native, mut guided, mut weighed, mut cleared, mut deduped, mut stacked) =
         (false, false, false, false, false, false, false, false);
     let mut obstructing = false;
@@ -4248,6 +4268,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         raster_mask |= map.layers.iter().any(|layer| layer.raster_mask.is_some());
         shadow |= map.layers.iter().any(|layer| layer.shadow.is_some());
         glow |= map.layers.iter().any(|layer| layer.glow.is_some());
+        tone |= map.layers.iter().any(|layer| layer.tone.is_some()) || map.tiles.iter().any(|t| t.tone.is_some());
         credit |= map.layers.iter().any(|layer| layer.credit.is_some());
         exclusions |= map.layers.iter().any(|layer| !layer.exclusions.is_empty());
         scaled |= map.layers.iter().any(raster_scaled) || map.tiles.iter().any(tile_scaled);
@@ -4302,6 +4323,7 @@ fn map_capabilities<'a>(maps: impl IntoIterator<Item = &'a Map>) -> Vec<&'static
         (raster_mask, "layer-raster-mask"),
         (shadow, "layer-shadow"),
         (glow, "layer-glow"),
+        (tone, "layer-tone"),
         (credit, "layer-credit"),
         (exclusions, super::ATTENTION_EXCLUSIONS),
         (scaled, "raster-scaled"),
@@ -6373,6 +6395,8 @@ mod tests {
             (&["layer-shadow"], "layer.shadow", json!({"off": true})),
             (&["layer-glow"], "layer.glow", json!({"spread": 2})),
             (&["layer-glow"], "layer.glow", json!({"off": true})),
+            (&["layer-tone"], "layer.tone", json!({"saturation": -100})),
+            (&["layer-tone"], "layer.tone", json!({"reset": true})),
             (&["layer-credit"], "layer.credit", json!({"credit": "Example Agency"})),
             (&["layer-credit"], "layer.credit", json!({"credit": ""})),
             (&["layer-credit"], "layer.credit", json!({"credit": null})),
@@ -8280,7 +8304,7 @@ mod tests {
     /// need nothing.
     #[test]
     fn chart_range_capability_follows_saved_layouts_and_commands() {
-        use rustgis_map::layout::{ChartForm, ElementKind};
+        use rustgis_map::layout::{ChartForm, ChartOrder, ElementKind};
         let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_range.rgis")).unwrap();
         let saved = serde_json::to_value(&fixture).unwrap();
         assert_eq!(saved["requires"], json!(["layout-chart-range"]));
@@ -8288,6 +8312,15 @@ mod tests {
         assert_eq!((look.form, look.min), (ChartForm::Range, Some(-10.0)));
         let names = fixture.layouts[0].elements[1].kind.chart_end_names();
         assert_eq!(names, Some(["Residents", "visitors"].map(String::from)), "a blank name is its field's");
+        // Grouped, a range is one without a second field too, and orders by difference.
+        let groups = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_range_groups.rgis")).unwrap();
+        assert_eq!(serde_json::to_value(&groups).unwrap()["requires"], json!(["layout-chart-data", "layout-chart-range"]));
+        let kind = &groups.layouts[0].elements[1].kind;
+        assert_eq!(
+            (kind.chart_form(), kind.chart_title().as_deref()),
+            (Some(ChartForm::Range), Some("Minimum and maximum of people by region"))
+        );
+        assert!(matches!(kind, ElementKind::Chart { order: ChartOrder::Difference, field2: None, .. }));
         // Drawn as bars, its second field kept still requires it; without its own keys, nothing.
         let mut kept = fixture;
         if let ElementKind::Chart { form, end_colors, end_names, min, .. } = &mut kept.layouts[0].elements[1].kind {
@@ -8319,6 +8352,16 @@ mod tests {
         }
         // A profile takes a minimum too, so one alone is read as a profile's, not a range's.
         assert!(!command_uses_chart_range("layout.update", &json!({"element": 2, "min": -1})));
+        // An order by difference is a range's; the others are any chart's.
+        assert!(command_uses_chart_range("layout.update", &json!({"element": 2, "order": "difference"})));
+        assert!(!command_uses_chart_range("layout.update", &json!({"element": 2, "order": "layer"})));
+        for (order, required) in [("difference", true), ("layer", false)] {
+            let mut layout = base["layouts"][0].clone();
+            layout["elements"][1]["kind"]["Chart"]["order"] = json!(order);
+            for id in ["layout.import", "report.existingTemplate"] {
+                assert_eq!(command_uses_chart_range(id, &json!({"text": layout.to_string()})), required, "{id} {order}");
+            }
+        }
     }
 
     /// A chart writing its values as shares (#2860 part 2) requires `layout-chart-percent`, in a

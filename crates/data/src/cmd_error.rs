@@ -11,6 +11,11 @@ pub enum Outcome {
     Unchanged,
     /// The project is as it was. A file, service or setting the command reaches may not be.
     ProjectUnchanged,
+    /// What the command was asked to add (a file, an address, a service's layer) wasn't added:
+    /// its read or download failed before anything was put in the project. The project may have
+    /// changed meanwhile by other hands, so nothing more is claimed. Said only where the window
+    /// lands work it started in the background, never by `Session::run_detailed`.
+    NotAdded,
     /// Not known: nothing is claimed.
     #[default]
     NotStated,
@@ -22,6 +27,7 @@ impl Outcome {
         match self {
             Self::Unchanged => Some("unchanged"),
             Self::ProjectUnchanged => Some("projectUnchanged"),
+            Self::NotAdded => Some("notAdded"),
             Self::NotStated => None,
         }
     }
@@ -44,6 +50,9 @@ pub struct Failed {
     /// The name of the file it was given (its `path`, without folders, query or fragment), so a
     /// command that failed before any layer was there can name the file it was asked to read.
     pub file: Option<String>,
+    /// The command the user asked for, when the window says the failure as that command: work it
+    /// started in the background may fail in a step of its own, whose run the history entry keeps.
+    pub asked: Option<&'static str>,
 }
 
 impl Failed {
@@ -71,6 +80,12 @@ impl Failed {
             // A local path uses the host's separator (on Unix a backslash can be part of a file name).
             // Trailing separators name a folder, not a file.
             if path.ends_with('/') || (cfg!(windows) && path.ends_with('\\')) {
+                return None;
+            }
+            // A schemeless value holding a credential (such as a libpq connection string whose
+            // password contains `/`) isn't a local file path: reject it before taking its basename,
+            // which would strip the key and defeat later redaction.
+            if crate::diagnostics::path_holds_secret(path) {
                 return None;
             }
             std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str)?.trim().to_string()
@@ -179,6 +194,7 @@ mod tests {
         {
             assert_eq!(Failed::file_of(r"C:\data\roads#2.gpkg").as_deref(), Some("roads#2.gpkg"));
             assert_eq!(Failed::file_of(r"C:\data\"), None);
+            assert_eq!(Failed::file_of(r"C:\data\roads@2x.geojson").as_deref(), Some("roads@2x.geojson"));
         }
         #[cfg(not(windows))]
         {
@@ -192,6 +208,16 @@ mod tests {
         assert_eq!(Failed::file_of("https://user:pw@example.com/"), None);
         assert_eq!(Failed::file_of("https://user:pw@example.com?key=a/b"), None);
         assert_eq!(Failed::file_of("https://user:pa/ss@example.com"), None);
+        assert_eq!(Failed::file_of("postgresql://user:pw@db.invalid/gis").as_deref(), Some("gis"));
+        assert_eq!(Failed::file_of("postgresql://user:pa/ss@db.invalid/gis"), None);
+        assert_eq!(Failed::file_of("host=db user=u password=pa/ss"), None);
+        assert_eq!(Failed::file_of("postgres:host=db.invalid dbname=gis password=pa/ss"), None);
+        assert_eq!(Failed::file_of("user:pa/ss@db.invalid/gis"), None);
+        assert_eq!(Failed::file_of("/data/password=pa/ss"), None);
+        assert_eq!(Failed::file_of(r"C:\data\password=secret@host\roads.geojson"), None);
+        assert_eq!(Failed::file_of(r"C:\Users\token=abc\roads.geojson"), None);
+        assert_eq!(Failed::file_of(r"C:\data\password=pa\ss"), None);
+        assert_eq!(Failed::file_of("C:/me@example.com/roads.geojson").as_deref(), Some("roads.geojson"));
         assert_eq!(Failed::file_of("/data/"), None);
     }
 }

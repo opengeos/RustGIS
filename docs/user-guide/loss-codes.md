@@ -461,6 +461,14 @@ Unsupported details of a saved data source were left out when this session repla
 
 **What to do:** Review the saved data source and re-enter its details in a version of RustGIS that supports them.
 
+### `dropped.sort-order` { #dropped.sort-order }
+
+A file written again no longer says its rows are sorted: they are written in the layer's order, which edits may have changed.
+
+**Where you see it:** publishing a layer's edits back to its GeoParquet (Publish to Source).
+
+**What to do:** If a program relies on the file's sort order, sort the file again with that program after publishing.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
@@ -1078,7 +1086,7 @@ A QGIS style read by Import QGIS Style (or with a QGIS project) draws part of a 
 
 **Where you see it:** importing a QGIS style (**Import QGIS Style…** in the Symbology pane, `style.importQgis`) or opening a QGIS project (`project.importQgis`) whose layers have a heat map, point clusters or displacement, or a 2.5D renderer.
 
-**What to do:** Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and shows its legend as the layer's point symbol, which can't be set).
+**What to do:** Check the layer against QGIS, and set the part the notice names by hand in the Symbology pane where it has the setting (RustGIS picks a heat map's render quality itself and draws its own colour bar in legends, which takes no QGIS legend settings).
 
 ### `approximated.service-style` { #approximated.service-style }
 

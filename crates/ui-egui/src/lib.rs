@@ -2139,8 +2139,9 @@ enum AppDispatch {
     Prepared(Box<rustgis_engine::policy::PreparedCommand>),
     InPlace(u64),
     Download(u64),
-    /// With the map (its identity) its layer is in, when that need not be the active one.
-    Read(Box<rustgis_engine::cmd::reads::Read>, Option<u64>),
+    /// With the map (its identity) its layer is in, when that need not be the active one, and,
+    /// for its failure, the file it adds and the layer (its live identity) it was asked for.
+    Read(Box<rustgis_engine::cmd::reads::Read>, Option<u64>, Option<String>, Option<u64>),
     ResolvedTiles {
         template: String,
         crossed_origin: bool,
@@ -5726,6 +5727,37 @@ impl RustGisApp {
         result
     }
 
+    /// Keeps a window (`ui.*`) command's own failure with its notice, as a command's is kept, so
+    /// its toast names it, and the layer its parameters name. Only for one with a name to say
+    /// (Command Search lists it), and only when no command it ran has said what failed already.
+    /// What it left isn't said: a window command can write files and run commands of its own.
+    fn keep_window_failure(&mut self, id: &str, params: &Value, error: &str, mark: u64) {
+        let Some(command) = uicmds::ui_command(id).filter(|command| command.label.is_some()) else { return };
+        if self.session.notices_since(mark).iter().any(|notice| notice.error && notice.failed().is_some()) {
+            return;
+        }
+        let map = self.session.map().instance_id();
+        let layer = params
+            .get("layer")
+            .filter(|layer| !layer.is_null())
+            .and_then(|_| self.session.layer_id(params).ok())
+            .and_then(|layer| self.session.map().layer(layer))
+            .map(|layer| layer.instance_id());
+        let on = self.session.started_on(self.session.opened, map, layer);
+        self.session.keep_failure_as(mark, command.id, error, on, None, rustgis_engine::data::cmd_error::Outcome::NotStated);
+    }
+
+    /// Runs `id` for a control that shows no answer (a map tool, the map's menu): a failure is
+    /// said once, as the dispatch said it, with what it left, and one refused before it ran too.
+    pub(crate) fn run_said(&mut self, id: &str, params: Value) -> Result<Value, String> {
+        let mark = self.session.notice_mark();
+        let result = self.run(id, params);
+        if let Err(error) = &result {
+            self.command_failed(id, error, mark);
+        }
+        result
+    }
+
     /// Reports failures before engine dispatch as well as execution, without repeating its notice.
     fn command_failed(&mut self, id: &str, error: &str, notice_mark: u64) {
         let text = rustgis_engine::Session::redacted(error);
@@ -5743,8 +5775,18 @@ impl RustGisApp {
     /// Lands an admitted read through the same notices, recording and preferences as a command.
     /// `map` is the map (its identity) its layer is in when that need not be the active one (a Zoom
     /// Frame's frame map): its recorded step names the layer there.
-    fn run_read(&mut self, id: &str, params: Value, read: rustgis_engine::cmd::reads::Read, map: Option<u64>) -> Result<Value, String> {
-        self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read), map))
+    /// `file` is the file it adds, as its failure names it (see [`diagnosticlog::added_file`]), and
+    /// `layer` the layer (its live identity) it was asked for.
+    fn run_read(
+        &mut self,
+        id: &str,
+        params: Value,
+        read: rustgis_engine::cmd::reads::Read,
+        map: Option<u64>,
+        file: Option<String>,
+        layer: Option<u64>,
+    ) -> Result<Value, String> {
+        self.run_with_prepared(id, params, AppDispatch::Read(Box::new(read), map, file, layer))
     }
 
     /// Keeps direct, prepared and resolved-service dispatch within the same UI lifecycle.
@@ -5756,7 +5798,7 @@ impl RustGisApp {
 
     fn run_with_prepared_inner(&mut self, id: &str, mut params: Value, dispatch: AppDispatch) -> Result<Value, String> {
         if id == "edit.addPoint"
-            && let AppDispatch::Read(read, _) = &dispatch
+            && let AppDispatch::Read(read, ..) = &dispatch
             && read.creates_point_layer()
             && let Some(params) = params.as_object_mut()
         {
@@ -5771,13 +5813,13 @@ impl RustGisApp {
             _ if self.ws.recording.is_none() => None,
             // A Zoom Frame's layer is in its frame's map, kept by its identity, which need not be
             // the active one (nor the open layout's) when it lands.
-            AppDispatch::Read(_, Some(map)) => {
+            AppDispatch::Read(_, Some(map), ..) => {
                 self.session.project.maps.iter().find(|m| m.instance_id() == *map).and_then(|m| Self::layer_named_in(m, &params))
             }
             // A read on a thread bound to its layer's id (`readjob`): the step names the layer, as
             // every step does, so it replays on that layer by name. One given no layer names the
             // layer it acts on, as a command run here does.
-            AppDispatch::Read(_, None) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
+            AppDispatch::Read(_, None, ..) => self.layer_named(&params).or_else(|| self.layer_acted_on(id, &params)),
             _ => self.layer_acted_on(id, &params),
         };
         // A step being edited is known by its place in the task: Undo or Redo of a move or a
@@ -5813,21 +5855,62 @@ impl RustGisApp {
         self.session.new_map_basemap = Some(self.theme_basemap());
         let before_url_keys: Option<(Option<Vec<u64>>, std::collections::HashSet<u64>)> =
             self.ws.recording.is_some().then(|| (self.session.track_url_requests(), self.session.queued_url_keys().into_iter().collect()));
+        // Work started in the background lands as the command asked for (a download as the
+        // command that asked for it, not the step that adds what came), its failure kept with
+        // what it left and what it was to add, as a command's run here is.
+        let asked = rustgis_engine::cmd::spec(id).map(|spec| spec.id);
+        let land = |app: &mut Self,
+                    asked: Option<&'static str>,
+                    file: Option<String>,
+                    layer: Option<u64>,
+                    f: &mut dyn FnMut(&mut Session) -> Result<Value, String>| {
+            match asked {
+                Some(asked) => app.session.land_detailed(id, &params, asked, file, layer, |s| f(s)).map_err(String::from),
+                None => f(&mut app.session),
+            }
+        };
         let mut r = match dispatch {
-            AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
-            AppDispatch::InPlace(id) => self.session.add_in_place_for(id, &params),
-            AppDispatch::Download(id) => self.session.complete_download(id, &params),
-            AppDispatch::Read(read, _) => rustgis_engine::cmd::reads::read_land(&mut self.session, *read),
+            AppDispatch::Prepared(prepared) => self.session.run_prepared_detailed(*prepared).map_err(String::from),
+            AppDispatch::InPlace(n) => {
+                // Asked before landing takes the claim: a STAC asset is said as Add STAC Asset.
+                let by = match self.session.download_asked(n) {
+                    Some((command, _)) => command,
+                    None => asked,
+                };
+                land(self, by, diagnosticlog::added_file(id, &params), None, &mut |s| s.add_in_place_for(n, &params))
+            }
+            AppDispatch::Download(n) => {
+                // A download no claim holds is the window's own Add Data From URL's.
+                let by = match self.session.download_asked(n) {
+                    Some((command, _)) => command,
+                    None => rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.id),
+                };
+                land(self, by, diagnosticlog::added_file(id, &params), None, &mut |s| s.complete_download(n, &params))
+            }
+            AppDispatch::Read(read, _, file, layer) => {
+                let mut read = Some(*read);
+                land(self, asked, file, layer, &mut |s| match read.take() {
+                    Some(read) => rustgis_engine::cmd::reads::read_land(s, read),
+                    None => Err(tl!("This read was already started").to_string()),
+                })
+            }
             AppDispatch::ResolvedTiles { template, crossed_origin } => {
-                rustgis_engine::cmd::service::add_resolved_tiles(&mut self.session, &params, &template, crossed_origin)
+                land(self, asked, diagnosticlog::added_file(id, &params), None, &mut |s| {
+                    rustgis_engine::cmd::service::add_resolved_tiles(s, &params, &template, crossed_origin)
+                })
             }
             AppDispatch::Direct if id.starts_with("ui.") => {
                 let result = self.run_ui(id, &params);
                 // A relay can create a map directly in the session before the next frame.
                 self.session.new_map_basemap = Some(self.theme_basemap());
+                if let Err(error) = &result {
+                    self.keep_window_failure(id, &params, error, notice_mark);
+                }
                 result
             }
-            AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => self.session.run_leaving_downloads(id, &params),
+            AppDispatch::Direct if id.starts_with(rustgis_engine::plugins::PREFIX) => {
+                self.session.run_detailed_leaving_downloads(id, &params).map_err(String::from)
+            }
             // What the failure left and what it was about go with its notice, for its toast and
             // History entry; the error itself is its text, as from every other path.
             AppDispatch::Direct => self.session.run_detailed(id, &params).map_err(String::from),
@@ -6052,6 +6135,20 @@ impl RustGisApp {
                 .is_some_and(rustgis_engine::cmd::edit::accepts_coordinate_point)
         {
             return None;
+        }
+        // A tone (#5200) given a tile layer's `index` is that layer's, and with no layer active one
+        // given neither is the tile layer's picked in the Layers pane.
+        if id == "layer.tone" && params.get("layer").is_none_or(Value::is_null) {
+            if params.get("index").is_some_and(|i| !i.is_null()) {
+                return None;
+            }
+            let map = self.session.map();
+            if self.session.active_layer.is_none() {
+                let name = map.tiles.iter().find(|t| t.selected).map(|t| t.name.clone())?;
+                let rasters = map.layers.iter().filter(|l| l.is_raster()).map(|l| &l.name);
+                let shared = map.tiles.iter().map(|t| &t.name).chain(rasters).filter(|n| n.eq_ignore_ascii_case(&name)).count() > 1;
+                return Some((name, shared));
+            }
         }
         let spec = self.session.registry.get(id).filter(|c| c.mutates && params.get("layer").is_none_or(Value::is_null)).copied()?;
         if !spec.param_keys().is_some_and(|k| k.contains(&"layer")) {
@@ -9491,6 +9588,15 @@ impl RustGisApp {
                     }
                 }
                 Err(e) => {
+                    // Asked before the claim is given up below; an unclaimed probe is the window's
+                    // own Add Data From URL.
+                    let asked = match claim {
+                        Some(id) => self.session.download_asked(id),
+                        None => Some((
+                            rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.id),
+                            self.session.started_on(self.session.opened, self.session.map().instance_id(), None),
+                        )),
+                    };
                     // A waiting command's error names the address, as the notice does: sanitized
                     // on its own first, so a key in its query doesn't take the reason with it.
                     let e = rustgis_engine::sources::message_with_address(&url, &e);
@@ -9499,7 +9605,9 @@ impl RustGisApp {
                         self.session.download_failed(id);
                     }
                     self.landed_in_dialog(&p, Err(&e));
-                    self.session.notify(e, true);
+                    let mark = self.session.notice_mark();
+                    self.session.notify(e.clone(), true);
+                    self.keep_download_failure(mark, asked, &url, &e);
                 }
             }
         }
@@ -9904,14 +10012,28 @@ impl RustGisApp {
     }
 
     /// Says why a download or a window's read failed, and answers the command waiting for it.
+    /// Its toast says it as the command that asked for the download: what it was to add, and that
+    /// nothing was added when that is all the command does.
     fn landed_failed(&mut self, id: u64, url: &str, p: &Value, e: String) {
+        // Asked before the claim is given up below.
+        let asked = self.session.download_asked(id);
         self.ui.recorded_downloads.remove(&id);
         self.session.request_failed(p, &e);
         self.session.download_failed(id);
         rustgis_engine::cmd::geolibre::discard_pending(&mut self.session, p);
         let why = rustgis_engine::sources::message_with_address(url, &e);
         self.landed_in_dialog(p, Err(&why));
-        self.session.notify(why, true);
+        let mark = self.session.notice_mark();
+        self.session.notify(why.clone(), true);
+        self.keep_download_failure(mark, asked, url, &why);
+    }
+
+    fn keep_download_failure(&mut self, mark: u64, asked: Option<(Option<&'static str>, rustgis_engine::StartedOn)>, url: &str, why: &str) {
+        if let Some((Some(command), on)) = asked {
+            let file = diagnosticlog::added_file("layer.addDownload", &json!({ "url": url }));
+            let outcome = diagnosticlog::pre_land_outcome(command);
+            self.session.keep_failure_as(mark, command, why, on, file, outcome);
+        }
     }
 
     /// Starts reading a window of a cloud-optimised GeoTIFF (`p`, a `ui.addUrl` with `"bbox"`) on a
@@ -12321,6 +12443,8 @@ const DEFAULTS_TO_ACTIVE_LAYER: &[&str] = &[
     // Enabled only while No Fill is on, which the sample has on no layer.
     "layer.restoreFill",
     "layer.reloadData",
+    // Enabled with a tile layer on the map and no layer active.
+    "layer.tone",
     "report.new",
     "report.open",
     "share.webLayer",
@@ -12482,6 +12606,30 @@ mod record_tests {
         ] {
             assert_eq!(app.layer_acted_on("stac.search", &params).is_some(), names, "{params}");
         }
+    }
+
+    /// A tone's step (#5200) names the layer it changed: the active raster, the tile layer picked
+    /// in the Layers pane when none is active, and nothing beside an `index`, which it would be
+    /// refused with.
+    #[test]
+    fn a_tones_step_names_the_layer_it_changed() {
+        let mut app = RustGisApp::with_sample();
+        for name in ["Streets", "Imagery"] {
+            app.run(
+                "map.addTiles",
+                json!({"url": format!("https://example.org/{name}/{{z}}/{{x}}/{{y}}.png"), "name": name, "overlay": true}),
+            )
+            .unwrap();
+        }
+        let name = |app: &mut RustGisApp, params: serde_json::Value| app.layer_acted_on("layer.tone", &params).map(|(name, _)| name);
+        app.session.active_layer = None;
+        app.session.map_mut().tiles.iter_mut().for_each(|t| t.selected = t.name == "Streets");
+        assert_eq!(name(&mut app, json!({"brightness": 25})).as_deref(), Some("Streets"));
+        assert_eq!(name(&mut app, json!({"index": 0, "brightness": 25})), None);
+        let layer = app.session.map().layers.first().map(|l| (l.id, l.name.clone())).unwrap();
+        app.session.active_layer = Some(layer.0);
+        assert_eq!(name(&mut app, json!({"brightness": 25})), Some(layer.1));
+        assert_eq!(name(&mut app, json!({"index": 0, "brightness": 25})), None);
     }
 
     /// Every command with an optional `layer` either needs an active layer to be enabled, defaults
@@ -14160,6 +14308,123 @@ mod record_tests {
         assert_eq!(notices.len(), 1, "a normal late drop must not also report a continuation error");
         assert!(!notices[0].error && notices[0].text.contains("project was closed"));
         assert!(late.session.map().layer_by_name("Roads").is_none());
+    }
+
+    /// Add Data From URL failing as its download lands says it as Add Data From URL, naming the
+    /// file it was to add (never the address's query): a failed download says nothing was added,
+    /// and a download that can't be read says what its landing left, not its decoding step.
+    #[test]
+    fn a_download_failing_as_it_lands_says_what_it_was_to_add() {
+        let _turn = crate::fetching::turn();
+        use rustgis_engine::data::cmd_error::Outcome;
+        use rustgis_engine::render::rustgis_tiles::cache;
+        use std::io::{Read, Write};
+        let serve = |status: &'static str, body: &'static [u8]| {
+            let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let origin = format!("http://{}", server.local_addr().unwrap());
+            let reply = std::thread::spawn(move || {
+                let mut stream = crate::fetching::accept(&server).unwrap();
+                stream.set_read_timeout(Some(std::time::Duration::from_secs(5))).unwrap();
+                let (mut request, mut chunk) = (Vec::new(), [0; 1024]);
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    match stream.read(&mut chunk).unwrap() {
+                        0 => break,
+                        count => request.extend_from_slice(&chunk[..count]),
+                    }
+                }
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(body).unwrap();
+            });
+            (origin, reply)
+        };
+        let fail = |status: &'static str, body: &'static [u8]| {
+            let (origin, reply) = serve(status, body);
+            let mut app = RustGisApp::with_sample();
+            let layers = app.session.map().layers.len();
+            let mark = app.session.notice_mark();
+            app.run("ui.addUrl", json!({"url": format!("{origin}/roads.geojson?token=hidden-757")})).unwrap();
+            cache::wait(std::time::Duration::from_secs(5));
+            app.poll_data_downloads();
+            reply.join().unwrap();
+            assert_eq!(app.session.map().layers.len(), layers);
+            let notice = app.session.notices_since(mark).iter().find(|n| n.failed().is_some()).cloned();
+            let notice = notice.unwrap_or_else(|| panic!("{:?}", app.session.notices_since(mark)));
+            let failed = notice.failed().cloned().unwrap();
+            let heading = crate::diagnosticlog::failure_heading(&app.session, notice.command().unwrap_or(""), &failed, "");
+            // Its History entry's run, by name: the landing step's, when one ran.
+            let record = app.session.diagnostics.records().into_iter().find(|record| Some(record.id) == notice.record()).unwrap();
+            let run = record.run.map(|run| crate::diagnosticlog::run_name(&app.session, &run, failed.asked).to_string());
+            (notice.command().map(str::to_string), heading, failed.outcome, notice.text, run)
+        };
+        let (command, heading, outcome, text, _) = fail("404 Not Found", b"");
+        assert_eq!((command.as_deref(), heading.as_str()), (Some("layer.addUrl"), "Couldn't add roads.geojson."));
+        assert_eq!(outcome, Outcome::NotAdded);
+        assert_eq!(crate::diagnosticlog::outcome_line(outcome), Some("Nothing was added."));
+        assert!(text.contains("404") && !text.contains("hidden-757"), "{text}");
+        let (command, heading, _, text, run) = fail("200 OK", b"{not json");
+        assert_eq!((command.as_deref(), heading.as_str()), (Some("layer.addUrl"), "Couldn't add roads.geojson."), "{text}");
+        let asked = rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.label.to_string());
+        assert_eq!(run, asked, "History names the command asked for, not the step that lands it");
+
+        // A remote header probe (such as a `.tif` returning 404) also attributes its failure to
+        // `layer.addUrl` in History with `Outcome::NotAdded`.
+        let mut app = RustGisApp::with_sample();
+        let mark = app.session.notice_mark();
+        let probe: crate::Slot<Result<bool, String>> = std::sync::Arc::new(std::sync::Mutex::new(Some(Err("HTTP 404 Not Found".into()))));
+        app.ui.cog_probes.push((json!({"url": "https://example.invalid/elevation.tif?token=hidden-757"}), None, probe));
+        app.poll_data_downloads();
+        let notice = app.session.notices_since(mark).iter().find(|n| n.failed().is_some()).cloned().expect("probe failure notice");
+        let failed = notice.failed().cloned().unwrap();
+        assert_eq!(notice.command(), Some("layer.addUrl"));
+        assert_eq!(failed.asked, Some("layer.addUrl"));
+        assert_eq!(failed.file.as_deref(), Some("elevation.tif"));
+        assert_eq!(failed.outcome, Outcome::NotAdded);
+        assert!(notice.text.contains("404") && !notice.text.contains("hidden-757"), "{}", notice.text);
+        let record = app.session.diagnostics.records().into_iter().find(|r| Some(r.id) == notice.record()).unwrap();
+        assert_eq!(record.failed.as_ref().and_then(|f| f.asked), Some("layer.addUrl"));
+    }
+
+    /// A window command failing on its own is said once, named by its label; a plugin's command
+    /// failing is kept as a command's is, named by its label.
+    #[test]
+    fn window_and_plugin_command_failures_name_what_failed() {
+        use rustgis_engine::data::cmd_error::Outcome;
+        let mut app = RustGisApp::with_sample();
+        let failure = |app: &RustGisApp, mark| {
+            let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).cloned().collect();
+            assert_eq!(errors.len(), 1, "said once: {errors:?}");
+            let failed = errors[0].failed().cloned().unwrap_or_else(|| panic!("{errors:?}"));
+            let command = errors[0].command().unwrap_or("").to_string();
+            (crate::diagnosticlog::failure_heading(&app.session, &command, &failed, &errors[0].text), command, failed)
+        };
+        let mark = app.session.notice_mark();
+        app.run("ui.shortcuts.import", json!({"text": "not a shortcut file", "confirm": true})).unwrap_err();
+        let (heading, command, failed) = failure(&app, mark);
+        assert_eq!((heading.as_str(), command.as_str()), ("Couldn't run Import Keyboard Shortcuts.", "ui.shortcuts.import"));
+        assert_eq!((failed.outcome, failed.subject), (Outcome::NotStated, None));
+
+        struct Unload(&'static str);
+        impl Drop for Unload {
+            fn drop(&mut self) {
+                rustgis_engine::plugins::unload(self.0);
+            }
+        }
+        let id = "ui-failing-plugin";
+        let cmd_id = rustgis_engine::plugins::command_id(id, "e");
+        let pkg = rustgis_engine::plugins::Package::from_zip(&rustgis_engine::plugins::testing::package(id, &[])).unwrap();
+        rustgis_engine::plugins::load(pkg, "test").unwrap();
+        let _unload = Unload(id);
+        let mark = app.session.notice_mark();
+        app.run(&cmd_id, serde_json::Value::Null).unwrap_err();
+        let (heading, _, _) = failure(&app, mark);
+        assert_eq!(heading, "Couldn't run Error.");
+
+        // Prepared dispatch (normal queued plugin clicks via `pluginstart::run_next`).
+        let prepared = app.session.prepare_command(&cmd_id, &serde_json::Value::Null).unwrap();
+        let mark = app.session.notice_mark();
+        app.run_prepared(&cmd_id, serde_json::Value::Null, prepared).unwrap_err();
+        let (heading, _, _) = failure(&app, mark);
+        assert_eq!(heading, "Couldn't run Error.");
     }
 
     /// A `ui.addUrl` the app runs that fails is said once, by running it: after a probe found a
