@@ -1203,18 +1203,14 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         crate::inuse::drop_repeats(app, Key::Escape);
         return;
     }
-    // Nothing on the map that Escape ends before a dialog over it: a sketch, a shape, first person.
-    let map_idle = |app: &RustGisApp| {
-        app.map.sketch_len() == 0
-            && !app.session.map().view.first_person
-            && !crate::boxedit::drawing(app)
-            && !crate::circleedit::drawing(app)
-    };
+    // No shape or first-person view on the map, which Escape ends before a dialog over it.
+    let map_idle =
+        |app: &RustGisApp| !app.session.map().view.first_person && !crate::boxedit::drawing(app) && !crate::circleedit::drawing(app);
     // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
     let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
         && match ctx.memory(|m| m.focused()) {
             Some(id) => ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", "createPointXY"))),
-            None => map_idle(app),
+            None => app.map.sketch_len() == 0 && map_idle(app),
         };
     if !popup_open && point_dialog_owns_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         app.dialogs.open = None;
@@ -1229,7 +1225,8 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         && !crate::inuse::down(app)
         && match crate::widgets::escaped_this_pass(ctx) {
             Some(id) => ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", which))),
-            None => !typing && !text_field && map_idle(app),
+            // An unfinished sketch goes first; a finished measurement isn't being drawn, and stays.
+            None => !typing && !text_field && !app.map.sketching() && map_idle(app),
         }
         && ctx.input_mut(|i| {
             !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) && pressed(i) && i.consume_key(Modifiers::NONE, Key::Escape)
@@ -3868,19 +3865,35 @@ mod tests {
             }
         }
 
-        let mut app = RustGisApp::with_sample();
-        app.run("layer.select", json!({"layer": "Cities"})).unwrap();
-        app.run("tool.set", json!({"tool": "measure"})).unwrap();
-        let mut h = whole_app(app);
-        for x in 0..2 {
-            h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
+        // Beside a measurement. With nothing focused, one still being drawn has the first Escape.
+        for (in_box, finished) in [(true, false), (true, true), (false, true), (false, false)] {
+            let mut app = RustGisApp::with_sample();
+            app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+            app.run("tool.set", json!({"tool": "measure"})).unwrap();
+            let mut h = whole_app(app);
+            for x in 0..2 {
+                h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
+            }
+            if finished {
+                h.state_mut().map.finish_sketch_for_tests();
+            }
+            h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
+            h.run_steps(4);
+            if !in_box {
+                h.ctx.memory_mut(|m| {
+                    if let Some(id) = m.focused() {
+                        m.surrender_focus(id);
+                    }
+                });
+                h.run_steps(2);
+            }
+            h.key_press(Key::Escape);
+            h.run_steps(2);
+            let sketch_first = !in_box && !finished;
+            let left = (h.state().dialogs.open, h.state().map.sketch_len());
+            let expected = if sketch_first { (Some("renameLayer"), 0) } else { (None, 2) };
+            assert_eq!(left, expected, "in the box {in_box}, finished {finished}");
         }
-        h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
-        h.run_steps(4);
-        h.key_press(Key::Escape);
-        h.run_steps(2);
-        assert_eq!(h.state().dialogs.open, None);
-        assert_eq!(h.state().map.sketch_len(), 2, "the sketch stays");
     }
 
     /// Escape with a Rename dialog open is still a table cell's while one is being edited, held down

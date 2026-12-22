@@ -33614,7 +33614,7 @@ fn a_service_groups_long_name_is_refused() {
         children: vec![ServiceChild { layer, collection: "a".into(), source_url: String::new() }],
     });
     let was = s.map().layers[0].visible;
-    let refused = |s: &mut Session, name: &str| {
+    let refused = |s: &mut Session, name: Value| {
         let e = s.run("service.group", &json!({"group": group, "name": name, "visible": !was, "expanded": false})).unwrap_err();
         // A refused name changes nothing else.
         let g = &s.map().service_groups[0];
@@ -33622,10 +33622,12 @@ fn a_service_groups_long_name_is_refused() {
         assert_eq!(s.map().layers[0].visible, was);
         e.to_string()
     };
-    let e = refused(&mut s, &"x".repeat(201));
+    let e = refused(&mut s, json!("x".repeat(201)));
     assert!(e.contains("201 characters") && e.contains("at most 200"), "{e}");
-    let e = refused(&mut s, " ");
+    let e = refused(&mut s, json!(" "));
     assert!(e.contains("name is required"), "{e}");
+    let e = refused(&mut s, json!(5));
+    assert!(e.contains("name must be text"), "{e}");
     // 200 characters, counted without the spaces around them, are taken.
     let name = "é".repeat(200);
     s.run("service.group", &json!({"group": group, "name": format!(" {name} "), "visible": !was})).unwrap();

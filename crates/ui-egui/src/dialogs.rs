@@ -1213,8 +1213,9 @@ fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
     if dialogs.mode == "new" {
         // Spent once the box is seen with the focus, not when it asks: on the frame of the click
         // that opened the dialog, a pane drawn later can read the box's response, and egui then
-        // takes the focus off it.
-        if edit.response.has_focus() {
+        // takes the focus off it. The box's own focus, not the window's: behind another window it
+        // would never be seen.
+        if ui.memory(|m| m.has_focus(edit.response.id)) {
             dialogs.mode = "";
         } else if ask {
             edit.response.request_focus();
@@ -4688,6 +4689,23 @@ mod tests {
             assert_eq!(h.state().dialogs.open, None, "{which}: Enter renames");
             assert_eq!(renamed_for_tests(h.state(), which), "Township", "{which}");
         }
+    }
+
+    /// A Rename box opened while the window is behind another asks for the focus once, not in every
+    /// frame until the window comes forward (#5374).
+    #[test]
+    fn a_rename_box_behind_another_window_takes_the_focus_once() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+        open_rename_for_tests(&mut app, "renameLayer");
+        let mut h = app_harness(app);
+        h.input_mut().focused = false;
+        h.run_steps(4);
+        assert!(!h.ctx.input(|i| i.focused), "the window is behind");
+        let focused = h.ctx.memory(|m| m.focused()).expect("the box has the focus");
+        h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        h.run_steps(3);
+        assert_eq!(h.ctx.memory(|m| m.focused()), None, "the box took the focus again");
     }
 
     /// Enter that another pane's one-line box takes in the very first frame drawing a dialog,

@@ -817,10 +817,7 @@ fn set_group(s: &mut Session, p: &Value) -> CmdResult {
         return Ok(Value::Null);
     }
     // Read first: a name refused changes nothing.
-    let name = ps(p, "name").map(|name| crate::cmd::within("name", "a service group's name", name.trim(), 200)).transpose()?;
-    if name.as_ref().is_some_and(String::is_empty) {
-        return Err("name is required".into());
-    }
+    let name = crate::cmd::group::name_of(p)?;
     if let Some(visible) = p.get("visible").and_then(Value::as_bool) {
         for layer in &mut s.map_mut().layers {
             if group.children.iter().any(|c| c.layer == layer.id) {
