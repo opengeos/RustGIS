@@ -2719,11 +2719,22 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                                 Err(e) => show(app, Err(e)),
                                 Ok((id, layer_name)) => {
                                     if let Some(t) = transform {
-                                        // A new layer, the source kept: the points are in the source's pixels, so each
-                                        // Apply must start from it, not from an earlier warp.
-                                        // Data, not text of the interface: named as the engine names what it adds ("… projected").
-                                        let name = format!("{layer_name} georeferenced");
-                                        let mut p = json!({"layer": id, "points": pts, "transform": t, "name": name});
+                                        // The points are in the source's pixels, so each Apply must start from it, not
+                                        // from an earlier warp. A scan keeps its file and the fit in its own layer
+                                        // (`keepSource`); any other raster gets a new layer and keeps its own.
+                                        let scan = app
+                                            .session
+                                            .map()
+                                            .layer(id)
+                                            .and_then(|l| l.raster.as_ref())
+                                            .is_some_and(|r| r.placement.is_some() && (r.path.is_some() || r.embedded.is_some()));
+                                        let mut p = json!({"layer": id, "points": pts, "transform": t});
+                                        if scan {
+                                            p["keepSource"] = json!(true);
+                                        } else {
+                                            // Data, not text of the interface: named as the engine names what it adds ("… projected").
+                                            p["name"] = json!(format!("{layer_name} georeferenced"));
+                                        }
                                         let crs = georef_entry_crs(app);
                                         if let Some(code) = georef_points_crs_param(crs) {
                                             p["pointsCrs"] = json!(code);

@@ -12404,6 +12404,7 @@ fn a_scan_warped_onto_its_points_is_placed_for_real() {
     assert_eq!(v["crs"], "EPSG:32613", "{v}");
     let l = s.map().layer_by_name("plate").unwrap().raster.clone().unwrap();
     assert!(l.placement.is_none(), "no longer laid over the view");
+    assert!(l.georef.is_none(), "without keepSource the warp is baked in, no fit kept");
     let out = l.data.clone().unwrap();
     assert!(out.georeferenced && out.crs.epsg() == 32613);
     assert!(
@@ -12430,6 +12431,88 @@ fn a_scan_warped_onto_its_points_is_placed_for_real() {
     t.run("project.openText", &json!({"text": text})).unwrap();
     let again = t.map().layer_by_name("plate").unwrap().raster.as_ref().unwrap().data.clone().unwrap();
     assert!(again.georeferenced && again.transform == out.transform, "{:?} vs {:?}", again.transform, out.transform);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// With `keepSource`, Apply adjusts the scan's own layer and keeps what it was fitted from: the file,
+/// the control points and the fit's choices. A second Apply starts from the file again, so it equals
+/// a first one with the same points (warps never stack), the layer keeps its identity, and the
+/// project saves the file and the fit, not the warped pixels, then rebuilds them as it opens. A
+/// project whose file is gone opens the layer without pixels and keeps the fit.
+#[test]
+fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
+    let dir = std::env::temp_dir().join(format!("rustgis-keep-source-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("plate.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    // `m` metres a pixel, the scan turned by `turn` radians: a turn makes a bigger output, so a second
+    // Apply that started from the first's pixels would not equal one made from the file.
+    let points = |m: f64, turn: f64| -> Vec<Value> {
+        let (sin, cos) = turn.sin_cos();
+        [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0), (10.0, 15.0)]
+            .iter()
+            .map(|&(c, r)| json!([c, r, 500_000.0 + m * (c * cos - r * sin), 4_000_000.0 - m * (c * sin + r * cos)]))
+            .collect()
+    };
+    let apply = |s: &mut Session, m: f64, turn: f64| {
+        s.run(
+            "raster.georeference",
+            &json!({"layer": "plate", "transform": "affine", "pointsCrs": 32613, "points": points(m, turn), "resampling": "nearest", "keepSource": true}),
+        )
+        .unwrap()
+    };
+    let raster = |s: &Session| s.map().layer_by_name("plate").unwrap().raster.clone().unwrap();
+    let fresh = |m: f64| {
+        let mut s = world();
+        s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+        apply(&mut s, m, 0.0);
+        s
+    };
+
+    // Two Applies in a row equal the second one alone, in the one layer.
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    apply(&mut s, 7.5, 0.5);
+    let layers = s.map().layers.len();
+    let id = s.map().layer_by_name("plate").unwrap().instance_id();
+    let first = raster(&s).data.clone().unwrap().transform;
+    apply(&mut s, 10.0, 0.0);
+    let once = raster(&fresh(10.0)).data.clone().unwrap();
+    let twice = raster(&s).data.clone().unwrap();
+    assert_ne!(first, twice.transform);
+    assert_eq!(twice.transform, once.transform);
+    assert_eq!(
+        twice.bands.iter().map(|b| b.data.clone()).collect::<Vec<_>>(),
+        once.bands.iter().map(|b| b.data.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(s.map().layers.len(), layers, "no layer added");
+    assert_eq!(s.map().layer_by_name("plate").unwrap().instance_id(), id);
+
+    // The layer keeps its file and its fit; the warped pixels are not what it saves.
+    let l = raster(&s);
+    assert_eq!(l.path.as_deref(), Some(png.display().to_string().as_str()));
+    assert!(l.embedded.is_none() && l.georef.is_some());
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut t = new_session(Project::default());
+    t.run("project.openText", &json!({"text": text})).unwrap();
+    let again = raster(&t);
+    assert!(again.georef.is_some() && again.embedded.is_none());
+    let rebuilt = again.data.clone().unwrap();
+    assert!(rebuilt.georeferenced && rebuilt.transform == twice.transform);
+    // Applied again after the project opens, it starts from the file too, not from the rebuilt pixels.
+    apply(&mut t, 7.5, 0.5);
+    apply(&mut t, 10.0, 0.0);
+    assert_eq!(raster(&t).data.clone().unwrap().transform, twice.transform);
+
+    // Without the file the layer opens with no pixels and keeps the fit, to be relocated.
+    std::fs::remove_file(&png).unwrap();
+    let mut u = new_session(Project::default());
+    u.run("project.openText", &json!({"text": text})).unwrap();
+    let lost = raster(&u);
+    assert!(lost.data.is_none() && lost.georef.is_some());
     std::fs::remove_dir_all(&dir).ok();
 }
 

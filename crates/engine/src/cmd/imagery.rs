@@ -51,7 +51,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.georeference", "Georeference", "Imagery › Alignment", georeference).inputs(raster_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory()
             .read_ahead("Georeference", true, |s, p, _| georeference_ahead(s, p).map(Into::into))
             .params(
-            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF); resampling, cellSize, name and path with transform only}"#,
+            r#"{"layer": raster name|id, "points"?: [[column, row, lon, lat], …] (column and row in the file's pixels, also for a raster read reduced; two or more; each may end with on?: false to leave that point out; with "transform": [column, row, x, y, on?]), "extent"?: [minX, minY, maxX, maxY] in degrees, or in crs when given, | "view" (the map view, in the map's own system on a flat map of the Earth, so the raster fills the view as drawn); not with transform, "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (fits the points and warps the raster onto a north-up grid covering the warped image; without it the points and extent only shift and scale the grid), "pointsCrs"?: EPSG code or "EPSG:n" of the points' x and y (default 4326; with transform only, not with an extent), "crs"?: the output's (default pointsCrs); with an extent of four numbers, their system and the result's, "resampling"?: "nearest"|"bilinear"|"cubic" (default bilinear), "cellSize"?: output units (default about the source pixel's size on the ground), "name"?: new layer for the result (default replaces the layer's raster), "path"?: "*.tif" (also writes the warp as a cloud-optimised GeoTIFF), "keepSource"?: true (a scan with no coordinates, with transform: the layer keeps its file and the fit and is warped from them again, so a second fit starts from the file and the project saves the fit, not the warped pixels; not with name or path); resampling, cellSize, name, path and keepSource with transform only}"#,
         ),
         C::new("raster.project", "Project Raster", "Analyze › Raster", project_raster).inputs(project_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory().params(
             r#"{"layer": raster name|id, "crs"?: EPSG code or "EPSG:n" of the output (default the layer's), "cellSize"?: number or [x, y] in the output's units (default about the layer's pixel there), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view" (default the layer's footprint), "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "resampling"?: "nearest" (default) | "bilinear" | "cubic" | "average" (the mean of the pixels whose centres fall in a cell) | "mode" (their most frequent value, the least of those tied), "name"?: new layer (default "<layer> projected"), "path"?: GeoTIFF to write it to}"#,
@@ -554,6 +554,9 @@ pub(crate) fn crs_param_read(p: &Value, key: &str) -> Result<(Option<Crs>, Optio
 /// session, so it runs on any thread.
 struct WarpPlan {
     source: Arc<Raster>,
+    /// A scan kept adjustable (`keepSource`): its pixels are read from its file as the warp runs,
+    /// not taken from the layer, whose own are an earlier fit's.
+    from_file: Option<Box<RasterLayer>>,
     kind: Kind,
     points: Vec<Gcp>,
     options: warp::Options,
@@ -604,10 +607,14 @@ impl WarpPlan {
         made::note();
         // The fit grows with the points (a spline's is cubic): made here, off the window.
         let fit = georef::fit(self.kind, &self.points)?;
-        let mut out = warp::warp(&self.source, &fit, &self.options)?;
-        let used = warp::Method::Sample(self.options.resampling).used_on(&self.source).id().to_string();
+        let source = match &self.from_file {
+            Some(layer) => Arc::new(layer.read_source()?),
+            None => self.source.clone(),
+        };
+        let mut out = warp::warp(&source, &fit, &self.options)?;
+        let used = warp::Method::Sample(self.options.resampling).used_on(&source).id().to_string();
         // Resampled from values rounded when the file was read, some or all of them.
-        out.keep_rounded_mark(&self.source);
+        out.keep_rounded_mark(&source);
         let e = out.extent();
         let info = json!({
             "transform": self.kind.id(), "crs": self.options.crs.label(), "pointsCrs": self.options.points_crs.label(),
@@ -624,6 +631,49 @@ impl WarpPlan {
     }
 }
 
+/// `keepSource` asked: only a scan with no coordinates, from a file or held bytes it is read from
+/// again, fitted into its own layer.
+fn keep_source_check(s: &Session, p: &Value) -> Result<(), String> {
+    if p.get("keepSource").is_none_or(|v| v.is_null() || v == &Value::Bool(false)) {
+        return Ok(());
+    }
+    if p.get("keepSource") != Some(&Value::Bool(true)) {
+        return Err("keepSource is true or false".into());
+    }
+    if ["name", "path"].iter().any(|k| p.get(k).is_some_and(|v| !v.is_null())) {
+        return Err("keepSource fits the layer itself: give no name or path".into());
+    }
+    let scan = raster_name(s.map(), p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.as_ref());
+    if scan.is_none_or(|r| r.placement.is_none() || (r.path.is_none() && r.embedded.is_none())) {
+        return Err("keepSource is for a scan with no coordinates, read from its file: this layer is not one".into());
+    }
+    Ok(())
+}
+
+/// The layer's own raster with the warped pixels in it and the fit kept: what replaces it.
+fn kept_source(s: &Session, layer: &str, warped: RasterLayer, p: &Value) -> Result<RasterLayer, String> {
+    let mut kept = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or_else(|| format!("no raster layer '{layer}'"))?;
+    kept.data = warped.data;
+    kept.georef = Some(fit_of(p));
+    Ok(kept)
+}
+
+/// What a layer keeps of a fit to make it again: the points and the choices that shape the warp.
+fn fit_of(p: &Value) -> Value {
+    let kept = ["points", "transform", "pointsCrs", "crs", "resampling", "cellSize"];
+    Value::Object(kept.iter().filter_map(|k| p.get(*k).filter(|v| !v.is_null()).map(|v| ((*k).to_string(), v.clone()))).collect())
+}
+
+/// A scan warped onto the fit its layer keeps ([`rustgis_map::RasterLayer::georef`]), as its file is
+/// read: on the reader's thread, with Cancel looked at as the warp goes. Registered with the map crate.
+pub(crate) fn apply_georef(r: Raster, fit: &Value) -> Result<Raster, String> {
+    let (plan, ..) = warp_plan_of(fit, &Arc::new(r))?;
+    match plan.run(false)?.out {
+        WarpOut::Raster(out) => Ok(*out),
+        WarpOut::Layer(_) => Err("the warp made a layer, not a raster".into()),
+    }
+}
+
 /// The key a warp made ahead is kept under, for the command to take it as it lands.
 fn warp_key(p: &Value) -> String {
     format!("raster.georeference {p}")
@@ -636,6 +686,17 @@ fn warp_plan(
     p: &Value,
     r: &Arc<Raster>,
 ) -> Result<(WarpPlan, Option<String>, Option<String>, Vec<rustgis_data::loss::Note>), String> {
+    super::exports::no_layer_file(s, p)?;
+    keep_source_check(s, p)?;
+    let (mut plan, path, new_layer, notes) = warp_plan_of(p, r)?;
+    if p.get("keepSource") == Some(&Value::Bool(true)) {
+        plan.from_file = raster_name(s.map(), p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.clone()).map(Box::new);
+    }
+    Ok((plan, path, new_layer, notes))
+}
+
+/// [`warp_plan`] with nothing of the session: what a layer's kept fit is made again from.
+fn warp_plan_of(p: &Value, r: &Arc<Raster>) -> Result<(WarpPlan, Option<String>, Option<String>, Vec<rustgis_data::loss::Note>), String> {
     let kind = ps(p, "transform")
         .and_then(Kind::parse)
         .ok_or("transform is similarity, affine, projective, polynomial2, polynomial3 or spline")?;
@@ -656,7 +717,6 @@ fn warp_plan(
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_f64().filter(|c| c.is_finite() && *c > 0.0).ok_or("cellSize is a positive number, in the output's units")?),
     };
-    super::exports::no_layer_file(s, p)?;
     let path = match p.get("path") {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_str().filter(|t| is_tif(t)).ok_or("path is a *.tif or *.tiff file")?.to_string()),
@@ -665,7 +725,7 @@ fn warp_plan(
         ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(|n| super::within("name", "a layer's name", n, 200)).transpose()?;
     let name = new_layer.clone().unwrap_or_else(|| r.name.clone());
     let options = warp::Options { crs, points_crs, resampling, cell, name };
-    Ok((WarpPlan { source: r.clone(), kind, points, options }, path, new_layer, notes))
+    Ok((WarpPlan { source: r.clone(), from_file: None, kind, points, options }, path, new_layer, notes))
 }
 
 /// On desktop, prepare a warp, a shift or an extent placement on a
@@ -771,6 +831,8 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         (WarpOut::Raster(out), None) => layer_of(*out)?,
         (WarpOut::Layer(_), Some(_)) => return Err("the warp was made for a layer; ask again".into()),
     };
+    // The layer keeps its file, placement and the fit; only the pixels it draws are the warp's.
+    let rl = if p.get("keepSource") == Some(&Value::Bool(true)) { kept_source(s, layer, rl, p)? } else { rl };
     let v = match new_layer {
         Some(n) => super::raster::add_raster(s, &n, rl)?,
         None => replace_layer(s, layer, rl)?,
