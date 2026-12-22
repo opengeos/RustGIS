@@ -686,15 +686,28 @@ fn compatibility_and_dropped(text: &str, crs: Crs, whose: &str) -> Option<Note> 
 /// (an unsupported projection, or a full table).
 fn set_aside_by_code(root: &Node, text: &str, crs: Crs) -> Option<Note> {
     let (code, _) = earth_code(root, None).filter(|(_, by_code)| *by_code == crs)?;
-    let shift = towgs84(geogcs(root).and_then(|g| g.child("DATUM")))?;
-    let text = text.trim_start_matches('\u{feff}').trim();
-    if places_as(text, crs) {
-        return (shift.iter().any(|v| *v != 0.0) && code_with_shift(crs).is_none()).then(|| no_shift_of_code(code));
-    }
-    if matches_bundled_shift(code, &shift) {
+    let shift = towgs84(geogcs(root).and_then(|g| g.child("DATUM")));
+    if shift.is_none() && crs != Crs::WebMercator {
         return None;
     }
-    read_system(root, text, false).err().map(|why| set_aside_note(code, crs, &why))
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if places_as(text, crs) {
+        let shifted = shift.is_some_and(|s| s.iter().any(|v| *v != 0.0));
+        return (shifted && code_with_shift(crs).is_none()).then(|| no_shift_of_code(code));
+    }
+    read_system(root, text, false).err().and_then(|why| unread_note(shift.as_deref(), code, crs, &why))
+}
+
+/// What is said of a system that gives `shift` and is read by EPSG `code` (`by_code`) because of
+/// `why`: a shift other than the code's is set aside, or the parameters of one that isn't Web
+/// Mercator as its code has it ([`places_as`]).
+fn unread_note(shift: Option<&[f64]>, code: u32, by_code: Crs, why: &str) -> Option<Note> {
+    if shift.is_some_and(|s| !matches_bundled_shift(code, s)) {
+        return Some(set_aside_note(code, by_code, why));
+    }
+    (by_code == Crs::WebMercator).then(|| {
+        transformation(format!("the file's own parameters are set aside for EPSG:{code}'s, because {why}, so positions may be off"))
+    })
 }
 
 /// What is said of a file's shift to WGS 84 set aside because EPSG `code` has none.
@@ -747,10 +760,7 @@ fn read_root(root: &Node, code: Option<u32>, text: &str, typed: bool) -> Result<
     // [`set_aside_by_code`] reads the text again as a file's, which would keep the system refused here.
     match read_system(root, text, typed) {
         Err(e) if typed && e.starts_with("too many") => Err(e),
-        Err(e) => {
-            let aside = files_shift.as_deref().is_some_and(|s| !matches_bundled_shift(code, s)).then(|| set_aside_note(code, by_code, &e));
-            Ok((by_code, with_projection_note(aside, root, by_code)))
-        }
+        Err(e) => Ok((by_code, with_projection_note(unread_note(files_shift.as_deref(), code, by_code, &e), root, by_code))),
         // A shift of zero, where the code has one, may be a writer's placeholder: said, as the
         // positions then differ from the code's by that shift.
         Ok((crs, note)) if files_shift.is_some_and(|s| s.iter().all(|v| *v == 0.0)) => {
@@ -4735,6 +4745,23 @@ pub(crate) mod tests {
         let foo_zero_wgs84 = r#"PROJCS["x",GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[0,0,0,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]],PROJECTION["Foo"],UNIT["metre",1],AUTHORITY["EPSG","32630"]]"#;
         assert_eq!(shifted(foo_zero_wgs84), (Crs::Epsg(32630), None));
         assert_eq!(read_wkt(foo_zero_wgs84), Ok((Crs::Epsg(32630), None)));
+        // Web Mercator's code is read without the file's own parameters, which is said.
+        let web = ESRI_3857
+            .replace(r#""False_Easting",0.0"#, r#""False_Easting",1000.0"#)
+            .replace(r#"UNIT["Meter",1.0]]"#, r#"UNIT["Meter",1.0],AUTHORITY["EPSG","3857"]]"#);
+        let zero = web.replace("298.257223563]]", "298.257223563],TOWGS84[0,0,0,0,0,0,0]]");
+        assert_ne!(web, zero);
+        for web in [&web, &zero] {
+            let (crs, note) = read_wkt(web).unwrap();
+            assert_eq!(crs, Crs::WebMercator);
+            let note = note.unwrap_or_else(|| panic!("nothing is said of {web}"));
+            assert_eq!(note.loss, Some(LossCode::ApproximatedTransformation));
+            assert!(
+                note.text.starts_with("the file's own parameters are set aside for EPSG:3857's, because a Web Mercator system"),
+                "{note:?}"
+            );
+            assert_eq!(typed_crs_note(web, crs).map(|n| n.text), Some(note.text.replacen("the file's", "the definition's", 1)));
+        }
         let wgs84 = r#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563],TOWGS84[1,2,3,0,0,0,0]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433],AUTHORITY["EPSG","4326"]]"#;
         let said = "the definition's own shift to WGS 84 is set aside, as EPSG:4326 has none, as in PROJ";
         assert_eq!(shifted(wgs84), (Crs::LonLat, Some(said.into())));
