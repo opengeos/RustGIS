@@ -3327,6 +3327,19 @@ fn label_expressions_and_data_defined_label_settings_carry_over() {
         read(&qml("MM", &[dd("Size", "2 + 1"), dd("Rotation", "&quot;deg&quot;"), dd("Show", "1"), dd("Family", "'Arial'")].concat()));
     assert_eq!((c.by.size.as_deref(), c.by.angle.as_deref()), (Some("(2 + 1) * 2.834646"), Some(r#"-("deg")"#)));
     assert!(report.notes.iter().any(|n| n.text.contains("data-defined label settings (Family, Show)")), "{:?}", report.notes);
+    // A size through an assistant scales as QGIS's; a curve drawn by hand in it is said, a straight one not.
+    for (y, bent) in [("0,0.2,1", true), ("0,0.5,1", false)] {
+        let assisted = format!(
+            r#"<Option name="Size" type="Map"><Option name="active" type="bool" value="true"/><Option name="field" value="v"/><Option name="type" type="int" value="2"/>
+            <Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="exponent" value="2"/><Option name="minValue" value="0"/><Option name="maxValue" value="10"/>
+            <Option name="minOutput" value="5"/><Option name="maxOutput" value="20"/><Option name="nullOutput" value="7"/>
+            <Option name="curve" type="Map"><Option name="x" value="0,0.5,1"/><Option name="y" value="{y}"/></Option></Option><Option name="t" type="int" value="0"/></Option></Option>"#
+        );
+        let (c, report) = read(&qml("Point", &assisted));
+        assert_eq!(c.by.size.as_deref(), Some(r#"CASE WHEN ("v") IS NULL THEN 7 ELSE scale_exp("v", 0, 10, 5, 20, 2) END"#));
+        let curves: Vec<_> = report.notes.iter().filter(|n| n.text.contains("curves drawn by hand")).map(|n| n.loss).collect();
+        assert_eq!(curves, if bent { vec![Some(rustgis_data::loss::LossCode::ApproximatedQgisImport)] } else { vec![] });
+    }
     // Past twelve names, how many more.
     let many: String = (1..=14).map(|i| dd(&format!("Unknown{i:02}"), "1")).collect();
     let (_, report) = read(&qml("Point", &many));
@@ -7151,6 +7164,15 @@ fn an_assistants_scaling_carries_over() {
     // No range: every value at the first size.
     let (l, _) = read("marker", "size", field, &range("3", "1", "0", "").replace(r#"value="110""#, r#"value="10""#));
     close(&mm(&l), &[1.0, 1.0, 1.0, 1.0, 3.0]);
+    // Whatever its exponent, and for a range as narrow as QGIS takes for none.
+    for max in ["10", "5", "10.0000000000000004"] {
+        let (l, _) = read("marker", "size", field, &range("0", "-1", "3", "").replace(r#"value="110""#, &format!(r#"value="{max}""#)));
+        close(&mm(&l), &[1.0, 1.0, 1.0, 1.0, 0.0]);
+    }
+    // A value that isn't a number keeps the marker's own size; only a null takes the assistant's.
+    let mixed = r#"<Option name="expression" type="QString" value="CASE WHEN &quot;pop&quot; = 35 THEN 'abc' ELSE &quot;pop&quot; END"/><Option name="type" type="int" value="3"/>"#;
+    let (l, _) = read("marker", "size", mixed, &range("0", "0.57", "2", ""));
+    close(&mm(&l), &[1.0, 3.0, 7.736_167_9, 11.0, 0.0]);
     // An angle's assistant turns by the scaled value, not by the field.
     let turned: String =
         [("exponent", "2"), ("maxOutput", "50"), ("maxValue", "10"), ("minOutput", "5"), ("minValue", "0"), ("nullOutput", "7")]

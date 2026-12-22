@@ -2072,6 +2072,12 @@ fn sizes_by_a_fields_range_read_back_as_written() {
         }
         assert_eq!(write_style(&back).unwrap().text, written.text);
     }
+    // A field's name as it is, spaces around it too.
+    let mut l = layer(GeometryType::Point);
+    l.renderer = classes(&[]);
+    l.size_by = Some(SizeBy { field: " v ".into(), ..by(SizeScaling::Area) });
+    let (back, _) = round_trip(&l);
+    assert_eq!(back.size_by, l.size_by);
     // A class of no size hides its features of no value: read back as the expression that does.
     let mut l = layer(GeometryType::Point);
     l.renderer =
@@ -2079,7 +2085,10 @@ fn sizes_by_a_fields_range_read_back_as_written() {
     let (back, _) = round_trip(&l);
     assert!(matches!(back.renderer, Renderer::Single(_)));
     assert!(
-        back.symbol_by.size.as_deref().is_some_and(|e| e.starts_with("(coalesce(scale_exp(\"v\", 0, 9, ") && e.contains(", 0.5), 0))")),
+        back.symbol_by
+            .size
+            .as_deref()
+            .is_some_and(|e| e.starts_with("(CASE WHEN (\"v\") IS NULL THEN 0 ELSE scale_exp(\"v\", 0, 9, ") && e.contains(", 0.5) END)")),
         "{:?}",
         back.symbol_by
     );
@@ -2115,6 +2124,11 @@ fn sizes_by_a_fields_range_say_what_they_lose() {
     assert!(!said(&l, LossCode::ApproximatedQgisExport, "under an expression's, left out").contains("transformer"));
     // No width: QGIS's hairline.
     said(&line(s, &SizeBy { min_size: 0.0, ..by.clone() }), LossCode::ApproximatedQgisExport, "hairlines");
+    // A range QGIS takes for none; one just wider it doesn't.
+    let narrow = |max: f64| line(s, &SizeBy { max, ..by.clone() });
+    said(&narrow(1e-16), LossCode::ApproximatedQgisExport, "too narrow for QGIS");
+    let wider = write_style(&narrow(1e-15)).unwrap();
+    assert!(wider.notes.is_empty(), "{:?}", codes(&wider));
     // Markers under a point.
     let mut p = layer(GeometryType::Point);
     p.renderer = Renderer::Proportional {

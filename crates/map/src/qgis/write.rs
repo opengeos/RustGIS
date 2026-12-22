@@ -580,7 +580,7 @@ fn data_defined(layer: &Layer, g: GeometryType, s: &Symbol, plain: bool, layers:
                 s.size.max(MIN_MARKER_SIZE)
             };
             say_field(&by.field, said);
-            say_smallest(&by, points, said);
+            say_range(&by, points, said);
             (sized, Setting::Range(by, own))
         });
         for l in layers.iter_mut() {
@@ -636,14 +636,21 @@ fn ranged(layer: &Layer, g: GeometryType) -> Option<SizeBy> {
     }
 }
 
-/// Says what QGIS draws otherwise of the smallest sizes (or widths) `by` gives.
-fn say_smallest(by: &SizeBy, points: bool, said: &mut Said) {
+/// Says what QGIS draws otherwise of the smallest sizes (or widths) `by` gives, and of a range it
+/// takes for none.
+fn say_range(by: &SizeBy, points: bool, said: &mut Said) {
     let least = by.min_size.min(by.max_size);
     if points && least < MIN_MARKER_SIZE && by.min_size.max(by.max_size) > 0.0 {
         said.approximated("markers smaller than a point by a field's range of values, which RustGIS draws at a point and QGIS smaller");
     }
     if !points && least <= 0.0 {
         said.approximated("lines of no width by a field's range of values, which RustGIS doesn't draw and QGIS draws as hairlines");
+    }
+    if by.max > by.min && by.max - by.min <= super::symbol::NO_RANGE && by.min_size != by.max_size {
+        said.approximated(format!(
+            "{} by a field's range of values too narrow for QGIS, which draws every value at the first",
+            if points { "sizes" } else { "widths" }
+        ));
     }
 }
 

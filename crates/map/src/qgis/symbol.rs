@@ -1905,9 +1905,9 @@ pub(super) fn active_properties_in<'a, 'i>(node: Node<'a, 'i>, tag: &str) -> Vec
     out
 }
 
-/// A data-defined property's expression: a field's (`type` 2) quoted, or the expression's own
-/// (`type` 3), through its assistant ([`assisted`]); `None` for a fixed value, an assistant that
-/// isn't read (a colour ramp's) or text too long to read.
+/// A data-defined property's expression: a field's (`type` 2) quoted, its name as written, or the
+/// expression's own (`type` 3), through its assistant ([`assisted`]); `None` for a fixed value, an
+/// assistant that isn't read (a colour ramp's) or text too long to read.
 pub(super) fn property_text(property: Node) -> Option<String> {
     property_text_within(property, rustgis_data::query::MAX_LEN - 32)
 }
@@ -1917,7 +1917,7 @@ fn property_text_within(property: Node, max: usize) -> Option<String> {
         property.children().find(|c| c.has_tag_name("Option") && c.attribute("name") == Some(name)).and_then(|o| o.attribute("value"))
     };
     let text = match named("type").map(str::trim) {
-        Some("2") => format!("\"{}\"", named("field")?.trim().replace('"', "\"\"")),
+        Some("2") => format!("\"{}\"", named("field")?.replace('"', "\"\"")),
         Some("3") => super::expr::rustgis_scales(named("expression")?.trim()),
         _ => return None,
     };
@@ -1952,7 +1952,15 @@ struct Assistant {
     curved: bool,
 }
 
+/// The widest range of values QGIS takes for none, giving every value the first size.
+pub(super) const NO_RANGE: f64 = 4.0 * f64::EPSILON;
+
 impl Assistant {
+    /// Whether `max` is above `min` by more than QGIS takes for none.
+    fn ranges(&self) -> bool {
+        self.max - self.min > NO_RANGE
+    }
+
     /// `property`'s assistant: `None` where it has none, a colour ramp's, or one whose numbers
     /// don't read.
     fn of(property: Node) -> Option<Assistant> {
@@ -1995,14 +2003,14 @@ impl Assistant {
 }
 
 /// The expression `text` through the assistant `a`, as RustGIS's scale functions give it. With no
-/// range (`max` not above `min`), QGIS gives every value the first size.
+/// range (`max` not above `min`), QGIS gives every value the first size, whatever the exponent.
+/// Only a null takes the assistant's size for none: a value that isn't a number gives null, which
+/// leaves the symbol's own setting, as in QGIS.
 fn assisted(text: &str, a: &Assistant) -> String {
-    let to = if a.max > a.min { a.to } else { a.from };
-    let max = a.max.max(a.min);
+    let (max, to, exponent) = if a.ranges() { (a.max, a.to, a.exponent) } else { (a.min, a.from, 1.0) };
     let ends = format!("{}, {max}, {}, {to}", a.min, a.from);
-    let scaled =
-        if a.exponent == 1.0 { format!("scale_linear({text}, {ends})") } else { format!("scale_exp({text}, {ends}, {})", a.exponent) };
-    format!("coalesce({scaled}, {})", a.null)
+    let scaled = if exponent == 1.0 { format!("scale_linear({text}, {ends})") } else { format!("scale_exp({text}, {ends}, {exponent})") };
+    format!("CASE WHEN ({text}) IS NULL THEN {} ELSE {scaled} END", a.null)
 }
 
 /// A data-defined size (or a line's width) by a field's range of values as RustGIS sizes by one
@@ -2012,8 +2020,8 @@ fn size_range(property: Node, k: f64) -> Option<(SizeBy, f64)> {
     let named = |name: &str| {
         property.children().find(|c| c.has_tag_name("Option") && c.attribute("name") == Some(name)).and_then(|o| o.attribute("value"))
     };
-    let field = Some(named("field")?.trim()).filter(|f| named("type").map(str::trim) == Some("2") && !f.is_empty())?;
-    let a = Assistant::of(property).filter(|a| !a.curved && a.max > a.min && (a.max - a.min).is_finite())?;
+    let field = Some(named("field")?).filter(|f| named("type").map(str::trim) == Some("2") && !f.is_empty())?;
+    let a = Assistant::of(property).filter(|a| !a.curved && a.ranges() && (a.max - a.min).is_finite())?;
     let scaling = match a.exponent {
         0.5 => SizeScaling::Area,
         1.0 => SizeScaling::Radius,
@@ -2123,7 +2131,7 @@ fn field_angle(property: Node) -> Option<MarkerRotation> {
     };
     let field = |f: &str| Some(f.to_string()).filter(|f| !f.is_empty() && f.len() <= 256);
     match named("type").map(str::trim) {
-        Some("2") => Some(MarkerRotation { field: field(named("field")?.trim())?, counterclockwise: false }),
+        Some("2") => Some(MarkerRotation { field: field(named("field")?)?, counterclockwise: false }),
         Some("3") => {
             let e = named("expression")?.trim();
             let (minus, e) = match e.strip_prefix('-') {
