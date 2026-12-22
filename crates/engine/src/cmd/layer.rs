@@ -4205,34 +4205,42 @@ fn materialize_copy(
 ) -> rustgis_data::Result<(rustgis_data::Dataset, rustgis_data::ReadReport)> {
     use rustgis_data::source::split::materialize;
     // Only a file on this computer: a web address is copied with no record to publish to. Nor is
-    // one read with `columns`, whose layer has fields the file's columns aren't, which is said.
+    // one read otherwise than as the file is (its main geometry column, in the system it declares,
+    // with no `columns`), which publish couldn't write back as it was: that is said.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(path) =
         path.filter(|path| ps(p, "path") == Some(*path) && super::publish::local_file(path) && src.info().format == "GeoParquet")
     {
-        if columns_asked(p) {
+        let read_otherwise = if columns_asked(p) {
+            Some("copied with chosen columns".to_string())
+        } else if parquet_crs_text(p, path).is_some() {
+            Some("read in the coordinate system given".to_string())
+        } else {
+            src.geometry_column().map(|column| format!("copied from its geometry column '{column}', not its main one"))
+        };
+        if let Some(why) = read_otherwise {
             let (ds, mut report) = materialize(src)?;
-            report.messages.push(format!("{path}: copied with chosen columns, so RustGIS keeps no record to publish edits back to it"));
+            report.messages.push(format!("{path}: {why}, so RustGIS keeps no record to publish edits back to it"));
             return Ok((ds, report));
         }
         // The record must be older than the rows it describes, and `src` reads through the handle
         // it opened before the file was hashed: the rows are read through the file opened again
         // after (only its footer is read to open it). One that opens otherwise than `src` did was
-        // replaced meanwhile, and one that fails to read is copied as before; both are copied
-        // through `src`, with no record.
+        // replaced meanwhile, and one that fails to open or read is copied as before; each is
+        // copied through `src`, with no record.
         let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), || {
-            // Opened as `src` was: the geometry column and coordinate system given.
-            let crs = given_parquet_crs(p, path).ok().flatten();
-            let again = rustgis_data::source::open_path_with_crs(Path::new(path), parquet_layer(p, path), &[], crs).ok().filter(|again| {
-                // The layer's name may be its own, not the file's.
-                let mut info = again.info().clone();
-                info.name.clone_from(&src.info().name);
-                info == *src.info() && again.coord_crs() == src.coord_crs()
-            });
-            match again.map(|again| materialize(again.as_ref())) {
-                None => (materialize(src), Unrecorded::Changed),
-                Some(Err(e)) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
-                Some(read) => (read, Unrecorded::No),
+            let Ok(again) = rustgis_data::source::open_path(Path::new(path), parquet_layer(p, path)) else {
+                return (materialize(src), Unrecorded::Unread);
+            };
+            // The layer's name may be its own, not the file's.
+            let mut info = again.info().clone();
+            info.name.clone_from(&src.info().name);
+            if info != *src.info() || again.coord_crs() != src.coord_crs() {
+                return (materialize(src), Unrecorded::Changed);
+            }
+            match materialize(again.as_ref()) {
+                Err(e) if !matches!(e, rustgis_data::DataError::Cancelled) => (materialize(src), Unrecorded::Unread),
+                read => (read, Unrecorded::No),
             }
         })?;
         let (read, unrecorded) = read;
@@ -4266,7 +4274,7 @@ enum Unrecorded {
     No,
     /// The file opened again isn't the one first opened.
     Changed,
-    /// The file opened again failed to read.
+    /// The file opened again failed to open or read.
     Unread,
 }
 

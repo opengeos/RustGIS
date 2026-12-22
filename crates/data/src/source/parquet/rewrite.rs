@@ -91,7 +91,7 @@ impl ParquetSource {
                 return Err(format!("its column {path} repeats, which RustGIS doesn't read"));
             }
             let leaf = if i == self.geom_col {
-                Leaf::Geometry
+                geometry_leaf(&c)?
             } else if let Some(corner) = self.covering.and_then(|cv| cv.iter().position(|&k| k == i)) {
                 match c.physical_type() {
                     Physical::DOUBLE => Leaf::Corner(corner, false),
@@ -499,6 +499,16 @@ fn geo(text: &str, primary: &str, types: &mut [&'static str], extent: &Extent) -
     Some(geo.to_string())
 }
 
+/// The geometry column `c`, written as WKB: binary, as the reader refuses any other when it opens
+/// the file, checked again here as the writer takes it to be.
+fn geometry_leaf(c: &parquet::schema::types::ColumnDescriptor) -> std::result::Result<Leaf, String> {
+    if c.physical_type() == Physical::BYTE_ARRAY {
+        Ok(Leaf::Geometry)
+    } else {
+        Err(format!("its geometry column {} isn't binary (WKB), which a rewrite writes", c.path().string()))
+    }
+}
+
 /// pandas metadata `text` with a range index's end set for `rows` rows; as it was when it has none.
 fn pandas(text: &str, rows: usize) -> String {
     let Ok(mut meta) = serde_json::from_str::<serde_json::Value>(text) else { return text.to_string() };
@@ -508,11 +518,26 @@ fn pandas(text: &str, rows: usize) -> String {
             let start = index.get("start").and_then(serde_json::Value::as_i64).unwrap_or(0);
             let step = index.get("step").and_then(serde_json::Value::as_i64).unwrap_or(1);
             let stop = i64::try_from(rows).ok().and_then(|n| n.checked_mul(step)).and_then(|n| n.checked_add(start));
-            if let Some(stop) = stop {
-                index["stop"] = serde_json::json!(stop);
+            if let (Some(stop), Some(index)) = (stop, index.as_object_mut()) {
+                index.insert("stop".into(), serde_json::json!(stop));
                 changed = true;
             }
         }
     }
     if changed { meta.to_string() } else { text.to_string() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A geometry column that isn't binary is refused with its name, never written as one.
+    #[test]
+    fn a_geometry_column_that_isnt_binary_is_refused() {
+        let schema = parquet::schema::parser::parse_message_type("message s { optional int32 geometry; optional binary wkb; }").unwrap();
+        let leaves = SchemaDescriptor::new(Arc::new(schema));
+        let e = geometry_leaf(&leaves.column(0)).err().unwrap();
+        assert!(e.contains("geometry column geometry isn't binary"), "{e}");
+        assert_eq!(geometry_leaf(&leaves.column(1)), Ok(Leaf::Geometry));
+    }
 }

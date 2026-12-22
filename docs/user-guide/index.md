@@ -669,7 +669,9 @@ format. Undo changes the layer, and shows it as edited; it does not undo a write
 #### GeoParquet
 
 A layer copied into the project from a GeoParquet on this computer (not one read in place) can be
-published to it. The whole file is written again in the form it had: the same columns in the same
+published to it. One copied with chosen columns, from a geometry column other than the main one,
+or in a coordinate system given to Add Data can't, as the file couldn't be written back as it
+was: Add Data says so. The whole file is written again in the form it had: the same columns in the same
 order with the same types, each column's compression (at its default level, which a file doesn't
 record), row groups of its largest group's size, its Parquet version and its metadata, with the
 `geo` metadata's `bbox` and geometry types set for the rows written. It refuses, with nothing

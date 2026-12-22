@@ -24,14 +24,16 @@ use std::path::Path;
 /// 4. The layer, written, reads back as the layer: every value its column couldn't hold (a whole
 ///    number past an INT32, a decimal single precision rounds, a time between a column's
 ///    milliseconds) is named, and anything else that reads back otherwise refuses the write.
-/// 5. When the `geo` metadata says rings wind counterclockwise, the layer has no more polygons
-///    wound against it than the file had (a file may already hold some).
+/// 5. When the `geo` metadata says rings wind counterclockwise, the layer has no more rings wound
+///    against it than the file had (a file may already hold some).
 ///
 /// The file keeps its columns, their order and types, each column's codec (at that codec's
 /// default level: a file doesn't record the level it was written at), its largest row group's
 /// size, its writer version and its key-value metadata, the `geo` metadata's `bbox` and
 /// `geometry_types` and a pandas range index's length set for the rows written. Its rows are the
-/// layer's, in the layer's order.
+/// layer's, in the layer's order. What describes how the old file was laid out and isn't data
+/// (its sorting columns, bloom filters, page indexes and each column's own key-value metadata) is
+/// not carried over.
 ///
 /// It holds the file's read (as large as the layer) until it is compared, then the file written
 /// (its size) and that file read back (as large as the layer), which becomes the layer's rows: at
@@ -127,6 +129,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     let (rows, native) = crate::sync::digests(&read)?;
     let targets = vec![(path.to_path_buf(), bytes)];
     let files = FileSync::of_written(path, &targets)?;
+    // Named for the Shapefile's parts, it stages any files beside their targets.
     let staged = crate::io::stage_shapefile(&targets)?;
     let placed = (|| -> Result<()> {
         let (temporary, _) = staged.first().ok_or_else(|| refused(path, "no file was staged"))?;
