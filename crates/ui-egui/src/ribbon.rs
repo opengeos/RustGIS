@@ -7082,6 +7082,47 @@ mod tests {
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
+    /// The Illumination menu marks the time that is on: one of today's rows only when it is that
+    /// very moment, and any other time, such as the one Now kept, in a row of its own with its date.
+    #[test]
+    fn the_illumination_menu_marks_the_time_that_is_on() {
+        use egui::accesskit::{Role, Toggled};
+        use egui_kittest::kittest::NodeT;
+        let marked = |h: &mut egui_kittest::Harness<'static, RustGisApp>| -> Vec<String> {
+            h.get_by_label_contains("Illumination").click();
+            h.run_steps(3);
+            assert!(h.query_by_label("18:00 UTC").is_some(), "the menu is open");
+            let on = h.query_all_by_role(Role::RadioButton).filter(|n| n.accesskit_node().toggled() == Some(Toggled::True));
+            on.filter_map(|n| n.accesskit_node().label()).collect()
+        };
+        let mut h = tab_harness(RustGisApp::with_sample(), view_tab);
+        assert_eq!(marked(&mut h), ["Off"]);
+        h.get_by_label("12:00 UTC").click();
+        h.run_steps(3);
+        assert_eq!(marked(&mut h), ["12:00 UTC"], "the row just picked");
+
+        for (time, row) in [
+            (json!(null), "Off"),
+            // Noon on another day is not today's noon: the sun is elsewhere.
+            (json!(1_750_507_200), "2025-06-21 12:00 UTC"),
+            (json!(-30), "1969-12-31 23:59 UTC"),
+        ] {
+            let mut app = RustGisApp::with_sample();
+            app.session.run("map.effects", &json!({"sunTime": time})).unwrap();
+            assert_eq!(marked(&mut tab_harness(app, view_tab)), [row], "sunTime {time}");
+        }
+
+        let mut app = RustGisApp::with_sample();
+        app.session.run("map.effects", &json!({"sunTime": "now"})).unwrap();
+        let (date, time) = rustgis_engine::map::graphics::civil(app.session.map().view.effects.sun_time.unwrap() as u64);
+        assert_eq!(marked(&mut tab_harness(app, view_tab)), [format!("{date} {time} UTC")], "the moment Now kept");
+
+        // A time past any calendar is drawn, not a panic.
+        let mut app = RustGisApp::with_sample();
+        app.session.run("map.effects", &json!({"sunTime": 1e300})).unwrap();
+        assert_eq!(marked(&mut tab_harness(app, view_tab)).len(), 1);
+    }
+
     /// Settings' long Worldview menu uses the ribbon menu's solid scroll bar, and a press on that
     /// bar scrolls without closing the menu (#5274).
     #[test]
