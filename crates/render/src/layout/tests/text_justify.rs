@@ -27,13 +27,29 @@ fn page(text: &str, justify: bool, f: impl FnOnce(&mut ElementKind)) -> Layout {
 /// page's left, in the band a line of a 12 pt text at the top of a box 10 mm down the page is
 /// drawn in (its centre 0.6 of the size below the box's top, 1.25 of it apart), while one has ink.
 fn lines(pm: &Pixmap) -> Vec<(f64, f64)> {
-    let mm = |x: u32| f64::from(x) * 25.4 / DPI;
     let px = 12.0 * 1.33 * DPI / 96.0;
     let first = 10.0 / 25.4 * DPI + 0.6 * px;
+    ink_bands(pm, first, 1.25 * px, 0.6 * px)
+}
+
+/// Centre the bands on the actual font's ink. On Windows a descender can cross the nominal
+/// line band, where counting it in the next band looks like an extra rendered line.
+fn paragraph_ink(pm: &Pixmap) -> Vec<(f64, f64)> {
+    let px = (12.0 * 1.33 * DPI / 96.0) as f32;
+    let style = text_style(false, false, Default::default(), None, TextAlign::Left, 0.0);
+    let bounds = text::styled_bounds(PARAGRAPH, px, style.face, 0.0).unwrap();
+    let pitch = f64::from(1.25 * px);
+    assert!(f64::from(bounds.height()) < pitch, "paragraph ink fits in one line band: {bounds:?}");
+    let first = 10.0 / 25.4 * DPI + f64::from(0.6 * px + (bounds.top() + bounds.bottom()) / 2.0);
+    ink_bands(pm, first, pitch, pitch / 2.0)
+}
+
+fn ink_bands(pm: &Pixmap, first: f64, pitch: f64, half_height: f64) -> Vec<(f64, f64)> {
+    let mm = |x: u32| f64::from(x) * 25.4 / DPI;
     let mut out = Vec::new();
     for i in 0.. {
-        let centre = first + 1.25 * px * f64::from(i);
-        let rows = (centre - 0.6 * px).max(0.0) as u32..((centre + 0.6 * px) as u32).min(pm.height());
+        let centre = first + pitch * f64::from(i);
+        let rows = (centre - half_height).max(0.0) as u32..((centre + half_height) as u32).min(pm.height());
         let dark: Vec<u32> = rows.flat_map(|y| (0..pm.width()).filter(move |&x| rgb(pm, x, y).0 < 128)).collect();
         match (dark.iter().min(), dark.iter().max()) {
             (Some(&l), Some(&r)) => out.push((mm(l), mm(r + 1))),
@@ -54,7 +70,7 @@ const RIGHT: f64 = 50.0;
 fn a_justified_paragraph_ends_its_wrapped_lines_on_the_right_edge() {
     let wrapped = paragraph_lines();
     assert!(wrapped.len() >= 3, "the paragraph wraps to at least three lines: {wrapped:?}");
-    let ink = lines(&drawn(&page(PARAGRAPH, true, |_| {})));
+    let ink = paragraph_ink(&drawn(&page(PARAGRAPH, true, |_| {})));
     assert_eq!(ink.len(), wrapped.len(), "{ink:?}");
     for (i, (left, right)) in ink.iter().enumerate() {
         assert!((left - 10.0).abs() < 0.5, "line {} starts at the left: {left} mm", i + 1);
@@ -71,7 +87,7 @@ fn a_justified_paragraph_ends_its_wrapped_lines_on_the_right_edge() {
 #[test]
 fn a_text_without_justify_draws_as_before() {
     let plain = drawn(&page(PARAGRAPH, false, |_| {}));
-    let ink = lines(&plain);
+    let ink = paragraph_ink(&plain);
     let style = text_style(false, false, Default::default(), None, TextAlign::Left, 0.0).justified(true);
     let (broken, spread) = drawn_lines(PARAGRAPH.into(), TextCase::None, true, 40.0, 12.0, style);
     let n = spread.len();
