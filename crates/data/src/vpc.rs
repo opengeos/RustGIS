@@ -526,7 +526,20 @@ fn listed_crs(
     match from_wkt {
         Some(Ok((crs, notes))) => (Some(crs), notes),
         unread => match epsg(listed.projjson).or_else(|| epsg(listed.epsg)) {
-            Some(crs) => (Some(crs), Vec::new()),
+            // Its WKT2, when it can't be read, is said by a tile that takes the code's system instead.
+            Some(crs) => (
+                Some(crs),
+                unread
+                    .and_then(std::result::Result::err)
+                    .map(|why| {
+                        crate::loss::Note::loss(
+                            crate::loss::LossCode::AssumedCrs,
+                            format!("its WKT2 definition can't be read ({why}), so the one its code gives is taken"),
+                        )
+                    })
+                    .into_iter()
+                    .collect(),
+            ),
             // Said by a tile that declares none of its own, which then has none (#5300).
             None => (
                 None,
@@ -1626,9 +1639,15 @@ mod tests {
         let cloud = read(&list_of(&dir, vec![none]), "area", None).unwrap();
         let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
         assert!(assumed.len() == 1 && assumed[0].1.contains("doesn't say its coordinate system"), "{assumed:?}");
-        // With an EPSG code beside it, the code is taken and nothing is assumed.
+        // With an EPSG code beside it, the code is taken, and that its definition couldn't be read
+        // is said once.
         let coded = json!({"type": "Feature", "properties": {"proj:wkt2": bogus, "proj:epsg": 32616}, "assets": {"data": {"href": "../tiles/a.las"}}});
         let cloud = read(&list_of(&dir, vec![coded]), "area", None).unwrap();
+        let assumed: Vec<_> = losses(&cloud).into_iter().filter(|(code, _)| *code == LossCode::AssumedCrs).collect();
+        assert!(assumed.len() == 1 && assumed[0].1.contains("the one its code gives is taken"), "{assumed:?}");
+        // A readable definition beside the code says nothing assumed.
+        let clean = json!({"type": "Feature", "properties": {"proj:wkt2": "EPSG:32616", "proj:epsg": 32616}, "assets": {"data": {"href": "../tiles/a.las"}}});
+        let cloud = read(&list_of(&dir, vec![clean]), "area", None).unwrap();
         assert!(losses(&cloud).iter().all(|(code, _)| *code != LossCode::AssumedCrs), "{:?}", cloud.report.messages);
     }
 
