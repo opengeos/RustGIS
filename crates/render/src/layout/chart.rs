@@ -50,23 +50,21 @@ pub(super) fn drawn_chart(id: u32, data: &rustgis_map::layout::ChartData) {
     });
 }
 
+/// The look a chart is drawn in, following the data it was read as: a range look over rows with
+/// no second values (read as bars) draws them as bars, in its own colours. The page takes its look
+/// from [`rustgis_map::layout::ElementKind::chart_drawn_look`], which already does (#5314).
+fn drawn_look(data: &rustgis_map::layout::ChartData, look: &ChartLook) -> ChartLook {
+    if look.form != ChartForm::Range || data.ends.len() == data.bars.len() {
+        return *look;
+    }
+    ChartLook { form: ChartForm::Bars, ..*look }
+}
+
 /// A bar chart of `data`'s bars ([`ElementKind::chart_data_of`]) drawn as `look` says, its title,
 /// labels and values in `dark`, its values with a decimal comma when `comma`. With a negative
 /// value, bars run either way from a zero line (#2487). Stacked, each bar is drawn as its
 /// stretches in the colours of the key under the title, those above zero from it on and those
 /// below from it back, its value past the end of the side it ends on.
-/// The look a chart is drawn in: a range whose second field is gone from its layer
-/// ([`rustgis_map::layout::ChartData::field2_gone`]) is drawn as bars, in the bars' colour unless
-/// given one (#5314).
-fn drawn_look(data: &rustgis_map::layout::ChartData, look: &ChartLook) -> ChartLook {
-    if look.form != ChartForm::Range || !data.field2_gone {
-        return *look;
-    }
-    let line = rustgis_map::layout::CHART_RANGE_LINE;
-    let bar_color = if look.bar_color == line { rustgis_map::layout::CHART_BAR } else { look.bar_color };
-    ChartLook { form: ChartForm::Bars, bar_color, ..*look }
-}
-
 pub(super) fn chart(pm: &mut Canvas, r: Rect, data: &rustgis_map::layout::ChartData, look: &ChartLook, dark: Rgba, ppp: f64, comma: bool) {
     let ppp = ppp as f32;
     let vals = &data.bars;
@@ -1006,10 +1004,19 @@ impl RangeRows {
     }
 
     /// Where `v` is along the page: a value past the scale's end at its end.
-    fn x(&self, v: f64) -> f32 {
+    pub(super) fn x(&self, v: f64) -> f32 {
         let (lo, hi) = self.axis;
-        // Taken by halves, so a span past a number's range is measured all the same.
-        let share = if hi > lo { ((v.min(hi) / 2.0 - lo / 2.0) / (hi / 2.0 - lo / 2.0)).clamp(0.0, 1.0) } else { 0.5 };
+        // Taken whole, so a span of the smallest numbers isn't halved to nothing; by halves only
+        // when it is past a number's range, so it is measured all the same.
+        let span = hi - lo;
+        let share = if hi > lo && span.is_finite() {
+            (v.min(hi) - lo) / span
+        } else if hi > lo {
+            (v.min(hi) / 2.0 - lo / 2.0) / (hi / 2.0 - lo / 2.0)
+        } else {
+            0.5
+        };
+        let share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 0.5 };
         self.plot_x + self.plot_w * share as f32
     }
 

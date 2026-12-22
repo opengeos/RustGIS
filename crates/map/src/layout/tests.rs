@@ -2857,6 +2857,14 @@ fn a_ranges_fields_are_saved_when_set_and_its_look_has_its_own_defaults() {
         chart(serde_json::json!({"field": "mar", "field2": "sep", "form": "range", "end_colors": [[17, 34, 51, 255], [68, 85, 102, 255]]}));
     let back: ElementKind = serde_json::from_value(serde_json::to_value(&range).unwrap()).unwrap();
     assert_eq!(back, range);
+    // A stored range it can't take, with no second field or grouped by count, is looked at as bars.
+    for refused in [
+        serde_json::json!({"field": "mar", "form": "range"}),
+        serde_json::json!({"field": "mar", "field2": "sep", "form": "range", "group": "region", "statistic": "count"}),
+    ] {
+        let look = chart(refused).chart_look().unwrap();
+        assert_eq!((look.form, look.bar_color), (crate::layout::ChartForm::Bars, crate::layout::CHART_BAR));
+    }
     assert!(range.chart_uses_range() && !range.chart_uses_look_options());
     let look = range.chart_look().unwrap();
     assert_eq!((look.form, look.bar_color), (ChartForm::Range, CHART_RANGE_LINE));
@@ -2867,6 +2875,32 @@ fn a_ranges_fields_are_saved_when_set_and_its_look_has_its_own_defaults() {
     assert_eq!((ChartForm::from_code("Range"), ChartForm::Range.capability()), (Some(ChartForm::Range), Some("layout-chart-range")));
     assert!(chart_form_refusal(ChartForm::Range, None, StatKind::Sum, Some(" ")).is_some());
     assert!(chart_form_refusal(ChartForm::Range, Some("region"), StatKind::Max, Some("sep")).is_none());
+}
+
+/// A range whose second field is gone from its layer (#5314) is drawn as bars in every way: its
+/// stack is read, its given title names its one field, and its colour is the bars' unless given.
+#[test]
+fn a_range_with_its_second_field_gone_is_drawn_as_bars_in_every_way() {
+    use crate::layout::{CHART_BAR, CHART_RANGE_LINE, ChartForm};
+    let ds = seasons();
+    let stacked = chart(
+        serde_json::json!({"field": "mar", "field2": "gone", "form": "range", "group": "region", "statistic": "sum", "stack": "name"}),
+    );
+    let d = stacked.chart_data(&ds).unwrap();
+    assert!(d.field2_gone && !d.stack_gone && d.stretches.iter().any(|s| !s.is_empty()), "{d:?}");
+    assert_eq!(d.title, "Sum of mar by region");
+    assert_eq!(stacked.chart_drawn_form(&d), Some(ChartForm::Bars));
+    assert_eq!(stacked.chart_drawn_look(&d).map(|l| (l.form, l.bar_color)), Some((ChartForm::Bars, CHART_BAR)));
+    // With both its fields, a range neither stacks nor names one field.
+    let both = chart(
+        serde_json::json!({"field": "mar", "field2": "sep", "form": "range", "group": "region", "statistic": "sum", "stack": "name"}),
+    );
+    let d = both.chart_data(&ds).unwrap();
+    assert!(d.stretches.iter().all(|s| s.is_empty()) && d.title == "Sum of mar and sep by region", "{d:?}");
+    // A colour given, even the range's grey, is kept.
+    let grey = chart(serde_json::json!({"field": "mar", "field2": "gone", "form": "range", "bar_color": [189, 189, 189, 255]}));
+    let d = grey.chart_data(&ds).unwrap();
+    assert_eq!(grey.chart_drawn_look(&d).map(|l| l.bar_color), Some(CHART_RANGE_LINE));
 }
 
 /// Each form names the keys it doesn't read (#2860, #5314), which the commands say and the Format

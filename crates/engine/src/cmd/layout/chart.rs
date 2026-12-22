@@ -140,6 +140,9 @@ pub(in crate::cmd::layout) struct ChartOptions {
     pub(in crate::cmd::layout) percent: bool,
     pub(in crate::cmd::layout) field2: Option<String>,
     pub(in crate::cmd::layout) end_colors: Option<[Rgba; 2]>,
+    /// A range's `field2` is gone from its layer, so it is drawn as bars (#5314): set where its
+    /// layer is read, never stored.
+    pub(in crate::cmd::layout) field2_gone: bool,
 }
 
 impl Default for ChartOptions {
@@ -167,6 +170,7 @@ impl Default for ChartOptions {
             percent: false,
             field2: None,
             end_colors: None,
+            field2_gone: false,
         }
     }
 }
@@ -384,10 +388,10 @@ fn refusal(o: &ChartOptions) -> Option<&'static str> {
 /// order but the largest first, no orientation, mirror, maximum or stack, and its names are in its
 /// boxes (#2860); a range's rows run across, with no Other row, stack, colours by classes or
 /// outline (#5314). They are kept, for its bars; a range's own keys are kept for a range. None for
-/// bars given none of those, nor for a stored form it can't take, which is drawn as bars and reads
-/// them.
+/// bars given none of those, nor for a stored form it can't take or a range whose field2 is gone,
+/// which are drawn as bars and read them.
 pub(in crate::cmd::layout) fn unread_by_form(p: &Value, o: &ChartOptions) -> Option<String> {
-    let drawn = if refusal(o).is_some() { ChartForm::Bars } else { o.form };
+    let drawn = if refusal(o).is_some() || o.field2_gone { ChartForm::Bars } else { o.form };
     // Shares of the whole are written only on parts of a whole, and only with values on (#2860 part 2).
     let percent = o.percent && gives(p, "percent");
     let mut said = Vec::new();
@@ -527,12 +531,16 @@ pub(in crate::cmd::layout) fn chart_update(
         percent: *percent,
         field2: field2.clone(),
         end_colors: *end_colors,
+        field2_gone: false,
     };
     // Whether its stored form is drawn now: one that isn't (a hand-edited file) is left as it is.
     let drawn = refusal(&look).is_none();
     // Told only how to draw, it reads nothing of its layer, which may be gone.
     if checked.is_none() && !gives_chart_data(p) {
         let mut o = chart_look_options(p, look)?;
+        // What it doesn't read is said for the form it is drawn in: bars, its field2 gone (#5314).
+        let ds = frame_dataset(s, l, *frame, layer);
+        o.field2_gone = o.field2.as_deref().is_some_and(|f| ds.is_some_and(|ds| ds.field_index(f).is_none()));
         let said = form_or_refuse(p, &mut o, drawn)?.into_iter().collect();
         return Ok(Some((o, None, said)));
     }
@@ -654,7 +662,7 @@ pub(in crate::cmd::layout) fn chart_notices(
     }
     let kind = &e.kind;
     // Drawn as parts of a whole (#2860), a bar of zero or below has no shape.
-    let form = kind.chart_form().unwrap_or_default();
+    let form = kind.chart_drawn_form(data).unwrap_or_default();
     let no_area = if form.is_whole() { data.without_area() } else { 0 };
     if no_area > 0 && !crowded_only {
         let (plural, its, gets, is) = if no_area == 1 { ("", "its", "gets", "is") } else { ("s", "their", "get", "are") };
@@ -677,7 +685,7 @@ pub(in crate::cmd::layout) fn chart_notices(
         }
         said.push((text, Some(LossCode::DroppedChartShape)));
     }
-    if let Some(why) = rustgis_render::layout::chart_crowded(data, &e.kind.chart_look().unwrap_or_default(), e.w, e.h) {
+    if let Some(why) = rustgis_render::layout::chart_crowded(data, &e.kind.chart_drawn_look(data).unwrap_or_default(), e.w, e.h) {
         let text = match why {
             Crowded::Head => {
                 "the chart's title and key leave its bars no room: it draws as a placeholder until its box is taller".to_string()
@@ -757,7 +765,7 @@ pub(in crate::cmd::layout) fn chart_losses(
     }
     // Drawn as a range (#5314), its rows and their second field; one whose second field is gone
     // from its layer is drawn as bars, and said.
-    let drawn = if data.field2_gone { Some(ChartForm::Bars) } else { kind.chart_form() };
+    let drawn = kind.chart_drawn_form(data);
     let range = drawn == Some(ChartForm::Range);
     let field2 = match kind {
         ElementKind::Chart { field2: Some(f2), .. } if range => f2.as_str(),
@@ -824,7 +832,7 @@ pub(in crate::cmd::layout) fn chart_losses(
     if data.key_gathered > 0 {
         let n = data.key_gathered;
         let named = data.key.len().saturating_sub(1);
-        let stack = kind.chart_stack().unwrap_or_default();
+        let stack = drawn.and_then(|f| kind.chart_stack_in(f)).unwrap_or_default();
         said.push(format!(
             "the chart's key names {named} of the {} values of {stack} on its bars: {n} {} gathered in its grey Other",
             named + n,
@@ -871,7 +879,7 @@ pub(in crate::cmd::layout) fn chart_losses(
         }
     }
     if data.stack_gone {
-        let stack = kind.chart_stack().unwrap_or_default();
+        let stack = drawn.and_then(|f| kind.chart_stack_in(f)).unwrap_or_default();
         said.push(format!("the chart draws its bars whole: {layer} has no field '{stack}' to stack them by"));
     }
     if data.whole > 0 {

@@ -11310,12 +11310,21 @@ fn a_range_draws_a_line_between_its_two_ends_per_row() {
     // Drawn but under a point, or not drawn at all: its placeholder is said apart.
     assert_eq!(chart_crowded(&data, &look, 50.0, 0.8), Some(Crowded::Thin));
     assert_eq!(chart_crowded(&data, &look, 2.0, 30.0), Some(Crowded::RangeRoom));
-    // Its second field gone from the layer, it is drawn as bars in the bars' blue.
-    let gone = rustgis_map::layout::ChartData { ends: Vec::new(), field2_gone: true, ..data.clone() };
+    // Read as bars, with no second values, a range's look draws the bars, in its own colour, not a
+    // placeholder, and is said as bars when crowded, not let go.
+    let read_as_bars = rustgis_map::layout::ChartData { ends: Vec::new(), ..data.clone() };
     let mut c = Canvas::new(200, 100).unwrap();
-    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), &gone, &look, INK, 1.0, false);
-    assert!(c.pixmap().pixel(100, 9).is_some_and(|p| p.blue() > 150 && p.red() < 90), "a blue bar");
-    assert_eq!(chart_crowded(&gone, &look, 50.0, 30.0), None);
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), &read_as_bars, &look, INK, 1.0, false);
+    let bar = c.pixmap().pixel(100, 9).map(|p| (p.red(), p.green(), p.blue(), p.alpha()));
+    assert!(matches!(bar, Some((r, g, b, 255)) if r == g && g == b && (0xA0..0xD0).contains(&r)), "{bar:?}");
+    let as_bars = ChartLook { form: ChartForm::Bars, ..look };
+    let crowded = chart_crowded(&read_as_bars, &look, 50.0, 0.8);
+    assert!(crowded.is_some() && crowded == chart_crowded(&read_as_bars, &as_bars, 50.0, 0.8), "{crowded:?}");
+    // Ends a span of the smallest numbers apart are placed at the scale's ends, not at no place.
+    let tiny = rustgis_map::layout::ChartData { bars: vec![(0.0, "a".into())], ends: vec![f64::from_bits(1)], ..Default::default() };
+    let rows = RangeRows::new(Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), 0.0, &tiny, &look, (10.0, 1.0), false).unwrap();
+    let (a, b) = (rows.x(0.0), rows.x(f64::from_bits(1)));
+    assert!(a.is_finite() && (b - a - rows.plot_w).abs() < 1e-3, "{a} {b}");
 }
 
 /// A treemap (#2860) draws a box per bar, its area in proportion to its value, with a gap between

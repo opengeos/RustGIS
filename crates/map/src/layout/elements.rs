@@ -1471,12 +1471,11 @@ impl ElementKind {
         };
         // Drawn as a range (#5314), each row's second value is its `field2`'s; a range has no Other
         // row and no colours by classes, which its look doesn't draw.
-        let range = self.chart_form() == Some(ChartForm::Range);
         // A second field the layer hasn't (deleted since, say) draws it as bars, which
-        // `field2_gone` says.
-        let f2 = field2.as_deref().filter(|_| range).map(|f| ds.field_index(f));
-        let field2_gone = matches!(f2, Some(None));
-        let f2 = f2.flatten();
+        // `field2_gone` says: its stack, title and look are then a bar chart's.
+        let form = self.chart_form_over(ds)?;
+        let field2_gone = self.chart_form() == Some(ChartForm::Range) && form == ChartForm::Bars;
+        let f2 = field2.as_deref().filter(|_| form == ChartForm::Range).and_then(|f| ds.field_index(f));
         let other = &(*other && f2.is_none());
         let colour = colour.filter(|_| f2.is_none());
         let second = |row: usize| f2.and_then(|f| ds.value(row, f).as_f64().filter(|v| v.is_finite()));
@@ -1485,8 +1484,8 @@ impl ElementKind {
         let mut seconds: Vec<Tally> = Vec::new();
         // Stacked only grouped by another field, summing or counting; a stack field the layer
         // hasn't (deleted since, say) leaves the bars whole, which `stack_gone` says.
-        let si = self.chart_stack().and_then(|st| ds.field_index(st));
-        let stack_gone = self.chart_stack().is_some() && si.is_none();
+        let si = self.chart_stack_in(form).and_then(|st| ds.field_index(st));
+        let stack_gone = self.chart_stack_in(form).is_some() && si.is_none();
         let number = |row: usize| ds.value(row, fi).as_f64().filter(|v| v.is_finite());
         let (mut no_number, mut out_of_range) = (0, 0);
         // Grouped, a tally per value of the group field, in the order the values first come, and
@@ -1616,7 +1615,7 @@ impl ElementKind {
         };
         // Stable sorts: equal values keep the layer's order. A form drawing parts of a whole always
         // takes the largest first (#2860), so its limit keeps the largest.
-        let largest_first = self.chart_form().is_some_and(ChartForm::is_whole);
+        let largest_first = form.is_whole();
         match if largest_first { &ChartOrder::Descending } else { order } {
             ChartOrder::Descending => drawn.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal)),
             ChartOrder::Ascending => drawn.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)),
@@ -1739,7 +1738,10 @@ impl ElementKind {
         };
         let mut out: Vec<(f64, String)> = drawn.into_iter().map(|(v, i)| (v, name(i))).collect();
         out.extend(gathered.map(|v| (v, CHART_OTHER.to_string())));
-        let title = self.chart_title().unwrap_or_default();
+        let title = match self {
+            ElementKind::Chart { title: Some(t), .. } => t.clone(),
+            _ => self.chart_given_title_in(form).unwrap_or_default(),
+        };
         // An Other bar is named, so it isn't taken for one feature's.
         let labelled = gi.is_some() || li.is_some() || gathered.is_some();
         Some(ChartData {
@@ -1783,10 +1785,15 @@ impl ElementKind {
     /// The title a chart is given when it has none of its own: its field, or the statistic of
     /// its field by the group; `None` for another kind.
     pub fn chart_given_title(&self) -> Option<String> {
+        self.chart_given_title_in(self.chart_form()?)
+    }
+
+    /// The title a chart drawn in `form` is given when it has none of its own: a range (#5314)
+    /// names both its fields; drawn as bars, with its second field gone, only its first.
+    pub fn chart_given_title_in(&self, form: ChartForm) -> Option<String> {
         let ElementKind::Chart { field, field2, group, statistic, .. } = self else { return None };
-        // A range (#5314) names both its fields.
         let both;
-        let field = match field2.as_deref().filter(|_| self.chart_form() == Some(ChartForm::Range)) {
+        let field = match field2.as_deref().filter(|_| form == ChartForm::Range) {
             Some(f2) => {
                 both = format!("{field} and {f2}");
                 &both
@@ -1838,9 +1845,15 @@ impl ElementKind {
     /// (commands refuse it or let it go, saying so).
     /// A chart drawn in another form than bars stacks nothing: its form has no stretches.
     pub fn chart_stack(&self) -> Option<&str> {
+        self.chart_stack_in(self.chart_form()?)
+    }
+
+    /// The field a chart drawn in `form` stacks its bars by ([`Self::chart_stack`]): a range whose
+    /// second field is gone is drawn as bars, stacked (#5314).
+    pub fn chart_stack_in(&self, form: ChartForm) -> Option<&str> {
         match self {
             ElementKind::Chart { stack: Some(st), group, statistic, .. }
-                if chart_stack_refusal(group.as_deref(), *statistic, st).is_none() && self.chart_form() == Some(ChartForm::Bars) =>
+                if chart_stack_refusal(group.as_deref(), *statistic, st).is_none() && form == ChartForm::Bars =>
             {
                 Some(st)
             }
@@ -1852,6 +1865,26 @@ impl ElementKind {
     /// before #2487 part 3b: an older reader would draw its bars whole, and save it again without.
     pub fn chart_uses_stack(&self) -> bool {
         matches!(self, ElementKind::Chart { stack: Some(s), .. } if !s.trim().is_empty())
+    }
+
+    /// The form a chart is drawn in over the features `ds` (#5314): [`Self::chart_form`], but bars
+    /// for a range whose `field2` isn't one of `ds`'s fields, as it is drawn and said
+    /// ([`ChartData::field2_gone`]); `None` for another kind.
+    pub fn chart_form_over(&self, ds: &rustgis_data::Dataset) -> Option<ChartForm> {
+        let form = self.chart_form()?;
+        let gone = matches!(self, ElementKind::Chart { field2: Some(f), .. } if form == ChartForm::Range && ds.field_index(f).is_none());
+        Some(if gone { ChartForm::Bars } else { form })
+    }
+
+    /// The form a chart is drawn in with `data` read: bars when its second field is gone (#5314).
+    pub fn chart_drawn_form(&self, data: &ChartData) -> Option<ChartForm> {
+        if data.field2_gone && self.chart_form().is_some() { Some(ChartForm::Bars) } else { self.chart_form() }
+    }
+
+    /// The look a chart is drawn in with `data` read: a bar chart's, its own colours or the bars'
+    /// defaults, when its second field is gone (#5314).
+    pub fn chart_drawn_look(&self, data: &ChartData) -> Option<ChartLook> {
+        self.chart_look_in(self.chart_drawn_form(data)?)
     }
 
     /// The form a chart is drawn in (#2860): its own when it can take it
@@ -1878,7 +1911,11 @@ impl ElementKind {
 
     /// How a chart draws its bars; `None` for another kind.
     pub fn chart_look(&self) -> Option<ChartLook> {
-        let form = self.chart_form()?;
+        self.chart_look_in(self.chart_form()?)
+    }
+
+    /// How a chart drawn in `form` draws its bars ([`Self::chart_look`]).
+    pub fn chart_look_in(&self, form: ChartForm) -> Option<ChartLook> {
         let ElementKind::Chart {
             orientation,
             values,

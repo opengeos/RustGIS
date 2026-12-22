@@ -702,6 +702,9 @@ fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
     let t = said(&mut s, "layout.update", json!({"element": id, "form": "range"}));
     let gone = "the chart is drawn as bars, not as a range: Zones has no field 'sep' to draw each row to";
     assert!(t.iter().any(|t| t == gone), "{t:?}");
+    // Drawn as bars, it reads its orientation: no notice says a range doesn't.
+    let t = said(&mut s, "layout.update", json!({"element": id, "orientation": "vertical"}));
+    assert!(!t.iter().any(|t| t.contains("doesn't read")), "{t:?}");
     let e = exported(&mut s, "png");
     // Said on export too, joined with the other charts whose field2 is gone.
     assert!(e.iter().any(|t| t.starts_with("3 charts") && t.ends_with(gone)), "{e:?}");

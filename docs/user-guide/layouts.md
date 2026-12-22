@@ -1532,7 +1532,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   **Values**, each row's smaller value is written left of its end and its larger right of its end.
   A row with only one of its two values is left out, and a warning counts it, as it counts features
   with no number; grouped, a feature with no number in one field is left out of that field's
-  statistic only, and said so. A `field2` the layer no longer has draws it as bars, saying so.
+  statistic only, and said so. A `field2` the layer no longer has draws it as bars, saying so:
+  with their stack, a title naming its one field, the bars' colour unless one is given, and the
+  Format pane's rows for bars.
   **Format** shows a range only the rows it reads. A range has no Other row and doesn't read `other`, `orientation`, `mirror`,
   `stack`, `classes` or `barOutline`, kept for its bars, which a notice names; taking its `field2`
   away draws it as bars again, saying so. **Form** offers Range only on a chart with a second

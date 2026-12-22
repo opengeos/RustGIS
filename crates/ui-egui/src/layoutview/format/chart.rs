@@ -59,6 +59,9 @@ pub(super) fn chart_rows(
         .and_then(|m| m.layer_by_name(layer))
         .map(|l| l.dataset.fields.iter().map(|f| (f.name.clone(), f.ty.is_numeric())).collect())
         .unwrap_or_default();
+    // The form it is drawn in: bars for a range whose field2 its layer no longer has (#5314).
+    let drawn = map.and_then(|m| m.layer_by_name(layer)).and_then(|l| e.kind.chart_form_over(&l.dataset));
+    let drawn = drawn.or(e.kind.chart_form()).unwrap_or_default();
     let none = tl!("None");
     let named = |current: &Option<String>| {
         let mut items = vec![(none.to_string(), current.is_none(), json!(""))];
@@ -105,7 +108,6 @@ pub(super) fn chart_rows(
     // The shape it draws its values as (#2860): a form whose shapes add up to a whole is offered
     // only where they do, and a range only with a second field (#5314), which commands give it. The
     // rows below that only bars read are hidden in another form.
-    let drawn = e.kind.chart_form().unwrap_or_default();
     let input_label = ui.label(tl!("Form"));
     let items: Vec<_> = ChartForm::ALL
         .into_iter()
@@ -177,7 +179,7 @@ pub(super) fn chart_rows(
                 let value = match text {
                     "Automatic" => Value::Null,
                     "None" => json!(""),
-                    _ => json!(e.kind.chart_given_title().unwrap_or_default().chars().take(200).collect::<String>()),
+                    _ => json!(e.kind.chart_given_title_in(drawn).unwrap_or_default().chars().take(200).collect::<String>()),
                 };
                 // Its own title being typed is dropped, so the field losing its
                 // focus, now or with the selection, doesn't bring it back.
@@ -230,7 +232,7 @@ pub(super) fn chart_rows(
         ui.end_row();
     }
     ui.label(tl!("Bar color"));
-    let mut c = crate::theme::c32(e.kind.chart_look().unwrap_or_default().bar_color);
+    let mut c = crate::theme::c32(e.kind.chart_look_in(drawn).unwrap_or_default().bar_color);
     let resp = crate::widgets::color_button(ui, &mut c);
     if resp.changed() {
         crate::widgets::one_step_per_press(app, &resp);
