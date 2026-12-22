@@ -7139,6 +7139,14 @@ fn an_assistants_scaling_carries_over() {
     close(&mm(&l), &[1.0, 5.537_595_8, 7.736_167_9, 11.0, 3.0]);
     let (l, _) = read("marker", "size", field, &range("3", "0.7", "3", ""));
     close(&mm(&l), &[1.0, 4.789_291_4, 7.155_722_1, 11.0, 3.0]);
+    // Scaling by area or Flannery's takes the exponent written, 1 when none is; a linear one doesn't.
+    for (kind, exponent, sizes) in
+        [("1", "2", [1.0, 1.625, 3.5, 11.0, 3.0]), ("2", "0.5", [1.0, 6.0, 8.071_067_8, 11.0, 3.0]), ("0", "2", [1.0, 3.5, 6.0, 11.0, 3.0])]
+    {
+        close(&mm(&read("marker", "size", field, &range("3", exponent, kind, "")).0), &sizes);
+    }
+    let bare = range("3", "0.5", "1", "").replace(&number("exponent", "0.5"), "");
+    close(&mm(&read("marker", "size", field, &bare).0), &[1.0, 3.5, 6.0, 11.0, 3.0]);
     let (l, report) = read("marker", "size", expression, &range("3", "1", "0", ""));
     assert!(matches!(l.renderer, crate::Renderer::Single(_)) && report.notes.is_empty(), "{:?}", report.notes);
     close(&mm(&l), &[1.0, 7.0, 11.0, 11.0, 3.0]);
@@ -7161,6 +7169,12 @@ fn an_assistants_scaling_carries_over() {
     assert!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), "{:?}", report.notes);
     let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve("0,0.5,1")));
     assert!(matches!(l.renderer, crate::Renderer::Proportional { .. }) && report.notes.is_empty(), "{:?}", report.notes);
+    // On the diagonal but short of its ends, QGIS bends the values past them; of one point it doesn't.
+    for (points, bent) in [("0.2,0.8", true), ("0,0.8", true), ("0,1", false), ("0.5", false), ("", false)] {
+        let curve = curve(points).replace("0,0.5,1", points);
+        let (_, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve));
+        assert_eq!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), bent, "{points:?}: {:?}", report.notes);
+    }
     // No range: every value at the first size.
     let (l, _) = read("marker", "size", field, &range("3", "1", "0", "").replace(r#"value="110""#, r#"value="10""#));
     close(&mm(&l), &[1.0, 1.0, 1.0, 1.0, 3.0]);

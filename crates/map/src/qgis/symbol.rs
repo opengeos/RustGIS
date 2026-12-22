@@ -1970,25 +1970,29 @@ impl Assistant {
         };
         let d = t.children().find(|c| c.has_tag_name("Option") && c.attribute("name") == Some("d"))?;
         let number = |name: &str| option(d, name)?.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+        // (One not written is 1, as QGIS reads it.)
+        let exponent = || if option(d, "exponent").is_some() { number("exponent") } else { Some(1.0) };
         // (0 a number's, 1 a size's, 2 a colour ramp's.)
         let (from, to, null, exponent) = match option(t, "t")?.trim() {
-            "0" => ("minOutput", "maxOutput", "nullOutput", number("exponent")?),
+            "0" => ("minOutput", "maxOutput", "nullOutput", exponent()?),
             "1" => {
-                // Its own exponent only for a scaling by one; else its kind's, as QGIS takes it.
-                let exponent = match option(d, "scaleType")?.trim() {
-                    "0" => 1.0,
-                    "1" => 0.5,
-                    "2" => 0.57,
-                    _ => number("exponent")?,
-                };
+                // Only a linear one leaves its exponent alone: QGIS scales by area or Flannery's with
+                // the exponent written, whatever the kind's own.
+                let exponent = if option(d, "scaleType")?.trim() == "0" { 1.0 } else { exponent()? };
                 ("minSize", "maxSize", "nullSize", exponent)
             }
             _ => return None,
         };
         let curve = d.children().find(|c| c.has_tag_name("Option") && c.attribute("name") == Some("curve"));
+        // Straight: each point on the diagonal, and its ends at 0 and 1, past which QGIS holds the
+        // end points' values; or fewer than two points, which QGIS doesn't bend by.
         let straight = |c: Node<'_, '_>| {
-            let axis = |name: &str| -> Option<Vec<f64>> { option(c, name)?.split(',').map(|v| v.trim().parse().ok()).collect() };
-            axis("x").is_some_and(|x| axis("y").is_some_and(|y| x == y))
+            let axis = |name: &str| -> Option<Vec<f64>> {
+                option(c, name)?.split(',').filter(|v| !v.trim().is_empty()).map(|v| v.trim().parse().ok()).collect()
+            };
+            let (Some(x), Some(y)) = (axis("x"), axis("y")) else { return false };
+            let whole = || x.iter().any(|v| *v <= 0.0) && x.iter().any(|v| *v >= 1.0);
+            x == y && (x.len() < 2 || whole())
         };
         Some(Assistant {
             min: number("minValue")?,
@@ -2086,10 +2090,10 @@ fn by_expression(
             if range.is_some() {
                 *ranged = range;
             }
+            if curved(property) {
+                report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, CURVED);
+            }
         }
-    }
-    if curved(property) {
-        report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, CURVED);
     }
     true
 }

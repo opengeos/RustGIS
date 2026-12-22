@@ -572,6 +572,7 @@ fn data_defined(layer: &Layer, g: GeometryType, s: &Symbol, plain: bool, layers:
         }
         let range = range.map(|by| {
             // A class of no size hides its features of no value; one under a point is drawn at one.
+            // (A line class of no width draws them as hairlines, as QGIS does.)
             let own = if !points {
                 s.stroke_width.max(0.0)
             } else if s.size == 0.0 {
