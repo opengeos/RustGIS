@@ -64,6 +64,12 @@ const QUIET: &[(&str, &str, &str)] = &[
         "lack a usable longitude/latitude position; adding the file back may read columns",
         "a warning about which columns to pick, not a loss",
     ),
+    // The same fields beside the exported longitude and latitude: the reader says which pair it took.
+    (
+        "csv",
+        "used 'longitude' and 'latitude' for point coordinates (the file also has",
+        "says which columns the points came from: the exported ones, so nothing is lost",
+    ),
     ("csv", "with an apostrophe for spreadsheet protection", "what the file holds for a spreadsheet; the reader takes the apostrophe off"),
 ];
 
