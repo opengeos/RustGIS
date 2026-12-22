@@ -1880,6 +1880,12 @@ impl Node {
                             f.dedup();
                             f.len()
                         });
+                        if shapes == 1 {
+                            return (
+                                "it takes the features with 1 shape out of Needs attention and saves this as your reason: {reason}",
+                                vec![("reason", clean(reason))],
+                            );
+                        }
                         (
                             "it takes the features with {count} shapes out of Needs attention and saves this as your reason: {reason}",
                             vec![("count", shapes.to_string()), ("reason", clean(reason))],

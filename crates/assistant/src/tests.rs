@@ -284,6 +284,11 @@ fn excluding_from_needs_attention_asks_with_the_reason_at_every_level() {
         let include = json!({"command": "attention.include", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature", "reason": "surveyed"}});
         assert!(matches!(a.receive(a.generation(), ok(call("c3", "run_command", include)), &mut s), Step::Send(_)));
         assert!(!excluded(&s));
+        let one = json!({"command": "attention.exclude", "params": {"layer": "Countries", "kind": "geometry-invalid", "scope": "feature",
+            "fingerprints": ["00000000000000000000000000000001"], "reason": "surveyed"}});
+        assert_eq!(a.receive(a.generation(), ok(call("c4", "run_command", one)), &mut s), Step::Confirm);
+        let why = &a.pending_review().expect("a card").why;
+        assert!(why.contains("with 1 shape out"), "{why}");
     }
 }
 
