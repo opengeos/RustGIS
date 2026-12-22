@@ -2430,11 +2430,14 @@ impl<'a> Eval<'a> {
                 }
                 Var::PageName => self.env.page.as_ref().map(|p| Value::Text(p.name.clone())).unwrap_or(Value::Null),
                 Var::PageNumber => self.env.page.as_ref().and_then(|p| i64::try_from(p.number).ok()).map(Value::Int).unwrap_or(Value::Null),
-                Var::RowNumber => i64::try_from(self.row.saturating_add(self.row_offset))
-                    .ok()
-                    .and_then(|r| r.checked_add(1))
-                    .map(Value::Int)
-                    .unwrap_or(Value::Null),
+                Var::RowNumber => match self.ds.features.row_numbers() {
+                    crate::RowNumbers::Rows => u64::try_from(self.row.saturating_add(self.row_offset)).ok(),
+                    crate::RowNumbers::IdsStartingAt(first) => self.ds.features.row(self.row).and_then(|r| r.id().checked_sub(first)),
+                    crate::RowNumbers::Unknown => None,
+                }
+                .and_then(|r| i64::try_from(r).ok()?.checked_add(1))
+                .map(Value::Int)
+                .unwrap_or(Value::Null),
                 Var::Id => self
                     .feature
                     .map(|f| f.id)

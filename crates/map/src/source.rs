@@ -3644,6 +3644,11 @@ impl SourceLayer {
             // A complete window can still cover just one part of the source. Ask on the worker:
             // a GeoPackage may need to step over its rows to verify its stored count.
             cache.whole = batch.complete && source_holds_only(source, count, batch.features.len() as u64);
+            cache.numbers = match source.window_row_order(&batch) {
+                Some(WindowRowOrder::WholeLayer) => rustgis_data::RowNumbers::Rows,
+                Some(WindowRowOrder::IdsStartingAt(first)) => rustgis_data::RowNumbers::IdsStartingAt(first),
+                None => rustgis_data::RowNumbers::Unknown,
+            };
             Ok::<_, rustgis_data::DataError>((batch, cache))
         };
         let context = h.info().name.clone();

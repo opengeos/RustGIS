@@ -81,6 +81,10 @@ use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
+/// What a layer read in place says when its labels or symbols read `@row_number` and the rows
+/// drawn can't be placed in the whole layer.
+const UNNUMBERED: &str = "its labels or symbols use @row_number, but the features' positions in the whole layer aren't known in this view, so the number is left empty. Use Load All Features";
+
 const RENUMBERED_SELECTION_CLEARED: &str = "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew";
 
 /// The backdrop drawn under every layer. Each is drawn from the built-in world outline.
@@ -1210,6 +1214,7 @@ impl Layer {
                 source::Polled::Idle | source::Polled::Waiting => {}
             }
         }
+        self.say_unnumbered();
         self.source.as_ref().is_some_and(|s| s.is_pending())
     }
 
@@ -1248,6 +1253,9 @@ impl Layer {
         self.dataset.features = features.into();
         self.dataset.features.fit_values(fields);
         self.dataset.windowed = true;
+        if let Some(cache) = self.source.as_ref().and_then(|s| s.ready_cache.as_ref()) {
+            self.dataset.features.number_rows(cache.numbers);
+        }
         // Held as the source gives them, in its own system.
         if let Some(src) = &self.source {
             self.dataset.held_in = src.coord_crs();
@@ -1853,6 +1861,41 @@ impl Layer {
             Some(level) => kept.thinned(level),
             // The thinned copies stay: a tilted view's bands draw some levels thinned and some not.
             None => Some(full),
+        }
+    }
+
+    /// The expressions the layer is drawn by, but for its definition query: its symbols', classes'
+    /// and heat map's, its display filters, and its labels' when they are on.
+    pub fn drawing_expressions(&self) -> Vec<&str> {
+        let by = &self.symbol_by;
+        let mut texts = vec![self.renderer.expression()];
+        texts.push(self.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()));
+        texts.extend(self.display_filters.iter().map(|f| Some(f.where_.as_str())));
+        texts.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
+        for class in self.labels.in_order().filter(|_| self.labels.enabled) {
+            texts.extend([
+                class.where_.as_deref(),
+                class.by.text.as_deref(),
+                class.by.size.as_deref(),
+                class.by.color.as_deref(),
+                class.by.angle.as_deref(),
+                class.priority.as_deref(),
+            ]);
+        }
+        texts.into_iter().flatten().collect()
+    }
+
+    /// Says, once for the source's opening, that the window's rows can't be numbered for the
+    /// expressions the layer is drawn by, whose `@row_number` is then null. Not for a source the
+    /// map draws a chunk at a time from its first row ([`source::SourceLayer::chunk_source`]),
+    /// which numbers them.
+    fn say_unnumbered(&mut self) {
+        if self.dataset.features.row_numbers() == rustgis_data::RowNumbers::Unknown
+            && !self.dataset.features.is_empty()
+            && self.drawing_expressions().into_iter().any(rustgis_data::query::reads_row_number)
+            && let Some(source) = self.source.as_mut().filter(|source| source.chunk_source().is_none())
+        {
+            source.saw_read_notes(&[rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCalculationResult, UNNUMBERED)]);
         }
     }
 
@@ -3098,25 +3141,17 @@ impl Layer {
             self.query_mask.clear();
             return None;
         }
-        // A different dataset passed in by a whole-layer consumer has its own dense order.
+        // Hide the window's rows while a query by row number is pending or refused: they are
+        // numbered for the layer ([`rustgis_data::RowNumbers`]) once it is read. A different
+        // dataset passed in by a whole-layer consumer has its own dense order.
         if own
             && dataset.windowed
             && let Some(source) = self.source.as_ref()
             && rustgis_data::query::reads_row_number(text)
-            && !matches!(source.window().and(source.row_order), Some(rustgis_data::source::WindowRowOrder::WholeLayer))
+            && source.window().and(source.row_order).is_none()
         {
-            let query = rustgis_data::rows::Query::compile(Some(text), dataset).ok()?;
-            // Hide unnumbered rows while the new query is pending or refused.
-            let Some(order) = source.window().and(source.row_order) else {
-                return Some(std::sync::Arc::from(vec![false; dataset.features.len()]));
-            };
-            if let rustgis_data::source::WindowRowOrder::IdsStartingAt(origin) = order {
-                let matches = dataset.features.rows().enumerate().map(|(row, feature)| {
-                    let index = feature.id().checked_sub(origin).and_then(|id| usize::try_from(id).ok());
-                    index.and_then(|index| index.checked_sub(row)).is_some_and(|offset| query.matches_at(dataset, row, env, offset))
-                });
-                return Some(matches.collect());
-            }
+            rustgis_data::rows::Query::compile(Some(text), dataset).ok()?;
+            return Some(std::sync::Arc::from(vec![false; dataset.features.len()]));
         }
         let run = || {
             let query = rustgis_data::rows::Query::compile(Some(text), dataset).ok()?;
@@ -8605,6 +8640,8 @@ mod tests {
         let view = Extent::new(19.0, -1.0, 21.0, 1.0);
         layer.sync_source(&view, true);
         assert_eq!(layer.dataset.features.len(), 1);
+        let number = rustgis_data::query::parse_fields("@row_number", &layer.dataset).unwrap();
+        assert_eq!(rustgis_data::query::value(&number, &layer.dataset, 0, &Default::default()), Value::Int(2));
 
         layer.definition_query = Some("@ROW_NUMBER = 2".into());
         layer.sync_source(&view, true);
@@ -8612,6 +8649,70 @@ mod tests {
         assert_eq!(layer.query_rows(&layer.load_all().unwrap()).as_deref(), Some(&[false, true][..]));
         assert!(layer.source.as_ref().unwrap().read_error().is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// A label's and a symbol's `@row_number` is the feature's place in the whole layer, not in the
+    /// window; where the window can't tell, it is empty and the layer says so once (#1998).
+    #[test]
+    fn a_windows_row_number_expressions_count_the_whole_layer() {
+        let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+        for x in [-20.0, 0.0, 20.0] {
+            ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), Vec::new());
+        }
+        let bytes = std::sync::Arc::new(rustgis_data::source::fgb::write(&ds).unwrap());
+        let handle = rustgis_data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let mut layer = Layer::new_streamed(1, source::SourceLayer::from_bytes("sites.fgb", bytes, None, handle));
+        let whole = layer.load_all().unwrap();
+        let around = |row: usize| whole.features[row].geometry.as_ref().unwrap().extent().padded(0.0, 0.1);
+        let numbers = |layer: &Layer| {
+            let e = rustgis_data::query::parse_fields("@row_number", &layer.dataset).unwrap();
+            let value = |row| rustgis_data::query::value(&e, &layer.dataset, row, &Default::default());
+            (0..layer.dataset.features.len()).map(value).collect::<Vec<_>>()
+        };
+        let said = |layer: &mut Layer| layer.source.as_mut().unwrap().take_read_notes();
+
+        // Nothing drawn by a row number: nothing said, whatever the window.
+        layer.sync_source(&around(2), true);
+        assert_eq!(numbers(&layer), [Value::Null]);
+        assert!(said(&mut layer).is_empty());
+
+        // Said when the expression is given, without another read, and once.
+        layer.symbol_by.size = Some("@row_number * 2".into());
+        layer.sync_source(&around(2), true);
+        let notes = said(&mut layer);
+        assert_eq!(notes.texts().collect::<Vec<_>>(), [UNNUMBERED]);
+        assert_eq!(notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedCalculationResult));
+        layer.sync_source(&around(1), true);
+        assert_eq!(numbers(&layer), [Value::Null], "the window's first row isn't the layer's");
+        assert!(said(&mut layer).is_empty());
+
+        // The file's first features, and all of them, are numbered.
+        layer.sync_source(&around(0), true);
+        assert_eq!(numbers(&layer), [Value::Int(1)]);
+        layer.sync_source(&Extent::WORLD_LONLAT, true);
+        assert_eq!(numbers(&layer), [1, 2, 3].map(Value::Int));
+    }
+
+    /// A Shapefile is drawn a chunk at a time from its first record, which numbers its features, so
+    /// nothing is said of a window that can't (#1998).
+    #[test]
+    fn a_layer_drawn_in_chunks_says_nothing_of_its_windows_row_numbers() {
+        let path = std::env::temp_dir().join(format!("rustgis-chunk-row-numbers-{}.shp", std::process::id()));
+        let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+        for x in [-20.0, 0.0, 20.0] {
+            ds.push(Some(Geometry::Point(Coord::new(x, 0.0))), Vec::new());
+        }
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        let handle = rustgis_data::source::open_path(&path, None).unwrap();
+        let mut layer = Layer::new_streamed(1, source::SourceLayer::from_path(path.to_str().unwrap(), None, handle));
+        layer.symbol_by.size = Some("@row_number * 2".into());
+        layer.sync_source(&Extent::new(19.0, -1.0, 21.0, 1.0), true);
+        assert_eq!(layer.dataset.features.row_numbers(), rustgis_data::RowNumbers::Unknown);
+        assert!(layer.source.as_mut().unwrap().take_read_notes().is_empty());
+        drop(layer);
+        for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
+            let _ = std::fs::remove_file(path.with_extension(extension));
+        }
     }
 
     #[test]

@@ -983,6 +983,13 @@ impl FeatureSource for GpkgSource {
         Some(i64::try_from(n).ok().and_then(asked).unwrap_or(true))
     }
 
+    /// A read of an area gives its rows in a whole read's order ([`Self::order_by`]), so one that
+    /// gave every row numbers them.
+    fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
+        let n = batch.features.len() as u64;
+        (batch.complete && self.info.count == Some(n) && self.holds_more_than(n) != Some(true)).then_some(super::WindowRowOrder::WholeLayer)
+    }
+
     /// Its own system, in which it gives its features as the file holds them.
     fn coord_crs(&self) -> crate::raster::Crs {
         self.reproject.crs()
@@ -2661,6 +2668,27 @@ mod tests {
         db.execute("UPDATE points SET label = CAST(zeroblob(2000000) AS TEXT) WHERE fid = 1", []).unwrap();
         let err = src.read_clip_area(&req, 1 << 20, None).unwrap_err().to_string();
         assert!(err.contains("read budget") && err.contains("use a smaller clip area"), "{err}");
+    }
+
+    /// An area holding every row numbers them as a whole read does; one missing a row can't (#1998).
+    #[test]
+    fn an_area_of_every_row_numbers_them() {
+        use super::*;
+        use crate::{Dataset, Geometry};
+        use rustgis_geom::Coord;
+        let mut ds = Dataset::new("sites", GeometryType::Point, vec![]);
+        for x in [20.0, 0.0, 10.0] {
+            ds.push_next(Some(Geometry::Point(Coord::new(x, 0.0))), vec![]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sites.gpkg");
+        write(&ds, &path).unwrap();
+        let src = GpkgSource::open(&path, None).unwrap();
+        let read = |max_x| src.read(&Request { extent: Some(Extent::new(-1.0, -1.0, max_x, 1.0)), ..Request::all() }).unwrap();
+        let all = read(21.0);
+        assert_eq!(all.features, src.read(&Request::all()).unwrap().features);
+        assert!(matches!(src.window_row_order(&all), Some(crate::source::WindowRowOrder::WholeLayer)));
+        assert!(src.window_row_order(&read(11.0)).is_none());
     }
 
     /// Rows fetched together that hold more than the budget leaves for features: read whole they

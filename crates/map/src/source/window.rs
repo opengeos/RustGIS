@@ -28,6 +28,8 @@ pub(crate) struct Cache {
     /// Whole-layer positions established for this window's definition query.
     pub row_order: Option<WindowRowOrder>,
     pub row_order_refused: bool,
+    /// How `@row_number` numbers the window's rows, with or without a definition query.
+    pub numbers: rustgis_data::RowNumbers,
     /// The system its rows are given in, the source's own ([`FeatureSource::coord_crs`]).
     pub crs: Crs,
 }
@@ -326,6 +328,7 @@ fn whole(batch: Batch, projection: &crate::Projection, crs: Crs) -> (Batch, Cach
         whole: false,
         row_order: None,
         row_order_refused: false,
+        numbers: rustgis_data::RowNumbers::Unknown,
         crs,
     };
     (batch, cache)
@@ -499,6 +502,7 @@ fn trim(mut batch: Batch, mut projected: Drawn, bytes: usize, projection: &crate
             whole: false,
             row_order: None,
             row_order_refused: false,
+            numbers: rustgis_data::RowNumbers::Unknown,
             crs,
         },
     ))
