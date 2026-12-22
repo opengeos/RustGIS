@@ -694,8 +694,9 @@ fn encode_corners(
     Ok(corners.iter().zip(encoded?).zip(missed).map(|((&(k, ..), chunk), nulls)| (k, chunk, nulls)).collect())
 }
 
-/// The file being written, in memory, with how many bytes it holds, which a column's writer
-/// borrowing the file can't be asked.
+/// The file being written, in memory, with how many bytes it holds (the buffer's capacity, which
+/// growing can double, not only what is written in it), which a column's writer borrowing the
+/// file can't be asked.
 struct Counted {
     buf: Vec<u8>,
     count: Arc<std::sync::atomic::AtomicUsize>,
@@ -704,7 +705,7 @@ struct Counted {
 impl std::io::Write for Counted {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
         self.buf.extend_from_slice(bytes);
-        self.count.store(self.buf.len(), std::sync::atomic::Ordering::Relaxed);
+        self.count.store(self.buf.capacity(), std::sync::atomic::Ordering::Relaxed);
         Ok(bytes.len())
     }
 
@@ -722,8 +723,8 @@ fn fit<T>(missed: &std::cell::Cell<usize>, v: ValueRef<'_>, value: Option<T>) ->
 }
 
 /// The `geo` metadata `text` with the primary column's `bbox` and `geometry_types` (when it listed
-/// them) of the rows written; `None` (dropped) only when it isn't JSON, which [`ParquetSource::form`]
-/// never gives, as such a file reads with a notice.
+/// them) of the rows written; `None` (dropped) only when it isn't JSON, which never reaches here:
+/// [`ParquetSource::form`] refuses such a file.
 fn geo(text: &str, primary: &str, types: &mut [&'static str], extent: &Extent) -> Option<String> {
     let mut geo: serde_json::Value = serde_json::from_str(text).ok()?;
     if let Some(column) = geo.get_mut("columns").and_then(|c| c.get_mut(primary)).and_then(serde_json::Value::as_object_mut) {
