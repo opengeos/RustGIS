@@ -74,7 +74,7 @@ fn fingerprints(p: &Value) -> Result<Option<Vec<Fingerprint>>, String> {
 }
 
 /// The active map's layer `p` names, which must hold features.
-fn vector_layer(s: &Session, p: &Value) -> Result<u32, String> {
+pub(crate) fn vector_layer(s: &Session, p: &Value) -> Result<u32, String> {
     let id = s.layer_id(p)?;
     let layer = s.map().layer(id).ok_or("no such layer")?;
     if layer.raster.is_some() {

@@ -643,12 +643,19 @@ impl Session {
                     }
                 ));
             }
-            // Not a call the command refuses whatever the user answers.
-            if matches!(scope.kind, Kind::Assistant(_)) {
+            // Not a call the command refuses whatever the user answers. A connected agent isn't asked
+            // about an exclusion alone, but its script's card shows each one in it.
+            if scope.kind.model_written() {
                 plan.root.exclusions_asked()?;
+                // Only for the call itself: in a script, an earlier step can change which layer has the name.
+                if let CallKind::Command { id, params } = &call.kind
+                    && super::decide::users_word(id)
+                {
+                    crate::attention::exclusions::vector_layer(self, params)?;
+                }
             }
             // The user approves the words saved as theirs, so they must see all of them.
-            if matches!(scope.kind, Kind::Assistant(_)) && plan.root.masks_reason() {
+            if scope.kind.model_written() && plan.root.masks_reason() {
                 let why = "the reason holds what looks like a password, key or web address query, which the approval card hides, so \
                            the user couldn't see all of what is saved as theirs; give the reason without it";
                 return Err(why.into());

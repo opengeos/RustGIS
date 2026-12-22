@@ -77,7 +77,8 @@ pub struct Review {
     pub defaults: Option<(Option<String>, Vec<String>)>,
     /// Stable explanation template and sanitized substitutions for translated cards.
     pub explanation: Explanation,
-    /// The same for each further step that saves words as the user's (an Exclude's reason).
+    /// The same for each step that saves words as the user's (an Exclude's reason), but one that
+    /// `explanation` already gives.
     pub words: Vec<Explanation>,
     /// Script line numbers and command ids needing review, for translated reason prefixes.
     pub lines: Vec<(usize, String)>,
@@ -1863,13 +1864,14 @@ fn laid_out(text: &str) -> String {
 }
 
 impl Node {
-    /// Refuses what the command would of each exclusion this or a step of it asks for, and one
+    /// Refuses each exclusion this or a step of it asks for that the command would refuse, and one
     /// that leaves its layer to whichever is active, which the card couldn't name.
     pub(super) fn exclusions_asked(&self) -> Result<(), String> {
         if decide::users_word(self.id()) {
-            if self.params.get("layer").is_none_or(Value::is_null) {
+            // The command reads any other value (a list, say) as the active layer.
+            if !matches!(self.params.get("layer"), Some(Value::String(_) | Value::Number(_))) {
                 return Err(rustgis_data::error::ErrorCode::MissingParameter
-                    .message("layer is required: name the layer, which the user is shown when asked"));
+                    .message("layer is required: give one layer's name or id, which the user is shown when asked"));
             }
             crate::attention::exclusions::asked(&self.params)?;
         }
@@ -1902,7 +1904,7 @@ impl Node {
             // What it excludes and the reason it saves as the user's; the layer is in the card's
             // target details.
             "attention.exclude" => {
-                match (self.params.get("scope").and_then(Value::as_str), self.params.get("reason").and_then(Value::as_str)) {
+                match (self.params.get("scope").and_then(Value::as_str), self.params.get("reason").and_then(Value::as_str).map(str::trim)) {
                     (Some("layer"), Some(reason)) => (
                         "it takes the whole layer out of Needs attention and saves this as your reason: {reason}",
                         vec![("reason", clean(reason))],
