@@ -14,6 +14,7 @@ try {
   bindings = await import('{base}{js}');
   wasm = await bindings.default({ module_or_path: '{base}{wasm}' });
 } catch (error) {
+  console.error("RustGIS couldn't load:", error);
   const loading = document.getElementById("rustgis_loading");
   if (loading) {
     loading.remove();

@@ -66,6 +66,7 @@ let crashed = false;
 // wasm 404; nothing else is exempt from failing the smoke test.
 let failureOrigin = null;
 let expectedWasmFailureUrl = null;
+let bootstrapDiagnosisLogged = false;
 // The deliberate early errors below check that unrelated page errors don't cover a healthy start.
 let expectedStrayErrors = new Set();
 const external = new Set();
@@ -268,9 +269,21 @@ const pageLoad = () => new Promise((ok, fail) => {
 
 const local = (url) => !url || url.startsWith(origin) || (failureOrigin && url.startsWith(failureOrigin + "/"))
   || /^(data|blob|about|chrome-error):/.test(url);
-const expectedWasmFailure = ({ method, params }) => !!expectedWasmFailureUrl
-  && method === "Log.entryAdded" && params.entry.level === "error" && params.entry.source === "network"
-  && params.entry.url === expectedWasmFailureUrl;
+const expectedWasmFailure = ({ method, params }) => {
+  if (!expectedWasmFailureUrl) return false;
+  if (method === "Log.entryAdded" && params.entry.level === "error" && params.entry.source === "network") {
+    return params.entry.url === expectedWasmFailureUrl;
+  }
+  if (method === "Runtime.consoleAPICalled" && params.type === "error") {
+    const args = params.args ?? [];
+    if (args.length === 2 && args[0].value === "RustGIS couldn't load:"
+      && (args[1].description ?? args[1].value ?? "").includes(expectedWasmFailureUrl)) {
+      bootstrapDiagnosisLogged = true;
+      return true;
+    }
+  }
+  return false;
+};
 const expectedStrayError = ({ method, params }) => {
   if (!expectedStrayErrors.size || method !== "Runtime.exceptionThrown") return false;
   const d = params.exceptionDetails;
@@ -765,19 +778,25 @@ try {
         return;
       }
       const index = path === "" || path === "index.html";
-      if (index) indexRequests.push(new URL(req.url, "http://x").search);
+      if (index) {
+        const url = new URL(req.url, "http://x");
+        indexRequests.push(url.pathname + url.search);
+      }
       serveDist(path, res, index ? "public, max-age=600" : "no-store");
     });
     await new Promise((ok) => failureServer.listen(0, "127.0.0.1", ok));
     failureOrigin = `http://127.0.0.1:${failureServer.address().port}`;
+    bootstrapDiagnosisLogged = false;
     let loaded = pageLoad();
-    await send("Page.navigate", { url: `${failureOrigin}/?embed&blank&keep=one%20two#about` }, session);
+    await send("Page.navigate", { url: `${failureOrigin}/?embed&blank&keep=one%20two#` }, session);
     await loaded;
     const failureState = `(() => {
       const notice = document.getElementById("rustgis_load_failed");
       return !!notice && !notice.hidden && document.getElementById("rustgis_loading") === null;
     })()`;
     await until(failureState, "the WebAssembly load-failure message");
+    await frames();
+    if (!bootstrapDiagnosisLogged) failures.push("the caught bootstrap diagnosis wasn't logged to the console");
     const failure = JSON.parse(await js(`(() => {
       const notice = document.getElementById("rustgis_load_failed");
       const button = document.getElementById("rustgis_reload");
@@ -790,20 +809,34 @@ try {
     })()`));
     if (failure.role !== "alert") failures.push(`the load-failure message has role ${failure.role}, not alert`);
     if (!/couldn't load/i.test(failure.text)) failures.push(`the load-failure message doesn't say RustGIS couldn't load: ${failure.text}`);
+    if (!failure.text.includes("code or WebAssembly") || !failure.text.includes("missing or blocked")) {
+      failures.push(`the load-failure message doesn't cover import/init failures: ${failure.text}`);
+    }
     if (failure.button !== "Reload") failures.push(`the load-failure button is ${failure.button}, not Reload`);
     if (!failure.focused) failures.push("the load-failure message didn't focus its Reload button");
-    // Reload once while the Wasm still fails: the cache-busting marker replaces itself.
+    // Reload once while the Wasm still fails: the cache-busting marker replaces itself, and a
+    // literal trailing # stays a bare fragment while the fresh page is requested by query.
     loaded = pageLoad();
     await js(`document.getElementById("rustgis_reload").click(), true`);
     await loaded;
     await until(failureState, "the WebAssembly load-failure message after Reload");
-    const firstReload = JSON.parse(await js(`JSON.stringify({ search: location.search, hash: location.hash })`));
+    const firstReload = JSON.parse(await js(`JSON.stringify({
+      search: location.search,
+      href: location.href,
+      hash: location.hash,
+      network: performance.getEntriesByType("navigation")[0]?.name ?? "",
+    })`));
     const firstQuery = new URLSearchParams(firstReload.search);
     if (firstQuery.getAll("rustgis-reload").length !== 1) failures.push(`Reload accumulated its marker: ${firstReload.search}`);
     if (firstQuery.get("embed") === null || firstQuery.get("blank") === null || firstQuery.get("keep") !== "one two") {
       failures.push(`Reload lost query options: ${firstReload.search}`);
     }
-    if (firstReload.hash !== "#about") failures.push(`Reload lost the fragment: ${firstReload.hash}`);
+    if (firstReload.hash !== "" || !firstReload.href.endsWith("#")) {
+      failures.push(`Reload lost a bare trailing fragment: ${firstReload.href}`);
+    }
+    if (new URLSearchParams(new URL(firstReload.network).search).getAll("rustgis-reload").length !== 1) {
+      failures.push(`Reload didn't request the fresh page by query: ${firstReload.network}`);
+    }
     await frames();
     failWasm = false;
     expectedWasmFailureUrl = null;
@@ -816,7 +849,9 @@ try {
     })()`, "the app after Reload");
     const reload = JSON.parse(await js(`JSON.stringify({
       search: location.search,
+      href: location.href,
       hash: location.hash,
+      network: performance.getEntriesByType("navigation")[0]?.name ?? "",
       hidden: document.getElementById("rustgis_load_failed")?.hidden ?? true,
     })`));
     const query = new URLSearchParams(reload.search);
@@ -826,8 +861,12 @@ try {
       failures.push(`Reload lost query options: ${reload.search}`);
     }
     if (!reload.search.includes("keep=one%20two")) failures.push(`Reload changed another query option: ${reload.search}`);
-    if (reload.hash !== "#about") failures.push(`Reload lost the fragment: ${reload.hash}`);
-    if (indexRequests.length < 3 || !indexRequests.slice(1).every((q) => new URLSearchParams(q).getAll("rustgis-reload").length === 1)) {
+    if (reload.hash !== "" || !reload.href.endsWith("#")) failures.push(`Reload lost a bare trailing fragment: ${reload.href}`);
+    if (new URLSearchParams(new URL(reload.network).search).getAll("rustgis-reload").length !== 1) {
+      failures.push(`Reload didn't request the fresh page by query: ${reload.network}`);
+    }
+    const fresh = indexRequests.slice(1).map((r) => new URL(r, failureOrigin));
+    if (indexRequests.length < 3 || !fresh.every((u) => u.searchParams.getAll("rustgis-reload").length === 1)) {
       failures.push(`Reload didn't request fresh pages past the cache: ${JSON.stringify(indexRequests)}`);
     }
   }

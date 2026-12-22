@@ -56,7 +56,7 @@
   </div></div>
   <div id="rustgis_load_failed" role="alert" hidden><div>
     <h1>RustGIS couldn't load</h1>
-    <p>The app's WebAssembly file could not be loaded. A new version may have been published since this page was cached, or the download was blocked. Reload to fetch a fresh copy of the page.</p>
+    <p>The app's code or WebAssembly could not be loaded or started. This can happen when a new version is published while this page is cached, or when a file is missing or blocked. Reload to fetch a fresh copy of the page.</p>
     <button type="button" id="rustgis_reload">Reload</button>
   </div></div>
   <div id="rustgis_update" role="status" hidden>
@@ -80,8 +80,9 @@
       if (!reload) return;
       reload.addEventListener("click", function () {
         var href = location.href;
-        var hash = location.hash;
-        var base = hash ? href.slice(0, href.length - hash.length) : href;
+        var hashAt = href.indexOf("#");
+        var base = hashAt < 0 ? href : href.slice(0, hashAt);
+        var hash = hashAt < 0 ? "" : href.slice(hashAt);
         var queryAt = base.indexOf("?");
         var path = queryAt < 0 ? base : base.slice(0, queryAt);
         var query = queryAt < 0 ? "" : base.slice(queryAt + 1);
