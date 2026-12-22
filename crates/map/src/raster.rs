@@ -1813,10 +1813,16 @@ impl RasterLayer {
         })
     }
 
+    /// Whether it is a scan laid over the view that is read from a file on this computer or held bytes:
+    /// what a fit kept on the layer (`keepSource`) is made again from.
+    pub fn is_keepable_scan(&self) -> bool {
+        self.placement.is_some() && (self.embedded.is_some() || self.path.as_deref().is_some_and(crate::paths::is_local))
+    }
+
     /// The scan as its file reads, laid as it was when added and not yet fitted ([`RasterLayer::georef`]
     /// left out): the pixels its control points are in. Waited for, so for a thread of its own; one read
-    /// of the whole file, with no Cancel look inside it (the caller looks before). A file on this computer
-    /// or held bytes: a web address is not read here.
+    /// of the whole file, with no Cancel look inside it (the caller looks before). For a file on this computer
+    /// or held bytes: the caller refuses a web address (see [`RasterLayer::is_keepable_scan`]).
     pub fn read_source(&self) -> Result<Raster, String> {
         // Its own file is read again under the open guard it kept, as `relinked` does.
         self.open_guard.with(|| self.read_source_here())

@@ -672,8 +672,7 @@ fn keep_source_check(s: &Session, p: &Value) -> Result<(), String> {
         return Err("keepSource fits the layer itself: give no name or path".into());
     }
     let scan = raster_name(s.map(), p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.as_ref());
-    if scan.is_none_or(|r| r.placement.is_none() || (r.embedded.is_none() && !r.path.as_deref().is_some_and(rustgis_map::paths::is_local)))
-    {
+    if !scan.is_some_and(RasterLayer::is_keepable_scan) {
         return Err(
             "keepSource is for a scan with no coordinates, read from a file on this computer or held in the project: this layer is not one"
                 .into(),
