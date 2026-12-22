@@ -223,11 +223,10 @@ pub(super) fn chart_rows(
     }
     ui.end_row();
     ui.label(tl!("Bar color"));
-    let mut c = crate::theme::c32(e.kind.chart_look().unwrap_or_default().bar_color);
-    let resp = crate::widgets::color_button(ui, &mut c);
-    if resp.changed() {
+    let (resp, picked) = crate::widgets::rgba_button(ui, e.kind.chart_look().unwrap_or_default().bar_color);
+    if let Some(c) = picked {
         crate::widgets::one_step_per_press(app, &resp);
-        update(app, json!({"barColor": crate::theme::rgba(c).hex()}));
+        update(app, json!({"barColor": c.hex()}));
     }
     ui.end_row();
     if bars_only {
@@ -242,11 +241,10 @@ pub(super) fn chart_rows(
             update(app, json!({"barOutline": if on { json!({}) } else { Value::Null }}));
         }
         if let Some(o) = shown {
-            let mut c = crate::theme::c32(o.color);
-            let resp = crate::widgets::color_button(ui, &mut c);
-            if resp.changed() {
+            let (resp, picked) = crate::widgets::rgba_button(ui, o.color);
+            if let Some(c) = picked {
                 crate::widgets::one_step_per_press(app, &resp);
-                update(app, json!({"barOutline": {"color": crate::theme::rgba(c).hex()}}));
+                update(app, json!({"barOutline": {"color": c.hex()}}));
             }
             let mut w = o.width;
             let drag = Dragged::lend(ui, drag_key("barOutline"), &mut w);
