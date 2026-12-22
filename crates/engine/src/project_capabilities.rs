@@ -8260,11 +8260,14 @@ mod tests {
         let fixture = Project::from_json(include_str!("../../../schema/fixtures/layout_chart_range.rgis")).unwrap();
         let saved = serde_json::to_value(&fixture).unwrap();
         assert_eq!(saved["requires"], json!(["layout-chart-range"]));
-        assert!(matches!(&fixture.layouts[0].elements[1].kind, ElementKind::Chart { form: ChartForm::Range, field2: Some(_), .. }));
+        let look = fixture.layouts[0].elements[1].kind.chart_look().unwrap();
+        assert_eq!((look.form, look.min), (ChartForm::Range, Some(-10.0)));
+        let names = fixture.layouts[0].elements[1].kind.chart_end_names();
+        assert_eq!(names, Some(["Residents", "visitors"].map(String::from)), "a blank name is its field's");
         // Drawn as bars, its second field kept still requires it; without its own keys, nothing.
         let mut kept = fixture;
-        if let ElementKind::Chart { form, end_colors, .. } = &mut kept.layouts[0].elements[1].kind {
-            (*form, *end_colors) = (ChartForm::Bars, None);
+        if let ElementKind::Chart { form, end_colors, end_names, min, .. } = &mut kept.layouts[0].elements[1].kind {
+            (*form, *end_colors, *end_names, *min) = (ChartForm::Bars, None, None, None);
         }
         assert_eq!(serde_json::to_value(&kept).unwrap()["requires"], json!(["layout-chart-range"]));
         if let ElementKind::Chart { field2, .. } = &mut kept.layouts[0].elements[1].kind {

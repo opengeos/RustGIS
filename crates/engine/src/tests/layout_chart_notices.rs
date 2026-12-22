@@ -719,6 +719,12 @@ fn a_range_takes_a_minimum_a_maximum_and_names_for_its_ends() {
         t.iter().any(|t| t == "the chart's minimum of 2 isn't below its largest value, 0.8: its scale starts at its rows' own"),
         "{t:?}"
     );
+    // Both ends past its values are taken together; one let go, by null too, leaves the other alone.
+    let alone = "the chart's minimum of 2 isn't below its largest value, 0.8: its scale starts at its rows' own";
+    let t = said(&mut s, "layout.update", json!({"element": id, "min": 2, "max": 3}));
+    assert!(!t.iter().any(|t| t == alone), "{t:?}");
+    let t = said(&mut s, "layout.update", json!({"element": id, "max": null}));
+    assert!(t.iter().any(|t| t == alone), "{t:?}");
     for (bad, why) in [
         (json!({"max": 1}), "a range's min is below its max: 2 isn't below 1"),
         (json!({"min": "low"}), "min is a number"),
@@ -818,6 +824,9 @@ fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
     // Drawn as bars, it reads its orientation: no notice says a range doesn't.
     let t = said(&mut s, "layout.update", json!({"element": id, "orientation": "vertical"}));
     assert!(!t.iter().any(|t| t.contains("doesn't read")), "{t:?}");
+    // Its maximum below 0 is a range's: its bars take their own, and none is said to run past it.
+    let t = said(&mut s, "layout.update", json!({"element": id, "max": -1}));
+    assert!(t.iter().any(|t| t == gone) && !t.iter().any(|t| t.contains("past its maximum")), "{t:?}");
     let e = exported(&mut s, "png");
     // Said on export too, joined with the other charts whose field2 is gone.
     assert!(e.iter().any(|t| t.starts_with("4 charts") && t.ends_with(gone)), "{e:?}");

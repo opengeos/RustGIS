@@ -1450,7 +1450,8 @@ fn update_element(s: &mut Session, p: &Value) -> CmdResult {
         || ((checked.is_some()
             || gives_chart_data(p)
             || b(p, "classes") == Some(true)
-            || ["max", "min", "form"].iter().any(|k| gives(p, k)))
+            || ["max", "min", "form"].iter().any(|k| gives(p, k))
+            || range_limit_let_go(s, li, id, p))
             && is_chart(s, li, id))
     {
         for said in chart_said {

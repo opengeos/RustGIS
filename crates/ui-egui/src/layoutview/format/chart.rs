@@ -355,8 +355,13 @@ fn facing_rows(
                     return Ok(None);
                 };
                 let data = m.layer_by_name(layer).and_then(|layer| e.kind.chart_data_of(layer, &env));
-                // A range reaches its second values too (#5314).
-                Ok(data.map(|data| rustgis_engine::render::layout::chart_span(&data).1.max(data.range_span().1)).filter(|v| *v > 0.0))
+                // A range reaches its second values too, and may end at or below 0 (#5314).
+                Ok(data
+                    .map(|data| match drawn {
+                        ChartForm::Range => data.range_span().1,
+                        _ => rustgis_engine::render::layout::chart_span(&data).1,
+                    })
+                    .filter(|v| v.is_finite() && (*v > 0.0 || drawn == ChartForm::Range)))
             };
             let to = if auto { Ok(json!("auto")) } else { reach().map(|reach| json!(reach.unwrap_or(100.0))) };
             match to {
@@ -367,9 +372,11 @@ fn facing_rows(
         if let Some(m) = fixed {
             let least = if drawn == ChartForm::Range { -1e15 } else { 1e-6 };
             let mut v = m;
+            // By its own size, so it is shown, and kept, in full; from 0, by hundredths.
+            let speed = if m == 0.0 { 0.01 } else { (m * 0.01).abs() };
             let drag = Dragged::lend(ui, drag_key("chart_max"), &mut v);
             let r = ui
-                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(least..=1e15).speed((m * 0.01).abs().max(1e-6)))
+                .add(egui::DragValue::new(&mut v).update_while_editing(false).range(least..=1e15).speed(speed))
                 .labelled_by(input_label.id);
             if drag.settled(ui, &r, &mut v) && v != m {
                 update(app, json!({"max": v}));

@@ -508,6 +508,13 @@ pub(in crate::cmd::layout) fn is_chart(s: &Session, li: usize, id: u32) -> bool 
     matches!(s.project.layouts.get(li).and_then(|l| l.element(id)).map(|e| &e.kind), Some(ElementKind::Chart { .. }))
 }
 
+/// Whether `p` gives a range (#5314) a `null` for an end of its scale: the other one, alone now, may
+/// be past its values.
+pub(in crate::cmd::layout) fn range_limit_let_go(s: &Session, li: usize, id: u32, p: &Value) -> bool {
+    let form = s.project.layouts.get(li).and_then(|l| l.element(id)).and_then(|e| e.kind.chart_form());
+    form == Some(ChartForm::Range) && ["min", "max"].iter().any(|k| p.get(*k).is_some())
+}
+
 /// A chart's options after `layout.update`, the field it now measures when it changes, and what it
 /// says.
 pub(in crate::cmd::layout) type ChartChange = (ChartOptions, Option<String>, Vec<String>);
@@ -986,7 +993,8 @@ pub(in crate::cmd::layout) fn chart_losses(
     {
         said.push((format!("the chart is drawn as bars, not as a {}: {why}", stored.code()), Some(LossCode::DroppedChartShape)));
     }
-    let look = kind.chart_look();
+    // As it is drawn: a range drawn as bars, its field2 gone, doesn't end at a maximum below 0 (#5314).
+    let look = kind.chart_drawn_look(data);
     let (min, max) = look.map_or((None, None), |l| (l.min, l.max));
     if range {
         said.extend(range_limit_notes(data, min, max));
