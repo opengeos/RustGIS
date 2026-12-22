@@ -198,18 +198,25 @@ fn encoding(c: &parquet::schema::types::ColumnDescPtr) -> Option<Enc> {
 pub(crate) struct Written {
     pub(crate) bytes: Vec<u8>,
     pub(crate) unfit: Vec<(String, usize)>,
-    /// The features whose rings wind against the orientation the file's `geo` metadata gives.
+    /// The rings that wind against the orientation the file's `geo` metadata gives.
     pub(crate) wound: usize,
 }
 
 impl Form {
-    /// How many of `ds`'s features wind their rings against the orientation the file's `geo`
-    /// metadata gives (none when it gives none).
-    pub(crate) fn wound(&self, ds: &Dataset) -> usize {
+    /// How many of `ds`'s rings wind against the orientation the file's `geo` metadata gives (none
+    /// when it gives none). Looks at Cancel every few thousand features.
+    pub(crate) fn wound(&self, ds: &Dataset) -> Result<usize> {
         if !self.counterclockwise {
-            return 0;
+            return Ok(0);
         }
-        (0..ds.features.len()).filter(|&r| ds.features.geometry(r).is_some_and(|g| !wound_counterclockwise(g))).count()
+        let mut wound = 0;
+        for r in 0..ds.features.len() {
+            if r % 4096 == 0 {
+                crate::progress::check()?;
+            }
+            wound += ds.features.geometry(r).map_or(0, opposed);
+        }
+        Ok(wound)
     }
 
     /// Writes `ds`, whose fields are the form's and whose geometry is in the file's coordinate
@@ -247,8 +254,8 @@ impl Form {
                 let b = g.extent();
                 extent = extent.union(&b);
                 boxes.push(Some(b).filter(|e| !e.is_empty()));
-                if self.counterclockwise && !wound_counterclockwise(g) {
-                    wound += 1;
+                if self.counterclockwise {
+                    wound += opposed(g);
                 }
             }
             let mut rg = w.next_row_group().map_err(err)?;
@@ -407,17 +414,15 @@ fn outward(x: f64, low: bool) -> f32 {
     }
 }
 
-/// Whether each polygon of `g` winds its exterior ring counterclockwise and its holes clockwise,
-/// as GeoParquet's `"orientation": "counterclockwise"` says; anything but a polygon does.
-fn wound_counterclockwise(g: &crate::Geometry) -> bool {
+/// How many of `g`'s rings wind against GeoParquet's `"orientation": "counterclockwise"`, an
+/// exterior ring counterclockwise and its holes clockwise; anything but a polygon has none.
+fn opposed(g: &crate::Geometry) -> usize {
     match g {
-        crate::Geometry::Polygon(polygons) => polygons.iter().all(|rings| {
-            rings.iter().enumerate().all(|(i, ring)| match turn(ring) {
-                Some(left) => left == (i == 0),
-                None => true,
-            })
-        }),
-        _ => true,
+        crate::Geometry::Polygon(polygons) => polygons
+            .iter()
+            .map(|rings| rings.iter().enumerate().filter(|(i, ring)| turn(ring).is_some_and(|left| left != (*i == 0))).count())
+            .sum(),
+        _ => 0,
     }
 }
 

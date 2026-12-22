@@ -85,7 +85,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     }
     // A file may already hold rings that wind against its own `geo` metadata; a rewrite mustn't
     // add any.
-    let wound_before = form.wound(&as_read);
+    let wound_before = form.wound(&as_read)?;
     drop(as_read);
     let same_fields =
         ds.fields.len() == form.fields.len() && ds.fields.iter().zip(&form.fields).all(|(a, b)| a.name == b.name && a.ty == b.ty);
@@ -104,7 +104,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
         return Err(refused(
             path,
             format!(
-                "its `geo` metadata says polygon rings wind counterclockwise, and {} of the layer's features don't, against {wound_before} in the file; export a copy instead",
+                "its `geo` metadata says polygon rings wind counterclockwise, and {} of the layer's rings don't, against {wound_before} in the file; export a copy instead",
                 written.wound
             ),
         ));
@@ -435,7 +435,7 @@ mod tests {
             |ring: [(f64, f64); 5]| crate::Geometry::Polygon(vec![vec![ring.iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()]]);
         ds.features.edit_rows(|rows| rows[1].geometry = Some(square([(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)])));
         let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
-        assert!(e.contains("wind counterclockwise") && e.contains("1 of the layer's features") && e.contains("against 0"), "{e}");
+        assert!(e.contains("wind counterclockwise") && e.contains("1 of the layer's rings") && e.contains("against 0"), "{e}");
         // A layer of one geometry type, as one of points and polygons reads back as two layers.
         ds.features.edit_rows(|rows| {
             for (k, row) in rows.iter_mut().enumerate() {
@@ -444,6 +444,14 @@ mod tests {
             }
         });
         geoparquet(&ds, &path, &sync).unwrap();
+        // Rings are counted, not features: a second clockwise polygon in a feature that has one
+        // is one more against the file.
+        let (mut ds, sync) = read(&path);
+        let clockwise =
+            |x: f64| vec![[(x, 0.), (x, 1.), (x + 1., 1.), (x + 1., 0.), (x, 0.)].iter().map(|&(x, y)| crate::Coord::new(x, y)).collect()];
+        ds.features.edit_rows(|rows| rows[0].geometry = Some(crate::Geometry::Polygon(vec![clockwise(0.0), clockwise(10.0)])));
+        let e = geoparquet(&ds, &path, &sync).err().unwrap().to_string();
+        assert!(e.contains("2 of the layer's rings") && e.contains("against 0"), "{e}");
     }
 
     /// A bounding-box covering in single precision, as GDAL writes one, is written so again,

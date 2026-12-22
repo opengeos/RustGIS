@@ -4204,13 +4204,25 @@ fn materialize_copy(
     if let Some(path) =
         ps(p, "path").filter(|path| super::publish::local_file(path) && src.info().format == "GeoParquet" && !columns_asked(p))
     {
-        let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), || materialize(src))?;
+        // The record must be older than the rows it describes, and `src` reads through the handle
+        // it opened before the file was hashed: the rows are read through the file opened again
+        // after (only its footer is read to open it). One that opens otherwise than `src` did was
+        // replaced meanwhile, and is copied as first opened, with no record.
+        let (read, files) =
+            rustgis_data::sync::FileSync::around(Path::new(path), || match rustgis_data::source::open_path(Path::new(path), None) {
+                Ok(again) if again.info() == src.info() && again.coord_crs() == src.coord_crs() => (materialize(again.as_ref()), true),
+                _ => (materialize(src), false),
+            })?;
+        let (read, same) = read;
         let (ds, mut report) = read?;
         if !report.split.is_empty() {
             // As `read_synced` says of a file it splits.
             report.messages.push(format!("{path}: layers split by geometry type cannot publish edits back to the source file"));
         } else {
             match files {
+                Some(_) if !same => report.messages.push(format!(
+                    "{path}: it changed while it was read, so RustGIS can't tell later whether the file changed since; add it again to compare it"
+                )),
                 Some(files) => report.synced = Some(rustgis_data::sync::Synced::record(files, &ds)?),
                 None => report.messages.push(format!(
                     "{path}: it couldn't be read to record it, so RustGIS can't tell later whether the file changed since; add it again to compare it"
