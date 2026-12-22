@@ -785,6 +785,12 @@ loss_codes! {
         "An ArcGIS package held a geoprocessing toolbox (.atbx, .tbx, .pyt), an ArcGIS style (.stylx, .style), or a style beside a dataset or a text file (.qml, .sld), none of which is used when the package is added, so it was left out.",
         "Use the toolbox or the ArcGIS style in ArcGIS; the package's data is added without them. A QGIS style (.qml) beside a file, with exactly its name, is applied when that file is added by itself, from the folder the package was unpacked to; apply one beside a geodatabase to its layers with Import QGIS Style. RustGIS does not read a .sld style."
     ),
+    DroppedBivariateKey => (
+        "dropped.bivariate-key",
+        Dropped,
+        "A layout's bivariate key was drawn as an empty placeholder, as its layer is no longer drawn in a way the key can show.",
+        "Draw the layer by Unique Values again, each class value naming its two classes and its colours set by the classes, or pick another layer for the key."
+    ),
     DroppedElement => (
         "dropped.element",
         Dropped,

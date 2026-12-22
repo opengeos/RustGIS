@@ -1079,7 +1079,8 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   `0-10_High`; 2 to 6 classes each. Where more than one mark could join them, the key takes the one
   that leaves the fewest cells empty. An expression that classes two fields is
   `case when income < 20 then '1' when income < 50 then '2' else '3' end || '-' || case when forest < 0.3 then '1' when forest < 0.6 then '2' else '3' end`.
-  A layer that doesn't fit, or one drawn with stacked strokes or fills, is refused, saying why.
+  A layer that doesn't fit, one drawn with stacked strokes or fills, or one whose colours an
+  expression sets (`layer.symbolBy`), is refused, saying why.
   `"layer"` names it (without one, the top visible layer that fits is taken, other than one whose
   values split only at a space or a decimal point), and `"xTitle"` and `"yTitle"` the variables (a
   long title is broken to up to three lines along its axis). Classes that are numbers go by value,

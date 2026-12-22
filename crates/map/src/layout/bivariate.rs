@@ -158,6 +158,9 @@ fn grid_split_at(l: &Layer, x_classes: &[String], y_classes: &[String], more: &[
     if stacked(l) {
         return refused("is drawn with stacked strokes or fills, whose colours a key doesn't follow");
     }
+    if coloured_by_expression(l, classes) {
+        return refused("has its colours set by an expression (layer.symbolBy), which a key doesn't follow");
+    }
     let most = BIVARIATE_CLASSES.end() * BIVARIATE_CLASSES.end();
     // Counted before anything is sorted or split: a layer of many classes is refused at once.
     let mut distinct = BTreeSet::new();
@@ -236,6 +239,14 @@ fn grid_split_at(l: &Layer, x_classes: &[String], y_classes: &[String], more: &[
     })
 }
 
+/// Whether an expression sets the colour a key would show for some class of `l`: a line's stroke, a
+/// polygon's or point's fill, or the stroke of a class drawn without a fill ([`plain_colour`]).
+fn coloured_by_expression(l: &Layer, classes: &[(String, crate::Symbol)]) -> bool {
+    let (fill, stroke) = (l.symbol_by.draws_fill(&l.dataset), l.symbol_by.draws_stroke(&l.dataset));
+    let line = l.geometry_type() == rustgis_data::GeometryType::Polyline;
+    (fill && !line) || (stroke && (line || classes.iter().any(|(_, symbol)| symbol.fill.a() == 0)))
+}
+
 /// A class value's two parts around `separator`; `None` when it doesn't split in exactly two, or
 /// splits beside the mark that joins them: "1_-2" is "1" and "-2", not "1_" and "2".
 fn parts(value: &str, separator: char) -> Option<(&str, &str)> {
@@ -301,7 +312,7 @@ pub fn bivariate_said(l: Option<&Layer>, key: &BivariateKey, name: &str) -> Vec<
     let grid = match bivariate_grid(l, &key.x_classes, &key.y_classes) {
         Ok(grid) if grid.all_off() => return vec![empty(format!("every class of '{}' is switched off", l.name)).into()],
         Ok(grid) => grid,
-        Err(why) => return vec![empty(why).into()],
+        Err(why) => return vec![Note::loss(LossCode::DroppedBivariateKey, empty(why))],
     };
     let mut said: Vec<Note> = Vec::new();
     let cells = |n: usize| if n == 1 { "an empty outlined cell" } else { "empty outlined cells" };
@@ -524,6 +535,26 @@ mod tests {
         l.renderer = Renderer::Single(Symbol::default_for(GeometryType::Polygon, 0));
         l.fill_layers.clear();
         assert_eq!(bivariate_grid(&l, &[], &[]).unwrap_err(), format!("'Two' is drawn by a single symbol: {BIVARIATE_SHOWS}"));
+    }
+
+    /// Colours an expression sets aren't the classes': refused where they would be the key's.
+    #[test]
+    fn colours_set_by_an_expression_are_refused() {
+        let mut l = layer(&["1-1", "2-1", "2-2"]);
+        let fits = |l: &Layer| bivariate_grid(l, &[], &[]).map(|_| ());
+        let red = Some("'#ff0000'".to_string());
+        // The outline alone, which the key doesn't show, and an expression that draws nothing.
+        l.symbol_by.stroke = red.clone();
+        l.symbol_by.fill = Some("gone_field".into());
+        assert_eq!(fits(&l), Ok(()));
+        l.symbol_by.fill = red;
+        let why = format!("'Two' has its colours set by an expression (layer.symbolBy), which a key doesn't follow: {BIVARIATE_SHOWS}");
+        assert_eq!(fits(&l), Err(why.clone()));
+        // Without a fill, a class shows its outline's colour.
+        l.symbol_by.fill = None;
+        let Renderer::Unique { classes, .. } = &mut l.renderer else { panic!() };
+        classes[0].1.fill = Rgba([0, 0, 0, 0]);
+        assert_eq!(fits(&l), Err(why));
     }
 
     #[test]

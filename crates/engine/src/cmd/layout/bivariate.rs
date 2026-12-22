@@ -171,3 +171,31 @@ pub(in crate::cmd::layout) fn say_bivariate(s: &mut Session, li: usize, id: u32,
         s.notify(order, false);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan of `layout.update` binds the layer the key will read: the default one for `""`.
+    #[test]
+    fn a_plan_binds_the_layer_an_update_reads() {
+        let mut s = Session::new(crate::sample::world_project());
+        for layer in ["Countries", "Cities"] {
+            let two = "case when length(name) < 7 then '1' else '2' end || '-' || case when name < 'K' then '1' else '2' end";
+            s.run("layer.symbology", &json!({"layer": layer, "type": "unique", "expression": two})).unwrap();
+        }
+        s.run("layout.new", &json!({"name": "L", "template": "map"})).unwrap();
+        let default = bivariate_layer(s.map()).unwrap();
+        let (default, first) = (default.name.clone(), default.id);
+        let other = if default == "Cities" { "Countries" } else { "Cities" };
+        let id = s.run("layout.addElement", &json!({"kind": "bivariate", "layer": other})).unwrap()["element"].clone();
+        for (given, bound) in [("", first), (other, s.map().layer_by_name(other).unwrap().id)] {
+            let p = json!({"element": id, "layer": given, "xClasses": ["2", "1"]});
+            let inputs = update_inputs(&crate::cmd::InputSource::input_context(&s), &p).unwrap();
+            assert_eq!(inputs.layers, [(s.map().instance_id(), bound)], "{given:?}");
+        }
+        s.run("layout.update", &json!({"element": id, "layer": ""})).unwrap();
+        let ElementKind::Bivariate(key) = &s.project.layouts[0].element(id.as_u64().unwrap() as u32).unwrap().kind else { panic!("a key") };
+        assert_eq!(key.layer, default);
+    }
+}

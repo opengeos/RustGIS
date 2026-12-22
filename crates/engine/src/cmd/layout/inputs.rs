@@ -355,9 +355,9 @@ fn update_reads(input: &crate::cmd::InputContext<'_>, p: &Value) -> Result<crate
             }
         }
         // A bivariate key's new layer, or its own, whose classes a new order names (#5197).
-        Some(ElementKind::Bivariate(key)) if gives_layer(p) || gives(p, "xClasses") || gives(p, "yClasses") => {
+        Some(ElementKind::Bivariate(key)) if gives(p, "layer") || gives(p, "xClasses") || gives(p, "yClasses") => {
             let map = frame_map(input, l, key.frame)?;
-            let name = if gives_layer(p) { added_bivariate_layer(map, p)? } else { key.layer.clone() };
+            let name = if gives(p, "layer") { added_bivariate_layer(map, p)? } else { key.layer.clone() };
             inputs.extend(crate::cmd::Inputs::named(map, [name.as_str()])?);
         }
         // A profile's new raster (#2863 part 2).

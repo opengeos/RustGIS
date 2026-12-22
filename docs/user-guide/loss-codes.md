@@ -649,6 +649,16 @@ this loss; the skipped note says that the symbols were left out.
 
 **What to do:** Embed the picture in the QGIS style or project, or put a readable picture file within the limits beside the style or project and import that style or project from its file.
 
+### `dropped.bivariate-key` { #dropped.bivariate-key }
+
+A layout's bivariate key was drawn as an empty placeholder, as its layer is no longer drawn in a way the key can show.
+
+**Where you see it:** exporting a layout, or changing the element, after its layer was given another
+symbology, stacked strokes or fills, colours set by an expression, or classes the key's order doesn't
+name. A layer that is gone is [`dropped.reference`](#dropped.reference).
+
+**What to do:** Draw the layer by Unique Values again, each class value naming its two classes and its colours set by the classes, or pick another layer for the key.
+
 ### `dropped.element` { #dropped.element }
 
 An element of an XML file that this reader doesn't keep was left out, such as the extensions, links and satellite counts of GPX points.
