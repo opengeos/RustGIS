@@ -369,7 +369,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         l.postgis_server_id = postgis::server_identity(&conn);
         let schema_notes = schema_change_notes(l, &old_fields, partial);
         s.notify(format!("{name}: edits discarded; {n} rows loaded again from {}", edit.origin.table), false);
-        emit_source_notes(s, &name, &src, editable.zm_dropped);
+        emit_source_notes(s, &name, &src, editable.zm_dropped, editable.other_srid);
         emit_load_limit_notice(s, &name, n as u64, editable.matched, limit);
         emit_editable_read_notes(s, &name, editable.skipped, unread, parts);
         for note in schema_notes {
@@ -591,7 +591,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             let id = super::layer::add_dataset(s, ds);
             // The name it has on the map, which numbers one already taken.
             let layer_name = s.map().layer(id).map_or(layer_name, |l| l.name.clone());
-            emit_source_notes(s, &layer_name, &src, editable.zm_dropped);
+            emit_source_notes(s, &layer_name, &src, editable.zm_dropped, editable.other_srid);
             emit_load_limit_notice(s, &layer_name, n, editable.matched, limit);
             let unread = rustgis_data::source::unread_dates_note(&info.fields, &editable.unread_dates);
             let parts = rustgis_data::source::part_kept_note(editable.part_kept);
@@ -647,13 +647,22 @@ fn emit_load_limit_notice(s: &mut Session, layer_name: &str, loaded: u64, matche
     }
 }
 
-/// Emits what opening the table noted, such as a coordinate system assumed, and the Z and M values
-/// the rows read lost.
+/// Emits what opening the table noted, such as a coordinate system assumed, the rows left out for
+/// being in another one, and the Z and M values the rows read lost.
 #[cfg(not(target_arch = "wasm32"))]
-fn emit_source_notes(s: &mut Session, name: &str, src: &rustgis_data::source::postgis::PostgisSource, zm_dropped: u64) {
+fn emit_source_notes(
+    s: &mut Session,
+    name: &str,
+    src: &rustgis_data::source::postgis::PostgisSource,
+    zm_dropped: u64,
+    other_srid: Option<u64>,
+) {
     use rustgis_data::loss::{LossCode, Note};
     for note in src.notes_beside_rows() {
         s.say(note.clone().prefixed(name));
+    }
+    if let Some(note) = src.other_srid_note(other_srid) {
+        s.say(note.prefixed(name));
     }
     if zm_dropped > 0 {
         s.say(Note::loss(LossCode::DroppedZm, rustgis_data::zm_note(Some(zm_dropped))).prefixed(name));
