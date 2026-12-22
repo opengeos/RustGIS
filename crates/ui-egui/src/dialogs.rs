@@ -1117,8 +1117,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             "saveProject" => close = save_project(app, ui),
             // `a` is the map or layout being renamed; an empty or unchanged name just closes.
             "renameMap" | "renameLayout" => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let (old, new) = (app.dialogs.a.clone(), app.dialogs.text.trim().to_string());
                     if new.is_empty() || new == old {
@@ -1133,24 +1132,21 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "renameServiceGroup" => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let group = app.dialogs.layer.parse::<u32>().map_err(|e| e.to_string())?;
                     app.run("service.group", json!({"group":group,"name":app.dialogs.text})).map(|_| ())
                 });
             }
             "renameGroup" => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| {
                     let group = app.dialogs.layer.parse::<u32>().map_err(|e| e.to_string())?;
                     app.run("group.set", json!({"group": group, "name": app.dialogs.text})).map(|_| ())
                 });
             }
             _ => {
-                let input_label = ui.label(tl!("Name"));
-                ui.add(egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY)).labelled_by(input_label.id);
+                name_box(app, ui, tl!("Name"));
                 close = buttons(app, ui, "Rename", |app| app.run("layer.rename", json!({"name": app.dialogs.text})).map(|_| ()));
             }
         }
@@ -1206,19 +1202,37 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
+/// The dialog's one-line box for a name, `label` above it. As the dialog opens the box takes the
+/// focus with its text selected, so typing replaces the name (#5374).
+fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
+    // Command Search opened in the same frame is over the dialog and keeps the focus.
+    let ask = app.ui.command_search.is_none();
+    let dialogs = &mut app.dialogs;
+    let label = ui.label(label);
+    let mut edit = egui::TextEdit::singleline(&mut dialogs.text).desired_width(f32::INFINITY).show(ui);
+    if dialogs.mode == "new" {
+        // Spent once the box is seen with the focus, not when it asks: on the frame of the click
+        // that opened the dialog, a pane drawn later can read the box's response, and egui then
+        // takes the focus off it.
+        if edit.response.has_focus() {
+            dialogs.mode = "";
+        } else if ask {
+            edit.response.request_focus();
+            let end = dialogs.text.chars().count();
+            edit.state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+            edit.state.store(ui.ctx(), edit.response.id);
+            ui.ctx().request_repaint();
+        }
+    }
+    edit.response.response.labelled_by(label.id);
+}
+
 /// Save Project As in the browser, which has no save dialog: the file name to download the
 /// project as. The browser decides where downloads go.
 fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
-    ui.label(tl!("File name"));
-    let mut edit = egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY).show(ui);
-    // Opened: the name is selected, so typing replaces it.
-    if app.dialogs.mode == "new" {
-        app.dialogs.mode = "";
-        edit.response.request_focus();
-        let end = app.dialogs.text.chars().count();
-        edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-        edit.state.store(ui.ctx(), edit.response.id);
-    }
+    name_box(app, ui, tl!("File name"));
     let place = tl!("The project downloads as this file, to the folder your browser saves downloads in.");
     ui.label(egui::RichText::new(place).small().weak());
     buttons(app, ui, "Save", |app| {
@@ -1227,8 +1241,7 @@ fn save_project(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
     })
 }
 
-/// The dialogs that rename something, for tests.
-#[cfg(test)]
+/// The dialogs that rename something: Escape cancels them (`chrome::shortcuts`).
 pub(crate) const RENAMES: [&str; 5] = ["renameLayer", "renameMap", "renameLayout", "renameGroup", "renameServiceGroup"];
 
 /// Opens the Rename dialog `which` as the app does, making what it renames where the sample has
@@ -4703,7 +4716,7 @@ mod tests {
         // Nothing renders this pass: its textures are dropped.
         .textures_delta
         .clear();
-        assert_eq!(ctx.memory(|m| m.focused()), None, "the box took the Enter");
+        assert_ne!(ctx.memory(|m| m.focused()), Some(other_id), "the box took the Enter");
         assert_eq!(app.dialogs.open, Some("renameLayer"), "the dialog didn't run");
         assert_eq!(app.session.map().layer(id).unwrap().name, old);
     }

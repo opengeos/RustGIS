@@ -816,6 +816,11 @@ fn set_group(s: &mut Session, p: &Value) -> CmdResult {
         s.map_mut().service_groups.retain(|g| g.id != group.id);
         return Ok(Value::Null);
     }
+    // Read first: a name refused changes nothing.
+    let name = ps(p, "name").map(|name| crate::cmd::within("name", "a service group's name", name.trim(), 200)).transpose()?;
+    if name.as_ref().is_some_and(String::is_empty) {
+        return Err("name is required".into());
+    }
     if let Some(visible) = p.get("visible").and_then(Value::as_bool) {
         for layer in &mut s.map_mut().layers {
             if group.children.iter().any(|c| c.layer == layer.id) {
@@ -824,11 +829,7 @@ fn set_group(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     let g = s.map_mut().service_groups.iter_mut().find(|g| g.id == group.id).ok_or("no such service group")?;
-    if let Some(name) = ps(p, "name") {
-        let name: String = name.trim().chars().take(200).collect();
-        if name.is_empty() {
-            return Err("name is required".into());
-        }
+    if let Some(name) = name {
         g.name = name;
     }
     if let Some(expanded) = p.get("expanded").and_then(Value::as_bool) {

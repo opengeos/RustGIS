@@ -1203,19 +1203,40 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         crate::inuse::drop_repeats(app, Key::Escape);
         return;
     }
+    // Nothing on the map that Escape ends before a dialog over it: a sketch, a shape, first person.
+    let map_idle = |app: &RustGisApp| {
+        app.map.sketch_len() == 0
+            && !app.session.map().view.first_person
+            && !crate::boxedit::drawing(app)
+            && !crate::circleedit::drawing(app)
+    };
     // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
     let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
         && match ctx.memory(|m| m.focused()) {
             Some(id) => ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", "createPointXY"))),
-            None => {
-                app.map.sketch_len() == 0
-                    && !app.session.map().view.first_person
-                    && !crate::boxedit::drawing(app)
-                    && !crate::circleedit::drawing(app)
-            }
+            None => map_idle(app),
         };
     if !popup_open && point_dialog_owns_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         app.dialogs.open = None;
+        return;
+    }
+    // Escape cancels a Rename dialog from its own box or button, or with nothing focused. It isn't
+    // modal: a table cell or another pane's box keeps the Escape that leaves it, a drag on the map the
+    // one that cancels it, and a composition the one that ends it. Only a new press counts, not the
+    // repeats of one that did any of those.
+    if let Some(which) = app.dialogs.open.filter(|which| crate::dialogs::RENAMES.contains(which))
+        && !popup_open
+        && !crate::inuse::down(app)
+        && match crate::widgets::escaped_this_pass(ctx) {
+            Some(id) => ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", which))),
+            None => !typing && !text_field && map_idle(app),
+        }
+        && ctx.input_mut(|i| {
+            !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) && pressed(i) && i.consume_key(Modifiers::NONE, Key::Escape)
+        })
+    {
+        app.dialogs.open = None;
+        crate::inuse::drop_repeats(app, Key::Escape);
         return;
     }
     if app.ui.history_jump.is_some()
