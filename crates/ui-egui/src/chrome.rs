@@ -509,7 +509,7 @@ pub fn status_bar(app: &mut RustGisApp, ui: &mut Ui) {
                         app.ui.messages_tab = Some(crate::diagnosticlog::Tab::History);
                         app.ui.open_right(crate::RightPane::DiagnosticLog);
                     }
-                    let count = app.ui.resolved_attention.observe(&app.session);
+                    let count = crate::diagnosticlog::observe(app);
                     if count > 0
                         && ui.add(
                             egui::Button::new(egui::RichText::new(crate::diagnosticlog::badge_label(count)).strong())
@@ -619,21 +619,18 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let presets = ui
         .add(egui::Button::new("▾").small().frame(false))
         .on_hover_text(tl!("Scale list (set the scales in Settings › Zoom › Scale List)"));
-    egui::Popup::menu(&presets).show(|ui| {
+    crate::widgets::show_menu(&presets, egui::PopupCloseBehavior::CloseOnClick, |ui| {
         // The list set in Settings, or the default; the one closest to the map's scale, when it
         // is that scale but for rounding, is marked.
         let scales = crate::scalelistui::scales(app).to_vec();
         let off = |s: f64| (scale / s - 1.0).abs();
         let current = scales.iter().copied().filter(|s| off(*s) < 1e-6).min_by(|a, b| off(*a).total_cmp(&off(*b)));
-        // A list of up to 40 scales is taller than a short window: it scrolls.
-        egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
-            for s in scales {
-                if crate::widgets::choice_row(ui, current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
-                    let _ = app.run("map.setScale", json!({"scale": s}));
-                    ui.close();
-                }
+        for s in scales {
+            if crate::widgets::choice_row(ui, current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
+                let _ = app.run("map.setScale", json!({"scale": s}));
+                ui.close();
             }
-        });
+        }
     });
     // The map's zoom level, bearing and pitch; clicking them on a turned or tilted map
     // faces north and looks straight down again.
@@ -2760,10 +2757,14 @@ fn toast_new_notices(app: &mut RustGisApp, now: f64) {
             let code = brief.as_ref().and_then(|_| rustgis_engine::data::error::ErrorCode::from_message(&n.text));
             // A command's own failure says what failed, by command and layer, over its cause.
             let failed = n.failed().cloned();
-            let heading = failed
-                .as_ref()
-                .zip(n.command())
-                .map(|(failed, command)| crate::i18n::display(&crate::diagnosticlog::failure_heading(&app.session, command, failed)));
+            // The heading leaves the file to the line under it only when that line, as shown, names it.
+            let shown = match &brief {
+                Some((_, cause)) if !phone || code.is_some() => cause.clone(),
+                _ => notice_logical(n),
+            };
+            let heading = failed.as_ref().zip(n.command()).map(|(failed, command)| {
+                crate::i18n::display(&crate::diagnosticlog::failure_heading(&app.session, command, failed, &shown))
+            });
             let (title, text, details) = match brief {
                 // The phone has no Messages pane to lead to: its toast keeps the original itself.
                 Some((title, cause)) if !phone || code.is_some() => (
@@ -3350,21 +3351,42 @@ mod tests {
     }
 
     /// A tool's failure is named by its tool, in the toast's heading and in the status bar's line;
-    /// a few common commands say a verb of their own, and Add Data names the file it was given.
+    /// a few common commands say a verb of their own, and Add Data names the file it was given,
+    /// unless the cause under the heading already does.
     #[test]
     fn a_failure_heading_names_the_tool_or_says_its_own_verb() {
         let mut app = RustGisApp::with_sample();
         let dir = tempfile::tempdir().unwrap();
         let missing = dir.path().join("parcels.geojson");
+        let unreadable = dir.path().join("roads.geojson");
+        std::fs::write(&unreadable, "not geojson").unwrap();
         app.run("gp.run", json!({"tool": "buffer", "params": {"input": "Cities", "distance": "x"}})).unwrap_err();
         app.run("layer.addData", json!({"path": missing})).unwrap_err();
+        app.run("layer.addData", json!({"path": unreadable})).unwrap_err();
         app.run("project.open", json!({"path": dir.path().join("site.rgis")})).unwrap_err();
         toast_new_notices(&mut app, 0.0);
-        let titles: Vec<_> = app.map.toasts.iter().filter(|toast| toast.error).map(|toast| toast.title.as_deref()).collect();
+        let errors: Vec<_> = app.map.toasts.iter().filter(|toast| toast.error).collect();
+        let titles: Vec<_> = errors.iter().map(|toast| toast.title.as_deref()).collect();
+        // Each cause here names its file ("Couldn't find parcels.geojson."), so the heading doesn't.
         assert_eq!(
             titles,
-            [Some("Couldn't run Buffer on Cities."), Some("Couldn't add parcels.geojson."), Some("Couldn't open site.rgis.")]
+            [
+                Some("Couldn't run Buffer on Cities."),
+                Some("Couldn't add data."),
+                Some("Couldn't add data."),
+                Some("Couldn't open the project.")
+            ]
         );
+        // A cause that doesn't name the file leaves it to the heading.
+        let roads = errors.get(2).and_then(|toast| toast.failed.as_ref()).unwrap();
+        assert_eq!(roads.file.as_deref(), Some("roads.geojson"));
+        let heading = crate::diagnosticlog::failure_heading(&app.session, "layer.addData", roads, "expected ident at line 1");
+        assert_eq!(heading, "Couldn't add roads.geojson.");
+        // Another file whose name holds this one's doesn't name it.
+        let heading = crate::diagnosticlog::failure_heading(&app.session, "layer.addData", roads, "Couldn't find old_roads.geojson.");
+        assert_eq!(heading, "Couldn't add roads.geojson.");
+        let heading = crate::diagnosticlog::failure_heading(&app.session, "layer.addData", roads, "Couldn't find roads.geojson.bak");
+        assert_eq!(heading, "Couldn't add roads.geojson.");
         let tool = app.session.notices.iter().find(|notice| notice.command() == Some("gp.run")).unwrap();
         assert_eq!(notice_brief(&app, tool).and_then(|(title, _)| title).as_deref(), Some("Buffer"));
     }
@@ -4177,10 +4199,26 @@ mod tests {
         h.run();
         h.get_by_label("Exclude…").click();
         h.run();
+        // Another Exclude… takes the form's place: a reason typed in it is said not kept, once, and
+        // nothing is said without one.
+        let why = "Why do these need no attention? The reason is saved with the project.";
+        let layer = h.state().session.map().layer_by_name("Parcels").unwrap().instance_id();
+        let another = || crate::diagnosticlog::Excluding::new(layer, crate::diagnosticlog::ExcludeTarget::Row);
+        let lost = |h: &egui_kittest::Harness<RustGisApp>, mark| {
+            h.state().session.notices_since(mark).iter().filter(|n| n.text.starts_with("The reason typed wasn't kept")).count()
+        };
+        let mark = h.state().session.notice_mark();
+        h.state_mut().ui.resolved_attention.replace_form(Some(another()));
+        h.run();
+        assert_eq!(lost(&h, mark), 0);
+        h.get_by_role_and_label(Role::TextInput, why).type_text("Lost");
+        h.run();
+        h.state_mut().ui.resolved_attention.replace_form(Some(another()));
+        h.run();
+        assert_eq!(lost(&h, mark), 1);
         // Nothing to exclude with until a reason is given.
         assert!(h.get_by_label("Exclude these 3").accesskit_node().is_disabled());
-        h.get_by_role_and_label(Role::TextInput, "Why do these need no attention? The reason is saved with the project.")
-            .type_text("Checked on site");
+        h.get_by_role_and_label(Role::TextInput, why).type_text("Checked on site");
         h.run();
         h.get_by_label("Exclude these 3").click();
         h.run();
@@ -4195,6 +4233,13 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Invalid geometry in Parcels.").is_some());
         assert!(h.query_by_label("1 needs attention").is_some());
+        // A layer holding only an entry this version can't use has nothing to list, so no heading.
+        let newer = json!([{"kind": "geometry-invalid", "scope": "region", "reason": "fine"}]);
+        let layer = h.state_mut().session.map_mut().layers.iter_mut().find(|layer| layer.name == "Parcels").unwrap();
+        layer.exclusions = serde_json::from_value(newer).unwrap();
+        assert_eq!(layer.exclusions.unused().len(), 1);
+        h.run();
+        assert!(h.query_by_label("Show excluded").is_none());
     }
 
     /// Command Search runs Export Table through its dialog, once there is a table to export.
@@ -4263,6 +4308,70 @@ mod tests {
         ] {
             assert_eq!(parse_scale(text), None, "{text}");
         }
+    }
+
+    /// From the bottom status bar, the long scale list opens upward into the available window
+    /// height, keeps its solid scroll bar beside the labels, and a click below the handle scrolls
+    /// the list without closing it (#5353, #5357).
+    #[test]
+    fn the_status_scale_list_scroll_bar_scrolls_and_keeps_open() {
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.ui.scale_list = Some((1..=40).map(|n| f64::from(n * 1_000)).collect());
+        let mut h = egui_kittest::Harness::builder()
+            .with_size(vec2(700.0, 400.0))
+            .with_context_setup(|ctx| crate::theme::install_fonts(ctx, &[], None))
+            .build_ui_state(
+                |ui, app: &mut RustGisApp| {
+                    egui::Panel::bottom("test_status").exact_size(26.0).show(ui, |ui| {
+                        let tokens = Tokens::get(ui.ctx());
+                        ui.horizontal(|ui| readouts(app, ui, &tokens));
+                    });
+                },
+                app,
+            );
+        h.run_steps(2);
+        let opener = h.get_by_role_and_label(egui::accesskit::Role::Button, "▾").rect();
+        h.event(egui::Event::PointerMoved(opener.center()));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: opener.center(),
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        // Laid out once to measure the complete menu, then scrolled by `show_menu`.
+        h.run_steps(4);
+
+        let first = h.get_by_label("1:1,000").rect();
+        let last = h.get_by_label("1:40,000").rect();
+        assert!(last.bottom() > h.ctx.content_rect().bottom(), "the long scale list needs its scroll bar");
+        let visible_height = opener.top() - first.top();
+        assert!(visible_height > 250.0, "the upward-opening menu uses the room above the bottom status bar: {visible_height}");
+
+        // The solid bar has its own gutter: this point is beside the label row, inside the popup,
+        // and low enough to be below the handle while the list is at the top.
+        let bar = pos2(first.right() + 7.0, opener.top() - 12.0);
+        assert!(bar.x > first.right() && h.ctx.content_rect().contains(bar), "the scroll bar is beside the scale label: {bar:?}");
+        h.event(egui::Event::PointerMoved(bar));
+        h.run();
+        for pressed in [true, false] {
+            h.event(egui::Event::PointerButton {
+                pos: bar,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.run();
+        }
+        h.run_steps(2);
+        let moved = h.get_by_label("1:1,000").rect();
+        assert!(moved.top() < first.top(), "clicking below the scroll handle scrolls the scale list: {first:?} -> {moved:?}");
+        assert!(h.query_by_label("1:40,000").is_some(), "clicking the scroll bar keeps the scale list open");
     }
 
     #[test]
