@@ -82,6 +82,14 @@ impl Failed {
             if path.ends_with('/') || (cfg!(windows) && path.ends_with('\\')) {
                 return None;
             }
+            // A schemeless value holding a credential (such as a libpq connection string whose
+            // password contains `/`) isn't a local file path: reject it before taking its basename,
+            // which would strip the key and defeat later redaction.
+            if crate::diagnostics::redact_parameter(path) != path
+                || path.rsplit_once('/').is_some_and(|(parent, _)| crate::diagnostics::path_secrets_redacted(parent) != parent)
+            {
+                return None;
+            }
             std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str)?.trim().to_string()
         };
         let name = name.trim();
@@ -201,6 +209,12 @@ mod tests {
         assert_eq!(Failed::file_of("https://user:pw@example.com/"), None);
         assert_eq!(Failed::file_of("https://user:pw@example.com?key=a/b"), None);
         assert_eq!(Failed::file_of("https://user:pa/ss@example.com"), None);
+        assert_eq!(Failed::file_of("postgresql://user:pw@db.invalid/gis").as_deref(), Some("gis"));
+        assert_eq!(Failed::file_of("postgresql://user:pa/ss@db.invalid/gis"), None);
+        assert_eq!(Failed::file_of("host=db user=u password=pa/ss"), None);
+        assert_eq!(Failed::file_of("postgres:host=db.invalid dbname=gis password=pa/ss"), None);
+        assert_eq!(Failed::file_of("user:pa/ss@db.invalid/gis"), None);
+        assert_eq!(Failed::file_of("/data/password=pa/ss"), None);
         assert_eq!(Failed::file_of("/data/"), None);
     }
 }

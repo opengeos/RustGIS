@@ -45,7 +45,12 @@ struct Standing {
 /// as bytes or text, read as its importer reads it.
 pub fn given_file(params: &Value) -> Option<String> {
     let text = |key: &str| params.get(key).and_then(Value::as_str);
-    let named = || text("fileName").and_then(crate::cmd::raster::bytes_file_name).map(str::to_string);
+    let named = || {
+        text("fileName")
+            .filter(|raw| rustgis_data::diagnostics::redact_parameter(raw) == *raw)
+            .and_then(crate::cmd::raster::bytes_file_name)
+            .map(str::to_string)
+    };
     text("path").and_then(Failed::file_of).or_else(named)
 }
 
@@ -417,6 +422,17 @@ mod tests {
         // `Session::run` says the same error with nothing known beside it.
         s.run("layer.rename", &json!({"layer": "Cities", "name": ""})).unwrap_err();
         assert_eq!(s.notices.last().map(|n| (n.error, n.failed().is_none())), Some((true, true)));
+    }
+
+    #[test]
+    fn given_file_rejects_credential_paths_and_keeps_filename_fallback() {
+        assert_eq!(super::given_file(&json!({"path": "host=db user=u password=pa/ss"})), None);
+        assert_eq!(
+            super::given_file(&json!({"path": "host=db user=u password=pa/ss", "fileName": "roads.geojson"})).as_deref(),
+            Some("roads.geojson")
+        );
+        assert_eq!(super::given_file(&json!({"fileName": "host=db user=u password=pa/ss"})), None);
+        assert_eq!(super::given_file(&json!({"path": "postgresql://user:pw@db.invalid/gis"})).as_deref(), Some("gis"));
     }
 
     #[test]

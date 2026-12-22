@@ -5867,16 +5867,21 @@ impl RustGisApp {
             }
         };
         let mut r = match dispatch {
-            AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
+            AppDispatch::Prepared(prepared) => self.session.run_prepared_detailed(*prepared).map_err(String::from),
             AppDispatch::InPlace(n) => {
                 // Asked before landing takes the claim: a STAC asset is said as Add STAC Asset.
-                let by = self.session.download_asked(n).and_then(|(command, _)| command).or(asked);
+                let by = match self.session.download_asked(n) {
+                    Some((command, _)) => command,
+                    None => asked,
+                };
                 land(self, by, diagnosticlog::added_file(id, &params), None, &mut |s| s.add_in_place_for(n, &params))
             }
             AppDispatch::Download(n) => {
                 // A download no claim holds is the window's own Add Data From URL's.
-                let by = self.session.download_asked(n).and_then(|(command, _)| command);
-                let by = by.or_else(|| rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.id));
+                let by = match self.session.download_asked(n) {
+                    Some((command, _)) => command,
+                    None => rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.id),
+                };
                 land(self, by, diagnosticlog::added_file(id, &params), None, &mut |s| s.complete_download(n, &params))
             }
             AppDispatch::Read(read, _, file, layer) => {
@@ -14310,14 +14315,26 @@ mod record_tests {
         assert_eq!((heading.as_str(), command.as_str()), ("Couldn't run Import Keyboard Shortcuts.", "ui.shortcuts.import"));
         assert_eq!((failed.outcome, failed.subject), (Outcome::NotStated, None));
 
+        struct Unload(&'static str);
+        impl Drop for Unload {
+            fn drop(&mut self) {
+                rustgis_engine::plugins::unload(self.0);
+            }
+        }
         let id = "ui-failing-plugin";
+        let cmd_id = rustgis_engine::plugins::command_id(id, "e");
         let pkg = rustgis_engine::plugins::Package::from_zip(&rustgis_engine::plugins::testing::package(id, &[])).unwrap();
         rustgis_engine::plugins::load(pkg, "test").unwrap();
+        let _unload = Unload(id);
         let mark = app.session.notice_mark();
-        let ran = app.run(&rustgis_engine::plugins::command_id(id, "e"), serde_json::Value::Null);
-        // Before what can fail, so no other test finds it loaded.
-        rustgis_engine::plugins::unload(id);
-        ran.unwrap_err();
+        app.run(&cmd_id, serde_json::Value::Null).unwrap_err();
+        let (heading, _, _) = failure(&app, mark);
+        assert_eq!(heading, "Couldn't run Error.");
+
+        // Prepared dispatch (normal queued plugin clicks via `pluginstart::run_next`).
+        let prepared = app.session.prepare_command(&cmd_id, &serde_json::Value::Null).unwrap();
+        let mark = app.session.notice_mark();
+        app.run_prepared(&cmd_id, serde_json::Value::Null, prepared).unwrap_err();
         let (heading, _, _) = failure(&app, mark);
         assert_eq!(heading, "Couldn't run Error.");
     }
