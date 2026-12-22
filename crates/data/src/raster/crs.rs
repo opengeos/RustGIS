@@ -237,17 +237,14 @@ pub fn esri_wkt(code: u32) -> Option<&'static str> {
 /// One of Esri's projected coordinate systems by its code (`ESRI:102033`): transformed by the WKT
 /// terrio-crs's catalog gives it, with the datum transformation PROJ 9.9.0 picks, where the
 /// catalog has it; else (or where its WKT can't be transformed) by its PROJ definition. `None`
-/// for a code [`esri_proj4`] lacks.
+/// for a code [`esri_proj4`] lacks. It takes none of the room files' own systems have
+/// ([`MAX_CUSTOM`]).
 pub fn esri_crs(code: u32) -> Option<Crs> {
     let proj4 = esri_proj4(code)?;
     let custom = |wkt: Option<&str>| {
-        Crs::custom(CustomCrs {
-            proj4: proj4.to_string(),
-            label: format!("ESRI:{code}"),
-            wkt: wkt.map(str::to_string),
-            ..CustomCrs::default()
-        })
-        .ok()
+        let def =
+            CustomCrs { proj4: proj4.to_string(), label: format!("ESRI:{code}"), wkt: wkt.map(str::to_string), ..CustomCrs::default() };
+        Crs::register(def, Origin::Catalog).ok()
     };
     catalog_esri(code).and_then(|(_, wkt)| custom(Some(wkt))).or_else(|| custom(None))
 }
@@ -322,7 +319,7 @@ thread_local! {
 /// system); kept as a serialization oracle for tests alongside the direct [`Crs::needs_wkt`]
 /// field walks.
 pub fn saves_wkt(value: &impl Serialize) -> bool {
-    let table: Vec<std::sync::Arc<CustomCrs>> = custom_table().lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let table: Vec<std::sync::Arc<CustomCrs>> = custom_table().lock().unwrap_or_else(|e| e.into_inner()).defs.clone();
     if !table.iter().any(|d| d.wkt_needed()) {
         return false;
     }
@@ -366,7 +363,7 @@ pub struct CustomCrs {
     pub wkt: Option<String>,
 }
 
-/// The most custom systems one run keeps.
+/// The most custom systems one run keeps, besides ESRI's codes ([`Origin::Catalog`]).
 const MAX_CUSTOM: usize = 1024;
 /// The most of them typed as PROJ strings (`Crs::parse`): text from commands can't take the room
 /// files' own systems need.
@@ -374,8 +371,46 @@ const MAX_TYPED: usize = 256;
 /// The name a system typed as a PROJ string gets.
 const TYPED_LABEL: &str = "Custom PROJ";
 
-fn custom_table() -> &'static std::sync::Mutex<Vec<std::sync::Arc<CustomCrs>>> {
-    static T: std::sync::OnceLock<std::sync::Mutex<Vec<std::sync::Arc<CustomCrs>>>> = std::sync::OnceLock::new();
+/// Where a system in the run's table came from.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Origin {
+    /// A file, or WKT.
+    File,
+    /// A PROJ string typed by a user: counts against [`MAX_TYPED`] too.
+    Typed,
+    /// An ESRI code ([`esri_crs`]): there are only so many, so they need no limit, and don't count
+    /// against [`MAX_CUSTOM`].
+    Catalog,
+}
+
+/// The run's custom systems; a [`Crs::Custom`] is a place in `defs`.
+#[derive(Default)]
+struct CustomTable {
+    defs: Vec<std::sync::Arc<CustomCrs>>,
+    /// How many of them were added as [`Origin::Catalog`].
+    catalog: usize,
+}
+
+impl CustomTable {
+    /// The place of `def`, when it is there already.
+    fn find(&self, def: &CustomCrs) -> Option<usize> {
+        self.defs.iter().position(|d| d.proj4 == def.proj4 && d.wkt == def.wkt)
+    }
+
+    /// An error when there is no room for one more system from `origin`.
+    fn room(&self, origin: Origin) -> Result<(), String> {
+        if origin != Origin::Catalog && self.defs.len().saturating_sub(self.catalog) >= MAX_CUSTOM {
+            return Err("too many coordinate systems defined by files".into());
+        }
+        if origin == Origin::Typed && self.defs.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
+            return Err("too many coordinate systems typed as PROJ strings".into());
+        }
+        Ok(())
+    }
+}
+
+fn custom_table() -> &'static std::sync::Mutex<CustomTable> {
+    static T: std::sync::OnceLock<std::sync::Mutex<CustomTable>> = std::sync::OnceLock::new();
     T.get_or_init(Default::default)
 }
 
@@ -461,30 +496,25 @@ impl Crs {
     /// A file's own coordinate system: checked (terrio-crs must compute its PROJ definition) and
     /// added to the run's table, once per definition.
     pub fn custom(def: CustomCrs) -> Result<Crs, String> {
-        Crs::register(def, false)
+        Crs::register(def, Origin::File)
     }
 
-    /// Adds a system to the run's table; one `typed` as a PROJ string counts against
-    /// `MAX_TYPED` too, checked under the same lock as the insertion.
-    fn register(def: CustomCrs, typed: bool) -> Result<Crs, String> {
+    /// Adds a system to the run's table, once per definition, when there is room for one from
+    /// `origin`, checked under the same lock as the insertion.
+    fn register(def: CustomCrs, origin: Origin) -> Result<Crs, String> {
         // Room in the table first, so a definition refused for want of it isn't built (and kept).
         {
             let t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
-            if !t.iter().any(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
-                if t.len() >= MAX_CUSTOM {
-                    return Err("too many coordinate systems defined by files".into());
-                }
-                if typed && t.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
-                    return Err("too many coordinate systems typed as PROJ strings".into());
-                }
+            if t.find(&def).is_none() {
+                t.room(origin)?;
             }
         }
         def.transformer().map(|_| ()).map_err(|e| format!("{}: {e}", def.proj4))?;
         let mut t = custom_table().lock().unwrap_or_else(|e| e.into_inner());
         let index = |i: usize| u32::try_from(i).map(Crs::Custom).map_err(|_| "too many coordinate systems defined by files".to_string());
-        if let Some(i) = t.iter().position(|d| d.proj4 == def.proj4 && d.wkt == def.wkt) {
+        if let Some(i) = t.find(&def) {
             // Keys a file brings fill in a system first known without them (from a saved project).
-            if let Some(slot) = t.get_mut(i)
+            if let Some(slot) = t.defs.get_mut(i)
                 && slot.geokeys.is_empty()
                 && !def.geokeys.is_empty()
             {
@@ -492,20 +522,16 @@ impl Crs {
             }
             return index(i);
         }
-        if t.len() >= MAX_CUSTOM {
-            return Err("too many coordinate systems defined by files".into());
-        }
-        if typed && t.iter().filter(|d| d.label == TYPED_LABEL).count() >= MAX_TYPED {
-            return Err("too many coordinate systems typed as PROJ strings".into());
-        }
-        t.push(std::sync::Arc::new(def));
-        index(t.len() - 1)
+        t.room(origin)?;
+        t.catalog += usize::from(origin == Origin::Catalog);
+        t.defs.push(std::sync::Arc::new(def));
+        index(t.defs.len() - 1)
     }
 
     /// The definition of a [`Crs::Custom`].
     pub fn custom_def(self) -> Option<std::sync::Arc<CustomCrs>> {
         match self {
-            Crs::Custom(i) => custom_table().lock().unwrap_or_else(|e| e.into_inner()).get(i as usize).cloned(),
+            Crs::Custom(i) => custom_table().lock().unwrap_or_else(|e| e.into_inner()).defs.get(i as usize).cloned(),
             _ => None,
         }
     }
@@ -564,7 +590,7 @@ impl Crs {
                     ascii: String::new(),
                     wkt: None,
                 },
-                true,
+                Origin::Typed,
             );
         }
         if squash(t) == "ENGINEERING" {
@@ -3056,7 +3082,7 @@ mod tests {
     /// is seen before the system is read (#4785).
     #[test]
     fn a_refused_vertical_system_keeps_no_custom_system() {
-        let kept = || custom_table().lock().unwrap().iter().filter(|d| d.proj4.contains("123457")).count();
+        let kept = || custom_table().lock().unwrap().defs.iter().filter(|d| d.proj4.contains("123457")).count();
         let grid = r#"PROJCS["Refused",GEOGCS["GCS_WGS_1984",DATUM["D_WGS_1984",SPHEROID["WGS_1984",6378137.0,298.257223563]],PRIMEM["Greenwich",0.0],UNIT["Degree",0.0174532925199433]],PROJECTION["Transverse_Mercator"],PARAMETER["False_Easting",123457.0],PARAMETER["False_Northing",0.0],PARAMETER["Central_Meridian",3.5],PARAMETER["Scale_Factor",1.0],PARAMETER["Latitude_Of_Origin",0.0],UNIT["Meter",1.0]]"#;
         let heights = format!(r#"{grid},VERTCS["h",VDATUM["d"],UNIT["Meter",1.0]]"#);
         assert!(super::super::wkt::read_wkt(&heights).is_err());
@@ -3962,7 +3988,7 @@ mod tests {
         }
         // None of them was registered (an exact check: other tests add to the table meanwhile).
         let table = custom_table().lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!table.iter().any(|d| rejected.iter().any(|r| d.proj4.eq_ignore_ascii_case(r.trim()))));
+        assert!(!table.defs.iter().any(|d| rejected.iter().any(|r| d.proj4.eq_ignore_ascii_case(r.trim()))));
         drop(table);
         // VN-2000 / TM-3 103-00: its datum shift (+towgs84) is applied.
         check(9205, (103.065, 21.855), (506_521.959, 2_417_609.479), 1.0);
@@ -4045,6 +4071,24 @@ mod tests {
         let own = "+proj=tmerc +lat_0=0 +lon_0=13.4567 +k=0.9996 +x_0=500000 +y_0=0 +ellps=clrk80 +units=m +no_defs";
         let own = Crs::custom(CustomCrs { proj4: own.into(), label: "Mine".into(), ..CustomCrs::default() });
         assert!(own.is_ok(), "{own:?}");
+    }
+
+    /// Files' own systems and typed ones still have their limits, whatever ESRI codes were used.
+    #[test]
+    fn files_and_typed_systems_keep_their_limits() {
+        let of = |n: usize, label: &str| vec![std::sync::Arc::new(CustomCrs { label: label.into(), ..CustomCrs::default() }); n];
+        let files = "too many coordinate systems defined by files";
+        for catalog in [0, 2 * MAX_CUSTOM] {
+            let table = |n: usize, label: &str| CustomTable { defs: [of(catalog, "ESRI:1"), of(n, label)].concat(), catalog };
+            let (last, full) = (table(MAX_CUSTOM - 1, "f"), table(MAX_CUSTOM, "f"));
+            assert_eq!((last.room(Origin::File), full.room(Origin::File)), (Ok(()), Err(files.to_string())), "{catalog}");
+            assert_eq!((last.room(Origin::Typed), full.room(Origin::Typed)), (Ok(()), Err(files.to_string())), "{catalog}");
+            assert_eq!(full.room(Origin::Catalog), Ok(()), "{catalog}");
+            let (last, full) = (table(MAX_TYPED - 1, TYPED_LABEL), table(MAX_TYPED, TYPED_LABEL));
+            let typed = "too many coordinate systems typed as PROJ strings".to_string();
+            assert_eq!((last.room(Origin::Typed), full.room(Origin::Typed)), (Ok(()), Err(typed)), "{catalog}");
+            assert_eq!(full.room(Origin::File), Ok(()), "{catalog}");
+        }
     }
 
     /// Codes terrio-crs's catalog doesn't compute that RustGIS read before still read, by the
