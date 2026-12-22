@@ -52,8 +52,10 @@ pub(crate) struct Resolved {
     entries: usize,
     /// The last form closed by the user after its reason was typed in the system's text field.
     done: Option<DoneForm>,
-    /// The last opening whose late text was said not kept, so it is said once.
-    late_said: Option<String>,
+    /// The openings whose text was said not kept, so each is said once.
+    late_said: Vec<String>,
+    /// A form with a reason typed in it was dropped, which is still to be said ([`say_dropped`]).
+    dropped: bool,
     /// The reason is typed in the system's own text field (a phone's), opened from a box showing
     /// it: set as the list is drawn.
     native: bool,
@@ -158,6 +160,17 @@ struct ListedPage {
 const GEOMETRY_PAGE: usize = 20;
 
 impl Resolved {
+    /// Puts `next` in the place of the form asking for a reason, noting a reason typed in it.
+    /// What its text field sends later is the same loss, said once with it.
+    pub(crate) fn replace_form(&mut self, next: Option<Excluding>) {
+        if let Some(old) = std::mem::replace(&mut self.excluding, next)
+            && !old.reason.trim().is_empty()
+        {
+            self.late_said.extend(old.entries);
+            self.dropped = true;
+        }
+    }
+
     /// Called by the status bar even with the pane closed. The count comes from current state,
     /// and a layer removed from the project never appears as repaired. A pending reader
     /// may clear an error before delivering data, so resolution also checks that it opened.
@@ -168,7 +181,7 @@ impl Resolved {
             self.geometry_open.clear();
             self.geometry_offset.clear();
             self.geometry_pages.clear();
-            self.excluding = None;
+            self.replace_form(None);
         }
         let mut open = 0;
         for layer in session.project.maps.iter().flat_map(|map| &map.layers) {
@@ -235,7 +248,7 @@ pub(crate) fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 /// the shell doesn't have (Repair Geometry's form is in the Tools pane).
 pub(crate) fn sheet(app: &mut RustGisApp, ui: &mut Ui, finger: f32) {
     let t = Tokens::get(ui.ctx());
-    let count = app.ui.resolved_attention.observe(&app.session);
+    let count = observe(app);
     needs_attention(app, ui, &t, count, Some(finger));
 }
 
@@ -556,14 +569,14 @@ pub(crate) fn take_typed(app: &mut RustGisApp, typed: Vec<rustgis_engine::platfo
                     .as_ref()
                     .filter(|saved| saved.as_str() != text.trim())
                     .map(|_| tl!("The reason's last change wasn't kept: the features were already excluded. Undo, or use Include, to exclude them again.")),
-                None => Some(tl!("The reason typed wasn't kept: what it was for changed while it was typed. Use Exclude… again.")),
+                None => Some(tl!("The reason typed wasn't kept: its Exclude… closed before it was saved.")),
             }
         };
         if let Some(lost) = lost
             && !text.is_empty()
-            && state.late_said.as_deref() != Some(id.as_str())
+            && !state.late_said.contains(&id)
         {
-            state.late_said = Some(id);
+            state.late_said.push(id);
             app.session.notify(lost, true);
         }
     }
@@ -571,7 +584,7 @@ pub(crate) fn take_typed(app: &mut RustGisApp, typed: Vec<rustgis_engine::platfo
 }
 
 /// Closes the form asking for a reason when what it is for changed (checked again, repaired, or
-/// excluded some other way), and says so when a reason was typed in it.
+/// excluded some other way).
 fn drop_stale_form(app: &mut RustGisApp) {
     let Some(excluding) = &app.ui.resolved_attention.excluding else { return };
     let session = &app.session;
@@ -580,14 +593,23 @@ fn drop_stale_form(app: &mut RustGisApp) {
     {
         return;
     }
-    let state = &mut app.ui.resolved_attention;
-    if let Some(mut dropped) = state.excluding.take()
-        && !dropped.reason.trim().is_empty()
-    {
-        // What its text field sends later is the same loss, said here.
-        state.late_said = dropped.entries.pop();
-        app.session.notify(tl!("The reason typed wasn't kept: what it was for changed while it was typed. Use Exclude… again."), true);
+    app.ui.resolved_attention.replace_form(None);
+    say_dropped(app);
+}
+
+/// Says that a reason typed was dropped with its form: what it was for changed, another Exclude…
+/// or another project was opened.
+fn say_dropped(app: &mut RustGisApp) {
+    if std::mem::take(&mut app.ui.resolved_attention.dropped) {
+        app.session.notify(tl!("The reason typed wasn't kept: its Exclude… closed before it was saved."), true);
     }
+}
+
+/// [`Resolved::observe`], with what it dropped said.
+pub(crate) fn observe(app: &mut RustGisApp) -> usize {
+    let count = app.ui.resolved_attention.observe(&app.session);
+    say_dropped(app);
+    count
 }
 
 /// Closes the form asking for a reason, by Cancel or, with the reason it `saved`, its Exclude.
@@ -952,7 +974,7 @@ fn geometry_row(
                 .on_hover_text(tl!("Say these need no attention, with why"))
                 .clicked()
         {
-            state.excluding = Some(Excluding::for_row(row, ExcludeTarget::Row));
+            state.replace_form(Some(Excluding::for_row(row, ExcludeTarget::Row)));
         }
     });
     if row.count() > 0 && asking == Some(ExcludeTarget::Row) {
@@ -1043,7 +1065,7 @@ fn geometry_row(
                             .on_hover_text(tl!("Say this feature needs no attention, with why"))
                             .clicked()
                     {
-                        state.excluding = Some(Excluding::for_row(row, target));
+                        state.replace_form(Some(Excluding::for_row(row, target)));
                     }
                 };
                 if narrow {

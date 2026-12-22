@@ -2555,8 +2555,9 @@ mod tests {
         send(&mut held, &ids[1], "Surveyed");
         send(&mut held, &ids[0], "Old");
         assert!(held.find("Surveyed").is_some(), "newer text isn't replaced by older");
-        send(&mut held, &ids[1], &"x".repeat(501));
-        send(&mut held, &ids[1], &"x".repeat(502));
+        send(&mut held, &ids[1], &"é".repeat(501));
+        send(&mut held, &ids[1], &"é".repeat(502));
+        assert!(held.find(&"é".repeat(500)).is_some(), "cut to 500 characters, not bytes");
         let said: Vec<String> = held.app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(said.len(), 2, "{said:?}");
         assert!(said[0].starts_with("What an earlier text field sent"), "{said:?}");
@@ -2611,7 +2612,10 @@ mod tests {
         }
         let field = held.find("Reason, such as: checked on site, drawn this way on purpose").expect("the reason's box");
         held.touch(&[field.center()]);
-        let id = opened.lock().unwrap().last().cloned().expect("the system's field opened").id;
+        held.touch(&[field.center()]);
+        let ids: Vec<String> = opened.lock().unwrap().iter().map(|entry| entry.id.clone()).collect();
+        assert_eq!(ids.len(), 2, "the system's field opened twice");
+        let id = ids[1].clone();
         held.app.session.run("gp.run", &json!({"tool": "checkGeometry", "params": {"input": "Parcels"}})).unwrap();
         let mark = held.app.session.notice_mark();
         held.app.typed.push(Typed::Text { id: id.clone(), text: "On site".into() });
@@ -2619,10 +2623,29 @@ mod tests {
         held.frame(Vec::new());
         assert!(!held.app.exclude_form_open());
         held.app.typed.push(Typed::Text { id, text: "On site.".into() });
+        held.app.typed.push(Typed::Text { id: ids[0].clone(), text: "On".into() });
+        held.frame(Vec::new());
+        let said = |held: &Held| held.app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<String>>();
+        assert_eq!(said(&held).len(), 1, "{:?}", said(&held));
+        assert!(said(&held)[0].starts_with("The reason typed wasn't kept"), "{:?}", said(&held));
+        // Another project opened in its place drops a reason typed too.
+        held.app.map.toasts.clear();
+        held.frame(Vec::new());
+        let exclude = held.find("Exclude…").expect("the row's Exclude…");
+        held.touch(&[exclude.center()]);
+        for _ in 0..5 {
+            held.frame(Vec::new());
+        }
+        let field = held.find("Reason, such as: checked on site, drawn this way on purpose").expect("the reason's box");
+        held.touch(&[field.center()]);
+        let id = opened.lock().unwrap().last().cloned().unwrap().id;
+        held.app.typed.push(Typed::Text { id, text: "Surveyed".into() });
+        held.frame(Vec::new());
+        let mark = held.app.session.notice_mark();
+        needing_attention(&mut held.app);
         held.frame(Vec::new());
         let said: Vec<String> = held.app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(said.len(), 1, "{said:?}");
-        assert!(said[0].starts_with("The reason typed wasn't kept"), "{said:?}");
+        assert_eq!(said.iter().filter(|text| text.starts_with("The reason typed wasn't kept")).count(), 1, "{said:?}");
     }
 
     /// What is excluded is listed with Include, which takes it back.

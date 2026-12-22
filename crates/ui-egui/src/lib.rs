@@ -5039,7 +5039,7 @@ impl RustGisApp {
     /// status-bar badge shows), for a shell's own badge ([`RustGisApp::chrome`]). Called each
     /// frame, as that badge is, so the list's Resolved group sees what was fixed.
     pub fn needs_attention_count(&mut self) -> usize {
-        self.ui.resolved_attention.observe(&self.session)
+        diagnosticlog::observe(self)
     }
 
     /// The badge's words for `count` rows that need attention.
