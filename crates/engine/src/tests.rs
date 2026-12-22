@@ -54214,3 +54214,35 @@ fn every_unreadable_layer_notice_uses_warning_severity() {
         }
     }
 }
+
+/// Getting Started's "Select and export a list": Asian countries selected, the cities that
+/// intersect only those selected, a layer made from them, and that layer written as CSV.
+#[test]
+fn the_getting_started_select_and_export_walkthrough_gives_the_cities_in_the_selected_countries() {
+    let mut s = world();
+    let dir = std::env::temp_dir().join(format!("rustgis-walkthrough-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let rows = |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().dataset.features.len();
+    let selected = |s: &Session, layer: &str| s.map().layer_by_name(layer).unwrap().selection.len();
+    s.run("select.byAttributes", &json!({"layer": "Countries", "where": "continent = 'Asia'"})).unwrap();
+    let countries = selected(&s, "Countries");
+    assert!(countries > 0 && countries < rows(&s, "Countries"), "{countries} countries");
+    s.run(
+        "gp.run",
+        &json!({"tool": "selectByLocation", "params": {"input": "Cities", "select": "Countries", "relationship": "Intersects", "mode": "new"}}),
+    )
+    .unwrap();
+    let cities = selected(&s, "Cities");
+    assert!(cities > 0 && cities < rows(&s, "Cities"), "{cities} cities selected, not every one");
+    let before: Vec<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    s.run("select.layerFromSelection", &json!({"layer": "Cities"})).unwrap();
+    let new: Vec<String> = s.map().layers.iter().filter(|l| !before.contains(&l.id)).map(|l| l.name.clone()).collect();
+    assert_eq!(new.len(), 1, "a layer was made: {new:?}");
+    let made = new[0].clone();
+    assert_eq!(rows(&s, &made), cities, "the new layer holds the selected cities");
+    let path = dir.join("cities.csv");
+    s.run("share.exportLayer", &json!({"layer": made, "path": path})).unwrap();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(text.lines().count(), cities + 1, "a header and a row for each city");
+    let _ = std::fs::remove_dir_all(&dir);
+}
