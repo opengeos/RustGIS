@@ -35,10 +35,8 @@ pub(super) fn chart_rows(
         values,
         decimals,
         title,
-        label_align,
         classes,
         stack,
-        hide_labels,
         bar_outline,
         form,
         percent,
@@ -120,9 +118,10 @@ pub(super) fn chart_rows(
         update(app, json!({"form": v}));
     }
     ui.end_row();
-    let bars_only = drawn == ChartForm::Bars;
+    // The rows of what its form reads (#2860, #5314); the others are hidden, kept for its bars.
+    let reads = |key: &str| !drawn.unread_keys().contains(&key);
     // Grouped, summing or counting: stacked by another field (#2487 part 3b).
-    if bars_only && group.is_some() && matches!(statistic, StatKind::Sum | StatKind::Count) {
+    if reads("stack") && group.is_some() && matches!(statistic, StatKind::Sum | StatKind::Count) {
         let input_label = ui.label(tl!("Stack by"));
         // Only the fields it can stack by: not the one it groups by.
         let takes = |v: &Value| v.as_str().is_none_or(|f| f.is_empty() || chart_stack_refusal(group.as_deref(), *statistic, f).is_none());
@@ -132,7 +131,7 @@ pub(super) fn chart_rows(
         }
         ui.end_row();
     }
-    if bars_only {
+    if reads("order") {
         let input_label = ui.label(tl!("Order"));
         let items: Vec<_> = ChartOrder::ALL.into_iter().map(|o| (tl!(o.label()).to_string(), o == *order, json!(o.code()))).collect();
         if let Some(v) = choice(ui, ("chart_order", id), input_label.id, tl!(order.label()), &items) {
@@ -149,18 +148,22 @@ pub(super) fn chart_rows(
     }
     ui.end_row();
     // The bars past the limit: left out (and said), or gathered in a last bar.
-    ui.label(tl!("Past the limit"));
-    ui.horizontal(|ui| {
-        for (text, gather) in [("Leave out", false), ("Other bar", true)] {
-            if ui.selectable_label(*other == gather, tl!(text)).clicked() && *other != gather {
-                update(app, json!({"other": gather}));
+    if reads("other") {
+        ui.label(tl!("Past the limit"));
+        ui.horizontal(|ui| {
+            for (text, gather) in [("Leave out", false), ("Other bar", true)] {
+                if ui.selectable_label(*other == gather, tl!(text)).clicked() && *other != gather {
+                    update(app, json!({"other": gather}));
+                }
             }
-        }
-    });
-    ui.end_row();
+        });
+        ui.end_row();
+    }
     // How it draws its bars (#2487).
-    let vertical = *orientation == Orientation::Vertical;
-    if bars_only && let Some(o) = orientation_row(ui, *orientation) {
+    let vertical = *orientation == Orientation::Vertical && reads("orientation");
+    if reads("orientation")
+        && let Some(o) = orientation_row(ui, *orientation)
+    {
         update(app, json!({"orientation": o}));
     }
     // Its own title is typed below; picking it starts from the title it is given.
@@ -218,12 +221,14 @@ pub(super) fn chart_rows(
         }
     }
     // Each bar in its features' colour on the map; the colour below for the rest (#2487).
-    let input_label = ui.label(tl!("Color by class"));
-    let mut on = *classes;
-    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
-        update(app, json!({"classes": on}));
+    if reads("classes") {
+        let input_label = ui.label(tl!("Color by class"));
+        let mut on = *classes;
+        if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
+            update(app, json!({"classes": on}));
+        }
+        ui.end_row();
     }
-    ui.end_row();
     ui.label(tl!("Bar color"));
     let mut c = crate::theme::c32(e.kind.chart_look().unwrap_or_default().bar_color);
     let resp = crate::widgets::color_button(ui, &mut c);
@@ -232,10 +237,11 @@ pub(super) fn chart_rows(
         update(app, json!({"barColor": crate::theme::rgba(c).hex()}));
     }
     ui.end_row();
-    if bars_only {
-        facing_rows(app, ui, layout, li, e, update);
-    }
+    facing_rows(app, ui, layout, li, e, update, &reads);
     // A line round each bar (#2487 part 4b): its colour and width once drawn.
+    if !reads("barOutline") {
+        return label_rows(app, ui, e, update, &reads, vertical);
+    }
     let input_label = ui.label(tl!("Bar outline"));
     ui.horizontal(|ui| {
         let shown = rustgis_engine::map::layout::chart_outline(*bar_outline);
@@ -275,8 +281,21 @@ pub(super) fn chart_rows(
         }
     });
     ui.end_row();
-    // Columns have their labels centred under them.
-    if bars_only && !vertical && !*hide_labels {
+    label_rows(app, ui, e, update, &reads, vertical);
+}
+
+/// Where a chart's labels are in their column, which its form reads unless it is drawn as columns,
+/// which have them centred under them, or its labels are hidden.
+fn label_rows(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    e: &Element,
+    update: &dyn Fn(&mut RustGisApp, Value),
+    reads: &dyn Fn(&str) -> bool,
+    vertical: bool,
+) {
+    let ElementKind::Chart { label_align, hide_labels, .. } = &e.kind else { return };
+    if reads("labelAlign") && !vertical && !*hide_labels {
         ui.label(tl!("Labels"));
         ui.horizontal(|ui| {
             let right = *label_align == TextAlign::Right;
@@ -290,24 +309,39 @@ pub(super) fn chart_rows(
     }
 }
 
-/// A chart's rows for facing another (#2487 part 4), which only bars read.
-fn facing_rows(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li: usize, e: &Element, update: &dyn Fn(&mut RustGisApp, Value)) {
+/// A chart's rows for facing another (#2487 part 4), each shown when its form `reads` it.
+fn facing_rows(
+    app: &mut RustGisApp,
+    ui: &mut Ui,
+    layout: &Layout,
+    li: usize,
+    e: &Element,
+    update: &dyn Fn(&mut RustGisApp, Value),
+    reads: &dyn Fn(&str) -> bool,
+) {
     let ElementKind::Chart { frame, layer, mirror, max, hide_labels, .. } = &e.kind else { return };
     let drag_key = |field: &str| number_key(li, e.id, field);
     // Facing another chart (#2487 part 4): its labels left out, its bars the other
     // way round, on a scale it shares.
-    let input_label = ui.label(tl!("Hide labels"));
-    let mut on = *hide_labels;
-    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
-        update(app, json!({"hideLabels": on}));
+    if reads("hideLabels") {
+        let input_label = ui.label(tl!("Hide labels"));
+        let mut on = *hide_labels;
+        if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
+            update(app, json!({"hideLabels": on}));
+        }
+        ui.end_row();
     }
-    ui.end_row();
-    let input_label = ui.label(tl!("Mirror"));
-    let mut on = *mirror;
-    if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
-        update(app, json!({"mirror": on}));
+    if reads("mirror") {
+        let input_label = ui.label(tl!("Mirror"));
+        let mut on = *mirror;
+        if ui.checkbox(&mut on, "").labelled_by(input_label.id).changed() {
+            update(app, json!({"mirror": on}));
+        }
+        ui.end_row();
     }
-    ui.end_row();
+    if !reads("max") {
+        return;
+    }
     let input_label = ui.label(tl!("Maximum"));
     ui.horizontal(|ui| {
         // As the chart reads it: a maximum not above 0, from a file, isn't used.
@@ -320,7 +354,8 @@ fn facing_rows(app: &mut RustGisApp, ui: &mut Ui, layout: &Layout, li: usize, e:
                     return Ok(None);
                 };
                 let data = m.layer_by_name(layer).and_then(|layer| e.kind.chart_data_of(layer, &env));
-                Ok(data.map(|data| rustgis_engine::render::layout::chart_span(&data).1).filter(|v| *v > 0.0))
+                // A range reaches its second values too (#5314).
+                Ok(data.map(|data| rustgis_engine::render::layout::chart_span(&data).1.max(data.range_span().1)).filter(|v| *v > 0.0))
             };
             let to = if auto { Ok(json!("auto")) } else { reach().map(|reach| json!(reach.unwrap_or(100.0))) };
             match to {

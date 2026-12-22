@@ -641,11 +641,68 @@ fn a_range_draws_two_fields_and_says_what_it_leaves_out() {
     let t = said(&mut s, "layout.update", json!({"element": id, "other": true, "orientation": "vertical"}));
     assert!(t.iter().any(|t| t == "a range doesn't read other, orientation: kept for when the chart is drawn as bars"), "{t:?}");
     let t = said(&mut s, "layout.update", json!({"element": id, "field2": ""}));
-    assert!(t.iter().any(|t| t.contains("drawn as bars again, no longer as a range: it has no second field")), "{t:?}");
+    let again = "the chart is drawn as bars again, no longer as a range: it has no second field (field2) to draw each row to";
+    let as_bars = [
+        again,
+        "1 feature of Biomes with no number in mar left out of the chart",
+        "1 bar of the chart runs past its maximum of 0.75: drawn to the end of its bars' room",
+    ];
+    assert_eq!(t, as_bars, "nothing said of a field2 taken away");
+    // Added with no second field, it says only what bars leave out.
+    let blank = json!({"kind": "chart", "layer": "Biomes", "field": "mar", "field2": ""});
+    assert_eq!(said(&mut s, "layout.addElement", blank), ["1 feature of Biomes with no number in mar left out of the chart"]);
     let t = said(&mut s, "layout.update", json!({"element": id, "endColors": null, "field2": "sep"}));
     assert!(t.iter().any(|t| t == "only a range reads field2: kept for when the chart is drawn as one"), "{t:?}");
     s.run("layout.update", &json!({"element": id, "form": "range"})).unwrap();
     let kind = &s.project.layouts[0].element(id as u32).unwrap().kind;
     assert!(matches!(kind, rustgis_map::layout::ElementKind::Chart { end_colors: None, .. }) && kind.chart_uses_range());
     assert_eq!(kind.chart_form(), Some(rustgis_map::layout::ChartForm::Range));
+}
+
+/// Grouped, a range (#5314) says the features each field's statistic leaves out, not the chart,
+/// and its rows past a number's range; a second field gone from its layer draws it as bars and
+/// says so, as does a stale second field kept on bars when it is made a range again.
+#[test]
+fn a_grouped_range_says_each_fields_losses_and_a_second_field_gone() {
+    let mut s = Session::new(sample::world_project());
+    let fields =
+        ["zone", "mar", "sep", "huge"].iter().map(|f| Field::new(*f, if *f == "zone" { FieldType::Text } else { FieldType::Double }));
+    let mut ds = Dataset::new("Zones", GeometryType::Point, fields.collect());
+    let n = |v: Option<f64>| v.map_or(Data::Null, Data::Float);
+    for (zone, mar, sep, huge) in
+        [("x", Some(1.0), Some(2.0), f64::MAX), ("x", Some(3.0), None, f64::MAX), ("y", None, None, 1.0), ("y", Some(4.0), Some(5.0), 2.0)]
+    {
+        ds.push(
+            Some(Geometry::Point(rustgis_data::Coord::new(0.0, 0.0))),
+            vec![Data::Text(zone.into()), n(mar), n(sep), Data::Float(huge)],
+        );
+    }
+    s.map_mut().add_dataset(ds);
+    s.run("layout.new", &json!({"name": "Zones"})).unwrap();
+    let p = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "group": "zone", "statistic": "mean",
+                   "form": "range", "w": 120, "h": 60});
+    let t = said(&mut s, "layout.addElement", p.clone());
+    assert_eq!(
+        t,
+        [
+            "1 feature of Zones with no number in mar left out of the mean of mar",
+            "2 features of Zones with no number in sep left out of the mean of sep"
+        ]
+    );
+    let mut sum = p.clone();
+    (sum["field"], sum["statistic"]) = (json!("huge"), json!("sum"));
+    let t = said(&mut s, "layout.addElement", sum);
+    assert!(t.iter().any(|t| t == "1 row of the chart left out: its statistic is past a number's range"), "{t:?}");
+    // Its second field gone from the layer, it is drawn as bars and says so; a stale one kept on
+    // bars made a range again says so too.
+    let ungrouped = json!({"kind": "chart", "layer": "Zones", "field": "mar", "field2": "sep", "form": "range"});
+    let id = s.run("layout.addElement", &ungrouped).unwrap()["element"].as_u64().unwrap();
+    s.run("layout.update", &json!({"element": id, "form": "bars"})).unwrap();
+    s.run("edit.deleteField", &json!({"layer": "Zones", "field": "sep"})).unwrap();
+    let t = said(&mut s, "layout.update", json!({"element": id, "form": "range"}));
+    let gone = "the chart is drawn as bars, not as a range: Zones has no field 'sep' to draw each row to";
+    assert!(t.iter().any(|t| t == gone), "{t:?}");
+    let e = exported(&mut s, "png");
+    // Said on export too, joined with the other charts whose field2 is gone.
+    assert!(e.iter().any(|t| t.starts_with("3 charts") && t.ends_with(gone)), "{e:?}");
 }

@@ -1472,10 +1472,11 @@ impl ElementKind {
         // Drawn as a range (#5314), each row's second value is its `field2`'s; a range has no Other
         // row and no colours by classes, which its look doesn't draw.
         let range = self.chart_form() == Some(ChartForm::Range);
-        let f2 = match field2.as_deref().filter(|_| range) {
-            Some(f) => Some(ds.field_index(f)?),
-            None => None,
-        };
+        // A second field the layer hasn't (deleted since, say) draws it as bars, which
+        // `field2_gone` says.
+        let f2 = field2.as_deref().filter(|_| range).map(|f| ds.field_index(f));
+        let field2_gone = matches!(f2, Some(None));
+        let f2 = f2.flatten();
         let other = &(*other && f2.is_none());
         let colour = colour.filter(|_| f2.is_none());
         let second = |row: usize| f2.and_then(|f| ds.value(row, f).as_f64().filter(|v| v.is_finite()));
@@ -1766,6 +1767,7 @@ impl ElementKind {
             ends,
             no_number2,
             one_end,
+            field2_gone,
         })
     }
 

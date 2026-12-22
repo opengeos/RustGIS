@@ -1531,7 +1531,9 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   carries its value, and ends at the largest, or at `max` when that is above the smallest. With
   **Values**, each row's smaller value is written left of its end and its larger right of its end.
   A row with only one of its two values is left out, and a warning counts it, as it counts features
-  with no number. A range has no Other row and doesn't read `other`, `orientation`, `mirror`,
+  with no number; grouped, a feature with no number in one field is left out of that field's
+  statistic only, and said so. A `field2` the layer no longer has draws it as bars, saying so.
+  **Format** shows a range only the rows it reads. A range has no Other row and doesn't read `other`, `orientation`, `mirror`,
   `stack`, `classes` or `barOutline`, kept for its bars, which a notice names; taking its `field2`
   away draws it as bars again, saying so. **Form** offers Range only on a chart with a second
   field, which only commands give for now:

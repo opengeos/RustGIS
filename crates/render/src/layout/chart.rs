@@ -55,14 +55,27 @@ pub(super) fn drawn_chart(id: u32, data: &rustgis_map::layout::ChartData) {
 /// value, bars run either way from a zero line (#2487). Stacked, each bar is drawn as its
 /// stretches in the colours of the key under the title, those above zero from it on and those
 /// below from it back, its value past the end of the side it ends on.
+/// The look a chart is drawn in: a range whose second field is gone from its layer
+/// ([`rustgis_map::layout::ChartData::field2_gone`]) is drawn as bars, in the bars' colour unless
+/// given one (#5314).
+fn drawn_look(data: &rustgis_map::layout::ChartData, look: &ChartLook) -> ChartLook {
+    if look.form != ChartForm::Range || !data.field2_gone {
+        return *look;
+    }
+    let line = rustgis_map::layout::CHART_RANGE_LINE;
+    let bar_color = if look.bar_color == line { rustgis_map::layout::CHART_BAR } else { look.bar_color };
+    ChartLook { form: ChartForm::Bars, bar_color, ..*look }
+}
+
 pub(super) fn chart(pm: &mut Canvas, r: Rect, data: &rustgis_map::layout::ChartData, look: &ChartLook, dark: Rgba, ppp: f64, comma: bool) {
     let ppp = ppp as f32;
     let vals = &data.bars;
+    let look = &drawn_look(data, look);
     if look.form == ChartForm::Range {
         let px = 7.5 * 1.33 * ppp;
         let title_h = if data.title.is_empty() { 0.0 } else { px * 1.6 };
         match RangeRows::new(r, title_h, data, look, (px, ppp), comma) {
-            Some(rows) if rows.plot_w > 0.0 && rows.row_h > 0.0 => {
+            Some(rows) if rows.has_room() => {
                 if !data.title.is_empty() {
                     text::text_at(pm, &data.title, r.x(), r.y() + title_h / 2.0, px * 1.15, dark, true, text::Align::Left, false);
                 }
@@ -563,6 +576,9 @@ pub enum Crowded {
     Columns,
     /// Its bars, or the room they run in, come under a point.
     Thin,
+    /// A range (#5314) whose labels, values and marks leave its rows no room: it draws its
+    /// placeholder.
+    RangeRoom,
 }
 
 /// Why a chart with bars to draw, `w` × `h` mm in its look, can't be read in that box, if it
@@ -571,9 +587,13 @@ pub enum Crowded {
 pub fn chart_crowded(data: &rustgis_map::layout::ChartData, look: &ChartLook, w: f64, h: f64) -> Option<Crowded> {
     let r = Rect::from_xywh(0.0, 0.0, (w * PT_PER_MM).max(1.0) as f32, (h * PT_PER_MM).max(1.0) as f32)?;
     let px = 7.5 * 1.33;
+    let look = &drawn_look(data, look);
     if look.form == ChartForm::Range {
         let title_h = if data.title.is_empty() { 0.0 } else { px * 1.6 };
         let rows = RangeRows::new(r, title_h, data, look, (px, 1.0), false)?;
+        if !rows.has_room() {
+            return Some(Crowded::RangeRoom);
+        }
         return (rows.row_h * BAR_SHARE < POINT || rows.plot_w < POINT).then_some(Crowded::Thin);
     }
     if look.form == ChartForm::Treemap {
@@ -950,8 +970,8 @@ impl RangeRows {
         if data.bars.is_empty() || data.ends.len() != data.bars.len() {
             return None;
         }
-        let all = || data.bars.iter().map(|(v, _)| *v).chain(data.ends.iter().copied()).filter(|v| v.is_finite());
-        let axis = rustgis_map::layout::range_axis(all().fold(f64::INFINITY, f64::min), all().fold(f64::NEG_INFINITY, f64::max), look.max)?;
+        let (lo, hi) = data.range_span();
+        let axis = rustgis_map::layout::range_axis(lo, hi, look.max)?;
         let label_w = if data.labelled && !look.hide_labels { r.width() * 0.32 } else { 0.0 };
         let row_h = ((r.height() - title_h) / data.bars.len() as f32).min(18.0 * ppp);
         let size = px.min(row_h * 0.9);
@@ -968,7 +988,7 @@ impl RangeRows {
             if w > 0.0 { w + gap } else { 0.0 }
         };
         // Values take at most half the width beside the labels, written smaller past that.
-        let beside = r.width() - label_w - 4.0;
+        let beside = r.width() - label_w - 4.0 * ppp;
         let (mut room_lo, mut room_hi) = (widest(size, false), widest(size, true));
         let mut value_size = size;
         if room_lo + room_hi > beside * 0.5 {
@@ -978,6 +998,11 @@ impl RangeRows {
         let plot_x = r.x() + label_w + room_lo + reach;
         let plot_w = beside - room_lo - room_hi - 2.0 * reach;
         Some(RangeRows { label_w, row_h, size, value_size, plot_x, plot_w, reach, axis, top: r.y() + title_h, r, ppp, written })
+    }
+
+    /// Whether its rows have room to be drawn: else it draws its placeholder.
+    pub(super) fn has_room(&self) -> bool {
+        self.plot_w > 0.0 && self.row_h > 0.0
     }
 
     /// Where `v` is along the page: a value past the scale's end at its end.

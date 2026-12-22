@@ -24,12 +24,6 @@ pub(in crate::cmd::layout) const CHART_LOOK_KEYS: [&str; 12] = [
     "percent",
     "endColors",
 ];
-/// The keys a chart drawn as a treemap doesn't read (#2860): kept for its bars.
-pub(in crate::cmd::layout) const BARS_ONLY_KEYS: [&str; 7] = ["order", "orientation", "labelAlign", "mirror", "max", "hideLabels", "stack"];
-/// The keys a chart drawn as a range doesn't read (#5314): kept for its bars. Its rows run across.
-pub(in crate::cmd::layout) const RANGE_UNREAD_KEYS: [&str; 6] = ["other", "orientation", "mirror", "stack", "classes", "barOutline"];
-/// The keys only a range reads (#5314): kept for one.
-pub(in crate::cmd::layout) const RANGE_ONLY_KEYS: [&str; 2] = ["field2", "endColors"];
 
 pub(in crate::cmd::layout) fn gives_chart_options(p: &Value) -> bool {
     gives_chart_data(p) || CHART_LOOK_KEYS.iter().any(|k| gives(p, k))
@@ -397,16 +391,13 @@ pub(in crate::cmd::layout) fn unread_by_form(p: &Value, o: &ChartOptions) -> Opt
     // Shares of the whole are written only on parts of a whole, and only with values on (#2860 part 2).
     let percent = o.percent && gives(p, "percent");
     let mut said = Vec::new();
-    let unread: &[&str] = match drawn {
-        ChartForm::Bars => &[],
-        ChartForm::Treemap => &BARS_ONLY_KEYS,
-        ChartForm::Range => &RANGE_UNREAD_KEYS,
-    };
-    let unread: Vec<&str> = unread.iter().copied().filter(|k| gives(p, k)).collect();
+    let unread: Vec<&str> = drawn.unread_keys().iter().copied().filter(|k| gives(p, k)).collect();
     if !unread.is_empty() {
         said.push(format!("a {} doesn't read {}: kept for when the chart is drawn as bars", drawn.code(), unread.join(", ")));
     }
-    let own: Vec<&str> = RANGE_ONLY_KEYS.iter().copied().filter(|k| drawn != ChartForm::Range && gives(p, k)).collect();
+    // Only those it keeps: `"field2": ""` and `"endColors": null` take them away.
+    let kept = [("field2", o.field2.is_some()), ("endColors", o.end_colors.is_some())];
+    let own: Vec<&str> = kept.iter().filter(|(k, set)| *set && drawn != ChartForm::Range && gives(p, k)).map(|(k, _)| *k).collect();
     if !own.is_empty() {
         said.push(format!("only a range reads {}: kept for when the chart is drawn as one", own.join(", ")));
     }
@@ -695,6 +686,9 @@ pub(in crate::cmd::layout) fn chart_notices(
                 "the chart's labels and values leave its columns no height: it draws as a placeholder until its box is taller".to_string()
             }
             Crowded::Thin => "the chart is too small for its bars: some draw under 1 pt until its box is larger".to_string(),
+            Crowded::RangeRoom => {
+                "the chart's labels, values and marks leave its rows no room: it draws as a placeholder until its box is larger".to_string()
+            }
             Crowded::TreemapHead => {
                 "the chart's title leaves its boxes no room: it draws as a placeholder until its box is taller".to_string()
             }
@@ -727,7 +721,7 @@ pub(in crate::cmd::layout) fn chart_notices(
         };
         // A treemap drawn as its placeholder draws none of its values: a loss; bars' placeholders
         // keep their plain warning, as before.
-        let code = matches!(why, Crowded::TreemapHead | Crowded::TreemapKey).then_some(LossCode::DroppedChartShape);
+        let code = matches!(why, Crowded::TreemapHead | Crowded::TreemapKey | Crowded::RangeRoom).then_some(LossCode::DroppedChartShape);
         said.push((text, code));
     }
     one_per_code(said)
@@ -761,12 +755,19 @@ pub(in crate::cmd::layout) fn chart_losses(
     if data.too_many_values {
         return vec![format!("the chart is not drawn: its group or stack field {}", rustgis_map::layout::TOO_MANY_VALUES)];
     }
-    // Drawn as a range (#5314), its rows and their second field.
-    let range = kind.chart_form() == Some(ChartForm::Range);
+    // Drawn as a range (#5314), its rows and their second field; one whose second field is gone
+    // from its layer is drawn as bars, and said.
+    let drawn = if data.field2_gone { Some(ChartForm::Bars) } else { kind.chart_form() };
+    let range = drawn == Some(ChartForm::Range);
     let field2 = match kind {
         ElementKind::Chart { field2: Some(f2), .. } if range => f2.as_str(),
         _ => "",
     };
+    if data.field2_gone
+        && let ElementKind::Chart { field2: Some(f2), .. } = kind
+    {
+        said.push(format!("the chart is drawn as bars, not as a range: {layer} has no field '{f2}' to draw each row to"));
+    }
     if data.left_out > 0 {
         let drawn = data.bars.len();
         let other = if range { "" } else { ", \"other\": true gathers the rest in an Other bar" };
@@ -785,19 +786,29 @@ pub(in crate::cmd::layout) fn chart_losses(
     if data.out_of_range > 0 {
         let n = data.out_of_range;
         said.push(format!(
-            "{n} bar{} of the chart left out: {} statistic is past a number's range",
+            "{n} {}{} of the chart left out: {} statistic is past a number's range",
+            if range { "row" } else { "bar" },
             if n == 1 { "" } else { "s" },
             if n == 1 { "its" } else { "their" }
         ));
     }
-    // Not grouped, a range's feature with a number in neither field (#5314).
-    let neither = range && !matches!(kind, ElementKind::Chart { group: Some(_), .. });
-    for (n, field) in [
-        (data.no_number, if neither { format!("either {field} or {field2}") } else { field.to_string() }),
-        (data.no_number2, field2.to_string()),
-    ] {
+    // Not grouped, a range's feature with a number in neither field is left out of the chart
+    // (#5314); grouped, a feature with no number in one field is left out of that field's
+    // statistic alone, the other field's still reading it.
+    let grouped_by = match kind {
+        ElementKind::Chart { group: Some(_), statistic, .. } if range => Some(statistic.label().to_lowercase()),
+        _ => None,
+    };
+    for (n, field) in [(data.no_number, field), (data.no_number2, field2)] {
         if n > 0 {
-            said.push(format!("{n} feature{} of {layer} with no number in {field} left out of the chart", if n == 1 { "" } else { "s" }));
+            let plural = if n == 1 { "" } else { "s" };
+            said.push(match &grouped_by {
+                Some(stat) => format!("{n} feature{plural} of {layer} with no number in {field} left out of the {stat} of {field}"),
+                None if range => {
+                    format!("{n} feature{plural} of {layer} with no number in either {field} or {field2} left out of the chart")
+                }
+                None => format!("{n} feature{plural} of {layer} with no number in {field} left out of the chart"),
+            });
         }
     }
     // Coloured by classes, the bars that keep the bar colour all the same.
@@ -835,12 +846,13 @@ pub(in crate::cmd::layout) fn chart_losses(
         said.push(format!("the chart is drawn as bars, not as a {}: {why}", stored.code()));
     }
     // A range's maximum (#5314) ends its scale only above the start, its smallest value rounded down.
-    if let Some(max) = kind.chart_look().filter(|l| l.form == ChartForm::Range).and_then(|l| l.max) {
-        let all = || data.bars.iter().map(|(v, _)| *v).chain(data.ends.iter().copied()).filter(|v| v.is_finite());
-        let lo = all().fold(f64::INFINITY, f64::min);
+    let max = kind.chart_look().and_then(|l| l.max);
+    if let Some(max) = max.filter(|_| range) {
+        // Read as the drawing reads it ([`rustgis_map::layout::range_axis`]).
+        let (lo, _) = data.range_span();
         let text = rustgis_map::layout::chart_value_text(max, None);
         let n = data.bars.iter().zip(&data.ends).filter(|((a, _), b)| *a > max || **b > max).count();
-        if lo.is_finite() && max <= lo {
+        if lo.is_finite() && !rustgis_map::layout::range_reads_max(lo, max) {
             let lo = rustgis_map::layout::chart_value_text(lo, None);
             said.push(format!("the chart's maximum of {text} isn't above its smallest value, {lo}: its scale ends at its rows' own"));
         } else if n > 0 {
@@ -848,7 +860,7 @@ pub(in crate::cmd::layout) fn chart_losses(
             said.push(format!("{n} row{plural} of the chart {run} past its maximum of {text}: drawn to the end of its scale"));
         }
     }
-    if let Some(max) = kind.chart_look().filter(|l| l.form == ChartForm::Bars).and_then(|l| l.max) {
+    if let Some(max) = max.filter(|_| drawn == Some(ChartForm::Bars)) {
         // How far each bar reaches above zero, its stretches above it added up when stacked.
         let reach = |i: usize, v: f64| data.stretches.get(i).filter(|s| !s.is_empty()).map_or(v, |s| s.iter().filter(|v| **v > 0.0).sum());
         let n = data.bars.iter().enumerate().filter(|(i, (v, _))| reach(*i, *v) > max).count();

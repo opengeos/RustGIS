@@ -11307,7 +11307,15 @@ fn a_range_draws_a_line_between_its_two_ends_per_row() {
     let unpaired = rustgis_map::layout::ChartData { ends: Vec::new(), ..data.clone() };
     assert!(RangeRows::new(Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), 0.0, &unpaired, &look, (10.0, 1.0), false).is_none());
     assert_eq!(chart_crowded(&data, &look, 50.0, 30.0), None);
-    assert_eq!(chart_crowded(&data, &look, 2.0, 30.0), Some(Crowded::Thin));
+    // Drawn but under a point, or not drawn at all: its placeholder is said apart.
+    assert_eq!(chart_crowded(&data, &look, 50.0, 0.8), Some(Crowded::Thin));
+    assert_eq!(chart_crowded(&data, &look, 2.0, 30.0), Some(Crowded::RangeRoom));
+    // Its second field gone from the layer, it is drawn as bars in the bars' blue.
+    let gone = rustgis_map::layout::ChartData { ends: Vec::new(), field2_gone: true, ..data.clone() };
+    let mut c = Canvas::new(200, 100).unwrap();
+    chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), &gone, &look, INK, 1.0, false);
+    assert!(c.pixmap().pixel(100, 9).is_some_and(|p| p.blue() > 150 && p.red() < 90), "a blue bar");
+    assert_eq!(chart_crowded(&gone, &look, 50.0, 30.0), None);
 }
 
 /// A treemap (#2860) draws a box per bar, its area in proportion to its value, with a gap between

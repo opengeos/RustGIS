@@ -198,6 +198,17 @@ impl ChartForm {
             ChartForm::Range => "Range",
         }
     }
+    /// The chart keys, as commands name them, that a chart drawn in this form doesn't read, kept
+    /// for its bars: a treemap has no order but the largest first, no orientation, mirror, maximum
+    /// or stack, and its names are in its boxes (#2860); a range's rows run across, with no Other
+    /// row, stack, colours by classes or outline (#5314). None for bars.
+    pub fn unread_keys(self) -> &'static [&'static str] {
+        match self {
+            ChartForm::Bars => &[],
+            ChartForm::Treemap => &["order", "orientation", "labelAlign", "mirror", "max", "hideLabels", "stack"],
+            ChartForm::Range => &["other", "orientation", "mirror", "stack", "classes", "barOutline"],
+        }
+    }
     /// Whether its shapes are parts of a whole, their sizes adding up to it: a grouped chart then
     /// only sums or counts, and a value of zero or below has no shape.
     pub fn is_whole(self) -> bool {
@@ -246,6 +257,12 @@ pub const CHART_RANGE_ENDS: [Rgba; 2] = [Rgba::rgb(0x2E, 0x8B, 0x57), Rgba::rgb(
 /// The colour of the line between a range's ends unless given a bar colour: a light grey.
 pub const CHART_RANGE_LINE: Rgba = Rgba::rgb(0xBD, 0xBD, 0xBD);
 
+/// Whether a range whose smallest value is `lo` ends its scale at `max` ([`range_axis`]): only a
+/// finite `max` above it; else at its largest value.
+pub fn range_reads_max(lo: f64, max: f64) -> bool {
+    max.is_finite() && max > lo
+}
+
 /// The scale a range (#5314) draws values from `lo` to `hi` on: from `lo` rounded down to a
 /// multiple of the power of ten under half their span (0.31 to 0.82 from 0.3), not from zero, as the
 /// rows' positions carry their values; to `max` when it is above `lo`, else to `hi`. A span of
@@ -254,7 +271,7 @@ pub fn range_axis(lo: f64, hi: f64, max: Option<f64>) -> Option<(f64, f64)> {
     if !(lo.is_finite() && hi.is_finite() && lo <= hi) {
         return None;
     }
-    let hi = max.filter(|m| m.is_finite() && *m > lo).unwrap_or(hi);
+    let hi = max.filter(|m| range_reads_max(lo, *m)).unwrap_or(hi);
     let ten = |v: f64| 10f64.powf(v.log10().floor());
     // Half the span, so one past a number's range is measured all the same.
     let half = hi / 2.0 - lo / 2.0;
@@ -514,6 +531,8 @@ pub struct ChartData {
     pub no_number2: usize,
     /// Drawn as a range, the rows (features, or groups) with only one of their two values, left out.
     pub one_end: usize,
+    /// Stored as a range, its `field2` isn't in the layer (deleted since, say): it is drawn as bars.
+    pub field2_gone: bool,
     /// Its group or stack values, with their pairs, would take more memory than [`tally_limit`]
     /// gives the tally (#4191): no bars were read, and `bars` is empty.
     pub too_many_values: bool,
@@ -566,6 +585,13 @@ pub struct ChartData {
 }
 
 impl ChartData {
+    /// Drawn as a range (#5314), its smallest and largest values, of both its fields, that are
+    /// numbers: what [`range_axis`] takes, and what its notices read.
+    pub fn range_span(&self) -> (f64, f64) {
+        let all = || self.bars.iter().map(|(v, _)| *v).chain(self.ends.iter().copied()).filter(|v| v.is_finite());
+        (all().fold(f64::INFINITY, f64::min), all().fold(f64::NEG_INFINITY, f64::max))
+    }
+
     /// The bars whose value is zero or below, which a form drawing parts of a whole
     /// ([`ChartForm::is_whole`]) draws no shape for: they have no area; those gathered in its Other
     /// bar too, which add nothing to its shape. A value that isn't finite

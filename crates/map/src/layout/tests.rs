@@ -2838,8 +2838,10 @@ fn a_range_pairs_two_fields_and_counts_rows_with_one_of_them() {
         let d = c.chart_data(&ds).unwrap();
         assert!(d.ends.is_empty() && d.one_end == 0, "{d:?}");
     }
-    // A second field the layer hasn't is no chart, as a first one is.
-    assert!(chart(serde_json::json!({"field": "mar", "field2": "gone", "form": "range"})).chart_data(&ds).is_none());
+    // A second field the layer hasn't draws it as bars, and says so.
+    let d = chart(serde_json::json!({"field": "mar", "field2": "gone", "form": "range"})).chart_data(&ds).unwrap();
+    assert_eq!((d.field2_gone, d.bars.len(), d.ends.len(), d.one_end, d.no_number), (true, 4, 0, 0, 2));
+    assert!(!chart(serde_json::json!({"field": "mar", "field2": "sep", "form": "range"})).chart_data(&ds).unwrap().field2_gone);
 }
 
 /// A range (#5314) is its own capability, with its second field and end colours, kept on a chart
@@ -2865,6 +2867,20 @@ fn a_ranges_fields_are_saved_when_set_and_its_look_has_its_own_defaults() {
     assert_eq!((ChartForm::from_code("Range"), ChartForm::Range.capability()), (Some(ChartForm::Range), Some("layout-chart-range")));
     assert!(chart_form_refusal(ChartForm::Range, None, StatKind::Sum, Some(" ")).is_some());
     assert!(chart_form_refusal(ChartForm::Range, Some("region"), StatKind::Max, Some("sep")).is_none());
+}
+
+/// Each form names the keys it doesn't read (#2860, #5314), which the commands say and the Format
+/// pane hides: a range reads its order, labels and maximum, not an Other row, classes or outline.
+#[test]
+fn each_chart_form_names_the_keys_it_doesnt_read() {
+    use crate::layout::ChartForm;
+    assert!(ChartForm::Bars.unread_keys().is_empty());
+    let range = ChartForm::Range.unread_keys();
+    for read in ["order", "hideLabels", "max", "labelAlign"] {
+        assert!(!range.contains(&read), "{read}");
+    }
+    assert_eq!(range, ["other", "orientation", "mirror", "stack", "classes", "barOutline"]);
+    assert!(ChartForm::Treemap.unread_keys().contains(&"max"));
 }
 
 /// A range's scale (#5314) starts at its smallest value rounded down, not at zero, and ends at its
