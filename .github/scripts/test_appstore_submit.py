@@ -459,6 +459,15 @@ class SubmitFlowTest(unittest.TestCase):
                 )
 
     def test_skips_when_version_is_already_in_review(self):
+        self.assert_skips_in_state("WAITING_FOR_REVIEW")
+
+    def test_skips_approved_and_other_post_submission_states(self):
+        for state in ("ACCEPTED", "WAITING_FOR_EXPORT_COMPLIANCE", "PREORDER_READY_FOR_SALE"):
+            with self.subTest(state=state):
+                self.assert_skips_in_state(state)
+
+    def assert_skips_in_state(self, state: str):
+        """Runs a submission for 3.13.0 found in `state` and checks it is skipped, not failed."""
         calls = []
 
         def request(method, url, headers, body):
@@ -472,7 +481,7 @@ class SubmitFlowTest(unittest.TestCase):
                             "id": "V_LIVE",
                             "attributes": {
                                 "versionString": "3.13.0",
-                                "appStoreState": "WAITING_FOR_REVIEW",
+                                "appStoreState": state,
                             },
                         }
                     ]
@@ -494,7 +503,7 @@ class SubmitFlowTest(unittest.TestCase):
         self.assertEqual(result["action"], "already_submitted")
         self.assertIsNone(result["submission_id"])
         self.assertEqual(len(calls), 2)
-        self.assertIn("WAITING_FOR_REVIEW", err.getvalue())
+        self.assertIn(state, err.getvalue())
 
     def test_failed_build_aborts_immediately(self):
         def request(method, url, headers, body):
