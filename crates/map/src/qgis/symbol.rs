@@ -1985,14 +1985,14 @@ impl Assistant {
         };
         let curve = d.children().find(|c| c.has_tag_name("Option") && c.attribute("name") == Some("curve"));
         // Straight: each point on the diagonal, and its ends at 0 and 1, past which QGIS holds the
-        // end points' values; or fewer than two points, which QGIS doesn't bend by.
+        // end points' values; or fewer than two values on an axis, which QGIS doesn't bend by.
         let straight = |c: Node<'_, '_>| {
             let axis = |name: &str| -> Option<Vec<f64>> {
                 option(c, name)?.split(',').filter(|v| !v.trim().is_empty()).map(|v| v.trim().parse().ok()).collect()
             };
             let (Some(x), Some(y)) = (axis("x"), axis("y")) else { return false };
             let whole = || x.iter().any(|v| *v <= 0.0) && x.iter().any(|v| *v >= 1.0);
-            x == y && (x.len() < 2 || whole())
+            x.len().min(y.len()) < 2 || (x == y && whole())
         };
         Some(Assistant {
             min: number("minValue")?,
@@ -2024,7 +2024,8 @@ fn size_range(property: Node, k: f64) -> Option<(SizeBy, f64)> {
     let named = |name: &str| {
         property.children().find(|c| c.has_tag_name("Option") && c.attribute("name") == Some(name)).and_then(|o| o.attribute("value"))
     };
-    let field = Some(named("field")?).filter(|f| named("type").map(str::trim) == Some("2") && !f.is_empty())?;
+    // (As long as a name may be: a longer one stays the expression, held to its length.)
+    let field = Some(named("field")?).filter(|f| named("type").map(str::trim) == Some("2") && !f.is_empty() && f.len() <= 256)?;
     let a = Assistant::of(property).filter(|a| !a.curved && a.ranges() && (a.max - a.min).is_finite())?;
     let scaling = match a.exponent {
         0.5 => SizeScaling::Area,

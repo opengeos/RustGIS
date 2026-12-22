@@ -7169,11 +7169,23 @@ fn an_assistants_scaling_carries_over() {
     assert!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), "{:?}", report.notes);
     let (l, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve("0,0.5,1")));
     assert!(matches!(l.renderer, crate::Renderer::Proportional { .. }) && report.notes.is_empty(), "{:?}", report.notes);
+    // A field's name too long for a layer's size by field comes in as the expression.
+    let long = field.replace("pop", &"p".repeat(257));
+    let (l, _) = read("marker", "size", &long, &range("3", "0.5", "1", ""));
+    assert!(matches!(l.renderer, crate::Renderer::Single(_)) && l.symbol_by.size.is_some(), "{:?}", l.renderer);
     // On the diagonal but short of its ends, QGIS bends the values past them; of one point it doesn't.
-    for (points, bent) in [("0.2,0.8", true), ("0,0.8", true), ("0,1", false), ("0.5", false), ("", false)] {
-        let curve = curve(points).replace("0,0.5,1", points);
+    for (x, y, bent) in [
+        ("0.2,0.8", "0.2,0.8", true),
+        ("0,0.8", "0,0.8", true),
+        ("0,1", "0,1", false),
+        ("0.5", "0.2", false),
+        ("0.5", "0.2,0.6,0.7", false),
+        ("0,1", "0.5", false),
+        ("", "", false),
+    ] {
+        let curve = curve("Y").replace("0,0.5,1", x).replace('Y', y);
         let (_, report) = read("marker", "size", field, &range("3", "0.5", "1", &curve));
-        assert_eq!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), bent, "{points:?}: {:?}", report.notes);
+        assert_eq!(report.notes.iter().any(|n| n.text.contains("curves drawn by hand")), bent, "{x:?} {y:?}: {:?}", report.notes);
     }
     // No range: every value at the first size.
     let (l, _) = read("marker", "size", field, &range("3", "1", "0", "").replace(r#"value="110""#, r#"value="10""#));

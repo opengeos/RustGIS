@@ -594,10 +594,11 @@ function or variable it lacks, or a field the layer hasn't, is noted and left ou
 
 A size (or a line's width) QGIS's size assistant scales from a field's range of values, straight or
 by area, with features of no value at the symbol's own size, comes in as RustGIS's own: Proportional
-Symbols for points of one symbol sized by area, else the layer's size by field (beside its classes, or a
-line's width). Any other assistant of a size, a width or an angle (Flannery's or another exponent, points
-of one symbol sized straight, another size for no value, an expression's values), and of a label's size or angle, comes in as the expression that
-scales as it does; a curve drawn by hand isn't followed (noted: its values scale without it), and a colour assistant isn't read, noted.
+Symbols for points of one symbol sized by area, else the layer's size by field (beside its classes,
+or a line's width). Any other assistant of a size, a width or an angle (Flannery's or another
+exponent, points of one symbol sized straight, another size for no value, an expression's values),
+and of a label's size or angle, comes in as the expression that scales as it does; a curve drawn by
+hand isn't followed (noted: its values scale without it), and a colour assistant isn't read, noted.
 
 The project's print layouts come in as [layouts](layouts.md) of the project, each page a layout of
 its own (a second page as `Plan (page 2)`), named as QGIS names them (numbered when the project has
