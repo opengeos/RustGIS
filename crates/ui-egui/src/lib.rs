@@ -12413,6 +12413,8 @@ const DEFAULTS_TO_ACTIVE_LAYER: &[&str] = &[
     // Enabled only while No Fill is on, which the sample has on no layer.
     "layer.restoreFill",
     "layer.reloadData",
+    // Enabled with a tile layer on the map and no layer active.
+    "layer.tone",
     "report.new",
     "report.open",
     "share.webLayer",

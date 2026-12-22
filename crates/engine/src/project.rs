@@ -211,6 +211,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layer-raster-mask",
     "layer-shadow",
     "layer-glow",
+    "layer-tone",
     "layer-credit",
     ATTENTION_EXCLUSIONS,
     "unique-keep-order",
