@@ -273,8 +273,13 @@ impl Form {
         let mut extent = Extent::EMPTY;
         let mut wound = 0;
         let n = ds.features.len();
-        // A row's box, for the covering's columns: none for a row with no geometry or an empty one.
-        let bx = |r: usize| ds.features.geometry(r).map(|g| g.extent()).filter(|e| !e.is_empty());
+        // The covering's corner columns: (leaf, corner, single precision, definition level).
+        let corner_leaves: Vec<(usize, usize, bool, i16)> = self
+            .leaves
+            .iter()
+            .enumerate()
+            .filter_map(|(k, &(leaf, max_def))| if let Leaf::Corner(c, single) = leaf { Some((k, c, single, max_def)) } else { None })
+            .collect();
         // The file written is held whole until it is read back: refused once it holds more than `most`.
         let past = || {
             DataError::Format(format!(
@@ -286,8 +291,7 @@ impl Form {
         for start in (0..n).step_by(self.group_rows) {
             let rows = start..n.min(start.saturating_add(self.group_rows));
             // The group's geometry types, the file's `bbox` and rings wound against the metadata.
-            // Each row's box is measured again where a covering column takes it, rather than kept
-            // for the whole group.
+            // The covering's boxes are measured as its columns are written, a batch at a time.
             for r in rows.clone() {
                 if (r - start) % BATCH_ROWS == 0 {
                     crate::progress::check()?;
@@ -306,8 +310,28 @@ impl Form {
             }
             let held = w.bytes_written();
             let mut rg = w.next_row_group().map_err(err)?;
+            // The covering's columns, encoded together at the first of them, each appended in turn.
+            let mut corners: Option<Vec<(usize, super::Chunk, usize)>> = None;
             for (k, &(leaf, max_def)) in self.leaves.iter().enumerate() {
                 crate::progress::check()?;
+                if let Leaf::Corner(..) = leaf {
+                    if corners.is_none() {
+                        let encoded = encode_corners(&corner_leaves, &leaves, &props, ds, rows.clone())?;
+                        let size = encoded.iter().fold(held, |n, (_, (bytes, _), _)| n.saturating_add(bytes.len()));
+                        if u64::try_from(size).unwrap_or(u64::MAX) > most {
+                            return Err(past());
+                        }
+                        corners = Some(encoded);
+                    }
+                    let mine = corners.as_mut().and_then(|all| all.iter().position(|e| e.0 == k).map(|at| all.swap_remove(at)));
+                    let (_, (bytes, closed), nulls) =
+                        mine.ok_or_else(|| DataError::Format("GeoParquet: a covering column wasn't encoded".into()))?;
+                    rg.append_column(&bytes, closed).map_err(err)?;
+                    if let Some(u) = unfit.get_mut(k) {
+                        *u += nulls;
+                    }
+                    continue;
+                }
                 let missed = std::cell::Cell::new(0usize);
                 // A null in a column that takes none, counted once here.
                 if max_def == 0 {
@@ -318,7 +342,8 @@ impl Form {
                         }
                         let null = match leaf {
                             Leaf::Geometry => ds.features.geometry(r).is_none(),
-                            Leaf::Corner(..) => bx(r).is_none(),
+                            // Counted as the covering is encoded.
+                            Leaf::Corner(..) => false,
                             Leaf::Field(f, _) => ds.features.value(r, f).is_null(),
                         };
                         nulls += usize::from(null);
@@ -409,19 +434,8 @@ impl Form {
                     Leaf::Geometry => {
                         put!(ByteArrayType, rows.clone().map(|r| ds.features.geometry(r).map(|g| ByteArray::from(crate::wkb::encode(g)))))
                     }
-                    Leaf::Corner(c, single) => {
-                        let corner = |e: Extent| match c {
-                            0 => e.min_x,
-                            1 => e.min_y,
-                            2 => e.max_x,
-                            _ => e.max_y,
-                        };
-                        if single {
-                            put!(FloatType, rows.clone().map(|r| bx(r).map(|e| outward(corner(e), c < 2))))
-                        } else {
-                            put!(DoubleType, rows.clone().map(|r| bx(r).map(&corner)))
-                        }
-                    }
+                    // Appended above, encoded together.
+                    Leaf::Corner(..) => return Err(DataError::Format("GeoParquet: a covering column out of place".into())),
                     Leaf::Field(f, enc) => {
                         let cells = rows.clone().map(|r| ds.features.value(r, f));
                         match enc {
@@ -580,6 +594,84 @@ fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
     let area: f64 =
         points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum();
     (area != 0.0).then_some(area > 0.0)
+}
+
+/// The covering's corner columns `corners` (leaf, corner, single precision, definition level) for
+/// `rows` of `ds`, encoded together a batch at a time, so each row's box is measured once for all
+/// four: each column's encoded chunk, and the rows with no box in a column that takes none, which
+/// it can't hold. Looks at Cancel before each batch.
+fn encode_corners(
+    corners: &[(usize, usize, bool, i16)],
+    leaves: &SchemaDescriptor,
+    props: &parquet::file::properties::WriterPropertiesPtr,
+    ds: &Dataset,
+    rows: std::ops::Range<usize>,
+) -> Result<Vec<(usize, super::Chunk, usize)>> {
+    use parquet::data_type::{DoubleType, FloatType};
+    let mut missed = vec![0usize; corners.len()];
+    let mut cancelled = false;
+    let descrs = corners.iter().map(|&(k, ..)| leaves.column(k)).collect();
+    let encoded = super::encode_columns(descrs, props, &mut |writers| {
+        let mut boxes: Vec<Option<Extent>> = Vec::with_capacity(BATCH_ROWS.min(rows.len()));
+        let (mut singles, mut doubles, mut defs) = (Vec::new(), Vec::new(), Vec::new());
+        for start in rows.clone().step_by(BATCH_ROWS) {
+            if crate::progress::check().is_err() {
+                cancelled = true;
+                return Err(parquet::errors::ParquetError::General("cancelled".into()));
+            }
+            boxes.clear();
+            boxes.extend(
+                (start..rows.end.min(start.saturating_add(BATCH_ROWS)))
+                    .map(|r| ds.features.geometry(r).map(|g| g.extent()).filter(|e| !e.is_empty())),
+            );
+            for ((c, &(_, corner, single, max_def)), nulls) in writers.iter_mut().zip(corners).zip(missed.iter_mut()) {
+                let at = |e: &Extent| match corner {
+                    0 => e.min_x,
+                    1 => e.min_y,
+                    2 => e.max_x,
+                    _ => e.max_y,
+                };
+                singles.clear();
+                doubles.clear();
+                defs.clear();
+                for b in &boxes {
+                    let value = match b {
+                        Some(e) => {
+                            defs.push(max_def);
+                            Some(at(e))
+                        }
+                        None if max_def > 0 => {
+                            defs.push(0);
+                            None
+                        }
+                        // The file isn't kept: the count refuses it.
+                        None => {
+                            *nulls += 1;
+                            Some(0.0)
+                        }
+                    };
+                    if let Some(v) = value {
+                        if single {
+                            singles.push(outward(v, corner < 2));
+                        } else {
+                            doubles.push(v);
+                        }
+                    }
+                }
+                let defs = (max_def > 0).then_some(defs.as_slice());
+                if single {
+                    c.typed::<FloatType>().write_batch(&singles, defs, None)?;
+                } else {
+                    c.typed::<DoubleType>().write_batch(&doubles, defs, None)?;
+                }
+            }
+        }
+        Ok(())
+    });
+    if cancelled {
+        return Err(DataError::Cancelled);
+    }
+    Ok(corners.iter().zip(encoded?).zip(missed).map(|((&(k, ..), chunk), nulls)| (k, chunk, nulls)).collect())
 }
 
 /// `value`, the value `v` takes in its column, counted in `missed` when there is none for a value.
