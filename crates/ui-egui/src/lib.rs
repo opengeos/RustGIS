@@ -5057,10 +5057,18 @@ impl RustGisApp {
     /// `layer`, as its Exclude… does: for the phone's layout check.
     #[cfg(any(test, feature = "testing"))]
     pub fn open_exclude_form(&mut self, layer: &str) {
+        // A project just opened clears the forms of the one before it as it is first seen.
+        self.ui.resolved_attention.observe(&self.session);
         if let Some(layer) = self.session.map().layer_by_name(layer) {
             self.ui.resolved_attention.excluding =
                 Some(diagnosticlog::Excluding::new(layer.instance_id(), diagnosticlog::ExcludeTarget::Row));
         }
+    }
+
+    /// Whether an Exclude is asking for its reason: for the phone's layout check.
+    #[cfg(any(test, feature = "testing"))]
+    pub fn exclude_form_open(&self) -> bool {
+        self.ui.resolved_attention.excluding.is_some()
     }
 
     /// Takes what the system's text field sent back for the reason of an Exclude in

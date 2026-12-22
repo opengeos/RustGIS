@@ -2502,10 +2502,70 @@ mod tests {
         assert_eq!(groups[0]["reason"], "Checked on site");
         assert_eq!(held.app.session.undo_depth(), depth + 1, "one Undo step");
         assert!(held.find("Exclude these 2").is_none(), "the form closed");
-        // What the field sends after the Exclude is done goes with it, unsaid.
+        // The field sending what was saved again loses nothing; a later change isn't kept, said once.
         let mark = held.app.session.notice_mark();
-        held.app.typed.push(Typed::Text { id: entry.id, text: "Checked on site!".into() });
+        held.app.typed.push(Typed::Text { id: entry.id.clone(), text: "Checked on site".into() });
         held.frame(Vec::new());
+        assert!(held.app.session.notices_since(mark).is_empty());
+        held.app.typed.push(Typed::Text { id: entry.id.clone(), text: "Checked on site!".into() });
+        held.app.typed.push(Typed::Text { id: entry.id, text: "Checked on site!!".into() });
+        held.frame(Vec::new());
+        let said: Vec<String> = held.app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("The reason's last change wasn't kept"), "{said:?}");
+    }
+
+    /// The box tapped again while its field is open: the field replaced can still send its last
+    /// text, which is kept until the new one sends some. A reason too long is cut, which is said
+    /// once, and what the field sends after Cancel goes unsaid.
+    #[test]
+    fn a_reason_field_opened_again_loses_nothing_typed() {
+        use std::sync::{Arc, Mutex};
+        let mut held = Held::new();
+        held.screen = Vec2::new(411.0, 1600.0);
+        let opened: Arc<Mutex<Vec<TextEntry>>> = Arc::default();
+        let log = opened.clone();
+        held.app.services.enter_text = Some(Box::new(move |entry| {
+            log.lock().unwrap().push(entry.clone());
+            Ok(())
+        }));
+        needing_attention(&mut held.app);
+        let badge = held.find("2 need attention").expect("the badge");
+        held.touch(&[badge.center()]);
+        held.app.map.toasts.clear();
+        held.app.open_exclude_form("Parcels");
+        for _ in 0..5 {
+            held.frame(Vec::new());
+        }
+        let hint = "Reason, such as: checked on site, drawn this way on purpose";
+        for _ in 0..2 {
+            let field = held.find(hint).expect("the reason's box");
+            held.touch(&[field.center()]);
+        }
+        let ids: Vec<String> = opened.lock().unwrap().iter().map(|entry| entry.id.clone()).collect();
+        assert_eq!(ids.len(), 2);
+        let mark = held.app.session.notice_mark();
+        let send = |held: &mut Held, id: &str, text: &str| {
+            held.app.typed.push(Typed::Text { id: id.into(), text: text.into() });
+            held.frame(Vec::new());
+        };
+        send(&mut held, &ids[0], "On site");
+        assert!(held.find("On site").is_some(), "the replaced field's last text is kept");
+        assert!(held.app.session.notices_since(mark).is_empty());
+        send(&mut held, &ids[1], "Surveyed");
+        send(&mut held, &ids[0], "Old");
+        assert!(held.find("Surveyed").is_some(), "newer text isn't replaced by older");
+        send(&mut held, &ids[1], &"x".repeat(501));
+        send(&mut held, &ids[1], &"x".repeat(502));
+        let said: Vec<String> = held.app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 2, "{said:?}");
+        assert!(said[0].starts_with("What an earlier text field sent"), "{said:?}");
+        assert!(said[1].contains("cut to its first 500 characters"), "{said:?}");
+        held.app.map.toasts.clear();
+        let cancel = held.find("Cancel").expect("Cancel");
+        held.touch(&[cancel.center()]);
+        let mark = held.app.session.notice_mark();
+        send(&mut held, &ids[1], "After Cancel");
         assert!(held.app.session.notices_since(mark).is_empty());
     }
 
@@ -2520,6 +2580,45 @@ mod tests {
         let mark = held.app.session.notice_mark();
         held.app.typed.push(Typed::Text { id: "attention:reason:7".into(), text: "Lo".into() });
         held.app.typed.push(Typed::Text { id: "attention:reason:7".into(), text: "Lost".into() });
+        held.frame(Vec::new());
+        let said: Vec<String> = held.app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("The reason typed wasn't kept"), "{said:?}");
+    }
+
+    /// A check that ends as the reason is typed closes the form, whose features may have changed:
+    /// the reason typed isn't kept, which is said once, even when its field's last text comes in
+    /// the same frame.
+    #[test]
+    fn a_reason_dropped_by_a_new_check_is_said_once() {
+        use std::sync::{Arc, Mutex};
+        let mut held = Held::new();
+        held.screen = Vec2::new(411.0, 1600.0);
+        let opened: Arc<Mutex<Vec<TextEntry>>> = Arc::default();
+        let log = opened.clone();
+        held.app.services.enter_text = Some(Box::new(move |entry| {
+            log.lock().unwrap().push(entry.clone());
+            Ok(())
+        }));
+        needing_attention(&mut held.app);
+        let badge = held.find("2 need attention").expect("the badge");
+        held.touch(&[badge.center()]);
+        held.app.map.toasts.clear();
+        let exclude = held.find("Exclude…").expect("the row's Exclude…");
+        held.touch(&[exclude.center()]);
+        for _ in 0..5 {
+            held.frame(Vec::new());
+        }
+        let field = held.find("Reason, such as: checked on site, drawn this way on purpose").expect("the reason's box");
+        held.touch(&[field.center()]);
+        let id = opened.lock().unwrap().last().cloned().expect("the system's field opened").id;
+        held.app.session.run("gp.run", &json!({"tool": "checkGeometry", "params": {"input": "Parcels"}})).unwrap();
+        let mark = held.app.session.notice_mark();
+        held.app.typed.push(Typed::Text { id: id.clone(), text: "On site".into() });
+        held.app.typed.push(Typed::Closed { id: id.clone(), failed: None });
+        held.frame(Vec::new());
+        assert!(!held.app.exclude_form_open());
+        held.app.typed.push(Typed::Text { id, text: "On site.".into() });
         held.frame(Vec::new());
         let said: Vec<String> = held.app.session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
         assert_eq!(said.len(), 1, "{said:?}");
