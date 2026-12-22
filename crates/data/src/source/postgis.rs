@@ -627,8 +627,30 @@ fn connect_candidates(config: &postgres::Config) -> Vec<postgres::Config> {
     use std::net::ToSocketAddrs;
     let ports = config.get_ports();
     let port_for = |i: usize| ports.get(i).or_else(|| ports.first()).copied().unwrap_or(5432);
-    // An explicit hostaddr is already an address, and no host is the default local socket.
-    if config.get_hosts().is_empty() || !config.get_hostaddrs().is_empty() {
+    if !config.get_hostaddrs().is_empty() {
+        if !config.get_hosts().is_empty() && config.get_hosts().len() != config.get_hostaddrs().len() {
+            return vec![config.clone()];
+        }
+        return config
+            .get_hostaddrs()
+            .iter()
+            .enumerate()
+            .map(|(i, addr)| {
+                let host = config.get_hosts().get(i).and_then(|host| match host {
+                    postgres::config::Host::Tcp(name) => Some(name.as_str()),
+                    #[cfg(unix)]
+                    postgres::config::Host::Unix(_) => None,
+                });
+                connect_config_at(config, host, Some(*addr), None, port_for(i))
+            })
+            .collect();
+    }
+    // No host is the default local socket.
+    if config.get_hosts().is_empty() {
+        return vec![config.clone()];
+    }
+    // A mismatched port list is the driver's error to report, not ours to pick a port for.
+    if ports.len() > 1 && ports.len() != config.get_hosts().len() {
         return vec![config.clone()];
     }
     let mut candidates = Vec::new();
@@ -701,6 +723,8 @@ fn connect_config_at(
     if let Some(addr) = hostaddr {
         one.hostaddr(addr);
     }
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     if let Some(path) = path {
         one.host_path(path);
@@ -741,7 +765,7 @@ fn connect_client(config: &postgres::Config, tls: &Tls, writable: bool) -> Resul
         let mut client = match attempt {
             Ok(client) => client,
             Err(e) => {
-                if refused_login(&e) {
+                if refused_login(&e) || e.as_db_error().is_some() {
                     return Err(connect_error(e));
                 }
                 last_error = Some(e);
