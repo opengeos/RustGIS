@@ -10724,16 +10724,20 @@ pub fn fields_read(tool: &str, param: &str, schema: &Dataset, params: &Json) -> 
             keep
         }
         // Join Field reads the key and the fields it transfers of its source, and nothing of its
-        // geometry. Without Transfer Fields it transfers them all, and a read of every field
-        // without geometry measured no faster than a whole read (slower in a GeoPackage, whose
-        // whole read runs on several threads): read whole then.
+        // geometry. Without Transfer Fields it transfers them all: every field, still without the
+        // geometry, which a GeoPackage reads on several threads as its whole read is.
         ("joinField", "joinTable") => {
             let mut p = params.as_object()?.clone();
             normalize_join_field_params(&mut p);
             let p = Json::Object(p);
             let mut keep = vec![find_field_case_insensitive(schema, s(&p, "joinField")).ok()?];
-            for name in transfer_fields(&p).ok()?? {
-                keep.push(find_field_case_insensitive(schema, &name).ok()?);
+            match transfer_fields(&p).ok()? {
+                Some(names) => {
+                    for name in names {
+                        keep.push(find_field_case_insensitive(schema, &name).ok()?);
+                    }
+                }
+                None => keep.extend(0..schema.fields.len()),
             }
             keep
         }

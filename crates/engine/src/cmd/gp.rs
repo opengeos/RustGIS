@@ -11256,11 +11256,22 @@ mod fields_alone_tests {
                 s.map_mut().layer_mut(id).unwrap().selection.clear();
             }
 
-            // Join Field without Transfer Fields transfers every field: read whole, which is no slower.
+            // Join Field without Transfer Fields transfers every field: all of them are read, and
+            // no geometry, with the same table and notices as on the layer read whole.
             let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "joinField");
-            let params = json!({"target": "keys", "targetField": "note", "joinTable": "pts"});
+            let params = json!({"target": "keys", "targetField": "note", "joinTable": "pts", "output": "joinedAll"});
             let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
             assert_eq!(data["pts"].fields.len(), 4);
+            assert!((0..300).all(|r| data["pts"].features.geometry(r).is_none()), "{}", path.display());
+            let cmd = json!({"tool": "joinField", "params": params});
+            let marks = (streamed.notice_mark(), whole.notice_mark());
+            streamed.run("gp.run", &cmd).unwrap();
+            whole.run("gp.run", &cmd).unwrap();
+            let said = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+            assert_eq!(said(&streamed, marks.0), said(&whole, marks.1), "{}", path.display());
+            let (a, b) = (&streamed.project.tables.last().unwrap().dataset, &whole.project.tables.last().unwrap().dataset);
+            assert_eq!((&a.name, &a.fields), (&b.name, &b.fields), "{}", path.display());
+            assert_eq!(a.features, b.features, "{}", path.display());
 
             // A definition query tests its own fields: the layer is read whole.
             let id = streamed.map().layer_by_name("pts").unwrap().id;
