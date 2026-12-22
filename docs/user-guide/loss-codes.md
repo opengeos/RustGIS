@@ -465,7 +465,9 @@ Unsupported details of a saved data source were left out when this session repla
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
 
-**Where you see it:** opening a project or importing a layout file.
+**Where you see it:** opening a project or importing a layout file; exporting a layout, or changing
+the element, when a bivariate key's layer, or its frame's map, is no longer there, so the key draws
+an empty placeholder.
 
 **What to do:** Correct the file so it holds the item referred to, or add what was left out again.
 
