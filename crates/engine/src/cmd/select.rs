@@ -692,7 +692,7 @@ pub(super) enum Checked {
     /// A domain's count of the values outside it.
     Domain,
     /// Data Engineering, Exploratory Analysis without a definition query, or Find Similar
-    /// (which ignores the definition query).
+    /// (whose ranking ignores the definition query; its selection still applies it).
     Analysis,
     /// Exploratory Analysis when a definition query filters the layer.
     FilteredAnalysis,
