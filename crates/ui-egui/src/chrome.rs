@@ -628,7 +628,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         // A list of up to 40 scales is taller than a short window: it scrolls.
         egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
             for s in scales {
-                if ui.selectable_label(current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
+                if crate::widgets::choice_row(ui, current == Some(s), format!("1:{}", crate::ribbon::fmt_thousands(s))).clicked() {
                     let _ = app.run("map.setScale", json!({"scale": s}));
                     ui.close();
                 }
@@ -803,8 +803,12 @@ fn source_open_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
     sep(ui, t);
     ui.spinner();
     let mut cancel = size.cancel_first(ui, cancellable);
-    // A DuckDB table converted again as its project opens (#4605) is opened, not read for dates.
-    let label = if sources.iter().any(|(source, _)| source.lidar_crs.is_some() || source.is_database() || source.duckdb.is_some()) {
+    // A GDAL layer or DuckDB table converted again as its project opens (#4605, #5113) is opened,
+    // not read for dates.
+    let label = if sources
+        .iter()
+        .any(|(source, _)| source.lidar_crs.is_some() || source.is_database() || source.duckdb.is_some() || source.reconverting())
+    {
         tl!("Opening layers…")
     } else {
         tl!("Reading dates…")
