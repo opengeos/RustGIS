@@ -718,14 +718,14 @@ pub(crate) fn apply_georef(r: Raster, fit: &Value) -> Result<Raster, String> {
     if r.overview.is_some() {
         return Err("the picture is too large to read whole here: its fit is in the pixels of the whole picture".into());
     }
-    // The points are in the pixels of the file the fit was made on: another size is another picture.
-    if let Some([w, h]) = fit.get("sourceSize").and_then(Value::as_array).map(Vec::as_slice)
-        && (w.as_u64(), h.as_u64()) != (Some(u64::from(r.width)), Some(u64::from(r.height)))
-    {
-        return Err(format!(
-            "the file is {} × {} pixels, not the {w} × {h} its fit was made on: Apply Control Points again",
-            r.width, r.height
-        ));
+    // The points are in the pixels of the file the fit was made on: another size is another picture. A fit
+    // without its size, or with one that isn't two whole numbers, is refused too, not warped unchecked.
+    let made_on = fit.get("sourceSize").and_then(Value::as_array).and_then(|a| match a.as_slice() {
+        [w, h] => Some((w.as_u64()?, h.as_u64()?)),
+        _ => None,
+    });
+    if made_on != Some((u64::from(r.width), u64::from(r.height))) {
+        return Err(format!("the file is {} × {} pixels, not the size its fit was made on: Apply Control Points again", r.width, r.height));
     }
     let (plan, _, _, notes) = warp_plan_of(fit, &Arc::new(r))?;
     let lost = plan.source.lost.clone();
