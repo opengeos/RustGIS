@@ -2,7 +2,7 @@
 //! in a list: the order a GeoPackage's spatial index is loaded in, and a GeoParquet's rows when an
 //! export writes them by location, so each row group covers a small area.
 
-use crate::{Features, Result};
+use crate::{DataError, Features, Result};
 use rustgis_geom::Extent;
 
 /// The distance along a Hilbert curve of 2^16 by 2^16 cells at which the cell `(x, y)` lies.
@@ -81,14 +81,18 @@ type Slot = (u64, usize);
 /// The rows of `features` in Hilbert order of the centres of their boxes, as indexes: ties, and
 /// rows without a place (no geometry or an empty one), which come last, keep their order, so the
 /// same layer gives the same order each time. Holds 16 bytes a row while it sorts, 24 for a moment
-/// as the indexes are taken out, and 8 a row after. The boxes are found twice, once for the grid and once for the places, on up to
-/// [`crate::threads::max`] threads from [`crate::io::conversion_threads`] rows on, each looking
-/// at Cancel between pieces of rows; the sort is one step without a check.
+/// as the indexes are taken out, and 8 a row after, each reserved first: when it can't be had the
+/// export is refused, saying `"spatialOrder": false` leaves the order out. The boxes are found
+/// twice, once for the grid and once for the places, on up to [`crate::threads::max`] threads
+/// from [`crate::io::conversion_threads`] rows on, each looking at Cancel between pieces of rows;
+/// the sort is one step without a check.
 pub(crate) fn order(features: &Features) -> Result<Vec<usize>> {
     let n = features.len();
     let threads = crate::io::conversion_threads(n);
     let centre_of = |i: usize| features.geometry(i).and_then(|g| centre(&g.extent()));
-    let mut keys: Vec<Slot> = (0..n).map(|i| (u64::MAX, i)).collect();
+    let mut keys: Vec<Slot> = Vec::new();
+    keys.try_reserve_exact(n).map_err(|_| no_memory())?;
+    keys.extend((0..n).map(|i| (u64::MAX, i)));
     // The grid over every centre, then each row's place on it.
     let grids = on_pieces(&mut keys, threads, &|slots| {
         let mut grid = Grid::EMPTY;
@@ -109,19 +113,27 @@ pub(crate) fn order(features: &Features) -> Result<Vec<usize>> {
     crate::progress::check()?;
     keys.sort_unstable();
     crate::progress::check()?;
-    Ok(keys.into_iter().map(|(_, i)| i).collect())
+    let mut rows = Vec::new();
+    rows.try_reserve_exact(n).map_err(|_| no_memory())?;
+    rows.extend(keys.into_iter().map(|(_, i)| i));
+    Ok(rows)
+}
+
+/// The refusal when the order's memory can't be had.
+fn no_memory() -> DataError {
+    DataError::Format("not enough memory to order the rows by location: export with \"spatialOrder\": false".into())
 }
 
 /// Runs `work` on each piece of [`PIECE`] of `slots`, looking at Cancel before each, on up to
 /// `threads` threads, this one among them, each taking the next piece until none are left or one
 /// has failed (the run's probe installed on each); a thread the OS refuses leaves its share to the
-/// others. Returns the pieces' results, in no particular order.
+/// others. Returns the pieces' results, in no particular order; a poisoned lock fails the run.
 fn on_pieces<T: Send>(slots: &mut [Slot], threads: usize, work: &(dyn Fn(&mut [Slot]) -> Result<T> + Sync)) -> Result<Vec<T>> {
     let jobs = std::sync::Mutex::new(slots.chunks_mut(PIECE));
-    let next = || jobs.lock().ok().and_then(|mut j| j.next());
+    let next = || jobs.lock().map(|mut j| j.next()).map_err(|_| DataError::Format("the rows couldn't be ordered by location".into()));
     let run = || -> Result<Vec<T>> {
         let mut out = Vec::new();
-        while let Some(piece) = next() {
+        while let Some(piece) = next()? {
             crate::progress::check()?;
             out.push(work(piece)?);
         }
