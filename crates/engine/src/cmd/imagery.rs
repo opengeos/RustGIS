@@ -728,7 +728,10 @@ fn warp_plan(
     keep_source_check(s, p)?;
     let (mut plan, path, new_layer, notes) = warp_plan_of(p, r)?;
     if p.get("keepSource") == Some(&Value::Bool(true)) {
-        plan.from_file = raster_name(s.map(), p).ok().and_then(|n| s.map().layer_by_name(n)).and_then(|l| l.raster.clone()).map(Box::new);
+        // Never the layer's own warped pixels: a missing layer is an error, not a second warp over the first.
+        let layer = raster_name(s.map(), p)?;
+        let raster = s.map().layer_by_name(layer).and_then(|l| l.raster.clone()).ok_or("keepSource: no such raster layer")?;
+        plan.from_file = Some(Box::new(raster));
     }
     Ok((plan, path, new_layer, notes))
 }
@@ -855,7 +858,9 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
             report_resampled_classes(s, r, held, &used);
         }
     }
-    if let Some((fw, fh)) = r.overview {
+    // A kept scan is warped from its whole file, not from the overview its layer may hold.
+    let keep = p.get("keepSource") == Some(&Value::Bool(true));
+    if let Some((fw, fh)) = r.overview.filter(|_| !keep) {
         s.notify_loss(
             rustgis_data::loss::LossCode::ApproximatedOverview,
             crate::notice_text::NoticeText::format(
@@ -872,7 +877,6 @@ fn warp_to_fit(s: &mut Session, p: &Value, layer: &str, r: &Arc<Raster>) -> CmdR
         info["warpedFromOverview"] = json!({"width": r.width, "height": r.height, "of": [fw, fh]});
     }
     // A kept scan holds only the warp's pixels (no GeoTIFF is made of them); its file and the fit stay.
-    let keep = p.get("keepSource") == Some(&Value::Bool(true));
     // A file written is the layer's source; without one the pixels are kept in the project.
     let rl = match (out, &path) {
         (WarpOut::Raster(out), None) if keep => kept_source(s, layer, Arc::new(*out), p)?,
