@@ -2048,7 +2048,7 @@ impl Session {
         render::rustgis_tiles::remote::install();
         map::raster::set_in_place_reader(render::rustgis_tiles::cog::raster::overview);
         // A scan fitted to control points is warped again as its project opens.
-        map::raster::set_georef_applier(crate::cmd::imagery::apply_georef);
+        cmd::imagery::register_georef();
         // A large tiled GeoTIFF on this computer is read in place too, on the desktop (#2761).
         #[cfg(not(target_arch = "wasm32"))]
         map::raster::set_tiled_probe(crate::cmd::raster::tiled_in_place);

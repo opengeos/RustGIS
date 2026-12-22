@@ -2620,6 +2620,8 @@ impl Project {
         defer_point_clouds: bool,
         styles_only: bool,
     ) -> Result<(Project, Named), String> {
+        // A scan fitted to control points is warped as its layer is read, before any session is made.
+        crate::cmd::imagery::register_georef();
         // Text is checked for its format before its project is read. A file read in passes is
         // read once for the project, and again for its format only where that can refuse it:
         // the project unread, `requires` there, or a newer format. Either way nothing it holds

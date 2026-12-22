@@ -1816,7 +1816,10 @@ impl RasterLayer {
     /// Whether it is a scan laid over the view that is read from a file on this computer or held bytes:
     /// what a fit kept on the layer (`keepSource`) is made again from.
     pub fn is_keepable_scan(&self) -> bool {
-        self.placement.is_some() && (self.embedded.is_some() || self.path.as_deref().is_some_and(crate::paths::is_local))
+        // One read at reduced size is not the file's pixels: kept for a fit only when read whole.
+        self.placement.is_some()
+            && self.data.as_ref().is_none_or(|d| d.overview.is_none())
+            && (self.embedded.is_some() || self.path.as_deref().is_some_and(crate::paths::is_local))
     }
 
     /// The scan as its file reads, laid as it was when added and not yet fitted ([`RasterLayer::georef`]

@@ -640,7 +640,12 @@ impl WarpPlan {
                         ));
                     }
                 }
-                Arc::new(layer.read_source()?)
+                let source = layer.read_source()?;
+                // The file may have been replaced since the fit: its points are not in another picture's pixels.
+                if made_on.is_some_and(|size| size != (u64::from(source.width), u64::from(source.height))) {
+                    return Err("the file is not the size its fit was made on: Repair Data Source to the picture it was made on".into());
+                }
+                Arc::new(source)
             }
             None => self.source.clone(),
         };
@@ -728,6 +733,12 @@ fn fit_of(p: &Value) -> Value {
     Value::Object(kept.iter().filter_map(|k| p.get(*k).filter(|v| !v.is_null()).map(|v| ((*k).to_string(), v.clone()))).collect())
 }
 
+/// Lets the map crate warp a scan onto its fit as it is read: set again by every project read and session,
+/// so no read runs before it.
+pub(crate) fn register_georef() {
+    rustgis_map::raster::set_georef_applier(apply_georef);
+}
+
 /// A scan warped onto the fit its layer keeps ([`rustgis_map::RasterLayer::georef`]), as its file is
 /// read: on the reader's thread, with Cancel looked at as the warp goes. Registered with the map crate.
 pub(crate) fn apply_georef(r: Raster, fit: &Value) -> Result<Raster, String> {
@@ -743,7 +754,10 @@ pub(crate) fn apply_georef(r: Raster, fit: &Value) -> Result<Raster, String> {
         _ => None,
     });
     if made_on != Some((u64::from(r.width), u64::from(r.height))) {
-        return Err(format!("the file is {} × {} pixels, not the size its fit was made on: Apply Control Points again", r.width, r.height));
+        return Err(format!(
+            "the file is {} × {} pixels, not the size its fit was made on: Repair Data Source to the picture it was made on",
+            r.width, r.height
+        ));
     }
     let (plan, _, _, notes) = warp_plan_of(fit, &Arc::new(r))?;
     let lost = plan.source.lost.clone();
