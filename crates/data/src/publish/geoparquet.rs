@@ -25,14 +25,15 @@ use std::path::Path;
 /// 4. The layer, written, reads back as the layer: every value its column couldn't hold (a whole
 ///    number past an INT32, a decimal single precision rounds, a time between a column's
 ///    milliseconds) is named, and anything else that reads back otherwise refuses the write.
-/// 5. When the `geo` metadata says rings wind counterclockwise with planar edges, a ring wound the
-///    other way (an exterior counterclockwise, a hole clockwise, by its signed area), the file's
-///    own rings too, is turned, and how many were, in how many rows, is said: the shape is the
-///    same, its vertices in the other order. A ring with no net area (a figure-eight) has no way
-///    round and is written as it is, and counted in the same notice. A ring that loops around a
-///    pole is written as it is, without a notice, as its winding says which side is inside. (A
-///    file with spherical edges, whose winding says the same of every ring, doesn't read
-///    losslessly and is refused under 1.)
+/// 5. When the `geo` metadata says rings wind counterclockwise, a ring wound the other way (an
+///    exterior counterclockwise, a hole clockwise, at its lowest, then leftmost, vertex, so a ring
+///    that crosses itself turns as its outline does), the file's own rings too, is turned, and how
+///    many were, in how many rows, is said: the shape is the same, its vertices in the other order.
+///    A ring with no way round (its points in a line, or too few) is written as it is, and
+///    counted in the same notice. In longitude and latitude, a ring that loops around a pole is
+///    written as it is, without a notice, as its winding says which side is inside. (A file with
+///    spherical edges, whose winding says the same of every ring, doesn't read losslessly and is
+///    refused under 1.)
 ///
 /// The file keeps its columns, their order and types, each column's codec (at that codec's
 /// default level: a file doesn't record the level it was written at), its largest row group's
@@ -167,7 +168,7 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     }
     if written.flat > 0 {
         let (k, s) = (written.flat, plural(written.flat));
-        wound.push(format!("{k} ring{s} with no net area left as {}", if k == 1 { "it was" } else { "they were" }));
+        wound.push(format!("{k} ring{s} with no area left as {}", if k == 1 { "it was" } else { "they were" }));
     }
     if !wound.is_empty() {
         notes.push(crate::loss::Note::plain(format!("{}: {}", path.display(), wound.join("; "))));
@@ -647,37 +648,52 @@ mod tests {
         assert!(wound_as_declared(&path));
     }
 
-    /// A ring with no net area (a figure-eight whose lobes cancel) has no way round: it is written
-    /// as it is and counted in the same notice as the rings turned.
+    /// A ring with no way round (its points in a line) is written as it is and counted in the
+    /// same notice as the rings turned; a figure-eight turns as its outline does, here
+    /// counterclockwise, so it is kept with nothing said of it.
     #[test]
-    fn rings_with_no_net_area_are_left_and_counted() {
+    fn rings_with_no_way_round_are_left_and_counted() {
         let cw = |x: f64| polygon(&[(x, 0.), (x, 1.), (x + 1., 1.), (x + 1., 0.), (x, 0.)]);
-        let eight = polygon(&[(0., 0.), (1., 1.), (1., 0.), (0., 1.), (0., 0.)]);
+        let line = polygon(&[(0., 0.), (1., 1.), (2., 2.), (0., 0.)]);
         let dir = tempfile::tempdir().unwrap();
         let declared = r#","orientation":"counterclockwise""#;
-        let path = written_fixture_of(dir.path(), None, false, declared, [eight, cw(2.0), cw(4.0)], "Polygon", |b| b);
+        let path = written_fixture_of(dir.path(), None, false, declared, [line, cw(2.0), cw(4.0)], "Polygon", |b| b);
         let (mut ds, sync) = read(&path);
         let n = ds.field_index("n").unwrap();
         ds.features.set_value(1, n, Value::Int(9));
         let published = geoparquet(&ds, &path, &sync).unwrap();
         let said: Vec<String> = published.notes.iter().map(|note| note.as_str().to_string()).collect();
-        let meant = "2 rings in 2 rows rewound to match the file's declared orientation; 1 ring with no net area left as it was";
+        let meant = "2 rings in 2 rows rewound to match the file's declared orientation; 1 ring with no area left as it was";
         assert!(said.len() == 1 && said[0].ends_with(meant), "{said:?}");
+        assert_eq!(read(&path).0.features.geometry(0), Some(&rings(&[&[(0., 0.), (1., 1.), (2., 2.)]])));
+
+        let eight = [(0., 0.), (1., 1.), (1., 0.), (0., 1.), (0., 0.)];
+        let dir = tempfile::tempdir().unwrap();
+        let ccw = |x: f64| polygon(&[(x, 0.), (x + 1., 0.), (x + 1., 1.), (x, 1.), (x, 0.)]);
+        let path = written_fixture_of(dir.path(), None, false, declared, [polygon(&eight), ccw(2.0), ccw(4.0)], "Polygon", |b| b);
+        let (mut ds, sync) = read(&path);
+        ds.features.set_value(1, n, Value::Int(9));
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
         assert_eq!(read(&path).0.features.geometry(0), Some(&rings(&[&[(0., 0.), (1., 1.), (1., 0.), (0., 1.)]])));
     }
 
     /// Where a ring's winding says which side is inside, the ring is kept as the layer holds it,
-    /// with nothing said of its winding: a ring that loops around a pole in a file whose edges are
-    /// planar is published unturned. A file whose edges are spherical isn't read losslessly (its
+    /// with nothing said of its winding: a ring of longitudes and latitudes that loops around a
+    /// pole in a file whose edges are planar is published unturned. The same coordinates in Web
+    /// Mercator are metres, loop around nothing, and are turned as any ring. A file whose edges are spherical isn't read losslessly (its
     /// edges are read as straight lines), so it is refused with nothing written, its clockwise
     /// ring untouched.
     #[test]
     fn rings_whose_winding_says_their_inside_are_kept() {
         let cw: &[(f64, f64)] = &[(0., 0.), (0., 1.), (1., 1.), (1., 0.)];
         let around: &[(f64, f64)] = &[(0., 80.), (-120., 80.), (120., 81.)];
+        let mercator = r#","orientation":"counterclockwise","crs":{"type":"ProjectedCRS","name":"WGS 84 / Pseudo-Mercator","id":{"authority":"EPSG","code":3857}}"#;
+        let metres: &[(f64, f64)] = &[(0., 0.), (150., 80.), (300., 0.)];
         for (declared, ring, spherical) in [
             (r#","orientation":"counterclockwise","edges":"spherical""#, cw, true),
             (r#","orientation":"counterclockwise""#, around, false),
+            (mercator, metres, false),
         ] {
             let closed: Vec<(f64, f64)> = ring.iter().chain(ring.first()).copied().collect();
             let dir = tempfile::tempdir().unwrap();
@@ -692,10 +708,20 @@ mod tests {
                     assert!(e.to_string().contains("spherical"), "{e}");
                     assert!(std::fs::read(&path).unwrap() == before);
                 }
-                Ok(published) if !spherical => {
+                Ok(published) if ring == around => {
                     assert!(published.notes.is_empty(), "{:?}", published.notes);
                     let back = read(&path).0;
                     assert!((0..3).all(|r| back.features.geometry(r) == Some(&rings(&[ring]))));
+                }
+                Ok(published) if !spherical => {
+                    let said: Vec<String> = published.notes.iter().map(|note| note.as_str().to_string()).collect();
+                    assert!(
+                        said.len() == 1 && said[0].ends_with("3 rings in 3 rows rewound to match the file's declared orientation"),
+                        "{said:?}"
+                    );
+                    let back = read(&path).0;
+                    let turned = rings(&[&[(0., 0.), (300., 0.), (150., 80.)]]);
+                    assert!((0..3).all(|r| back.features.geometry(r) == Some(&turned)));
                 }
                 other => panic!("{declared}: {:?}", other.map(|p| p.notes)),
             }

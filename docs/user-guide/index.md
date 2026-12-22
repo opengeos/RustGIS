@@ -685,10 +685,11 @@ pandas range index is updated for the rows written. A row group's declared sort 
 and the publish says so; key-value metadata kept on a column chunk is lost without a notice, as
 RustGIS can't read it yet ([#5421](https://github.com/opengeos/RustGIS/issues/5421)). When the
 `geo` metadata says polygon rings wind counterclockwise, a ring wound the other way is turned, an
-outer ring to counterclockwise and a hole to clockwise (by its signed area), including any the file
-held the other way; the publish says how many rings in how many rows it turned. The shapes are the
-same, their points in the other order. A ring with no net area, such as a figure-eight, has no way
-round and is written as it is, and the same notice counts it. A ring that loops around a pole is
+outer ring to counterclockwise and a hole to clockwise (judged at its lowest, then leftmost, point,
+so a ring that crosses itself turns as its outline does), including any the file held the other
+way; the publish says how many rings in how many rows it turned. The shapes are the same, their
+points in the other order. A ring with no way round, its points in a line, is written as it is,
+and the same notice counts it. In longitude and latitude, a ring that loops around a pole is
 written as it is, as its winding says which side is inside. It refuses, with nothing written, when:
 
 - the file changed since the layer was read, or reads otherwise now;

@@ -57,6 +57,9 @@ pub(crate) struct Form {
     /// clockwise (holes) with planar edges, which the rings written must then do. With spherical
     /// edges a ring's winding says which side is inside, so the rings are written as they are.
     counterclockwise: bool,
+    /// Whether its coordinates are longitudes and latitudes, where a ring can loop around a pole
+    /// ([`rustgis_geom::ring_pole_turns`]); in any other system that count means nothing.
+    geographic: bool,
     /// Whether the geometry column is Parquet's `GEOMETRY` type (GeoParquet 2.0), whose row
     /// groups' statistics give their box and geometry types.
     native: bool,
@@ -164,6 +167,7 @@ impl ParquetSource {
             counterclockwise: self.orientation().is_some_and(|o| o.eq_ignore_ascii_case("counterclockwise"))
                 && !self.edges().is_some_and(|e| e.eq_ignore_ascii_case("spherical")),
             native,
+            geographic: self.reproject.crs().is_geographic(),
             bloom,
             sorted_by,
             group_bytes,
@@ -257,8 +261,7 @@ pub(crate) struct Written {
     /// The rings written wound the other way to match the orientation the file's `geo` metadata
     /// gives, and the rows they are in.
     pub(crate) rewound: (usize, usize),
-    /// The rings with no net area (a figure-eight whose lobes cancel, a ring that encloses
-    /// nothing), written as they were: no way round is theirs.
+    /// The rings with no way round (their points in a line, or too few), written as they were.
     pub(crate) flat: usize,
 }
 
@@ -269,14 +272,14 @@ const BATCH_ROWS: usize = 16_384;
 
 impl Form {
     /// How many of `g`'s rings writing it turns, and how many it leaves as they are for having
-    /// no net area ([`wind`]), without building anything.
+    /// no way round ([`wind`]), without building anything.
     fn winding(&self, g: &crate::Geometry) -> (usize, usize) {
         let crate::Geometry::Polygon(polygons) = g else { return (0, 0) };
         if !self.counterclockwise {
             return (0, 0);
         }
         let rings = polygons.iter().flat_map(|rings| rings.iter().enumerate());
-        rings.fold((0, 0), |(turned, flat), (i, ring)| match wind(i, ring) {
+        rings.fold((0, 0), |(turned, flat), (i, ring)| match wind(i, ring, self.geographic) {
             Wind::Turn => (turned + 1, flat),
             Wind::Flat => (turned, flat + 1),
             Wind::Keep => (turned, flat),
@@ -296,7 +299,11 @@ impl Form {
                 rings
                     .iter()
                     .enumerate()
-                    .map(|(i, ring)| if wind(i, ring) == Wind::Turn { ring.iter().rev().copied().collect() } else { ring.clone() })
+                    .map(
+                        |(i, ring)| {
+                            if wind(i, ring, self.geographic) == Wind::Turn { ring.iter().rev().copied().collect() } else { ring.clone() }
+                        },
+                    )
                     .collect()
             })
             .collect();
@@ -640,21 +647,23 @@ fn outward(x: f64, low: bool) -> f32 {
 }
 
 /// What writing ring `i` of a polygon (0 its exterior) does where the file says rings wind
-/// counterclockwise: an exterior counterclockwise, a hole clockwise, by its signed area.
+/// counterclockwise: an exterior counterclockwise, a hole clockwise, as [`turn`] tells it.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Wind {
     /// Wound the other way: turned.
     Turn,
-    /// Wound as the file says, or a ring that loops around a pole
+    /// Wound as the file says, or a ring of longitudes and latitudes that loops around a pole
     /// ([`rustgis_geom::ring_pole_turns`]), whose winding says which side is inside: written as it is.
     Keep,
-    /// No net area, so no way round: written as it is, and counted.
+    /// No way round ([`turn`] can't tell: its points in a line, or too few): written as it is,
+    /// and counted.
     Flat,
 }
 
-/// How ring `i` of a polygon is written ([`Wind`]).
-fn wind(i: usize, ring: &[rustgis_geom::Coord]) -> Wind {
-    if rustgis_geom::ring_pole_turns(ring) != 0 {
+/// How ring `i` of a polygon is written ([`Wind`]), its coordinates longitudes and latitudes
+/// when `geographic`.
+fn wind(i: usize, ring: &[rustgis_geom::Coord], geographic: bool) -> Wind {
+    if geographic && rustgis_geom::ring_pole_turns(ring) != 0 {
         return Wind::Keep;
     }
     match turn(ring) {
@@ -664,12 +673,30 @@ fn wind(i: usize, ring: &[rustgis_geom::Coord]) -> Wind {
     }
 }
 
-/// Which way `ring` turns, by its signed area: `Some(true)` counterclockwise, `None` when it
-/// encloses nothing (a ring that crosses itself counts as its net area does). Measured from the
-/// first point, so large projected coordinates don't round a small ring's area away.
+/// Which way `ring` turns: `Some(true)` counterclockwise, `None` when it encloses nothing. Taken at
+/// its lowest, then leftmost, vertex, a corner of its convex hull, where even a ring that crosses
+/// itself turns as its outline does; by the signed area when that vertex's neighbours are in line
+/// with it.
 fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
-    let o = ring.first()?;
-    let area: f64 = ring.iter().zip(ring.iter().cycle().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum();
+    // The closing point repeats the first.
+    let points = match (ring.first(), ring.last()) {
+        (Some(a), Some(b)) if ring.len() > 1 && a == b => ring.get(..ring.len() - 1)?,
+        _ => ring,
+    };
+    let n = points.len();
+    let (at, low) = points.iter().enumerate().min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))?;
+    // The nearest points before and after it that aren't the same point.
+    let prev = (1..n).map(|k| points.get((at + n - k) % n)).find(|p| p.is_some_and(|p| p != low))??;
+    let next = (1..n).map(|k| points.get((at + k) % n)).find(|p| p.is_some_and(|p| p != low))??;
+    let cross = (low.x - prev.x) * (next.y - low.y) - (low.y - prev.y) * (next.x - low.x);
+    if cross != 0.0 {
+        return Some(cross > 0.0);
+    }
+    // Twice the signed area, from the first point, so large projected coordinates don't round a
+    // small ring's area away.
+    let o = points.first()?;
+    let area: f64 =
+        points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum();
     (area != 0.0).then_some(area > 0.0)
 }
 
@@ -868,7 +895,7 @@ mod tests {
         assert!(form.native);
         form.counterclockwise = true;
         let (ds, _) = crate::source::materialize(&src).unwrap();
-        let written = form.write(&ds).unwrap();
+        let written = form.write(&ds, u64::MAX).unwrap();
         assert_eq!(written.rewound, (1, 1));
         let (back, _) = crate::source::materialize(&ParquetSource::open_bytes(written.bytes, "t.parquet").unwrap()).unwrap();
         let ccw: Vec<Coord> = cw.iter().rev().copied().collect();
