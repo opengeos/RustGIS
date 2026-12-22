@@ -752,7 +752,8 @@ impl RasterLayer {
             time_zarr: None,
             placement: self.placement,
             scan_exif: self.placement.and(self.scan_exif),
-            georef: None,
+            // Its read applied the fit, so the layer keeps it.
+            georef: self.georef.clone(),
             rows: None,
             // Kept for a GrADS descriptor whose read kept its UNDEF cells: another file has no
             // UNDEF, and one with none to keep (a NaN UNDEF, no cell equal to it) has no choice.

@@ -12513,6 +12513,15 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     u.run("project.openText", &json!({"text": text})).unwrap();
     let lost = raster(&u);
     assert!(lost.data.is_none() && lost.georef.is_some());
+    // Pointed at the file again (Repair Data Source), it is warped as it was and keeps the fit.
+    let moved = dir.join("plate-moved.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&moved, image::ImageFormat::Png)
+        .unwrap();
+    u.run("layer.repairSource", &json!({"layer": "plate", "path": moved.display().to_string()})).unwrap();
+    let repaired = raster(&u);
+    assert!(repaired.georef.is_some(), "the repair keeps the fit");
+    assert_eq!(repaired.data.clone().unwrap().transform, twice.transform, "and draws it");
     std::fs::remove_dir_all(&dir).ok();
 }
 
