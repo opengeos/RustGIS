@@ -164,6 +164,17 @@ fn flag(cell: &str) -> Option<bool> {
     }
 }
 
+/// Keeps the system the last `#CRS:` line of a file the user picked gives as a file's own. [`read`] takes its text as a
+/// command's, whose WKT is counted and limited; a system already kept is found and not counted. An unreadable one is
+/// left for [`read`] to refuse.
+pub fn keep_file_system(text: &str) {
+    let last =
+        text.trim_start_matches('\u{feff}').lines().rev().find_map(|l| l.trim().strip_prefix("#CRS:").filter(|s| !s.trim().is_empty()));
+    if let Some(system) = last {
+        let _ = Crs::parse(system);
+    }
+}
+
 /// The system a `#CRS:` line or a CSV comment gives: an EPSG code, `EPSG:n`, or WKT.
 /// With the note a definition given as text keeps (a shift it can't apply, a datum with no conversion).
 fn crs_of(text: &str) -> Result<(Crs, Option<Note>), String> {

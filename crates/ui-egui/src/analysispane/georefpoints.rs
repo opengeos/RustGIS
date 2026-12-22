@@ -169,6 +169,7 @@ fn read_file(app: &mut RustGisApp, name: &str, text: &str) -> Result<Loaded, Str
     if name.to_ascii_lowercase().ends_with(".points") {
         request["format"] = json!("points");
     }
+    rustgis_engine::data::gcp_file::keep_file_system(text);
     let answer = app.session.run("raster.gcpRead", &request)?;
     let points = answer["points"].as_array().ok_or("the file gave no points")?;
     let rows = points

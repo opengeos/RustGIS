@@ -33,6 +33,14 @@ fn command_wkt_is_refused_past_the_typed_limit() {
     let e = s.run("raster.gcpRead", &json!({"text": gcp_text(&custom_wkt(301)), "format": "csv"})).unwrap_err();
     assert!(e.contains("too many") && e.contains("WKT"), "{e}");
 
+    // A control point file picked in the Georeference section keeps its own system: the last `#CRS:` line's.
+    let file = format!("\u{feff}#CRS: {}\n{}#CRS:\n", custom_wkt(309), gcp_text(&custom_wkt(310)));
+    rustgis_engine::data::gcp_file::keep_file_system(&file);
+    let read = s.run("raster.gcpRead", &json!({"text": file, "format": "csv"})).unwrap_or_else(|e| panic!("picked file: {e}"));
+    assert!(read["crs"].as_str().is_some_and(|c| c.contains("Custom 310")), "{read}");
+    let e = s.run("raster.gcpRead", &json!({"text": gcp_text(&custom_wkt(309)), "format": "csv"})).unwrap_err();
+    assert!(e.contains("too many"), "only the last system is kept: {e}");
+
     // A system already typed in a command is found in the table, not refused again.
     s.run("layer.addDataBytes", &json!({"fileName": "grid.asc", "data": grid, "crs": custom_wkt(0)}))
         .unwrap_or_else(|e| panic!("already typed WKT: {e}"));

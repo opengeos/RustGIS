@@ -721,7 +721,7 @@ fn read_root(root: &Node, code: Option<u32>, text: &str, typed: bool) -> Result<
     }
     // A system that can't be read from its parameters is still read by its EPSG code, with the
     // code's shift in place of the file's, which is said. For typed text the note is dropped by
-    // `Crs::parse`, so the limit has to be an error.
+    // `Crs::parse_typed`, so the limit has to be an error.
     match read_system(root, text, typed) {
         Err(e) if typed && e.starts_with("too many") => Err(e),
         Err(e) => Ok((by_code, with_projection_note(Some(set_aside_note(code, by_code, &e)), root, by_code))),
