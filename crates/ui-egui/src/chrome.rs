@@ -1203,34 +1203,31 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         crate::inuse::drop_repeats(app, Key::Escape);
         return;
     }
-    // No shape or first-person view on the map, which Escape ends before a dialog over it.
-    let map_idle =
-        |app: &RustGisApp| !app.session.map().view.first_person && !crate::boxedit::drawing(app) && !crate::circleedit::drawing(app);
     // The repeat-use form is not modal: another pane or an unfinished sketch keeps Escape.
     let point_dialog_owns_escape = app.dialogs.open == Some("createPointXY")
         && match ctx.memory(|m| m.focused()) {
             Some(id) => ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", "createPointXY"))),
-            None => app.map.sketch_len() == 0 && map_idle(app),
+            None => {
+                app.map.sketch_len() == 0
+                    && !app.session.map().view.first_person
+                    && !crate::boxedit::drawing(app)
+                    && !crate::circleedit::drawing(app)
+            }
         };
     if !popup_open && point_dialog_owns_escape && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
         app.dialogs.open = None;
         return;
     }
-    // Escape cancels a Rename dialog from its own box or button, or with nothing focused. It isn't
-    // modal: a table cell or another pane's box keeps the Escape that leaves it, a drag on the map the
-    // one that cancels it, and a composition the one that ends it. Only a new press counts, not the
-    // repeats of one that did any of those.
+    // Escape cancels a Rename dialog from its own box or button. It isn't modal: once the map or
+    // another pane is clicked, Escape is theirs. A drag under way keeps the one that cancels it, and a
+    // composition the one that ends it.
     if let Some(which) = app.dialogs.open.filter(|which| crate::dialogs::RENAMES.contains(which))
         && !popup_open
-        && !crate::inuse::down(app)
-        && match crate::widgets::escaped_this_pass(ctx) {
-            Some(id) => ctx.read_response(id).is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", which))),
-            // An unfinished sketch goes first; a finished measurement isn't being drawn, and stays.
-            None => !typing && !text_field && !app.map.sketching() && map_idle(app),
-        }
-        && ctx.input_mut(|i| {
-            !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) && pressed(i) && i.consume_key(Modifiers::NONE, Key::Escape)
-        })
+        && !crate::inuse::clicking(app)
+        && crate::widgets::escaped_this_pass(ctx)
+            .and_then(|id| ctx.read_response(id))
+            .is_some_and(|r| r.layer_id.id == egui::Id::unique(("dialog", which)))
+        && ctx.input_mut(|i| !i.events.iter().any(|e| matches!(e, egui::Event::Ime(_))) && i.consume_key(Modifiers::NONE, Key::Escape))
     {
         app.dialogs.open = None;
         crate::inuse::drop_repeats(app, Key::Escape);
@@ -3835,7 +3832,7 @@ mod tests {
     #[test]
     fn escape_cancels_a_rename_dialog() {
         for which in crate::dialogs::RENAMES {
-            // With the name being typed, and with nothing focused.
+            // With a name typed, and as it opened.
             for typed in [true, false] {
                 let mut app = RustGisApp::with_sample();
                 app.run("layer.select", json!({"layer": "Cities"})).unwrap();
@@ -3845,13 +3842,6 @@ mod tests {
                 let mut h = whole_app(app);
                 if typed {
                     h.event(egui::Event::Text("Towns".into()));
-                    h.run_steps(2);
-                } else {
-                    h.ctx.memory_mut(|m| {
-                        if let Some(id) = m.focused() {
-                            m.surrender_focus(id);
-                        }
-                    });
                     h.run_steps(2);
                 }
                 h.key_press(Key::Escape);
@@ -3865,17 +3855,14 @@ mod tests {
             }
         }
 
-        // Beside a measurement. With nothing focused, one still being drawn has the first Escape.
-        for (in_box, finished) in [(true, false), (true, true), (false, true), (false, false)] {
+        // Beside a measurement being drawn. Out of the box, Escape is the map's.
+        for in_box in [true, false] {
             let mut app = RustGisApp::with_sample();
             app.run("layer.select", json!({"layer": "Cities"})).unwrap();
             app.run("tool.set", json!({"tool": "measure"})).unwrap();
             let mut h = whole_app(app);
             for x in 0..2 {
                 h.state_mut().map.add_sketch_point_for_tests(rustgis_engine::geom::Coord::new(f64::from(x), 0.0));
-            }
-            if finished {
-                h.state_mut().map.finish_sketch_for_tests();
             }
             h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
             h.run_steps(4);
@@ -3889,10 +3876,8 @@ mod tests {
             }
             h.key_press(Key::Escape);
             h.run_steps(2);
-            let sketch_first = !in_box && !finished;
             let left = (h.state().dialogs.open, h.state().map.sketch_len());
-            let expected = if sketch_first { (Some("renameLayer"), 0) } else { (None, 2) };
-            assert_eq!(left, expected, "in the box {in_box}, finished {finished}");
+            assert_eq!(left, if in_box { (None, 2) } else { (Some("renameLayer"), 0) }, "in the box {in_box}");
         }
     }
 
@@ -3951,11 +3936,16 @@ mod tests {
         let added = h.state_mut().run("graphics.add", json!({"shape": "rectangle", "points": corners})).unwrap();
         let (layer, row) = (added["layer"].as_u64().unwrap() as u32, added["row"].as_u64().unwrap() as usize);
         let place = |h: &App| h.state().session.map().layer(layer).unwrap().dataset.features.geometry(row).unwrap().extent().min_x;
-        for escape in [true, false] {
+        // The dialog opened before the drag, or during it (its box then has the focus). Escape in a
+        // frame of its own, in the frame the button is let go, and not pressed.
+        for (during, escape, with_release) in [(false, true, false), (true, true, false), (true, true, true), (true, false, false)] {
             for l in &mut h.state_mut().session.map_mut().layers {
                 l.selection = if l.id == layer { vec![row] } else { Vec::new() };
             }
-            h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
+            h.state_mut().dialogs.open = None;
+            if !during {
+                h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
+            }
             h.run_steps(4);
             let before = place(&h);
             h.event(egui::Event::PointerMoved(at));
@@ -3964,11 +3954,25 @@ mod tests {
                 h.event(egui::Event::PointerMoved(at - vec2(dx, 0.0)));
             }
             h.run_steps(2);
-            if escape {
-                h.key_press(Key::Escape);
-                h.run_steps(2);
+            if during {
+                h.state_mut().run("ui.dialog", json!({"name": "renameLayer"})).unwrap();
+                h.run_steps(4);
+                assert!(h.ctx.memory(|m| m.focused()).is_some(), "the box has the focus");
             }
-            h.event(button(at - vec2(30.0, 0.0), false));
+            let release = button(at - vec2(30.0, 0.0), false);
+            if with_release {
+                let key =
+                    egui::Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+                h.input_mut().events.extend([key, release]);
+                h.step();
+                h.key_up(Key::Escape);
+            } else {
+                if escape {
+                    h.key_press(Key::Escape);
+                    h.run_steps(2);
+                }
+                h.event(release);
+            }
             h.run_steps(3);
             assert_eq!(h.state().dialogs.open, Some("renameLayer"), "Escape was the drag's");
             if escape {

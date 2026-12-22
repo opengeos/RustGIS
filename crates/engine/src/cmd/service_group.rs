@@ -64,6 +64,9 @@ fn request(s: &mut Session, p: &Value) -> CmdResult {
         q["name"] = json!(group.name);
     } else {
         // A new group's, refused before anything is read or downloaded.
+        if p.get("name").is_some_and(|v| !v.is_null() && !v.is_string()) {
+            return Err("name must be text".into());
+        }
         crate::cmd::name_given(p, "a service group's name", 200)?;
     }
     if anonymous {
@@ -933,6 +936,10 @@ mod tests {
         ] {
             let e = s.run(command, &p).unwrap_err().to_string();
             assert!(e.contains("201 characters") && e.contains("at most 200"), "{command}: {e}");
+            let mut p = p;
+            p["name"] = json!(5);
+            let e = s.run(command, &p).unwrap_err().to_string();
+            assert!(e.contains("name must be text"), "{command}: {e}");
         }
         assert!(s.map().layers.is_empty() && s.map().service_groups.is_empty());
 
