@@ -149,7 +149,8 @@ fn a_spaced_upper_case_text_justifies_alike() {
             (*letter_spacing, *case) = (2.0, TextCase::Upper);
         }
     })));
-    assert!(ink.len() > 5, "{ink:?}");
+    let unspaced_lines = paragraph_lines().len();
+    assert!(ink.len() > unspaced_lines, "uppercase text with added spacing wraps more than {unspaced_lines} lines: {ink:?}");
     let (last, spread) = ink.split_last().unwrap();
     for (i, (_, right)) in spread.iter().enumerate() {
         assert!((right - RIGHT).abs() <= 0.1, "line {} ends on the edge: {right} mm", i + 1);
@@ -200,21 +201,23 @@ fn a_recorded_justified_text_keeps_its_words_as_text() {
 /// the lines whole from the left.
 #[test]
 fn an_svg_justified_line_places_each_word() {
-    let lines = paragraph_lines();
-    let n = lines.len();
-    assert!(n >= 3, "the paragraph wraps to at least three lines: {lines:?}");
+    let wrapped = paragraph_lines();
+    let n = wrapped.len();
+    assert!(n >= 3, "the paragraph wraps to at least three lines: {wrapped:?}");
     let svg = |justify| crate::svg::layout_svg(&page(PARAGRAPH, justify, |_| {}), &mut [], 72.0, &PageInfo::default()).unwrap().0;
     let (plain, justified) = (svg(false), svg(true));
     assert_eq!(plain.matches("<tspan").count(), n, "{plain}");
     assert!(justified.contains(r#"<tspan x="10" y="#) && justified.contains(">Rivers </tspan>"), "{justified}");
     // Each word of the spread lines its own tspan, the last line one.
-    let last = lines.last().unwrap();
-    let spread_words: usize = lines[..n - 1].iter().map(|line| line.split(' ').count()).sum();
+    let last = wrapped.last().unwrap();
+    let spread_words: usize = wrapped[..n - 1].iter().map(|line| line.split(' ').count()).sum();
     assert_eq!(justified.matches("<tspan").count(), spread_words + 1, "{justified}");
     assert!(justified.contains(&format!(">{last}</tspan>")), "{justified}");
-    // Read out of it, the lines' text, spaces kept; a spread line's last word at its far right.
-    let read: String = justified.split("<tspan").skip(1).filter_map(|t| t.split('>').nth(1)?.split('<').next()).collect();
-    assert_eq!(read, lines.concat());
+    let spans: Vec<_> = justified.split("<tspan").skip(1).filter_map(|t| t.split('>').nth(1)?.split('<').next()).collect();
+    assert_eq!(spans.concat(), wrapped.concat());
+    // Compare the emitted words with the source, independently of how the font wraps them.
+    let words: Vec<_> = spans.iter().flat_map(|span| span.split_whitespace()).collect();
+    assert_eq!(words, PARAGRAPH.split_whitespace().collect::<Vec<_>>());
     let xs: Vec<f64> = justified.split("<tspan x=\"").skip(1).filter_map(|t| t.split('"').next()?.parse().ok()).collect();
     assert!(xs.iter().all(|x| (10.0..RIGHT).contains(x)) && xs.iter().any(|x| *x > 40.0), "{xs:?}");
 }
