@@ -562,13 +562,21 @@ pub(crate) fn path_secrets_redacted(address: &str) -> String {
 /// Whether a schemeless value given as a file's path holds a credential, as a connection string or
 /// in a folder's name. Asked before its last part is taken as a file name: that drops the name that
 /// marks the credential, and [`redact`] could no longer tell it.
+///
+/// A single ASCII letter followed by `:/` or `:\` is treated as a Windows drive prefix rather than
+/// a login so paths such as `C:\data\roads@2x.geojson` keep their file name; a schemeless login
+/// with a one-letter username and a leading `/` or `\` in its password shares that shape.
 pub fn path_holds_secret(path: &str) -> bool {
+    let trimmed = path.trim();
     // A drive's colon isn't a login's (`C:\data\roads@2x.geojson`).
-    let path = match path.trim().as_bytes() {
-        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => path.trim().get(2..).unwrap_or(path),
-        _ => path,
+    let without_drive = match trimmed.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => trimmed.get(2..).unwrap_or(trimmed),
+        _ => trimmed,
     };
-    redact_parameter(path) != path || path.rsplit_once('/').is_some_and(|(parent, _)| path_secrets_redacted(parent) != parent)
+    redact_parameter(without_drive) != without_drive
+        || without_drive
+            .rsplit_once(['/', '\\'])
+            .is_some_and(|(parent, _)| parent.split(['/', '\\']).any(|segment| path_secrets_redacted(segment) != segment))
 }
 
 /// Text that has been through [`redact`]. Only [`Redacted::new`] makes one, so a path that takes

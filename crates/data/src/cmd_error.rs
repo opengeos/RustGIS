@@ -214,6 +214,9 @@ mod tests {
         assert_eq!(Failed::file_of("postgres:host=db.invalid dbname=gis password=pa/ss"), None);
         assert_eq!(Failed::file_of("user:pa/ss@db.invalid/gis"), None);
         assert_eq!(Failed::file_of("/data/password=pa/ss"), None);
+        assert_eq!(Failed::file_of(r"C:\data\password=secret@host\roads.geojson"), None);
+        assert_eq!(Failed::file_of(r"C:\Users\token=abc\roads.geojson"), None);
+        assert_eq!(Failed::file_of(r"C:\data\password=pa\ss"), None);
         assert_eq!(Failed::file_of("C:/me@example.com/roads.geojson").as_deref(), Some("roads.geojson"));
         assert_eq!(Failed::file_of("/data/"), None);
     }

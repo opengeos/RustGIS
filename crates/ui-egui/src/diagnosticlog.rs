@@ -1435,7 +1435,7 @@ pub(crate) fn failure_heading(session: &Session, command: &str, failed: &Failed,
 }
 
 /// The commands that add a file to the map, whose failure names that file while no layer does.
-pub(crate) const ADDS: [&str; 8] = [
+const ADDS: [&str; 8] = [
     "layer.addData",
     "layer.addDataBytes",
     "layer.addDataText",
@@ -1445,6 +1445,13 @@ pub(crate) const ADDS: [&str; 8] = [
     "layer.addPhotos",
     "layer.addUrl",
 ];
+
+/// What a background read or download that failed before landing left behind: an add command added
+/// nothing, while another command may have already changed the project before asking.
+pub(crate) fn pre_land_outcome(command: &str) -> rustgis_engine::data::cmd_error::Outcome {
+    use rustgis_engine::data::cmd_error::Outcome;
+    if ADDS.contains(&command) { Outcome::NotAdded } else { Outcome::NotStated }
+}
 
 /// The file `command` was asked to add ([`Failed::file_of`]), for work the window lands later: a
 /// read on its thread, a download. None for a command that adds none, or parameters that name none,

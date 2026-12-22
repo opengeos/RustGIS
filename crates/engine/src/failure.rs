@@ -432,7 +432,9 @@ mod tests {
             Some("roads.geojson")
         );
         assert_eq!(super::given_file(&json!({"fileName": "host=db user=u password=pa/ss"})), None);
+        assert_eq!(super::given_file(&json!({"fileName": r"C:\data\password=secret@host\roads.geojson"})), None);
         assert_eq!(super::given_file(&json!({"fileName": r"C:\data\roads@2x.geojson"})).as_deref(), Some("roads@2x.geojson"));
+        assert_eq!(super::given_file(&json!({"fileName": r"C:\Users\me@example.com\roads.geojson"})).as_deref(), Some("roads.geojson"));
         assert_eq!(super::given_file(&json!({"path": "postgresql://user:pw@db.invalid/gis"})).as_deref(), Some("gis"));
     }
 
