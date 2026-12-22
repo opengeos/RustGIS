@@ -2640,9 +2640,10 @@ impl Project {
         let mut p = parsed.map_err(refused)?;
         // Projects saved before `parquet-geometry-column` could store an unused `"layer"` value in
         // `source.table` on a GeoParquet layer while always reading its main column. Clear that
-        // legacy value so upgrading preserves the main column instead of switching geometry or
-        // failing to open.
-        if !has_parquet_geometry_column {
+        // legacy value when normalizing an opened project so upgrading preserves the main column
+        // instead of switching geometry or failing to open, while leaving raw capability inspection
+        // (`normalize = false`) intact.
+        if normalize && !has_parquet_geometry_column {
             for map in &mut p.maps {
                 for layer in &mut map.layers {
                     if let Some(source) = &mut layer.source
