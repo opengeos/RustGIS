@@ -1487,7 +1487,7 @@ fn selection_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
     if resp.clicked() {
         click_layer(app, ui, l.id);
     }
-    resp.context_menu(|ui| layer_menu(app, ui, l, false));
+    crate::widgets::show_context_menu(&resp, |ui| layer_menu(app, ui, l, false));
 }
 
 /// "{n} selected", a Selection view row's hover text.
@@ -2542,7 +2542,7 @@ fn layer_row(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, scale: f64, reorder: 
         None => tip,
     };
     let resp = resp.on_hover_text(tip);
-    resp.context_menu(|ui| layer_menu(app, ui, l, reorder));
+    crate::widgets::show_context_menu(&resp, |ui| layer_menu(app, ui, l, reorder));
     // Legend classes.
     if l.expanded
         && let Some(entries) = &raster_legend
@@ -2880,12 +2880,13 @@ fn layer_menu(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, reorder: bool) {
         ui.close();
     }
     ui.separator();
-    // Not while the list is filtered: the layer would move among hidden ones.
-    if ui.add_enabled(reorder, egui::Button::new(tl!("Move Up"))).clicked() {
+    // Not while the list is filtered: the layer would move among hidden ones. Nor past an end.
+    let [up, down] = app.session.map().layer_moves(l.id);
+    if ui.add_enabled(reorder && up, egui::Button::new(tl!("Move Up"))).clicked() {
         let _ = app.run("layer.moveUp", json!({"layer": l.id}));
         ui.close();
     }
-    if ui.add_enabled(reorder, egui::Button::new(tl!("Move Down"))).clicked() {
+    if ui.add_enabled(reorder && down, egui::Button::new(tl!("Move Down"))).clicked() {
         let _ = app.run("layer.moveDown", json!({"layer": l.id}));
         ui.close();
     }
@@ -3394,6 +3395,10 @@ pub struct GpForm {
     /// (its answer is then dropped; it holds the runner until it comes).
     pub left_run:
         Option<(rustgis_engine::cmd::plugins::geolibre_runs::Running, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>, bool)>,
+    /// The same for a run the assistant's call left to the app, with the assistant's generation:
+    /// its call waits for the answer, or is answered with the cancelled error at its Cancel.
+    pub assistant_run:
+        Option<(u64, rustgis_engine::cmd::plugins::geolibre_runs::Running, crate::Slot<rustgis_engine::cmd::gp::ExternalOutput>, bool)>,
     /// A plugin tool running on a thread of its own, so the window stays responsive.
     pub plugin_run: Option<PluginJob>,
     /// A built-in tool running on a thread of its own, likewise (the browser runs them at once).
@@ -3672,18 +3677,50 @@ pub fn poll_geolibre(app: &mut RustGisApp, ctx: &egui::Context) {
             app.map.invalidate();
         }
     }
-    if app.gp.left_run.is_none()
-        && app.gp.web_run.is_none()
-        && app.services.geolibre_run.is_some()
-        && let Some(left) = app.session.next_geolibre_run()
-        && let Some(start) = &app.services.geolibre_run
+    // Retire a queued assistant run whose call stopped waiting or whose project or map changed,
+    // even while another browser run holds the runner, so its staged input files are freed at once.
+    crate::assistant::retire_stale_geolibre_run(app, ctx);
+    // The assistant's run likewise, its call then going on; a cancelled one was answered already.
+    // One its call stopped waiting for (the run ended or the project or map changed) shows as
+    // cancelled and interrupts its waiting call.
+    if let Some((generation, running, _, cancelled)) = &app.gp.assistant_run
+        && !*cancelled
+        && !crate::assistant::waits_for_geolibre_run(app, *generation, running.id)
     {
-        let (run, running) = left.start();
-        let slot = crate::Slot::default();
-        start(run, slot.clone());
-        app.gp.left_run = Some((running, slot, false));
+        let (generation, running) = (*generation, running.clone());
+        if let Some((.., cancelled)) = app.gp.assistant_run.as_mut() {
+            *cancelled = true;
+        }
+        crate::assistant::geolibre_landed(app, generation, &running, None, ctx);
     }
-    if app.gp.web_load.is_some() || app.gp.web_run.is_some() || app.gp.left_run.is_some() {
+    if let Some((generation, running, out, cancelled)) =
+        app.gp.assistant_run.as_ref().and_then(|(g, r, slot, c)| take(slot).map(|o| (*g, r.clone(), o, *c)))
+    {
+        app.gp.assistant_run = None;
+        if !cancelled {
+            crate::assistant::geolibre_landed(app, generation, &running, Some(out), ctx);
+            app.map.invalidate();
+        }
+    }
+    if app.gp.left_run.is_none() && app.gp.assistant_run.is_none() && app.gp.web_run.is_none() && app.services.geolibre_run.is_some() {
+        // The assistant's call waiting goes first: its reply waits for it.
+        if let Some((generation, left)) = crate::assistant::take_geolibre_run(app, ctx)
+            && let Some(start) = &app.services.geolibre_run
+        {
+            let (run, running) = left.start();
+            let slot = crate::Slot::default();
+            start(run, slot.clone());
+            app.gp.assistant_run = Some((generation, running, slot, false));
+        } else if let Some(left) = app.session.next_geolibre_run()
+            && let Some(start) = &app.services.geolibre_run
+        {
+            let (run, running) = left.start();
+            let slot = crate::Slot::default();
+            start(run, slot.clone());
+            app.gp.left_run = Some((running, slot, false));
+        }
+    }
+    if app.gp.web_load.is_some() || app.gp.web_run.is_some() || app.gp.left_run.is_some() || app.gp.assistant_run.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
@@ -5137,7 +5174,7 @@ fn geoprocessing(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     ui.add_space(8.0);
     ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
         // One browser run at a time, and one background run.
-        let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none() && app.gp.left_run.is_none();
+        let idle = app.gp.web_run.is_none() && app.gp.plugin_run.is_none() && app.gp.left_run.is_none() && app.gp.assistant_run.is_none();
         #[cfg(not(target_arch = "wasm32"))]
         let idle = idle && app.gp.tool_run.is_none() && app.gp.picking_save != Some(spec.id) && !waits_for_geolibre_install(app, spec);
         if crate::widgets::primary_button(ui, tl!("Run"), idle, vec2(96.0, 30.0)).clicked() {
@@ -5747,15 +5784,39 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             legend_list(app, ui, &l, t);
         }
         Renderer::Graduated { field, breaks, ramp, method, min, .. } => {
-            // Re-classing keeps the classes asked for, not the fewer some methods found.
-            let asked = l.renderer.classes_asked();
+            // Re-classing keeps the classes asked for, not the fewer some methods found. An
+            // imported style can remember more than the pane and engine allow it to create.
+            let asked = graduated_pane_class_count(&l.renderer);
             field_combo(app, ui, "Field", field, &numeric, "graduated");
             ui.horizontal(|ui| {
                 let input_label = ui.label(tl!("Method"));
                 egui::ComboBox::from_id_salt("sym_method").selected_text(tl!(method.label())).width(180.0).show_ui(ui, |ui| {
                     for m in methods_by_name() {
                         if ui.selectable_label(m == *method, tl!(m.label())).clicked() {
-                            let _ = app.run("layer.symbology", json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "classes": asked, "ramp": ramp.name()}));
+                            let remembered = l.renderer.classes_asked();
+                            let mut params =
+                                json!({"type": "graduated", "field": field, "method": format!("{m:?}"), "ramp": ramp.name()});
+                            if m != ClassMethod::Manual {
+                                params["classes"] = json!(asked);
+                            }
+                            if app
+                                .run("layer.symbology", params)
+                                .is_ok()
+                                && m != ClassMethod::Manual
+                                && remembered > asked
+                            {
+                                app.session.notify(
+                                    crate::i18n::fmt(
+                                        "{layer}: its style's {remembered} classes were asked for as {asked}, the most Graduated Colors takes",
+                                        &[
+                                            ("layer", &l.name),
+                                            ("remembered", &remembered.to_string()),
+                                            ("asked", &asked.to_string()),
+                                        ],
+                                    ),
+                                    false,
+                                );
+                            }
                         }
                     }
                 }).response.labelled_by(input_label.id);
@@ -5839,6 +5900,10 @@ fn symbology(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         let _ = app.run("ui.saveItem", json!({"kind": "qgisStyle"}));
     }
+}
+
+fn graduated_pane_class_count(renderer: &Renderer) -> usize {
+    renderer.classes_asked().clamp(1, 12)
 }
 
 /// The Symbology pane's Diagram section (#976): a pie or bar chart of several numeric fields
@@ -13672,6 +13737,77 @@ pub(crate) mod tests {
         assert_eq!(choice(&h).as_deref(), Some("64"));
     }
 
+    /// A style imported with more classes than the pane can create still lets its Method choice
+    /// reclassify the layer, at the same upper bound as the adjacent Classes control.
+    #[test]
+    fn the_graduated_method_choice_bounds_an_imported_class_count() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let mut app = RustGisApp::with_sample();
+        let id = layer(&app, "Countries");
+        app.session.active_layer = Some(id);
+        app.run("layer.symbology", json!({"layer": id, "type": "graduated", "field": "pop_est", "method": "equalInterval", "classes": 12}))
+            .unwrap();
+        let Renderer::Graduated { breaks, symbols, classes, .. } = &mut app.session.map_mut().layer_mut(id).unwrap().renderer else {
+            panic!("graduated renderer expected");
+        };
+        // An imported style that remembers 20 classes over 11 bounds: Manual keeps the 11.
+        breaks.remove(1);
+        symbols.remove(1);
+        *classes = 20;
+        assert_eq!(breaks.len(), 11);
+        let kept = breaks.clone();
+        assert_eq!(graduated_pane_class_count(&app.session.map().layer(id).unwrap().renderer), 12);
+        let mut fonts = false;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(600.0, 900.0)).with_max_steps(16).build_ui_state(
+            move |ui, app: &mut RustGisApp| {
+                if !fonts {
+                    crate::theme::install_fonts(ui.ctx(), &[], None);
+                    fonts = true;
+                    return;
+                }
+                symbology(app, ui, &Tokens::light());
+            },
+            app,
+        );
+        h.run_steps(3);
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Manual").click();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::Manual, breaks, .. } if *breaks == kept), "{renderer:?}");
+        let notices = h.state().session.notices_since(mark);
+        assert!(notices.is_empty(), "{notices:?}");
+
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::EqualInterval, .. }), "{renderer:?}");
+        assert_eq!(renderer.classes_asked(), 20);
+
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Quantile").click();
+        h.run_steps(3);
+        let renderer = &h.state().session.map().layer(id).unwrap().renderer;
+        assert!(matches!(renderer, Renderer::Graduated { method: ClassMethod::Quantile, .. }), "{renderer:?}");
+        assert_eq!(renderer.classes_asked(), 12);
+        let notices = h.state().session.notices_since(mark);
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].text, "Countries: its style's 20 classes were asked for as 12, the most Graduated Colors takes");
+
+        let mark = h.state().session.notice_mark();
+        h.get_by_role_and_label(Role::ComboBox, "Method").click();
+        h.run_steps(3);
+        h.get_by_label("Equal Interval").click();
+        h.run_steps(3);
+        assert!(h.state().session.notices_since(mark).is_empty());
+    }
+
     /// The classes' fingerprint is worked out again only when the session's revision moves on,
     /// not on every frame (#3586 review).
     #[test]
@@ -14645,6 +14781,39 @@ pub(crate) mod tests {
             h.step();
         }
         assert_eq!(h.state().session.revision, rev, "the menu ran a command on every frame");
+    }
+
+    /// The layer menu offers Move Up and Move Down only where `layer.moveUp` and `layer.moveDown`
+    /// would move the layer: not past an end of the list, nor out of its group (#5309).
+    #[test]
+    fn the_layer_menu_offers_only_moves_that_work() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        // Whether each move is offered, checked against running it on a copy of the app.
+        fn offered(app: impl Fn() -> RustGisApp, name: &str) -> [bool; 2] {
+            let layer = app().session.map().layer_by_name(name).cloned().unwrap();
+            let id = layer.id;
+            let mut h =
+                egui_kittest::Harness::builder().build_ui_state(move |ui, app: &mut RustGisApp| layer_menu(app, ui, &layer, true), app());
+            h.step();
+            [("Move Up", "layer.moveUp"), ("Move Down", "layer.moveDown")].map(|(label, command)| {
+                let on = !h.get_by_label(label).accesskit_node().is_disabled();
+                assert_eq!(on, app().session.run(command, &json!({"layer": id})).is_ok(), "{label} on {name}");
+                on
+            })
+        }
+        assert_eq!(offered(RustGisApp::with_sample, "Cities"), [false, true]);
+        assert_eq!(offered(RustGisApp::with_sample, "Rivers"), [true, true]);
+        assert_eq!(offered(RustGisApp::with_sample, "Countries"), [true, false]);
+        // Rivers and Lakes in a group: each has the other to pass, and nothing else.
+        let grouped = || {
+            let mut app = RustGisApp::with_sample();
+            app.run("group.add", json!({"name": "Water", "layers": ["Rivers", "Lakes"]})).unwrap();
+            app
+        };
+        assert_eq!(offered(grouped, "Rivers"), [false, true]);
+        assert_eq!(offered(grouped, "Lakes"), [true, false]);
+        assert_eq!(offered(grouped, "Cities"), [false, true]);
+        assert_eq!(offered(grouped, "Countries"), [true, false]);
     }
 
     /// A feature layer's menu converts its labels into an annotation layer (#858), as View ›

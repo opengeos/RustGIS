@@ -90,6 +90,7 @@ fn bare(layer: &Layer) -> Layer {
         connection,
         anonymous,
         credit,
+        exclusions: _,
         instance_id,
         replacement_rev,
         // Caches, emptied below.
@@ -113,6 +114,7 @@ fn bare(layer: &Layer) -> Layer {
         extent_cache: _,
         areas_cache: _,
         row_boxes: _,
+        hit_index: _,
         drawn: _,
         view_memory: _,
         geometry_kinds: _,
@@ -186,6 +188,8 @@ fn bare(layer: &Layer) -> Layer {
         connection: connection.clone(),
         anonymous: *anonymous,
         credit: credit.clone(),
+        // Not drawn, so not compared.
+        exclusions: Default::default(),
         instance_id: *instance_id,
         replacement_rev: *replacement_rev,
         projected: projected.clone(),
@@ -208,6 +212,7 @@ fn bare(layer: &Layer) -> Layer {
         extent_cache: Default::default(),
         areas_cache: Default::default(),
         row_boxes: Default::default(),
+        hit_index: Default::default(),
         drawn: Default::default(),
         view_memory: Default::default(),
         geometry_kinds: Default::default(),
@@ -302,6 +307,8 @@ impl LayerLook {
             anonymous: _,
             // Shown in the map's credit line, drawn over the layers, not in the layer's picture.
             credit: _,
+            // Which features need attention: not drawn.
+            exclusions: _,
             instance_id,
             replacement_rev,
             // Caches worked out from the rows, which are compared themselves.
@@ -326,6 +333,7 @@ impl LayerLook {
             extent_cache: _,
             areas_cache: _,
             row_boxes: _,
+            hit_index: _,
             drawn: _,
             view_memory: _,
             geometry_kinds: _,
@@ -422,6 +430,8 @@ fn same_dataset(a: &Dataset, b: &Dataset) -> bool {
         // Recorded, not applied: nothing drawn depends on it.
         crs_block: _,
         shown_in,
+        // Read by the tools and the measures, not by drawing: the map draws the ring as it is.
+        polygon_on_left: _,
     } = a;
     *name == b.name
         && *geometry_type == b.geometry_type

@@ -37,6 +37,10 @@ pub(crate) struct TileOutput {
     pub partial: Vec<(u32, String)>,
     /// Raster layers read in place whose tiles are still on their way, by id.
     pub pending_in_place: Vec<u32>,
+    /// Tile layers whose elevation tiles in view drew nothing (hillshade, color relief), by map
+    /// tile index and name: said as approximations ([`crate::approximations::elevation_gaps`]),
+    /// not errors.
+    pub elevation: Vec<(usize, String, rustgis_tiles::ElevationGaps)>,
 }
 
 impl TileOutput {
@@ -52,6 +56,7 @@ impl TileOutput {
         self.errors.extend(o.errors);
         self.repairs.extend(o.repairs);
         self.absent.extend(o.absent);
+        self.elevation.extend(o.elevation);
     }
 }
 
@@ -196,6 +201,12 @@ pub fn fetch_error(t: &TileLayer) -> Option<String> {
     rustgis_tiles::fetch_error(&spec(t))
 }
 
+/// Attribution known for a tile layer without starting network fetches or waiting on disk I/O.
+pub(crate) fn known_attributions(t: &TileLayer) -> rustgis_tiles::source::KnownAttribution {
+    let _guard = t.open_guard.enter();
+    rustgis_tiles::source::known_attribution(&spec(t))
+}
+
 /// Whether a tile layer draws pictures (`Some(true)`) rather than vector shapes (`Some(false)`):
 /// raster tiles and a cloud-optimised GeoTIFF do, vector tiles and a style don't, and an archive
 /// is known once its header is read (`None` until then; its error when it can't be).
@@ -210,14 +221,14 @@ pub fn draws_pictures(t: &TileLayer) -> Result<Option<bool>, String> {
 }
 
 /// Whether a tile layer can draw labels of its own (#4607): a style, vector tiles or an archive of
-/// vector tiles whose resolved style has a shown symbol layer (the built-in style's place names, a
-/// style's or the layer's own), or is still loading, as is an archive whose header is on its way.
-/// Not raster tiles, a GeoTIFF, a raster archive, vector tiles drawn in shapes alone (the named
-/// layers' colours, own style layers without a symbol layer), a style of pictures alone (a
-/// satellite basemap's), or one that can't be read (it draws nothing). The style is asked for,
-/// which starts loading it, as the layer's tiles are drawn: under the open guard the layer kept
-/// (#4005). A symbol layer is counted by its kind and visibility alone: one whose source the style
-/// lacks draws nothing, though it counts (the style says what it left out).
+/// vector tiles whose resolved style has a shown symbol layer drawing from one of its sources (the
+/// built-in style's place names, a style's or the layer's own), or is still loading, as is an
+/// archive whose header is on its way. Not raster tiles, a GeoTIFF, a raster archive, vector tiles
+/// drawn in shapes alone (the named layers' colours, own style layers without a symbol layer), a
+/// style of pictures alone (a satellite basemap's), or one that can't be read (it draws nothing).
+/// The style is asked for, which starts loading it, as the layer's tiles are drawn: under the open
+/// guard the layer kept (#4005). A symbol layer counts only when its source exists in the style
+/// and can draw from it (for vector sources, with a `source-layer`).
 pub fn draws_labels(t: &TileLayer) -> bool {
     let _guard = t.open_guard.enter();
     match t.kind {
@@ -230,9 +241,7 @@ pub fn draws_labels(t: &TileLayer) -> bool {
         TileKind::Vector | TileKind::Style => {}
     }
     match rustgis_tiles::source::resolve(&spec(t)) {
-        rustgis_tiles::source::Resolve::Ready(r) => {
-            r.style.layers.iter().any(|l| l.visible && l.kind == rustgis_tiles::style::LayerKind::Symbol)
-        }
+        rustgis_tiles::source::Resolve::Ready(r) => r.draws_labels(),
         rustgis_tiles::source::Resolve::Pending => true,
         rustgis_tiles::source::Resolve::Failed(_) => false,
     }
@@ -356,6 +365,8 @@ pub struct Live {
     pub pending: bool,
     /// What resolving or placing these tiles left out, reported just as for a full drawing.
     pub error: Option<String>,
+    /// See [`rustgis_tiles::Drawn::elevation`].
+    pub elevation: rustgis_tiles::ElevationGaps,
 }
 
 /// A live raster tile layer's tiles for `view` ([`DrawCmd::LiveTiles`]): over the view, fetching
@@ -393,7 +404,7 @@ fn live_inner(spec: &Spec, opacity: f32, view: &View) -> Option<Live> {
     let origin = [view.camera.center.x, view.camera.center.y];
     let said: Vec<String> = p.error.into_iter().chain(p.absent).collect();
     let error = (!said.is_empty()).then(|| said.join("; "));
-    Some(Live { quads: p.tiles.iter().map(|q| quad(q, origin)).collect(), pending: p.pending, error })
+    Some(Live { quads: p.tiles.iter().map(|q| quad(q, origin)).collect(), pending: p.pending, error, elevation: p.elevation })
 }
 
 /// Draws the map's visible tile layers at `which` (indices, top first), bottom first. With
@@ -444,7 +455,7 @@ pub(crate) fn draw(
                     *g.dirty = true;
                 }
                 let attribution = if t.attribution.trim().is_empty() { Vec::new() } else { vec![t.attribution.clone()] };
-                collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent: None }, index, t, &mut out);
+                collect(rustgis_tiles::Drawn { attribution, pending, error, ..Default::default() }, index, t, &mut out);
                 continue;
             }
             // A vector tile style as meshes, made once a tile and level and drawn at any zoom
@@ -473,7 +484,7 @@ pub(crate) fn draw(
                     attribution: v.attribution,
                     pending: v.pending || waiting,
                     error: v.error,
-                    absent: None,
+                    ..Default::default()
                 };
                 collect(d, index, t, &mut out);
                 continue;
@@ -502,6 +513,7 @@ pub(crate) fn draw(
                     pending: p.pending,
                     error: p.error,
                     absent: p.absent,
+                    elevation: p.elevation,
                 };
                 collect(d, index, t, &mut out);
                 continue;
@@ -524,6 +536,7 @@ pub(crate) fn draw(
                         pending: p.pending,
                         error: p.error,
                         absent: p.absent,
+                        elevation: p.elevation,
                     };
                     collect(d, index, t, &mut out);
                     continue;
@@ -563,7 +576,7 @@ pub(crate) fn draw(
             run.clear();
             if let Some((pending, error)) = crate::single_image::draw(pm, &req, t, view, flat) {
                 let attribution = if t.attribution.trim().is_empty() { Vec::new() } else { vec![t.attribution.clone()] };
-                collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent: None }, index, t, &mut out);
+                collect(rustgis_tiles::Drawn { attribution, pending, error, ..Default::default() }, index, t, &mut out);
                 continue;
             }
         }
@@ -578,7 +591,7 @@ pub(crate) fn draw(
         run.clear();
         let crate::native_tiles::Found { pending, error, absent } = crate::native_tiles::draw(pm, &n, t, view, flat);
         let attribution = if t.attribution.trim().is_empty() { Vec::new() } else { vec![t.attribution.clone()] };
-        collect(rustgis_tiles::Drawn { labels: Vec::new(), attribution, pending, error, absent }, index, t, &mut out);
+        collect(rustgis_tiles::Drawn { attribution, pending, error, absent, ..Default::default() }, index, t, &mut out);
     }
     mosaic(pm, &run, view, place, &mut out);
     out
@@ -604,6 +617,9 @@ fn collect(d: rustgis_tiles::Drawn, index: usize, t: &TileLayer, out: &mut TileO
     if let Some(e) = d.absent {
         // One for each of a style's sources: a tilted view's bands may agree on some of them.
         out.absent.extend(e.split("; ").map(|e| format!("{name}: {e}")));
+    }
+    if !d.elevation.is_empty() {
+        out.elevation.push((index, name.clone(), d.elevation));
     }
     // The layer's opacity fades its text and icons as it fades the rest of what it draws (#1358).
     let _layer = crate::approximations::NamedLayer::new(name);
@@ -1068,6 +1084,48 @@ pub(crate) mod tests {
             };
             if let Some(tx) = WAITING.lock().unwrap().remove(&url) {
                 let _ = tx.send(done);
+                return;
+            }
+            // A raster layer over a raster-dem source, for straight/live placement regressions.
+            if let Some(rest) = url.strip_prefix("https://live-relief-gap.test/") {
+                if rest == "style.json" || rest == "gone-style.json" || rest == "mixed-style.json" {
+                    let case = if rest == "gone-style.json" { "gone/" } else { "" };
+                    let layers = if rest == "mixed-style.json" {
+                        serde_json::json!([
+                            {"id": "raster-dem-as-raster", "type": "raster", "source": "dem"},
+                            {"id": "raster-dem-as-relief", "type": "hillshade", "source": "dem"}
+                        ])
+                    } else {
+                        serde_json::json!([{"id": "raster-dem-as-raster", "type": "raster", "source": "dem"}])
+                    };
+                    let doc = serde_json::json!({"version": 8,
+                        "sources": {"dem": {"type": "raster-dem", "maxzoom": 0,
+                            "tiles": [format!("https://live-relief-gap.test/{case}{{z}}/{{x}}/{{y}}.png")]}},
+                        "layers": layers});
+                    done(Ok(doc.to_string().into_bytes()));
+                } else if rest.starts_with("gone/") {
+                    done(Err("http status: 404".into()));
+                } else {
+                    done(Err("http status: 500".into()));
+                }
+                return;
+            }
+            // Under `relief.test/{case}/`, a hillshade style whose elevation tiles the server has
+            // no data for (`gone`), can't give (`broken`) or has (`fine`) (#3282).
+            if let Some(rest) = url.strip_prefix("https://relief.test/") {
+                let case = rest.split('/').next().unwrap_or_default();
+                if rest.ends_with("/style.json") {
+                    let doc = serde_json::json!({"version": 8,
+                        "sources": {"dem": {"type": "raster-dem", "tiles": [format!("https://relief.test/{case}/{{z}}/{{x}}/{{y}}.png")]}},
+                        "layers": [{"id": "hs", "type": "hillshade", "source": "dem"}]});
+                    done(Ok(doc.to_string().into_bytes()));
+                } else if case == "gone" {
+                    done(Err("http status: 404".into()));
+                } else if case == "broken" {
+                    done(Err("http status: 500".into()));
+                } else {
+                    done(Ok(color(1, 134, 160)));
+                }
                 return;
             }
             // Under `gone/`, a retired service: no tile at all. Under `edge/`, one with the
@@ -1901,6 +1959,135 @@ pub(crate) mod tests {
         assert!(!live.quads.is_empty(), "the valid raster layer still draws");
     }
 
+    /// A live raster layer over a raster-dem source retains its failed elevation tile, without
+    /// turning it into the ordinary error used for raster tile failures.
+    #[test]
+    fn raster_dem_gaps_reach_live_placement() {
+        serve();
+        let half = rustgis_tiles::template::HALF_WORLD;
+        let view = View {
+            width: 512.0,
+            height: 512.0,
+            pixels_per_point: 1.0,
+            camera: Camera { center: Coord::new(0.0, 0.0), res: 2.0 * half / 512.0, bearing: 0.0, pitch: 0.0 },
+            sky: false,
+        };
+        let layer = TileLayer::new("Relief", TileKind::Style, "https://live-relief-gap.test/style.json");
+        let s = super::spec(&layer);
+        let mut live = None;
+        for _ in 0..100 {
+            let next = super::live(&s, 1.0, &view);
+            if next.as_ref().is_some_and(|placed| !placed.pending) {
+                live = next;
+                break;
+            }
+            // test-wait: the mock fetch completes on the tile cache's worker
+            rustgis_tiles::cache::wait(std::time::Duration::from_millis(100));
+        }
+        let live = live.unwrap_or_else(|| panic!("the live elevation request stays pending or declined"));
+        assert_eq!(
+            live.elevation.raster,
+            rustgis_tiles::ElevationGapCounts { no_data: 0, failed: 1, reason: Some("http status: 500".into()) }
+        );
+        assert_eq!(live.elevation.relief, rustgis_tiles::ElevationGapCounts::default());
+        assert_eq!(live.error, None, "the failed elevation tile is reported as an elevation gap");
+        assert!(live.quads.is_empty(), "the failed elevation tile has no picture to place");
+    }
+
+    /// A hillshade's elevation tiles in view that the server has no data for are said softly, as
+    /// no data and not a loss; ones that fail are a `dropped.relief-tiles` loss; neither is a
+    /// drawing error, and a source whose tiles all draw says nothing (#3282). In the frame the map
+    /// view shows and in an export alike.
+    #[test]
+    fn elevation_tiles_that_drew_nothing_are_said() {
+        use rustgis_data::loss::LossCode;
+        serve();
+        let camera = Camera { center: lonlat_to_merc(Coord::new(11.25, 50.0)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 200.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        for (case, said) in [
+            ("gone", Some((None, "elevation tiles in view had no data, often over the sea, and are drawn flat"))),
+            ("broken", Some((Some(LossCode::DroppedReliefTiles), "elevation tiles in view couldn't be read"))),
+            ("fine", None),
+        ] {
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.tiles.push(TileLayer::new("Relief", TileKind::Style, format!("https://relief.test/{case}/style.json")));
+            let (r, frame) = crate::shadows_said(|| crate::render_complete(&mut map, &view));
+            let r = r.unwrap();
+            assert!(r.tile_errors.is_empty(), "{case}: {:?}", r.tile_errors);
+            let (png, export) = crate::shadows_said(|| crate::render_png(&mut map, &view));
+            assert!(png.is_ok(), "{case}");
+            for (what, notices) in [("frame", &frame.notices), ("export", &export.notices)] {
+                let relief: Vec<_> = notices.iter().filter(|n| n.text.contains("elevation tile")).collect();
+                match said {
+                    Some((code, text)) => {
+                        let [n] = &relief[..] else { panic!("{case} {what}: {notices:?}") };
+                        assert!(n.text.starts_with("Relief: ") && n.text.contains(text), "{case} {what}: {}", n.text);
+                        assert_eq!(n.loss, code, "{case} {what}");
+                    }
+                    None => assert!(notices.is_empty(), "{case} {what}: {notices:?}"),
+                }
+            }
+        }
+    }
+
+    /// A plain raster layer over a raster-dem source says that the missing tile leaves its
+    /// picture out, rather than describing relief the layer does not draw (#5292).
+    #[test]
+    fn raster_dem_picture_gaps_are_said_as_raster_tiles() {
+        serve();
+        let camera =
+            Camera { center: Coord::new(0.0, 0.0), res: 2.0 * rustgis_tiles::template::HALF_WORLD / 512.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera, sky: false };
+        for (style, text, loss) in [
+            (
+                "style.json",
+                "Picture: 1 raster tile in view couldn't be read, so that part of its picture is left out (first: http status: 500)",
+                Some("dropped.raster-tiles"),
+            ),
+            ("gone-style.json", "Picture: 1 raster tile in view had no data, so that part of its picture is left out", None),
+        ] {
+            let mut map = Map::new("Map");
+            map.basemap = rustgis_map::Basemap::Blank;
+            map.tiles.push(TileLayer::new("Picture", TileKind::Style, format!("https://live-relief-gap.test/{style}")));
+            let (rendered, said) = crate::shadows_said(|| crate::render_complete(&mut map, &view));
+            assert!(rendered.is_some());
+            let raster: Vec<_> = said.notices.iter().filter(|n| n.text.contains("raster tile")).collect();
+            let [notice] = &raster[..] else { panic!("{style}: {:#?}", said.notices) };
+            assert_eq!(notice.text, text, "{style}");
+            assert_eq!(notice.loss.map(|code| code.spec().id), loss, "{style}");
+        }
+    }
+
+    /// A failed raster-dem tile used by both a raster and a hillshade layer leaves both parts of
+    /// the drawing out, so both losses are said even though the source tile is fetched once.
+    #[test]
+    fn raster_dem_shared_picture_and_relief_gaps_are_both_said() {
+        serve();
+        let camera =
+            Camera { center: Coord::new(0.0, 0.0), res: 2.0 * rustgis_tiles::template::HALF_WORLD / 512.0, bearing: 0.0, pitch: 0.0 };
+        let view = View { width: 512.0, height: 512.0, pixels_per_point: 1.0, camera, sky: false };
+        let mut map = Map::new("Map");
+        map.basemap = rustgis_map::Basemap::Blank;
+        map.tiles.push(TileLayer::new("Picture", TileKind::Style, "https://live-relief-gap.test/mixed-style.json"));
+        let (rendered, said) = crate::shadows_said(|| crate::render_complete(&mut map, &view));
+        assert!(rendered.is_some());
+        let notices: Vec<_> = said.notices.iter().map(|notice| (notice.text.as_str(), notice.loss.map(|code| code.spec().id))).collect();
+        assert_eq!(
+            notices,
+            [
+                (
+                    "Picture: 1 elevation tile in view couldn't be read, so the ground they cover is drawn flat, without hillshade or color relief (first: http status: 500)",
+                    Some("dropped.relief-tiles")
+                ),
+                (
+                    "Picture: 1 raster tile in view couldn't be read, so that part of its picture is left out (first: http status: 500)",
+                    Some("dropped.raster-tiles")
+                )
+            ]
+        );
+    }
+
     /// A tile layer whose server has none of the tiles in view (a retired service) says so, in the
     /// drawing and in an export of it; one missing only some, as at its coverage's edge, doesn't.
     #[test]
@@ -2463,5 +2650,68 @@ pub(crate) mod tests {
         assert!(!vector("owned", &["parcels"], fill), "own style layers without a symbol layer");
         let names = r#"[{"id":"n","type":"symbol","source-layer":"parcels","layout":{"text-field":"{id}"}}]"#;
         assert!(vector("named", &["parcels"], names), "own style layers with a symbol layer");
+    }
+
+    /// #5115 (9c): a symbol layer whose source the style lacks, whose source isn't a vector
+    /// source, or that has no `source-layer` draws no labels.
+    #[test]
+    fn symbol_layers_without_a_drawable_source_draw_no_labels() {
+        let dir = tempfile::tempdir().unwrap();
+        let style = |name: &str, layers: serde_json::Value| {
+            let path = dir.path().join(name);
+            let doc = serde_json::json!({
+                "version": 8,
+                "sources": {
+                    "photo": {"type": "raster", "tiles": ["https://photo.test/{z}/{x}/{y}.jpg"], "tileSize": 256},
+                    "streets": {"type": "vector", "tiles": ["https://streets.test/{z}/{x}/{y}.pbf"]}
+                },
+                "layers": layers,
+            });
+            std::fs::write(&path, doc.to_string()).unwrap();
+            TileLayer::new(name, TileKind::Style, path.to_string_lossy())
+        };
+        let resolved = |t: &TileLayer| {
+            let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: a bound on the style file's read, not a timer
+            while matches!(super::style_view(t), Ok(None)) {
+                assert!(std::time::Instant::now() < end, "the style was never read");
+                std::thread::yield_now();
+            }
+            assert!(matches!(super::style_view(t), Ok(Some(_))), "the style must be read before its labels are judged");
+            super::draws_labels(t)
+        };
+        let missing_source = style(
+            "missing-source.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "nope", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(!resolved(&missing_source), "a symbol layer whose source the style lacks draws no labels");
+        let raster_source = style(
+            "raster-source.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "photo", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(!resolved(&raster_source), "a symbol layer on a raster source draws no labels");
+        let no_source_layer = style(
+            "no-source-layer.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "streets", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(!resolved(&no_source_layer), "a vector symbol layer without source-layer draws no labels");
+        let valid = style(
+            "valid.json",
+            serde_json::json!([
+                {"id": "names", "type": "symbol", "source": "streets", "source-layer": "place", "layout": {"text-field": "{name}"}}
+            ]),
+        );
+        assert!(resolved(&valid), "a vector symbol layer with a source and source-layer draws labels");
+
+        let mut own_no_sl = TileLayer::new("OwnNoSl", TileKind::Vector, "https://own-nosl.test/{z}/{x}/{y}.pbf");
+        own_no_sl.layers = vec!["parcels".into()];
+        own_no_sl.style_layers = r#"[{"id":"n","type":"symbol","layout":{"text-field":"{id}"}}]"#.into();
+        assert!(matches!(rustgis_tiles::source::resolve(&super::spec(&own_no_sl)), rustgis_tiles::source::Resolve::Ready(_)));
+        assert!(!super::draws_labels(&own_no_sl), "an own symbol layer without source-layer draws no labels");
     }
 }

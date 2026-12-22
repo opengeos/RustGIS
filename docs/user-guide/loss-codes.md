@@ -32,6 +32,14 @@ A polygon ring was left out. Rings that could not be read, or that have no area,
 
 **What to do:** Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.
 
+### `dropped.ring-side` { #dropped.ring-side }
+
+A layer's source said its polygons lie on the left of their rings, and the file written doesn't keep that. A ring that goes around a pole without being cut at 180 degrees is read back as its smaller side, which may not be the side meant.
+
+**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole.
+
+**What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it.
+
 ### `dropped.extra-attributes` { #dropped.extra-attributes }
 
 A row had more attribute values than the layer has fields, and the extra values were not kept.
@@ -190,7 +198,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read. A layout chart drawn as a range gives it for the rows it leaves out with a value in only one of its two fields, past its "bars" limit or past a number's range, and the features with no number in them.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -204,9 +212,10 @@ A feature's geometry could not be read or written, or its place can't be given i
 
 ### `dropped.mask` { #dropped.mask }
 
-A layer's mask was cleared because the destination map has no compatible mask layer by that name.
+A layer's mask was cleared because its map no longer has a compatible mask layer by that name.
 
-**Where you see it:** Paste Layers and Add Layer File.
+**Where you see it:** Paste Layers, Add Layer File, and removing a polygon or raster layer that
+masks another layer (including as part of removing a group).
 
 **What to do:** Copy or add the mask layer with the layer it masks.
 
@@ -478,7 +487,7 @@ Draw effects of an imported style were left out: the drop shadows and outer glow
 
 ### `dropped.qgis-export` { #dropped.qgis-export }
 
-A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, sizes, colours and angles from fields or expressions, masks, points' hash marks, lines of markers and arrow lines), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).
+A layer's look was exported as a QGIS style (`.qml`) without part of it: settings a style written by RustGIS doesn't hold yet (label callouts, other places tried round a point and every label drawn where they crowd, labels moved by hand, which QGIS keeps beside its style, classes of an empty value, diagrams, sizes and widths by a field's range of values, sizes, colours and angles from fields or expressions on a marker of several marks, a line of several strokes or a polygon of several fills, masks, and points' hash marks), that a QGIS style doesn't hold (definition queries, which QGIS keeps on the layer as its filter rather than in its style, and time windows), that QGIS has no setting for (hexagon and square bins, display filters, draw priority, an extrusion's base and its walls facing away, labels' viewing distances, two lines or smaller sizes tried where a label doesn't fit, an order by expression, room kept round a label, duplicates left out, crowded labels moved apart, labels curved along or turned square to another layer's lines, names fitted to their lines, and other places tried along a line or inside a polygon), that a QGIS style can't keep undrawn (Merge features or Fill outside polygons, a heat map, clusters or displacement on a layer that isn't of points, clusters or displacement under a heat map, or an extrusion on a layer that isn't of polygons, or sizes, fill colours and angles from fields or expressions on layers RustGIS doesn't draw them on, each kept but not drawn), or that a QGIS renderer can't hold (an extrusion of a layer with classes or proportional symbols, in degrees, or of a height QGIS's 2.5D renderer can't take, written flat, and the point symbols kept under a heat map).
 
 **Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
 
@@ -578,7 +587,7 @@ Labels were locked while a labelled layer drawn from the rows read for the view 
 
 A tile layer's own labels, such as a vector basemap's place and road names, are hidden while labels are locked on a flat Web Mercator map that isn't tilted: a frame drawn with a lock draws none of them. On the globe and in other projections, tile layers draw no labels of their own, so nothing is hidden there.
 
-**Where you see it:** in the map view, for the active map (not yet for the second map of a side-by-side view), when it is a flat Web Mercator map not tilted, for each tile layer drawn at an opacity above 0 that can draw labels: vector tiles, a vector tile archive or a map style whose style has a shown symbol layer, or is still loading, and an archive whose type isn't known yet. A layer is named when Lock takes its lock, or when it starts drawing while Lock holds (added, shown, raised from opacity 0, picked as the basemap, read at last after a failed read, or the view flattened), once for each lock while the map stays active (a map made active again names its layers again), whether or not any of its labels show yet. A layer renamed, or a dated one whose address the time slider changes, is named again. While Pause is on, tile labels are hidden by Pause, and the notice names them all the same. Not named: raster tiles, vector tiles drawn in shapes alone (layers a service named, or your own style layers without a symbol layer), or a style of pictures alone, such as a satellite basemap's. A style whose label layers take their data from a source the style doesn't have is still named, though it draws no labels: the style's own notice says what it left out. Labels already on screen can stay until the map next redraws; a tilted view places every label afresh, so it still shows them.
+**Where you see it:** in the map view, for the active map and the second map of a side-by-side view, when it is a flat Web Mercator map not tilted, for each tile layer drawn at an opacity above 0 that can draw labels: vector tiles, a vector tile archive or a map style whose style has a shown symbol layer drawing from a source in the style (with a `source-layer` for vector sources), or is still loading, and an archive whose type isn't known yet. A layer is named when Lock takes its lock, or when it starts drawing while Lock holds (added, shown, raised from opacity 0, picked as the basemap, read at last after a failed read, or the view flattened), once for each lock on that map (switching to another map and back while the lock holds does not name its layers again), whether or not any of its labels show yet. Renaming a layer or stepping its dated address with the time slider does not name it again. While Pause is on, tile labels are hidden by Pause, and the notice names them all the same. Not named: raster tiles, vector tiles drawn in shapes alone (layers a service named, or your own style layers without a symbol layer), a style of pictures alone (such as a satellite basemap's), or a style whose symbol layers lack a matching vector source or `source-layer` (the style's own notice says what it left out). Labels already on screen can stay until the map next redraws; a tilted view places every label afresh, so it still shows them.
 
 **What to do:** Turn Lock off to see them again, and Pause too if it is on.
 
@@ -649,6 +658,22 @@ with details of their own (a route is read as a line, without its points' names 
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
+### `dropped.relief-tiles` { #dropped.relief-tiles }
+
+Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.
+
+**Where you see it:** the map view, an export or a layout map frame with a hillshade or color-relief layer (a tile layer whose style has a `raster-dem` source), when an elevation tile in view fails. A tile the server has no data for (HTTP 404 or 410), as is common over the sea, isn't this loss: the notice for those says how many tiles had no data. The notice gives how many tiles failed and why the first did.
+
+**What to do:** Check the layer's elevation tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for).
+
+### `dropped.raster-tiles` { #dropped.raster-tiles }
+
+Tiles of a raster-dem source drawn by a plain raster layer (not hillshade or color relief) couldn't be read (a server error, a timeout or a tile that isn't a picture), so their parts of the layer's picture were left out.
+
+**Where you see it:** the map view, an export or a layout map frame when a plain `raster` style layer draws a `raster-dem` source and a tile in view fails. Ordinary raster tile failures aren't this loss: they remain plain tiles-left-out notices with no loss code. A tile the server has no data for (HTTP 404 or 410) also isn't this loss: the notice for those says how many tiles had no data. The notice gives how many tiles failed and why the first did.
+
+**What to do:** Check the raster-dem source's tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for).
+
 ### `dropped.elevation-tiles` { #dropped.elevation-tiles }
 
 Elevation tiles that were asked for couldn't be read or were not heights, or held pixels that were not opaque, so their cells have no value in the elevation raster made from them.
@@ -673,18 +698,29 @@ An Arc/Info binary grid's value attribute table (`vat.adf` or a `.vat.dbf` besid
 
 **What to do:** Keep the source files; add a .vat.dbf beside the grid folder as a standalone table to inspect its class attributes, or convert the grid to GeoTIFF.
 
+### `dropped.exclusion` { #dropped.exclusion }
+
+Exclusions from Needs attention that this version can't use (from a newer RustGIS, or damaged) were not applied, so the features they cover can appear in Needs attention again. The entries are kept when the project is saved, unchanged except that a rejected duplicate gains `"ignored": "duplicate"`, its other fields as they were.
+
+**Where you see it:** opening a project, importing a map or adding a layer or group file whose `exclusions` list holds an entry with an unknown kind, scope, key or fingerprint version, or an unreadable or duplicate entry. When Include removes an active exclusion that was shadowing a duplicate entry, that duplicate is marked `"ignored": "duplicate"` while keeping its original fields so reopening does not reactivate it.
+
+**What to do:** Open the project in a newer RustGIS to apply exclusions from a newer version, or inspect and re-exclude the features in Needs attention.
+
 ## Changed
 
 Changed means data is still there but was altered, such as cut short or rounded.
 
 ### `dropped.chart-shape` { #dropped.chart-shape }
 
-A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room.
+A layout chart did not draw some of its values in full: a treemap draws no box for a value of zero or below, a box drawn under a point across not to its share, a line of its key wider than the chart cut short with an ellipsis, and nothing but its placeholder when its title or its key leaves its boxes no room; a range draws its rows as bars when its second field is gone from its layer, a row past its maximum to the end of its scale, and nothing but its placeholder when its labels, values and marks leave its rows no room.
 
 **Where you see it:** adding or changing a layout chart drawn as a treemap, and exporting a layout
 or a report that shows one. The notice says how many bars got no box, how many boxes are drawn
 under a point across, how many lines of its key are cut short, or that its title or its key leaves
 its boxes no room. A box too small for its text isn't a loss: the key under the boxes names it.
+
+A layout chart drawn as a range says it too when its second field is gone from its layer, so it is
+drawn as bars, when a row runs past its maximum, and when its box leaves its rows no room.
 
 **What to do:** Give the chart a larger box, a shorter title, shorter names or fewer bars (a lower "bars" count, with an Other bar). A chart of a bar per feature can leave its values of zero and below out with a definition query; a grouped chart can't, as the query changes each group's sum.
 
@@ -1030,7 +1066,7 @@ A web style draws part of a layer's symbology differently from the map, such as 
 
 ### `approximated.qgis-export` { #approximated.qgis-export }
 
-An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, gradient and shapeburst fills written as their first colour, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
+An exported QGIS style (`.qml`) holds part of a layer's look otherwise than RustGIS draws it, such as proportional symbols written as one symbol of their base size, classes by an expression, label classes by a clause, labels' text, sizes, colours and angles by an expression, or a heat map's weight written as RustGIS has it, which QGIS may read otherwise, a heat map's colour ramp sampled where the style has no room for all the places it turns, image markers written as circles, an extrusion raised on the map by QGIS's 2.5D renderer, labels beside a line's middle written centred on it, polygon labels curved along their centre lines written centred, offsets of labels QGIS doesn't offset left out, a halo in a colour that stands out from each label's own colour written in one colour, how much labels keep off the layer's features written as QGIS's obstacle weight, markers smaller than a point written at a point, classes switched off that only expressions paint written switched on, a class order set by hand that Import QGIS Style sorts again, font markers' characters XML can't hold written as A, a transparency that isn't a number written opaque, or class values, labels, field names, expressions and font names written without the characters XML can't hold.
 
 **Where you see it:** exporting a layer's style as a QGIS style (**Export QGIS Style…** in the Symbology pane, `style.exportQgis`).
 
@@ -1152,6 +1188,22 @@ The file says its coordinates are on a flat local plane without saying their uni
 
 **What to do:** If the coordinates are in another unit, or have a place on the globe, give the coordinate system ("crs" when adding the data, or Define Projection).
 
+### `assumed.image-size` { #assumed.image-size }
+
+A control point file says the size of the image it was made for, and the layer's file has another size, so RustGIS read the points' pixel positions as they are.
+
+**Where you see it:** loading an IIIF Georeference Annotation, whose target names the width and height of its image, in the Georeference section (`raster.gcpRead` gives the size as `target`).
+
+**What to do:** Check the points on the layer. If the layer is a scaled copy of that image, scale the columns and rows of the points by the ratio of the two sizes, or load the points on the image they were made for.
+
+### `assumed.points-format` { #assumed.points-format }
+
+A control point file starts its header with mapX, as a QGIS points file does, but has no residual column, so RustGIS read it as a CSV: the rows are the sourceY it holds, not with their sign changed.
+
+**Where you see it:** loading a control point file whose name doesn't end in .points, or a `raster.gcpRead` with no `format`, in the Georeference section.
+
+**What to do:** If the file is a QGIS points file, load it as a QGIS points file (format "points" in raster.gcpRead; the pane does this for a .points name).
+
 ### `assumed.band-colours` { #assumed.band-colours }
 
 RustGIS chose bands for the RGB display of a raster because its metadata did not identify all three colour channels.
@@ -1191,6 +1243,14 @@ The computer's time zone could not be read, so `{date}` and `{time}` printed the
 **Where you see it:** a layout's texts and a map's graphics texts that hold `{date}` or `{time}`, when a layout or map is exported (PNG, PDF or SVG) or its page drawn: on Windows when the system can't give the time zone's rules, and on Linux when `TZ` names a zone the system doesn't have and none is set up (`/etc/localtime`), as in a bare container.
 
 **What to do:** Set the computer's time zone (on Linux, a TZ that names a zone the system has, or its time zone data installed), then draw or export again.
+
+### `assumed.colour-depth` { #assumed.colour-depth }
+
+A virtual point cloud (`.vpc`) lists tiles whose colours pass 255 and tiles whose colours never do, so all were read as 16-bit colours, as LAS asks: if the dimmer tiles hold 8-bit colours, they show dark.
+
+**Where you see it:** adding a virtual point cloud (`.vpc`) whose LAS or LAZ tiles have colours, when some tiles' colours pass 255 and others' never do. A LAS or LAZ file added by itself whose colours never pass 255 is read as 8-bit, without this notice.
+
+**What to do:** Write the tiles with colours of one depth (16-bit, as LAS asks), or add a dimmer tile by itself, which reads colours that never pass 255 as 8-bit.
 
 ### `assumed.vertical-crs` { #assumed.vertical-crs }
 

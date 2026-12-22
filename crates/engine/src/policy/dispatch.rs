@@ -652,7 +652,48 @@ impl Session {
             };
             Ok(Outcome::NeedsApproval(Pending { plan: Arc::new(plan), review: Box::new(review), request: call.request.clone() }))
         })();
-        result.unwrap_or_else(Outcome::Refused)
+        // The assistant's GeoLibre run in the web app before the tools are loaded names no tool:
+        // said so, as a plugin's is (#3890).
+        result.unwrap_or_else(|e| match (&scope.kind, &call.kind, rustgis_data::error::ErrorCode::from_message(&e)) {
+            (Kind::Assistant(_), CallKind::Command { id, params }, Some(rustgis_data::error::ErrorCode::UnknownTool)) => {
+                Outcome::Refused(crate::cmd::plugins::geolibre_runs::unloaded_in_app(self, id, params).unwrap_or(e))
+            }
+            _ => Outcome::Refused(e),
+        })
+    }
+
+    /// Starts the assistant's `gp.run` of a GeoLibre tool in the web app (#3890), whose runner
+    /// answers on a later turn: admitted as the call would run, with its one-use approval, and its
+    /// parameters checked and input files staged as the Tools pane's are
+    /// ([`crate::cmd::gp::external_start`]). The app runs it as it runs a plugin command's, then
+    /// hands back the runner's answer ([`Session::geolibre_call_landed`]) or its Cancel
+    /// ([`Session::geolibre_call_cancelled`]).
+    pub fn start_scoped_geolibre_run(
+        &mut self,
+        scope: Scope,
+        call: &Call,
+        permit: Option<Permit>,
+    ) -> Result<crate::cmd::plugins::geolibre_runs::LeftRun, String> {
+        if self.depth > 0 || !self.policy.nodes.is_empty() || self.policy.cursor.is_some() || !self.policy.scopes.is_empty() {
+            return Err("a GeoLibre run can only start before handler dispatch".into());
+        }
+        let CallKind::Command { id, params } = &call.kind else { return Err("only gp.run can start a GeoLibre run".into()) };
+        if !crate::cmd::plugins::geolibre_runs::runs_in_app(self, id, params) {
+            return Err("only gp.run of a GeoLibre tool in the web app is left to its runner".into());
+        }
+        let start = |s: &mut Session| {
+            let op = s.authorize(id, params)?;
+            s.with_node(op.node, |s| crate::cmd::plugins::geolibre_runs::start_for_call(s, params))
+        };
+        match permit {
+            Some(p) => {
+                if p.request != call.request {
+                    return Err("this approval belongs to another request".into());
+                }
+                self.run_plan_with(scope, p.plan, call, start)
+            }
+            None => self.with_scope(scope, start)?,
+        }
     }
     /// Full access may fall back to stage checks at the byte limit. Project folder needs a complete plan.
     fn plan_assistant_workflow(&self, scope: &Scope, call: &Call, context: &DecisionContext) -> Result<Option<(Plan, Decision)>, String> {
@@ -1000,6 +1041,9 @@ impl Session {
             };
         if names {
             self.attempt.layer = node.only_layer();
+            if let Op::Tool(pin) = &node.op {
+                self.attempt.tool = Some(pin.spec().name.into());
+            }
         }
         self.attempt.began = true;
         self.attempt.reach = self.attempt.reach.union(node.effects);
@@ -1508,9 +1552,22 @@ impl Session {
         self.check_gp_delivery(&c)?;
         if c.native_tool_owner() && self.policy.scopes.is_empty() {
             // Root is already the same native User, including for failure-only delivery.
-            return self.resume_gp(&c, landing, |s| s.run("gp.finish", &json!({"id":id})))?;
+            return self.resume_gp(&c, landing, |s| s.run_detailed("gp.finish", &json!({"id":id})).map_err(String::from))?;
         }
-        self.resume(&c, |s| s.run("gp.finish", &json!({"id":id})))?
+        self.resume(&c, |s| s.run_detailed("gp.finish", &json!({"id":id})).map_err(String::from))?
+    }
+    /// Names the tool whose run `gp.finish` lands, and the layer that run was started on, for its
+    /// failure, as [`Self::with_node`] names `gp.run`'s; it reaches what the tool declared. Only
+    /// when `gp.finish` is the command run, not a step of a script.
+    pub(crate) fn name_landing(&mut self, c: &Continuation, tool: &str) {
+        if self.depth > 1 {
+            return;
+        }
+        self.attempt.tool = Some(tool.into());
+        if matches!(c.node.op, Op::Tool(_)) {
+            self.attempt.layer = c.node.only_layer();
+            self.attempt.reach = self.attempt.reach.union(c.node.effects);
+        }
     }
     /// Applies delivery status under the stored owner, after a live/generation check.
     pub fn acknowledge_gp_file(&mut self, id: u64, error: Option<&str>) -> CmdResult {

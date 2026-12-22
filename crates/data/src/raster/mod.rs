@@ -192,6 +192,21 @@ pub fn is_raster_name(name: &str) -> bool {
     READ_EXTENSIONS.contains(&ext.as_str()) || ext == "pdf"
 }
 
+/// Raster file types read through GDAL on the desktop. Kept target-independent so both desktop
+/// and browser builds recognize these extensions (for example, refusing GrADS `"ctl"` on `.nc`
+/// or `.hdf` files). (Not `.vrt`, which can point GDAL at any file on the machine, nor `.xyz`,
+/// more often a point cloud than a grid.)
+pub const GDAL_RASTER_EXTENSIONS: &[&str] = &[
+    "jp2", "j2k", "img", "dem", "nc", "nc4", "hdf", "hdf5", "h5", "he5", "bil", "bsq", "bip", "envi", "grd", "rst", "sdat", "kea", "ers",
+    "ntf", "nitf", "ecw", "sid", "gsb", "bt", "rsw",
+];
+
+/// Whether a file name is a raster read through GDAL ([`GDAL_RASTER_EXTENSIONS`]).
+pub fn is_gdal_raster_name(name: &str) -> bool {
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    GDAL_RASTER_EXTENSIONS.contains(&ext.as_str())
+}
+
 /// Why GeoPackage raster tables aren't read in the browser build.
 pub const GPKG_RASTER_DESKTOP_ONLY: &str = "raster tables in a GeoPackage are read on the desktop";
 
@@ -1756,6 +1771,13 @@ impl Raster {
         Ok(self)
     }
 
+    /// The size of the whole file in its own pixels: what an `overview` read stands for (or the pixels held), with the
+    /// sides swapped for a scan turned by its EXIF orientation, which is drawn the other way round.
+    pub fn file_size(&self) -> (u32, u32) {
+        let (w, h) = self.overview.unwrap_or((self.width, self.height));
+        oriented_size(self.scan_orientation.unwrap_or(Orientation::NoTransforms), w, h)
+    }
+
     /// Maps control points in file order to the samples held in display order.
     pub fn file_grid(&self) -> SampleGrid {
         SampleGrid { width: self.width, height: self.height, orientation: self.scan_orientation.unwrap_or(Orientation::NoTransforms) }
@@ -2950,14 +2972,7 @@ const MOSAIC_DESKTOP_ONLY: &str = "a raster mosaic names tile files on this comp
 pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
     let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
     if grads::is_descriptor_name(name) {
-        const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
-        const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
-        return match (given(subdataset), given(crs)) {
-            (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
-            (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
-            (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
-            (false, false) => None,
-        };
+        return grads_ignores(subdataset, crs);
     }
     if !is_elevation_name(name) {
         return None;
@@ -2971,6 +2986,20 @@ pub fn elevation_ignores(name: &str, subdataset: Option<&str>, crs: Option<&str>
         (false, true) => format!("the \"crs\" given is ignored: SRTM and DTED files {PLACE}"),
         (false, false) => return None,
     })
+}
+
+/// What a GrADS grid's read says of a `"layer"` (`subdataset`) or `"crs"` given, which it ignores:
+/// a `.ctl` (by [`elevation_ignores`]) or a data file read with a descriptor given as text alike.
+pub fn grads_ignores(subdataset: Option<&str>, crs: Option<&str>) -> Option<String> {
+    let given = |v: Option<&str>| v.is_some_and(|v| !v.trim().is_empty());
+    const FIRST: &str = "a GrADS descriptor is read at its first variable, level and time";
+    const PLACE: &str = "a GrADS grid is read as WGS 84 longitude/latitude";
+    match (given(subdataset), given(crs)) {
+        (true, true) => Some(format!("the \"layer\" and \"crs\" given are ignored: {FIRST}, and {PLACE}")),
+        (true, false) => Some(format!("the \"layer\" given is ignored: {FIRST}")),
+        (false, true) => Some(format!("the \"crs\" given is ignored: {PLACE}")),
+        (false, false) => None,
+    }
 }
 
 /// [`elevation_ignores`] for a file or folder on this computer (`path`): an Arc/Info grid folder
@@ -3842,6 +3871,20 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// A scan names its file's own size: the overview's for a reduced read, with the sides swapped when the file is
+    /// stored turned (what is drawn is the other way round), the pixels held otherwise.
+    #[test]
+    fn a_scans_file_size_is_in_the_files_own_pixels() {
+        let mut r = Raster::new("s", 5, 3, vec![vec![0.0; 15]], unreferenced(5, 3), Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        assert_eq!(r.file_size(), (5, 3));
+        r.overview = Some((10, 6));
+        assert_eq!(r.file_size(), (10, 6));
+        r.scan_orientation = Some(Orientation::Rotate90);
+        assert_eq!(r.file_size(), (6, 10));
+        r.scan_orientation = Some(Orientation::Rotate180);
+        assert_eq!(r.file_size(), (10, 6));
+    }
 
     /// A part given in whole pixels of the full image is those pixels at the full size, whatever
     /// its fractions round to: blocks of a file next to each other share no pixel (#2865). A part

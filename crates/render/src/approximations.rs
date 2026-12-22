@@ -813,6 +813,16 @@ pub(crate) fn legend_shadow_left_out(name: &str, what: &str) {
     );
 }
 
+/// Layout picture `named` (its layout, name and id), cut to a shape (#5200), isn't drawn: the
+/// picture it is recorded in, no larger than the page, couldn't be allocated.
+pub(crate) fn cut_picture_left_out(named: &str) {
+    note_loss(
+        format!("\0cut picture\0{named}"),
+        LossCode::DroppedPicture,
+        format!("{named}: its picture, cut to its shape, isn't drawn, as there isn't memory for it; a smaller export may draw it"),
+    );
+}
+
 /// Layer `name`'s legend swatch isn't drawn (#4127): the picture it is composited in couldn't be
 /// allocated.
 pub(crate) fn legend_swatch_left_out(name: &str) {
@@ -1172,6 +1182,82 @@ pub(crate) fn terrain_tiles_kept() -> bool {
 /// had tiles still on their way that may fail too.
 pub(crate) fn forget_terrain_tiles() {
     SAID.with_borrow_mut(|s| s.retain(|(key, _)| key != TERRAIN_TILES));
+}
+
+/// What to say of `n` elevation tiles of tile layer `layer` that the server has no data for
+/// (HTTP 404 or 410): routine over the sea, so not a loss (#3282).
+pub(crate) fn elevation_no_data_text(layer: &str, n: usize) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!("{layer}: {tiles} in view had no data, often over the sea, and are drawn flat, without hillshade or color relief")
+}
+
+/// What to say of `n` elevation tiles of tile layer `layer` that couldn't be read, the first for
+/// `reason` (#3282).
+pub(crate) fn elevation_failed_text(layer: &str, n: usize, reason: &str) -> String {
+    let tiles = if n == 1 { "1 elevation tile".to_string() } else { format!("{n} elevation tiles") };
+    format!(
+        "{layer}: {tiles} in view couldn't be read, so the ground they cover is drawn flat, without hillshade or color relief (first: {reason})"
+    )
+}
+
+/// What to say of `n` tiles of a plain raster layer `layer`, read from a raster-dem source, that
+/// the server has no data for (HTTP 404 or 410): not a loss, as for relief (#5292).
+pub(crate) fn raster_dem_no_data_text(layer: &str, n: usize) -> String {
+    let (tiles, parts, verb) =
+        if n == 1 { ("1 raster tile".to_string(), "that part", "is") } else { (format!("{n} raster tiles"), "those parts", "are") };
+    format!("{layer}: {tiles} in view had no data, so {parts} of its picture {verb} left out")
+}
+
+/// What to say of `n` tiles of a plain raster layer `layer`, read from a raster-dem source, that
+/// couldn't be read, the first for `reason` (#5292).
+pub(crate) fn raster_dem_failed_text(layer: &str, n: usize, reason: &str) -> String {
+    let (tiles, parts, verb) =
+        if n == 1 { ("1 raster tile".to_string(), "that part", "is") } else { (format!("{n} raster tiles"), "those parts", "are") };
+    format!("{layer}: {tiles} in view couldn't be read, so {parts} of its picture {verb} left out (first: {reason})")
+}
+
+/// Notes what the elevation tiles in view that drew nothing of the map's tile layer `index`,
+/// named `layer`, leave flat or out of its picture (`gaps`), each kind once a layer
+/// ([`ELEVATION_TILES`]; two layers of one name each): those the server has no data for as a plain
+/// notice, those that couldn't be read as a [`LossCode::DroppedReliefTiles`] or
+/// [`LossCode::DroppedRasterTiles`] loss.
+pub(crate) fn elevation_gaps(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGaps) {
+    elevation_gap_kind(index, layer, &gaps.relief, true);
+    elevation_gap_kind(index, layer, &gaps.raster, false);
+}
+
+fn elevation_gap_kind(index: usize, layer: &str, gaps: &rustgis_tiles::ElevationGapCounts, relief: bool) {
+    let kind = if relief { "relief" } else { "raster" };
+    if gaps.no_data > 0 {
+        let text = if relief { elevation_no_data_text(layer, gaps.no_data) } else { raster_dem_no_data_text(layer, gaps.no_data) };
+        note(format!("{ELEVATION_TILES}{kind}\0no data\0{index}\0{layer}"), text);
+    }
+    if gaps.failed > 0 {
+        let reason = gaps.reason.as_deref().unwrap_or("unknown");
+        let (code, text) = if relief {
+            (LossCode::DroppedReliefTiles, elevation_failed_text(layer, gaps.failed, reason))
+        } else {
+            (LossCode::DroppedRasterTiles, raster_dem_failed_text(layer, gaps.failed, reason))
+        };
+        note_loss(format!("{ELEVATION_TILES}{kind}\0failed\0{index}\0{layer}"), code, text);
+    }
+}
+
+/// Starts the kinds of the notices of a tile layer's elevation tiles that drew nothing
+/// ([`elevation_gaps`]).
+const ELEVATION_TILES: &str = "\0elevation tiles\0";
+
+/// The kinds of the notices of tile layers' elevation tiles that drew nothing this thread keeps
+/// already.
+pub(crate) fn elevation_gaps_kept() -> Vec<String> {
+    SAID.with_borrow(|s| s.iter().filter(|(key, _)| key.starts_with(ELEVATION_TILES)).map(|(key, _)| key.clone()).collect())
+}
+
+/// Forgets the notices of tile layers' elevation tiles that drew nothing but those of the kinds
+/// `kept` (said before), for a frame drawn again until its tiles have come: its last pass says
+/// the counts it drew, not its first, which had tiles still on their way.
+pub(crate) fn forget_elevation_gaps_but(kept: &[String]) {
+    SAID.with_borrow_mut(|s| s.retain(|(key, _)| !key.starts_with(ELEVATION_TILES) || kept.contains(key)));
 }
 
 /// Notes [`ground_without_height_text`].

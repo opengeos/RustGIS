@@ -5,7 +5,9 @@ for the conventions.
 
 1. Fork the repository and create a branch.
 2. Make your change with tests. Engine behaviour is a command in `crates/engine/src/cmd/`;
-   UI-only commands (`ui.*`) live in `crates/ui-egui/src/lib.rs`.
+   UI-only commands (`ui.*`) live in `crates/ui-egui/src/lib.rs`. See each new or changed test fail:
+   for a fix, run it without the fix and quote the failure in the pull request's Testing section;
+   for a new check, name a change that breaks what it checks and say the test then fails.
 3. Run `cargo xtask ci` and `pre-commit run --all-files`.
 4. Open a pull request. Rust CI runs on Linux by default. A maintainer can label it `ci:windows`,
    `ci:macos` or `ci:full` to test those platforms before merging (`ci:windows` tests Windows x64
@@ -288,6 +290,10 @@ is reorganised, is an interim exception: record it in the issue that tracks the 
 - Put everyday actions and quick adjustments on the ribbon; keep deeper, less frequent options
   in a pane. A pane holds the full set of settings; its ribbon controls are shortcuts to the
   same settings and selected layer or class, not separate state.
+- Mark a menu's current choice by what a pick does. Where picking closes the menu, put a dot
+  before the current choice (`widgets::choice_row`) and don't fill its row, so a filled choice
+  there means the pointer or the keyboard. Where picking leaves the menu open, use radio buttons.
+  A gallery of tiles highlights the current tile. Dropdowns (`ComboBox`) keep their own look.
 - Use a split button only when there is a clear everyday default. The main action stays fixed;
   choosing an alternative never changes it to “last used”. The arrow opens related alternatives.
   Without an obvious default, use a plain dropdown. For example, Select's main action is click

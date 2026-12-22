@@ -624,6 +624,10 @@ pub struct PluginRun {
 }
 
 impl PluginRun {
+    /// The request the tool is given: its parameters, and its layers and files.
+    pub fn request(&self) -> &Value {
+        self.job.request()
+    }
     /// Runs the tool, blocking until it ends; `control` stops it and shows its progress.
     pub fn run(&self, control: &rustgis_plugins::tools::Control) -> Result<rustgis_analysis::ToolResult, String> {
         self.continuation.check()?;
@@ -1599,6 +1603,9 @@ fn finish(s: &mut Session, p: &Value) -> CmdResult {
     let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
     let i = s.pending.iter().position(|r| r.id == id).ok_or("no finished run with that id")?;
     s.check_gp_finish(&s.pending[i].continuation, landing(&s.pending[i].result))?;
+    // Named once the caller owns the run, so a refusal names no layer of another caller's run.
+    let (c, tool) = (s.pending[i].continuation.clone(), s.pending[i].tool.clone());
+    s.name_landing(&c, &tool);
     let r = s.pending.remove(i);
     rustgis_data::provenance::record(r.inputs.clone());
     // What its thread converted through is this command's: said after it, as the loss of a
@@ -4030,6 +4037,9 @@ impl Inputs for MapInputs<'_> {
     }
     fn project_crs(&self) -> Option<Crs> {
         self.snap.project
+    }
+    fn map_crs(&self) -> Result<Crs, String> {
+        super::plugins::map_crs(&self.snap.map)
     }
     fn table_selection(&self, id: u32) -> &[usize] {
         self.rows
@@ -11064,8 +11074,9 @@ mod clip_read_tests {
     }
 
     /// What the run checks in a layer's rows before and after a tool is checked in the pieces Clip
-    /// reads too: a latitude past 90° is refused, and a ring around a pole is said, in the words
-    /// for the layer read whole.
+    /// reads too: a latitude past 90° is refused, a ring around a pole that isn't read (one wound
+    /// seventeen times round) is said, in the words for the layer read whole, and one that is read (along
+    /// 80° N, #1354) is read alike, saying nothing.
     #[test]
     fn clip_in_pieces_checks_the_rows_a_run_checks() {
         let line = |c: &[(f64, f64)]| c.iter().map(|&(x, y)| Coord::new(x, y)).collect::<Vec<_>>();
@@ -11079,13 +11090,20 @@ mod clip_read_tests {
             Some(Geometry::Polygon(vec![vec![line(&[(1.0, 79.0), (2.0, 79.0), (2.0, 80.0), (1.0, 80.0), (1.0, 79.0)])]])),
             vec![],
         );
-        around.push_next(
+        let mut read = around.clone();
+        // Seventeen times round 80° N, more than a ring is read for.
+        let mut wound: Vec<Coord> = (0..4 * 17).map(|i| Coord::new(f64::from(i % 4) * 90.0 - 90.0, 80.0)).collect();
+        wound.push(Coord::new(-90.0, 80.0));
+        around.push_next(Some(Geometry::Polygon(vec![vec![wound]])), vec![]);
+        read.push_next(
             Some(Geometry::Polygon(vec![vec![line(&[(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)])]])),
             vec![],
         );
-        for (roads, refused, said) in
-            [(past, true, "1 feature(s) with a latitude past ±90°"), (around, false, "'Roads': 1 ring in 1 feature goes around a pole")]
-        {
+        for (roads, refused, said) in [
+            (past, true, Some("1 feature(s) with a latitude past ±90°")),
+            (around, false, Some("'Roads': 1 ring in 1 feature goes around a pole")),
+            (read, false, None),
+        ] {
             let bytes = source::parquet::write_in(&roads, roads.coord_crs()).unwrap();
             let mut pieced = session(mask.clone(), source::open_bytes("roads.parquet", bytes, None).unwrap());
             let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "clip");
@@ -11101,7 +11119,11 @@ mod clip_read_tests {
             let (a, b) = (run(&mut pieced), run(&mut whole));
             assert_eq!(a, b);
             assert_eq!(a.0.is_some(), refused, "{a:?}");
-            assert!(a.0.iter().chain(a.1.iter().map(|(text, _)| text)).any(|text| text.contains(said)), "{a:?}");
+            let mut texts = a.0.iter().chain(a.1.iter().map(|(text, _)| text));
+            match said {
+                Some(said) => assert!(texts.any(|text| text.contains(said)), "{a:?}"),
+                None => assert!(!texts.any(|text| text.contains("around a pole")), "{a:?}"),
+            }
         }
     }
 
@@ -11149,6 +11171,15 @@ mod fields_alone_tests {
         ds
     }
 
+    /// A table of some of [`points`]' notes, and one they don't have, to join their fields to.
+    fn keys() -> Dataset {
+        let mut ds = Dataset::new("keys", GeometryType::None, vec![Field::new("note", FieldType::Text)]);
+        for note in ["n1", "n5", "n299", "n400"] {
+            ds.push_next(None, vec![Value::Text(note.into())]);
+        }
+        ds
+    }
+
     /// A tool that reads only the fields it names reads only those of a GeoPackage or GeoParquet
     /// read in place, with no geometry, and gives the same table and notices as on the layer read
     /// whole.
@@ -11163,10 +11194,18 @@ mod fields_alone_tests {
             let open = |stream: bool| {
                 let mut s = Session::new(crate::Project::default());
                 s.run("layer.addData", &json!({"path": path, "name": "pts", "stream": stream})).unwrap();
+                s.map_mut().add_dataset(keys());
                 s
             };
             let (mut streamed, mut whole) = (open(true), open(false));
             assert!(streamed.map().layer_by_name("pts").unwrap().is_streamed());
+            // The view holds every feature, so a selection lands on the same features in both.
+            streamed.view_size = (800.0, 600.0);
+            streamed.zoom_to(&rustgis_geom::Extent::new(-1.0, -1.0, 21.0, 16.0));
+            let view =
+                crate::render::View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: streamed.map().camera, sky: false };
+            crate::render::render_png(streamed.map_mut(), &view).unwrap();
+            assert_eq!(streamed.map().layer_by_name("pts").unwrap().dataset.features.len(), 300);
             for (tool, params, read) in [
                 ("summaryStatistics", json!({"input": "pts", "field": "value", "case": "zone"}), vec!["zone", "value"]),
                 (
@@ -11179,6 +11218,12 @@ mod fields_alone_tests {
                     json!({"input": "pts", "fields": "zone", "pivot": "tag", "value": "value", "statistic": "SUM"}),
                     vec!["zone", "value", "tag"],
                 ),
+                (
+                    "joinField",
+                    json!({"target": "keys", "targetField": "note", "joinTable": "pts", "fields": "value, TAG", "output": "joined"}),
+                    vec!["note", "value", "tag"],
+                ),
+                ("selectByAttributes", json!({"input": "pts", "where": "value > 100 AND tag = 't1'"}), vec!["value", "tag"]),
             ] {
                 let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == tool);
                 let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
@@ -11196,15 +11241,39 @@ mod fields_alone_tests {
                 let (a, b) = (&streamed.project.tables.last().unwrap().dataset, &whole.project.tables.last().unwrap().dataset);
                 assert_eq!((&a.name, &a.fields), (&b.name, &b.fields), "{tool} {}", path.display());
                 assert_eq!(a.features, b.features, "{tool} {}", path.display());
+                let selected = |s: &Session| {
+                    let l = s.map().layer_by_name("pts").unwrap();
+                    let mut ids: Vec<u64> = l.selection.iter().filter_map(|&r| l.dataset.features.row(r)).map(|f| f.id()).collect();
+                    ids.sort_unstable();
+                    ids
+                };
+                assert_eq!(selected(&streamed), selected(&whole), "{tool} {}", path.display());
             }
+            // value > 100 and tag t1: i past 66 with i % 3 == 1.
+            assert_eq!(whole.map().layer_by_name("pts").unwrap().selection.len(), 78, "{}", path.display());
+            for s in [&mut streamed, &mut whole] {
+                let id = s.map().layer_by_name("pts").unwrap().id;
+                s.map_mut().layer_mut(id).unwrap().selection.clear();
+            }
+
+            // Join Field without Transfer Fields transfers every field: read whole, which is no slower.
+            let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "joinField");
+            let params = json!({"target": "keys", "targetField": "note", "joinTable": "pts"});
+            let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
+            assert_eq!(data["pts"].fields.len(), 4);
 
             // A definition query tests its own fields: the layer is read whole.
             let id = streamed.map().layer_by_name("pts").unwrap().id;
             streamed.map_mut().layer_mut(id).unwrap().definition_query = Some("note <> 'n0'".into());
-            let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "summaryStatistics");
-            let params = json!({"input": "pts", "field": "value"});
-            let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
-            assert_eq!(data["pts"].fields.len(), 4);
+            for (tool, params) in [
+                ("summaryStatistics", json!({"input": "pts", "field": "value"})),
+                ("joinField", json!({"target": "keys", "targetField": "note", "joinTable": "pts", "fields": "value"})),
+                ("selectByAttributes", json!({"input": "pts", "where": "value > 100"})),
+            ] {
+                let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == tool);
+                let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
+                assert_eq!(data["pts"].fields.len(), 4, "{tool}");
+            }
         };
         for file in ["pts.gpkg", "pts.parquet"] {
             check(&dir.join(file));

@@ -664,6 +664,9 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
             if let Some((code, text)) = crate::vertical_unread_notice(m.layers.iter().map(|l| (l.name.as_str(), &l.dataset))) {
                 s.notify_loss(code, text);
             }
+            if let Some((code, text)) = crate::attention::exclusions::read_notices(m.layers.iter()) {
+                s.notify_loss(code, text);
+            }
             m.layers.iter_mut().for_each(rustgis_map::Layer::clear_read_counts);
             let named = crate::received::hold(m.addresses_mut(), reach);
             (vec![m], named)
@@ -758,7 +761,7 @@ fn import_maps(s: &mut Session, p: &Value) -> CmdResult {
     super::connections::resolve_project(s);
     crate::s3_connections::resolve_project_s3(s);
     s.wait_in_place_reads()?;
-    super::project::say_conversion_fallbacks(s);
+    super::project::settle_saved_conversions(s);
     // What the imported maps' block diagrams can't draw their walls, top band or water bed
     // from, as when a project opens.
     super::project::say_block_layers(s, first_map..s.project.maps.len());

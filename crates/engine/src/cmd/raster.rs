@@ -73,7 +73,7 @@ pub fn commands() -> Vec<C> {
             }
         })
             .read_ahead("Add Data", true, |_, p, _| Ok(add_bytes_ahead(p).into()))
-            .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.dbf|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.las|.laz|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData), "qgisStyleText"?: "a QGIS style (.qml)'s text, applied to the layers the file adds, as Add Data applies a style beside a file (the browser gives a .qml picked with the file this way); only images embedded in it are read", "qgisStyleFile"?: "its file name, for the notice (the file's base name with .qml when left out)", "scaled"?: bool (as layer.addData)}"#),
+            .params(r#"{"fileName": "name.tif|.tiff|.asc|.grb|.grib|.grb2|.grib2 (GRIB)|.hgt|.dt0|.dt1|.dt2|.geojson|.csv|.dbf|.zip|.kml|.kmz|.gpx|.parquet|.fgb|.gpkg|.las|.laz|.mbtiles|.jp2|.j2k|.dxf|.pdf (JPEG 2000: desktop, through GDAL; PDF: desktop, command line and Python)", "data": base64, "zoom"?: bool, "layer"?: "one layer of a zip, KML or GPX by name, or a PDF's page number (the first when left out or blank); a GeoParquet's geometry column (as layer.addData)", "name"?: text, "x"?, "y"?, "wkt"?, "crs"?, "encoding"?, "delimiter"?, "paperSpace"?, "blocks"?, "stream"?, "as"?, "pdfLayers"?, "fields"? (as layer.addData), "columns"? (as layer.addData), "qgisStyleText"?: "a QGIS style (.qml)'s text, applied to the layers the file adds, as Add Data applies a style beside a file (the browser gives a .qml picked with the file this way); only images embedded in it are read", "qgisStyleFile"?: "its file name, for the notice (the file's base name with .qml when left out)", "scaled"?: bool (as layer.addData)}"#),
         C::new("raster.symbology", "Symbology", "Style › Rendering", symbology).when(need_raster).roles(&[]).effects(crate::policy::Effects::NONE).params(
             r#"{"layer"?, "type": "stretch"|"rgb"|"classify"|"unique"|"colormap"|"shadedRelief", "band"?: a whole band number from 1, "ramp"?, "invert"?: bool, "classes"?: 1..32, "method"?: "naturalBreaks"|"equalInterval"|"quantile"|"geometricInterval"|"standardDeviation"|"arithmeticProgression"|"headTailBreaks"|"manual", "breaks"?: [numbers] (classify, manual: the classes' upper bounds, closed by the band's largest value; at most 32 classes; "breaks" alone means manual; manual without breaks keeps the layer's Classify breaks on the same band), "azimuth"?, "altitude"?: 0..90, "zFactor"?: 0.001..1000 (shadedRelief: altitude, zFactor, shadow, sky, fill and ambient outside their range are brought into it, and said), "shadow"?: 0..1 (shadedRelief: how dark the shadows the terrain casts are; left out, kept; 0 casts none), "sky"?: 0..1 (shadedRelief: how much the share of the sky each cell sees dims its ambient light; left out, kept; 0 leaves it whole), "texture"?: 0..1|null (shadedRelief: texture shading, Leland Brown's fractional Laplacian of the heights (alpha 0.5, stretched between their 0.5% and 99.5%), multiplying the sun's light as the cast shadows do: valleys dark and ridges light at every scale; worked out once in the background; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "fill"?: 0..1 (shadedRelief: a fill light from the side opposite the sun that lightens the slopes turned toward it; left out, kept; 0 has none), "ambient"?: 0..1|null (shadedRelief: the share of the colour a slope turned fully from the sun keeps; left out, kept; null, the default: 0.25, or 0.5 balanced), "balanced"?: bool (shadedRelief: flat ground keeps the ramp's colour (tinted when sunColor or shadowColor is set) and slopes facing the sun brighten, up to 1.3; left out, kept; false, the default, lights as before), "shadowSoftness"?: 0.5..15|null (shadedRelief: how soft the edges of its cast shadows are, as half the sun's apparent size in degrees; left out, kept; outside 0.5 to 15, refused; null, the default: 5), "aerial"?: 0..1|null (shadedRelief: aerial perspective, low ground on the layer's stretch lit with less contrast and hazed toward #ECECEC, the more the lower; left out, kept; outside 0 to 1, refused; null or 0, the default: none), "terrain"?: -1..1|null (shadedRelief: terrain type, each cell's gradient g reshaped for the sun's light only as tan 30° × (g / tan 30°)^(1 − 0.5 × terrain), steepened at most 8 times: above 0 gentle relief shows, below 0 steep ground stands out; cast shadows, sky, fill light and rock keep the ground's slope; left out, kept; outside -1 to 1, refused; null or 0, the default: lit as before), "flats"?: {"amount"?: 0..1, "size"?: 1..32} | false (shadedRelief: flat ground's detail, each cell's direct light moved by its height above the mean within size cells around it, 40 per unit of height (a metre on most DEMs) within 80, times amount, fading out by 4° of slope; best on a terrain model, as a surface model's trees and roads show too; left out, kept; an object's missing keys keep the current one's, or 1 and 6; amount 0, false or null: none, the default; outside, refused), "generalize"?: 0..10000|null (shadedRelief: generalisation, in metres: the lights read from the slopes (sun, fill light, rock) are worked out from the heights smoothed with a Gaussian of that size, so small landforms fade and large ones stay; the colour ramp keeps each cell's own height; left out, kept; outside 0 to 10000, refused; null or 0, the default: none), "rock"?: {"from"?: 0..90, "to"?: 0..90, "color"?: #RRGGBB} | false (shadedRelief: steep slopes tinted toward a rock colour before the light (after it on a toned relief, so a slope that is fully rock is the rock colour), from the ground's own slope in degrees, without the Z factor: the ramp below from, the colour above to, blended between; left out, kept; an object's missing keys keep the current rock's, or 25, 40 and #B2ACA4; false or null removes it), "adapt"?: 0..45|null (shadedRelief: adapt light to landforms, after Marston and Jenny 2015: the heights generalised with a Gaussian of 8 cells, the light on each cell turned toward its major slope's face or back, whichever is nearer the sun's azimuth, by at most this many degrees, in full from 10° of generalised slope and less on gentler ground, then the turn smoothed over 4 cells, so a ridge along the light is lit across; the fill light turns with the sun, the cast shadows keep the sun's own azimuth; left out, kept; outside 0 to 45, refused; below about a third of a degree, a step of the stored turn, no cell turns; null or 0, the default: one light), "sunColor"?: #RRGGBB|null (shadedRelief: the sun's colour, the direct light's hue, scaled to unit luminance with Rec. 709's weights so on a grey relief it changes the hue and not the brightness (a channel lit past white is brought back toward the colour's grey; a coloured ramp's brightness can change), as #FFFBF3 for a warm sun; left out, kept; black refused, it has no hue to scale; null, the default: white), "shadowColor"?: #RRGGBB|null (shadedRelief: the colour of the light from the sky, the ambient and fill light's hue, scaled likewise, as #95A7BB for a cool shadow; left out, kept; null, the default: white), "zScaling"?: "none"|"adjusted"|null (shadedRelief: "adjusted" lights with a Z factor that grows as the map zooms out, zFactor + p^zPower × zPixelFactor, p being the ground size of a drawn pixel in metres at the view's centre (never below the DEM's cell), so the relief doesn't flatten; applies to the sun's and the fill light, while cast shadows and the sky keep zFactor; left out, kept; null or "none", the default: zFactor at every scale), "zPower"?: 0..2|null (shadedRelief, adjusted: the power of p, default 0.664; refused without "adjusted"), "zPixelFactor"?: 0..1000|null (shadedRelief, adjusted: the term's factor, default 0.024; refused without "adjusted"), "tones"?: {"shadow"?: #RRGGBB, "flat"?: #RRGGBB, "highlight"?: #RRGGBB} | null (shadedRelief, grey: the relief drawn from flat ground to its shadow and its highlight, each mixed in linear light: flat ground draws the flat color (default white) at any sun altitude, a slope turned from the sun goes toward the shadow color (default the flat color at a quarter of its light) and the sun's brightest light toward the highlight color (default white); rock, haze and the layer's enhancements still apply; makes the relief grey, and is refused beside an explicit "ramp", "sunColor" or "shadowColor", which color it too; left out, kept; a new object replaces the whole, a color left out or null is its default; null or false, the default: none), "grey"?: bool (shadedRelief without its colour ramp)}"#,
         ),
@@ -1435,6 +1435,14 @@ pub fn download_page(url: &str, p: &Value, bytes: &[u8]) -> Option<(String, Opti
     if !plain {
         return None;
     }
+    // A GrADS data file with its descriptor given as text (#3888), read by [`read_download_given`].
+    // A failing `"ctl"` or an HTML error page returns `None` instead of scheduling an unused read.
+    if let Some((name, _)) = super::layer::grads_given(p, url).ok()? {
+        if super::layer::is_html_page(bytes) {
+            return None;
+        }
+        return Some((name, None, true, false));
+    }
     let name = super::layer::url_file_name(url, bytes).ok().filter(|n| {
         (raster::PDF_PAGES && raster::is_pdf_name(n))
             || raster::grib::is_grib_name(n)
@@ -1464,8 +1472,21 @@ pub enum DownloadRead {
 /// Options used by download admission and by the worker to decode a whole file. The resolved
 /// file name identifies its format, while the layer title and zoom are applied when it lands.
 #[cfg(not(target_arch = "wasm32"))]
-const DOWNLOAD_READ_OPTIONS: &[&str] =
-    &["as", "layer", "pdfLayers", "fields", "columns", "stream", "crs", "undef", "service", "coverage", "geolibreProject", "geolibreLayer"];
+const DOWNLOAD_READ_OPTIONS: &[&str] = &[
+    "as",
+    "layer",
+    "pdfLayers",
+    "fields",
+    "columns",
+    "stream",
+    "crs",
+    "undef",
+    "ctl",
+    "service",
+    "coverage",
+    "geolibreProject",
+    "geolibreLayer",
+];
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct PreparedDownload {
@@ -1504,7 +1525,8 @@ pub fn read_download_rows(name: &str, bytes: Arc<Vec<u8>>, p: &Value) -> Result<
     let opened = if rustgis_data::lidar::is_lidar_name(name) {
         open_cloud(name, bytes, super::layer::parse_lidar_crs(p)?, b(p, "stream"))
     } else {
-        super::layer::open_read(name, bytes, fields.as_deref(), p)
+        let (params, _) = super::layer::without_parquet_layer(p, name);
+        super::layer::open_read(name, bytes, fields.as_deref(), params.as_ref())
     };
     opened.map(|read| DownloadRead::Rows(Box::new(read))).map_err(|e| e.with_context(name))
 }
@@ -1577,6 +1599,191 @@ pub(crate) fn grads_undef_for(s: &mut Session, p: &Value, grads: bool) -> Result
     Ok(undef)
 }
 
+/// What `"ctl"` takes, said when it is given anything else (#3888).
+pub(crate) const GRADS_CTL_TAKES: &str = "\"ctl\" must be the text of a GrADS descriptor (what a .ctl file holds)";
+
+/// Why an empty `"ctl"` is refused.
+pub(crate) const GRADS_CTL_EMPTY: &str = "\"ctl\" is empty: give the text of a GrADS descriptor (what a .ctl file holds)";
+
+/// What every refusal of `"ctl"` for the file or address it is given with starts with.
+const GRADS_CTL_READS: &str = "\"ctl\" reads a GrADS data file (.bin, .dat, .grd…) whole with the descriptor given";
+
+/// The read options `"ctl"` leaves unread: a GrADS data file has no columns, layers, pages, box or
+/// dates to choose, and isn't a GRIB file or a service's layer or coverage, so any given is said
+/// ignored ([`grads_given_ignored`]). The app passes them on to the download it adds.
+pub const GRADS_CTL_IGNORES: &[&str] = &[
+    "x",
+    "y",
+    "wkt",
+    "delimiter",
+    "where",
+    "cellSize",
+    "paperSpace",
+    "blocks",
+    "pdfLayers",
+    "start",
+    "end",
+    "unit",
+    "interval",
+    "format",
+    "bounds",
+    "coverageCrs",
+];
+
+/// Says, once, the read options given with `"ctl"` for the data file `name` that it doesn't read
+/// ([`GRADS_CTL_IGNORES`]): any but `null`, `false` or blank text.
+fn grads_given_ignored(s: &mut Session, p: &Value, name: &str) {
+    let given: Vec<String> = GRADS_CTL_IGNORES
+        .iter()
+        .filter(|k| {
+            p.get(**k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false) && v.as_str().is_none_or(|t| !t.trim().is_empty()))
+        })
+        .map(|k| format!("\"{k}\""))
+        .collect();
+    if !given.is_empty() {
+        let isnt = if given.len() == 1 { "isn't" } else { "aren't" };
+        s.notify(
+            format!(
+                "{name}: {} given {isnt} applied: a GrADS data file is read whole with the descriptor given (\"ctl\")",
+                given.join(", ")
+            ),
+            false,
+        );
+    }
+}
+
+/// The parameters that read a file or address another way than whole, which `"ctl"` doesn't take.
+const GRADS_CTL_NOT_WITH: &[&str] = &["as", "bbox", "bytes", "cog", "cube", "dates", "service", "allPages", "coverage", "stream", "layers"];
+
+/// A GrADS descriptor given as text (`"ctl"`, #3888) for the data file named `name`, published
+/// without its `.ctl`: `None` when left out or `null`. Anything but text, empty text or text longer than a
+/// descriptor is read to is refused, and so is `"ctl"` for a `.ctl` (which names its own data file),
+/// for a file whose name says another format RustGIS reads, GDAL's rasters and an Arc/Info grid's
+/// `.adf` files included on all targets (`.dat` and `.grd` stay GrADS's), and with a
+/// parameter that reads the file another way than whole ([`GRADS_CTL_NOT_WITH`]).
+pub(crate) fn grads_ctl<'a>(p: &'a Value, name: &str) -> Result<Option<&'a str>, String> {
+    let Some(v) = p.get("ctl").filter(|v| !v.is_null()) else { return Ok(None) };
+    let text = v.as_str().ok_or(GRADS_CTL_TAKES)?;
+    if text.trim().is_empty() {
+        return Err(GRADS_CTL_EMPTY.into());
+    }
+    let max = raster::grads::MAX_DESCRIPTOR_BYTES;
+    if text.len() as u64 > max {
+        return Err(format!("\"ctl\" is more than the {max} bytes a GrADS descriptor is read to"));
+    }
+    let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if raster::grads::is_descriptor_name(name) {
+        return Err(format!("{GRADS_CTL_READS}, and this names a .ctl file, which names its own data file: leave out \"ctl\""));
+    }
+    // A raster GDAL reads is another format too on both desktop and browser, but a `.grd` is GrADS's as often.
+    let gdal = ext != "grd" && raster::is_gdal_raster_name(name);
+    // An Arc/Info grid's files (`hdr.adf`, `w001001.adf`) are another format too, though in no format list.
+    if gdal
+        || ext == "adf"
+        || rustgis_data::formats::esri_package(&ext).is_some()
+        || (ext != "dat" && (super::layer::url_names_format(name, &ext) || rustgis_data::formats::by_extension(&ext).is_some()))
+    {
+        return Err(format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
+    }
+    if let Some(k) = GRADS_CTL_NOT_WITH.iter().find(|k| p.get(**k).is_some_and(|v| !v.is_null() && v.as_bool() != Some(false))) {
+        return Err(format!("{GRADS_CTL_READS}: leave out \"{k}\""));
+    }
+    Ok(Some(text))
+}
+
+/// The grid of a GrADS data file named `name` read with the descriptor given as text (`read`,
+/// [`raster::grads::read_given`]), with the GeoTIFF the project keeps of it: its cells equal to
+/// `UNDEF` no data unless `undef` is false ([`grads_undef`]).
+pub(crate) fn grads_given_written(name: &str, read: rustgis_data::Result<Raster>, undef: bool) -> GradsGiven {
+    let mut r = read.map_err(|e| format!("{name}: {e}"))?;
+    if !undef {
+        let _ = raster::grads::keep_undef(&mut r);
+    }
+    written_grads(name, r)
+}
+
+/// A GrADS data file's grid read with the descriptor given, and the GeoTIFF written of it.
+pub(crate) type GradsGiven = Result<(Raster, Vec<u8>), String>;
+
+/// [`grads_given_written`] for the data file at `path`, read a row at a time
+/// ([`raster::grads::read_given_file`]): off the frame in the desktop app ([`grads_given_key`]).
+pub(crate) fn read_grads_given_path(path: &str, ctl: &str, undef: bool) -> GradsGiven {
+    grads_given_written(path, raster::grads::read_given_file(ctl, Path::new(path)), undef)
+}
+
+/// The key a read ahead of [`read_grads_given_path`] is kept by: the file, the descriptor given and `undef`.
+pub(crate) fn grads_given_key(path: &str, ctl: &str, undef: bool) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ctl.hash(&mut h);
+    format!("grads-ctl:{undef}:{:016x}:{path}", h.finish())
+}
+
+/// Adds a GrADS data file at `path` read with the descriptor given as text (`"ctl"`, #3888), as a
+/// `.ctl`'s grid by address is kept ([`add_grads_written`]): the read the app made off the frame,
+/// else one made here.
+pub(crate) fn add_grads_given_path(s: &mut Session, p: &Value, path: &str, ctl: &str, undef: bool) -> CmdResult {
+    if p.get("scaled").is_some_and(|v| !v.is_null()) {
+        s.notify(GRADS_SCALED_IGNORED, false);
+    }
+    let read =
+        super::reads::take::<GradsGiven>(s, &grads_given_key(path, ctl, undef)).unwrap_or_else(|| read_grads_given_path(path, ctl, undef));
+    let (r, tiff) = read?;
+    grads_given_ignored(s, p, path);
+    add_grads_written(s, p, r, tiff, None, GRADS_GIVEN_KEPT)
+}
+
+/// Adds the downloaded GrADS data file named `name` (`bytes`) read with the descriptor given as
+/// text (`"ctl"`, #3888; `drawn` when the app read it off the frame), as [`add_grads_pack`] adds a
+/// `.ctl`'s: the bytes are read where they lie and let go before the GeoTIFF is written.
+fn add_grads_given(
+    s: &mut Session,
+    p: &Value,
+    name: &str,
+    ctl: &str,
+    bytes: Arc<Vec<u8>>,
+    zoom: Option<bool>,
+    drawn: Option<DownloadRead>,
+) -> CmdResult {
+    if super::layer::is_html_page(&bytes) {
+        return Err(format!("{name}: a web page answered, not a data file"));
+    }
+    if p.get("scaled").is_some_and(|v| !v.is_null()) {
+        s.notify(GRADS_SCALED_IGNORED, false);
+    }
+    let (r, tiff) = match drawn {
+        Some(DownloadRead::Written(r, tiff)) => {
+            drop(bytes);
+            (r, tiff)
+        }
+        _ => {
+            let read = raster::grads::read_given(ctl, &bytes, name, raster::max_samples());
+            drop(bytes);
+            grads_given_written(name, read, grads_undef(p)?)?
+        }
+    };
+    grads_given_ignored(s, p, name);
+    add_grads_written(s, p, r, tiff, zoom, GRADS_GIVEN_KEPT)
+}
+
+/// The desktop's off-frame read of a downloaded GrADS data file whose descriptor `p` gives as text
+/// (`"ctl"`), as [`read_download_shared_page`] reads a `.ctl`'s: `None` when none is given.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn read_download_given(name: &str, bytes: &[u8], p: &Value) -> Option<Result<DownloadRead, String>> {
+    let ctl = match grads_ctl(p, name) {
+        Ok(ctl) => ctl?,
+        Err(e) => return Some(Err(e)),
+    };
+    if super::layer::is_html_page(bytes) {
+        return Some(Err(format!("{name}: a web page answered, not a data file")));
+    }
+    let read = |undef| grads_given_written(name, raster::grads::read_given(ctl, bytes, name, raster::max_samples()), undef);
+    Some(grads_undef(p).and_then(read).map(|(r, tiff)| DownloadRead::Written(r, tiff)))
+}
+
+/// What a GrADS data file read with the descriptor given says of what the project keeps of it.
+pub(crate) const GRADS_GIVEN_KEPT: &str = "the grid read is kept in the project as a GeoTIFF; the data file and the descriptor given (\"ctl\") aren't kept, so they aren't read again";
+
 /// A GrADS grid `r` of the descriptor `name` with the GeoTIFF the project keeps of it (the cells
 /// are all it keeps). Off the frame where the app reads the download there, so the frame doesn't
 /// write it.
@@ -1599,7 +1806,7 @@ fn add_grads_pack(
     zoom: Option<bool>,
     drawn: Option<DownloadRead>,
 ) -> CmdResult {
-    let (mut r, tiff) = match drawn {
+    let (r, tiff) = match drawn {
         Some(DownloadRead::Written(r, tiff)) => {
             drop(pack);
             (r, tiff)
@@ -1611,11 +1818,21 @@ fn add_grads_pack(
             written_grads(name, r)?
         }
     };
-    // What a "layer" or "crs" given means for it, said as it is for the descriptor by path.
-    r.lost.extend(raster::elevation_ignores(name, ps(p, "layer"), ps(p, "crs")));
-    r.lost.push(String::from(
+    add_grads_written(
+        s,
+        p,
+        r,
+        tiff,
+        zoom,
         "the grid read is kept in the project as a GeoTIFF; the .ctl and its data file aren't kept, so they aren't fetched again",
-    ));
+    )
+}
+
+/// Adds a GrADS grid `r` with the GeoTIFF the project keeps of it (`tiff`), saying `kept` of it.
+fn add_grads_written(s: &mut Session, p: &Value, mut r: Raster, tiff: Vec<u8>, zoom: Option<bool>, kept: &str) -> CmdResult {
+    // What a "layer" or "crs" given means for it, said as it is for the descriptor by path.
+    r.lost.extend(raster::grads_ignores(ps(p, "layer"), ps(p, "crs")));
+    r.lost.push(kept.to_string());
     let title = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string).unwrap_or_else(|| r.name.clone());
     let stem = r.name.clone();
     add_file_raster(s, &title, RasterLayer::from_written(r, format!("{stem}.tif"), tiff), zoom, None)
@@ -2100,6 +2317,10 @@ fn bytes_key(name: &str, p: &Value) -> String {
     if rustgis_data::lidar::is_lidar_name(name) {
         return format!("bytes:{}", json!([name, super::layer::lidar_crs_text(p)]));
     }
+    // A GeoParquet's geometry column "layer" names.
+    if let Some(layer) = super::layer::parquet_layer(p, name) {
+        return format!("bytes:{}", json!([name, layer]));
+    }
     format!("bytes:{name}")
 }
 
@@ -2138,7 +2359,7 @@ pub(crate) fn add_bytes_ahead(p: &Value) -> Option<super::reads::ReadWork> {
     let lidar = rustgis_data::lidar::is_lidar_name(&name);
     let crs = if lidar { super::layer::parse_lidar_crs(p).ok()? } else { None };
     // What `open_read` reads of the command's parameters, not its data.
-    let asked = serde_json::json!({"stream": p.get("stream"), "columns": p.get("columns"), "crs": p.get("crs")});
+    let asked = serde_json::json!({"stream": p.get("stream"), "columns": p.get("columns"), "crs": p.get("crs"), "layer": p.get("layer")});
     let (data, stream, key) = (data.to_string(), b(p, "stream"), bytes_key(&name, p));
     Some(super::reads::ahead("Add Data", key, move || -> SourceBytes {
         use base64::Engine;
@@ -2311,6 +2532,8 @@ pub(crate) struct ByteRead<'a> {
     /// descriptor with its data file, [`raster::grads::pack`]), never an upload's or a text's: bytes
     /// that only end as such a pack are a file like any other.
     pub fetched: bool,
+    /// A GrADS descriptor given as text (`"ctl"`, #3888) the bytes, its data file, are read with.
+    pub given: Option<&'a str>,
 }
 
 /// Adds a GeoTIFF read out of the zip `zip_name` as a raster layer, named by `"name"` or the
@@ -2369,13 +2592,18 @@ pub(crate) fn add_named_bytes_read(
     name: String,
     bytes: impl Into<Arc<Vec<u8>>>,
     zoom: Option<bool>,
-    ByteRead { drawn, asked, encoding, fetched }: ByteRead<'_>,
+    ByteRead { drawn, asked, encoding, fetched, given }: ByteRead<'_>,
 ) -> CmdResult {
     let bytes = bytes.into();
+    bytes_source_options(p, &name)?;
+    // A GrADS data file with its descriptor given as text (#3888): the grid read, kept as a GeoTIFF.
+    if let Some(ctl) = given {
+        super::layer::dbf_encoding_ignored(s, encoding);
+        return add_grads_given(s, p, &name, ctl, bytes, zoom, drawn);
+    }
     if !super::layer::takes_dbf_encoding(&name) {
         super::layer::dbf_encoding_ignored(s, encoding);
     }
-    bytes_source_options(p, &name)?;
     // A JPEG with no GPS position is a picture to place, as an untagged PNG is (#4857).
     let scan = wants_scan(p, &name)? || (rustgis_data::photo::is_photo_name(&name) && rustgis_data::photo::jpeg_lacks_position(&bytes));
     // A GrADS descriptor with its data file, fetched by address (#3888): the grid read, kept as a GeoTIFF.
@@ -5571,5 +5799,31 @@ mod tests {
             got,
             [(format!("2 rasters (a, b): {two}"), Some(rustgis_data::loss::LossCode::ChangedCut)), (format!("c: {two}"), None)]
         );
+    }
+
+    /// `"ctl"` refuses GDAL raster extensions such as `.nc` and `.hdf`, and an Arc/Info grid's
+    /// `.adf` files, on every target (desktop and wasm alike), while still accepting `.bin`, `.dat`
+    /// and `.grd`.
+    #[test]
+    fn grads_ctl_refuses_gdal_raster_names_on_all_targets() {
+        let p = json!({"ctl": "XDEF 1 LINEAR 0 1\n"});
+        for name in [
+            "rain.nc",
+            "rain.nc4",
+            "rain.hdf",
+            "rain.h5",
+            "scene.img",
+            "tile.jp2",
+            "rain.json",
+            "model.city.json",
+            "rain/hdr.adf",
+            "rain/w001001.adf",
+        ] {
+            let ext = Path::new(name).extension().and_then(|e| e.to_str()).unwrap();
+            assert_eq!(grads_ctl(&p, name).unwrap_err(), format!("{GRADS_CTL_READS}, and this names a .{ext} file: leave out \"ctl\""));
+        }
+        for name in ["rain.bin", "rain.dat", "rain.grd"] {
+            assert_eq!(grads_ctl(&p, name).unwrap(), Some("XDEF 1 LINEAR 0 1\n"));
+        }
     }
 }
