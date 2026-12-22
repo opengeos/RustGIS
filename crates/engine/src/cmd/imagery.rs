@@ -634,6 +634,10 @@ impl WarpPlan {
             None => self.source.clone(),
         };
         let mut out = warp::warp(&source, &fit, &self.options)?;
+        // What the file's read lost is the layer's too, as when the project opens it again.
+        if self.from_file.is_some() {
+            out.lost = source.lost.clone();
+        }
         let used = warp::Method::Sample(self.options.resampling).used_on(&source).id().to_string();
         // Resampled from values rounded when the file was read, some or all of them.
         out.keep_rounded_mark(&source);
