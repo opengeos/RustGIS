@@ -228,6 +228,15 @@ pub enum ElementKind {
         /// gives them. Left out when empty, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "HiddenClasses::is_empty")]
         hidden_classes: HiddenClasses,
+        /// Its headings (#5196), each over a block of the layers and classes it names; what none
+        /// names stays before the first. Left out when none, so layouts saved before keep their
+        /// bytes.
+        #[serde(default, skip_serializing_if = "LegendHeadings::is_empty")]
+        headings: LegendHeadings,
+        /// Its own patches for layers and classes (#3735), drawn in place of their symbols' colours,
+        /// width and form. Left out when empty, so layouts saved before keep their bytes.
+        #[serde(default, skip_serializing_if = "LegendPatches::is_empty")]
+        patches: LegendPatches,
         /// Whether its rows end in the number of features each stands for (#3237). Left out when
         /// not, so layouts saved before keep their bytes.
         #[serde(default, skip_serializing_if = "FeatureCounts::is_hidden")]
@@ -275,11 +284,12 @@ pub enum ElementKind {
         halo: TextHalo,
     },
     /// The colour scale of a raster layer in a frame's map: a gradient bar for a stretch, steps
-    /// for classes, a block per value for unique values and colour tables (#326).
+    /// for classes, a block per value for unique values and colour tables (#326); or a vector
+    /// layer's Graduated Colors classes, a box each (#5197).
     Colorbar {
         frame: u32,
-        /// The raster layer (by name); `None` is the frame map's top shown raster with a colour scale
-        /// that isn't drawn by classes ([`colorbar_layer`]).
+        /// The raster or Graduated Colors layer (by name); `None` is the frame map's top shown
+        /// raster with a colour scale that isn't drawn by classes ([`colorbar_layer`]).
         #[serde(default)]
         layer: Option<String>,
         /// Drawn beside the bar, e.g. the units: `Elevation (m)`.
@@ -325,6 +335,13 @@ pub enum ElementKind {
         /// Where each line sits across the element.
         #[serde(default, skip_serializing_if = "is_left")]
         align: TextAlign,
+        /// Justified (#5198): each line its wrap breaks off a paragraph spread to the box's width
+        /// by widening its spaces only; a paragraph's last line, and a line without a space, sit
+        /// at the left whatever `align` says, so a text that doesn't wrap draws at the left. The
+        /// commands set `align` to left with it. Left out when off, so layouts saved before keep
+        /// their bytes.
+        #[serde(default, skip_serializing_if = "is_false")]
+        justify: bool,
         /// Space added between letters, in points (spaced-out ocean names); negative tightens.
         #[serde(default, skip_serializing_if = "is_zero")]
         letter_spacing: f64,
@@ -778,6 +795,7 @@ impl ElementKind {
             bold,
             italic: false,
             align: TextAlign::Left,
+            justify: false,
             letter_spacing: 0.0,
             font: FontFamily::Sans,
             font_name: None,
@@ -839,6 +857,11 @@ impl ElementKind {
         valign.kept() != TextVAlign::Top || case.kept() != TextCase::None || line_spacing_in_range(*line_spacing) != LINE_SPACING
     }
 
+    /// Whether this is a justified text (#5198): what a layout file needs a newer reader for.
+    pub fn text_justifies(&self) -> bool {
+        matches!(self, ElementKind::Text { justify: true, .. })
+    }
+
     /// Whether this is a legend whose fit is not manual, whose layer names are left off, or whose
     /// columns are more than [`LEGEND_COLUMNS_BEFORE_FIT`], once brought into range as
     /// [`Layout::clamp`] does: what a layout file needs a newer reader for.
@@ -861,6 +884,17 @@ impl ElementKind {
     pub fn legend_hides_classes(&self) -> bool {
         let ElementKind::Legend { hidden_classes, .. } = self else { return false };
         hidden_classes.by_layer.values().any(|classes| !classes.is_empty())
+    }
+
+    /// Whether this is a legend with headings (#5196).
+    pub fn legend_has_headings(&self) -> bool {
+        matches!(self, ElementKind::Legend { headings, .. } if !headings.is_empty())
+    }
+
+    /// Whether this is a legend that gives a layer or class a patch of its own (#3735).
+    pub fn legend_has_patches(&self) -> bool {
+        let ElementKind::Legend { patches, .. } = self else { return false };
+        patches.changes_any()
     }
 
     /// Whether this is a legend that shows feature counts: what a layout file needs a newer reader
@@ -977,10 +1011,15 @@ impl ElementKind {
         !matches!(self, ElementKind::MapFrame { .. })
     }
 
-    /// Whether an element of this kind draws the soft shadow it is given (#3458): a rectangle and an
-    /// ellipse so far, which cast the shadow of their fill and outline.
+    /// Whether an element of this kind draws the soft shadow it is given of its own shape (#3458): a
+    /// rectangle and an ellipse, of their fill and outline; a map frame, along its shape and
+    /// border; a picture, along its opaque pixels. A text casts the shadow of its background
+    /// instead, when it has one ([`Element::casts_shadow`](crate::layout::Element::casts_shadow)).
     pub fn casts_shadow(&self) -> bool {
-        matches!(self, ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. })
+        matches!(
+            self,
+            ElementKind::Rectangle { .. } | ElementKind::Ellipse { .. } | ElementKind::MapFrame { .. } | ElementKind::Picture { .. }
+        )
     }
 
     /// Whether an element of this kind turns about its centre: all but a map frame, which has its

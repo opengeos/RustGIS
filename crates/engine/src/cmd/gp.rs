@@ -624,6 +624,10 @@ pub struct PluginRun {
 }
 
 impl PluginRun {
+    /// The request the tool is given: its parameters, and its layers and files.
+    pub fn request(&self) -> &Value {
+        self.job.request()
+    }
     /// Runs the tool, blocking until it ends; `control` stops it and shows its progress.
     pub fn run(&self, control: &rustgis_plugins::tools::Control) -> Result<rustgis_analysis::ToolResult, String> {
         self.continuation.check()?;
@@ -1599,6 +1603,9 @@ fn finish(s: &mut Session, p: &Value) -> CmdResult {
     let id = p.get("id").and_then(Value::as_u64).ok_or("id is required")?;
     let i = s.pending.iter().position(|r| r.id == id).ok_or("no finished run with that id")?;
     s.check_gp_finish(&s.pending[i].continuation, landing(&s.pending[i].result))?;
+    // Named once the caller owns the run, so a refusal names no layer of another caller's run.
+    let (c, tool) = (s.pending[i].continuation.clone(), s.pending[i].tool.clone());
+    s.name_landing(&c, &tool);
     let r = s.pending.remove(i);
     rustgis_data::provenance::record(r.inputs.clone());
     // What its thread converted through is this command's: said after it, as the loss of a
@@ -4030,6 +4037,9 @@ impl Inputs for MapInputs<'_> {
     }
     fn project_crs(&self) -> Option<Crs> {
         self.snap.project
+    }
+    fn map_crs(&self) -> Result<Crs, String> {
+        super::plugins::map_crs(&self.snap.map)
     }
     fn table_selection(&self, id: u32) -> &[usize] {
         self.rows
@@ -11064,8 +11074,9 @@ mod clip_read_tests {
     }
 
     /// What the run checks in a layer's rows before and after a tool is checked in the pieces Clip
-    /// reads too: a latitude past 90° is refused, and a ring around a pole is said, in the words
-    /// for the layer read whole.
+    /// reads too: a latitude past 90° is refused, a ring around a pole that isn't read (one wound
+    /// seventeen times round) is said, in the words for the layer read whole, and one that is read (along
+    /// 80° N, #1354) is read alike, saying nothing.
     #[test]
     fn clip_in_pieces_checks_the_rows_a_run_checks() {
         let line = |c: &[(f64, f64)]| c.iter().map(|&(x, y)| Coord::new(x, y)).collect::<Vec<_>>();
@@ -11079,13 +11090,20 @@ mod clip_read_tests {
             Some(Geometry::Polygon(vec![vec![line(&[(1.0, 79.0), (2.0, 79.0), (2.0, 80.0), (1.0, 80.0), (1.0, 79.0)])]])),
             vec![],
         );
-        around.push_next(
+        let mut read = around.clone();
+        // Seventeen times round 80° N, more than a ring is read for.
+        let mut wound: Vec<Coord> = (0..4 * 17).map(|i| Coord::new(f64::from(i % 4) * 90.0 - 90.0, 80.0)).collect();
+        wound.push(Coord::new(-90.0, 80.0));
+        around.push_next(Some(Geometry::Polygon(vec![vec![wound]])), vec![]);
+        read.push_next(
             Some(Geometry::Polygon(vec![vec![line(&[(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)])]])),
             vec![],
         );
-        for (roads, refused, said) in
-            [(past, true, "1 feature(s) with a latitude past ±90°"), (around, false, "'Roads': 1 ring in 1 feature goes around a pole")]
-        {
+        for (roads, refused, said) in [
+            (past, true, Some("1 feature(s) with a latitude past ±90°")),
+            (around, false, Some("'Roads': 1 ring in 1 feature goes around a pole")),
+            (read, false, None),
+        ] {
             let bytes = source::parquet::write_in(&roads, roads.coord_crs()).unwrap();
             let mut pieced = session(mask.clone(), source::open_bytes("roads.parquet", bytes, None).unwrap());
             let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "clip");
@@ -11101,7 +11119,11 @@ mod clip_read_tests {
             let (a, b) = (run(&mut pieced), run(&mut whole));
             assert_eq!(a, b);
             assert_eq!(a.0.is_some(), refused, "{a:?}");
-            assert!(a.0.iter().chain(a.1.iter().map(|(text, _)| text)).any(|text| text.contains(said)), "{a:?}");
+            let mut texts = a.0.iter().chain(a.1.iter().map(|(text, _)| text));
+            match said {
+                Some(said) => assert!(texts.any(|text| text.contains(said)), "{a:?}"),
+                None => assert!(!texts.any(|text| text.contains("around a pole")), "{a:?}"),
+            }
         }
     }
 

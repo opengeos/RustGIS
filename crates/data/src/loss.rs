@@ -71,6 +71,12 @@ loss_codes! {
         "A polygon ring was left out. Rings that could not be read, or that have no area, are skipped, and a format with no holes keeps only the outer edge of each polygon.",
         "Correct the unreadable polygon ring in the source, or write to a format that holds holes, such as GeoPackage.",
     ),
+    DroppedRingSide => (
+        "dropped.ring-side",
+        Dropped,
+        "A layer's source said its polygons lie on the left of their rings, and the file written doesn't keep that. A ring that goes around a pole without being cut at 180 degrees is read back as its smaller side, which may not be the side meant.",
+        "Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it.",
+    ),
     DroppedExtraAttributes => (
         "dropped.extra-attributes",
         Dropped,
@@ -449,6 +455,12 @@ loss_codes! {
         "Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.",
         "Check the layer's elevation tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
     ),
+    DroppedRasterTiles => (
+        "dropped.raster-tiles",
+        Dropped,
+        "Tiles of a raster-dem source drawn by a plain raster layer (not hillshade or color relief) couldn't be read (a server error, a timeout or a tile that isn't a picture), so their parts of the layer's picture were left out.",
+        "Check the raster-dem source's tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
+    ),
     DroppedElevationTiles => (
         "dropped.elevation-tiles",
         Dropped,
@@ -826,6 +838,18 @@ loss_codes! {
         Assumed,
         "The file says its coordinates are on a flat local plane without saying their unit, so RustGIS read them as a local engineering system in metres.",
         "If the coordinates are in another unit, or have a place on the globe, give the coordinate system (\"crs\" when adding the data, or Define Projection)."
+    ),
+    AssumedImageSize => (
+        "assumed.image-size",
+        Assumed,
+        "A control point file says the size of the image it was made for, and the layer's file has another size, so RustGIS read the points' pixel positions as they are.",
+        "Check the points on the layer. If the layer is a scaled copy of that image, scale the columns and rows of the points by the ratio of the two sizes, or load the points on the image they were made for."
+    ),
+    AssumedPointsFormat => (
+        "assumed.points-format",
+        Assumed,
+        "A control point file starts its header with mapX, as a QGIS points file does, but has no residual column, so RustGIS read it as a CSV: the rows are the sourceY it holds, not with their sign changed.",
+        "If the file is a QGIS points file, load it as a QGIS points file (format \"points\" in raster.gcpRead; the pane does this for a .points name)."
     ),
     AssumedBandColours => (
         "assumed.band-colours",

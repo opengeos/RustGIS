@@ -245,6 +245,26 @@ impl ConversionLoss {
     }
 }
 
+/// Waits for the saved conversions still opening off the frame (a date scan), where the session
+/// waits in place ([`Session::in_place_wait`]), all of them sharing one deadline, then says what
+/// they and the others opened lost ([`say_conversion_fallbacks`]): each one's note once it has
+/// opened (#5113). One that failed is said with the other sources' failures as the command ends
+/// (`Session::notice_landed_pixels`). For what opens a project's or a layer file's layers; the
+/// pass after every command waits for nothing.
+pub(crate) fn settle_saved_conversions(s: &mut Session) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if s.in_place_wait {
+        let deadline = web_time::Instant::now() + rustgis_data::raster::IN_PLACE_WAIT;
+        for l in s.project.maps.iter_mut().flat_map(|m| &mut m.layers) {
+            if let Some(source) = l.source.as_mut().filter(|source| source.saved_conversion_opening()) {
+                // The source keeps its failure.
+                let _ = source.wait_open_in_place(deadline.saturating_duration_since(web_time::Instant::now()));
+            }
+        }
+    }
+    say_conversion_fallbacks(s);
+}
+
 /// Says fresh opening losses once per kind, adding up their counts only when all are known, and
 /// saved-conversion fallbacks once with the layer count and first failure. Notes are grouped by
 /// what they count ([`rustgis_data::loss::Tally`]) and their code, never by their words; notes
@@ -482,8 +502,9 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                         unread.add(1, &layer.name);
                     }
                 }
-                // Its DuckDB tables whose conversion is gone are converted in place too, as
-                // before #4605; a failure stays with the layer, which the session says.
+                // Its GDAL layers and DuckDB tables whose conversion is gone or not kept are
+                // converted in place too, as before #4605; a failure stays with the layer, which
+                // the session says.
                 if reconversion_needs_open(layer) {
                     converted = true;
                     // Inside the read's password scope, as when `repair` converted it: the
@@ -582,9 +603,10 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
         });
     }
-    // Its DuckDB tables whose conversion is gone are converted again off the frame, landing as
-    // the window draws with the status row's Cancel; their failures and notes are said then
-    // (`Session::notice_landed_rasters`), as for a layer converted in place (#4605).
+    // Its GDAL layers and DuckDB tables whose conversion is gone or not kept are converted again
+    // off the frame, landing as the window draws with the status row's Cancel; their failures
+    // and notes are said then (`Session::notice_landed_rasters`), as for a layer converted in
+    // place (#4605, #5113).
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(still) = deferred_reconversions {
         rustgis_data::source::remote::with_captured_still(Some(still), || {
@@ -599,9 +621,10 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
         });
     }
-    // Its plain raster files, read whole, start now under its own generation, so the window
-    // shows the project before they are read and they land as it draws, with the status row's
-    // Cancel (#4383). The others were read with the project, as before (`defers_at_open`).
+    // Its rasters start now under its own generation, so the window shows the project before they
+    // are read and they land as it draws, with the status row's Cancel (#4383): files read whole,
+    // rasters the project holds, large tiled GeoTIFFs read in place and terrain blocks' DEMs
+    // (`defers_at_open`). A login-wrapped address was downloaded with the project, as before.
     #[cfg(not(target_arch = "wasm32"))]
     if let Some(still) = deferred_rasters {
         rustgis_data::source::remote::with_captured_still(Some(still), || {
@@ -623,7 +646,8 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
                         }
                     }
                     Err(e) => {
-                        if let Some(path) = &rl.path
+                        // A raster the project holds reads no file: none is marked.
+                        if let Some(path) = rl.path.as_ref().filter(|_| rl.embedded.is_none())
                             && !rustgis_data::login_address::is_wrapper(path)
                             && !rustgis_data::s3_address::is_wrapper(path)
                             && !path.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("s3://"))
@@ -640,6 +664,10 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
             }
         });
     }
+    // A saved block whose DEM is read after the project shows is checked against it when it
+    // lands, as the open checks it against one read with the project: dropped then, if it must
+    // be, as part of the open (`terrain_blocks::landed`).
+    super::terrain_blocks::opened_with_dems_unread(s);
     // What it started reading after it showed lands in its log entry, which its command writes.
     s.note_open_reads();
     #[cfg(not(target_arch = "wasm32"))]
@@ -706,7 +734,7 @@ fn say_opened_raster_losses(s: &mut Session) {
 }
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
-    say_conversion_fallbacks(s);
+    settle_saved_conversions(s);
     clamp_opened_terrain_exaggeration(s, 0..s.project.maps.len());
     drop_invalid_terrain_blocks(s);
     if report_views {
@@ -1056,7 +1084,8 @@ fn point_cloud_needs_open(layer: &rustgis_map::Layer) -> bool {
     })
 }
 
-/// A saved DuckDB table whose conversion is gone, which a window converts again off the frame
+/// A saved GDAL layer or DuckDB table whose conversion is gone or not kept, which a window
+/// converts again off the frame
 /// ([`rustgis_map::source::SourceLayer::reconvert_off_frame`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn reconversion_needs_open(layer: &rustgis_map::Layer) -> bool {
