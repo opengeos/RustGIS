@@ -320,7 +320,8 @@ fn needs_attention(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, count: usize, 
             // Only how many every frame (kept per check result and exclusions table); the groups,
             // only while they are shown.
             let (mut excluded, mut any) = (ExcludedCounts::default(), false);
-            for layer in project.maps.iter().flat_map(|map| &map.layers).filter(|layer| !layer.exclusions.is_empty()) {
+            // Not a layer holding only entries this version can't use: there is no group to show.
+            for layer in project.maps.iter().flat_map(|map| &map.layers).filter(|layer| layer.exclusions.sizes() != (0, 0)) {
                 any = true;
                 match attention::geometry::excluded_features(&app.session.geometry_checks, layer, app.session.opened) {
                     attention::geometry::ExcludedFeatures::Features(n) => excluded.features += n,
