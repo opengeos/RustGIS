@@ -1191,7 +1191,17 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
         crate::inuse::drop_repeats(app, Key::Escape);
     }
     // The Project page covers the map: Escape leaves it, as its Back arrow does, and goes no further.
-    if app.ui.backstage && !popup_open && !typing && !text_field && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+    // Not from behind a dialog, which need not be modal, nor on the repeats of a key held since before.
+    let pressed = |i: &egui::InputState| {
+        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: Key::Escape, pressed: true, repeat: false, .. }))
+    };
+    if app.ui.backstage
+        && app.dialogs.open.is_none()
+        && !popup_open
+        && !typing
+        && !text_field
+        && ctx.input_mut(|i| pressed(i) && i.consume_key(Modifiers::NONE, Key::Escape))
+    {
         app.ui.backstage = false;
         crate::inuse::drop_repeats(app, Key::Escape);
         return;
@@ -3658,6 +3668,31 @@ mod tests {
         h.key_press(Key::Escape);
         h.run_steps(2);
         assert_ne!(h.state().session.tool, select, "Escape no longer leaves the tool");
+
+        // A dialog that isn't modal, open over the page: Escape doesn't take the page from behind it.
+        for (dialog, closes) in [("createPointXY", true), ("goToXY", false)] {
+            h.state_mut().ui.backstage = true;
+            h.state_mut().dialogs.open = Some(dialog);
+            h.run_steps(2);
+            h.key_press(Key::Escape);
+            h.run_steps(2);
+            assert!(h.state().ui.backstage, "Escape closed the page behind {dialog}");
+            assert_eq!(h.state().dialogs.open.is_none(), closes, "{dialog}");
+            h.state_mut().dialogs.open = None;
+        }
+
+        // Escape held down since before the page opened: its repeats leave the page open.
+        h.state_mut().ui.backstage = false;
+        h.key_down(Key::Escape);
+        h.run_steps(2);
+        h.state_mut().ui.backstage = true;
+        h.key_down(Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().ui.backstage, "a held Escape closed the page");
+        h.key_up(Key::Escape);
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(!h.state().ui.backstage, "a new press leaves the page");
     }
 
     #[test]
