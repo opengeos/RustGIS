@@ -2856,7 +2856,10 @@ fn native_extent(md: &ParquetMetaData, col: usize, geography: bool) -> Option<Ex
     }
     (0..md.num_row_groups()).try_fold(Extent::EMPTY, |e, g| match native_box(md, g, col, geography) {
         Some(b) => Some(e.union(&b.extent())),
-        None => (column_nulls(md, g, col) == u64::try_from(md.row_group(g).num_rows()).ok()).then_some(e),
+        None => {
+            let rows = u64::try_from(md.row_group(g).num_rows()).ok()?;
+            (column_nulls(md, g, col) == Some(rows)).then_some(e)
+        }
     })
 }
 
@@ -6050,6 +6053,22 @@ mod tests {
         let (ds, report) = super::super::read_area(&s, Extent::new(-1.0, -1.0, 1.0, 1.0), None, false).unwrap();
         assert_eq!(ds.features.len(), 1);
         assert!(report.messages.iter().any(|n| n.as_str().contains("4 features without a location")), "{:?}", report.messages);
+    }
+
+    /// A group without a box counts as all null only by a null count equal to a valid row count:
+    /// a footer giving neither leaves the file without an extent from statistics.
+    #[test]
+    fn a_group_without_a_box_or_counts_gives_no_native_extent() {
+        let groups = vec![vec![point(1.0, 1.0)], vec![point(2.0, 2.0)]];
+        let bytes = native_test_file(&groups, false, &[Some([1.0; 4]), None]);
+        let md = SerializedFileReader::new(Bytes::from(bytes)).unwrap().metadata().clone();
+        assert_eq!(native_extent(&md, 0, false), None);
+        let mut row_groups = md.row_groups().to_vec();
+        let mut columns = row_groups[1].columns().to_vec();
+        columns[0] = columns[0].clone().into_builder().clear_statistics().build().unwrap();
+        row_groups[1] = row_groups[1].clone().into_builder().set_column_metadata(columns).set_num_rows(-1).build().unwrap();
+        let md = ParquetMetaData::new(md.file_metadata().clone(), row_groups);
+        assert_eq!(native_extent(&md, 0, false), None);
     }
 
     /// The statistics' box is preferred to a covering's, being the geometries' own; the covering
