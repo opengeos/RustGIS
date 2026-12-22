@@ -3831,9 +3831,10 @@ mod tests {
     /// the map stay (#5376). The next Escape is the map's again.
     #[test]
     fn escape_cancels_a_rename_dialog() {
+        use egui_kittest::kittest::Queryable;
         for which in crate::dialogs::RENAMES {
-            // With a name typed, and as it opened.
-            for typed in [true, false] {
+            // With a name typed, as it opened, and from its Cancel button.
+            for (typed, on_button) in [(true, false), (false, false), (false, true)] {
                 let mut app = RustGisApp::with_sample();
                 app.run("layer.select", json!({"layer": "Cities"})).unwrap();
                 app.run("tool.set", json!({"tool": "select"})).unwrap();
@@ -3844,9 +3845,14 @@ mod tests {
                     h.event(egui::Event::Text("Towns".into()));
                     h.run_steps(2);
                 }
+                if on_button {
+                    h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").focus();
+                    h.run_steps(2);
+                    assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Cancel").is_focused());
+                }
                 h.key_press(Key::Escape);
                 h.run_steps(2);
-                assert_eq!(h.state().dialogs.open, None, "{which}, typed {typed}: Escape cancels");
+                assert_eq!(h.state().dialogs.open, None, "{which}, typed {typed}, on the button {on_button}: Escape cancels");
                 assert_eq!(crate::dialogs::renamed_for_tests(h.state(), which), old, "{which}, typed {typed}");
                 assert_eq!(h.state().session.tool, select, "{which}, typed {typed}: the same Escape changed the tool");
                 h.key_press(Key::Escape);

@@ -105,6 +105,8 @@ pub struct Dialogs {
     /// Add From Database: load the PostgreSQL table whole, to be edited and saved back.
     pub edit: bool,
     pub mode: &'static str,
+    /// The box of a dialog drawn by [`name_box`], which a refused name gives the focus back.
+    pub(crate) name_box: Option<egui::Id>,
     /// Export Features' GeoPackage destination: one of [`GPKG_MODES`]' codes (empty: a new file).
     pub gpkg_mode: &'static str,
     /// Export Features' GeoParquet version: one of [`GEOPARQUET_VERSIONS`]' codes (empty: 1.1).
@@ -1210,7 +1212,8 @@ fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
     let dialogs = &mut app.dialogs;
     let label = ui.label(label);
     let mut edit = egui::TextEdit::singleline(&mut dialogs.text).desired_width(f32::INFINITY).show(ui);
-    if dialogs.mode == "new" {
+    dialogs.name_box = Some(edit.response.id);
+    if matches!(dialogs.mode, "new" | "refused") {
         // Spent once the box is seen with the focus, not when it asks: on the frame of the click
         // that opened the dialog, a pane drawn later can read the box's response, and egui then
         // takes the focus off it. The box's own focus, not the window's: behind another window it
@@ -1219,11 +1222,14 @@ fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
             dialogs.mode = "";
         } else if ask {
             edit.response.request_focus();
-            let end = dialogs.text.chars().count();
-            edit.state
-                .cursor
-                .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-            edit.state.store(ui.ctx(), edit.response.id);
+            // A refused name keeps its cursor, to be corrected.
+            if dialogs.mode == "new" {
+                let end = dialogs.text.chars().count();
+                edit.state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+                edit.state.store(ui.ctx(), edit.response.id);
+            }
             ui.ctx().request_repaint();
         }
     }
@@ -3432,7 +3438,15 @@ fn buttons_with_enter(
         if enabled && (submit.clicked() || enter) {
             match f(app) {
                 Ok(()) => close = true,
-                Err(e) => app.dialogs.error = Some(e),
+                Err(e) => {
+                    app.dialogs.error = Some(e);
+                    // Enter or the click took the focus: the next key is for the name, not the pane
+                    // behind. `name_box` asks again if a pane drawn later takes it off.
+                    if let Some(name) = app.dialogs.name_box {
+                        app.dialogs.mode = "refused";
+                        ui.memory_mut(|m| m.request_focus(name));
+                    }
+                }
             }
         }
         if crate::widgets::dialog_button(ui, tl!("Cancel"), None, vec2(84.0, 28.0)).clicked() {
@@ -4688,6 +4702,57 @@ mod tests {
             h.run_steps(2);
             assert_eq!(h.state().dialogs.open, None, "{which}: Enter renames");
             assert_eq!(renamed_for_tests(h.state(), which), "Township", "{which}");
+        }
+    }
+
+    /// A name refused, by Enter or by the button, gives the name box the focus back with the text and
+    /// the cursor as they were: what is typed next goes on from there, and Enter renames (#5374).
+    #[test]
+    fn a_refused_name_gives_the_box_the_focus_back() {
+        use egui_kittest::kittest::Queryable;
+        let long = "é".repeat(201);
+        for which in RENAMES.into_iter().chain(["saveProject"]) {
+            for (typed, button) in [("", false), ("", true), (long.as_str(), false), (long.as_str(), true)] {
+                // A map or a layout closes on an empty name.
+                if typed.is_empty() && matches!(which, "renameMap" | "renameLayout") {
+                    continue;
+                }
+                let case = format!("{which}, {} characters, button {button}", typed.chars().count());
+                let mut app = RustGisApp::with_sample();
+                app.run("layer.select", json!({"layer": "Cities"})).unwrap();
+                let old = open_rename_for_tests(&mut app, which);
+                let mut h = app_harness(app);
+                h.run_steps(3);
+                h.key_press(egui::Key::Backspace);
+                h.run_steps(2);
+                h.event(egui::Event::Text(typed.into()));
+                h.run_steps(2);
+                if button {
+                    h.get_by_role_and_label(egui::accesskit::Role::Button, if which == "saveProject" { "Save" } else { "Rename" }).click();
+                } else {
+                    h.key_press(egui::Key::Enter);
+                }
+                h.run_steps(3);
+                assert!(h.state().dialogs.error.is_some(), "{case}: refused");
+                assert_eq!((h.state().dialogs.open, h.state().dialogs.text.as_str()), (Some(which), typed), "{case}");
+                h.event(egui::Event::Text("ab".into()));
+                h.run_steps(2);
+                assert_eq!(h.state().dialogs.text, format!("{typed}ab"), "{case}: typing goes on in the box");
+                if which == "saveProject" {
+                    continue;
+                }
+                assert_eq!(renamed_for_tests(h.state(), which), old, "{case}");
+                // Cut back to 200 characters, or the one letter left.
+                for _ in 0..if typed.is_empty() { 1 } else { 3 } {
+                    h.key_press(egui::Key::Backspace);
+                    h.run_steps(2);
+                }
+                h.key_press(egui::Key::Enter);
+                h.run_steps(2);
+                assert_eq!(h.state().dialogs.open, None, "{case}: Enter renames");
+                let new = if typed.is_empty() { "a".to_string() } else { "é".repeat(200) };
+                assert_eq!(renamed_for_tests(h.state(), which), new, "{case}");
+            }
         }
     }
 
