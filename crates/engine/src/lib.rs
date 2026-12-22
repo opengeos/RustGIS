@@ -18,7 +18,7 @@ pub mod extensions;
 mod failure;
 #[cfg(not(target_arch = "wasm32"))]
 pub use failure::BackgroundStart;
-pub use failure::StartedOn;
+pub use failure::{StartedOn, given_file};
 pub mod geometry_calc;
 pub mod grids;
 pub mod image_grid;

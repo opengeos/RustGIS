@@ -490,6 +490,7 @@ impl Session {
         // that the command's own context did, for a request that may not use connections.
         Some(if unsigned { rustgis_data::source::remote::unsigned_still(still) } else { still })
     }
+
     /// Where download `id` was asked, and the command that asked for it when its claim names a
     /// registered command, for its failure as it lands (the window says it as that command, not
     /// the step that adds what was downloaded). A download the window's own Add Data From URL

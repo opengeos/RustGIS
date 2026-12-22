@@ -41,6 +41,14 @@ struct Standing {
     selections: Option<u64>,
 }
 
+/// The name of the file a command's `params` give it: its `path`'s, or the `fileName` of data given
+/// as bytes or text, read as its importer reads it.
+pub fn given_file(params: &Value) -> Option<String> {
+    let text = |key: &str| params.get(key).and_then(Value::as_str);
+    let named = || text("fileName").and_then(crate::cmd::raster::bytes_file_name).map(str::to_string);
+    text("path").and_then(Failed::file_of).or_else(named)
+}
+
 /// The initiating map and layer of a background operation.
 #[derive(Clone, Copy)]
 pub struct StartedOn {
@@ -203,11 +211,8 @@ impl Session {
             CmdError::new(message, layer.map(|id| Subject::Layer { id }), outcome)
         });
         if let Err(error) = &result {
-            // Work landing names what it was to add; Add Data from bytes or text is given the file's
-            // name, read as its importer reads it.
-            let file = given.or_else(|| params.get("path").and_then(Value::as_str).and_then(Failed::file_of)).or_else(|| {
-                params.get("fileName").and_then(Value::as_str).and_then(crate::cmd::raster::bytes_file_name).map(str::to_string)
-            });
+            // Work landing names what it was to add.
+            let file = given.or_else(|| given_file(params));
             let tool = attempt
                 .tool
                 .or_else(|| {
@@ -307,6 +312,7 @@ impl Session {
             layer_instance: on.layer.map(|key| key.instance),
             tool: None,
             file: file.map(|file| Self::redacted(&file).into_string()),
+            asked: Some(command),
         };
         self.attach_failed(mark, &text, failed, Some(command));
     }
@@ -333,7 +339,7 @@ impl Session {
             self.ensure_background_error_notice(mark, command, &text);
         }
         let file = file.map(|file| Self::redacted(&file).into_string());
-        let failed = Failed { outcome: error.outcome(), subject, map: Some(map), layer_instance, tool, file };
+        let failed = Failed { outcome: error.outcome(), subject, map: Some(map), layer_instance, tool, file, asked: command };
         self.attach_failed(mark, &text, failed, command);
     }
 
@@ -427,7 +433,7 @@ mod tests {
         assert_eq!(error.outcome(), Outcome::ProjectUnchanged);
         let notice = s.notices.last().cloned().unwrap();
         assert_eq!((notice.error, notice.command()), (true, Some("layer.addUrl")));
-        assert_eq!(notice.failed().and_then(|f| f.file.as_deref()), Some("roads.geojson"));
+        assert_eq!(notice.failed().map(|f| (f.file.as_deref(), f.asked)), Some((Some("roads.geojson"), Some("layer.addUrl"))));
         // A command that ran and failed keeps its own account, said as the command asked for.
         let mark = s.notice_mark();
         s.land_detailed("layer.rename", &json!({"layer": "Cities", "name": ""}), "layer.addData", None, None, |s| {
@@ -437,6 +443,10 @@ mod tests {
         let errors: Vec<_> = s.notices_since(mark).iter().filter(|n| n.error).cloned().collect();
         assert_eq!(errors.len(), 1, "said once");
         let kept = errors[0].failed().cloned().unwrap();
+        // The history entry keeps the step's run and the command asked for.
+        let record = s.diagnostics.records().into_iter().find(|record| Some(record.id) == errors[0].record()).unwrap();
+        assert_eq!(record.run.map(|run| run.command).as_deref(), Some("layer.rename"));
+        assert_eq!(record.failed.and_then(|failed| failed.asked), Some("layer.addData"));
         assert_eq!(
             (errors[0].command(), kept.outcome, kept.subject, kept.file),
             (Some("layer.addData"), Outcome::Unchanged, cities(&s), None)

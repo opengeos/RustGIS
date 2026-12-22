@@ -5869,7 +5869,9 @@ impl RustGisApp {
         let mut r = match dispatch {
             AppDispatch::Prepared(prepared) => self.session.run_prepared(*prepared),
             AppDispatch::InPlace(n) => {
-                land(self, asked, diagnosticlog::added_file(id, &params), None, &mut |s| s.add_in_place_for(n, &params))
+                // Asked before landing takes the claim: a STAC asset is said as Add STAC Asset.
+                let by = self.session.download_asked(n).and_then(|(command, _)| command).or(asked);
+                land(self, by, diagnosticlog::added_file(id, &params), None, &mut |s| s.add_in_place_for(n, &params))
             }
             AppDispatch::Download(n) => {
                 // A download no claim holds is the window's own Add Data From URL's.
@@ -14273,15 +14275,20 @@ mod record_tests {
             let notice = notice.unwrap_or_else(|| panic!("{:?}", app.session.notices_since(mark)));
             let failed = notice.failed().cloned().unwrap();
             let heading = crate::diagnosticlog::failure_heading(&app.session, notice.command().unwrap_or(""), &failed, "");
-            (notice.command().map(str::to_string), heading, failed.outcome, notice.text)
+            // Its History entry's run, by name: the landing step's, when one ran.
+            let record = app.session.diagnostics.records().into_iter().find(|record| Some(record.id) == notice.record()).unwrap();
+            let run = record.run.map(|run| crate::diagnosticlog::run_name(&app.session, &run, failed.asked).to_string());
+            (notice.command().map(str::to_string), heading, failed.outcome, notice.text, run)
         };
-        let (command, heading, outcome, text) = fail("404 Not Found", b"");
+        let (command, heading, outcome, text, _) = fail("404 Not Found", b"");
         assert_eq!((command.as_deref(), heading.as_str()), (Some("layer.addUrl"), "Couldn't add roads.geojson."));
         assert_eq!(outcome, Outcome::NotAdded);
         assert_eq!(crate::diagnosticlog::outcome_line(outcome), Some("Nothing was added."));
         assert!(text.contains("404") && !text.contains("hidden-757"), "{text}");
-        let (command, heading, _, text) = fail("200 OK", b"{not json");
+        let (command, heading, _, text, run) = fail("200 OK", b"{not json");
         assert_eq!((command.as_deref(), heading.as_str()), (Some("layer.addUrl"), "Couldn't add roads.geojson."), "{text}");
+        let asked = rustgis_engine::cmd::spec("layer.addUrl").map(|spec| spec.label.to_string());
+        assert_eq!(run, asked, "History names the command asked for, not the step that lands it");
     }
 
     /// A window command failing on its own is said once, named by its label; a plugin's command
@@ -14307,9 +14314,11 @@ mod record_tests {
         let pkg = rustgis_engine::plugins::Package::from_zip(&rustgis_engine::plugins::testing::package(id, &[])).unwrap();
         rustgis_engine::plugins::load(pkg, "test").unwrap();
         let mark = app.session.notice_mark();
-        app.run(&rustgis_engine::plugins::command_id(id, "e"), serde_json::Value::Null).unwrap_err();
-        let (heading, _, _) = failure(&app, mark);
+        let ran = app.run(&rustgis_engine::plugins::command_id(id, "e"), serde_json::Value::Null);
+        // Before what can fail, so no other test finds it loaded.
         rustgis_engine::plugins::unload(id);
+        ran.unwrap_err();
+        let (heading, _, _) = failure(&app, mark);
         assert_eq!(heading, "Couldn't run Error.");
     }
 

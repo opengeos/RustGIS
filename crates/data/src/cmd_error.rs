@@ -50,6 +50,9 @@ pub struct Failed {
     /// The name of the file it was given (its `path`, without folders, query or fragment), so a
     /// command that failed before any layer was there can name the file it was asked to read.
     pub file: Option<String>,
+    /// The command the user asked for, when the window says the failure as that command: work it
+    /// started in the background may fail in a step of its own, whose run the history entry keeps.
+    pub asked: Option<&'static str>,
 }
 
 impl Failed {
