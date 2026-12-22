@@ -31,9 +31,9 @@ use std::path::Path;
 ///    many were, in how many rows, is said: the shape is the same, its vertices in the other order.
 ///    A ring with no way round (its points in a line, too few, or touching itself at that
 ///    vertex) is written as it is, and counted in the same notice. In longitude and latitude (in
-///    whatever angular unit), a ring that loops around a pole is written as it is, without a notice, as its winding says which side is inside. (A file with
-///    spherical edges, whose winding says the same of every ring, doesn't read losslessly and is
-///    refused under 1.)
+///    whatever angular unit), a ring that loops around a pole is written as it is, without a
+///    notice, as its winding says which side is inside. (A file with spherical edges, whose
+///    winding says the same of every ring, doesn't read losslessly and is refused under 1.)
 ///
 /// The file keeps its columns, their order and types, each column's codec (at that codec's
 /// default level: a file doesn't record the level it was written at), its largest row group's
@@ -705,6 +705,25 @@ mod tests {
         assert_eq!(read(&path).0.features.geometry(0), Some(&rings(&[&open])));
     }
 
+    /// A clockwise ring whose lowest corner is written twice in a row, as a doubled corner or a
+    /// doubled closing point, has one corner there and is turned like any other.
+    #[test]
+    fn a_ring_with_a_doubled_lowest_corner_is_turned() {
+        let doubled_corner = [(0., 0.), (0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.)];
+        let doubled_close = [(0., 0.), (0., 1.), (1., 1.), (1., 0.), (0., 0.), (0., 0.)];
+        let dir = tempfile::tempdir().unwrap();
+        let declared = r#","orientation":"counterclockwise""#;
+        let rows = [polygon(&doubled_corner), polygon(&doubled_close), polygon(&doubled_corner)];
+        let path = written_fixture_of(dir.path(), None, false, declared, rows, "Polygon", |b| b);
+        let (mut ds, sync) = read(&path);
+        let n = ds.field_index("n").unwrap();
+        ds.features.set_value(1, n, Value::Int(9));
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        let said: Vec<String> = published.notes.iter().map(|note| note.as_str().to_string()).collect();
+        assert!(said.len() == 1 && said[0].ends_with(": 3 rings in 3 rows rewound to match the file's declared orientation"), "{said:?}");
+        assert!(wound_as_declared(&path));
+    }
+
     /// A geographic system in grads (EPSG:4807) has its rings read in degrees for a loop around a
     /// pole: one at 95 to 96 grads (85.5° to 86.4°) is kept as it is, with nothing said.
     #[test]
@@ -726,9 +745,9 @@ mod tests {
     /// Where a ring's winding says which side is inside, the ring is kept as the layer holds it,
     /// with nothing said of its winding: a ring of longitudes and latitudes that loops around a
     /// pole in a file whose edges are planar is published unturned. The same coordinates in Web
-    /// Mercator are metres, loop around nothing, and are turned as any ring. A file whose edges are spherical isn't read losslessly (its
-    /// edges are read as straight lines), so it is refused with nothing written, its clockwise
-    /// ring untouched.
+    /// Mercator are metres, loop around nothing, and are turned as any ring. A file whose edges
+    /// are spherical isn't read losslessly (its edges are read as straight lines), so it is
+    /// refused with nothing written, its clockwise ring untouched.
     #[test]
     fn rings_whose_winding_says_their_inside_are_kept() {
         let cw: &[(f64, f64)] = &[(0., 0.), (0., 1.), (1., 1.), (1., 0.)];

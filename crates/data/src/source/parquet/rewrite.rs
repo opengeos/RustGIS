@@ -686,8 +686,8 @@ fn wind(i: usize, ring: &[rustgis_geom::Coord], degrees: Option<f64>) -> Wind {
     }
 }
 
-/// Which way `ring` turns: `Some(true)` counterclockwise, `None` when it encloses nothing or
-/// touches itself at that vertex. Taken at its lowest, then leftmost, vertex, a corner of its
+/// Which way `ring` turns: `Some(true)` counterclockwise, `None` when it encloses nothing, touches
+/// itself at that vertex, or is too large to measure. Taken at its lowest, then leftmost, vertex, a corner of its
 /// convex hull, where even a ring that crosses itself turns as its outline does; by the signed area
 /// when that vertex's neighbours are in line with it.
 fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
@@ -700,14 +700,21 @@ fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
     let (at, low) = points.iter().enumerate().min_by(|(_, a), (_, b)| a.y.total_cmp(&b.y).then(a.x.total_cmp(&b.x)))?;
     // A ring that touches itself there has two corners at that vertex, and which one is read
     // depends on where the ring starts, so turning it could read the other way the next time: no
-    // way round is given.
-    if points.iter().filter(|p| *p == low).count() > 1 {
+    // way round is given. Runs of the lowest point are counted, wrapping round, so a point
+    // repeated right after itself (a doubled corner or closing point) is the same corner.
+    let runs = points.iter().enumerate().filter(|&(i, p)| p == low && points.get((i + n - 1) % n) != Some(p)).count();
+    if runs > 1 {
         return None;
     }
     // The nearest points before and after it that aren't the same point.
     let prev = (1..n).map(|k| points.get((at + n - k) % n)).find(|p| p.is_some_and(|p| p != low))??;
     let next = (1..n).map(|k| points.get((at + k) % n)).find(|p| p.is_some_and(|p| p != low))??;
     let cross = (low.x - prev.x) * (next.y - low.y) - (low.y - prev.y) * (next.x - low.x);
+    // Coordinates so large the product overflows give no sign: none is given, rather than one
+    // that reads the same both ways round and turns the ring on every publish.
+    if !cross.is_finite() {
+        return None;
+    }
     if cross != 0.0 {
         return Some(cross > 0.0);
     }
@@ -716,7 +723,7 @@ fn turn(ring: &[rustgis_geom::Coord]) -> Option<bool> {
     let o = points.first()?;
     let area: f64 =
         points.iter().zip(points.iter().cycle().skip(1)).map(|(a, b)| (a.x - o.x) * (b.y - o.y) - (b.x - o.x) * (a.y - o.y)).sum();
-    (area != 0.0).then_some(area > 0.0)
+    (area != 0.0 && area.is_finite()).then_some(area > 0.0)
 }
 
 /// The covering's corner columns `corners` (leaf, corner, single precision, definition level) for
@@ -919,6 +926,18 @@ mod tests {
         let (back, _) = crate::source::materialize(&ParquetSource::open_bytes(written.bytes, "t.parquet").unwrap()).unwrap();
         let ccw: Vec<Coord> = cw.iter().rev().copied().collect();
         assert_eq!(back.features.geometry(0), Some(&Geometry::Polygon(vec![vec![ccw]])));
+    }
+
+    /// A ring so large its corner's cross product overflows has no way round either way it runs,
+    /// so it is left as it is and never turned back and forth. (Publish never reaches it: such
+    /// coordinates have no place on the globe, which the read says, so the file is refused.)
+    #[test]
+    fn a_ring_too_large_to_measure_has_no_way_round() {
+        let huge: Vec<rustgis_geom::Coord> =
+            [(0., 0.), (-5e199, 1e200), (-1e200, 1e200), (0., 0.)].iter().map(|&(x, y)| rustgis_geom::Coord::new(x, y)).collect();
+        let reversed: Vec<rustgis_geom::Coord> = huge.iter().rev().copied().collect();
+        assert_eq!((turn(&huge), turn(&reversed)), (None, None));
+        assert!(wind(0, &huge, None) == Wind::Flat && wind(0, &reversed, None) == Wind::Flat);
     }
 
     /// A range index's end is worked out wide enough not to overflow on the way, and one that
