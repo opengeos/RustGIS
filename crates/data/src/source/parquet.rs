@@ -5789,10 +5789,15 @@ mod tests {
         let error = read("https://test.example/vectors-beyond.parquet", beyond, [200.0, 200.0, 0.0, 0.0], &[vec![1], vec![1]]);
         let error = error.unwrap_err().to_string();
         assert!(error.contains("have no place in longitude/latitude"), "{error}");
-        // Points within it, whose box misses, are passed over.
-        let far = file(crate::Geometry::Point(Coord::new(20.0, 20.0)));
+        // Points within it, whose box misses, are passed over: the group's point lies in the extent,
+        // so only its box keeps it out of what is read.
+        let far = file(crate::Geometry::Point(Coord::new(2.5, 2.5)));
         let v = read("https://test.example/vectors-far.parquet", far, [20.0, 20.0, 20.0, 20.0], &[vec![1], vec![1]]).unwrap();
         assert_eq!(v.points, [(1.0, 1.0), (2.0, 2.0)]);
+        // The same file with a box that meets the extent reads that point.
+        let near_box = file(crate::Geometry::Point(Coord::new(2.5, 2.5)));
+        let v = read("https://test.example/vectors-near.parquet", near_box, [2.5, 2.5, 2.5, 2.5], &[vec![1], vec![1]]).unwrap();
+        assert_eq!(v.points, [(1.0, 1.0), (2.0, 2.0), (2.5, 2.5)]);
     }
 
     /// The layout `delta_stream` reads agrees with a real writer's: the count and the end of the
