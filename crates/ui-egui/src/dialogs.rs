@@ -434,6 +434,7 @@ impl Dialogs {
         *self = Dialogs { open: Some(name), mode: "new", edit: which == "pgAddLayer", reset_collapse: true, opened, ..Dialogs::default() };
         self.layer = active.or_else(|| s.map().layers.first()).map(|l| l.name.clone()).unwrap_or_default();
         if matches!(name, "addField" | "calculateField")
+            && layer.is_some()
             && let Some(l) = active
         {
             self.field_layer = Some((l.id, l.instance_id()));
@@ -1171,10 +1172,10 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 };
                 ui.label(egui::RichText::new(help).small().weak());
                 close = buttons(app, ui, "Calculate", |app| {
+                    let p = app.dialogs.on_field(&app.session, json!({"field": app.dialogs.a, "expression": app.dialogs.text}))?;
                     if !fields.contains(&app.dialogs.a) {
                         return Err(tl!("Choose a field from the list: the previous choice is missing or shadowed by an earlier field with the same name ignoring case.").into());
                     }
-                    let p = app.dialogs.on_field(&app.session, json!({"field": app.dialogs.a, "expression": app.dialogs.text}))?;
                     app.run("edit.calculateField", p).map(|_| ())
                 });
             }
@@ -5183,6 +5184,15 @@ mod tests {
         assert!(app.dialogs.field_target(&app.session).is_none());
         let e = app.dialogs.on_field(&app.session, json!({"field": "Pop", "expression": "1"})).unwrap_err();
         assert!(e.contains("active project or map changed"), "{e}");
+    }
+
+    /// Add Field opened from the ribbon or command search follows whatever Layers picks, as before.
+    #[test]
+    fn ribbon_field_dialog_still_follows_layers() {
+        let mut app = RustGisApp::with_sample();
+        app.run("ui.dialog", json!({"name": "addField"})).unwrap();
+        assert!(app.dialogs.field_layer.is_none());
+        assert!(app.dialogs.field_map.is_none());
     }
 
     /// **Use** in the coordinate systems window only fills the box of the dialog that asked (Project
