@@ -82,8 +82,12 @@ use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
 /// What a layer read in place says when its labels, symbols or display filters read `@row_number`
-/// and the rows drawn can't be placed in the whole layer.
-const UNNUMBERED: &str = "its labels, symbols or display filters use @row_number, but the features' positions in the whole layer aren't known in this view, so the number is left empty and a display filter using it may hide features. Use Load All Features";
+/// and the `features` drawn can't be placed in the whole layer.
+fn unnumbered(features: usize) -> String {
+    format!(
+        "{features} feature(s) in this view have no @row_number, as their positions in the whole layer aren't known: labels and symbols using it leave it empty, and a display filter using it may hide them. Use Load All Features"
+    )
+}
 
 const RENUMBERED_SELECTION_CLEARED: &str = "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew";
 
@@ -1895,12 +1899,16 @@ impl Layer {
     /// map draws a chunk at a time from its first row ([`source::SourceLayer::chunk_source`]),
     /// which numbers them.
     fn say_unnumbered(&mut self) {
+        let count = self.dataset.features.len();
         if self.dataset.features.row_numbers() == rustgis_data::RowNumbers::Unknown
-            && !self.dataset.features.is_empty()
+            && count > 0
             && self.drawing_expressions().into_iter().any(rustgis_data::query::reads_row_number)
             && let Some(source) = self.source.as_mut().filter(|source| source.chunk_source().is_none())
         {
-            source.saw_read_notes(&[rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCalculationResult, UNNUMBERED)]);
+            source.saw_read_notes(&[rustgis_data::loss::Note::loss(
+                rustgis_data::loss::LossCode::DroppedCalculationResult,
+                unnumbered(count),
+            )]);
         }
     }
 
@@ -8724,7 +8732,7 @@ mod tests {
         layer.symbol_by.size = Some("@row_number * 2".into());
         layer.sync_source(&around(2), true);
         let notes = said(&mut layer);
-        assert_eq!(notes.texts().collect::<Vec<_>>(), [UNNUMBERED]);
+        assert_eq!(notes.texts().collect::<Vec<_>>(), [unnumbered(1)]);
         assert_eq!(notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedCalculationResult));
         layer.sync_source(&around(1), true);
         assert_eq!(numbers(&layer), [Value::Null], "the window's first row isn't the layer's");
@@ -8739,7 +8747,7 @@ mod tests {
         layer.sync_source(&around(1), true);
         assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [false]);
         let notes = said(&mut layer);
-        assert_eq!(notes.texts().collect::<Vec<_>>(), [UNNUMBERED]);
+        assert_eq!(notes.texts().collect::<Vec<_>>(), [unnumbered(1)]);
         assert_eq!(notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedCalculationResult));
 
         // The file's first features, and all of them, are numbered.
