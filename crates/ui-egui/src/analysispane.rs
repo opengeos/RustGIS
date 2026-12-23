@@ -115,6 +115,9 @@ pub struct Workflow {
     georef_gone: Option<(u64, u64)>,
     /// The image point of a Georeference pick that waits for its map click: where it was clicked, column, row.
     georef_image: Option<(PickedOn, PickedPixels, f64, f64)>,
+    /// The row whose two points the Georeference pick is giving again (#5493): its two clicks (the image, then the map)
+    /// rewrite that row instead of adding one, and then the pick ends. `None` is the pick that adds rows.
+    georef_edit: Option<usize>,
     /// What the latest Check Fit or Compare All was asked of (layer, transformation, points): its
     /// residuals and CRS note show beside the points while the table still holds them.
     georef_fit: Option<(String, String, GeorefRows)>,
@@ -1059,6 +1062,7 @@ fn raster_of(map: &rustgis_engine::map::Map, key: (u64, u64)) -> Option<&rustgis
 /// under way doesn't land here.
 fn forget_georef_answer(w: &mut Workflow) {
     (w.georef_image, w.georef_fit) = (None, None);
+    georef_end_edit(w);
     if let Some(pick) = w.pick.as_mut().filter(|p| p.purpose == GCP_PURPOSE) {
         pick.points.clear();
     }
@@ -1066,6 +1070,25 @@ fn forget_georef_answer(w: &mut Workflow) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         w.georef_request = w.georef_request.wrapping_add(1);
+    }
+}
+
+/// Ends the edit of a row, with the pick that was giving it its points: only an edit ends it, a pick that adds rows stays.
+fn georef_end_edit(w: &mut Workflow) {
+    if w.georef_edit.take().is_some() {
+        w.pick = None;
+    }
+}
+
+/// Starts (or, on the row being edited, ends) the edit of row `row`: the next two map clicks, the image point and then the
+/// map point, give it its points again, and no row is added meanwhile.
+fn georef_toggle_edit(w: &mut Workflow, row: usize) {
+    let ending = w.georef_edit == Some(row);
+    georef_end_edit(w);
+    w.georef_image = None;
+    if !ending {
+        w.georef_edit = Some(row);
+        w.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
     }
 }
 
@@ -1223,6 +1246,12 @@ pub fn confirm_georeference(app: &mut RustGisApp, ctx: &egui::Context) {
 /// Takes the map clicks of a control point pick: the first on the image, the second where it
 /// belongs, then a row is added and the pick waits for the next.
 fn georef_pick(app: &mut RustGisApp) {
+    // An edit lasts while its pick does and its row is there (the table may have been reloaded or the pick turned off).
+    if app.workflow.georef_edit.is_some_and(|row| row >= app.workflow.georef.len())
+        || (app.workflow.georef_edit.is_some() && !app.workflow.pick.as_ref().is_some_and(|p| p.purpose == GCP_PURPOSE))
+    {
+        georef_end_edit(&mut app.workflow);
+    }
     let points = app.workflow.pick.as_ref().filter(|p| p.purpose == GCP_PURPOSE).map(|p| p.points.clone()).unwrap_or_default();
     let Some(&first) = points.first() else {
         app.workflow.georef_image = None;
@@ -1259,8 +1288,19 @@ fn georef_pick(app: &mut RustGisApp) {
                     // The row is written in `crs`, so the table is in it from now on.
                     app.workflow.georef_table_crs = Some(crs);
                     app.workflow.error = None;
-                    app.workflow.georef.push((true, [col, row, x, y]));
-                    georef_claim(app);
+                    match app.workflow.georef_edit {
+                        // The row keeps its box; its four numbers are the ones just clicked.
+                        Some(edited) => {
+                            if let Some((_, cells)) = app.workflow.georef.get_mut(edited) {
+                                *cells = [col, row, x, y];
+                            }
+                            georef_end_edit(&mut app.workflow);
+                        }
+                        None => {
+                            app.workflow.georef.push((true, [col, row, x, y]));
+                            georef_claim(app);
+                        }
+                    }
                     true
                 }
                 None => {
@@ -1285,10 +1325,19 @@ fn georef_pick(app: &mut RustGisApp) {
     }
 }
 
-/// The table of control points: a row each, its cells typed, a box to leave a point out and a button
-/// to take it away.
-fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>, heads: &[String; 4], projected: bool) {
-    let mut remove = None;
+/// The table of control points: a row each, its cells typed, a box to leave a point out and the buttons
+/// to edit it on the map and to take it away.
+///
+/// Returns the row whose edit button was pressed, and the row that was removed (the caller keeps its edit on the same row).
+fn georef_table(
+    ui: &mut Ui,
+    rows: &mut GeorefRows,
+    editing: Option<usize>,
+    residuals: Option<&[Value]>,
+    heads: &[String; 4],
+    projected: bool,
+) -> (Option<usize>, Option<usize>) {
+    let (mut remove, mut edit) = (None, None);
     if rows.is_empty() {
         ui.label(egui::RichText::new(tl!("No control points yet.")).small().weak());
     } else {
@@ -1299,9 +1348,9 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>,
         // Metres (nine digits and thousandths) need more than degrees do.
         let coordinate = match (residuals.is_some(), projected) {
             (true, false) => 35.0,
-            (false, false) => 60.0,
+            (false, false) => 54.0,
             (true, true) => 52.0,
-            (false, true) => 72.0,
+            (false, true) => 66.0,
         };
         let widths = [42.0, 38.0, coordinate, coordinate];
         let mut table = egui_extras::TableBuilder::new(ui)
@@ -1322,7 +1371,7 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>,
         // The heading of each coordinate is the name of the cells under it, for a screen reader.
         let mut head_ids = Vec::new();
         table
-            .column(egui_extras::Column::exact(22.0))
+            .column(egui_extras::Column::exact(54.0))
             .header(height, |mut header| {
                 header.col(|_| {});
                 for h in heads {
@@ -1377,6 +1426,12 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>,
                         });
                     }
                     row.col(|ui| {
+                        let name = crate::i18n::fmt("Edit point {n}", &[("n", &(i + 1).to_string())]);
+                        let button = ui.add(egui::Button::new(egui::RichText::new(tl!("Edit")).small()).selected(editing == Some(i)));
+                        button.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, editing == Some(i), name.clone()));
+                        if button.on_hover_text(tl!("Click its image point, then its place on the map, to give it again")).clicked() {
+                            edit = Some(i);
+                        }
                         let button = ui.small_button("×");
                         let name = crate::i18n::fmt("Remove point {n}", &[("n", &(i + 1).to_string())]);
                         button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name.clone()));
@@ -1387,9 +1442,10 @@ fn georef_table(ui: &mut Ui, rows: &mut GeorefRows, residuals: Option<&[Value]>,
                 });
             });
     }
-    if let Some(i) = remove {
+    if let Some(i) = remove.filter(|i| *i < rows.len()) {
         rows.remove(i);
     }
+    (edit, remove)
 }
 
 /// The `transform` a choice sends for `points` control points: none for shift and scale, and for
@@ -2087,8 +2143,11 @@ pub fn section_blocked(session: &rustgis_engine::Session, section: &str) -> Opti
 
 /// Starts picking `needed` map points for a workflow.
 fn pick_button(app: &mut RustGisApp, ui: &mut Ui, purpose: &'static str, needed: usize, label: &str) {
-    let active = app.workflow.pick.as_ref().is_some_and(|p| p.purpose == purpose);
+    // An edit of a row is a pick too, but not this button's: it shows off, and pressing it starts the pick that adds rows.
+    let editing = purpose == GCP_PURPOSE && app.workflow.georef_edit.is_some();
+    let active = app.workflow.pick.as_ref().is_some_and(|p| p.purpose == purpose) && !editing;
     if ui.selectable_label(active, tl!(label)).clicked() {
+        app.workflow.georef_edit = None;
         app.workflow.pick = if active { None } else { Some(Pick { purpose, needed, points: Vec::new() }) };
     }
 }
@@ -2707,10 +2766,20 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let heads = georef_heads(georef_entry_crs(app));
             let residuals = app.workflow.result.as_ref().filter(|_| fitted).and_then(|r| r["residuals"].as_array());
             let projected = !crate::georefcrs::is_degrees(georef_entry_crs(app));
-            georef_table(ui, &mut app.workflow.georef, residuals.map(Vec::as_slice), &heads, projected);
+            let (edit, removed) =
+                georef_table(ui, &mut app.workflow.georef, app.workflow.georef_edit, residuals.map(Vec::as_slice), &heads, projected);
             if residuals.is_some() || compared {
                 let note = crate::i18n::fmt("Residuals in map units are in {crs}", &[("crs", &georef_entry_crs(app).label())]);
                 ui.label(egui::RichText::new(note).small().weak());
+            }
+            // A row taken out ends its own edit and moves the edit of a later one up with it.
+            match (removed, app.workflow.georef_edit) {
+                (Some(r), Some(e)) if r == e => georef_end_edit(&mut app.workflow),
+                (Some(r), Some(e)) if r < e => app.workflow.georef_edit = Some(e - 1),
+                _ => {}
+            }
+            if let Some(row) = edit {
+                georef_toggle_edit(&mut app.workflow, row);
             }
             // In the pass that took the edit: what is typed is read in the system the table is in now, whatever
             // changes the map's before the next frame draws.
@@ -2750,6 +2819,9 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                     georefpoints::save(app, format);
                 }
             });
+            if app.workflow.georef_edit.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                georef_end_edit(&mut app.workflow);
+            }
             georef_pick(app);
             if app.workflow.pick.as_ref().is_some_and(|p| p.purpose == GCP_PURPOSE) {
                 let next = if app.workflow.georef_image.is_none() {
@@ -2757,6 +2829,10 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 } else {
                     tl!("2. Click where it belongs on the map")
                 };
+                if let Some(row) = app.workflow.georef_edit {
+                    let editing = crate::i18n::fmt("Editing point {n}: Esc to stop", &[("n", &(row + 1).to_string())]);
+                    ui.label(egui::RichText::new(editing).small().strong());
+                }
                 ui.label(egui::RichText::new(next).small().weak());
             }
             let choices: Vec<String> = GEOREF_CHOICES.iter().map(|(label, _)| label.to_string()).collect();
@@ -5003,6 +5079,51 @@ mod tests {
         assert_eq!(app.workflow.georef[0].1, cells);
         assert!(app.workflow.error.is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #5493: the Edit button of a row makes the next two map clicks give that row its points again, and adds no row; Esc,
+    /// the button again, the row going away or Pick on Map end it.
+    #[test]
+    fn editing_a_row_rewrites_it_with_two_clicks_and_adds_no_row() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        app.workflow.georef.push((true, ["0.5".into(), "0.5".into(), "5".into(), "6".into()]));
+        let c = |x, y| rustgis_engine::geom::Coord::new(x, y);
+        // The middle of pixel (1, 1) of this 2 × 2 scan, at (1.5, 1.5) in file coordinates, is at (0.75, 0.25); the map point is wherever the second click is.
+        georef_toggle_edit(&mut app.workflow, 1);
+        assert_eq!(app.workflow.georef_edit, Some(1));
+        assert!(app.workflow.pick.as_ref().is_some_and(|p| p.purpose == GCP_PURPOSE), "an edit is a pick");
+        app.workflow.pick.as_mut().unwrap().points.push(c(0.75, 0.25));
+        georef_pick(&mut app);
+        assert_eq!(app.workflow.georef_edit, Some(1), "it waits for the map point");
+        assert_eq!(app.workflow.georef.len(), 2);
+        app.workflow.pick.as_mut().unwrap().points.push(c(2.0, 3.0));
+        georef_pick(&mut app);
+        assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
+        assert_eq!(app.workflow.georef.len(), 2, "no row is added");
+        let cells = app.workflow.georef[1].1.clone();
+        assert!(
+            (cells[0].parse::<f64>().unwrap() - 1.5).abs() < 0.01 && (cells[1].parse::<f64>().unwrap() - 1.5).abs() < 0.01,
+            "{cells:?}"
+        );
+        let want = crate::georefcrs::click_cells(georef_entry_crs(&app), c(2.0, 3.0)).unwrap();
+        assert_eq!(cells[2..], want, "the map point is where the second click was, in the table's system");
+        assert_eq!(app.workflow.georef[0].1, ["1", "2", "3", "4"].map(String::from), "the other rows stay");
+        assert!(app.workflow.georef_edit.is_none() && app.workflow.pick.is_none(), "it ends when the row is given");
+        // The button again ends it; so does the row it is on going away, and one before it moves it up.
+        georef_toggle_edit(&mut app.workflow, 0);
+        georef_toggle_edit(&mut app.workflow, 0);
+        assert!(app.workflow.georef_edit.is_none() && app.workflow.pick.is_none());
+        georef_toggle_edit(&mut app.workflow, 1);
+        app.workflow.georef.truncate(1);
+        georef_pick(&mut app);
+        assert!(app.workflow.georef_edit.is_none() && app.workflow.pick.is_none(), "its row is gone");
+        // A pick that adds rows is not an edit, and an edit is not ended by what ends nothing.
+        app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
+        georef_end_edit(&mut app.workflow);
+        assert!(app.workflow.pick.is_some());
     }
 
     /// #5493: the image mark under the pointer is the one a drag takes (the nearest, within a few pixels), and its
