@@ -1085,7 +1085,8 @@ impl Col {
         }
     }
 
-    /// Encodes a finished dense part column built by a reader, within `budget` scratch bytes.
+    /// Encodes a finished dense part column, one a reader built or a tool's pushes filled, within
+    /// `budget` scratch bytes.
     pub(crate) fn encode(&mut self, budget: Option<usize>) {
         if !self.is_encoded() && self.dense.len() >= DICT_MIN_ROWS {
             let values = std::mem::take(&mut self.dense);
@@ -1203,7 +1204,8 @@ impl Part {
         Ok(Part { ids: Arc::new(ids), geoms: Arc::new(geoms), cols })
     }
 
-    /// Encodes the columns of a part a reader has finished, within `budget` scratch bytes.
+    /// Encodes the columns of a part a reader has finished or a tool's pushes filled
+    /// ([`Table::push`]), within `budget` scratch bytes.
     fn encode_cols(&mut self, budget: Option<usize>) {
         for c in &mut self.cols {
             if let Some(col) = Arc::get_mut(c) {
