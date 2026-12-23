@@ -650,31 +650,32 @@ impl<'a> Placing<'a> {
         }
     }
 
-    /// Gives `add` `ds`'s rows `n` at a time (the last run can be shorter), in order, or in the
-    /// order of the row indexes `order` gives, read where the layer keeps them: only their
-    /// geometry is converted, when it is to be. Without `geometry` (a pass that reads only the
-    /// values), the rows come without geometry and nothing is converted.
+    /// Gives `add` `ds`'s rows a row group at a time, as
+    /// [`group_end`](crate::source::parquet::group_end) cuts them, in order, or in the order of
+    /// the row indexes `order` gives, read where the layer keeps them: only their geometry is
+    /// converted, when it is to be. Without `geometry` (a pass that reads only the values), the
+    /// rows come without geometry and nothing is converted.
     pub(crate) fn visit_groups(
         &mut self,
         ds: &Dataset,
         order: Option<&[usize]>,
-        n: usize,
         geometry: bool,
         add: &mut dyn FnMut(&dyn crate::source::parquet::GroupRows) -> Result<()>,
     ) -> Result<()> {
+        use crate::source::parquet::{WRITE_GROUP_ROWS, group_end, group_row_bytes};
         (self.unplaced, self.converted) = (0, rustgis_geom::Extent::EMPTY);
-        let n = n.max(1);
-        let mut rows: Box<dyn Iterator<Item = crate::RowRef<'_>>> = match order {
-            Some(order) => Box::new(order.iter().filter_map(|&i| ds.features.row(i))),
-            None => Box::new(ds.features.rows()),
+        let len = order.map_or(ds.features.len(), <[usize]>::len);
+        let row = |i: usize| match order {
+            Some(order) => order.get(i).and_then(|&i| ds.features.row(i)),
+            None => ds.features.row(i),
         };
-        let mut group = Vec::with_capacity(n.min(ds.features.len()));
-        loop {
+        let mut group = Vec::with_capacity(WRITE_GROUP_ROWS.min(len));
+        let mut start = 0;
+        while start < len {
+            let end = group_end(start, len, |i| row(i).map_or(0, group_row_bytes));
             group.clear();
-            group.extend(rows.by_ref().take(n));
-            if group.is_empty() {
-                return Ok(());
-            }
+            group.extend((start..end).filter_map(row));
+            start = end;
             let converted = match self.to {
                 _ if !geometry => Some(Vec::new()),
                 Some(to) => {
@@ -689,6 +690,7 @@ impl<'a> Placing<'a> {
             };
             add(&LayerRows { rows: &group, geometry: converted })?;
         }
+        Ok(())
     }
 
     /// Converts `run` by `to`, counting what is left out.
