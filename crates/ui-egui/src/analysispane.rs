@@ -5181,8 +5181,7 @@ mod tests {
     /// #5493: a row taken out of the table ends its own edit, moves a later row's edit up with it and leaves an earlier row's.
     #[test]
     fn a_removed_row_keeps_the_edit_on_the_row_it_was_on() {
-        let mut w = Workflow::default();
-        w.georef = (0..4).map(|_| (true, Default::default())).collect();
+        let mut w = Workflow { georef: (0..4).map(|_| (true, Default::default())).collect(), ..Default::default() };
         georef_toggle_edit(&mut w, 2);
         georef_edit_after_removal(&mut w, Some(3));
         assert_eq!(w.georef_edit, Some(2), "a later row's removal changes nothing");
