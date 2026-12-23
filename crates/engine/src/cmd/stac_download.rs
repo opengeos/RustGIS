@@ -657,7 +657,8 @@ mod desktop {
                     })?;
                 staged.0.commit().map_err(failed)?;
             }
-            // An earlier list is replaced only while it is the one read (#4795).
+            // An earlier list is replaced only if it is still the one read just before: checked, not
+            // guaranteed against a change from outside in the moment before the rename (#4795).
             Some(bytes) => {
                 if read_bounded(&path, list_limit(name)).as_ref() != Some(bytes) {
                     return Err(format!("{} changed while the files were fetched: download again", path.display()));
