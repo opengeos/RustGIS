@@ -1238,6 +1238,8 @@ impl AreaQuery {
         let mut schema = Dataset::new(info.name.clone(), info.geometry_type, info.fields.clone());
         schema.crs = info.coordinate_system();
         schema.held_in = src.coord_crs();
+        // `$area` reads a loop around a pole by the side its source says is inside (#1354).
+        schema.polygon_on_left = src.polygon_on_left();
         let expression = crate::query::parse(text, &schema).map_err(DataError::Format)?;
         let ambiguous = crate::query::uses_area(&expression).then(|| std::sync::Mutex::new(crate::AreaAmbiguity::for_dataset(&schema)));
         Ok(Self { schema, expression, ambiguous })
@@ -2162,7 +2164,7 @@ fn ext(path: &Path) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn given_epsg(given: &str) -> Result<(u16, Option<crate::loss::Note>)> {
     match Crs::parse(given) {
-        Ok(c) if c.epsg() > 0 => Ok((c.epsg(), crate::raster::wkt::unapplied_note(given, c).map(|note| note.prefixed("crs")))),
+        Ok(c) if c.epsg() > 0 => Ok((c.epsg(), crate::raster::wkt::typed_crs_note(given, c).map(|note| note.prefixed("crs")))),
         _ => Err(DataError::Format(format!("'{given}': give the coordinate system as an EPSG code (EPSG:4326)"))),
     }
 }

@@ -649,6 +649,9 @@ pub struct MapView {
     pub(crate) placing_ran_out: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Whether a graphics card error other than running out of memory was said this session.
     gpu_error_said: bool,
+    /// What a moving tilted map left out as more than egui's buffers take, said once a session
+    /// for each kind.
+    tilt_left_out_said: crate::tilt_drape::LeftOut,
     /// Whether that handler is on the device yet.
     gpu_handler_on: bool,
     /// Rolling map-frame timestamps (for the status-bar FPS readout).
@@ -750,6 +753,7 @@ impl Default for MapView {
             gpu_errors: std::sync::Arc::new(GpuErrors::default()),
             placing_ran_out: std::sync::Arc::default(),
             gpu_error_said: false,
+            tilt_left_out_said: Default::default(),
             gpu_handler_on: false,
             frame_times: std::collections::VecDeque::new(),
         }
@@ -1200,6 +1204,35 @@ pub(crate) fn leave_gpu_if_out_of_memory(app: &mut RustGisApp) {
         ),
         true,
     );
+}
+
+/// Says, once a session for each, what a moving tilted frame left out as more than egui's buffers
+/// on the graphics card take, with the counts of the frame that first did: the 3D layers when the
+/// GPU doesn't place them, and point markers past the first that fit. The settled frame, a
+/// picture, shows them all.
+fn say_tilt_left_out(app: &mut RustGisApp) {
+    let left = app.map.tilt_drape.take_left_out();
+    let said = &mut app.map.tilt_left_out_said;
+    let shapes = left.shapes > 0 && std::mem::replace(&mut said.shapes, left.shapes) == 0;
+    let markers = left.markers.0 > 0 && std::mem::replace(&mut said.markers, left.markers).0 == 0;
+    if shapes {
+        app.session.notify(
+            crate::i18n::fmt(
+                "The tilted map's 3D layers ({shapes} shapes) are more than the graphics card can draw while the map moves, so a moving frame left them out; they are drawn when it stops.",
+                &[("shapes", &left.shapes.to_string())],
+            ),
+            false,
+        );
+    }
+    if markers {
+        app.session.notify(
+            crate::i18n::fmt(
+                "The tilted map has more point markers than the graphics card can draw while the map moves, so a moving frame left out {left} of the {of} in view; they are drawn when it stops.",
+                &[("left", &left.markers.0.to_string()), ("of", &left.markers.1.to_string())],
+            ),
+            false,
+        );
+    }
 }
 
 /// Shows the active map workspace, discarding stale node gestures after map-tab changes and
@@ -1733,7 +1766,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
     // one still being drawn is stopped, so the worker is free once the map rests again.
     if !settling {
         // A change whose frame is shown, its reads still on their way, has had its wait.
-        if app.map.stream_wait.is_some() && !awaits_rows(app.session.map()) {
+        if app.map.stream_wait.is_some() && !awaits_rows(app.session.map(), &turned_view) {
             app.map.stream_wait = None;
         }
         app.map.stream_waiting = false;
@@ -1829,11 +1862,10 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 }
             }
         }
-        let view = View { width: w, height: h, pixels_per_point: ppp as f64, camera: cam, sky: true };
         if app.map.key != Some(key) {
             // Takes in the reads that landed and starts those the view lacks; the key then says
             // what the map holds now, which is what the worker draws.
-            rustgis_engine::render::sync_view(app.session.map_mut(), &view);
+            rustgis_engine::render::sync_view(app.session.map_mut(), &turned_view);
             key.shown = shown_layers(&app.session);
             // A read that changed nothing drawn needs no frame: a layer drawn from its whole file
             // (`SourceLayer::chunk_source`) reads the view's rows only to select and identify. One
@@ -1845,7 +1877,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 k.sources = key.sources;
             }
         }
-        let awaiting = awaits_rows(app.session.map());
+        let awaiting = awaits_rows(app.session.map(), &turned_view);
         let reading = app.map.key != Some(key) && awaiting;
         // A frame still being drawn of what the map showed before another change to it (a
         // selection switched while the last one draws, the last read landing) is stopped: it hands
@@ -1873,7 +1905,7 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         if app.map.key != Some(key) && !app.map.tilt_settle.busy() && !app.map.stream_waiting {
             let backend = if gpu_ok { rustgis_engine::render::Backend::GpuLive } else { rustgis_engine::render::Backend::Cpu };
             let upload = gpu_upload(app, gpu_ok);
-            app.map.tilt_settle.start_prepared(ui.ctx(), key, app.session.map().clone(), view, backend, upload);
+            app.map.tilt_settle.start_prepared(ui.ctx(), key, app.session.map().clone(), turned_view, backend, upload);
             // A worker the system refused wakes no frame: the next draws it here.
             if (flat_settle || turned_off || gpu_trying) && app.map.tilt_settle.failed(key) {
                 ui.ctx().request_repaint();
@@ -2292,7 +2324,11 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
         // placer and its buffers are let go and the CPU places the kept mesh.
         #[cfg(not(target_arch = "wasm32"))]
         app.map.hand_tilt_placer();
+        // What a frame hands egui stays within what its buffers take (see `tilt_drape::Room`).
+        let limit = app.map.render_state.as_ref().map(|rs| rs.device.limits().max_buffer_size);
+        app.map.tilt_drape.set_egui_limit(limit);
         app.map.tilt_drape.paint(ui.ctx(), &painter, rect, app.session.map());
+        say_tilt_left_out(app);
         // The 3D layers placed from the last view's mesh while the next is built: marked in the
         // top-right corner, below the navigation buttons where there are some, or beside them in
         // a map too short for that (a docked table above or below it).
@@ -6624,11 +6660,11 @@ type StreamWait = (u64, (i64, i64, i64, i64, i64), [usize; 2]);
 
 /// Whether a layer drawn from the rows read for the view still has a read on its way. One drawn
 /// from its whole file doesn't wait for its own ([`shown_layers`]).
-fn awaits_rows(map: &rustgis_engine::map::Map) -> bool {
-    let scale = map.ground_res_at(&map.camera) / rustgis_engine::geom::PIXEL_M;
+pub(crate) fn awaits_rows(map: &rustgis_engine::map::Map, view: &View) -> bool {
+    let scales = rustgis_engine::render::drawn_scales(map, view);
     map.layers
         .iter()
-        .filter(|l| map.draws_at(l, scale))
+        .filter(|l| scales.iter().any(|scale| map.draws_at(l, *scale)))
         .any(|l| l.source.as_ref().is_some_and(|s| s.is_pending() && s.chunk_source().is_none()))
 }
 
@@ -11364,8 +11400,9 @@ mod tests {
         held: std::sync::Mutex<bool>,
         freed: std::sync::Condvar,
         fails: std::sync::atomic::AtomicBool,
-        /// The reads of a view started, and the times the whole file was drawn.
+        /// The reads of a view started, finished, and the times the whole file was drawn.
         reads: std::sync::atomic::AtomicUsize,
+        finished: std::sync::atomic::AtomicUsize,
         drawn: std::sync::atomic::AtomicUsize,
     }
 
@@ -11376,6 +11413,9 @@ mod tests {
         }
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn finished(&self) -> usize {
+            self.finished.load(std::sync::atomic::Ordering::SeqCst)
         }
         fn drawn(&self) -> usize {
             self.drawn.load(std::sync::atomic::Ordering::SeqCst)
@@ -11410,9 +11450,12 @@ mod tests {
             let held = self.state.held.lock().unwrap();
             drop(self.state.freed.wait_while(held, |held| *held).unwrap());
             if self.state.fails.load(std::sync::atomic::Ordering::SeqCst) {
+                self.state.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 return Err(rustgis_engine::data::DataError::Format("the server went away".into()));
             }
-            Ok(self.batch(self.rows.clone()))
+            let batch = self.batch(self.rows.clone());
+            self.state.finished.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(batch)
         }
         fn streams_chunks(&self) -> bool {
             self.whole
@@ -11465,6 +11508,69 @@ mod tests {
         app.session.view_size = (300.0, 200.0);
         assert!(app.session.zoom_to(&Extent::new(-35.0, -15.0, 35.0, 15.0)));
         (app, state)
+    }
+
+    /// Tilts a held map and limits its layer to a far band's scale, outside the camera centre's.
+    fn tilt_band_only_view(app: &mut RustGisApp) -> View {
+        app.session.map_mut().camera.pitch = 60.0;
+        let view = View {
+            width: app.session.view_size.0,
+            height: app.session.view_size.1,
+            pixels_per_point: 1.0,
+            camera: app.session.map().camera,
+            sky: true,
+        };
+        let scales = rustgis_engine::render::drawn_scales(app.session.map(), &view);
+        let centre = scales[0];
+        let farthest = scales.iter().copied().fold(centre, f64::max);
+        assert!(farthest > centre * 1.01, "a far band has another scale: {scales:?}");
+        app.session.map_mut().layers[0].max_scale = Some((centre + farthest) / 2.0);
+        assert!(!app.session.map().draws_at(&app.session.map().layers[0], centre));
+        assert!(scales.iter().any(|scale| app.session.map().draws_at(&app.session.map().layers[0], *scale)));
+        view
+    }
+
+    /// Waits until a held view read lands and is installed on its map.
+    fn finish_held_read(app: &mut RustGisApp, state: &HeldState, view: &View) {
+        state.hold(false);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30); // test-wait: a bound on the read's completion, not a timer
+        while rustgis_engine::render::sync_view(app.session.map_mut(), view) {
+            assert!(std::time::Instant::now() < end, "the tilt-band read never landed");
+            std::thread::yield_now();
+        }
+    }
+
+    /// A streamed layer drawn only in a tilted view's far band is awaited at that band's scale.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn awaits_rows_checks_tilt_band_scales() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(false);
+        let view = tilt_band_only_view(&mut app);
+        state.hold(true);
+        assert!(rustgis_engine::render::sync_view(app.session.map_mut(), &view));
+        assert!(app.session.map().layers[0].source.as_ref().is_some_and(|source| source.is_pending()));
+        assert!(awaits_rows(app.session.map(), &view));
+
+        finish_held_read(&mut app, &state, &view);
+        assert!(!awaits_rows(app.session.map(), &view));
+        assert_eq!(app.session.map().layers[0].dataset.features.len(), 2);
+    }
+
+    /// A relay screenshot stays unsettled for the same tilt-band-only streamed read.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn relayshot_settled_waits_for_a_tilt_band_scale_read() {
+        let _turn = crate::fetching::turn();
+        let (mut app, state) = held_map(false);
+        let view = tilt_band_only_view(&mut app);
+        state.hold(true);
+        assert!(rustgis_engine::render::sync_view(app.session.map_mut(), &view));
+        assert!(!app.map.drawing(), "the pending source itself is what holds the relay");
+        assert!(!crate::relayshot::settled(&app));
+
+        finish_held_read(&mut app, &state, &view);
+        assert!(crate::relayshot::map_drawn(&app));
     }
 
     /// What the map of a [`Held`] layer shows after `change`, drawn on the UI thread.
@@ -11675,6 +11781,105 @@ mod tests {
         stepper.settled(&mut app);
         assert_eq!(state.drawn() - drawn, 2, "once for the query, once for the failure");
         assert_eq!(app.session.map().layers[0].source.as_ref().unwrap().error, None);
+    }
+
+    /// A streamed GeoParquet on a globe view settles, loads its features, and draws them: the
+    /// globe drape must not switch the live map's projection and reset its streamed window (#4370).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn globe_streamed_geoparquet_settles_and_draws_points() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        struct TempDir(std::path::PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _turn = crate::fetching::turn();
+        let dir = TempDir(std::env::temp_dir().join(format!("rustgis-globe-parquet-{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).expect("temp dir");
+        let path = dir.0.join("points_200.parquet");
+        let mut ds = Dataset::new("Sites", GeometryType::Point, vec![Field::new("id", FieldType::Integer)]);
+        for i in 0..200 {
+            let lon = -10.0 + (i % 20) as f64;
+            let lat = 35.0 + (i / 20) as f64 * 2.0;
+            ds.push(Some(Geometry::Point(Coord::new(lon, lat))), vec![Value::Int(i)]);
+        }
+        let bytes = rustgis_engine::data::source::parquet::write(&ds).expect("write geoparquet 1.1");
+        std::fs::write(&path, bytes).expect("save geoparquet");
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.map.hide_overlays = true;
+        app.map.gpu_enabled = false;
+        app.session.map_mut().basemap = rustgis_engine::map::Basemap::Blank;
+        app.session.view_size = (300.0, 200.0);
+        assert!(app.session.zoom_to(&Extent::new(-15.0, 30.0, 15.0, 60.0)));
+
+        let mut stepper = Stepper::new();
+        app.run("map.projection", json!({"projection": "globe"})).expect("globe");
+        let blank_globe = stepper.settled(&mut app).expect("blank globe frame");
+
+        app.run("map.projection", json!({"projection": "web_mercator"})).expect("mercator");
+        stepper.settled(&mut app);
+        app.session
+            .run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "Points200", "zoom": false}))
+            .expect("addData");
+        stepper.settled(&mut app);
+
+        app.run("map.projection", json!({"projection": "globe"})).expect("globe again");
+        let with_points = stepper.settled(&mut app).expect("globe frame with points");
+        let loaded = app.session.map().layer_by_name("Points200").expect("layer").dataset.features.len();
+        assert!(loaded > 0, "streamed GeoParquet must load rows on globe (loaded={loaded})");
+        assert!(with_points != blank_globe, "globe must draw the streamed GeoParquet points");
+    }
+
+    /// A screen snapshot is not settled while a streamed layer's view rows are still being read or
+    /// have landed and have not yet been drawn (#4370).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn relayshot_settled_waits_for_pending_streamed_reads() {
+        let _turn = crate::fetching::turn();
+        // (a) Streamed layer added before the first frame (`has_frame = false`): the inline first
+        // frame starts the read without setting `stream_waiting`, so `settled` must still be false.
+        let (mut app, state) = held_map(false);
+        state.hold(true);
+        let mut stepper = Stepper::new();
+        let _ = stepper.step(&mut app, 0.05);
+        assert!(reading(&app), "initial read should be in flight");
+        assert!(!crate::relayshot::map_drawn(&app), "not settled while initial streamed read is pending");
+        state.hold(false);
+        stepper.settled(&mut app);
+        assert!(crate::relayshot::map_drawn(&app), "settled once initial read landed and drew");
+        assert_eq!(app.session.map().layer_by_name("Sites").expect("Sites").dataset.features.len(), 2);
+
+        // (b) Streamed read held past `STREAM_WAIT_S`: once the worker draws the stale frame,
+        // `drawing()` is false, yet `settled` must remain false while the read is pending and until
+        // the landed rows are drawn.
+        state.hold(true);
+        only(&mut app, "k = 1");
+        assert_eq!(stepper.step(&mut app, 0.05), None);
+        assert!(!crate::relayshot::map_drawn(&app), "not settled during stream wait");
+        stepper.step(&mut app, STREAM_WAIT_S + 0.1);
+        stepper.worker_frame(&mut app);
+        stepper.step(&mut app, 0.01);
+        assert!(reading(&app) && !app.map.drawing(), "drawn stale frame while read still pending");
+        assert!(!crate::relayshot::map_drawn(&app), "not settled after STREAM_WAIT_S while read is pending");
+
+        // Once this read finishes on its background thread (`state.finished()` and `generation()`
+        // both advance), `settled` stays false until the UI installs and draws the rows.
+        let finished_before = state.finished();
+        let shown_sources = app.map.key.expect("frame key").sources;
+        state.hold(false);
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while state.finished() == finished_before || rustgis_engine::map::source::generation() == shown_sources {
+            assert!(std::time::Instant::now() < end, "background read never finished");
+            std::thread::yield_now();
+        }
+        assert!(!crate::relayshot::map_drawn(&app), "not settled while landed rows are not yet drawn");
+
+        stepper.settled(&mut app);
+        assert!(crate::relayshot::map_drawn(&app), "settled after landed rows are drawn");
+        assert_eq!(app.session.map().layer_by_name("Sites").expect("Sites").dataset.features.len(), 2);
     }
 
     /// A tilted view the GPU declines (over the device's limits) is tried off the UI thread, its
