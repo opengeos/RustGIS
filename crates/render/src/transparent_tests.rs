@@ -229,3 +229,56 @@ fn a_transparent_labelled_layer_emits_no_merge_or_invert_notices() {
     let shown = approximations::take();
     assert!(!shown.is_empty(), "visible layer emits merge/invert notices on the globe");
 }
+
+/// A wholly transparent Shaded Relief in a tilted, glinting view draws the same frame as a hidden
+/// one, without lending its sun direction to the water glint.
+#[test]
+fn a_transparent_relief_in_a_glinting_view_matches_hidden() {
+    let (mut m, _, raster, square) = hill_and_square();
+    m.layer_mut(raster).unwrap().raster.as_mut().unwrap().style.renderer = rustgis_map::RasterRenderer::ShadedRelief {
+        band: 0,
+        ramp: None,
+        azimuth: 0.0,
+        altitude: 25.0,
+        z_factor: 1.0,
+        shadow: 0.0,
+        sky: 0.0,
+        texture: 0.0,
+        fill: 0.0,
+        rock: None,
+        ambient: None,
+        balanced: false,
+        shadow_softness: None,
+        aerial: 0.0,
+        terrain_type: 0.0,
+        flats: None,
+        generalize: 0.0,
+        sun_color: None,
+        shadow_color: None,
+        adapt: 0.0,
+        z_adjust: None,
+        tones: None,
+    };
+    m.view.terrain = Some(rustgis_map::view::Terrain {
+        source: rustgis_map::view::TerrainSource::Layer("dem".into()),
+        exaggeration: 1.0,
+        water: Some(rustgis_map::view::TerrainWater { layer: "square".into(), level: None, glint: 1.0, shore: 0.0 }),
+        block: None,
+    });
+    let view = View {
+        width: 200.0,
+        height: 200.0,
+        pixels_per_point: 1.0,
+        camera: Camera { center: lonlat_to_merc(Coord::new(0.0, -0.2)), res: 1200.0, bearing: 0.0, pitch: 65.0 },
+        sky: false,
+    };
+    m.layer_mut(square).unwrap().visible = true;
+    m.layer_mut(raster).unwrap().visible = false;
+    let hidden = exported(&mut m, &view);
+    m.layer_mut(raster).unwrap().visible = true;
+    assert!(exported(&mut m, &view) != hidden, "visible relief changes the glinting view");
+    for grouped in [false, true] {
+        see_through(&mut m, raster, 100.0, grouped);
+        assert!(exported(&mut m, &view) == hidden, "grouped {grouped}: transparent relief matches hidden in glinting view");
+    }
+}
