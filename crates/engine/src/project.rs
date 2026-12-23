@@ -158,6 +158,7 @@ pub const CAPABILITIES: &[&str] = &[
     "layout-frame-border",
     "layout-section",
     "layout-profile",
+    "layout-bivariate",
     NATIVE_COORDINATES,
     CRS_BLOCK,
     POLYGON_ON_LEFT,
@@ -245,6 +246,7 @@ pub const CAPABILITIES: &[&str] = &[
     "raster-relief-preset",
     "raster-scaled",
     "scan-exif",
+    "scan-fit",
     POINT_CLUSTERS,
     FEATURES_MERGED,
     POLYGONS_INVERTED,
@@ -2358,10 +2360,10 @@ impl Project {
                         // A window opens these off the frame once the project is in
                         // (`connection_logins::resolve_project` for database layers), and makes
                         // a GDAL layer's or DuckDB table's conversion again there (#4605, #5113).
-                        && !(defer_point_clouds && (src.reopens_assigned_point_cloud() || src.reconverts_at_open())
+                        && !(defer_point_clouds && (src.reopens_point_cloud() || src.reconverts_at_open())
                             || defer_databases && crate::connections::defers_database(src))
                     {
-                        match l.open_saved_source() {
+                        match l.open_saved_source(defer_point_clouds) {
                             Ok(Some(note)) => added_fields.push(note.prefixed(&l.name).text.to_string()),
                             Ok(None) => {}
                             Err(e) => {
@@ -2669,6 +2671,8 @@ impl Project {
         defer_point_clouds: bool,
         styles_only: bool,
     ) -> Result<(Project, Named), String> {
+        // A scan fitted to control points is warped as its layer is read, before any session is made.
+        crate::cmd::imagery::register_georef();
         // Text is checked for its format before its project is read. A file read in passes is
         // read once for the project, and again for its format only where that can refuse it:
         // the project unread, `requires` there, or a newer format. Either way nothing it holds
