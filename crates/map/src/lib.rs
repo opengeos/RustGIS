@@ -1101,18 +1101,20 @@ impl Layer {
     /// read, and starts one when the view has moved beyond what was read. With `block`, reads in
     /// place and waits (for exports). Returns whether a read is still running.
     pub fn sync_source(&mut self, view: &Extent, block: bool) -> bool {
-        self.sync_source_with(view, None, None, block, &rustgis_data::query::Env::default())
+        self.sync_source_with(view, None, None, true, block, &rustgis_data::query::Env::default())
     }
 
     /// Updates the source window, using the page when its definition query depends on it. `own`
     /// is the view in map units with the map's system: taken when the source, once open, is in
     /// that system and tests its features against a box there
-    /// (`FeatureSource::reads_own_box`). `scale` is the one it is drawn at, when known.
+    /// (`FeatureSource::reads_own_box`). `scale` is the one it is drawn at, when known, and `labels` whether labels
+    /// are drawn (not paused).
     fn sync_source_with(
         &mut self,
         view: &Extent,
         own: Option<&MapView<'_>>,
         scale: Option<f64>,
+        labels: bool,
         block: bool,
         env: &rustgis_data::query::Env,
     ) -> bool {
@@ -1230,7 +1232,7 @@ impl Layer {
                 source::Polled::Idle | source::Polled::Waiting => {}
             }
         }
-        self.say_unnumbered(scale);
+        self.say_unnumbered(scale, labels);
         self.source.as_ref().is_some_and(|s| s.is_pending())
     }
 
@@ -1881,9 +1883,9 @@ impl Layer {
     }
 
     /// The expressions the layer is drawn by, but for its definition query: its symbols', classes'
-    /// and heat map's, its display filters, and its labels' when they are on. Those of filters and
+    /// and heat map's, its display filters, and its labels' when they are on and `labels` are drawn. Those of filters and
     /// label classes that don't apply at `scale` are left out, when one is given.
-    pub fn drawing_expressions(&self, scale: Option<f64>) -> Vec<&str> {
+    pub fn drawing_expressions(&self, scale: Option<f64>, labels: bool) -> Vec<&str> {
         let by = &self.symbol_by;
         let mut texts = vec![self.renderer.expression()];
         texts.push(self.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()));
@@ -1891,7 +1893,7 @@ impl Layer {
         texts.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
         let drawn = |class: &LabelClass| {
             let at = |s: f64| class.min_scale.is_none_or(|m| s <= m) && class.max_scale.is_none_or(|m| s >= m);
-            self.labels.enabled && class.visible && scale.is_none_or(at)
+            labels && self.labels.enabled && class.visible && scale.is_none_or(at)
         };
         for class in self.labels.in_order().filter(|class| drawn(class)) {
             texts.extend([
@@ -1910,11 +1912,11 @@ impl Layer {
     /// expressions the layer is drawn by, whose `@row_number` is then null. Not for a source the
     /// map draws a chunk at a time from its first row ([`source::SourceLayer::chunk_source`]),
     /// which numbers them.
-    fn say_unnumbered(&mut self, scale: Option<f64>) {
+    fn say_unnumbered(&mut self, scale: Option<f64>, labels: bool) {
         let count = self.dataset.features.len();
         if self.dataset.features.row_numbers() == rustgis_data::RowNumbers::Unknown
             && count > 0
-            && self.drawing_expressions(scale).into_iter().any(rustgis_data::query::reads_row_number)
+            && self.drawing_expressions(scale, labels).into_iter().any(rustgis_data::query::reads_row_number)
             && let Some(source) = self.source.as_mut().filter(|source| source.chunk_source().is_none())
         {
             source.saw_read_notes(&[rustgis_data::loss::Note::loss(
@@ -3966,7 +3968,8 @@ impl Map {
 
     /// A copy to draw elsewhere (exports, label placement, reports and other outputs on their own
     /// copy): its layers keep this map's identities, and [`Map::detach_output`] leaves reads under
-    /// way to this map, forgets read notes already said, and starts with a fresh read.
+    /// way to this map, forgets read notes already said, and
+    /// reads its sources anew when it is first synced for an output (`block`).
     pub fn detached(&self) -> Map {
         let mut copy = self.clone();
         copy.detach_output();
@@ -5594,12 +5597,13 @@ impl Map {
         // The view in map units with the map's system, for each layer to take once its source is
         // open and says its own system ([`Layer::sync_source_with`]).
         let own_sys = Self::own_system_of(&flat, &self.projection);
+        let labels = !self.label_display.paused;
         for l in self.layers.iter_mut().filter(|l| l.is_streamed() && l.visible && l.in_scale_range(scale) && !held.contains(&l.id)) {
             let grown = reach_view(l);
             let l_view = grown.as_ref().map_or(view, |(v, _)| v);
             let l_own_ext = grown.as_ref().map_or(own.copied(), |(_, o)| *o);
             let l_own = l_own_ext.and_then(|o| own_sys.map(|system| MapView { flat: &flat, system, view: o }));
-            pending |= l.sync_source_with(l_view, l_own.as_ref(), Some(scale), block, env);
+            pending |= l.sync_source_with(l_view, l_own.as_ref(), Some(scale), labels, block, env);
         }
         // A view kept for its frames fits in what its share leaves beside the rows it holds now,
         // hidden or not: a share shrunk by another streamed layer, or a larger view installed,
@@ -8600,7 +8604,7 @@ mod tests {
                 page: Some(std::sync::Arc::new(rustgis_data::query::SeriesPage { feature_id: 1, name: number.to_string(), number })),
                 ..Default::default()
             };
-            l.sync_source_with(&view, None, None, true, &env);
+            l.sync_source_with(&view, None, None, true, true, &env);
             assert_eq!(l.dataset.features.len(), 1);
             assert_eq!(l.dataset.value(0, 0), &Value::Int(number as i64 - 1));
             assert_eq!(l.drawn_rows_with(1e6, &env), [true]);
@@ -8737,7 +8741,7 @@ mod tests {
         layer.sync_source(&around(2), true);
         assert!(said(&mut layer).is_empty());
         layer.labels.classes[0].visible = true;
-        assert!(["@row_number", "@row_number = 3"].iter().all(|text| layer.drawing_expressions(None).contains(text)));
+        assert!(["@row_number", "@row_number = 3"].iter().all(|text| layer.drawing_expressions(None, true).contains(text)));
         layer.labels.classes.clear();
         layer.labels.enabled = false;
 
@@ -8758,10 +8762,10 @@ mod tests {
         layer.display_filters =
             vec![effects::DisplayFilter { name: "f".into(), min_scale: Some(1e5), max_scale: None, where_: "@row_number >= 1".into() }];
         // Not at a scale the filter doesn't apply at.
-        layer.sync_source_with(&around(1), None, Some(1e6), true, &rustgis_data::query::Env::default());
+        layer.sync_source_with(&around(1), None, Some(1e6), true, true, &rustgis_data::query::Env::default());
         assert!(said(&mut layer).is_empty());
         layer.display_filters[0].min_scale = None;
-        layer.sync_source_with(&around(1), None, Some(1e6), true, &rustgis_data::query::Env::default());
+        layer.sync_source_with(&around(1), None, Some(1e6), true, true, &rustgis_data::query::Env::default());
         assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [false]);
         let notes = said(&mut layer);
         assert_eq!(notes.texts().collect::<Vec<_>>(), [unnumbered(1)]);
@@ -8774,6 +8778,21 @@ mod tests {
         layer.sync_source(&Extent::WORLD_LONLAT, true);
         assert_eq!(numbers(&layer), [1, 2, 3].map(Value::Int));
         assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [true, true, true]);
+
+        // Paused labels aren't drawn, so they lose nothing until they are.
+        layer.display_filters.clear();
+        layer.source.as_mut().unwrap().forget_read_notes();
+        layer.labels.enabled = true;
+        layer.labels.default.by.text = Some("@row_number".into());
+        layer.labels.classes = vec![layer.labels.default.clone()];
+        let mut map = Map::new("Map");
+        let id = map.add_layer(layer);
+        map.label_display.paused = true;
+        map.sync_sources(&around(2), 1e6, true);
+        assert!(said(map.layer_mut(id).unwrap()).is_empty());
+        map.label_display.paused = false;
+        map.sync_sources(&around(2), 1e6, true);
+        assert_eq!(said(map.layer_mut(id).unwrap()).texts().collect::<Vec<_>>(), [unnumbered(1)]);
     }
 
     /// An output drawn on a copy reads its layers itself, though an earlier one left the map a window

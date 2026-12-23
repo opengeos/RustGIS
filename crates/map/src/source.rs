@@ -80,6 +80,15 @@ fn note_kind(note: &str) -> String {
     kind
 }
 
+/// A read note's kind: its wording without its counts, and its loss code, as a coded note isn't
+/// folded into a plain one that reads the same.
+fn read_note_kind(note: &rustgis_data::loss::Note) -> String {
+    match note.loss {
+        Some(code) => format!("{}\u{1f}{}", note_kind(&note.text), code.spec().id),
+        None => note_kind(&note.text),
+    }
+}
+
 /// Ambiguous polygon areas among decoded features, including rows an area query could not keep.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AmbiguousAreas {
@@ -1710,12 +1719,7 @@ impl SourceLayer {
     /// kinds, one last note says there are more.
     pub fn saw_read_notes(&mut self, notes: &[rustgis_data::loss::Note]) {
         for note in notes.iter().filter(|n| !n.text.trim().is_empty()) {
-            // A kind is its wording without its counts, and its loss code: a coded note isn't
-            // folded into a plain one that reads the same.
-            let kind = match note.loss {
-                Some(code) => format!("{}\u{1f}{}", note_kind(&note.text), code.spec().id),
-                None => note_kind(&note.text),
-            };
+            let kind = read_note_kind(note);
             if self.read_note_kinds.contains(&kind) {
                 continue;
             }
@@ -1756,7 +1760,8 @@ impl SourceLayer {
         std::mem::take(&mut self.read_notes)
     }
 
-    /// What [`SourceLayer::take_read_notes`] would take.
+    /// What view reads lost, waiting for [`SourceLayer::take_read_notes`], which adds what opening
+    /// the source said if that is still unsaid.
     pub fn read_notes(&self) -> &rustgis_data::loss::Notes {
         &self.read_notes
     }
@@ -1764,7 +1769,8 @@ impl SourceLayer {
     /// Marks `notes` said elsewhere (an export's own notices), so a view read doesn't say them again.
     pub fn read_notes_said(&mut self, notes: &[rustgis_data::loss::Note]) {
         self.saw_read_notes(notes);
-        self.read_notes.retain(|waiting| !notes.iter().any(|said| said.text == waiting.text && said.loss == waiting.loss));
+        let said: Vec<_> = notes.iter().map(read_note_kind).collect();
+        self.read_notes.retain(|waiting| !said.contains(&read_note_kind(waiting)));
     }
 
     /// Forgets which read notes were said, so the next view read says them again: the source was
@@ -4957,8 +4963,10 @@ mod tests {
         assert_eq!(said.len(), super::READ_NOTE_KINDS - 1, "{said:?}");
         assert!(said.last().is_some_and(|n| n.contains("Load All Features lists them all")), "{said:?}");
         source.forget_read_notes();
-        source.saw_read_notes(&[note(4)]);
-        assert_eq!(source.take_read_notes(), [note(4)]);
+        source.saw_read_notes(&[note(4), "7 values cut".into()]);
+        // An export said the first kind, of another view: only the other is still to say.
+        source.read_notes_said(&[note(6)]);
+        assert_eq!(source.take_read_notes(), ["7 values cut"]);
     }
 
     /// A note that reports a loss isn't folded into a plain one that reads the same: its code
