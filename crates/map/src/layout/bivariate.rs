@@ -162,6 +162,12 @@ fn grid_split_at(l: &Layer, x_classes: &[String], y_classes: &[String], more: &[
     if coloured_by_expression(l, classes) {
         return refused("has its colours set by an expression (layer.symbolBy), which a key doesn't follow");
     }
+    // An image is drawn in its own colours, not in its class's.
+    let image =
+        |(value, symbol): &(String, crate::Symbol)| value != NULL_CLASS && matches!(symbol.marker, crate::symbology::Marker::Picture(_));
+    if l.geometry_type() == rustgis_data::GeometryType::Point && classes.iter().any(image) {
+        return refused("is drawn with image markers, which don't show their classes' colours");
+    }
     let most = BIVARIATE_CLASSES.end() * BIVARIATE_CLASSES.end();
     // Counted before anything is sorted or split: a layer of many classes is refused at once.
     let mut distinct = BTreeSet::new();
@@ -562,6 +568,23 @@ mod tests {
         let Renderer::Unique { classes, .. } = &mut l.renderer else { panic!() };
         classes[0].1.fill = Rgba([0, 0, 0, 0]);
         assert_eq!(fits(&l), Err(why));
+    }
+
+    #[test]
+    fn a_point_layer_drawn_with_images_is_refused() {
+        use crate::symbology::{Marker, Picture};
+        let mut l = layer(&["1-1", "2-1", "2-2"]);
+        let mut points = Layer::new(2, Dataset::new("Dots", GeometryType::Point, vec![Field::new("class", FieldType::Text)]));
+        points.renderer = l.renderer.clone();
+        assert!(bivariate_grid(&points, &[], &[]).is_ok());
+        for l in [&mut points, &mut l] {
+            let Renderer::Unique { classes, .. } = &mut l.renderer else { panic!() };
+            classes[1].1.marker = Marker::Picture(Picture::new("iVBORw0KGgo="));
+        }
+        let why = format!("'Dots' is drawn with image markers, which don't show their classes' colours: {BIVARIATE_SHOWS}");
+        assert_eq!(bivariate_grid(&points, &[], &[]).map(|_| ()), Err(why));
+        // A polygon is drawn with no marker.
+        assert!(bivariate_grid(&l, &[], &[]).is_ok());
     }
 
     /// An order past what is kept of it is counted as cut, as a text is.

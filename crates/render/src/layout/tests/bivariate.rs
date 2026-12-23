@@ -170,7 +170,14 @@ fn titles_without_the_room_are_said() {
     assert_eq!(lost(|key| key.x_title = "Income".into()), None);
     let said = "Text is cut off in 1 layout element(s): Key (3); make the bivariate key larger, its axis titles shorter or its text \
                 size smaller, so its titles fit";
-    assert_eq!(lost(|key| key.x_title = "Income of the households ".repeat(8).trim().into()).as_deref(), Some(said));
+    let long = |key: &mut BivariateKey| key.x_title = "Income of the households ".repeat(8).trim().into();
+    assert_eq!(lost(long).as_deref(), Some(said));
+    // Without ink there is no title to lose.
+    let inkless = |key: &mut BivariateKey| {
+        key.x_title = "Income of the households ".repeat(8).trim().into();
+        key.color = Some(rustgis_map::Rgba([0, 0, 0, 0]));
+    };
+    assert_eq!(lost(inkless), None);
 }
 
 /// A layer drawn another way since, or gone, leaves a grey placeholder, which an export says.

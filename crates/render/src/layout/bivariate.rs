@@ -176,8 +176,11 @@ pub(super) fn bivariate_map<'a>(layout: &Layout, maps: &'a [Map], key: &Bivariat
 }
 
 /// Whether key `key`, drawn in `r`, leaves out lines of its titles ([`bivariate_plan`]). One drawn
-/// as its placeholder says nothing of them.
+/// as its placeholder, or without ink, says nothing of them.
 pub(super) fn bivariate_cut(layout: &Layout, maps: &[Map], key: &BivariateKey, r: Rect, ppp: f32) -> bool {
+    if key.color.is_some_and(|c| c.a() == 0) {
+        return false;
+    }
     let shown = bivariate_map(layout, maps, key).and_then(|m| bivariate_shown(m, key));
     shown.is_some_and(|grid| bivariate_plan(r, key, &grid, ppp).cut)
 }
