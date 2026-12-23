@@ -70,20 +70,22 @@ fn differences(file: &Path, of: &Raster, corner: [f64; 2], written: &[usize], da
         }
         let cells = gdal("gdal_translate", &["-q", "-of", "XYZ", "-b", &(at + 1).to_string(), path, "/vsistdout/"]);
         let mut cells = cells.lines().map(|line| line.split(' ').map(|v| v.parse::<f64>().unwrap()).collect::<Vec<_>>());
+        let mut whole = true;
         for (i, &value) in of.bands[from].data.iter().enumerate() {
             let (col, row) = (i as u32 % of.width, i as u32 / of.width);
             let centre = of.transform.to_world(f64::from(col) + 0.5, f64::from(row) + 0.5);
             let expected = [centre.x, centre.y, if of.is_valid(value) { value.into() } else { nodata.unwrap_or(f64::NAN) }];
             let got = cells.next().unwrap_or_default();
-            // A cell without a value is the no-data value, or NaN in a file of floats.
-            let empty = !of.is_valid(value) && got.get(2).is_some_and(|v| v.is_nan());
+            // A cell without a value is the no-data value, or NaN in a file that gives none.
+            let same = got.get(2).is_some_and(|v| *v == expected[2] || (v.is_nan() && expected[2].is_nan()));
             let placed = got.len() == 3 && (got[0] - expected[0]).abs() < 1e-6 && (got[1] - expected[1]).abs() < 1e-6;
-            if !placed || (got[2] != expected[2] && !empty) {
+            if !placed || !same {
                 wrong.borrow_mut().push(format!("band {}, column {col}, row {row} is {got:?}, not {expected:?}", at + 1));
+                whole = false;
                 break;
             }
         }
-        if cells.next().is_some() {
+        if whole && cells.next().is_some() {
             wrong.borrow_mut().push(format!("band {} has more cells", at + 1));
         }
     }

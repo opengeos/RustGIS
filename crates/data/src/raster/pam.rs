@@ -1143,7 +1143,8 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
     let (mut odd_bands, mut twice, mut cut) = (0usize, 0usize, 0usize);
     // An item's text, and whether it is longer than is kept (counted only once it is kept).
     let item_text = |item: roxmltree::Node| {
-        // GDAL escapes a value before it writes the XML, which escapes it again.
+        // GDAL escapes a value before it writes the XML, which escapes it again. RustGIS escaped it
+        // once until 0.12: a name of its that holds the text of an entity (`&lt;`) can't be told apart.
         let t = item.text()?.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
         let t = Some(t.trim()).filter(|d| !d.is_empty())?;
         Some((t.chars().take(MAX_NAME).collect::<String>(), t.chars().nth(MAX_NAME).is_some()))
