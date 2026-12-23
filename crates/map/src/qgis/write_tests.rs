@@ -2303,6 +2303,14 @@ fn sizes_of_stacked_marks_read_back_as_written() {
             .iter()
             .any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("strokes with no marker"))
     );
+    // A zero-length hash mark on top of a visible circle still round-trips the whole-symbol size.
+    let mut zero_top = layer(GeometryType::Point);
+    zero_top.renderer = Renderer::Single(s(12.0));
+    zero_top.line_strokes = vec![mark(LineMark::Marker(Marker::Circle), 12.0, 0.0, 0.0), mark(LineMark::Hash, 0.0, 0.0, 0.0)];
+    zero_top.symbol_by.size = Some("\"v\"".into());
+    let (back, report) = round_trip(&zero_top);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.symbol_by.size.as_deref(), Some("\"v\""));
     // A symbol of no size gives the marks nothing to scale against: said.
     l.renderer = Renderer::Single(s(0.0));
     l.symbol_by.size = Some("\"v\"".into());

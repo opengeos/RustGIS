@@ -2209,7 +2209,9 @@ fn part_of(text: &str) -> Option<(f64, &str)> {
 /// The symbol's whole size in a layer's size expression `text`, `part` of it as QGIS writes it
 /// (`0.5*(size)`): `None` where it isn't one.
 fn whole_size(text: &str, part: f64) -> Option<&str> {
-    part_of(text).filter(|(n, inner)| (n / part - 1.0).abs() < 1e-4 && !inner.trim().is_empty()).map(|(_, inner)| inner)
+    part_of(text)
+        .filter(|(n, inner)| (if part == 0.0 { *n == 0.0 } else { (n / part - 1.0).abs() < 1e-4 }) && !inner.trim().is_empty())
+        .map(|(_, inner)| inner)
 }
 
 /// Whether a marker layer's offset by expression (`shifts`) only scales the offset it has (its
