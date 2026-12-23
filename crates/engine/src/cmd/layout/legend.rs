@@ -117,28 +117,20 @@ pub(in crate::cmd::layout) fn say_raster_keys(s: &mut Session, li: usize, id: u3
     }
 }
 
-/// Whether a legend `kind`, after a command with `p`, says what it loses in its box (#2581): the
-/// one rule `layout.addElement` and `layout.update` both take. Told when it is given what sets
-/// what it needs of its box (its columns, its missing-value row, its fit, its layer names, its
-/// title, which wraps to the box and takes the rows' room (#3129), or its text size, `null`
-/// included, which gives the default back) or labels (text chosen for the box),
-/// and, in columns, at a text size of its own or under a fit, which can stop fitting, when its box
-/// or what it lists changes. A move changes neither.
+/// Whether a legend `kind`, after `layout.update` with `p`, says what it loses in its box (#2581),
+/// as an added one always does. Told when it is given what sets what it needs of its box (its
+/// columns, its missing-value row, its fit, its layer names, its title, which wraps to the box and
+/// takes the rows' room (#3129), or its text size, `null` included, which gives the default back)
+/// or labels (text chosen for the box), and when its box or what it lists changes. A move changes
+/// neither.
 pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) -> bool {
-    let ElementKind::Legend { columns, column_breaks, one_row, text_size, fit, .. } = kind else { return false };
+    if !matches!(kind, ElementKind::Legend { .. }) {
+        return false;
+    }
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
-    let watched = *columns > 1
-        || *one_row
-        || !column_breaks.is_empty()
-        || *text_size != rustgis_map::layout::LEGEND_TEXT_PT
-        || fit.kept() != LegendFit::Manual;
-    let refitted =
-        ["w", "h", "title", "allClasses", "hideOther", "exclude", "layerOrder", "labels", "classLabels", "classDetails", "hiddenClasses"]
-            .iter()
-            .any(|k| given(k));
     ["columns", "showNoData", "labels", "classLabels", "hiddenClasses", "patches", "fit", "showLayerNames", "showCounts", "title", "subtitle", "sizes", "oneRow"]
         .iter()
-        .chain(&["headings", "classDetails"])
+        .chain(&["headings", "classDetails", "w", "h", "allClasses", "hideOther", "exclude", "layerOrder"])
         .any(|k| given(k))
         || given("patchWidth")
         || given("patchHeight")
@@ -148,7 +140,6 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
         || LEGEND_LEVEL_KEYS.iter().any(|(bold, _, size)| p.get(*bold).is_some() || p.get(*size).is_some())
         || super::text::gives_font(p)
         || p.get("textSize").is_some()
-        || (watched && refitted)
         || given("columnBreaks")
 }
 
@@ -192,8 +183,13 @@ pub(in crate::cmd::layout) fn say_legend_headings(s: &mut Session, li: usize, id
     say_legend(s, li, id, false);
 }
 
-/// [`say_legend_fit`], or with `whole` false its headings' notice alone.
+/// [`say_legend_fit`], or with `whole` false its headings' notice alone. It fetches no legend
+/// picture, as the commands that say it don't declare the network: one not held yet isn't measured.
 fn say_legend(s: &mut Session, li: usize, id: u32, whole: bool) {
+    crate::render::layout::held_pictures(|| say_legend_held(s, li, id, whole));
+}
+
+fn say_legend_held(s: &mut Session, li: usize, id: u32, whole: bool) {
     let Some(l) = s.project.layouts.get(li) else { return };
     let Some(e) = l.element(id) else { return };
     let ElementKind::Legend {
@@ -328,12 +324,12 @@ fn say_legend(s: &mut Session, li: usize, id: u32, whole: bool) {
     }
 }
 
-/// Says what the legends under a fit that an export drew still lose in their boxes
-/// ([`rustgis_render::layout::unfitted_legends`]), in the words setting the fit gave
-/// ([`legend_fit_warnings`]): a fit can stop succeeding after it is set, as when a layer is added to
-/// its map. One notice a reason, with how many legends it is true of and which, by name (shortened,
-/// as [`crate::project::short_name`] does) and id, the first ten, as a scale bar's notices count
-/// theirs. A manual legend is not listed, so its export says what it did.
+/// Says what the legends an export drew lose in their boxes
+/// ([`rustgis_render::layout::unfitted_legends`]), in the words setting them gave
+/// ([`legend_fit_warnings`]), as a loss where rows are left out: a legend can stop fitting after it
+/// is set, as when a layer is added to its map. One notice a reason, with how many legends it is
+/// true of and which, by name (shortened, as [`crate::project::short_name`] does) and id, the first
+/// ten, as a scale bar's notices count theirs.
 pub(in crate::cmd::layout) fn say_unfitted_legends(s: &mut Session, unfitted: &[rustgis_render::layout::UnfittedLegend]) {
     let listed: Vec<_> = unfitted.iter().map(|l| (None, l.clone())).collect();
     say_unfitted_legends_in(s, &listed);
@@ -348,8 +344,9 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
     s: &mut Session,
     unfitted: &[(Option<(usize, String)>, rustgis_render::layout::UnfittedLegend)],
 ) {
-    // Each reason, in the order first met, with the legends it is true of, each once.
-    let mut said: Vec<(String, Vec<((Option<usize>, u32), String)>)> = Vec::new();
+    // Each reason, in the order first met, and whether it left rows out, with the legends it is
+    // true of, each once.
+    let mut said: Vec<(String, bool, Vec<((Option<usize>, u32), String)>)> = Vec::new();
     for (layout, l) in unfitted {
         let mut named = format!("\"{}\" ({})", crate::project::short_name(&l.name), l.id);
         if let Some((_, layout)) = layout {
@@ -357,21 +354,30 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
         }
         let legend = (layout.as_ref().map(|(li, _)| *li), l.id);
         for reason in legend_fit_warnings(l.fit, l.columns, (l.too_wide, l.too_tall)) {
-            match said.iter_mut().find(|(r, _)| *r == reason) {
-                Some((_, legends)) if legends.iter().any(|(at, _)| *at == legend) => {}
-                Some((_, legends)) => legends.push((legend, named.clone())),
-                None => said.push((reason, vec![(legend, named.clone())])),
+            // The same words can tell of rows left out and of a long label drawn past the box.
+            let cut = unfitted.iter().any(|(at, k)| {
+                (at.as_ref().map(|(li, _)| *li), k.id) == legend
+                    && legend_fit_warnings(k.fit, k.columns, (false, k.too_tall)).contains(&reason)
+            });
+            match said.iter_mut().find(|(r, c, _)| *r == reason && *c == cut) {
+                Some((.., legends)) if legends.iter().any(|(at, _)| *at == legend) => {}
+                Some((.., legends)) => legends.push((legend, named.clone())),
+                None => said.push((reason, cut, vec![(legend, named.clone())])),
             }
         }
     }
-    for (reason, legends) in said {
+    for (reason, cut, legends) in said {
         let n = legends.len();
         let mut names = legends.into_iter().take(10).map(|(_, named)| named).collect::<Vec<_>>().join(", ");
         if n > 10 {
             names.push_str(&format!(" and {} more", n - 10));
         }
         let notice = if n == 1 { format!("Legend {names}: {reason}") } else { format!("{n} legends ({names}): {reason}") };
-        s.warn(notice);
+        if cut {
+            s.notify_loss(rustgis_data::loss::LossCode::ChangedCut, notice.into());
+        } else {
+            s.warn(notice);
+        }
     }
 }
 
@@ -1561,6 +1567,11 @@ mod tests {
         assert_eq!(
             said(&[cut(7, "Roads", (true, false)), cut(8, "Rivers", (false, true)), cut(7, "Roads", (false, true))]),
             [format!("2 legends (\"Roads\" (7), \"Rivers\" (8)): {reason}")]
+        );
+        // One that only runs wide lost no rows, so it isn't counted with one that did.
+        assert_eq!(
+            said(&[cut(7, "Roads", (true, false)), cut(8, "Rivers", (false, true))]),
+            [format!("Legend \"Roads\" (7): {reason}"), format!("Legend \"Rivers\" (8): {reason}")]
         );
     }
 }
