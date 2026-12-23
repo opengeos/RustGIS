@@ -792,11 +792,12 @@ fn fit_source_size(fit: &Value) -> Option<(u64, u64)> {
 }
 
 /// The width and height of the picture a saved fit was made on, in the file's own pixels (the sides swapped for a scan turned by
-/// its EXIF orientation); a fit saved before that was kept has only the displayed size, which is the same for a scan not turned.
+/// its EXIF orientation); a fit saved before that was kept has only the displayed size, which is the file's only for a square
+/// picture (turning it changes nothing), so any other is refused and fitted again.
 fn fit_file_size(fit: &Value) -> Option<(u64, u64)> {
     match fit.get("sourceFileSize").and_then(Value::as_array).map(Vec::as_slice) {
         Some([w, h]) => Some((w.as_u64()?, h.as_u64()?)),
-        _ => fit_source_size(fit),
+        _ => fit_source_size(fit).filter(|(w, h)| w == h),
     }
 }
 
@@ -5400,7 +5401,7 @@ mod kept_fit_tests {
         let points: Vec<Value> = (0..n)
             .map(|i| json!([(i % 20) as f64 * 2.0, (i / 20) as f64 * 3.0, 10.0 + (i % 20) as f64 * 0.1, 50.0 - (i / 20) as f64 * 0.1]))
             .collect();
-        json!({"transform": transform, "points": points, "sourceSize": [40, 60]})
+        json!({"transform": transform, "points": points, "sourceSize": [40, 60], "sourceFileSize": [40, 60]})
     }
 
     #[test]
@@ -5416,6 +5417,7 @@ mod kept_fit_tests {
     fn a_saved_fit_that_cant_be_made_says_why() {
         let mut no_size = saved("affine", 6);
         no_size["sourceSize"] = Value::Null;
+        no_size["sourceFileSize"] = Value::Null;
         assert!(KeptFit::of(&no_size).err().unwrap_or_default().contains("size of its picture"));
         assert!(KeptFit::of(&json!({"sourceSize": [4, 4]})).err().unwrap_or_default().contains("no transform"));
     }
@@ -5432,8 +5434,11 @@ mod kept_fit_tests {
         let (c, r) = fit.file_of(5.0, -1.0).unwrap();
         assert!((c - 50.0).abs() < 1e-6 && (r - 10.0).abs() < 1e-6, "{c} {r}");
         assert!(fit.file_of(1.0, -5.0).err().unwrap_or_default().contains("outside the image"));
-        // A fit saved before the file's order was kept holds only the displayed size.
+        // A fit saved before the file's order was kept holds only the displayed size: a square picture is the same turned or
+        // not, any other can't say which way its sides go.
         turned.as_object_mut().unwrap().remove("sourceFileSize");
-        assert!(KeptFit::of(&turned).unwrap().file_of(1.0, -5.0).is_ok());
+        assert!(KeptFit::of(&turned).err().unwrap_or_default().contains("size of its picture"));
+        turned["sourceSize"] = json!([60, 60]);
+        assert!(KeptFit::of(&turned).is_ok());
     }
 }
