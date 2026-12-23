@@ -188,13 +188,35 @@ pub(crate) fn targeted_delete_refusal(app: &mut RustGisApp, p: &Value) -> Option
     named.and_then(|id| rows_moving(app, id)).or_else(|| app.session.why_blocked("edit.delete", p))
 }
 
-/// Select All in the standalone table the attribute table shows: every row. False when it shows
-/// none (a layer's view selects with `select.all`).
+/// The rows the attribute table shows while Filter rows or Selected only hides others, or `None`
+/// when it shows them all.
+pub(crate) fn rows_left_shown(app: &mut RustGisApp) -> Option<Vec<usize>> {
+    let state = &mut app.table;
+    if !state.selected_only && state.filter.trim().is_empty() {
+        return None;
+    }
+    let layer_id = app.session.table_layer;
+    let key = match layer_id {
+        Some(id) => ViewKey::Layer(app.session.map().layer(id)?.instance_id()),
+        None => ViewKey::Table(app.session.table_standalone?),
+    };
+    let (ds, selection) = source(&app.session, &state.table_selection, layer_id, key)?;
+    RowOrder::displayed(&mut state.row_order, ds, state.sort, &state.filter, state.selected_only.then_some(selection))
+        .map(<[usize]>::to_vec)
+}
+
+/// Select All in the standalone table the attribute table shows: every row shown. False when it
+/// shows none (a layer's view selects with `select.all` or `select.rows`).
 pub(crate) fn select_all_shown_table(app: &mut RustGisApp) -> bool {
     if app.session.table_layer.is_some() {
         return false;
     }
+    let filtered = rows_left_shown(app);
     let Some(table) = app.session.table_standalone.and_then(|id| app.session.project.table(id)) else { return false };
+    if let Some(rows) = filtered {
+        app.table.select_table_rows(table, &rows, "new");
+        return true;
+    }
     // Every row, sorted and once each already: one list of exactly that size (8 bytes a row),
     // with no copy to pass through `select_table_rows`.
     let rows: Vec<usize> = (0..table.dataset.features.len()).collect();
@@ -373,6 +395,8 @@ struct ColumnStats {
     /// another query stops it matching.
     query: Option<String>,
     answer: Value,
+    /// Just asked for: its window comes to the front, even if it was open already.
+    forward: bool,
 }
 
 impl ColumnStats {
@@ -418,6 +442,7 @@ pub(crate) fn statistics_landed(app: &mut RustGisApp, landed: crate::Landed) {
         selection: (answer.get("selected").and_then(Value::as_bool) == Some(true)).then(|| l.selection.clone()),
         query: l.definition_query.clone(),
         answer,
+        forward: true,
     });
 }
 
@@ -1291,7 +1316,9 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                     };
                     let mut text = None;
                     let (_, cell) = row.col(|ui| {
-                        text = Some(ui.label(egui::RichText::new(oid.to_string()).size(11.5).color(t.text_dim)));
+                        // On the selection's bar the dim colour is hard to read (#5409).
+                        let ink = if sel { t.text } else { t.text_dim };
+                        text = Some(ui.label(egui::RichText::new(oid.to_string()).size(11.5).color(ink)));
                         if mark == Some((r, None)) {
                             cursor::outline(ui, t, view);
                         }
@@ -1306,7 +1333,12 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                     drawn = true;
                                     // Named for its field (a screen reader says what it edits; an empty cell shows it).
                                     let name = ds.fields.get(c).map(|f| f.name.as_str()).unwrap_or_default();
-                                    let te = ui.add(egui::TextEdit::singleline(&mut e.text).hint_text(name).desired_width(f32::INFINITY));
+                                    let te = ui.add(
+                                        egui::TextEdit::singleline(&mut e.text)
+                                            .hint_text(name)
+                                            .text_color(t.text)
+                                            .desired_width(f32::INFINITY),
+                                    );
                                     if std::mem::take(&mut e.focus) {
                                         te.request_focus();
                                     }
@@ -1330,7 +1362,12 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                 let picture = matches!(v, ValueRef::Text(s) if crate::mapview::is_picture(s));
                                 let shown = if picture { tl!("picture").to_string() } else { v.to_string() };
                                 let txt = egui::RichText::new(shown).size(11.5);
-                                let txt = if matches!(v, ValueRef::Null) || picture { txt.color(t.text_disabled).italics() } else { txt };
+                                // Coloured here, as egui draws a selected row's text in the accent, hard to read on the selection's bar (#5409).
+                                let txt = if matches!(v, ValueRef::Null) || picture {
+                                    txt.color(t.text_disabled).italics()
+                                } else {
+                                    txt.color(t.text)
+                                };
                                 let resp = ui.add(egui::Label::new(txt).sense(Sense::click()).truncate());
                                 if resp.double_clicked() {
                                     by_other_name |= !table.open_editor((r, oid, c), &mut app.table.editing, &mut commits, cancel);
@@ -1538,10 +1575,7 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         // Text that isn't a value of the field (a number mistyped) is refused, not
         // written as null or false.
         if !fits(&text, fd.ty) {
-            let msg = crate::i18n::fmt(
-                "“{text}” isn't a {type} value: {field} is left as it was.",
-                &[("text", text.trim()), ("type", tl_raw!(fd.ty.label())), ("field", &fd.name)],
-            );
+            let msg = refusal(&text, &fd);
             app.session.notify(msg, true);
             continue;
         }
@@ -1574,14 +1608,17 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
 
 /// The window with a column's statistics, until it is closed.
 fn statistics_window(app: &mut RustGisApp, ctx: &egui::Context) {
-    let Some(st) = app.table.stats.as_ref() else { return };
+    let Some(st) = app.table.stats.as_mut() else { return };
+    let forward = std::mem::take(&mut st.forward);
     let (title, covers, lines) = (stats_title(&st.answer), stats_coverage(&st.answer), stats_lines(&st.answer));
     let mut open = true;
-    egui::Window::new(tl!("Column Statistics"))
+    let shown = egui::Window::new(tl!("Column Statistics"))
         .id(egui::Id::unique("column_statistics"))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(ctx.content_rect().center() + vec2(0.0, -40.0))
         .show(ctx, |ui| {
             ui.label(egui::RichText::new(title).strong());
             ui.label(egui::RichText::new(covers).weak());
@@ -1599,6 +1636,9 @@ fn statistics_window(app: &mut RustGisApp, ctx: &egui::Context) {
                 ui.ctx().copy_text(stats_tsv(&lines));
             }
         });
+    if let Some(shown) = shown.filter(|_| forward) {
+        ctx.move_to_top(shown.response.layer_id);
+    }
     if !open {
         app.table.stats = None;
     }
@@ -1760,6 +1800,27 @@ fn fits(text: &str, ty: rustgis_engine::data::FieldType) -> bool {
             T::Date => rustgis_engine::data::Date::parse(t).is_some(),
             T::DateTime => rustgis_engine::data::DateTime::parse(t).is_some(),
         }
+}
+
+/// Why `text` isn't kept in `field`, which it doesn't fit: for a date, how to write one, since
+/// `3/6/2026` can be either of two days.
+fn refusal(text: &str, field: &rustgis_engine::data::Field) -> String {
+    use rustgis_engine::data::FieldType as T;
+    let (text, name) = (text.trim(), field.name.as_str());
+    match field.ty {
+        T::Date => crate::i18n::fmt(
+            "“{text}” isn't a date: write it as YYYY-MM-DD. {field} is left as it was.",
+            &[("text", text), ("field", name)],
+        ),
+        T::DateTime => crate::i18n::fmt(
+            "“{text}” isn't a date and time: write it as YYYY-MM-DD HH:MM. {field} is left as it was.",
+            &[("text", text), ("field", name)],
+        ),
+        ty => crate::i18n::fmt(
+            "“{text}” isn't a {type} value: {field} is left as it was.",
+            &[("text", text), ("type", tl_raw!(ty.label())), ("field", name)],
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -2205,6 +2266,47 @@ mod tests {
         h.run_steps(3);
         assert_eq!(selected(&h), [0, 1, 2, 3], "the range runs from Foxtrot, where it started");
         assert_eq!(h.state().session.undo_depth(), depth, "selecting a table's rows is no Undo step");
+    }
+
+    /// Ctrl+A takes the rows Filter rows leaves, of a layer or a standalone table, whatever the
+    /// sort, and every row once the filter is cleared.
+    #[test]
+    fn select_all_takes_only_the_rows_a_filter_leaves() {
+        let (app, id) = places();
+        let mut h = window(app);
+        let ctrl_a = |h: &mut Window| {
+            h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+            h.run_steps(3);
+        };
+        let selected = |h: &Window| h.state().session.map().layer(id).unwrap().selection.clone();
+        h.get_by_label("Alpha").click();
+        h.run_steps(3);
+        h.state_mut().table.filter = "l".into();
+        h.run_steps(3);
+        ctrl_a(&mut h);
+        assert_eq!(selected(&h), [0, 2, 3], "Bravo is hidden");
+        h.state_mut().table.filter.clear();
+        h.run_steps(3);
+        ctrl_a(&mut h);
+        assert_eq!(selected(&h), [0, 1, 2, 3]);
+
+        let added =
+            h.state_mut().run("layer.addDataText", json!({"fileName": "sites.csv", "text": "Name\nEcho\nFoxtrot\nGolf\nHotel\n"})).unwrap();
+        h.state_mut().session.table_layer = None;
+        h.state_mut().session.table_standalone = added["id"].as_u64().and_then(|t| u32::try_from(t).ok());
+        h.state_mut().table.filter = "ot".into();
+        h.run_steps(3);
+        // Set after the table is first shown, which clears the layer's sort.
+        h.state_mut().table.sort = Some((0, false));
+        h.run_steps(3);
+        assert_eq!(rows_left_shown(h.state_mut()), Some(vec![3, 1]), "sorted descending");
+        let selected = |h: &Window| crate::table::shown_table_selection(h.state()).map(|(_, rows)| rows.to_vec()).unwrap_or_default();
+        ctrl_a(&mut h);
+        assert_eq!(selected(&h), [1, 3], "Foxtrot and Hotel");
+        h.state_mut().table.filter.clear();
+        h.run_steps(3);
+        ctrl_a(&mut h);
+        assert_eq!(selected(&h), [0, 1, 2, 3]);
     }
 
     /// A right-click on a row selects it, or keeps a selection it is in, and opens its menu, whose
@@ -3200,6 +3302,61 @@ mod tests {
         assert!(h.state().table.editing.is_none());
     }
 
+    /// The texts of the table's row that shows `value`, left to right, each with the colour it is
+    /// drawn in; of a cell being edited, its text box's.
+    fn row_inks(h: &Window, value: &str) -> Vec<(String, egui::Color32)> {
+        fn walk(shape: &egui::Shape, within: egui::Rect, out: &mut Vec<(f32, String, egui::Color32)>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, within, out)),
+                egui::Shape::Text(t) if within.contains(t.visual_bounding_rect().center()) => {
+                    let Some(section) = t.galley.job.sections.first() else { return };
+                    let own = t.override_text_color.unwrap_or(section.format.color);
+                    let ink = if own == egui::Color32::PLACEHOLDER { t.fallback_color } else { own };
+                    out.push((t.pos.x, t.galley.text().to_string(), ink));
+                }
+                _ => {}
+            }
+        }
+        let left = h.get_by_label("Feature ID").rect().left() - 8.0;
+        let row = h.get_by_label(value).rect();
+        let within = egui::Rect::from_x_y_ranges(left..=1200.0, row.top()..=row.bottom());
+        let mut found = Vec::new();
+        h.output().shapes.iter().for_each(|s| walk(&s.shape, within, &mut found));
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, text, ink)| (text, ink)).collect()
+    }
+
+    /// #5409: egui draws a selected row's text in the accent, hard to read on the selection's bar.
+    #[test]
+    fn a_selected_rows_text_is_in_the_normal_colour() {
+        for dark in [false, true] {
+            let (mut app, id) = places();
+            app.run("ui.theme", json!({"dark": dark})).unwrap();
+            for row in [0, 1] {
+                app.session.run("edit.setValue", &json!({"layer": id, "row": row, "field": "Rank", "value": null})).unwrap();
+            }
+            let fid = |row: usize| app.session.map().layer(id).unwrap().dataset.features.row(row).unwrap().id().to_string();
+            let (first, second) = (fid(0), fid(1));
+            let mut h = window(app);
+            let t = Tokens::get(&h.ctx);
+            assert_eq!(t.dark, dark);
+            // The click selects the row and makes its Name the current cell.
+            h.get_by_label("Alpha").click();
+            h.run_steps(3);
+            assert_eq!(h.state().session.map().layer(id).unwrap().selection, [0]);
+            let row = |fid: &str, name: &str, id_ink| {
+                [(fid, id_ink), (name, t.text), (&format!("note {name}"), t.text), ("<Null>", t.text_disabled)]
+                    .map(|(text, ink)| (text.to_string(), ink))
+            };
+            assert_eq!(row_inks(&h, "note Alpha"), row(&first, "Alpha", t.text), "selected, dark: {dark}");
+            assert_eq!(row_inks(&h, "note Bravo"), row(&second, "Bravo", t.text_dim), "not selected, dark: {dark}");
+            // Its Name opened for editing: the text box's text too.
+            key(&mut h, egui::Key::Enter);
+            assert!(h.state().table.editing.is_some());
+            assert_eq!(row_inks(&h, "note Alpha"), row(&first, "Alpha", t.text), "being edited, dark: {dark}");
+        }
+    }
+
     /// The table scrolls, down and sideways, to keep the current cell in view, and Enter scrolls
     /// back to a cell scrolled away from before it edits it.
     #[test]
@@ -3908,6 +4065,58 @@ mod tests {
         assert_eq!(h.state().table.views.get(&ViewKey::Layer(instance)).map(|v| v.shown(&fields)), Some(shown));
     }
 
+    /// A date typed another way is refused with the form that works, which is then taken.
+    #[test]
+    fn a_refused_date_says_how_to_write_it() {
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType};
+        let mut ds = Dataset::new(
+            "Visits",
+            GeometryType::Point,
+            vec![Field::new("visited", FieldType::Date), Field::new("seen", FieldType::DateTime), Field::new("n", FieldType::Integer)],
+        );
+        ds.push(None, vec![V::Null, V::Null, V::Null]);
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let id = app.session.map_mut().add_dataset(ds);
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        app.session.table_layer = Some(id);
+        let layer = app.session.map().layer(id).unwrap();
+        let (key, schema) = (ViewKey::Layer(layer.instance_id()), layer.dataset.fields.clone());
+        let fid = layer.dataset.features.iter().next().unwrap().id;
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        // Types `text` into column `col`: what the cell holds then, and what was said.
+        let mut enter = |col: usize, text: &str| {
+            let mark = h.state().session.notice_mark();
+            h.state_mut().table.editing = Some(CellEdit::new(key, fid, col, String::new(), &schema, None));
+            h.run_steps(2);
+            h.event(egui::Event::Text(text.into()));
+            h.run_steps(2);
+            h.key_press(egui::Key::Enter);
+            h.run_steps(2);
+            let said: Vec<String> = h.state().session.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            (h.state().session.map().layer(id).unwrap().dataset.value(0, col).to_string(), said.join(" "))
+        };
+        let null = V::Null.to_string();
+        for (col, how, good) in [(0, "YYYY-MM-DD.", "2026-03-06"), (1, "YYYY-MM-DD HH:MM.", "2026-03-06 14:30")] {
+            let (value, said) = enter(col, "3/6/2026");
+            assert_eq!(value, null, "refused, not guessed");
+            assert!(said.contains("“3/6/2026”") && said.contains(&format!("write it as {how}")), "{said}");
+            let (value, said) = enter(col, good);
+            assert_ne!(value, null, "{good} is taken");
+            assert!(!said.contains("write it as"), "{said}");
+        }
+        // Another type is refused as before.
+        let (_, said) = enter(2, "12a");
+        assert!(said.contains("“12a” isn't a") && !said.contains("write it as"), "{said}");
+    }
+
     #[test]
     fn typed_text_fits_its_field() {
         use rustgis_engine::data::FieldType as T;
@@ -4004,6 +4213,101 @@ mod tests {
         assert!(h.state().table.stats.is_none());
     }
 
+    const STATISTICS: &str = "column_statistics";
+    const DATES: &str = "convert_dates";
+    const SHORTCUTS: &str = "shortcut_editor";
+
+    /// The app with the table of a layer of dates as text open.
+    fn dates_harness() -> egui_kittest::Harness<'static, RustGisApp> {
+        let mut app = RustGisApp::with_sample();
+        let mut ds = Dataset::new("Parcels", rustgis_engine::data::GeometryType::Point, fields(&["opened"]));
+        ds.push(None, vec![V::Text("03/05/2026".into())]);
+        app.session.table_layer = Some(app.session.map_mut().add_dataset(ds));
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 1000.0)).with_max_steps(64).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+        h
+    }
+
+    /// Opens one of the three windows as a user does: from the column's menu, or Settings.
+    fn open_window(h: &mut egui_kittest::Harness<'static, RustGisApp>, window: &str) {
+        let item = match window {
+            STATISTICS => "Statistics…",
+            DATES => "Convert to Date",
+            _ => {
+                h.state_mut().run("ui.customizeShortcuts", Value::Null).unwrap();
+                h.run_steps(4);
+                return;
+            }
+        };
+        // The column's header, below the windows that name the field too.
+        let header = h.query_all_by_label("opened").max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y)).unwrap();
+        header.click_secondary();
+        h.run_steps(2);
+        h.get_by_label(item).click();
+        h.run_steps(4);
+    }
+
+    fn close_windows(h: &mut egui_kittest::Harness<'static, RustGisApp>) {
+        let app = h.state_mut();
+        (app.table.stats, app.table.dates, app.ui.shortcut_editor.open) = (None, None, false);
+        h.run_steps(2);
+    }
+
+    /// Column Statistics, Convert Field to Dates and Keyboard Shortcuts open near the middle of the
+    /// app, not over the Project button and Save. Dragged, each opens again where it was left (#5417).
+    #[test]
+    fn windows_open_near_the_middle_and_again_where_they_were_left() {
+        let mut h = dates_harness();
+        let middle = h.ctx.content_rect().center();
+        let place = |h: &egui_kittest::Harness<'static, RustGisApp>, window: &str| {
+            h.ctx.memory(|m| m.area_rect(egui::Id::unique(window))).expect("the window was drawn")
+        };
+        let opened = [STATISTICS, DATES, SHORTCUTS].map(|window| {
+            open_window(&mut h, window);
+            let at = place(&h, window);
+            close_windows(&mut h);
+            (window, at)
+        });
+        let away: Vec<_> = opened.iter().filter(|(_, at)| at.center().distance(middle) > 60.0).collect();
+        assert!(away.is_empty(), "not near {middle:?}: {away:?}");
+        for (window, at) in opened {
+            open_window(&mut h, window);
+            let title = at.center_top() + vec2(0.0, 12.0);
+            crate::panes::tests::drag_layer(&mut h, title, title + vec2(-250.0, -120.0));
+            h.run_steps(2);
+            let left = place(&h, window);
+            assert!(left.center().distance(at.center()) > 200.0, "{window} was dragged from {at:?} to {left:?}");
+            close_windows(&mut h);
+            open_window(&mut h, window);
+            let again = place(&h, window);
+            assert!(again.center().distance(left.center()) < 2.0, "{window} left at {left:?} opened at {again:?}");
+            close_windows(&mut h);
+        }
+    }
+
+    /// Statistics… or Convert to Date chosen again while its window is open behind another brings
+    /// it to the front (#5417).
+    #[test]
+    fn a_columns_window_asked_for_again_comes_to_the_front() {
+        let front = |asked: &str, other: &str| {
+            let mut h = dates_harness();
+            for window in [asked, other, asked] {
+                open_window(&mut h, window);
+            }
+            let both = [asked, other].map(egui::Id::unique);
+            h.ctx.memory(|m| m.layer_ids().map(|l| l.id).filter(|id| both.contains(id)).last())
+        };
+        let seen = [front(STATISTICS, DATES), front(DATES, STATISTICS)];
+        assert_eq!(seen, [STATISTICS, DATES].map(|window| Some(egui::Id::unique(window))));
+    }
+
     /// A whole-number sum from 1e15 up to 2^53 is grouped, not in scientific form, and the copy
     /// holds the digits the window rounds.
     #[test]
@@ -4093,6 +4397,7 @@ mod tests {
             selection: st.selection.clone(),
             query: st.query.clone(),
             answer: Value::Null,
+            forward: false,
         };
         assert!(!other_project.of(&app, Some(id)), "another project");
         other_project.opened = st.opened;

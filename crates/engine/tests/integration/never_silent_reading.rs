@@ -463,6 +463,13 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             kml(&[&format!("<MultiGeometry><Point><coordinates>1,2</coordinates></Point>{}</MultiGeometry>", track(&["0 0"]))]),
             Imported("1 KML line part with fewer than two usable coordinates was left out"),
         ),
+        case(
+            "KML: a placemark's time",
+            "a.kml",
+            kml(&["<Point><coordinates>1,2</coordinates></Point>"]),
+            kml(&["<TimeStamp><when>2024-07-01</when></TimeStamp><Point><coordinates>1,2</coordinates></Point>"]),
+            Expect::Classified(LossCode::DroppedElement, "TimeStamp on 1 placemark"),
+        ),
         // GPX.
         case(
             "GPX: a waypoint without usable coordinates",
@@ -835,6 +842,32 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
         "1\n",
         Imported("1 MapInfo polygon ring with fewer than four coordinates after closure was omitted"),
     );
+    // The .mid's bytes, and the character set the .mif names for them.
+    type Named<'a> = (&'a str, &'a [u8]);
+    let mapinfo_text: [(&str, Named, Named, Expect); 2] = [
+        (
+            "MapInfo: a character set RustGIS can't read",
+            ("WindowsCyrillic", b"\xcc\xee\xf1\xea\xe2\xe0"),
+            ("LMBCS", b"\xcc\xee\xf1\xea\xe2\xe0"),
+            Expect::Classified(LossCode::AssumedEncoding, "'LMBCS' isn't one RustGIS reads"),
+        ),
+        (
+            "MapInfo: a byte its character set doesn't have",
+            ("WindowsGreek", b"\xc1\xe8\xde\xed\xe1"),
+            ("WindowsGreek", b"\xc1\xe8\xde\xed\xd2"),
+            Expect::Classified(LossCode::ChangedEncoding, "1 character of the file's text couldn't be read as windows-1253"),
+        ),
+    ];
+    for (name, clean, lossy, expect) in mapinfo_text {
+        let mif = |set: &str| {
+            format!("Version 300\nCharset \"{set}\"\nCoordSys Earth Projection 1, 104\nColumns 1\n  name Char(9)\nData\nPoint 0 0\n")
+        };
+        let mut c = case(name, "a.mif", mif(clean.0), mif(lossy.0), expect);
+        for (beside, text) in c.beside.iter_mut().zip([clean.1, lossy.1]) {
+            beside.push(("a.mid", [b"\"", text, b"\"\n"].concat()));
+        }
+        out.push(c);
+    }
     // The archive path must report the same losses as the loose KML reader. Derive both
     // fixtures from each KML row so a new loss cannot be tested in only one container.
     let kmz = out

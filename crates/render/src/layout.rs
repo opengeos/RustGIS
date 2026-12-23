@@ -114,7 +114,7 @@ pub fn frame_page_env<'a>(layout: &Layout, maps: &'a [Map], frame: u32) -> Resul
 /// Largest page drawn, in pixels per side and in all (less in the browser, where memory is
 /// tighter): a larger page is drawn at a lower resolution.
 pub const MAX_SIDE: f64 = 12_000.0;
-pub(crate) const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 60_000_000.0 };
+pub(crate) const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 100_000_000.0 };
 
 /// Whether skipping a failed frame would omit required complete-source content.
 pub(crate) fn frame_requires_complete(map: &Map, view: &View) -> bool {
@@ -752,8 +752,11 @@ fn draw_page(
     // the layer's status in `map.tiles` (#4201).
     let _off_view = rustgis_tiles::status::off_view();
     let ppp = k / PT_PER_MM;
-    let mut pm =
-        if record.is_some() { Canvas::recording(bounds.width(), bounds.height())? } else { Canvas::new(bounds.width(), bounds.height())? };
+    let mut pm = if record.is_some() {
+        Canvas::try_recording(bounds.width(), bounds.height())?
+    } else {
+        Canvas::try_new(bounds.width(), bounds.height())?
+    };
     if element.is_none() {
         // The page's colour (#2855), white unless given.
         let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
@@ -1144,6 +1147,7 @@ fn draw_page(
                 class_labels,
                 hidden_classes,
                 headings,
+                class_details,
                 patches,
                 show_counts,
                 subtitle,
@@ -1210,8 +1214,9 @@ fn draw_page(
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
+                    let rows = (&headings.list[..], Some(class_details));
                     let (missing, fitted) =
-                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, &headings.list), drawn, opts, ink, ppp);
+                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, rows), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
                     // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
@@ -2058,6 +2063,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
