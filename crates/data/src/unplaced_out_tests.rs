@@ -82,6 +82,49 @@ fn an_export_writes_a_feature_it_cant_place_without_its_geometry_and_says_so() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// A Shapefile, plain or zipped, written in another system converts each row as it encodes it,
+/// with no converted copy of the layer: the same files as from that copy, the same notice of a
+/// feature it can't place and the same box, and the writer without notes still refuses it.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_shapefile_in_another_system_is_the_one_its_converted_copy_writes() {
+    let d = dir("shapefiles");
+    let parts = |path: &std::path::Path| -> Vec<Vec<u8>> {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("shp") => ["shp", "shx", "dbf", "prj", "cpg"].map(|ext| std::fs::read(path.with_extension(ext)).unwrap()).to_vec(),
+            _ => vec![std::fs::read(path).unwrap()],
+        }
+    };
+    for far in [false, true] {
+        let held = lines(far);
+        let (copy, unplaced) = crate::io::project_leaving_out(&held, Crs::LonLat).unwrap();
+        assert_eq!(unplaced, usize::from(far));
+        for ext in ["shp", "zip"] {
+            let (by_rows, from_copy) = (d.join(format!("rows-{far}.{ext}")), d.join(format!("copy-{far}.{ext}")));
+            let (written, extent) =
+                crate::io::write_path_placed(&held, &by_rows, Crs::LonLat, &Default::default(), Default::default()).unwrap();
+            let (expected, _) =
+                crate::io::write_path_placed(&copy, &from_copy, Crs::LonLat, &Default::default(), Default::default()).unwrap();
+            assert!(parts(&by_rows) == parts(&from_copy), ".{ext} (far: {far})");
+            assert_eq!(written.left_out, usize::from(far), ".{ext}");
+            assert_eq!(extent, held.lonlat_extent(), ".{ext}");
+            let said: Vec<_> = written.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedGeometry)).collect();
+            let unsaid: Vec<_> = expected.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedGeometry)).collect();
+            assert_eq!(said.len(), usize::from(far), ".{ext}: {:?}", written.notes);
+            assert!(unsaid.is_empty(), "the converted copy has nothing left to place");
+            if far {
+                assert!(said[0].as_str().contains("1 feature(s) of lines have a place that can't be given"), "{:?}", said[0]);
+            }
+        }
+    }
+    // The writer that gives no notes refuses it, naming the feature.
+    for ext in ["shp", "zip"] {
+        let e = crate::io::write_path_in(&lines(true), &d.join(format!("strict.{ext}")), Crs::LonLat).unwrap_err().to_string();
+        assert!(e.contains("feature 2"), ".{ext}: {e}");
+    }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 #[test]
 fn a_download_writes_a_feature_it_cant_place_without_its_geometry_and_says_so() {
     let (bytes, left_out, notes, _) = crate::io::write_bytes_noted(&lines(true), "geojson", Crs::LonLat, "lines.geojson").unwrap();

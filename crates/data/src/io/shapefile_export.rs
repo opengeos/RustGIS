@@ -13,7 +13,7 @@ use super::shapefile_encode::{
     shape_type_code, shp_header, words,
 };
 use super::{
-    PathWritten, SHAPEFILE_HEADER, SHX_RECORD, Spec, TextLosses, check_shapes_written, column_spec, dbf_decimals, dbf_loss_notes,
+    PathWritten, Placing, SHAPEFILE_HEADER, SHX_RECORD, Spec, TextLosses, check_shapes_written, column_spec, dbf_decimals, dbf_loss_notes,
     dbf_names, open_staged_with, save_shapefile, shape_loss_notes, shapefile_keeps, shapefile_prj, stage_at, sync_staged,
 };
 use crate::raster::Crs;
@@ -66,9 +66,10 @@ impl Sizing {
         Self { rows: 0, widths: vec![0; fields.len()], maxima: vec![0.; fields.len()], multipoints: false }
     }
 
-    fn count(&mut self, row: RowRef<'_>, measured: &Measured, written: bool) {
+    /// Counts `row`, whose geometry as written is `geometry`.
+    fn count(&mut self, row: RowRef<'_>, geometry: Option<&Geometry>, measured: &Measured, written: bool) {
         self.rows += 1;
-        self.multipoints |= matches!(row.geometry(), Some(Geometry::MultiPoint(_)));
+        self.multipoints |= matches!(geometry, Some(Geometry::MultiPoint(_)));
         // Match the resident writer: text widths see every row, decimal places only written ones.
         for &k in &measured.text {
             let length = match row.value(k) {
@@ -95,18 +96,27 @@ impl Sizing {
         self.maxima.iter_mut().zip(&other.maxima).for_each(|(to, from)| *to = to.max(*from));
     }
 
-    /// Counts rows `0..n`, on at most `threads` threads.
-    fn count_all(&mut self, n: usize, rows: Rows<'_>, (fields, gt): (&[Field], GeometryType), threads: usize) -> Result<()> {
+    /// Counts rows `0..n`, their geometry converted as `placing` says, on at most `threads` threads.
+    fn count_all(
+        &mut self,
+        n: usize,
+        rows: Rows<'_>,
+        (fields, gt): (&[Field], GeometryType),
+        threads: usize,
+        placing: &Placing<'_>,
+    ) -> Result<()> {
         let measured = Measured::new(fields);
         let values = n.saturating_mul(1 + measured.text.len() + measured.doubles.len());
         let threads = if values < PARALLEL_VALUES { 1 } else { threads };
         for part in on_threads(threads, threads, &|k| {
-            let mut sizing = Self::new(fields);
+            let (mut sizing, mut placed) = (Self::new(fields), crate::Extent::EMPTY);
             for (i, row) in part_of(0..n, k, threads).filter_map(rows).enumerate() {
                 if i % 64 == 0 {
                     crate::progress::check()?;
                 }
-                sizing.count(row, &measured, !measured.doubles.is_empty() && shapefile_keeps(row.geometry(), gt));
+                let (geometry, _) = placing.place(row.id(), row.geometry(), &mut placed)?;
+                let geometry = geometry.as_deref();
+                sizing.count(row, geometry, &measured, !measured.doubles.is_empty() && shapefile_keeps(geometry, gt));
             }
             Ok(sizing)
         })? {
@@ -135,6 +145,10 @@ struct Piece {
     records: Vec<(usize, i32)>,
     bounds: ShpBox,
     left_out: usize,
+    /// Of those left out, the features whose geometry has a place the file's system can't hold
+    /// ([`Placing::place`]), and the box of the places converted.
+    unplaced: usize,
+    placed: crate::Extent,
     vertices: usize,
     parts: usize,
     losses: RowLosses,
@@ -149,6 +163,8 @@ struct Plan<'a> {
     /// Measures the rows again, for a source that could have changed since they were measured.
     measured: Option<Measured>,
     layout: DbfLayout,
+    /// How each row's geometry is converted to the file's system as it is encoded.
+    placing: &'a Placing<'a>,
 }
 
 impl Plan<'_> {
@@ -163,9 +179,11 @@ impl Plan<'_> {
                 crate::progress::check()?;
             }
             let start = piece.shp.len();
-            let shape = encode_shape(&mut piece.shp, row.geometry(), self.gt, self.multi_points)?;
+            let (geometry, unplaced) = self.placing.place(row.id(), row.geometry(), &mut piece.placed)?;
+            piece.unplaced += usize::from(unplaced);
+            let shape = encode_shape(&mut piece.shp, geometry.as_deref(), self.gt, self.multi_points)?;
             if let Some(measured) = &self.measured {
-                piece.sized.count(row, measured, shape.is_some());
+                piece.sized.count(row, geometry.as_deref(), measured, shape.is_some());
             }
             let Some(shape) = shape else {
                 piece.left_out += 1;
@@ -277,6 +295,8 @@ impl<'a, 'w, W: Write + ?Sized> Parts<'a, 'w, W> {
         for piece in self.pieces {
             let piece = piece.into_inner().unwrap_or_else(PoisonError::into_inner);
             all.left_out += piece.left_out;
+            all.unplaced += piece.unplaced;
+            all.placed = all.placed.union(&piece.placed);
             all.vertices += piece.vertices;
             all.parts += piece.parts;
             all.losses.add(&piece.losses);
@@ -327,6 +347,8 @@ fn new_piece(fields: &[Field]) -> Piece {
         records: Vec::new(),
         bounds: ShpBox::EMPTY,
         left_out: 0,
+        unplaced: 0,
+        placed: crate::Extent::EMPTY,
         vertices: 0,
         parts: 0,
         losses: RowLosses::new(fields),
@@ -349,14 +371,15 @@ struct Target<'a> {
 fn write_parts(
     (fields, gt): (&[Field], GeometryType),
     target: &Target<'_>,
-    sized: &Sizing,
+    (sized, placing): (&Sizing, &Placing<'_>),
     threads: usize,
     fill: impl FnOnce(&mut Parts<'_, '_, BufWriter<File>>) -> Result<()>,
 ) -> Result<(PathWritten, Piece)> {
     let columns = sized.columns(fields);
     let header = dbf_header(&dbf_names(fields), &columns, None)?;
     let layout = DbfLayout::new(fields, &columns);
-    let plan = Plan { fields, gt, multi_points: sized.multipoints, measured: target.changing.then(|| Measured::new(fields)), layout };
+    let measured = target.changing.then(|| Measured::new(fields));
+    let plan = Plan { fields, gt, multi_points: sized.multipoints, measured, layout, placing };
     let mut counted = new_piece(fields);
     let written = save_shapefile(target.path, target.crs, fields, target.leaving_out, target.compare, |files| {
         // Owner-only while written, as encoding the rows takes a while.
@@ -452,11 +475,13 @@ pub(crate) fn write_chunks(
     let ahead = may_read_ahead && rows.is_none_or(|n| n >= AHEAD_ROWS as u64);
     let mut sized = Sizing::new(&ds.fields);
     // Measuring keeps up with the read on one thread.
-    each_chunk(feed, false, ahead, &mut |chunk| sized.count_all(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), layer, 1))?;
+    // The chunks come converted to `crs` already.
+    let held = Placing::held();
+    each_chunk(feed, false, ahead, &mut |chunk| sized.count_all(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), layer, 1, &held))?;
     let ahead = may_read_ahead && sized.rows >= AHEAD_ROWS;
     let target = Target { path, crs, leaving_out: true, compare: true, changing: true };
     let encoders = if ahead { threads - 1 } else { threads };
-    let (mut written, counted) = write_parts(layer, &target, &sized, encoders, |parts| {
+    let (mut written, counted) = write_parts(layer, &target, (&sized, &held), encoders, |parts| {
         each_chunk(feed, true, ahead, &mut |chunk| parts.write(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), &|_| Ok(())))
     })?;
     let target = path.to_string_lossy();
@@ -467,10 +492,19 @@ pub(crate) fn write_chunks(
     Ok(written)
 }
 
-/// Writes a layer in memory. With `leaving_out` (a caller that takes the notes), they begin with
-/// the values its `.dbf` can't hold.
-pub(crate) fn write_dataset(ds: &Dataset, path: &Path, crs: Crs, leaving_out: bool, compare: bool) -> Result<PathWritten> {
-    let (mut written, counted) = write_dataset_counted(ds, path, crs, leaving_out, compare)?;
+/// Writes a layer in memory, each row's geometry converted to `crs` as `placing` says as it is
+/// encoded, so no converted copy of the layer is made; `placing` counts what it left out. With
+/// `leaving_out` (a caller that takes the notes), they begin with the values its `.dbf` can't hold.
+pub(crate) fn write_dataset(
+    ds: &Dataset,
+    path: &Path,
+    crs: Crs,
+    leaving_out: bool,
+    compare: bool,
+    placing: &mut Placing<'_>,
+) -> Result<PathWritten> {
+    let (mut written, counted) = write_dataset_counted(ds, path, crs, leaving_out, compare, placing)?;
+    placing.counted(counted.unplaced, counted.placed);
     if leaving_out {
         written.notes.splice(..0, dbf_loss_notes(&ds.fields, &counted.losses.dbf, &path.to_string_lossy()));
     }
@@ -478,17 +512,23 @@ pub(crate) fn write_dataset(ds: &Dataset, path: &Path, crs: Crs, leaving_out: bo
 }
 
 /// [`write_dataset`], giving what the rows came to rather than notes of it.
-fn write_dataset_counted(ds: &Dataset, path: &Path, crs: Crs, leaving_out: bool, compare: bool) -> Result<(PathWritten, Piece)> {
+fn write_dataset_counted(
+    ds: &Dataset,
+    path: &Path,
+    crs: Crs,
+    leaving_out: bool,
+    compare: bool,
+    placing: &Placing<'_>,
+) -> Result<(PathWritten, Piece)> {
     let layer = (ds.fields.as_slice(), ds.geometry_type);
     let (n, threads) = (ds.features.len(), crate::threads::max());
     let rows: Rows<'_> = &|i| ds.features.row(i);
-    // The bar starts again before the columns are measured, rather than staying at the end of a
-    // reprojection's.
     crate::progress::begin(n);
+    placing.meet_first_place(ds)?;
     let mut sized = Sizing::new(&ds.fields);
-    sized.count_all(n, rows, layer, threads)?;
+    sized.count_all(n, rows, layer, threads, placing)?;
     let target = Target { path, crs, leaving_out, compare, changing: false };
-    write_parts(layer, &target, &sized, threads, |parts| parts.write(n, rows, &crate::progress::step))
+    write_parts(layer, &target, (&sized, placing), threads, |parts| parts.write(n, rows, &crate::progress::step))
 }
 
 /// Writes a layer in memory as a zipped Shapefile at `path`, its parts named `base` inside. Each
@@ -502,13 +542,15 @@ pub(crate) fn write_zipped(
     crs: Crs,
     base: &str,
     loss_target: Option<&str>,
+    placing: &mut Placing<'_>,
 ) -> Result<(usize, Vec<crate::loss::Note>)> {
     // Refused before the layer is measured; the archive's own write checks it again as it is made.
     crate::open_guard::check(path)?;
-    let (left_out, counted) = zipped_parts(ds, crs, base, &mut |entries| {
+    let (left_out, counted) = zipped_parts(ds, crs, base, placing, &mut |entries| {
         // Owner-only while written, as encoding the parts takes a while.
         super::write_atomic_private_while_written_with(path, |out| crate::zip::write_streamed(entries, out))
     })?;
+    placing.counted(counted.unplaced, counted.placed);
     let notes = loss_target.map(|target| dbf_loss_notes(&ds.fields, &counted.losses.dbf, target)).unwrap_or_default();
     Ok((left_out, notes))
 }
@@ -554,18 +596,25 @@ type Make<'e> = crate::zip::Make<'e, DataError>;
 /// The values the `.dbf` can't hold are counted only as it is written, and what is left out only as
 /// the rows are measured, so each is counted once. Gives how many features were left out, and what
 /// the `.dbf` counted.
-fn zipped_parts(ds: &Dataset, crs: Crs, base: &str, zip: &mut dyn FnMut(Entries<'_>) -> Result<()>) -> Result<(usize, Piece)> {
+fn zipped_parts(
+    ds: &Dataset,
+    crs: Crs,
+    base: &str,
+    placing: &Placing<'_>,
+    zip: &mut dyn FnMut(Entries<'_>) -> Result<()>,
+) -> Result<(usize, Piece)> {
     let fields = ds.fields.as_slice();
     let (n, threads) = (ds.features.len(), crate::threads::max());
     let rows: Rows<'_> = &|i| ds.features.row(i);
     // Counted four times: measured, then as each of the three parts is made from them.
     crate::progress::begin(n.saturating_mul(4));
+    placing.meet_first_place(ds)?;
     let mut sized = Sizing::new(fields);
-    sized.count_all(n, rows, (fields, ds.geometry_type), threads)?;
+    sized.count_all(n, rows, (fields, ds.geometry_type), threads, placing)?;
     let columns = sized.columns(fields);
     let mut header = dbf_header(&dbf_names(fields), &columns, None)?;
-    let plan =
-        Plan { fields, gt: ds.geometry_type, multi_points: sized.multipoints, measured: None, layout: DbfLayout::new(fields, &columns) };
+    let layout = DbfLayout::new(fields, &columns);
+    let plan = Plan { fields, gt: ds.geometry_type, multi_points: sized.multipoints, measured: None, layout, placing };
     // A Shapefile too large for the format, or of nothing to draw, is refused before it is written.
     let mut measuring = Parts::<dyn Write>::new(&plan, threads, [None, None, None]);
     measuring.write(n, rows, &crate::progress::step)?;
@@ -743,7 +792,7 @@ mod tests {
             let rows: Rows<'_> = &|i| ds.features.row(i);
             let layer = (ds.fields.as_slice(), gt);
             let mut sized = Sizing::new(&ds.fields);
-            sized.count_all(ds.features.len(), rows, layer, 3).unwrap();
+            sized.count_all(ds.features.len(), rows, layer, 3, &Placing::held()).unwrap();
             let columns = sized.columns(&ds.fields);
             assert_eq!(columns.iter().map(|spec| spec.len).collect::<Vec<_>>(), [254, 6, 18, 24, 24, 1, 8, 20]);
             let expected = by_the_crates(&ds, &columns);
@@ -751,8 +800,10 @@ mod tests {
             for threads in [1, 2, 4, 8] {
                 let path = dir.path().join("a.shp");
                 let target = Target { path: &path, crs: Crs::LonLat, leaving_out: true, compare: false, changing: true };
-                let (written, counted) =
-                    write_parts(layer, &target, &sized, threads, |parts| parts.write(ds.features.len(), rows, &|_| Ok(()))).unwrap();
+                let (written, counted) = write_parts(layer, &target, (&sized, &Placing::held()), threads, |parts| {
+                    parts.write(ds.features.len(), rows, &|_| Ok(()))
+                })
+                .unwrap();
                 for (ext, expected) in ["shp", "shx", "dbf"].iter().zip(&expected) {
                     assert!(std::fs::read(path.with_extension(ext)).unwrap() == *expected, "{gt:?} .{ext} on {threads} threads");
                 }
@@ -790,7 +841,7 @@ mod tests {
                 notes.extend(whole.notes(&ds.fields, &target));
                 assert_eq!((written.notes, written.left_out), (notes, losses[0].2), "{gt:?}");
             }
-            let written = write_dataset(&ds, &path, Crs::LonLat, true, false).unwrap();
+            let written = write_dataset(&ds, &path, Crs::LonLat, true, false, &mut Placing::held()).unwrap();
             written_as_expected("from memory");
             assert_eq!(written.left_out, losses[0].2);
 
@@ -1032,7 +1083,8 @@ mod tests {
         ds.push(Some(Geometry::Point(Coord::new(1.0, 2.0))), Vec::new());
         let path = folder.join("roads.zip");
         let guard = crate::open_guard::Guard::new(vec![protected.clone()], std::slice::from_ref(&path), "run it yourself in RustGIS");
-        let written = crate::open_guard::with_guard(Some(guard), || write_zipped(&ds, &path, Crs::LonLat, "roads", None));
+        let written =
+            crate::open_guard::with_guard(Some(guard), || write_zipped(&ds, &path, Crs::LonLat, "roads", None, &mut Placing::held()));
         std::fs::set_permissions(&protected, std::fs::Permissions::from_mode(0o700)).unwrap();
         let error = written.err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains("links into, RustGIS's own settings, data or plugin folders"), "{error}");
@@ -1084,7 +1136,7 @@ mod tests {
         }
         let tally = std::sync::Arc::new(Tally { total: AtomicU64::new(0), advanced: AtomicU64::new(0) });
         let _probe = crate::progress::install(Some(tally.clone()));
-        zipped_parts(&ds, Crs::LonLat, "layer", &mut |entries| {
+        zipped_parts(&ds, Crs::LonLat, "layer", &Placing::held(), &mut |entries| {
             for (i, (_, _, mut make)) in entries.into_iter().enumerate() {
                 if i == 0 {
                     // The first pass stops in the second batch (as Deflating::larger does), after

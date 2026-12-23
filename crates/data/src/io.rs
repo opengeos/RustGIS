@@ -691,6 +691,58 @@ impl<'a> Placing<'a> {
         }
     }
 
+    /// `g`, the geometry of feature `id`, converted as [`project`] converts it (or, `leaving_out`,
+    /// [`project_leaving_out`]): as it is when nothing is to be converted, and with `leaving_out`
+    /// `None` when a place of it has none in the target, which the second value says. `placed`
+    /// takes in the places converted, as [`project_each_leaving_out`] says. Counts nothing: the
+    /// caller counts what is left out, once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn place<'g>(
+        &self,
+        id: u64,
+        g: Option<&'g Geometry>,
+        placed: &mut rustgis_geom::Extent,
+    ) -> Result<(Option<std::borrow::Cow<'g, Geometry>>, bool)> {
+        use std::borrow::Cow;
+        let (Some(g), Some(to)) = (g, self.to) else { return Ok((g.map(Cow::Borrowed), false)) };
+        if !self.leaving_out {
+            let Some(p) = to.whole_geometry(g) else {
+                return Err(DataError::Format(format!("feature {id} can't be placed in {}", to.target().label())));
+            };
+            return Ok((Some(Cow::Owned(p)), false));
+        }
+        if to.is_identity() {
+            return Ok((Some(Cow::Borrowed(g)), false));
+        }
+        let mut g = g.clone();
+        if project_geometry(&mut g, to, placed) { Ok((None, true)) } else { Ok((Some(Cow::Owned(g)), false)) }
+    }
+
+    /// Converts `ds`'s rows in order on this thread up to the first with a place converted, so
+    /// a writer that then converts its rows on several threads ([`Placing::place`]) has its
+    /// conversion meet first the place one thread meets first, as [`project_pieces_leaving_out`]
+    /// says why.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn meet_first_place(&self, ds: &Dataset) -> Result<()> {
+        let Some(to) = self.to.filter(|to| !to.is_identity()) else { return Ok(()) };
+        for row in ds.features.rows() {
+            crate::progress::check()?;
+            let Some(g) = row.geometry() else { continue };
+            let mut placed = rustgis_geom::Extent::EMPTY;
+            project_geometry(&mut g.clone(), to, &mut placed);
+            if !placed.is_empty() {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Counts, for the pass just made, the features left out and the places converted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn counted(&mut self, unplaced: usize, converted: rustgis_geom::Extent) {
+        (self.unplaced, self.converted) = (unplaced, converted);
+    }
+
     /// Converts `run` by `to`, counting what is left out.
     fn convert(&mut self, run: &mut [crate::Feature], to: &crate::raster::Reprojection) -> Result<()> {
         if self.leaving_out {
@@ -1522,9 +1574,12 @@ fn write_path_as(
     let mut unplaced = 0;
     let mut placed = None;
     let src = ds;
+    // On the desktop a Shapefile, plain or zipped, converts each row as it encodes it, on every
+    // pass it makes over them, so no converted copy of the layer is made either.
+    let in_writer = cfg!(not(target_arch = "wasm32")) && (ext == "shp" || matches!(writer, PathWriter::Archive));
     let ds = if crs == ds.coord_crs() {
         ds
-    } else if fed.is_some() {
+    } else if fed.is_some() || in_writer {
         // A local engineering drawing is written only in its own metres (#1971).
         ds.engineering_line(crs).map_err(DataError::Format)?;
         to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
@@ -1537,7 +1592,7 @@ fn write_path_as(
     // Compute any fallback extent before writing so Cancel never discards a committed file or
     // replaced GeoPackage table. When a fed writer converts into longitude/latitude on the fly,
     // `placing.placed()` produces the extent during the write without a second pass.
-    let fed_gives_lonlat = fed.is_some() && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
+    let fed_gives_lonlat = (fed.is_some() || in_writer) && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
     let pre_lonlat = if want_lonlat && !fed_gives_lonlat { Some(lonlat_extent_placed(src, crs, placed)?) } else { None };
     let target = path.to_string_lossy();
     let notes = |unplaced| {
@@ -1550,11 +1605,17 @@ fn write_path_as(
         ByteWriter::Text(text) if !text.zip_document => Some(text),
         _ => None,
     });
+    let mut placing = placing.unwrap_or_else(Placing::held);
     let mut written = match (writer, streamed, fed) {
-        (PathWriter::Special(write), _, _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
+        (PathWriter::Special(write), _, _) => {
+            let written = write(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?;
+            if in_writer {
+                (unplaced, placed) = (placing.unplaced, placing.placed());
+            }
+            written
+        }
         (_, _, Some(write)) => {
             crate::progress::begin(ds.features.len());
-            let mut placing = placing.unwrap_or_else(Placing::held);
             let left_out = write_atomic_with(path, |file| write(ds, crs, layout, &mut placing, file))?;
             (unplaced, placed) = (placing.unplaced, placing.placed());
             PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
@@ -1565,7 +1626,9 @@ fn write_path_as(
             let declaration_changes =
                 if compare && path.try_exists().unwrap_or(true) { DeclarationChanges::Unavailable } else { DeclarationChanges::Unchanged };
             let base = vector_write::zipped_base(&ds.name);
-            let (left_out, notes) = shapefile_export::write_zipped(ds, path, crs, &base, leaving_out.then_some(target.as_ref()))?;
+            let (left_out, notes) =
+                shapefile_export::write_zipped(ds, path, crs, &base, leaving_out.then_some(target.as_ref()), &mut placing)?;
+            (unplaced, placed) = (placing.unplaced, placing.placed());
             PathWritten { left_out, table: None, notes, declaration_changes }
         }
         (_, Some(text), _) => {
