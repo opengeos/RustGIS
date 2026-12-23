@@ -36,7 +36,7 @@ pub(crate) fn mosaic_work(_: &Session, p: &Value) -> Result<Work, String> {
     let given = |key: &str| ps(p, key).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
     let path = given("path").ok_or("path is a STAC ItemCollection: a .json file listing GeoTIFF tiles on this computer")?;
     // The asset's key as given, matched exactly: ` red ` isn't the `red` asset (#4766).
-    let asset = ps(p, "asset").filter(|v| !v.is_empty()).map(str::to_string);
+    let asset = ps(p, "asset").filter(|v| !v.trim().is_empty()).map(str::to_string);
     let name = given("name").map(|n| super::within("name", "the layer's name", &n, 200)).transpose()?;
     #[cfg(target_arch = "wasm32")]
     {

@@ -590,6 +590,8 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, mut left: Vec<LeftOut>) -
     raster.scales.clone_from(&first.scales);
     raster.say_unscaled();
     raster.source = Some(path.display().to_string());
+    // These stay in `reads`: the count of items listed takes them out of one of the two.
+    let hidden = shown.iter().filter(|shown| !**shown).count();
     for (r, _) in reads.iter().zip(&shown).filter(|(_, shown)| !**shown) {
         left.push(LeftOut { name: r.name.clone(), why: "it is smaller than one of the mosaic's cells, so no cell shows it".into() });
     }
@@ -640,7 +642,7 @@ fn join(name: &str, path: &Path, reads: Vec<TileRead>, mut left: Vec<LeftOut>) -
         raster.overview = Some((size(x1 - x0, nw), size(y0 - y1, nh)));
     }
     if !left.is_empty() {
-        let listed = reads.len() + left.len();
+        let listed = reads.len() + left.len() - hidden;
         let mut which = left.iter().take(NAMED).map(|l| format!("{} ({})", l.name, l.why)).collect::<Vec<_>>().join("; ");
         if left.len() > NAMED {
             which.push_str(&format!("; and {} more", left.len() - NAMED));
@@ -1038,9 +1040,25 @@ mod tests {
             "{:?}",
             r.lost
         );
+        // Said of the two items listed, not three.
+        assert!(r.lost.iter().any(|n| n.text.contains("1 of its 2 items")), "{:?}", r.lost);
         // Tiles that each show leave nothing out.
         let r = read(&dir.list(&[("big", data("tiles/big.tif"))]), None).unwrap();
         assert!(r.lost.iter().next().is_none(), "{:?}", r.lost);
+    }
+
+    /// A `crs` given for a list is said to be ignored; none given, nothing said (#4763).
+    #[test]
+    fn a_crs_given_for_a_list_is_said_to_be_ignored() {
+        let dir = Dir::new("crs-ignored");
+        dir.tile("a.tif", (0.0, 4.0), 4, 1.0, Crs::LonLat);
+        let list = dir.list(&[("a", data("tiles/a.tif"))]);
+        let said = |crs: Option<&str>| {
+            let r = super::super::read_path_with_placing_in(&list, None, crs, false, false).unwrap();
+            r.lost.iter().any(|n| n.text.contains("crs was ignored"))
+        };
+        assert!(said(Some("EPSG:3857")));
+        assert!(!said(None) && !said(Some("  ")));
     }
 
     /// A tile with a world file beside it is read by its tags, with the world file compared; one

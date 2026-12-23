@@ -195,7 +195,8 @@ mod desktop {
 
         /// The claims, held while a run takes back what it made, so none is made meanwhile.
         pub(super) fn held() -> Option<MutexGuard<'static, Option<HashMap<PathBuf, usize>>>> {
-            CLAIMED.lock().ok()
+            // A poisoned lock still holds the claims: taking it keeps files, where giving up would remove them.
+            Some(CLAIMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
         }
 
         /// A run's use of a file already there.
@@ -206,6 +207,10 @@ mod desktop {
             pub(super) fn take(path: &Path) -> Option<Claim> {
                 let mut held = held()?;
                 if !path.is_file() {
+                    // A claim on a file since deleted is stale: what is made there next is its maker's.
+                    if let Some(map) = held.as_mut() {
+                        map.remove(path);
+                    }
                     return None;
                 }
                 *held.get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_default() += 1;
@@ -245,9 +250,8 @@ mod desktop {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         // Before anything is fetched: a name that will be refused costs no download.
-        if let Some(name) = list {
-            replaces_a_list(&folder.join(name))?;
-        }
+        // What the name held then is what the list is saved against, after the files are fetched.
+        let initial = list.map(|name| replaces_a_list(&folder.join(name))).transpose()?.flatten();
         let mut made = Made::default();
         made.folders = folder.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
@@ -296,7 +300,7 @@ mod desktop {
         }
         let downloaded = files.len() - reused;
         // Written while the run can still take its files away: a list that can't be saved fails it.
-        let listed = list.map(|name| write_list(folder, name, &files, entries)).transpose()?;
+        let listed = list.map(|name| write_list(folder, name, &files, entries, initial)).transpose()?;
         // Finished: what it made stays, and what it reused stays claimed.
         made.files.clear();
         made.folders.clear();
@@ -589,9 +593,26 @@ mod desktop {
         }
     }
 
+    /// What a regular file (not a link or a pipe) holds, when it is no more than `most` bytes.
+    fn read_bounded(path: &Path, most: u64) -> Option<Vec<u8>> {
+        use std::io::Read;
+        if !std::fs::symlink_metadata(path).ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path).ok()?.take(most + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= most).then_some(bytes)
+    }
+
     /// Saves the list of `entries` as `name` in `folder`, and says whether it replaced one. A file of that
     /// name that is not a list (a STAC item, a notes file) is never replaced, nor is one named as a tile.
-    fn write_list(folder: &Path, name: &str, files: &[String], entries: Vec<Value>) -> Result<(String, bool), String> {
+    fn write_list(
+        folder: &Path,
+        name: &str,
+        files: &[String],
+        entries: Vec<Value>,
+        initial: Option<Vec<u8>>,
+    ) -> Result<(String, bool), String> {
         let path = folder.join(name);
         // In any case: on a file system that ignores it, the list would replace that file (#4766).
         if files.iter().any(|f| Path::new(f).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))) {
@@ -599,7 +620,12 @@ mod desktop {
         }
         // Looked at again: the folder may have changed while the files were fetched.
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let earlier = replaces_a_list(&path)?;
+        // The refusals again (a link, a file that isn't a list), then the save is against the first look.
+        let earlier = match (initial, replaces_a_list(&path)?) {
+            (None, None) => None,
+            (Some(first), Some(now)) if first == now => Some(first),
+            _ => return Err(format!("{} changed while the files were fetched: download again", path.display())),
+        };
         // A virtual point cloud names each tile's file as its `data` asset, as PDAL writes it and
         // the readers of one look for it.
         let entries = if rustgis_data::vpc::is_vpc_name(name) { entries.into_iter().map(as_data_asset).collect() } else { entries };
@@ -633,7 +659,7 @@ mod desktop {
             }
             // An earlier list is replaced only while it is the one read (#4795).
             Some(bytes) => {
-                if std::fs::read(&path).ok().as_ref() != Some(bytes) {
+                if read_bounded(&path, list_limit(name)).as_ref() != Some(bytes) {
                     return Err(format!("{} changed while the files were fetched: download again", path.display()));
                 }
                 rustgis_data::io::write_atomic(&path, &text).map_err(failed)?;
@@ -1072,7 +1098,8 @@ mod desktop {
         #[test]
         fn a_list_is_not_saved_through_a_link_over_a_file_or_past_its_reader() {
             let dir = Folder::new("refused");
-            let why = write_list(&dir.0, "A.TIF", &[dir.0.join("a.tif").display().to_string()], vec![entry("a", "a.tif")]).unwrap_err();
+            let why =
+                write_list(&dir.0, "A.TIF", &[dir.0.join("a.tif").display().to_string()], vec![entry("a", "a.tif")], None).unwrap_err();
             assert!(why.contains("the name of a downloaded file"), "{why}");
             // Past 64 MiB of items.
             let huge: Vec<Value> = (0..40)
@@ -1082,7 +1109,7 @@ mod desktop {
                     e
                 })
                 .collect();
-            let why = write_list(&dir.0, "big.json", &[], huge).unwrap_err();
+            let why = write_list(&dir.0, "big.json", &[], huge, None).unwrap_err();
             assert!(why.contains("more than the 64 MB it is read back at") && !dir.0.join("big.json").exists(), "{why}");
             // A link at the list's name.
             #[cfg(unix)]
@@ -1090,7 +1117,7 @@ mod desktop {
                 let elsewhere = Folder::new("refused-target");
                 std::fs::write(elsewhere.0.join("t.json"), "{}").unwrap();
                 std::os::unix::fs::symlink(elsewhere.0.join("t.json"), dir.0.join("linked.json")).unwrap();
-                let why = write_list(&dir.0, "linked.json", &[], vec![entry("a", "a.tif")]).unwrap_err();
+                let why = write_list(&dir.0, "linked.json", &[], vec![entry("a", "a.tif")], None).unwrap_err();
                 assert!(why.contains("is a link"), "{why}");
             }
         }
@@ -1100,12 +1127,20 @@ mod desktop {
         #[test]
         fn a_list_is_saved_only_where_it_was_looked_for() {
             let dir = Folder::new("race");
-            let (path, replaced) = write_list(&dir.0, "m.json", &[], vec![entry("a", "a.tif")]).unwrap();
+            let (path, replaced) = write_list(&dir.0, "m.json", &[], vec![entry("a", "a.tif")], None).unwrap();
             assert!(!replaced && std::path::Path::new(&path).is_file());
-            let (_, replaced) = write_list(&dir.0, "m.json", &[], vec![entry("b", "b.tif")]).unwrap();
+            let (_, replaced) =
+                write_list(&dir.0, "m.json", &[], vec![entry("b", "b.tif")], replaces_a_list(&dir.0.join("m.json")).unwrap()).unwrap();
             assert!(replaced);
             // Compact: one line.
             assert!(!std::fs::read_to_string(dir.0.join("m.json")).unwrap().contains('\n'));
+            // A list made at the name while the files were fetched isn't replaced, though it is a list.
+            let first = replaces_a_list(&dir.0.join("late.json")).unwrap();
+            assert!(first.is_none());
+            write_list(&dir.0, "late.json", &[], vec![entry("c", "c.tif")], None).unwrap();
+            let why = write_list(&dir.0, "late.json", &[], vec![entry("d", "d.tif")], first).unwrap_err();
+            assert!(why.contains("changed while the files were fetched"), "{why}");
+            assert!(std::fs::read_to_string(dir.0.join("late.json")).unwrap().contains("\"c\""));
             // A new list is installed without replacing: a file made at its name after the look is
             // refused, not overwritten.
             std::fs::write(dir.0.join("n.json"), "mine").unwrap();
@@ -1127,6 +1162,14 @@ mod desktop {
             assert!(!mine.exists() && theirs.exists(), "the claimed file stays");
             // A claim given up (its run taken back too) lets the next take-back remove it.
             drop(claim);
+            drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
+            assert!(!theirs.exists());
+            // A claim kept on a file since deleted is forgotten: a file made there next is its maker's.
+            std::fs::write(&theirs, "b").unwrap();
+            claims::Claim::take(&theirs).unwrap().keep();
+            std::fs::remove_file(&theirs).unwrap();
+            assert!(claims::Claim::take(&theirs).is_none());
+            std::fs::write(&theirs, "c").unwrap();
             drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
             assert!(!theirs.exists());
             // One kept (its run finished) stays claimed.
