@@ -33,8 +33,8 @@ pub(in crate::cmd::layout) fn overflows((w, h): (f64, f64), (room_w, room_h): (f
 /// What a legend drawn in `columns` columns loses in its box when its rows are `too_wide` or
 /// `too_tall` for it, each said once. A manual legend says it as it always has; a fit that still
 /// leaves them out says what it tried: the smallest text, the most columns its box takes across,
-/// or both. One column set by hand and only too narrow leaves nothing out: a long label is drawn
-/// past the box, and that is said.
+/// or both. One column that is only too narrow leaves nothing out: a long label is drawn past the
+/// box, and that is said.
 pub(in crate::cmd::layout) fn legend_fit_warnings(fit: LegendFit, columns: usize, (too_wide, too_tall): (bool, bool)) -> Vec<String> {
     let smallest = LAYOUT_TEXT_SIZE.start();
     let across = if columns == 1 { "one column".to_string() } else { format!("{columns} columns") };
@@ -55,10 +55,10 @@ pub(in crate::cmd::layout) fn legend_fit_warnings(fit: LegendFit, columns: usize
         if too_tall {
             said.push(format!("the legend lists more than fits its box{even}: its last rows are left out"));
         }
-    } else if !too_tall && too_wide && matches!(fit.kept(), LegendFit::Manual | LegendFit::Invalid) {
-        said.push("the legend lists more than fits its box's width: the ends of long labels run past it".into());
-    } else if too_wide || too_tall {
+    } else if too_tall {
         said.push(format!("the legend lists more than fits its box{even}: its last rows or the ends of long labels are left out"));
+    } else if too_wide {
+        said.push(format!("the legend lists more than fits its box's width{even}: the ends of long labels run past it"));
     }
     said
 }
@@ -121,13 +121,13 @@ pub(in crate::cmd::layout) fn say_raster_keys(s: &mut Session, li: usize, id: u3
 }
 
 /// Whether the legend `id` of the layout `li`, `added` or updated with `p`, says what it loses in its
-/// box (#2581): the one rule `layout.addElement` and `layout.update` both take. Told when it is given what sets what it needs of its box (its
-/// columns, its missing-value row, its fit, its layer names, its title, which wraps to the box and
-/// takes the rows' room (#3129), or its text size, `null` included, which gives the default back)
-/// or labels (text chosen for the box), and when it is added or its box or what it lists changes. A
-/// move changes neither. For a legend of one column, set by hand at the usual text size, those last
-/// don't tell it when its frame shows a layer read in place, which telling reads whole: its export
-/// says it.
+/// box (#2581): the one rule `layout.addElement` and `layout.update` both take. Told when it is given
+/// what sets what it needs of its box (its columns, its missing-value row, its fit, its layer names,
+/// its title, which wraps to the box and takes the rows' room (#3129), or its text size, `null`
+/// included, which gives the default back) or labels (text chosen for the box), and when it is added
+/// or its box or what it lists changes. A move changes neither. For a legend of one column, set by
+/// hand at the usual text size, those last don't tell it when its frame shows a layer read in place,
+/// which telling reads whole: its export says it.
 pub(in crate::cmd::layout) fn tells_legend_fit(s: &Session, li: usize, id: u32, p: &Value, added: bool) -> bool {
     let Some(l) = s.project.layouts.get(li) else { return false };
     let Some(ElementKind::Legend { frame, columns, column_breaks, one_row, text_size, fit, .. }) = l.element(id).map(|e| &e.kind) else {
@@ -164,7 +164,7 @@ fn shows_layer_in_place(s: &Session, l: &rustgis_map::layout::Layout, frame: u32
         .maps
         .iter()
         .find(|m| m.name.eq_ignore_ascii_case(map))
-        .is_some_and(|m| m.layers.iter().any(|l| l.source.as_ref().and_then(|s| s.chunk_source()).is_some()))
+        .is_some_and(|m| m.layers.iter().any(|layer| layer.source.as_ref().and_then(|src| src.chunk_source()).is_some()))
 }
 
 /// Says what a legend's headings name that it doesn't show under them (#5196), the first ten.
@@ -362,9 +362,8 @@ pub(in crate::cmd::layout) fn say_unfitted_legends(s: &mut Session, unfitted: &[
 /// [`say_unfitted_legends`] of legends each in the layout it names (by its index and name), when
 /// one does: a report draws several layouts, whose legends' ids can be the same, and names each
 /// legend's layout (shortened as its name is), `"Legend" (3) in "Atlas"`. A legend is the same
-/// legend by its layout's index and its id: listed again (another page of a series, cut another
-/// way that a reason's words don't tell apart), it is named and counted once under that reason, as a
-/// loss if any page leaves its rows out, though the page listed first only draws a label past the box.
+/// legend by its layout's index and its id: listed again (another page of a series), it is named and
+/// counted once under each reason.
 pub(in crate::cmd) fn say_unfitted_legends_in(
     s: &mut Session,
     unfitted: &[(Option<(usize, String)>, rustgis_render::layout::UnfittedLegend)],
@@ -378,13 +377,11 @@ pub(in crate::cmd) fn say_unfitted_legends_in(
             named.push_str(&format!(" in \"{}\"", crate::project::short_name(layout)));
         }
         let legend = (layout.as_ref().map(|(li, _)| *li), l.id);
+        // Rows left out are what a legend too tall says; one too wide draws them all.
+        let left_out = legend_fit_warnings(l.fit, l.columns, (false, l.too_tall));
         for reason in legend_fit_warnings(l.fit, l.columns, (l.too_wide, l.too_tall)) {
-            // The same words can tell of rows left out and of a long label drawn past the box.
-            let cut = unfitted.iter().any(|(at, k)| {
-                (at.as_ref().map(|(li, _)| *li), k.id) == legend
-                    && legend_fit_warnings(k.fit, k.columns, (false, k.too_tall)).contains(&reason)
-            });
-            match said.iter_mut().find(|(r, c, _)| *r == reason && *c == cut) {
+            let cut = left_out.contains(&reason);
+            match said.iter_mut().find(|(r, ..)| *r == reason) {
                 Some((.., legends)) if legends.iter().any(|(at, _)| *at == legend) => {}
                 Some((.., legends)) => legends.push((legend, named.clone())),
                 None => said.push((reason, cut, vec![(legend, named.clone())])),
@@ -1574,9 +1571,9 @@ mod tests {
         s.notices.iter().map(|n| n.text.clone()).collect()
     }
 
-    /// A one-column legend listed twice, too wide on one page of a series and too tall on another,
-    /// is under one reason, whose words are the same for both: named and counted once there. Two
-    /// legends under one reason are still both, counted.
+    /// A one-column legend too wide on one page of a series and too tall on others is named once
+    /// under each reason: its labels run past the box, and its rows are left out, a loss. Two legends
+    /// under one reason are both counted.
     #[test]
     fn a_legend_is_named_once_under_each_reason() {
         let cut = |id: u32, name: &str, (too_wide, too_tall): (bool, bool)| UnfittedLegend {
@@ -1587,16 +1584,17 @@ mod tests {
             too_wide,
             too_tall,
         };
-        let reason = "the legend lists more than fits its box even with its text shrunk to 4 points: its last rows or the ends of long labels are left out";
-        assert_eq!(said(&[cut(7, "Roads", (true, false)), cut(7, "Roads", (false, true))]), [format!("Legend \"Roads\" (7): {reason}")]);
+        let shrunk = "even with its text shrunk to 4 points";
+        let past = format!("the legend lists more than fits its box's width {shrunk}: the ends of long labels run past it");
+        let left_out = format!("the legend lists more than fits its box {shrunk}: its last rows or the ends of long labels are left out");
         assert_eq!(
-            said(&[cut(7, "Roads", (true, false)), cut(8, "Rivers", (false, true)), cut(7, "Roads", (false, true))]),
-            [format!("2 legends (\"Roads\" (7), \"Rivers\" (8)): {reason}")]
-        );
-        // One that only runs wide lost no rows, so it isn't counted with one that did.
-        assert_eq!(
-            said(&[cut(7, "Roads", (true, false)), cut(8, "Rivers", (false, true))]),
-            [format!("Legend \"Roads\" (7): {reason}"), format!("Legend \"Rivers\" (8): {reason}")]
+            said(&[
+                cut(7, "Roads", (true, false)),
+                cut(8, "Rivers", (false, true)),
+                cut(7, "Roads", (false, true)),
+                cut(7, "Roads", (true, true))
+            ]),
+            [format!("Legend \"Roads\" (7): {past}"), format!("2 legends (\"Rivers\" (8), \"Roads\" (7)): {left_out}")]
         );
     }
 }
