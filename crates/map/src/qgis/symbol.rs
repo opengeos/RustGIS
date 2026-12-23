@@ -69,13 +69,18 @@ pub(super) fn hidden() -> Symbol {
     Symbol { fill: none, stroke: none, stroke_width: 0.0, size: 0.0, marker: Marker::Circle }
 }
 
+/// Whether a symbol or symbol-layer node has an active angle property from a field.
+fn node_turns_by_field(node: Node) -> bool {
+    active_properties(node).into_iter().any(|(name, p)| name == "angle" && field_angle(p).is_some())
+}
+
 /// Whether the marker symbol `sym` turns by a field (its data-defined angle, or a layer's).
 pub(super) fn turns_by_field(sym: Node) -> bool {
     sym.attribute("type") == Some("marker")
         && std::iter::once(sym)
             // The layers `read` keeps: a marker's bottom MAX_STROKES enabled ones.
             .chain(sym.children().filter(|c| c.has_tag_name("layer") && c.attribute("enabled") != Some("0")).take(MAX_STROKES))
-            .any(|n| active_properties(n).into_iter().any(|(name, p)| name == "angle" && field_angle(p).is_some()))
+            .any(node_turns_by_field)
 }
 
 /// [`read`] for a symbol that isn't a layer's (an annotation's, a layout item's): the shadows and
@@ -284,10 +289,11 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
     } else {
         left_out(layers.iter().map(|(l, _)| *l), reference, layer, report)
     };
+    let sym_turns = is_marker && node_turns_by_field(sym);
     let mut out = match sym.attribute("type") {
         Some("fill") => fill(&layers, reference, levels, layer, report),
         Some("line") => line(&layers, reference, levels, layer, report),
-        _ => marker(&layers, reference, turned && rotation.is_none(), levels, layer, report),
+        _ => marker(&layers, reference, turned, sym_turns, levels, layer, report),
     };
     out.rotation = rotation;
     out.effects = effects;
@@ -332,6 +338,23 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
             NoteKind::Approximated,
             LossCode::ApproximatedQgisImport,
             "the offsets of a marker's layers sized by expression, scaled with its size",
+        );
+    }
+    if drawn_as_marks
+        && by.size.is_some()
+        && layers.iter().any(|(l, p)| {
+            l.attribute("class") == Some("SimpleMarker")
+                && prop(p, "name") == Some("line")
+                && prop(p, "outline_style") != Some("no")
+                && prop(p, "cap_style") != Some("flat")
+                && size(p, "outline_width", reference, layer, &mut Report::default()).unwrap_or(0.0) > 0.0
+        })
+    {
+        report.lost(
+            layer,
+            NoteKind::Approximated,
+            LossCode::ApproximatedQgisImport,
+            "the square or round ends of a line marker sized by expression, scaled with its length",
         );
     }
     // Marks keep their own colours and outlines.
@@ -1519,8 +1542,17 @@ fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, l
     (super::in_points(x, unit, reference, layer, report), super::in_points(y, unit, reference, layer, report))
 }
 
-/// `still`: the layer's markers turn by a field, but this symbol's don't.
-fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels: bool, layer: &str, report: &mut Report) -> Converted {
+/// `turned`: the layer's markers turn by a field; `sym_turns`: this symbol node itself does
+/// (otherwise each layer turns only if it has its own field angle).
+fn marker(
+    layers: &[(Node, Props)],
+    reference: Option<f64>,
+    turned: bool,
+    sym_turns: bool,
+    levels: bool,
+    layer: &str,
+    report: &mut Report,
+) -> Converted {
     let mut symbol = hidden();
     // Each layer as a mark, bottom first: drawn as marks when one alone (the symbol) can't say it.
     let mut marks: Vec<LineStroke> = Vec::new();
@@ -1572,6 +1604,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
         // Its symbol level, for a layer drawn in levels (QGIS's pass: 0 where it has none, or none
         // QGIS reads as a number; past the last level, the last).
         let pass = levels.then(|| pass_of(*l, true, layer, report).unwrap_or(0));
+        let turns = !turned || sym_turns || node_turns_by_field(*l);
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),
@@ -1583,7 +1616,7 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
                 offset_along: x,
                 angle,
                 outline: drawn_outline,
-                rotate: !still,
+                rotate: turns,
                 at: Placements::FIRST,
                 ..LineMarkers::default()
             }),
@@ -1602,12 +1635,11 @@ fn marker(layers: &[(Node, Props)], reference: Option<f64>, still: bool, levels:
     // One layer, centred and upright, is the symbol itself (drawn the quickest); more, or one shifted
     // or turned, are marks, as is a hash mark (no marker's shape), one that keeps still where the
     // layer's markers turn, and one at a symbol level above 0 (a lone marker draws at level 0).
-    let alone = !still
-        && marks.len() <= 1
+    let alone = marks.len() <= 1
         && marks.iter().all(|m| {
             m.offset == 0.0
                 && m.level.unwrap_or(0) == 0
-                && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0 && k.mark != LineMark::Hash)
+                && m.markers.is_some_and(|k| k.offset_along == 0.0 && k.angle == 0.0 && k.mark != LineMark::Hash && k.rotate)
         });
     let strokes = if alone { Vec::new() } else { marks.into_iter().map(LineStroke::clamped).collect() };
     Converted {
@@ -2162,7 +2194,7 @@ fn part_of(text: &str) -> Option<(f64, &str)> {
     if !enclosed(inner) {
         return None;
     }
-    Some((n.trim().parse().ok()?, inner))
+    Some((n.trim().parse::<f64>().ok().filter(|n| n.is_finite())?, inner))
 }
 
 /// The symbol's whole size in a layer's size expression `text`, `part` of it as QGIS writes it
@@ -2177,9 +2209,13 @@ fn whole_size(text: &str, part: f64) -> Option<&str> {
 fn scales_with_size(shifts: Node, sizes: Node, p: &[(String, String)], largest: f32, reference: Option<f64>, layer: &str) -> bool {
     let unread = &mut Report::default();
     let unit = |k: &str| prop(p, k).or(prop(p, SYMBOL_UNIT));
-    if transformer(shifts).is_some() || unit("offset_unit") != unit("size_unit") {
+    if !largest.is_finite() || largest <= 0.0 || transformer(shifts).is_some() || unit("offset_unit") != unit("size_unit") {
         return false;
     }
+    // The share of the symbol's size this layer's is.
+    let own = size(p, "size", reference, layer, unread).unwrap_or(2.0 * 96.0 / 25.4);
+    let part = f64::from(own / largest);
+    let is_largest = (part - 1.0).abs() < 1e-4;
     // (In the settings' unit, as the parts are.)
     let largest = f64::from(largest) / super::in_points(1.0, unit("size_unit"), reference, layer, unread);
     let Some((x, y)) = expression(shifts).and_then(|e| e.split_once("|| ',' ||")) else { return false };
@@ -2201,8 +2237,10 @@ fn scales_with_size(shifts: Node, sizes: Node, p: &[(String, String)], largest: 
     };
     match (Assistant::of(sizes), expression(sizes)) {
         // (Its numbers written to six digits in an expression.)
-        (Some(a), _) => Assistant::written(&size).is_some_and(|(field, b)| option(sizes, "field") == Some(field.as_str()) && a.alike(&b)),
-        (None, Some(e)) => transformer(sizes).is_none() && (e == size || part_of(e).is_some_and(|(_, inner)| inner == size)),
+        (Some(a), _) => {
+            is_largest && Assistant::written(&size).is_some_and(|(field, b)| option(sizes, "field") == Some(field.as_str()) && a.alike(&b))
+        }
+        (None, Some(e)) => transformer(sizes).is_none() && ((is_largest && e == size) || whole_size(e, part) == Some(size.as_str())),
         (None, None) => false,
     }
 }

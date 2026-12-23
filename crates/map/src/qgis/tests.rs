@@ -3619,8 +3619,15 @@ fn a_marker_sized_as_a_whole_reads_as_sizes_by_the_field() {
     assert!(report.notes.iter().any(|n| n.text.starts_with("the offsets of a marker's layers")), "{:?}", report.notes);
     // One moved by something else is left out, said.
     let mut report = Report::default();
-    read_style(&style(&[circle, square.replace("tostring(0.25*", "tostring(0.75*")]), "points", &mut report).unwrap();
+    read_style(&style(&[circle.clone(), square.replace("tostring(0.25*", "tostring(0.75*")]), "points", &mut report).unwrap();
     assert!(report.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", report.notes);
+    // A size expression whose coefficient doesn't match the layer's static share: offset isn't suppressed.
+    let mut report = Report::default();
+    let bad_share =
+        layer_of("square", "2", "1,0", &dd(&[("offset", "tostring(0.25*(&quot;v&quot;))|| ',' || '0'"), ("size", "0.75*(&quot;v&quot;)")]));
+    read_style(&style(&[circle, bad_share]), "points", &mut report).unwrap();
+    assert!(report.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", report.notes);
+    assert!(report.notes.iter().any(|n| n.text.starts_with("the offsets of a marker's layers")), "{:?}", report.notes);
 }
 
 /// QGIS's line marker is a hash mark, on points and along lines: in its outline's colour and width,
@@ -3665,6 +3672,23 @@ fn line_markers_read_as_hash_marks() {
         let (none, _) = read(r#"<Option name="outline_style" value="no"/>"#, along);
         assert_eq!(none.2.a(), 0);
     }
+    // Square ends on a point line marker sized by expression scale with the length: said. Flat ends don't.
+    let sized_line = |cap: &str| {
+        format!(
+            r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1"><layer class="SimpleMarker" enabled="1"><Option type="Map"><Option name="name" value="line"/><Option name="outline_color" value="255,0,0,255"/><Option name="outline_width" value="2"/><Option name="outline_width_unit" value="Pixel"/><Option name="size" value="10"/><Option name="size_unit" value="Pixel"/>{cap}</Option>{}</layer></symbol></symbols></renderer-v2></qgis>"#,
+            dd(&[("size", "&quot;v&quot;")])
+        )
+    };
+    let mut report = Report::default();
+    read_style(&sized_line(""), "l", &mut report).unwrap();
+    assert!(
+        report.notes.iter().any(|n| n.loss == Some(LossCode::ApproximatedQgisImport) && n.text.contains("square or round ends")),
+        "{:?}",
+        report.notes
+    );
+    let mut report = Report::default();
+    read_style(&sized_line(r#"<Option name="cap_style" value="flat"/>"#), "l", &mut report).unwrap();
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
 }
 
 /// A layer of points with the fields QGIS's generated rule-based style filters by.

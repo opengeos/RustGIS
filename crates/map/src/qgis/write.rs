@@ -20,8 +20,8 @@ use crate::effects::Blend;
 use crate::fills::{FillLayer, FillPattern, GradientPoint, GradientShape, Spread, Stops};
 use crate::symbol_by::{SizeBy, SizeScaling};
 use crate::symbology::{
-    ArrowHalf, ArrowHeads, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_LINE_MARKER_SIZE, MAX_STROKE_OFFSET,
-    MIN_MARKER_SIZE, Marker, OTHER_VALUES, Placements, range_label,
+    ArrowHalf, ArrowHeads, LineArrow, LineCap, LineJoin, LineMark, LineMarkers, LineStroke, MAX_LINE_MARKER_SIZE, MAX_MARKER_INTERVAL,
+    MAX_STROKE_OFFSET, MIN_MARKER_SIZE, Marker, OTHER_VALUES, Placements, range_label,
 };
 use crate::{Layer, Renderer, Rgba, Symbol};
 
@@ -663,6 +663,10 @@ fn scaled_layers(size: Setting, s: &Symbol, marks: &[LineStroke], layers: &mut [
     }
     // How much larger the largest mark is than the symbol's size, which the marks are set for.
     let k = largest / s.size;
+    if !k.is_finite() {
+        said.dropped("its sizes from a field or an expression on marks of no size, or of a symbol of no size, which RustGIS doesn't scale");
+        return;
+    }
     let (whole, text) = match size {
         Setting::Expression(e) => {
             say_expression(&e, said);
@@ -670,17 +674,29 @@ fn scaled_layers(size: Setting, s: &Symbol, marks: &[LineStroke], layers: &mut [
             (Setting::Expression(text.clone()), text)
         }
         Setting::Range(by, _) => {
+            let (min_size, max_size) = (by.min_size * k, by.max_size * k);
+            let most = by.min_size.max(by.max_size) / s.size;
+            if !min_size.is_finite() || !max_size.is_finite() || !most.is_finite() {
+                said.dropped(
+                    "its sizes from a field or an expression on marks of no size, or of a symbol of no size, which RustGIS doesn't scale",
+                );
+                return;
+            }
             say_field(&by.field, said);
             // The smallest marker's sizes (a hash mark has no smallest size).
             let least = marks.iter().filter(|(_, m)| !matches!(m.mark, LineMark::Hash)).map(|(_, m)| mark_size(m)).reduce(f32::min);
             say_range(&by, true, least.map(|l| l / s.size), said);
-            let most = by.min_size.max(by.max_size) / s.size;
             if marks.iter().any(|(st, m)| mark_size(m) * most > MAX_LINE_MARKER_SIZE || st.offset.abs() * most > MAX_STROKE_OFFSET) {
                 said.approximated(
                     "stacked marks a field's range of values makes larger, or puts farther off, than 100 points, where RustGIS holds them and QGIS doesn't",
                 );
             }
-            let by = SizeBy { min_size: by.min_size * k, max_size: by.max_size * k, ..by };
+            if marks.iter().any(|(_, m)| m.offset_along.abs() * most > MAX_MARKER_INTERVAL) {
+                said.approximated(
+                    "stacked marks' offsets along the line that a field's range of values puts farther off than 10000 points, where RustGIS holds them and QGIS doesn't",
+                );
+            }
+            let by = SizeBy { min_size, max_size, ..by };
             let text = outer::assistant_expression(&by, largest);
             (Setting::Range(by, largest), text)
         }

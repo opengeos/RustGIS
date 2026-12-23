@@ -2272,6 +2272,27 @@ fn sizes_of_stacked_marks_read_back_as_written() {
         *max_size = 101.0;
     }
     assert!(codes(&write_style(&l).unwrap()).iter().any(|(_, t)| t.contains("than 100 points")));
+    // Along-line offsets scaled past RustGIS's 10000-point limit: said.
+    let mut far = layer(GeometryType::Point);
+    far.renderer = Renderer::Proportional { field: "v".into(), base: s(10.0), min_size: 5.0, max_size: 20.0, min: 0.0, max: 9.0 };
+    far.line_strokes = vec![mark(LineMark::Marker(Marker::Circle), 10.0, 6000.0, 0.0)];
+    assert!(
+        codes(&write_style(&far).unwrap()).iter().any(|(c, t)| *c == Some(LossCode::ApproximatedQgisExport) && t.contains("10000 points"))
+    );
+    // Mixed fixed and rotating marks with a field rotation and size expression keep each mark's flag.
+    let mut mixed = layer(GeometryType::Point);
+    mixed.renderer = Renderer::Single(s(12.0));
+    mixed.line_strokes = stack(12.0);
+    mixed.line_strokes.truncate(2);
+    mixed.line_strokes[0].markers.as_mut().unwrap().rotate = false;
+    mixed.line_strokes[1].markers.as_mut().unwrap().rotate = true;
+    mixed.symbol_by.size = Some("\"v\"".into());
+    mixed.marker_rotation = Some(crate::symbology::MarkerRotation { field: "heading".into(), counterclockwise: false });
+    let (back, report) = round_trip(&mixed);
+    assert!(report.notes.is_empty(), "{:?}", report.notes);
+    assert_eq!(back.marker_rotation, mixed.marker_rotation);
+    let flags: Vec<bool> = back.line_strokes.iter().map(|st| st.markers.unwrap().rotate).collect();
+    assert_eq!(flags, [false, true]);
     // A symbol of no size gives the marks nothing to scale against: said.
     l.renderer = Renderer::Single(s(0.0));
     l.symbol_by.size = Some("\"v\"".into());
