@@ -817,14 +817,14 @@ fn refresh(s: &mut Session, p: &Value) -> CmdResult {
 
 fn set_group(s: &mut Session, p: &Value) -> CmdResult {
     let (group, _) = target(s, p)?.ok_or("group is required")?;
+    // Read first: a name refused changes nothing.
+    let name = crate::cmd::group::name_of(p)?;
     if p.get("remove").and_then(Value::as_bool) == Some(true) {
         let ids: Vec<u32> = group.children.iter().map(|c| c.layer).collect();
         crate::cmd::layer::drop_layers(s, &ids);
         s.map_mut().service_groups.retain(|g| g.id != group.id);
         return Ok(Value::Null);
     }
-    // Read first: a name refused changes nothing.
-    let name = crate::cmd::group::name_of(p)?;
     if let Some(visible) = p.get("visible").and_then(Value::as_bool) {
         for layer in &mut s.map_mut().layers {
             if group.children.iter().any(|c| c.layer == layer.id) {

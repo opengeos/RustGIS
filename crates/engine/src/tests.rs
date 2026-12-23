@@ -33668,6 +33668,10 @@ fn a_service_groups_long_name_is_refused() {
         let g = &s.map().service_groups[0];
         assert_eq!((g.name.as_str(), g.expanded), ("Survey", true));
         assert_eq!(s.map().layers[0].visible, was);
+        // Nor does it remove the group.
+        let removing = s.run("service.group", &json!({"group": group, "name": name, "remove": true})).unwrap_err();
+        assert_eq!(removing.to_string(), e.to_string());
+        assert_eq!((s.map().service_groups.len(), s.map().layers[0].id), (1, layer));
         e.to_string()
     };
     let e = refused(&mut s, json!("x".repeat(201)));
