@@ -2727,16 +2727,44 @@ pub fn stored_sample_bits(path: &Path) -> Option<u16> {
 /// capture the sidecar revision is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
+    // A world file is compared with the file's whole grid as it is read: read whole.
+    if world::beside(path).is_some() {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        if matches!(ext.as_str(), "tif" | "tiff") && !std::fs::metadata(path)?.is_file() {
+            return Err(DataError::Format(format!("{} is not a regular file", path.display())));
+        }
+        return Ok(None);
+    }
+    read_path_part_by_tags(path, part, max, same_as)
+}
+
+/// [`read_path_part`] of a mosaic's tile (#4763): one with a world file beside it is read by part
+/// too, placed by its own tags, with the world file compared as a whole read compares it
+/// ([`apply_world_file`]): a notice when it places the tile differently. A tile placed only by its
+/// world file is refused, as a mosaic places its tiles by their tags.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_tile_part(path: &Path, part: Part, max: usize) -> Result<Option<PartRead>> {
+    let Some(mut read) = read_path_part_by_tags(path, part, max, None)? else { return Ok(None) };
+    if world::beside(path).is_some() {
+        if !read.raster.georeferenced {
+            return Err(DataError::Format(
+                "it is placed only by the world file beside it, which a mosaic doesn't read: give it coordinates of its own".into(),
+            ));
+        }
+        read.raster = apply_world_file(path, read.raster)?;
+    }
+    Ok(Some(read))
+}
+
+/// [`read_path_part`] without its look for a world file.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_path_part_by_tags(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
     if !matches!(ext.as_str(), "tif" | "tiff") {
         return Ok(None);
     }
     if !std::fs::metadata(path)?.is_file() {
         return Err(DataError::Format(format!("{} is not a regular file", path.display())));
-    }
-    // A world file is compared with the file's whole grid as it is read: read whole.
-    if world::beside(path).is_some() {
-        return Ok(None);
     }
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("raster").to_string();
     let snapshot = if let Some(original) = same_as {
@@ -2914,8 +2942,15 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
     // A STAC ItemCollection of GeoTIFF tiles on this computer, read as one raster (#4543): the
     // asset taken from each item is the layer's `subdataset`.
     if is_mosaic_list(path) {
+        // The asset's key as given: ` red ` isn't the `red` asset (#4766).
         #[cfg(not(target_arch = "wasm32"))]
-        return mosaic::read(path, subdataset.map(str::trim).filter(|s| !s.is_empty()));
+        {
+            let mut r = mosaic::read(path, subdataset.filter(|s| !s.is_empty()))?;
+            if crs.is_some_and(|c| !c.trim().is_empty()) {
+                r.lost.push(crate::loss::Note::plain("crs was ignored: a mosaic's tiles give their coordinate system"));
+            }
+            return Ok(r);
+        }
         #[cfg(target_arch = "wasm32")]
         return Err(DataError::Unsupported(MOSAIC_DESKTOP_ONLY.into()));
     }

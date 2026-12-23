@@ -169,12 +169,66 @@ mod desktop {
 
     impl Drop for Made {
         fn drop(&mut self) {
-            for file in &self.files {
+            // A file another run reused, which its list may name, is left (#4795).
+            let claimed = claims::held();
+            let map = claimed.as_ref().and_then(|held| held.as_ref());
+            for file in self.files.iter().filter(|f| !map.is_some_and(|c| c.contains_key(*f))) {
                 let _ = std::fs::remove_file(file);
             }
+            drop(claimed);
             // Only an empty folder is removed.
             for folder in &self.folders {
                 let _ = std::fs::remove_dir(folder);
+            }
+        }
+    }
+
+    /// The files runs have reused that another run made (#4795): a run taken back (cancelled or
+    /// failed) doesn't remove one, as the run that reused it may have listed it. A run that
+    /// finishes keeps its claims for as long as the app runs; one taken back gives them up.
+    mod claims {
+        use std::collections::HashMap;
+        use std::path::{Path, PathBuf};
+        use std::sync::{Mutex, MutexGuard};
+
+        static CLAIMED: Mutex<Option<HashMap<PathBuf, usize>>> = Mutex::new(None);
+
+        /// The claims, held while a run takes back what it made, so none is made meanwhile.
+        pub(super) fn held() -> Option<MutexGuard<'static, Option<HashMap<PathBuf, usize>>>> {
+            CLAIMED.lock().ok()
+        }
+
+        /// A run's use of a file already there.
+        pub(super) struct Claim(Option<PathBuf>);
+
+        impl Claim {
+            /// Claims `path` when it is a file there now; `None` when it isn't.
+            pub(super) fn take(path: &Path) -> Option<Claim> {
+                let mut held = held()?;
+                if !path.is_file() {
+                    return None;
+                }
+                *held.get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_default() += 1;
+                Some(Claim(Some(path.to_path_buf())))
+            }
+
+            /// Kept: the run finished and its list may name the file.
+            pub(super) fn keep(mut self) {
+                self.0 = None;
+            }
+        }
+
+        impl Drop for Claim {
+            fn drop(&mut self) {
+                let (Some(path), Some(mut held)) = (self.0.take(), held()) else { return };
+                if let Some(map) = held.as_mut()
+                    && let Some(n) = map.get_mut(&path)
+                {
+                    *n = n.saturating_sub(1);
+                    if *n == 0 {
+                        map.remove(&path);
+                    }
+                }
             }
         }
     }
@@ -200,6 +254,7 @@ mod desktop {
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
         let (mut codes, mut bare) = (Vec::new(), Vec::new());
         let (mut reused, mut shortened, mut collection_omitted) = (0usize, 0usize, 0usize);
+        let mut kept: Vec<claims::Claim> = Vec::new();
         for (n, given) in items.iter().enumerate() {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
             match one(given, asset, folder, anonymous, login) {
@@ -207,8 +262,9 @@ mod desktop {
                     let saved = path.display().to_string();
                     // Two ticked items may name one address: one file, counted once.
                     if !files.contains(&saved) {
-                        if had {
+                        if let Some(claim) = had {
                             reused += 1;
+                            kept.push(claim);
                         } else {
                             made.files.push(path);
                         }
@@ -241,9 +297,10 @@ mod desktop {
         let downloaded = files.len() - reused;
         // Written while the run can still take its files away: a list that can't be saved fails it.
         let listed = list.map(|name| write_list(folder, name, &files, entries)).transpose()?;
-        // Finished: what it made stays.
+        // Finished: what it made stays, and what it reused stays claimed.
         made.files.clear();
         made.folders.clear();
+        kept.into_iter().for_each(claims::Claim::keep);
         let mut notes = Notes::new();
         if reused > 0 {
             notes.push(Note::plain(format!(
@@ -334,7 +391,7 @@ mod desktop {
         folder: &Path,
         anonymous: bool,
         login: Option<&Carried>,
-    ) -> Result<(PathBuf, bool, bool, ListEntry), (Option<String>, String)> {
+    ) -> Result<(PathBuf, Option<claims::Claim>, bool, ListEntry), (Option<String>, String)> {
         // An item given whole is read as `stac.addAsset` reads one: its assets may only be public.
         let mut wrapped = if given.get("url").is_some() && given.get("assets").is_none() { given.clone() } else { json!({"item": given}) };
         // An item's address at the connection's own origin is read with its login, normalized as `stac::item` trims it.
@@ -357,8 +414,8 @@ mod desktop {
         let (name, cut) = file_name(&item.id, &href, &media);
         let path = folder.join(&name);
         let entry = list_entry(&item, &key, &media, &name);
-        if path.is_file() {
-            return Ok((path, true, cut, entry));
+        if let Some(claim) = claims::Claim::take(&path) {
+            return Ok((path, Some(claim), cut, entry));
         }
         // Refuse a dangling symlink or directory rather than writing through or removing it on cancel.
         if path.symlink_metadata().is_ok() {
@@ -386,7 +443,7 @@ mod desktop {
             }
         })
         .map_err(|e| fail(e.0))?;
-        Ok((path, false, cut, entry))
+        Ok((path, None, cut, entry))
     }
 
     /// Canonical origin (`scheme://host[:port]`) of `addr`'s path-only prefix (after unwrapping
@@ -492,28 +549,43 @@ mod desktop {
         ListEntry { value: entry, collection_omitted: !item.collection.is_empty() && collection.is_none() }
     }
 
-    /// Whether `v` is a list of this kind: a FeatureCollection whose every feature carries `assets`, as each
-    /// entry written here does. A user's own vector file of that name has features without them.
+    /// Whether `v` is a list of this kind: a FeatureCollection whose every feature is a STAC item
+    /// (a `Feature` with a `stac_version`) with an asset at an address, as each entry written here
+    /// is. A user's own vector file of that name, even one whose features carry an `assets` object,
+    /// isn't (#4766).
     fn is_a_list(v: &Value) -> bool {
+        let item = |i: &Value| {
+            i.get("type").and_then(Value::as_str) == Some("Feature")
+                && i.get("stac_version").is_some_and(Value::is_string)
+                && i.get("assets").and_then(Value::as_object).is_some_and(|assets| {
+                    assets.values().any(|a| a.get("href").and_then(Value::as_str).is_some_and(|h| !h.trim().is_empty()))
+                })
+        };
         v.get("type").and_then(Value::as_str) == Some("FeatureCollection")
-            && v.get("features")
-                .and_then(Value::as_array)
-                .is_some_and(|f| !f.is_empty() && f.iter().all(|i| i.get("assets").is_some_and(Value::is_object)))
+            && v.get("features").and_then(Value::as_array).is_some_and(|f| !f.is_empty() && f.iter().all(item))
     }
 
-    /// Whether a list saved at `path` replaces an earlier one, refusing anything else already there.
-    fn replaces_a_list(path: &Path) -> Result<bool, String> {
-        match std::fs::metadata(path) {
+    /// The most bytes a list named `name` takes: what its reader reads back (#4766).
+    fn list_limit(name: &str) -> u64 {
+        if rustgis_data::vpc::is_vpc_name(name) { rustgis_data::vpc::MAX_VPC_BYTES } else { rustgis_data::raster::mosaic::MAX_LIST_BYTES }
+    }
+
+    /// The earlier list a list saved at `path` replaces, as it was read, refusing anything else
+    /// already there: a file that isn't a list, a folder, or a link, through which the list would be
+    /// saved in another folder where its tiles' names don't lead to them (#4766).
+    fn replaces_a_list(path: &Path) -> Result<Option<Vec<u8>>, String> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a link: give list another name", path.display())),
             Ok(m) if m.is_file() => {
-                let earlier = (m.len() <= 64 << 20).then(|| std::fs::read(path).ok()).flatten();
-                let ours = earlier.and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok()).is_some_and(|v| is_a_list(&v));
-                if !ours {
-                    return Err(format!("{} already exists and isn't a list: give list another name", path.display()));
+                let most = path.file_name().map_or(rustgis_data::raster::mosaic::MAX_LIST_BYTES, |n| list_limit(&n.to_string_lossy()));
+                let earlier = (m.len() <= most).then(|| std::fs::read(path).ok()).flatten();
+                match earlier {
+                    Some(bytes) if serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| is_a_list(&v)) => Ok(Some(bytes)),
+                    _ => Err(format!("{} already exists and isn't a list: give list another name", path.display())),
                 }
-                Ok(true)
             }
             Ok(_) => Err(format!("{} already exists and isn't a file: give list another name", path.display())),
-            Err(_) => Ok(false),
+            Err(_) => Ok(None),
         }
     }
 
@@ -521,18 +593,53 @@ mod desktop {
     /// name that is not a list (a STAC item, a notes file) is never replaced, nor is one named as a tile.
     fn write_list(folder: &Path, name: &str, files: &[String], entries: Vec<Value>) -> Result<(String, bool), String> {
         let path = folder.join(name);
-        if files.iter().any(|f| Path::new(f).file_name().is_some_and(|n| n == name)) {
+        // In any case: on a file system that ignores it, the list would replace that file (#4766).
+        if files.iter().any(|f| Path::new(f).file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case(name))) {
             return Err(format!("{name} is the name of a downloaded file: give list another name"));
         }
         // Looked at again: the folder may have changed while the files were fetched.
         rustgis_data::open_guard::check(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
-        let replaced = replaces_a_list(&path)?;
+        let earlier = replaces_a_list(&path)?;
         // A virtual point cloud names each tile's file as its `data` asset, as PDAL writes it and
         // the readers of one look for it.
         let entries = if rustgis_data::vpc::is_vpc_name(name) { entries.into_iter().map(as_data_asset).collect() } else { entries };
-        let text = serde_json::to_vec_pretty(&json!({"type": "FeatureCollection", "features": entries})).map_err(|e| e.to_string())?;
-        rustgis_data::io::write_atomic(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
-        Ok((path.display().to_string(), replaced))
+        // Compact, and no more than its reader reads back: refused before it is saved (#4766).
+        let count = entries.len();
+        let text = serde_json::to_vec(&json!({"type": "FeatureCollection", "features": entries})).map_err(|e| e.to_string())?;
+        let most = list_limit(name);
+        if text.len() as u64 > most {
+            return Err(format!(
+                "the list of {} items would take {} MB, more than the {} MB it is read back at: download fewer items, or give no list",
+                count,
+                text.len() >> 20,
+                most >> 20
+            ));
+        }
+        let failed = |e: std::io::Error| format!("{}: {e}", path.display());
+        match &earlier {
+            // A new list is saved only where nothing is yet: a file made there since the look above
+            // isn't replaced (#4795).
+            None => {
+                use std::io::Write;
+                let staged =
+                    rustgis_data::io::stage_streamed_new(&path, None, |out| out.write_all(&text)).map_err(|e: std::io::Error| {
+                        if e.kind() == std::io::ErrorKind::AlreadyExists {
+                            format!("{} was made while the files were fetched: give list another name", path.display())
+                        } else {
+                            failed(e)
+                        }
+                    })?;
+                staged.0.commit().map_err(failed)?;
+            }
+            // An earlier list is replaced only while it is the one read (#4795).
+            Some(bytes) => {
+                if std::fs::read(&path).ok().as_ref() != Some(bytes) {
+                    return Err(format!("{} changed while the files were fetched: download again", path.display()));
+                }
+                rustgis_data::io::write_atomic(&path, &text).map_err(failed)?;
+            }
+        }
+        Ok((path.display().to_string(), earlier.is_some()))
     }
 
     /// An entry whose one asset is under its own key, as the item named it, with that asset under
@@ -918,6 +1025,115 @@ mod desktop {
             assert_eq!(asset_ceiling(Reach::Forbidden, local_url), Reach::Forbidden);
             assert_eq!(asset_ceiling(Reach::Public, local_url), Reach::Public);
             assert_eq!(asset_ceiling(Reach::Local, local_url), Reach::Local);
+        }
+
+        /// An entry as `list_entry` writes one: a STAC item with an asset at an address.
+        fn entry(id: &str, file: &str) -> Value {
+            json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null, "properties": {"datetime": null}, "links": [], "assets": {"data": {"href": file}}})
+        }
+
+        /// A folder of its own, removed when dropped.
+        struct Folder(PathBuf);
+
+        impl Folder {
+            fn new(test: &str) -> Self {
+                let path = std::env::temp_dir().join(format!("rustgis-stac-list-{}-{test}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&path);
+                std::fs::create_dir_all(&path).unwrap();
+                Self(path)
+            }
+        }
+
+        impl Drop for Folder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// Only a FeatureCollection of STAC items with an asset at an address is a list this
+        /// replaces: features with an empty `assets`, or no `stac_version`, aren't (#4766).
+        #[test]
+        fn only_a_list_of_stac_items_is_taken_as_a_list() {
+            let item = entry("a", "a.tif");
+            assert!(is_a_list(&json!({"type": "FeatureCollection", "features": [item.clone()]})));
+            let mut empty = item.clone();
+            empty["assets"] = json!({});
+            let mut unaddressed = item.clone();
+            unaddressed["assets"] = json!({"data": {"title": "no href"}});
+            let mut plain = item;
+            plain.as_object_mut().unwrap().remove("stac_version");
+            for feature in [empty, unaddressed, plain] {
+                assert!(!is_a_list(&json!({"type": "FeatureCollection", "features": [feature]})), "{feature}");
+            }
+        }
+
+        /// A list isn't saved through a link, nor over a downloaded file whose name differs only in
+        /// case, nor past what its reader reads back (#4766).
+        #[test]
+        fn a_list_is_not_saved_through_a_link_over_a_file_or_past_its_reader() {
+            let dir = Folder::new("refused");
+            let why = write_list(&dir.0, "A.TIF", &[dir.0.join("a.tif").display().to_string()], vec![entry("a", "a.tif")]).unwrap_err();
+            assert!(why.contains("the name of a downloaded file"), "{why}");
+            // Past 64 MiB of items.
+            let huge: Vec<Value> = (0..40)
+                .map(|i| {
+                    let mut e = entry(&format!("i{i}"), "a.tif");
+                    e["properties"]["note"] = json!("x".repeat(2 << 20));
+                    e
+                })
+                .collect();
+            let why = write_list(&dir.0, "big.json", &[], huge).unwrap_err();
+            assert!(why.contains("more than the 64 MB it is read back at") && !dir.0.join("big.json").exists(), "{why}");
+            // A link at the list's name.
+            #[cfg(unix)]
+            {
+                let elsewhere = Folder::new("refused-target");
+                std::fs::write(elsewhere.0.join("t.json"), "{}").unwrap();
+                std::os::unix::fs::symlink(elsewhere.0.join("t.json"), dir.0.join("linked.json")).unwrap();
+                let why = write_list(&dir.0, "linked.json", &[], vec![entry("a", "a.tif")]).unwrap_err();
+                assert!(why.contains("is a link"), "{why}");
+            }
+        }
+
+        /// A new list isn't saved over a file made at its name meanwhile; an earlier list is replaced
+        /// only while it is the one read (#4795).
+        #[test]
+        fn a_list_is_saved_only_where_it_was_looked_for() {
+            let dir = Folder::new("race");
+            let (path, replaced) = write_list(&dir.0, "m.json", &[], vec![entry("a", "a.tif")]).unwrap();
+            assert!(!replaced && std::path::Path::new(&path).is_file());
+            let (_, replaced) = write_list(&dir.0, "m.json", &[], vec![entry("b", "b.tif")]).unwrap();
+            assert!(replaced);
+            // Compact: one line.
+            assert!(!std::fs::read_to_string(dir.0.join("m.json")).unwrap().contains('\n'));
+            // A new list is installed without replacing: a file made at its name after the look is
+            // refused, not overwritten.
+            std::fs::write(dir.0.join("n.json"), "mine").unwrap();
+            let staged = rustgis_data::io::stage_streamed_new(&dir.0.join("n.json"), None, |_| Ok::<(), std::io::Error>(()));
+            assert_eq!(staged.err().map(|e| e.kind()), Some(std::io::ErrorKind::AlreadyExists));
+            assert_eq!(std::fs::read_to_string(dir.0.join("n.json")).unwrap(), "mine");
+        }
+
+        /// A file another run reused isn't removed when the run that made it is taken back (#4795).
+        #[test]
+        fn a_file_another_run_reused_stays_when_its_maker_is_taken_back() {
+            let dir = Folder::new("claims");
+            let (mine, theirs) = (dir.0.join("mine.tif"), dir.0.join("theirs.tif"));
+            std::fs::write(&mine, "a").unwrap();
+            std::fs::write(&theirs, "b").unwrap();
+            let claim = claims::Claim::take(&theirs).unwrap();
+            assert!(claims::Claim::take(&dir.0.join("absent.tif")).is_none());
+            drop(Made { files: vec![mine.clone(), theirs.clone()], folders: Vec::new() });
+            assert!(!mine.exists() && theirs.exists(), "the claimed file stays");
+            // A claim given up (its run taken back too) lets the next take-back remove it.
+            drop(claim);
+            drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
+            assert!(!theirs.exists());
+            // One kept (its run finished) stays claimed.
+            std::fs::write(&theirs, "b").unwrap();
+            claims::Claim::take(&theirs).unwrap().keep();
+            drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
+            assert!(theirs.exists());
         }
 
         /// Direct `list_entry` coverage for cases an HTTP fixture cannot produce: an item with no
