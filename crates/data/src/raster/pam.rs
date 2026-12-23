@@ -770,6 +770,7 @@ fn parse_sidecar(text: &str) -> Result<Pam, String> {
             .filter(|n| n.has_tag_name("Metadata"))
             .flat_map(|m| m.children())
             .filter(|n| n.has_tag_name("MDI") && n.attribute("key").is_none_or(|k| !k.starts_with("STATISTICS_") && !is_wavelength_item(k)))
+            .filter(|n| !n.attribute("key").is_some_and(|k| says_continuous(k, n.text())))
             .count();
         // Its wavelength: the first that is a length of the items that give one, in that order and
         // in any domain (GDAL's in `IMAGERY`, ENVI's in the default one), as the metadata tag's.
@@ -1093,6 +1094,13 @@ fn colour_interpretation(text: &str) -> Option<BandColour> {
         .or_else(|| super::RgbChannel::from_name(text).map(BandColour::Rgb))
 }
 
+/// Whether a band's metadata item says only that its values are continuous, not classes
+/// (`LAYER_TYPE` `athematic`, as in the USGS 1 m elevation tiles): how a band without class names
+/// is read anyway, so leaving it out loses nothing. `thematic` says something that isn't read.
+fn says_continuous(name: &str, value: Option<&str>) -> bool {
+    name == "LAYER_TYPE" && value.is_some_and(|v| v.trim().eq_ignore_ascii_case("athematic"))
+}
+
 /// The band descriptions a GeoTIFF holds itself, in GDAL's metadata tag (`GDAL_METADATA`, 42112),
 /// where GDAL and rasterio write them: `None` when it names no band and loses nothing.
 /// Its `sample` counts from 0. Class names may be dataset items named `CLASS_<value>`, as the
@@ -1215,6 +1223,7 @@ pub fn parse_gdal_metadata(text: &str) -> Option<Pam> {
         .filter(|n| n.attribute("name").is_none_or(|name| !name.starts_with("CLASS_") && !name.starts_with("STATISTICS_")))
         // Wavelengths, a band's, are read (one that isn't a length is counted with them).
         .filter(|n| n.attribute("sample").is_none() || n.attribute("name").is_none_or(|name| !is_wavelength_item(name)))
+        .filter(|n| !n.attribute("name").is_some_and(|name| says_continuous(name, n.text())))
         .count();
     let unread = unread + unread_colours;
     if unread > 0 {
@@ -1564,6 +1573,19 @@ mod tests {
             parse_gdal_metadata(r#"<GDALMetadata><Item name="UNITTYPE" sample="0" role="unittype">m</Item></GDALMetadata>"#).unwrap();
         assert_eq!(units.lost, ["1 band item(s) not read: left out"]);
         assert!(parse_gdal_metadata(r#"<GDALMetadata><Item name="STATISTICS_MEAN" sample="0">4.5</Item></GDALMetadata>"#).is_none());
+        // A band said to be continuous, as the USGS 1 m elevation tiles say, is read as one: nothing
+        // is lost, in the tag or a sidecar. One said to hold classes isn't read as that, and is said.
+        let kind = |of: &str| {
+            let tag = parse_gdal_metadata(&format!(
+                r#"<GDALMetadata><Item name="LAYER_TYPE" sample="0">{of}</Item><Item name="DESCRIPTION" sample="0" role="description">Layer_1</Item></GDALMetadata>"#
+            ));
+            let sidecar = parse(&format!(
+                r#"<PAMDataset><PAMRasterBand band="1"><Metadata><MDI key="LAYER_TYPE">{of}</MDI></Metadata></PAMRasterBand></PAMDataset>"#
+            ));
+            [tag, sidecar].map(|pam| pam.unwrap().lost.texts().map(String::from).collect::<Vec<_>>())
+        };
+        assert_eq!(kind("athematic"), [Vec::<String>::new(), Vec::new()]);
+        assert_eq!(kind("thematic"), [["1 band item(s) not read: left out"], ["1 band metadata item(s) not read: left out"]]);
         // A signed value isn't a class's.
         let signed = parse_gdal_metadata(r#"<GDALMetadata><Item name="CLASS_+5">Water</Item></GDALMetadata>"#).unwrap();
         assert!(signed.bands.is_empty() && signed.lost.len() == 1, "{signed:?}");
