@@ -1284,7 +1284,9 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                     };
                     let mut text = None;
                     let (_, cell) = row.col(|ui| {
-                        text = Some(ui.label(egui::RichText::new(oid.to_string()).size(11.5).color(t.text_dim)));
+                        // On the selection's bar the dim colour is hard to read (#5409).
+                        let ink = if sel { t.text } else { t.text_dim };
+                        text = Some(ui.label(egui::RichText::new(oid.to_string()).size(11.5).color(ink)));
                         if mark == Some((r, None)) {
                             cursor::outline(ui, t, view);
                         }
@@ -1299,7 +1301,12 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                     drawn = true;
                                     // Named for its field (a screen reader says what it edits; an empty cell shows it).
                                     let name = ds.fields.get(c).map(|f| f.name.as_str()).unwrap_or_default();
-                                    let te = ui.add(egui::TextEdit::singleline(&mut e.text).hint_text(name).desired_width(f32::INFINITY));
+                                    let te = ui.add(
+                                        egui::TextEdit::singleline(&mut e.text)
+                                            .hint_text(name)
+                                            .text_color(t.text)
+                                            .desired_width(f32::INFINITY),
+                                    );
                                     if std::mem::take(&mut e.focus) {
                                         te.request_focus();
                                     }
@@ -1323,7 +1330,12 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
                                 let picture = matches!(v, ValueRef::Text(s) if crate::mapview::is_picture(s));
                                 let shown = if picture { tl!("picture").to_string() } else { v.to_string() };
                                 let txt = egui::RichText::new(shown).size(11.5);
-                                let txt = if matches!(v, ValueRef::Null) || picture { txt.color(t.text_disabled).italics() } else { txt };
+                                // Coloured here, as egui draws a selected row's text in the accent, hard to read on the selection's bar (#5409).
+                                let txt = if matches!(v, ValueRef::Null) || picture {
+                                    txt.color(t.text_disabled).italics()
+                                } else {
+                                    txt.color(t.text)
+                                };
                                 let resp = ui.add(egui::Label::new(txt).sense(Sense::click()).truncate());
                                 if resp.double_clicked() {
                                     by_other_name |= !table.open_editor((r, oid, c), &mut app.table.editing, &mut commits, cancel);
