@@ -24290,6 +24290,11 @@ mod tests {
             Some(Geometry::Polygon(vec![vec![shell(10.0), ring(&[(12.0, 2.0), (14.0, 2.0), (14.0, 4.0), (12.0, 4.0), (12.0, 2.0)])]])),
             vec![],
         );
+        // Row 2: same-wound hole whose only multipoint lies inside the hole, so Contains excludes it.
+        polys.push(
+            Some(Geometry::Polygon(vec![vec![shell(20.0), ring(&[(22.0, 2.0), (24.0, 2.0), (24.0, 4.0), (22.0, 4.0), (22.0, 2.0)])]])),
+            vec![],
+        );
         let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
         // Rows 0 and 1: in each hole. Rows 2 and 3: in each polygon, with a point on the hole's edge.
         pts.push(Some(Geometry::MultiPoint(ring(&[(3.0, 3.0)]))), vec![]);
@@ -24298,6 +24303,8 @@ mod tests {
         pts.push(Some(Geometry::MultiPoint(ring(&[(11.0, 1.0), (12.0, 3.0)]))), vec![]);
         // Row 4: one point in the second polygon and one in its hole.
         pts.push(Some(Geometry::MultiPoint(ring(&[(11.0, 1.0), (13.0, 3.0)]))), vec![]);
+        // Row 5: in the third polygon's same-wound hole only.
+        pts.push(Some(Geometry::MultiPoint(ring(&[(23.0, 3.0)]))), vec![]);
         let m = Map(HashMap::from([("polys".to_string(), polys), ("pts".to_string(), pts)]));
         let select = |p: serde_json::Value| -> Vec<usize> {
             match crate::run("selectByLocation", &m, &p).unwrap_or_else(|e| panic!("{p}: {e}")).output {
