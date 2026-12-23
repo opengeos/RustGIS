@@ -1937,9 +1937,42 @@ fn fit_answer(pts: &[Gcp], kind: Option<Kind>, leave_one_out: bool) -> CmdResult
     fit_report(&r)
 }
 
+/// The fit a scan layer keeps ([`rustgis_map::RasterLayer::georef`]) made again, to place its file's pixels on the map and
+/// to take a place on the map back to them: the same placement the warp samples through.
+pub struct KeptFit {
+    placement: warp::Placement,
+    /// The width and height of the file's picture, which the points are in.
+    pub size: (u64, u64),
+}
+
+impl KeptFit {
+    /// Fits the saved points again (at most [`georef::MAX_POINTS`]): no wait worth a Cancel, but not for every frame.
+    pub fn of(saved: &Value) -> Result<KeptFit, String> {
+        let size = fit_source_size(saved).ok_or("the kept fit doesn't say the size of its picture: fit it again")?;
+        let kind = ps(saved, "transform").and_then(Kind::parse).ok_or("the kept fit has no transform")?;
+        let points_crs = crs_param_read(saved, "pointsCrs")?.0.unwrap_or(Crs::LonLat);
+        let crs = crs_param_read(saved, "crs")?.0.unwrap_or(points_crs);
+        let fit = georef::fit(kind, &gcps(saved)?)?;
+        Ok(KeptFit { placement: warp::Placement::new(fit, points_crs, crs)?, size })
+    }
+
+    /// Where the warped image shows the file's pixel position (`col`, `row`), in longitude and latitude.
+    pub fn lonlat_of(&self, col: f64, row: f64) -> Option<Coord> {
+        self.placement.lonlat_of(col, row)
+    }
+
+    /// The file's pixel position under a place on the warped image, or why there is none (off the image).
+    pub fn file_of(&self, lon: f64, lat: f64) -> Result<(f64, f64), String> {
+        let (column, row) = self.placement.file_of(lon, lat).ok_or("that place can't be taken back to the file's pixels")?;
+        if !(0.0..self.size.0 as f64).contains(&column) || !(0.0..self.size.1 as f64).contains(&row) {
+            return Err("that place is outside the image".into());
+        }
+        Ok((column, row))
+    }
+}
+
 /// `raster.georefPixel`: the file's pixel under a place on a fitted scan. The scan shows the warp's pixels, so a click on
-/// it is taken back through the fit it was warped by (the layer's kept one, whole or none). Fits the saved points again,
-/// at most [`georef::MAX_POINTS`]: no wait worth a Cancel.
+/// it is taken back through the fit it was warped by: the layer's kept one.
 fn georef_pixel(s: &mut Session, p: &Value) -> CmdResult {
     let name = raster_name(s.map(), p)?;
     let layer = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).ok_or_else(|| format!("no raster layer '{name}'"))?;
@@ -1948,16 +1981,7 @@ fn georef_pixel(s: &mut Session, p: &Value) -> CmdResult {
         (Some(lon), Some(lat)) => (lon, lat),
         _ => return Err("lon and lat are required: numbers, in degrees".into()),
     };
-    let (width, height) = fit_source_size(saved).ok_or("the kept fit doesn't say the size of its picture: fit it again")?;
-    let kind = ps(saved, "transform").and_then(Kind::parse).ok_or("the kept fit has no transform")?;
-    let points_crs = crs_param_read(saved, "pointsCrs")?.0.unwrap_or(Crs::LonLat);
-    let crs = crs_param_read(saved, "crs")?.0.unwrap_or(points_crs);
-    let fit = georef::fit(kind, &gcps(saved)?)?;
-    let (column, row) =
-        warp::file_position(&fit, points_crs, crs, lon, lat)?.ok_or("that place can't be taken back to the file's pixels")?;
-    if !(0.0..width as f64).contains(&column) || !(0.0..height as f64).contains(&row) {
-        return Err("that place is outside the image".into());
-    }
+    let (column, row) = KeptFit::of(saved)?.file_of(lon, lat)?;
     Ok(json!({"column": column, "row": row}))
 }
 

@@ -118,6 +118,10 @@ pub struct Workflow {
     /// What the latest Check Fit or Compare All was asked of (layer, transformation, points): its
     /// residuals and CRS note show beside the points while the table still holds them.
     georef_fit: Option<(String, String, GeorefRows)>,
+    /// The fit the active scan keeps, made again to place its file's pixels on the map (#5493): the layer's instance, the
+    /// saved fit it was made from, and the placement (none when that fit can't be made). Made once per saved fit, not per
+    /// frame, as a fit of many points is not cheap.
+    georef_kept: Option<(u64, Value, Option<std::sync::Arc<rustgis_engine::cmd::imagery::KeptFit>>)>,
     pub pick: Option<Pick>,
     pub result: Option<Value>,
     pub error: Option<String>,
@@ -571,9 +575,18 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
         return Vec::new();
     }
     // Without the scan's pixels only the image points are left out: the map points and residual lines still show.
-    // A fitted scan holds the warp's pixels, not the file's: its image points can't be placed from them.
-    let raster = georef_active_raster(app).and_then(|l| l.raster.as_ref().filter(|r| r.georef.is_none())?.data.as_ref());
+    // A fitted scan holds the warp's pixels, not the file's: its image points are placed by the fit it keeps, where the
+    // warped image shows them.
+    let layer = georef_active_raster(app).and_then(|l| l.raster.as_ref());
+    let kept = layer
+        .and_then(|r| r.georef.as_ref())
+        .and_then(|saved| app.workflow.georef_kept.as_ref().filter(|(_, held, _)| held == saved))
+        .and_then(|(_, _, fit)| fit.clone());
+    let raster = layer.filter(|r| r.georef.is_none()).and_then(|r| r.data.as_ref());
     let image_at = |col: f64, row: f64| {
+        if let Some(fit) = &kept {
+            return fit.lonlat_of(col, row);
+        }
         let r = raster?;
         let (c, rw) = r.display_position(col, row);
         // Not noted: drawing places no data.
@@ -584,14 +597,21 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
         Some(if whole_turn { rustgis_engine::geom::Coord::new(crate::mapmenu::wrap_lon(at.x), at.y) } else { at })
     };
     let residuals = app.workflow.result.as_ref().filter(|_| georef_fitted(app)).and_then(|r| r["residuals"].as_array());
-    let mut marks = crate::georefmarks::marks(&app.workflow.georef, georef_entry_crs(app), image_at, residuals.map(Vec::as_slice));
-    // On a fitted scan an image point is where the fit places it: the end of its residual line.
-    if georef_active_raster(app).and_then(|l| l.raster.as_ref()).is_some_and(|r| r.georef.is_some()) {
-        for m in &mut marks {
-            m.image = m.placed;
+    crate::georefmarks::marks(&app.workflow.georef, georef_entry_crs(app), image_at, residuals.map(Vec::as_slice))
+}
+
+/// Makes the active scan's kept fit again when it is another one than the last frame's (#5493).
+fn refresh_kept_fit(app: &mut RustGisApp) {
+    let saved = georef_active_raster(app).and_then(|l| Some((l.instance_id(), l.raster.as_ref()?.georef.clone()?)));
+    match saved {
+        None => app.workflow.georef_kept = None,
+        Some((id, saved)) => {
+            if app.workflow.georef_kept.as_ref().is_none_or(|(i, held, _)| *i != id || *held != saved) {
+                let fit = rustgis_engine::cmd::imagery::KeptFit::of(&saved).ok().map(std::sync::Arc::new);
+                app.workflow.georef_kept = Some((id, saved, fit));
+            }
         }
     }
-    marks
 }
 
 /// The column and row of a place clicked on a layer's image, in its file's pixels as
@@ -2615,6 +2635,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             });
         }
         "georeference" => {
+            refresh_kept_fit(app);
             heading(ui, "Place a raster on the map");
             georef_claim(app);
             georef_crs_settle(app);
@@ -4893,11 +4914,10 @@ mod tests {
         assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("no fit kept") || e.contains("fit")), "{:?}", app.workflow.error);
     }
 
-    /// #5493: a click on a fitted scan is a place on the warped pixels, so the row it adds holds the file's pixel under
-    /// it: the one the fit maps to that place. A click off the image adds nothing and says so.
-    #[test]
-    fn a_click_on_a_fitted_scan_adds_the_files_pixel() {
-        let dir = std::env::temp_dir().join(format!("rustgis-pick-fitted-{}", std::process::id()));
+    /// A 40 × 20 scan from a file, fitted in its own layer (`keepSource`) with its corners a hundredth of a degree a pixel
+    /// apart from (10, 50): the app, the layer's id and the folder to remove at the end.
+    fn fitted_plate(tag: &str) -> (RustGisApp, u32, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rustgis-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let png = dir.join("plate.png");
@@ -4913,6 +4933,14 @@ mod tests {
         app.session
             .run("raster.georeference", &json!({"layer": name, "transform": "affine", "points": points, "keepSource": true}))
             .unwrap();
+        (app, id, dir)
+    }
+
+    /// #5493: a click on a fitted scan is a place on the warped pixels, so the row it adds holds the file's pixel under
+    /// it: the one the fit maps to that place. A click off the image adds nothing and says so.
+    #[test]
+    fn a_click_on_a_fitted_scan_adds_the_files_pixel() {
+        let (mut app, id, dir) = fitted_plate("pick-fitted");
         app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
         let click = |app: &mut RustGisApp, x: f64, y: f64| {
             app.workflow.pick = Some(Pick {
@@ -4970,26 +4998,34 @@ mod tests {
         assert!(app.workflow.error.is_some());
     }
 
-    /// #5468: on a fitted scan the image points are drawn where the fit places them (the end of the residual line),
-    /// from the residuals Apply answers, and not at all while there are none for these rows.
+    /// #5493: on a fitted scan an image point is drawn where the kept fit shows its pixel (not from the last Apply's
+    /// residuals), so a row typed or picked since still has its mark to drag; the red line needs the residuals.
     #[test]
-    fn a_fitted_scans_image_points_are_drawn_where_the_fit_places_them() {
-        let mut app = RustGisApp::with_sample();
-        let (a, _) = two_rasters(&mut app);
-        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
-        type_points(&mut app);
-        app.session.map_mut().layer_mut(a).unwrap().raster.as_mut().unwrap().georef = Some(json!({"transform": "affine"}));
-        assert!(georef_marks(&app).iter().all(|m| m.image.is_none()), "no residuals, no place for them");
-        app.workflow.result = Some(json!({"residuals": [{"pixels": [0.5, 0.5], "map": [0.25, 0.25]}]}));
-        app.workflow.georef_fit = Some((app.workflow.layer.clone(), app.workflow.transform.clone(), app.workflow.georef.clone()));
+    fn a_fitted_scans_image_points_are_drawn_where_its_kept_fit_shows_them() {
+        let (mut app, id, dir) = fitted_plate("kept-marks");
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        refresh_kept_fit(&mut app);
+        // Pixel (10, 5) is at (10.1, 49.95); the second row, on the same map point, is another pixel.
+        app.workflow.georef.push((true, ["10".into(), "5".into(), "10.1".into(), "49.95".into()]));
+        app.workflow.georef.push((false, ["20".into(), "10".into(), "10.2".into(), "49.9".into()]));
         let marks = georef_marks(&app);
-        assert!(marks[0].fitted.is_some(), "{marks:?}");
-        assert_eq!(marks[0].image, marks[0].fitted, "the image point is where the fit puts it");
-        // A row switched off is still placed by the fit: its point is drawn (dimmed), with no line.
-        app.workflow.georef[0].0 = false;
+        let at = |n: usize| marks[n].image.expect("a mark");
+        assert!((at(0).x - 10.1).abs() < 1e-6 && (at(0).y - 49.95).abs() < 1e-6, "{marks:?}");
+        assert!((at(1).x - 10.2).abs() < 1e-6 && (at(1).y - 49.9).abs() < 1e-6, "a row switched off is placed too");
+        assert!(marks.iter().all(|m| m.fitted.is_none()), "no residuals, no line");
+        // With the residuals of this table the line shows, from the map point to the fit's place.
+        app.workflow.result = Some(json!({"residuals": [{"pixels": [0.5, 0.5], "map": [0.25, 0.25]}, null]}));
         app.workflow.georef_fit = Some((app.workflow.layer.clone(), app.workflow.transform.clone(), app.workflow.georef.clone()));
-        let marks = georef_marks(&app);
-        assert!(marks[0].image.is_some() && marks[0].fitted.is_none(), "{marks:?}");
+        assert!(georef_marks(&app)[0].fitted.is_some());
+        // Another saved fit is made again, and a layer with none has no kept fit.
+        let before = app.workflow.georef_kept.clone().map(|(i, v, _)| (i, v));
+        app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef.as_mut().unwrap()["transform"] = json!("similarity");
+        refresh_kept_fit(&mut app);
+        assert_ne!(app.workflow.georef_kept.clone().map(|(i, v, _)| (i, v)), before);
+        app.session.map_mut().layer_mut(id).unwrap().raster.as_mut().unwrap().georef = None;
+        refresh_kept_fit(&mut app);
+        assert!(app.workflow.georef_kept.is_none());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #5324: the map points need no scan, so they stay when the layer is gone and only the image points are left out.
