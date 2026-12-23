@@ -126,8 +126,9 @@ fn a_shapefile_in_another_system_is_the_one_its_converted_copy_writes() {
 }
 
 /// A layer large enough to be measured and encoded on several threads, in several batches, written
-/// to a projected system as a Shapefile: the same files and box as from its converted copy. A feature left out holds the largest number and, of a point layer, the only
-/// multipoint, so the rows as held size the `.dbf` and the shape type otherwise than as converted.
+/// to a projected system as a Shapefile: the same files and box as from its converted copy. A
+/// feature left out holds the largest number and, of a point layer, the only multipoint, so the
+/// rows as held would size the `.dbf` and the shape type otherwise than as converted.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_large_shapefile_in_a_projected_system_is_the_one_its_converted_copy_writes() {
@@ -382,6 +383,35 @@ fn an_export_takes_its_box_from_its_one_conversion_on_any_number_of_threads() {
         let e = crate::io::project_each_leaving_out(&mut cancelled, &to, true).unwrap_err();
         assert!(matches!(e, crate::DataError::Cancelled), "cancelled after {after}: {e}");
     }
+}
+
+/// A Shapefile writer that converts a layer in memory on several threads first converts rows in
+/// order on its own up to the first with a place converted, past a run without geometry longer
+/// than a batch of records and a place that can't be converted (#5568).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_shapefile_writer_meets_the_first_place_past_rows_without_one() {
+    use crate::raster::crs::CustomCrs;
+    let own = "+proj=tmerc +lat_0=0 +lon_0=3.1234 +k=0.9996 +x_0=500000 +y_0=0 +datum=WGS84 +units=m +no_defs";
+    let own = Crs::custom(CustomCrs { proj4: own.into(), label: "Mine".into(), ..CustomCrs::default() }).unwrap();
+    assert_eq!(own.epsg(), 0);
+    let mut ds = Dataset::new("points", crate::GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    // A batch of records holds about 8 MiB, which a row without geometry counted as 64 bytes of.
+    let prefix = (8usize << 20) / 64 + 1000;
+    for _ in 0..prefix {
+        ds.push_next(None, vec![Value::Int(0)]);
+    }
+    for x in [1e9, 500_000.0, 501_000.0] {
+        ds.push_next(Some(Geometry::Point(Coord::new(x, 5_000_000.0))), vec![Value::Int(1)]);
+    }
+    (ds.held_in, ds.crs) = (own, Some(own));
+    let to = own.to(Crs::LonLat).unwrap();
+    let went = crate::io::Placing::converting(&to, true).meet_first_place(&ds).unwrap();
+    let expected = if crate::threads::max() > 1 { prefix + 2 } else { 0 };
+    assert_eq!(went, expected, "up to and including the first row with a place converted");
+    // Between systems with EPSG codes, nothing: each asks at its area of use.
+    let epsg = utm31().to(Crs::LonLat).unwrap();
+    assert_eq!(crate::io::Placing::converting(&epsg, true).meet_first_place(&ds).unwrap(), 0);
 }
 
 /// The features a threaded export converts first on its own thread run up to the first with a

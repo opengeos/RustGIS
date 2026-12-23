@@ -2,16 +2,26 @@
 //! describe some rows by one conversion and others by another (it converts each row as it writes
 //! it, after sizing its columns). Its own test binary: grids are process-wide.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rustgis_data::raster::{Crs, crs};
 use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
 
-/// Says grids arrived at its `at`th look at Cancel.
+/// Says grids arrived at its `at`th look at Cancel (counted from 1; 0 for never), and keeps the
+/// order of its looks and of the bars begun: the write begins its bar once its columns are sized,
+/// before it encodes the rows.
 struct Arrives {
     at: usize,
     looks: AtomicUsize,
+    /// Each bar begun, by the looks before it.
+    begun: Mutex<Vec<usize>>,
+}
+
+impl Arrives {
+    fn at(at: usize) -> Arc<Self> {
+        Arc::new(Self { at, looks: AtomicUsize::new(0), begun: Mutex::new(Vec::new()) })
+    }
 }
 
 impl rustgis_data::progress::Probe for Arrives {
@@ -21,7 +31,9 @@ impl rustgis_data::progress::Probe for Arrives {
         }
         false
     }
-    fn begin(&self, _: u64) {}
+    fn begin(&self, _: u64) {
+        self.begun.lock().unwrap().push(self.looks.load(Ordering::SeqCst));
+    }
     fn advance(&self, _: u64) {}
 }
 
@@ -34,19 +46,30 @@ fn a_shapefile_written_as_grids_arrive_is_refused_and_leaves_the_destination() {
         ds.push(Some(Geometry::Point(Coord::new(-100.0 + f64::from(i) * 1e-4, 40.0))), vec![Value::Int(i64::from(i))]);
     }
     (ds.held_in, ds.crs) = (nad27, Some(nad27));
+    let path = dir.path().join("out.shp");
+    // Where the write looks: its last bar begins once the columns are sized, so the look after it
+    // is the first as the rows are encoded.
+    let counted = Arrives::at(0);
     {
-        let ext = "shp";
-        let path = dir.path().join(format!("out.{ext}"));
+        let _probe = rustgis_data::progress::install(Some(counted.clone()));
+        rustgis_data::io::write_path_in(&ds, &dir.path().join("counted.shp"), Crs::LonLat).unwrap();
+    }
+    let sizing = *counted.begun.lock().unwrap().last().unwrap();
+    let looks = counted.looks.load(Ordering::SeqCst);
+    assert!(0 < sizing && sizing < looks, "{sizing} looks sizing, of {looks}");
+    // Grids arriving as the columns are sized, then at the first look as the rows are encoded.
+    for at in [sizing / 2 + 1, sizing + 1] {
         std::fs::write(&path, b"before").unwrap();
         let written = {
-            let _probe = rustgis_data::progress::install(Some(Arc::new(Arrives { at: 20, looks: AtomicUsize::new(0) })));
+            let _probe = rustgis_data::progress::install(Some(Arrives::at(at)));
             rustgis_data::io::write_path_in(&ds, &path, Crs::LonLat)
         };
-        let e = written.unwrap_err().to_string();
-        assert!(e.contains("datum grids became available"), ".{ext}: {e}");
-        assert_eq!(std::fs::read(&path).unwrap(), b"before", ".{ext}");
-        // With no grid arriving, it is written.
-        rustgis_data::io::write_path_in(&ds, &path, Crs::LonLat).unwrap();
-        assert_ne!(std::fs::read(&path).unwrap(), b"before", ".{ext}");
+        let Err(e) = written else { panic!("look {at} of {looks}, {sizing} sizing: written") };
+        let e = e.to_string();
+        assert!(e.contains("datum grids became available"), "look {at}: {e}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"before", "look {at}");
     }
+    // With no grid arriving, it is written.
+    rustgis_data::io::write_path_in(&ds, &path, Crs::LonLat).unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), b"before");
 }

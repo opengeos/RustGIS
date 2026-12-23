@@ -724,20 +724,26 @@ impl<'a> Placing<'a> {
         self.to.is_some_and(|to| !to.is_identity())
     }
 
-    /// Converts `ds`'s first `head` rows in order on this thread up to the first with a place
-    /// converted, so a writer that then converts its rows on several threads ([`Placing::place`])
-    /// has its conversion meet first the place one thread meets first, as
-    /// [`project_pieces_leaving_out`] says why. Only a system without an EPSG code needs it, as
-    /// nothing else asks earlier, and only rows converted on several threads: `head`, the rows of
-    /// a writer's first batch, bounds what is converted here when none has a place.
+    /// Converts `ds`'s rows in order on this thread up to the first with a place converted, so a
+    /// writer that then converts its rows on several threads ([`Placing::place`]) has its
+    /// conversion meet first the place one thread meets first, as [`project_pieces_leaving_out`]
+    /// says why. A row whose places all fail isn't enough: the transformer that notes a missing
+    /// grid is reached only by a place the way through WGS 84 gives. Rows without geometry cost
+    /// nothing to pass, and only a layer with no place in the target is converted here whole.
+    /// Only a system without an EPSG code needs it, as nothing else asks earlier, and only rows
+    /// converted on several threads. Gives how many rows it went through: none when it isn't needed.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn meet_first_place(&self, ds: &Dataset, head: usize) -> Result<()> {
-        let Some(to) = self.to.filter(|to| !to.is_identity()) else { return Ok(()) };
+    pub(crate) fn meet_first_place(&self, ds: &Dataset) -> Result<usize> {
+        let Some(to) = self.to.filter(|to| !to.is_identity()) else { return Ok(0) };
         if crate::threads::max() <= 1 || (to.source().epsg() != 0 && to.target().epsg() != 0) {
-            return Ok(());
+            return Ok(0);
         }
-        for row in ds.features.rows().take(head) {
-            crate::progress::check()?;
+        let mut went = 0;
+        for row in ds.features.rows() {
+            if went % 64 == 0 {
+                crate::progress::check()?;
+            }
+            went += 1;
             let Some(g) = row.geometry() else { continue };
             let mut placed = rustgis_geom::Extent::EMPTY;
             project_geometry(&mut g.clone(), to, &mut placed);
@@ -745,7 +751,7 @@ impl<'a> Placing<'a> {
                 break;
             }
         }
-        Ok(())
+        Ok(went)
     }
 
     /// Counts, for the pass just made, the features left out and the places converted.
