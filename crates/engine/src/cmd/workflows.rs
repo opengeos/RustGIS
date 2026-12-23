@@ -4716,7 +4716,7 @@ impl RouteInput {
         let cost = ps(p, "costField")
             .map(|n| l.dataset.field_index(n).ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{n}'"))))
             .transpose()?;
-        let joins = network::Joins::read(&l.dataset, ps(p, "connect").unwrap_or(""), ps(p, "levelField").unwrap_or(""))?;
+        let joins = network::Joins::read(&l.dataset, p)?;
         let from = point(p, "from")?;
         let to = point(p, "to")?;
         let snap_m = f(p, "snapDistance").unwrap_or(1000.0).clamp(0.0, 1e6);

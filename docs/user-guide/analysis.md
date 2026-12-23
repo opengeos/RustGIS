@@ -1745,7 +1745,8 @@ options to keep such lines apart, one or the other:
   the ground, 1 for a bridge, −1 for a tunnel. Lines join where both end, whatever their levels, so a bridge joins the
   road that carries on from it. At any other shared vertex they join only at the same level. So a
   ramp at the bridge's level that ends where a road on the ground ends joins the bridge to that road.
-  A line with no number there is at level 0, and a notice counts such lines.
+  A yes/no field, such as whether a line is a bridge, counts as 1 and 0. A line with no number there is
+  at level 0, and a notice counts such lines.
 
 ```text
 analysis.route={"layer":"streets","from":[4.99,52],"to":[5.01,52],"levelField":"layer"}

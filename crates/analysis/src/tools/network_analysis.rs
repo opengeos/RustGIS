@@ -57,7 +57,7 @@ fn network<'a>(inp: &'a dyn Inputs, p: &Json, tool: &str) -> Result<Network<'a>,
                 rustgis_data::error::ErrorCode::FieldNotFound.message(format!("'{}' has no field named '{name}'", ds.name))
             })?),
         };
-    let joins = Joins::read(ds, s(p, "connect"), s(p, "levelField"))?;
+    let joins = Joins::read(ds, p)?;
     let unit_m = to_metres(1.0, s(p, "units"))?;
     let snap_m = match p.get("snapDistance").filter(|v| !v.is_null() && v.as_str().is_none_or(|t| !t.trim().is_empty())) {
         None => SNAP_M,

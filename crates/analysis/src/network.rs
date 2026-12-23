@@ -44,17 +44,22 @@ pub enum Joins {
 pub const CONNECT: &[&str] = &["Any vertex", "Line ends"];
 
 impl Joins {
-    /// The `connect` and `levelField` parameters, either of them blank when not given, over the
-    /// lines of `ds`.
-    pub fn read(ds: &Dataset, connect: &str, level_field: &str) -> Result<Self, String> {
-        let ends = match connect.trim() {
+    /// The `connect` and `levelField` of `params`, either of them blank or null when not given, over
+    /// the lines of `ds`.
+    pub fn read(ds: &Dataset, params: &serde_json::Value) -> Result<Self, String> {
+        let text = |key: &str| match params.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(""),
+            Some(serde_json::Value::String(text)) => Ok(text.trim()),
+            Some(other) => Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{key} must be text, not {other}"))),
+        };
+        let ends = match text("connect")? {
             "" => false,
             t => match CONNECT.iter().position(|c| c.eq_ignore_ascii_case(t)) {
                 Some(at) => at == 1,
                 None => return Err(format!("connect must be one of: {}", CONNECT.join(", "))),
             },
         };
-        let level = match level_field.trim() {
+        let level = match text("levelField")? {
             "" => None,
             name => Some(ds.field_index(name).ok_or_else(|| {
                 rustgis_data::error::ErrorCode::FieldNotFound.message(format!("'{}' has no field named '{name}'", ds.name))
@@ -3385,12 +3390,22 @@ mod tests {
 
     #[test]
     fn the_join_parameters_are_read_or_refused() {
+        use serde_json::Value as Json;
         let ds = levelled(&[]);
-        assert_eq!(Joins::read(&ds, "", " "), Ok(Joins::Vertices));
-        assert_eq!(Joins::read(&ds, "line ENDS", ""), Ok(Joins::Ends));
-        assert_eq!(Joins::read(&ds, "Any vertex", "level"), Ok(Joins::Levels(0)));
-        for (connect, field) in [("nowhere", ""), ("", "gone"), ("Line ends", "level")] {
-            assert!(Joins::read(&ds, connect, field).is_err(), "{connect} {field}");
+        let read = |connect, field| Joins::read(&ds, &serde_json::json!({"connect": connect, "levelField": field}));
+        assert_eq!(Joins::read(&ds, &serde_json::json!({})), Ok(Joins::Vertices));
+        assert_eq!(read(Json::Null, " ".into()), Ok(Joins::Vertices));
+        assert_eq!(read("line ENDS".into(), "".into()), Ok(Joins::Ends));
+        assert_eq!(read("Any vertex".into(), "level".into()), Ok(Joins::Levels(0)));
+        let bad: [(Json, Json); 5] = [
+            ("nowhere".into(), "".into()),
+            ("".into(), "gone".into()),
+            ("Line ends".into(), "level".into()),
+            (true.into(), "".into()),
+            ("".into(), 5.into()),
+        ];
+        for (connect, field) in bad {
+            assert!(read(connect.clone(), field.clone()).is_err(), "{connect} {field}");
         }
     }
 

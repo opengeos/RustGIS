@@ -880,7 +880,12 @@ fn network_routes_keep_a_bridge_from_the_road_beneath_it_when_asked() {
         assert_eq!(notices.len(), said, "{notices:?}");
         assert!(notices.iter().all(|n| n.contains("1 line(s) of 'roads' have no number in layer")), "{notices:?}");
     }
-    for bad in [json!({"connect": "nowhere"}), json!({"levelField": "gone"}), json!({"connect": "Line ends", "levelField": "layer"})] {
+    for bad in [
+        json!({"connect": "nowhere"}),
+        json!({"connect": true}),
+        json!({"levelField": "gone"}),
+        json!({"connect": "Line ends", "levelField": "layer"}),
+    ] {
         assert!(route(along, bad.clone()).0.is_err(), "{bad}");
     }
 }
