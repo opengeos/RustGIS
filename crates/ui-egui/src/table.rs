@@ -3193,6 +3193,61 @@ mod tests {
         assert!(h.state().table.editing.is_none());
     }
 
+    /// The texts of the table's row that shows `value`, left to right, each with the colour it is
+    /// drawn in; of a cell being edited, its text box's.
+    fn row_inks(h: &Window, value: &str) -> Vec<(String, egui::Color32)> {
+        fn walk(shape: &egui::Shape, within: egui::Rect, out: &mut Vec<(f32, String, egui::Color32)>) {
+            match shape {
+                egui::Shape::Vec(all) => all.iter().for_each(|s| walk(s, within, out)),
+                egui::Shape::Text(t) if within.contains(t.visual_bounding_rect().center()) => {
+                    let Some(section) = t.galley.job.sections.first() else { return };
+                    let own = t.override_text_color.unwrap_or(section.format.color);
+                    let ink = if own == egui::Color32::PLACEHOLDER { t.fallback_color } else { own };
+                    out.push((t.pos.x, t.galley.text().to_string(), ink));
+                }
+                _ => {}
+            }
+        }
+        let left = h.get_by_label("Feature ID").rect().left() - 8.0;
+        let row = h.get_by_label(value).rect();
+        let within = egui::Rect::from_x_y_ranges(left..=1200.0, row.top()..=row.bottom());
+        let mut found = Vec::new();
+        h.output().shapes.iter().for_each(|s| walk(&s.shape, within, &mut found));
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        found.into_iter().map(|(_, text, ink)| (text, ink)).collect()
+    }
+
+    /// #5409: egui draws a selected row's text in the accent, hard to read on the selection's bar.
+    #[test]
+    fn a_selected_rows_text_is_in_the_normal_colour() {
+        for dark in [false, true] {
+            let (mut app, id) = places();
+            app.run("ui.theme", json!({"dark": dark})).unwrap();
+            for row in [0, 1] {
+                app.session.run("edit.setValue", &json!({"layer": id, "row": row, "field": "Rank", "value": null})).unwrap();
+            }
+            let fid = |row: usize| app.session.map().layer(id).unwrap().dataset.features.row(row).unwrap().id().to_string();
+            let (first, second) = (fid(0), fid(1));
+            let mut h = window(app);
+            let t = Tokens::get(&h.ctx);
+            assert_eq!(t.dark, dark);
+            // The click selects the row and makes its Name the current cell.
+            h.get_by_label("Alpha").click();
+            h.run_steps(3);
+            assert_eq!(h.state().session.map().layer(id).unwrap().selection, [0]);
+            let row = |fid: &str, name: &str, id_ink| {
+                [(fid, id_ink), (name, t.text), (&format!("note {name}"), t.text), ("<Null>", t.text_disabled)]
+                    .map(|(text, ink)| (text.to_string(), ink))
+            };
+            assert_eq!(row_inks(&h, "note Alpha"), row(&first, "Alpha", t.text), "selected, dark: {dark}");
+            assert_eq!(row_inks(&h, "note Bravo"), row(&second, "Bravo", t.text_dim), "not selected, dark: {dark}");
+            // Its Name opened for editing: the text box's text too.
+            key(&mut h, egui::Key::Enter);
+            assert!(h.state().table.editing.is_some());
+            assert_eq!(row_inks(&h, "note Alpha"), row(&first, "Alpha", t.text), "being edited, dark: {dark}");
+        }
+    }
+
     /// The table scrolls, down and sideways, to keep the current cell in view, and Enter scrolls
     /// back to a cell scrolled away from before it edits it.
     #[test]
