@@ -811,6 +811,21 @@ mod tests {
         assert!(run_tool(points(&big), true, serde_json::json!({"neighbors": 2})).is_ok());
     }
 
+    /// The on-off parameter is checked before the tool runs: text saying true or false counts, and
+    /// anything else is refused rather than taken as the default.
+    #[test]
+    fn the_fdr_switch_takes_true_or_false_and_refuses_anything_else() {
+        let on = table(run_tool(line(), true, serde_json::json!({"neighbors": 2})).unwrap());
+        let off = table(run_tool(line(), true, serde_json::json!({"neighbors": 2, "fdr": false})).unwrap());
+        assert_ne!(column(&on, "gi_bin"), column(&off, "gi_bin"));
+        let text = table(run_tool(line(), true, serde_json::json!({"neighbors": 2, "fdr": "false"})).unwrap());
+        assert_eq!(column(&text, "gi_bin"), column(&off, "gi_bin"));
+        for bad in [serde_json::json!("abc"), serde_json::json!(0), serde_json::json!("yes")] {
+            let e = run_tool(line(), true, serde_json::json!({"neighbors": 2, "fdr": bad})).unwrap_err();
+            assert!(e.contains("must be true or false"), "{e}");
+        }
+    }
+
     /// A shift shared by every value doesn't change the scores, even one past what a double's low bits
     /// hold beside the spread (2^53 here, with values 2 apart): the values are taken from the first.
     #[test]

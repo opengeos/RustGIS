@@ -1631,8 +1631,8 @@ instead.
 numeric field cluster among the points of a point layer. For each point it adds up the point's
 value and those of its nearest `neighbors` other points (8 by default), and compares that sum with
 the sum of that many values drawn at random from the whole layer (Ord and Getis, 1995, with equal
-weights). The output is a copy of the layer, with the same rows in the same order, and four new
-fields: `gi_z`, the z-score (positive where high values cluster); `gi_p`, its two-sided p-value;
+weights). The output is a copy of the analyzed rows (all of them, or only the selected ones), in
+the same order, with four new fields: `gi_z`, the z-score (positive where high values cluster); `gi_p`, its two-sided p-value;
 `gi_bin`, from -3 (cold, 99% confidence) to 3 (hot, 99% confidence), 0 where nothing stands out;
 and `gi_neighbors`, the number of other points compared. A bin is 3, 2 or 1 for a p-value up to
 0.01, 0.05 or 0.10. With **Correct for Multiple Testing (FDR)** on (the default), the bins use
