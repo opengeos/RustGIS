@@ -2800,7 +2800,10 @@ commands described here aren't on the tab or part of the extension, and run whet
   An image mark of a fitted scan is drawn where the fit puts its pixel, which differs from where the warped
   image shows it by about the fit's residual when the points don't lie on the transformation. The orange image
   mark of a row can be dragged (Esc drops the drag) to move that point: letting go writes the column and row of
-  the file's pixel under it, and Apply fits again. If its file is
+  the file's pixel under it, and Apply fits again. The blue square, the row's place on the map, is dragged the same
+  way and writes its x and y. A row's **Edit** button takes its two points again with two clicks on the map (the
+  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. A fit saved
+  before RustGIS kept the file's own size can be picked and drawn only on a square scan: Apply it again for the rest. If its file is
   missing on open the layer opens with a notice and no pixels; Repair Data Source relinks it, keeping the fit.
   **Check Fit** shows the RMSE and each point's residual and
   leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out

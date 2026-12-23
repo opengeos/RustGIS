@@ -1474,7 +1474,8 @@ fn georef_table(
                 });
             });
     }
-    if let Some(i) = remove.filter(|i| *i < rows.len()) {
+    let remove = remove.filter(|i| *i < rows.len());
+    if let Some(i) = remove {
         rows.remove(i);
     }
     (edit, remove)

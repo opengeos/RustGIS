@@ -12435,6 +12435,64 @@ fn a_scan_warped_onto_its_points_is_placed_for_real() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// #5493: a scan turned by its EXIF orientation is drawn with its sides swapped, but its points and a click taken back are in
+/// the file's pixels. Apply keeps both sizes, and a click is bounded by the file's, before and after the project reopens.
+#[test]
+fn a_turned_scans_fit_keeps_the_files_own_sides() {
+    use image::ImageEncoder as _;
+    let dir = std::env::temp_dir().join(format!("rustgis-turned-fit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 40 wide and 20 high in the file; EXIF 6 turns it a quarter, so it is shown 20 wide and 40 high.
+    let jpg = dir.join("plate.jpg");
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend([6, 0, 0, 0, 0, 0, 0, 0]);
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder
+        .write_image(
+            image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])).as_raw(),
+            40,
+            20,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    std::fs::write(&jpg, bytes).unwrap();
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": jpg.display().to_string()})).unwrap();
+    let name = "plate";
+    // Points in the file's pixels: ten metres a pixel.
+    let points: Vec<Value> = [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0), (10.0, 15.0)]
+        .iter()
+        .map(|&(c, r)| json!([c, r, 500_000.0 + 10.0 * c, 4_000_000.0 - 10.0 * r]))
+        .collect();
+    s.run(
+        "raster.georeference",
+        &json!({"layer": name, "transform": "affine", "pointsCrs": 32613, "points": points, "resampling": "nearest", "keepSource": true}),
+    )
+    .unwrap();
+    let fit = |s: &Session| s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().georef.clone().unwrap();
+    assert_eq!(fit(&s)["sourceSize"], json!([20, 40]), "the picture as it is shown");
+    assert_eq!(fit(&s)["sourceFileSize"], json!([40, 20]), "and the file's own sides");
+    // A place a click is taken back to: the file's pixel (30, 5) is inside, (5, 30) is not a pixel of a 40 × 20 file.
+    let click = |s: &mut Session, col: f64, row: f64| {
+        let (x, y) = (500_000.0 + 10.0 * col, 4_000_000.0 - 10.0 * row);
+        let at = rustgis_geom::utm::from_utm(13, true, x, y).unwrap();
+        s.run("raster.georefPixel", &json!({"layer": name, "lon": at.x, "lat": at.y}))
+    };
+    let ok = click(&mut s, 30.0, 5.0).unwrap();
+    assert!((ok["column"].as_f64().unwrap() - 30.0).abs() < 0.5 && (ok["row"].as_f64().unwrap() - 5.0).abs() < 0.5, "{ok}");
+    assert!(click(&mut s, 5.0, 30.0).unwrap_err().contains("outside the image"));
+    // The project saves both sizes and the reopened layer answers the same.
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut t = new_session(Project::default());
+    t.run("project.openText", &json!({"text": text})).unwrap();
+    assert_eq!(fit(&t)["sourceFileSize"], json!([40, 20]));
+    assert!(click(&mut t, 5.0, 30.0).unwrap_err().contains("outside the image"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// With `keepSource`, Apply adjusts the scan's own layer and keeps what it was fitted from: the file,
 /// the control points and the fit's choices. A second Apply starts from the file again, so it equals
 /// a first one with the same points (warps never stack), the layer keeps its identity, and the
