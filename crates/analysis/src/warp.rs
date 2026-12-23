@@ -113,6 +113,17 @@ impl Reproject {
     }
 }
 
+/// The position in the file's pixels (column, row) of a place in longitude and latitude on the grid [`warp`] makes
+/// of `fit`: the way back of the placement the warp samples through, so a feature seen on the warped image is found
+/// where the file has it. `None` where the place can't be taken through the systems or the fit.
+pub fn file_position(fit: &Fit, points_crs: Crs, crs: Crs, lon: f64, lat: f64) -> Result<Option<(f64, f64)>, String> {
+    let re = Reproject::new(points_crs, crs)?;
+    let Some(out) = crs.transformer()?.from_lonlat(Coord::new(lon, lat)) else {
+        return Ok(None);
+    };
+    Ok(re.back(out.x, out.y).and_then(|(x, y)| fit.to_pixel(x, y)).filter(|(c, r)| c.is_finite() && r.is_finite()))
+}
+
 /// Reads pixels at fractional image positions.
 struct Sampler<'a> {
     grid: SampleGrid,

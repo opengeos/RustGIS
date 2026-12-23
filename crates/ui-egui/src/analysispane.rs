@@ -596,12 +596,14 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
 
 /// The column and row of a place clicked on a layer's image, in its file's pixels as
 /// `raster.georeference` takes them, or why there is none.
-fn image_position(app: &RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), String> {
+fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), String> {
     let layer = georef_active_raster(app);
     let raster = layer.and_then(|l| l.raster.as_ref()).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
-    // Its pixels are the warp's, so a click would give a place on them, not in the file.
+    // Its pixels are the warp's, so a click is a place on them: the engine takes it back through the fit to the file's.
     if raster.georef.is_some() {
-        return Err(tl!("This scan is already fitted: type its points in the table, or Undo to pick on the scan").to_string());
+        let id = layer.map(|l| l.id).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
+        let at = app.session.run("raster.georefPixel", &json!({"layer": id, "lon": c.x, "lat": c.y}));
+        return at.and_then(|a| Ok((a["column"].as_f64().ok_or("no column")?, a["row"].as_f64().ok_or("no row")?)));
     }
     // A read that failed says why, rather than sounding like a wait.
     let r = raster
@@ -4837,10 +4839,11 @@ mod tests {
         assert!((at.x + 59.5).abs() < 1e-9, "{at:?}");
     }
 
-    /// A fitted scan holds the warp's pixels: a click on them is not a place in the file, and its image points are not
-    /// drawn from them, so Pick refuses with a reason and only the map points show.
+    /// A fitted scan holds the warp's pixels: its image points are not drawn from them, and a click on them is taken
+    /// back through the fit (a layer that holds no fit the engine can use is refused with a reason), so only the map
+    /// points show.
     #[test]
-    fn a_fitted_scan_is_not_picked_nor_marked_on_its_warped_pixels() {
+    fn a_fitted_scan_is_not_marked_on_its_warped_pixels_and_its_click_needs_a_fit() {
         let mut app = RustGisApp::with_sample();
         let (a, _) = two_rasters(&mut app);
         app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
@@ -4853,7 +4856,50 @@ mod tests {
         app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: vec![rustgis_engine::geom::Coord::new(0.25, 0.75)] });
         georef_pick(&mut app);
         assert!(app.workflow.georef_image.is_none(), "no image point is taken from the warped pixels");
-        assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("already fitted")), "{:?}", app.workflow.error);
+        assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("no fit kept") || e.contains("fit")), "{:?}", app.workflow.error);
+    }
+
+    /// #5493: a click on a fitted scan is a place on the warped pixels, so the row it adds holds the file's pixel under
+    /// it: the one the fit maps to that place. A click off the image adds nothing and says so.
+    #[test]
+    fn a_click_on_a_fitted_scan_adds_the_files_pixel() {
+        let dir = std::env::temp_dir().join(format!("rustgis-pick-fitted-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let png = dir.join("plate.png");
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        let mut app = RustGisApp::with_sample();
+        let id = app.session.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap()["layer"].as_u64().unwrap() as u32;
+        // Points in degrees: a pixel is a hundredth of a degree wide and tall.
+        let corner = |c: f64, r: f64| json!([c, r, 10.0 + 0.01 * c, 50.0 - 0.01 * r]);
+        let points = json!([corner(0.0, 0.0), corner(40.0, 0.0), corner(0.0, 20.0), corner(40.0, 20.0)]);
+        let name = app.session.map().layer(id).unwrap().name.clone();
+        app.session
+            .run("raster.georeference", &json!({"layer": name, "transform": "affine", "points": points, "keepSource": true}))
+            .unwrap();
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        let click = |app: &mut RustGisApp, x: f64, y: f64| {
+            app.workflow.pick = Some(Pick {
+                purpose: GCP_PURPOSE,
+                needed: 2,
+                points: vec![rustgis_engine::geom::Coord::new(x, y), rustgis_engine::geom::Coord::new(11.0, 51.0)],
+            });
+            georef_pick(app);
+        };
+        // The place of pixel (10, 5).
+        click(&mut app, 10.1, 49.95);
+        assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
+        let row = app.workflow.georef.last().expect("a row is added");
+        let (col, line): (f64, f64) = (row.1[0].parse().unwrap(), row.1[1].parse().unwrap());
+        assert!((col - 10.0).abs() < 0.05 && (line - 5.0).abs() < 0.05, "{row:?}");
+        // Beside the image: nothing is added.
+        let rows = app.workflow.georef.len();
+        click(&mut app, 12.0, 49.95);
+        assert_eq!(app.workflow.georef.len(), rows);
+        assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("outside the image")), "{:?}", app.workflow.error);
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #5468: on a fitted scan the image points are drawn where the fit places them (the end of the residual line),

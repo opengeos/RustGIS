@@ -16717,3 +16717,83 @@ fn area_archive_restore_cannot_invalidate_a_saved_filter() {
     assert!(result.is_err_and(|error| error.to_string().contains("area is ambiguous")));
     assert_eq!(session.map().layer(id).unwrap().dataset.features[0], clean);
 }
+
+/// A place on a fitted scan is taken back to the file's pixel through the layer's kept fit (#5493): the pixel whose map
+/// position is the place, for every transform and whether the fit's system is the output's or another one.
+#[test]
+fn a_place_on_a_fitted_scan_is_taken_back_to_its_file_pixel() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-pixel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("plate.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    // A turned and sheared placement, so the way back is not a shift.
+    let place = |c: f64, r: f64| (500_000.0 + 10.0 * c + 2.0 * r, 4_000_000.0 - 10.0 * r + 1.0 * c);
+    let points: Vec<Value> = [0.0, 13.0, 26.0, 40.0]
+        .iter()
+        .flat_map(|&c| [0.0, 7.0, 13.0, 20.0].map(|r| (c, r)))
+        .map(|(c, r)| {
+            let (x, y) = place(c, r);
+            json!([c, r, x, y])
+        })
+        .collect();
+    let utm = rustgis_data::raster::Crs::parse_coded("32613").unwrap();
+    let lonlat = |x: f64, y: f64| {
+        let at = utm.transformer().unwrap().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        (at.x, at.y)
+    };
+    for (transform, crs) in [
+        ("similarity", None),
+        ("affine", None),
+        ("projective", None),
+        ("polynomial2", None),
+        ("polynomial3", None),
+        ("spline", None),
+        ("affine", Some(4326)),
+    ] {
+        let mut s = world();
+        s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+        let mut ask = json!({"layer": "plate", "transform": transform, "pointsCrs": 32613, "points": points, "keepSource": true});
+        if let Some(crs) = crs {
+            ask["crs"] = json!(crs);
+        }
+        s.run("raster.georeference", &ask).unwrap();
+        // Similarity can't hold the shear: only the others are exact, and the check is on the ones that can.
+        let exact = transform != "similarity";
+        for (c, r) in [(1.0, 1.0), (20.0, 10.0), (38.5, 18.25), (10.0, 15.0)] {
+            let (x, y) = place(c, r);
+            let (lon, lat) = lonlat(x, y);
+            let got = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": lon, "lat": lat}));
+            if !exact {
+                assert!(got.is_ok(), "{transform}: {got:?}");
+                continue;
+            }
+            let got = got.unwrap_or_else(|e| panic!("{transform} {crs:?} ({c}, {r}): {e}"));
+            let (gc, gr) = (got["column"].as_f64().unwrap(), got["row"].as_f64().unwrap());
+            assert!((gc - c).abs() < 0.02 && (gr - r).abs() < 0.02, "{transform} {crs:?}: ({c}, {r}) came back as ({gc}, {gr})");
+        }
+        // Past the image's edge, or anywhere off the scan, is refused, and the layers stay as they are.
+        let (x, y) = place(60.0, 10.0);
+        let (lon, lat) = lonlat(x, y);
+        let e = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": lon, "lat": lat})).unwrap_err();
+        assert!(e.contains("outside the image"), "{e}");
+    }
+    // A scan with no fit kept, a missing layer and parameters that are not numbers are errors, not panics.
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    let before = s.map().layers.len();
+    let e = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": 1, "lat": 2})).unwrap_err();
+    assert!(e.contains("no fit kept"), "{e}");
+    for p in [
+        json!({"layer": "nope", "lon": 1, "lat": 2}),
+        json!({"layer": "plate"}),
+        json!({"layer": "plate", "lon": "x", "lat": null}),
+        json!({"lon": 1, "lat": 2}),
+    ] {
+        assert!(s.run("raster.georefPixel", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.map().layers.len(), before);
+    std::fs::remove_dir_all(&dir).ok();
+}

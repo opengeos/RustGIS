@@ -71,6 +71,10 @@ pub fn commands() -> Vec<C> {
         C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into)).params(
             r#"{"points": [[column, row, x, y, on?], …] (column and row in the file's pixels; on: 1/0 or true/false, default on), "transform"?: "similarity"|"affine"|"projective"|"polynomial2"|"polynomial3"|"spline" (default: similarity under 3 points, else affine), "compare"?: bool (fit every transform and recommend one; transform and leaveOneOut are then ignored), "leaveOneOut"?: bool (default true)}"#,
         ),
+        // Where a place on a fitted scan lies in its file: a reading of the layer's kept fit, no project change.
+        C::new("raster.georefPixel", "Georeference Pixel", "Imagery › Alignment", georef_pixel).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
+            r#"{"layer": raster name|id (a scan with its fit kept by keepSource), "lon": longitude in degrees, "lat": latitude in degrees; answers {column, row} in the file's pixels (the pixels the points are given in), taken back through the layer's own fit, or an error when the place is outside the image}"#,
+        ),
         // Reading and writing a control point file is text in, text out: the program picks the file.
         C::new("raster.gcpRead", "Read Control Points", "Imagery › Alignment", gcp_read).roles(&[]).effects(crate::policy::Effects::NONE).view().params(
             r#"{"text": the file's text (QGIS .points, an IIIF Georeference Annotation, or CSV/TXT; up to 8 MB and 1000 points), "format"?: "points"|"iiif"|"csv" (default: what the text looks like), "offset"?: zero-based first point, "limit"?: 1..100 points}. Answers the file's format, count, target (the width and height in pixels of the image an IIIF annotation was made for, or null), points ([[column, row, x, y, on], …], as raster.gcpFit takes them), crs (the system of x and y when the file gives one; an IIIF annotation: EPSG:4326) and transformation (the transform the file names, as raster.gcpFit calls it, or null); rows it can't read are said, with their lines. With neither offset nor limit the full, backwards-compatible answer is returned. MCP's default result budget is 40,000 bytes: give either paging parameter for at most 100 points and total_points, offset, truncated and next_offset continuation metadata"#,
@@ -1931,6 +1935,30 @@ fn fit_answer(pts: &[Gcp], kind: Option<Kind>, leave_one_out: bool) -> CmdResult
     };
     let r = georef::assess(kind, pts, leave_one_out)?;
     fit_report(&r)
+}
+
+/// `raster.georefPixel`: the file's pixel under a place on a fitted scan. The scan shows the warp's pixels, so a click on
+/// it is taken back through the fit it was warped by (the layer's kept one, whole or none). Fits the saved points again,
+/// at most [`georef::MAX_POINTS`]: no wait worth a Cancel.
+fn georef_pixel(s: &mut Session, p: &Value) -> CmdResult {
+    let name = raster_name(s.map(), p)?;
+    let layer = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).ok_or_else(|| format!("no raster layer '{name}'"))?;
+    let saved = layer.georef.as_ref().ok_or("this layer has no fit kept: fit it with keepSource first")?;
+    let (lon, lat) = match (f(p, "lon"), f(p, "lat")) {
+        (Some(lon), Some(lat)) => (lon, lat),
+        _ => return Err("lon and lat are required: numbers, in degrees".into()),
+    };
+    let (width, height) = fit_source_size(saved).ok_or("the kept fit doesn't say the size of its picture: fit it again")?;
+    let kind = ps(saved, "transform").and_then(Kind::parse).ok_or("the kept fit has no transform")?;
+    let points_crs = crs_param_read(saved, "pointsCrs")?.0.unwrap_or(Crs::LonLat);
+    let crs = crs_param_read(saved, "crs")?.0.unwrap_or(points_crs);
+    let fit = georef::fit(kind, &gcps(saved)?)?;
+    let (column, row) =
+        warp::file_position(&fit, points_crs, crs, lon, lat)?.ok_or("that place can't be taken back to the file's pixels")?;
+    if !(0.0..width as f64).contains(&column) || !(0.0..height as f64).contains(&row) {
+        return Err("that place is outside the image".into());
+    }
+    Ok(json!({"column": column, "row": row}))
 }
 
 /// `raster.gcpRead`: the control points a file's text holds (see [`rustgis_data::gcp_file`]). Bounded by its 8 MB and
