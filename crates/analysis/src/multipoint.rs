@@ -2,30 +2,55 @@
 
 use geo::coordinate_position::CoordPos;
 use geo::kernels::{Kernel, Orientation, RobustKernel};
-use geo::{Coord, LineString, MultiPoint, MultiPolygon};
+use geo::{Coord, LineString, MultiPoint, MultiPolygon, Point};
 
 /// Whether `polygons` contain `points` (OGC: none outside, and at least one in the interior),
 /// however each ring is wound: a ring holds what it winds around, and a hole takes that out of its
 /// own polygon. geo's `Contains` for the same pair sums the winding of all rings together, which
 /// counts a point in a hole wound the same way as its exterior ring as inside.
 ///
-/// The points are sorted by y once, so each ring segment is compared only with those it spans.
+/// The points go in batches, each larger than the last, so one outside is found without placing all
+/// of them. Each batch is sorted by y, so a ring segment is compared only with the points it spans.
+/// Where most segments span most points that is still points times segments, as in geo's index, and
+/// nothing looks at Cancel meanwhile.
 pub(crate) fn contains_points(polygons: &MultiPolygon<f64>, points: &MultiPoint<f64>) -> bool {
+    let mut left = points.0.as_slice();
+    let mut size = FIRST_BATCH;
+    let mut inside = false;
+    while !left.is_empty() {
+        let (batch, rest) = left.split_at(size.min(left.len()));
+        let placed = place(polygons, batch);
+        if placed.contains(&CoordPos::Outside) {
+            return false;
+        }
+        inside |= placed.contains(&CoordPos::Inside);
+        left = rest;
+        size = size.saturating_mul(BATCH_GROWTH);
+    }
+    inside
+}
+
+/// The points placed first, and how many times larger each batch is than the one before.
+const FIRST_BATCH: usize = 16;
+const BATCH_GROWTH: usize = 16;
+
+/// Where each of the points lies in the polygons, in order of y.
+fn place(polygons: &MultiPolygon<f64>, points: &[Point<f64>]) -> Vec<CoordPos> {
     let mut sorted: Vec<Coord<f64>> = points.iter().map(|p| p.0).collect();
     sorted.sort_unstable_by(|a, b| a.y.total_cmp(&b.y));
     let mut placed = vec![CoordPos::Outside; sorted.len()];
-    let mut ring = Ring { winding: vec![None; sorted.len()], met: Vec::new() };
+    let mut scan = RingScan { winding: vec![None; sorted.len()], met: Vec::new() };
     // The points in or on the exterior ring at hand, and where its holes leave them.
     let mut part: Vec<(usize, CoordPos)> = Vec::new();
     for polygon in polygons {
         part.clear();
-        ring.place(polygon.exterior(), &sorted, |i, pos| part.push((i, pos)));
+        scan.place(polygon.exterior(), &sorted, |i, pos| part.push((i, pos)));
         if part.is_empty() {
             continue;
         }
         part.sort_unstable_by_key(|&(i, _)| i);
         for hole in polygon.interiors() {
-            ring.place(hole, &sorted, |i, pos| {
+            scan.place(hole, &sorted, |i, pos| {
                 let found = part.binary_search_by_key(&i, |&(i, _)| i).ok().and_then(|at| part.get_mut(at));
                 if let Some((_, held @ CoordPos::Inside)) = found {
                     *held = if pos == CoordPos::Inside { CoordPos::Outside } else { pos };
@@ -40,20 +65,20 @@ pub(crate) fn contains_points(polygons: &MultiPolygon<f64>, points: &MultiPoint<
             }
         }
     }
-    !placed.contains(&CoordPos::Outside) && placed.contains(&CoordPos::Inside)
+    placed
 }
 
 /// Scratch for placing sorted points against one ring at a time.
-struct Ring {
+struct RingScan {
     /// Each point's winding number about the ring, or [`ON_RING`]; `None` until a segment counts.
     winding: Vec<Option<i64>>,
-    /// The points with a winding number, each once: the ones to read and reset.
+    /// The points with a winding number, each once: `place` reads and resets them at a ring's end.
     met: Vec<usize>,
 }
 
 const ON_RING: i64 = i64::MAX;
 
-impl Ring {
+impl RingScan {
     /// Calls `found` with each of the `sorted` points inside the ring or on it.
     fn place(&mut self, ring: &LineString<f64>, sorted: &[Coord<f64>], mut found: impl FnMut(usize, CoordPos)) {
         for line in ring.lines() {
@@ -112,5 +137,9 @@ mod tests {
         assert!(!holds(&[(1.0, 1.0), (6.5, 6.5)]), "one in the hole, outside the part in it");
         assert!(!holds(&[(1.0, 1.0), (1.0, 5.0)]), "one outside every part");
         assert!(!holds(&[]), "no points");
+        // Past the first batch: one outside, and the only one inside.
+        let corner = vec![(4.0, 4.0); FIRST_BATCH];
+        assert!(!holds(&[corner.as_slice(), &[(1.0, 1.0), (6.5, 6.5)]].concat()), "one in the hole, in the second batch");
+        assert!(holds(&[corner.as_slice(), &[(1.0, 1.0)]].concat()), "the one inside, in the second batch");
     }
 }
