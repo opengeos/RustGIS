@@ -205,3 +205,27 @@ fn a_web_raster_wholly_transparent_is_not_fetched() {
     let done = fetch.recv_timeout(std::time::Duration::from_secs(5)).expect("shown, its header is asked for");
     done(Err("test fetch released".into()));
 }
+
+/// A transparent, unselected labelled layer with merged or inverted polygons emits no
+/// approximation notices for the skipped drawing, while a visible one does.
+#[test]
+fn a_transparent_labelled_layer_emits_no_merge_or_invert_notices() {
+    let (mut m, view, _, square) = hill_and_square();
+    m.projection = rustgis_map::Projection::Globe;
+    if let Some(l) = m.layer_mut(square) {
+        l.labels.enabled = true;
+        l.merged = true;
+        l.inverted = true;
+    }
+    see_through(&mut m, square, 100.0, false);
+    approximations::take();
+    render(&mut m, &view).unwrap();
+    let silent = approximations::take();
+    assert!(silent.is_empty(), "transparent labelled layer should emit no merge/invert notices: {silent:?}");
+
+    see_through(&mut m, square, 50.0, false);
+    approximations::take();
+    render(&mut m, &view).unwrap();
+    let shown = approximations::take();
+    assert!(!shown.is_empty(), "visible layer emits merge/invert notices on the globe");
+}

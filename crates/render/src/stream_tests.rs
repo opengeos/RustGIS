@@ -3413,10 +3413,13 @@ fn a_streamed_layer_wholly_transparent_is_not_read() {
     map.layers[0] = streamed(&map.layers[0], 0);
     map.layers[0].transparency = 100.0;
     let view = View { width: 320.0, height: 240.0, pixels_per_point: 1.0, camera: map.camera, sky: false };
+    let tilted = View { camera: Camera { pitch: 60.0, ..map.camera }, ..view };
     for backend in [Backend::Cpu, Backend::Gpu] {
         assert!(render_with_backend(&mut map, &view, true, backend).is_some(), "{backend:?}");
         assert!(map.layers[0].source.as_ref().unwrap().error.is_none(), "{backend:?}");
     }
+    assert!(render(&mut map, &tilted).is_some(), "tilted view skips snapshot traversal");
+    assert!(map.layers[0].source.as_ref().unwrap().error.is_none(), "tilted view leaves no error");
     map.layers[0].transparency = 50.0;
     assert!(render(&mut map, &view).is_none(), "shown, it is read");
     let info = map.layers[0].source.as_ref().unwrap().info().unwrap().clone();

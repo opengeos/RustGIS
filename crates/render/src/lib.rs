@@ -2922,6 +2922,7 @@ pub(crate) fn is_local_shapefile(source: &rustgis_map::source::SourceLayer) -> b
 fn needs_tilted_snapshot(map: &Map, layer: &rustgis_map::Layer, complete_layers: &std::collections::HashSet<u32>, scale: f64) -> bool {
     complete_layers.contains(&layer.id)
         && map.draws_at(layer, scale)
+        && (map.layer_opacity(layer) > 0.0 || layer.labels.enabled || !layer.selection.is_empty())
         && layer.source.as_ref().and_then(|s| s.chunk_source()).is_some()
         && (stands_up(map, layer) || (layer.geometry_type() == GeometryType::Polygon && layer.extrusion.is_some()))
 }
@@ -7006,7 +7007,15 @@ fn render_frame_attempt(
         // The water under the shore band, read only when its layer is drawn; shore tiles on
         // their way leave the frame pending, for the band to be drawn once they land.
         let shore = shore_of
-            .filter(|(id, _)| map.layers.get(li).is_some_and(|l| l.id == *id && l.visible && l.in_scale_range(scale) && !held.contains(id)))
+            .filter(|(id, _)| {
+                map.layers.get(li).is_some_and(|l| {
+                    l.id == *id
+                        && l.visible
+                        && l.in_scale_range(scale)
+                        && !held.contains(id)
+                        && l.opacity() * group_opacity.get(&l.id).copied().unwrap_or(1.0) > 0.0
+                })
+            })
             .and_then(|(_, darkness)| {
                 let (water, pending) = frame_water(map, view, &labels_to)?;
                 tile_out.pending |= pending;
@@ -7539,9 +7548,9 @@ fn render_frame_attempt(
         let mut target = match (offscreen, records, reserved) {
             (true, true, Some(pic)) => Canvas::recording_on(pic),
             (true, false, Some(pic)) => Canvas::padded(pic, pad),
-            (true, true, None) => pm.sub(w, h)?,
             // Wholly transparent, nothing is drawn on it (see `shows`).
-            (true, false, None) if !draws => Canvas::new(1, 1)?,
+            (true, _, None) if !draws => Canvas::new(1, 1)?,
+            (true, true, None) => pm.sub(w, h)?,
             (true, false, None) => Canvas::new(w, h)?,
             (false, ..) => Canvas::new(1, 1)?,
         };
@@ -7837,14 +7846,15 @@ fn render_frame_attempt(
             // themselves (`unmerged`). On the flat map only: the globe and its drape draw them apart. A
             // layer read in place draws apart, as its batches and views change every frame, and so
             // does one larger than memory allows merging; all three said.
-            if let Some(why) = layer.merged_apart() {
+            if draws && let Some(why) = layer.merged_apart() {
                 approximations::merged_kept_not_drawn(&layer.name, why);
             }
             let on_globe = globe.is_some() || DRAPING_GLOBE.with(std::cell::Cell::get);
-            if layer.merges() && on_globe {
+            if draws && layer.merges() && on_globe {
                 approximations::merged_on_the_globe(&layer.name);
             }
-            let merging = layer.merges() && !on_globe;
+            // (False for a layer wholly transparent, which draws no fills or strokes.)
+            let merging = draws && layer.merges() && !on_globe;
             if merging && in_place {
                 approximations::merged_read_in_place(&layer.name);
             }
@@ -7852,8 +7862,7 @@ fn render_frame_attempt(
             if merging && !in_place && !merge_room {
                 approximations::merged_past_memory(&layer.name);
             }
-            // (None for a layer wholly transparent, which draws no fills or strokes.)
-            let merged = (merging && !in_place && merge_room && draws)
+            let merged = (merging && !in_place && merge_room)
                 .then(|| {
                     let kept: Vec<usize> = (0..unmerged.len())
                         .filter(|&r| rows.get(r) == Some(&true) && unmerged.get(r).is_some_and(Option::is_some))
@@ -7878,7 +7887,7 @@ fn render_frame_attempt(
                     made
                 })
                 .flatten();
-            if merging && !in_place && merged.is_none() && draws {
+            if merging && !in_place && merged.is_none() {
                 // Drawn apart for want of memory: a frame kept from it would go on drawing the
                 // layer apart, unsaid, once there is room.
                 shadow_left_out = true;
@@ -7909,10 +7918,10 @@ fn render_frame_attempt(
             // features themselves. On the flat map only, and not a layer read in place, whose
             // batches would each fill the view; all said, as is a layer whose rings in view are
             // more than memory allows copying.
-            if let Some(why) = layer.inverted_apart_on(on_globe, in_place) {
+            if draws && let Some(why) = layer.inverted_apart_on(on_globe, in_place) {
                 approximations::inverted_not_drawn(&layer.name, why);
             }
-            let inverted = (layer.inverts() && !on_globe && !in_place && draws)
+            let inverted = (draws && layer.inverts() && !on_globe && !in_place)
                 .then(|| {
                     // A tilted view's bands each show what the whole view does.
                     let view_box = TILTED_VIEW.with(std::cell::Cell::get).unwrap_or_else(|| cull_extent(view, 0.0));
