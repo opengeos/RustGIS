@@ -2276,6 +2276,20 @@ fn a_bivariate_key_is_set_in_the_format_pane() {
     // Emptied, the usual order again.
     assert!(type_in("X classes", " ", true).x_classes.is_empty());
     assert_eq!(h.state().session.undo_depth(), undo + 5, "one step each");
+    // Emptied again, or typed as it is drawn, the box still shows the order drawn.
+    for text in [" ", "High,Low"] {
+        h.get_by_role_and_label(Role::TextInput, "X classes").focus();
+        h.run_steps(2);
+        let all =
+            egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND };
+        h.event(all);
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+        let shown = h.get_by_role_and_label(Role::TextInput, "X classes").value();
+        assert_eq!(shown.as_deref(), Some("High, Low"), "after '{text}'");
+    }
 }
 
 /// A colorbar's text size is typed and its decimals picked in the Format pane through

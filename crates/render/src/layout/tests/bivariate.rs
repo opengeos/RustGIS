@@ -162,7 +162,7 @@ fn a_key_draws_nothing_outside_its_box() {
 
 #[test]
 fn titles_and_shares_without_the_room_are_said() {
-    let map = nine();
+    let mut map = nine();
     let lost = |change: fn(&mut BivariateKey)| {
         let (layout, id) = keyed(&map, change);
         let losses = crate::layout::text_losses(&layout, std::slice::from_ref(&map), 96.0, &PageInfo::default());
@@ -185,6 +185,10 @@ fn titles_and_shares_without_the_room_are_said() {
     assert_eq!(lost(|key| (key.text_size, key.shares) = (30.0, true)).as_deref(), Some(said));
     let shares = |key: &mut BivariateKey| (key.text_size, key.shares, key.color) = (30.0, true, Some(rustgis_map::Rgba([0, 0, 0, 0])));
     assert_eq!(lost(shares).as_deref(), Some(said));
+    // No size would write shares that can't be counted, which is said apart.
+    map.layers[0].dataset.windowed = true;
+    let (layout, _) = keyed(&map, |key| (key.text_size, key.shares) = (30.0, true));
+    assert!(crate::layout::text_losses(&layout, std::slice::from_ref(&map), 96.0, &PageInfo::default()).is_empty());
 }
 
 /// A layer drawn another way since, or gone, leaves a grey placeholder, which an export says.

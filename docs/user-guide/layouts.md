@@ -1091,8 +1091,10 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   says that order. The boxes part the classes at commas: a class with a comma in its name is put in
   order by a command, in `"xClasses"` or `"yClasses"`. Another layer whose classes an order doesn't
   name drops that order, which a notice says. **Shares** writes in each cell its share of the
-  features the map draws in the key's classes, in black or white, whichever stands out; the shares
-  add up to 100%.
+  features in the key's classes, in black or white, whichever stands out, adding up to 100%: those
+  a legend's **Feature counts** count, wherever the frame looks. A layer whose features they don't
+  count (read from a database, over the web or a view at a time, or in Unique Values by an
+  expression over too many features and classes) has no shares, which a notice says.
   The key follows the layer's colours. A combination that no class has, or whose class is switched
   off, is an empty outlined cell, and a class of missing values (`<Null>`) has no cell: a notice
   says so, as an export does. When the layer is removed, or drawn another way so that it no longer

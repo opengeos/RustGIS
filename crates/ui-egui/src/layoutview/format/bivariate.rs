@@ -68,13 +68,20 @@ pub(super) fn bivariate_rows(
         let input_label =
             ui.label(label).on_hover_text(tl!("The axis' classes, low to high, separated by commas; empty for the usual order"));
         if let Some(text) = text_field(app, ui, (li, id, field), &order, false, input_label.id) {
-            update(app, json!({field: order_named(&text)}));
+            let named = order_named(&text);
+            let settled = named == json!([]) || named == order_named(&order);
+            update(app, json!({field: named}));
+            // The usual order, or the one drawn already: the box goes back to it, as one the
+            // command refused would stay.
+            if settled {
+                app.layout.sent.remove(&(li, id, Field::Own(field)));
+            }
         }
         ui.end_row();
     }
     let input_label = ui.label(tl!("Shares"));
     let mut shares = key.shares;
-    let hint = tl!("Write each cell's share of the features drawn");
+    let hint = tl!("Write each cell's share of the layer's features, wherever the frame looks");
     if ui.checkbox(&mut shares, "").labelled_by(input_label.id).on_hover_text(hint).changed() {
         update(app, json!({"shares": shares}));
     }

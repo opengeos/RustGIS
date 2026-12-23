@@ -2,7 +2,7 @@
 //! arrow and a title along each axis.
 
 use super::*;
-use rustgis_map::layout::{BivariateCell, BivariateGrid, BivariateKey, bivariate_grid, chart_ink_on};
+use rustgis_map::layout::{BivariateCell, BivariateGrid, BivariateKey, bivariate_grid, chart_ink_on, shares_unread};
 
 /// A title's line height, and the room an arrow takes between the grid and the title, as multiples
 /// of the text's size.
@@ -217,7 +217,10 @@ pub(super) fn bivariate_map<'a>(layout: &Layout, maps: &'a [Map], key: &Bivariat
 /// ([`bivariate_plan`]). One drawn as its placeholder says nothing of them, nor of its titles one
 /// without ink, whose shares are written in an ink of their own.
 pub(super) fn bivariate_cut(layout: &Layout, maps: &[Map], key: &BivariateKey, r: Rect, ppp: f32) -> bool {
-    let Some(grid) = bivariate_map(layout, maps, key).and_then(|m| bivariate_shown(m, key)) else { return false };
-    let plan = bivariate_plan(r, key, &grid, ppp);
-    if key.color.is_some_and(|c| c.a() == 0) { key.shares && !plan.shares } else { plan.cut }
+    let Some(map) = bivariate_map(layout, maps, key) else { return false };
+    let Some(grid) = bivariate_shown(map, key) else { return false };
+    // Shares that can't be counted are said as such: no size would write them.
+    let shares = key.shares && map.layer_by_name(&key.layer).is_some_and(|l| shares_unread(l).is_none());
+    let plan = bivariate_plan(r, &BivariateKey { shares, ..key.clone() }, &grid, ppp);
+    if key.color.is_some_and(|c| c.a() == 0) { shares && !plan.shares } else { plan.cut }
 }

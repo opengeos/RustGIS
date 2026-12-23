@@ -122,8 +122,8 @@ impl BivariateGrid {
 
     /// Each cell's share of the features its classes draw, in tenths of a percent, from the number
     /// each class of the layer has (`counts`, in the order of its list). They add up to 1000: what
-    /// rounding down leaves goes to the cells that lose most by it. `None` for a cell with no class
-    /// drawn, and for every cell when no feature is.
+    /// rounding down leaves goes to the cells that lose most by it. Each is 0 when no feature is drawn;
+    /// `None` for a cell with no class drawn.
     pub fn shares(&self, counts: &[u64]) -> Vec<Option<u32>> {
         let of = |c: &BivariateCell| match c {
             BivariateCell::Class(i, _) => Some(u128::from(counts.get(*i).copied().unwrap_or(0))),
@@ -131,7 +131,7 @@ impl BivariateGrid {
         };
         let total: u128 = self.cells.iter().filter_map(of).sum();
         if total == 0 {
-            return vec![None; self.cells.len()];
+            return self.cells.iter().map(|c| of(c).map(|_| 0)).collect();
         }
         let mut shares: Vec<Option<u32>> =
             self.cells.iter().map(|c| of(c).map(|n| u32::try_from(n * 1000 / total).unwrap_or(1000))).collect();
@@ -390,7 +390,7 @@ pub fn bivariate_said(l: Option<&Layer>, key: &BivariateKey, name: &str) -> Vec<
 
 /// Why the features of `l` can't be counted by class, when they can't: read a part at a time from
 /// a source that isn't read whole for a page, or too many to class by an expression.
-fn shares_unread(l: &Layer) -> Option<String> {
+pub fn shares_unread(l: &Layer) -> Option<String> {
     let mut features = l.dataset.features.len();
     if l.dataset.windowed {
         let Some(source) = l.source.as_ref().and_then(|s| s.count_source()) else {
@@ -669,12 +669,33 @@ mod tests {
     }
 
     #[test]
+    fn shares_that_cant_be_counted_are_said() {
+        let mut l = layer(&["1-1", "2-1", "1-2", "2-2"]);
+        let said = |l: &Layer, shares: bool| bivariate_said(Some(l), &BivariateKey { shares, ..BivariateKey::new(1, "Two".into()) }, "K");
+        assert_eq!(said(&l, true), [""; 0]);
+        let Renderer::Unique { expression, .. } = &mut l.renderer else { panic!() };
+        *expression = Some("class".into());
+        assert_eq!(said(&l, true), [""; 0], "few enough to class");
+        // Past the steps classing by an expression may take.
+        let row = l.dataset.features.iter().next().unwrap().clone();
+        l.dataset.features = vec![row; crate::symbology::MAX_LEGEND_STEPS / 4 + 1].into();
+        let many = "the bivariate key \"K\" writes no shares: 'Two' has too many features to class by its expression";
+        assert_eq!(said(&l, true), [many]);
+        // Read a part at a time, from no source that can be read whole.
+        l.dataset.windowed = true;
+        let part =
+            "the bivariate key \"K\" writes no shares: 'Two' is read from its source a part at a time, so its features aren't counted";
+        assert_eq!(said(&l, true), [part]);
+        assert_eq!(said(&l, false), [""; 0], "none asked for");
+    }
+
+    #[test]
     fn shares_add_up_to_a_hundred_percent_of_the_classes_drawn() {
         let mut l = layer(&["1-1", "2-1", "1-2", "2-2"]);
         let grid = bivariate_grid(&l, &[], &[]).unwrap();
         // The fallback's features, last, are no cell's.
         assert_eq!(grid.shares(&[1, 1, 1, 0, 50]), [Some(334), Some(333), Some(333), Some(0)]);
-        assert_eq!(grid.shares(&[0, 0, 0, 0, 9]), [None; 4]);
+        assert_eq!(grid.shares(&[0, 0, 0, 0, 9]), [Some(0); 4]);
         assert_eq!(grid.shares(&[u64::MAX, u64::MAX, 0, 0]), [Some(500), Some(500), Some(0), Some(0)]);
         let Renderer::Unique { off, .. } = &mut l.renderer else { panic!() };
         off.insert("2-2".into());
