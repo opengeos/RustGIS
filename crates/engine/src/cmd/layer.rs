@@ -4557,7 +4557,7 @@ fn stamped(path: &str) -> (Option<Vec<(std::ffi::OsString, u64, Option<std::time
     let Some(mut stamp) = file_stamp_beside(path) else { return (None, Vec::new()) };
     let tiles =
         if rustgis_data::vpc::is_vpc_name(path) { rustgis_data::vpc::tile_paths(Path::new(path)).unwrap_or_default() } else { Vec::new() };
-    stamp.extend(rustgis_data::vpc::tile_stamps(&tiles));
+    stamp.extend(rustgis_data::vpc::tile_stamps(Path::new(path), &tiles));
     stamp.sort();
     (Some(stamp), tiles)
 }
@@ -4567,7 +4567,7 @@ fn stamped(path: &str) -> (Option<Vec<(std::ffi::OsString, u64, Option<std::time
 #[cfg(not(target_arch = "wasm32"))]
 fn stamp_with(path: &str, tiles: &[std::path::PathBuf]) -> Option<Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)>> {
     let mut stamp = file_stamp_beside(path)?;
-    stamp.extend(rustgis_data::vpc::tile_stamps(tiles));
+    stamp.extend(rustgis_data::vpc::tile_stamps(Path::new(path), tiles));
     stamp.sort();
     Some(stamp)
 }

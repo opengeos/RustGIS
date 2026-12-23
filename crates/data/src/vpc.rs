@@ -568,6 +568,8 @@ fn listed_crs(
 /// Data's opening made ahead) only while they are as they were ([`tile_stamps`]). `None` when
 /// the list can't be read.
 pub fn tile_paths(path: &Path) -> Option<Vec<PathBuf>> {
+    // Checked as the reader checks it, under a run's guard (#5300).
+    crate::open_guard::check(path).ok()?;
     regular(path).ok()?;
     let mut text = Vec::new();
     std::fs::File::open(path).ok()?.take(MAX_VPC_BYTES + 1).read_to_end(&mut text).ok()?;
@@ -578,10 +580,12 @@ pub fn tile_paths(path: &Path) -> Option<Vec<PathBuf>> {
     Some(found.into_iter().map(|tile| tile.path).collect())
 }
 
-/// The size and modification time of each of the tile files `paths` ([`tile_paths`]), by path:
-/// a tile that can't be looked at is left out, as a list's read leaves it out too.
-pub fn tile_stamps(paths: &[PathBuf]) -> Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)> {
+/// The size and modification time of each of the tile files `paths` that `list` names
+/// ([`tile_paths`]), by path: a tile that can't be looked at, or that a run's guard refuses as the
+/// list would be refused, is left out, as a list's read leaves it out or refuses it too.
+pub fn tile_stamps(list: &Path, paths: &[PathBuf]) -> Vec<(std::ffi::OsString, u64, Option<std::time::SystemTime>)> {
     let stamps = paths.iter().filter_map(|path| {
+        crate::open_guard::check_named_by(path, list).ok()?;
         let m = std::fs::metadata(path).ok()?;
         Some((path.clone().into_os_string(), m.len(), m.modified().ok()))
     });
@@ -1732,13 +1736,34 @@ mod tests {
         dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
         let list = dir.list(&["../tiles/a.las", "../tiles/gone.las"]);
         let paths = tile_paths(&list).unwrap();
-        let before = tile_stamps(&paths);
+        let before = tile_stamps(&list, &paths);
         assert_eq!((paths.len(), before.len()), (2, 1));
         dir.tile("a.las", &[(1.0, 2.0, 3.0, 2), (1.5, 2.5, 3.5, 2)], 0);
-        assert_ne!(tile_stamps(&paths), before);
+        assert_ne!(tile_stamps(&list, &paths), before);
         // A tile missing when the list was read and there now changes them too.
-        let changed = tile_stamps(&paths);
+        let changed = tile_stamps(&list, &paths);
         dir.tile("gone.las", &[(1.0, 2.0, 3.0, 2)], 0);
-        assert_ne!(tile_stamps(&paths), changed);
+        assert_ne!(tile_stamps(&list, &paths), changed);
+    }
+
+    /// Under a run's guard, a protected list isn't read for its tiles, and a protected tile isn't
+    /// looked at for its stamp (#5300).
+    #[test]
+    fn stamps_are_taken_only_where_a_guarded_run_may_read() {
+        let dir = Dir::new("guarded-stamps");
+        dir.tile("a.las", &[(1.0, 2.0, 3.0, 2)], 0);
+        let list = dir.list(&["../tiles/a.las"]);
+        let tiles = std::fs::canonicalize(dir.0.join("tiles")).unwrap();
+        let guarded = |protected: PathBuf, f: &dyn Fn() -> usize| {
+            let guard = crate::open_guard::Guard::new(vec![protected], std::slice::from_ref(&list), "run it yourself");
+            crate::open_guard::with_guard(Some(guard), f)
+        };
+        let paths = tile_paths(&list).unwrap();
+        assert_eq!(guarded(tiles, &|| tile_stamps(&list, &paths).len()), 0);
+        assert_eq!(guarded(dir.0.join("elsewhere"), &|| tile_stamps(&list, &paths).len()), 1);
+        // A list in a protected folder isn't read for its tiles.
+        let lists = std::fs::canonicalize(list.parent().unwrap()).unwrap();
+        let guard = crate::open_guard::Guard::new(vec![lists], std::slice::from_ref(&list), "run it yourself");
+        assert!(crate::open_guard::with_guard(Some(guard), || tile_paths(&list)).is_none());
     }
 }
