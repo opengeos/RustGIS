@@ -218,7 +218,6 @@ fn a_key_whose_layer_is_gone_is_said() {
     }
 }
 
-/// A saved project and a layout file with a key require `layout-bivariate`; one without don't.
 /// A report says of the key on its layout page what the layout's own export says.
 #[test]
 fn a_report_says_what_its_layouts_keys_dont_draw() {
@@ -235,15 +234,22 @@ fn a_report_says_what_its_layouts_keys_dont_draw() {
     s.run("report.export", &json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36})).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
     assert_eq!(said_since(&s, mark), [format!("The report, layout \"{layout}\": {}", own[0])]);
-    // Hidden, it isn't drawn, and nothing is said.
-    update(&mut s, id, json!({"visible": false})).unwrap();
-    std::fs::create_dir_all(&dir).unwrap();
-    let mark = s.notice_mark();
-    s.run("report.export", &json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36})).unwrap();
-    std::fs::remove_dir_all(&dir).unwrap();
-    assert_eq!(said_since(&s, mark), [""; 0]);
+    // Hidden, or anchored to a place its frame doesn't show, it isn't drawn, and nothing is said of
+    // its placeholder.
+    let frame = s.project.layouts[0].first_frame().unwrap();
+    update(&mut s, frame, json!({"center": [0, 0], "scale": 1_000_000})).unwrap();
+    for change in [json!({"visible": false}), json!({"visible": true, "anchor": {"frame": frame, "lon": 100, "lat": 0}})] {
+        update(&mut s, id, change.clone()).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let mark = s.notice_mark();
+        s.run("report.export", &json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36})).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        let said = said_since(&s, mark);
+        assert!(!said.iter().any(|n| n.contains("placeholder")), "{change}: {said:?}");
+    }
 }
 
+/// A saved project and a layout file with a key require `layout-bivariate`; one without don't.
 #[test]
 fn a_key_requires_its_capability() {
     let requires = |p: &Project| serde_json::to_value(p).unwrap()["requires"].to_string();

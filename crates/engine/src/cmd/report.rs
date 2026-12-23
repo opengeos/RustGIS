@@ -1631,7 +1631,9 @@ fn say_report_keys(s: &mut Session, drawn: &std::collections::BTreeSet<usize>) {
     let mut said = Vec::new();
     for layout in drawn.iter().filter_map(|li| s.project.layouts.get(*li)) {
         let name = crate::project::short_name(&layout.name);
-        let notes = rustgis_render::layout::colorbars_said(layout, &s.project.maps);
+        // An anchored one whose frame doesn't show its place isn't drawn (#3925).
+        let layout = rustgis_render::layout::anchored_page(layout, &s.project.maps);
+        let notes = rustgis_render::layout::colorbars_said(&layout, &s.project.maps);
         said.extend(notes.into_iter().map(|(_, note)| note.prefixed(&format!("The report, layout \"{name}\""))));
     }
     for note in said {

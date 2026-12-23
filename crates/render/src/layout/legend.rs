@@ -221,6 +221,10 @@ pub(super) fn counted_classes(
     }
     let Some(id) = map.layer_by_name(&key.layer).map(|l| l.id) else { return Some(None) };
     let Some(layer) = map.layers.iter_mut().find(|l| l.id == id) else { return Some(None) };
+    // Before any read: a source that can't be counted by class isn't read whole for nothing.
+    if rustgis_map::layout::shares_unread(layer).is_some() {
+        return Some(None);
+    }
     let mut count = rustgis_map::LegendCount::default();
     if layer.dataset.windowed {
         let Some(source) = layer.source.as_ref().and_then(|s| s.count_source()) else { return Some(None) };

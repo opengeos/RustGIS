@@ -2257,7 +2257,7 @@ fn has_bivariate_shares(e: &rustgis_map::layout::Element) -> bool {
 /// them: an older reader refuses `shares` on a key, or draws the key without them.
 fn command_uses_bivariate_shares(id: &str, params: &Value) -> bool {
     match id {
-        "layout.addElement" | "layout.update" => params.get("shares").is_some(),
+        "layout.addElement" | "layout.update" => params.get("shares").is_some_and(|v| !v.is_null()),
         "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"shares\""], has_bivariate_shares),
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_bivariate_shares)),
         _ => false,
@@ -6198,6 +6198,7 @@ mod tests {
             (&["layout-profile"], "layout.addElement", json!({"kind": "profile"})),
             (&["layout-bivariate"], "layout.addElement", json!({"kind": "bivariate", "layer": "Towns"})),
             (&["layout-bivariate"], "layout.update", json!({"element": 2, "xClasses": null})),
+            (&["layout-bivariate"], "layout.addElement", json!({"kind": "bivariate", "shares": null})),
             (&["layout-bivariate", "layout-bivariate-shares"], "layout.addElement", json!({"kind": "bivariate", "shares": true})),
             (&["layout-bivariate", "layout-bivariate-shares"], "layout.update", json!({"element": 2, "shares": false})),
             (&["layout-profile"], "layout.update", json!({"element": 2, "thickness": 20})),
