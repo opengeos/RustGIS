@@ -52,8 +52,13 @@ fn place(polygons: &MultiPolygon<f64>, points: &[Point<f64>]) -> Vec<CoordPos> {
         for hole in polygon.interiors() {
             scan.place(hole, &sorted, |i, pos| {
                 let found = part.binary_search_by_key(&i, |&(i, _)| i).ok().and_then(|at| part.get_mut(at));
-                if let Some((_, held @ CoordPos::Inside)) = found {
-                    *held = if pos == CoordPos::Inside { CoordPos::Outside } else { pos };
+                if let Some((_, held)) = found {
+                    // In a hole is outside the part, even on its exterior ring or another hole's edge.
+                    if pos == CoordPos::Inside {
+                        *held = CoordPos::Outside;
+                    } else if *held == CoordPos::Inside {
+                        *held = pos;
+                    }
                 }
             });
         }
@@ -141,5 +146,17 @@ mod tests {
         let corner = vec![(4.0, 4.0); FIRST_BATCH];
         assert!(!holds(&[corner.as_slice(), &[(1.0, 1.0), (6.5, 6.5)]].concat()), "one in the hole, in the second batch");
         assert!(holds(&[corner.as_slice(), &[(1.0, 1.0)]].concat()), "the one inside, in the second batch");
+    }
+
+    /// Holes that overlap aren't valid, but files have them: the order they come in doesn't matter.
+    #[test]
+    fn a_point_in_a_hole_is_outside_even_on_the_edge_of_another() {
+        let (a, b) = (square(2.0, 2.0, 4.0).exterior().clone(), square(4.0, 4.0, 4.0).exterior().clone());
+        for holes in [vec![a.clone(), b.clone()], vec![b, a]] {
+            let parts = MultiPolygon(vec![Polygon::new(square(0.0, 0.0, 10.0).exterior().clone(), holes)]);
+            // (6, 5) is on the first square's edge and inside the second; (6, 3) is only on the edge.
+            assert!(!contains_points(&parts, &MultiPoint::from(vec![(1.0, 1.0), (6.0, 5.0)])));
+            assert!(contains_points(&parts, &MultiPoint::from(vec![(1.0, 1.0), (6.0, 3.0)])));
+        }
     }
 }
