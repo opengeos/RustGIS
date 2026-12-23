@@ -70,8 +70,8 @@ and on the desktop GeoPackage too; see [Supported Data Formats](user-guide/data-
 ## Edit a layer and save the result
 
 A third walk-through with the World Atlas: add a point to the *Cities* layer, change a name,
-delete a city, undo that, and save the project with your edits. Press ++ctrl+k++ to find a
-command by name wherever a step doesn't say where it is.
+delete a city, undo that, delete it again, and save the project with your edits.
+Press ++ctrl+k++ to find a command by name wherever a step doesn't say where it is.
 
 1. **Turn editing on.** Click *Cities* in the Layers pane and choose **Edit › Manage Edits › Edit**.
    With editing off, creating features, changing geometry and editing attributes are disabled.
@@ -86,10 +86,10 @@ command by name wherever a step doesn't say where it is.
    enter `name = 'Tokyo'` under *Where* and press *Apply*. Then choose **Edit › Features ›
    Delete** (++delete++). Tokyo disappears from the map and the table.
 5. **Undo.** Choose **Edit › Manage Edits › Undo** (++ctrl+z++). Tokyo comes back, and the new
-   point and the changed name stay. Delete Tokyo again if you want it gone from the saved
-   project. **Edit › Manage Edits › Status** lists what was added, changed and deleted since the
-   last save.
-6. **Save.** Choose **Edit › Manage Edits › Save** (++ctrl+s++). The first save asks where to put
+   point and the changed name stay.
+6. **Delete Tokyo again.** Repeat step 4 so that Tokyo is gone from the saved project.
+   **Edit › Manage Edits › Status** lists what was added, changed and deleted since the last save.
+7. **Save.** Choose **Edit › Manage Edits › Save** (++ctrl+s++). The first save asks where to put
    the `.rgis` project file (**Download** in the web app), which keeps the edited layer with it.
    Open the file again with **Project › Open** to see the point, the changed name and the
    deleted city as you left them.
