@@ -3024,7 +3024,10 @@ fn streamed_inputs_with(
             let narrowed = match narrowed {
                 Some(read) => Some(read),
                 None => fields_alone(l, spec, params, has_environment_extent)
-                    .map(|keep| l.load_fields_counted(&keep))
+                    .map(|fields| match fields {
+                        rustgis_analysis::FieldsRead::Selected(keep) => l.load_fields_counted(&keep),
+                        rustgis_analysis::FieldsRead::All => l.load_all_fields_counted(),
+                    })
                     .transpose()
                     .map_err(|e| rustgis_data::error::ErrorCode::with_context(&e, &l.name))?
                     .flatten(),
@@ -3187,7 +3190,7 @@ fn fields_alone(
     spec: Option<&rustgis_analysis::ToolSpec>,
     params: &Value,
     has_environment_extent: bool,
-) -> Option<Vec<usize>> {
+) -> Option<rustgis_analysis::FieldsRead> {
     if has_environment_extent || l.definition_query.is_some() {
         return None;
     }
@@ -3208,13 +3211,19 @@ fn fields_alone(
 /// Fall back when the bounds can't be placed, when a mask can reach a pole at any longitude,
 /// or when it spans most of both source axes, where a separate spatial read gives little savings.
 /// The mask is polygons unless `any_shape`, where its features' bounds make the area whatever they are.
+///
+/// In longitude/latitude, where the run reads a ring looping around a pole as the area it encloses
+/// (#1354), whose stored vertices lie on the loop, away from much of that area, a mask's loop
+/// widens the area to the pole on its inside, across the source's longitudes. A loop in the layer
+/// read itself can still be left out: the source keeps only features whose stored bounds meet the
+/// box asked for.
 fn clip_extent_request(
     mask: &Dataset,
     crs: Crs,
     bounds: rustgis_geom::Extent,
     any_shape: bool,
 ) -> Result<Option<rustgis_data::source::Request>, String> {
-    use rustgis_geom::{Coord, Extent, lonlat_to_plane, plane_to_lonlat};
+    use rustgis_geom::{Coord, Extent, LoopSide, PoleLoop, lonlat_to_plane, plane_to_lonlat};
 
     if (crs != Crs::LonLat && !works_in(crs))
         || bounds.is_empty()
@@ -3230,9 +3239,23 @@ fn clip_extent_request(
     let source = Extent::from_points(lo, hi);
     let mut area = Extent::EMPTY;
     let mut valid = lo.is_finite() && hi.is_finite();
+    let side = if mask.polygon_on_left { LoopSide::Left } else { LoopSide::Smaller };
+    // One outer ring at a time, in longitude/latitude.
+    let mut ring = Vec::new();
     for (i, row) in mask.features.rows().enumerate() {
         if i.is_multiple_of(256) {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        }
+        if geographic && let Some(rustgis_data::Geometry::Polygon(polys)) = row.geometry() {
+            for outer in polys.iter().filter_map(|rings| rings.first()) {
+                ring.clear();
+                ring.extend(outer.iter().map(|&p| to.point(p).unwrap_or(Coord::new(f64::NAN, f64::NAN))));
+                if let PoleLoop::Inside { north, .. } = rustgis_geom::pole_loop(&ring, side) {
+                    let pole = plane(Coord::new(0.0, if north { 90.0 } else { -90.0 })).y;
+                    area.expand(Coord::new(source.min_x, pole));
+                    area.expand(Coord::new(source.max_x, pole));
+                }
+            }
         }
         if let Some(g) = row.geometry() {
             g.for_each_coord(|p| {
@@ -3987,9 +4010,9 @@ impl Inputs for MapInputs<'_> {
         let opacity = map.layer_opacity(layer);
         // Drawn from its file as the map draws it, under the open guard the layer kept (#4005).
         self.file_within(file_name, |limit| {
-            raster
-                .open_guard
-                .with(|| crate::render::raster_export::export_within(raster, layer.anonymous, min_zoom, max_zoom, opacity, limit))
+            raster.open_guard.with(|| {
+                crate::render::raster_export::export_within(raster, layer.anonymous, layer.tone, min_zoom, max_zoom, opacity, limit)
+            })
         })
     }
     fn dataset(&self, layer: &str) -> Option<&Dataset> {
@@ -10916,6 +10939,82 @@ mod clip_read_tests {
         assert_eq!(a.features.len(), 2);
     }
 
+    /// A mask looping around a pole (#1354) is read as the area it encloses, away from its stored
+    /// vertices: Clip by a loop along 80° N keeps the streamed points north of it, and Spatial Join
+    /// onto it finds them, each read by the area widened to the pole, as the whole read does; an
+    /// ordinary mask is still read by its area.
+    #[test]
+    fn area_reads_keep_what_a_loop_around_a_pole_encloses() {
+        let parallel =
+            |lat: f64| -> Vec<Coord> { (0..12).map(|i| Coord::new(-30.0 * f64::from(i), lat)).chain([Coord::new(0.0, lat)]).collect() };
+        let square = |x: f64, y: f64| {
+            vec![Coord::new(x, y), Coord::new(x + 10.0, y), Coord::new(x + 10.0, y + 2.0), Coord::new(x, y + 2.0), Coord::new(x, y)]
+        };
+        let points = |name: &str, at: &[(f64, f64)]| {
+            let mut ds = Dataset::new(name, GeometryType::Point, vec![]);
+            for &(x, y) in at {
+                ds.push(Some(Geometry::Point(Coord::new(x, y))), vec![]);
+            }
+            ds
+        };
+        let polygons = |name: &str, rings: Vec<Vec<Coord>>| {
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            for r in rings {
+                ds.push(Some(Geometry::Polygon(vec![vec![r]])), vec![]);
+            }
+            ds
+        };
+        // `streamed` read in place from a GeoParquet file, `held` as it is; and the same whole.
+        let sessions = |held: &Dataset, streamed: &Dataset| {
+            let mut narrowed = Session::new(crate::Project::default());
+            narrowed.map_mut().add_dataset(held.clone());
+            let file = format!("{}.parquet", streamed.name);
+            let bytes = source::parquet::write_in(streamed, Crs::LonLat).unwrap();
+            let handle = source::open_bytes(&file, bytes, None).unwrap();
+            narrowed.map_mut().add_streamed(&streamed.name, SourceLayer::from_path(&file, None, handle));
+            let mut whole = Session::new(crate::Project::default());
+            whole.map_mut().add_dataset(held.clone());
+            whole.map_mut().add_dataset(streamed.clone());
+            (narrowed, whole)
+        };
+        let output = |mut s: Session, tool: &str, params: &Value| {
+            s.run("gp.run", &json!({"tool": tool, "params": params})).unwrap();
+            let out = &s.map().layer_by_name(params["output"].as_str().unwrap()).unwrap().dataset;
+            (out.fields.clone(), out.features.clone())
+        };
+
+        // Clip of streamed points by a mask along 80° N: the two north of it, as read whole.
+        let clip = json!({"input": "Pts", "clip": "Mask", "output": "Clipped"});
+        let pts = points("Pts", &[(10.0, 85.0), (100.0, 85.0), (10.0, 70.0)]);
+        let (narrowed, whole) = sessions(&polygons("Mask", vec![parallel(80.0)]), &pts);
+        let (a, b) = (output(narrowed, "clip", &clip), output(whole, "clip", &clip));
+        assert_eq!(a.1.len(), 2);
+        assert_eq!(a, b);
+        // Read by the area from the loop to the pole, across the source's longitudes: not the
+        // points south of it. An ordinary mask is read by its own area, as before.
+        let bounds = Extent::new(10.0, -60.0, 100.0, 85.0);
+        let asked = |mask: &Dataset| {
+            let req = clip_extent_request(mask, Crs::LonLat, bounds, false).unwrap().unwrap();
+            req.extent.unwrap()
+        };
+        let e = asked(&polygons("Mask", vec![parallel(80.0)]));
+        // Within the pad Clip's overlay grid takes.
+        assert!((e.min_y - 80.0).abs() < 1e-4 && e.max_y > 90.0 - 1e-4 && e.min_x <= 10.0 && e.max_x >= 100.0, "{e:?}");
+        let e = asked(&polygons("Mask", vec![square(5.0, 84.0)]));
+        assert!((e.min_y - 84.0).abs() < 1e-4 && (e.max_y - 86.0).abs() < 1e-4, "{e:?}");
+        let far = points("Pts", &[(10.0, 85.0), (100.0, 85.0), (10.0, 70.0), (10.0, -60.0)]);
+        let (narrowed, whole) = sessions(&polygons("Mask", vec![parallel(80.0)]), &far);
+        assert_eq!(output(narrowed, "clip", &clip), output(whole, "clip", &clip));
+
+        // Spatial Join onto the loop of streamed points in it: both, as read whole.
+        let join = json!({"target": "Caps", "join": "Pts", "match": "Intersects", "output": "Joined"});
+        let (narrowed, whole) = sessions(&polygons("Caps", vec![parallel(80.0)]), &points("Pts", &[(10.0, 85.0), (20.0, 86.0)]));
+        let (a, b) = (output(narrowed, "spatialJoin", &join), output(whole, "spatialJoin", &join));
+        let count = a.0.iter().position(|f| f.name == "join_count").unwrap();
+        assert_eq!(a.1.value(0, count).as_f64(), Some(2.0));
+        assert_eq!(a, b);
+    }
+
     /// Spatial Join's refusal of an area too large names the layer whose area it is.
     #[test]
     fn spatial_join_refusal_names_the_area_layer() {
@@ -11256,11 +11355,23 @@ mod fields_alone_tests {
                 s.map_mut().layer_mut(id).unwrap().selection.clear();
             }
 
-            // Join Field without Transfer Fields transfers every field: read whole, which is no slower.
+            // Join Field without Transfer Fields transfers every field: all of them are read, and
+            // no geometry, with the same table and notices as on the layer read whole.
             let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "joinField");
-            let params = json!({"target": "keys", "targetField": "note", "joinTable": "pts"});
+            let params = json!({"target": "keys", "targetField": "note", "joinTable": "pts", "output": "joinedAll"});
             let (data, _) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
             assert_eq!(data["pts"].fields.len(), 4);
+            assert_eq!(data["pts"].features.len(), 300, "{}", path.display());
+            assert!((0..300).all(|r| data["pts"].features.geometry(r).is_none()), "{}", path.display());
+            let cmd = json!({"tool": "joinField", "params": params});
+            let marks = (streamed.notice_mark(), whole.notice_mark());
+            streamed.run("gp.run", &cmd).unwrap();
+            whole.run("gp.run", &cmd).unwrap();
+            let said = |s: &Session, mark| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>();
+            assert_eq!(said(&streamed, marks.0), said(&whole, marks.1), "{}", path.display());
+            let (a, b) = (&streamed.project.tables.last().unwrap().dataset, &whole.project.tables.last().unwrap().dataset);
+            assert_eq!((&a.name, &a.fields), (&b.name, &b.fields), "{}", path.display());
+            assert_eq!(a.features, b.features, "{}", path.display());
 
             // A definition query tests its own fields: the layer is read whole.
             let id = streamed.map().layer_by_name("pts").unwrap().id;
@@ -11277,6 +11388,91 @@ mod fields_alone_tests {
         };
         for file in ["pts.gpkg", "pts.parquet"] {
             check(&dir.join(file));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Join Field without Transfer Fields on a saved layer whose source gained a column reads all
+    /// source fields without geometry, keeping the appended column and matching a whole read.
+    #[test]
+    fn join_field_without_transfer_fields_reads_appended_source_columns() {
+        let dir = std::env::temp_dir().join(format!("rustgis-fields-appended-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let check = |name: &str| {
+            let path = dir.join(name);
+            let project = dir.join(format!("{name}.rgis"));
+            let mut s = Session::new(crate::Project::default());
+            s.map_mut().add_dataset(points());
+            s.run("share.exportLayer", &json!({"layer": "pts", "path": path})).unwrap();
+
+            // Save a project referencing the 4-field streamed layer and the target keys table.
+            let mut saved = Session::new(crate::Project::default());
+            saved.run("layer.addData", &json!({"path": path, "name": "pts", "stream": true})).unwrap();
+            saved.map_mut().add_dataset(keys());
+            saved.run("project.saveAs", &json!({"path": project})).unwrap();
+            drop(saved);
+
+            // Replace the source on disk with a 5-field version (appended trailing column).
+            let mut fields = points().fields;
+            fields.push(Field::new("extra", FieldType::Text));
+            let mut full_ds = Dataset::new("pts", GeometryType::Point, fields);
+            for i in 0..300u32 {
+                let attrs = vec![
+                    Value::Text(format!("z{}", i % 7)),
+                    Value::Text(format!("n{i}")),
+                    Value::Float(f64::from(i) * 1.5),
+                    Value::Text(format!("t{}", i % 3)),
+                    Value::Text(format!("e{i}")),
+                ];
+                full_ds.push_next(Some(Geometry::Point(Coord::new(f64::from(i % 20), f64::from(i / 20)))), attrs);
+            }
+            std::fs::remove_file(&path).unwrap();
+            let mut export = Session::new(crate::Project::default());
+            export.map_mut().add_dataset(full_ds);
+            export.run("share.exportLayer", &json!({"layer": "pts", "path": path})).unwrap();
+            drop(export);
+
+            // Reopen the saved project: its saved schema still lists only 4 fields.
+            let mut streamed = Session::new(crate::Project::default());
+            streamed.run("project.open", &json!({"path": project})).unwrap();
+            let layer = streamed.map().layer_by_name("pts").unwrap();
+            assert!(layer.is_streamed());
+            assert_eq!(layer.dataset.fields.len(), 4, "{}", path.display());
+
+            // Compare fields-alone input read against a whole read on the same reopened layer.
+            let spec = rustgis_analysis::TOOLS.iter().find(|t| t.id == "joinField");
+            let params = json!({"target": "keys", "targetField": "note", "joinTable": "pts", "output": "joinedAll"});
+            let (data, read_notices) = streamed_inputs(streamed.map(), spec, &params, false, None).unwrap();
+            let names: Vec<&str> = data["pts"].fields.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, vec!["zone", "note", "value", "tag", "extra"], "{}", path.display());
+            assert_eq!(data["pts"].features.len(), 300, "{}", path.display());
+            assert!((0..300).all(|r| data["pts"].features.geometry(r).is_none()), "{}", path.display());
+
+            let (whole_ds, whole_unread) = layer.load_all_counted().unwrap();
+            let whole_notices = crate::cmd::whole::Unread::of(layer.name.clone(), whole_unread).lines();
+            assert_eq!(read_notices, whole_notices, "{}", path.display());
+            assert_eq!(data["pts"].fields, whole_ds.fields, "{}", path.display());
+
+            // Run Join Field on both the reopened streamed project and a whole-loaded session.
+            let mut whole = Session::new(crate::Project::default());
+            whole.run("layer.addData", &json!({"path": path, "name": "pts", "stream": false})).unwrap();
+            whole.map_mut().add_dataset(keys());
+            let cmd = json!({"tool": "joinField", "params": params});
+            let mark = streamed.notice_mark();
+            streamed.run("gp.run", &cmd).unwrap();
+            whole.run("gp.run", &cmd).unwrap();
+            assert!(
+                streamed.notices_since(mark).iter().any(|n| n.text.contains("not listed in the saved layer") && n.text.contains("'extra'")),
+                "{}",
+                path.display()
+            );
+            let (a, b) = (&streamed.project.tables.last().unwrap().dataset, &whole.project.tables.last().unwrap().dataset);
+            assert_eq!((&a.name, &a.fields), (&b.name, &b.fields), "{}", path.display());
+            assert_eq!(a.features, b.features, "{}", path.display());
+            assert!(a.fields.iter().any(|f| f.name == "extra"), "{}", path.display());
+        };
+        for file in ["pts.gpkg", "pts.parquet"] {
+            check(file);
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -269,6 +269,9 @@ pub struct Layer {
     /// A soft glow drawn round the layer (#3734); vector layers only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glow: Option<effects::OuterGlow>,
+    /// Its colours greyed, lightened or changed in contrast (#5200); raster layers only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<effects::Tone>,
     /// Scale-dependent feature filters.
     #[serde(default)]
     pub display_filters: Vec<effects::DisplayFilter>,
@@ -611,6 +614,7 @@ impl Layer {
             raster_mask: _,
             shadow: _,
             glow: _,
+            tone: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -924,6 +928,7 @@ impl Layer {
             raster_mask: None,
             shadow: None,
             glow: None,
+            tone: None,
             display_filters: Vec::new(),
             aggregation: None,
             extrusion: None,
@@ -1461,6 +1466,23 @@ impl Layer {
         let Some(copy) = self.open_source()?.filter(|copy| copy.reads_fields(keep)) else { return Ok(None) };
         let read = || copy.read_fields(keep).unwrap_or_else(|| Err("the layer's source can't read some fields alone".into()));
         self.read_source_kept(&copy, Some(keep), read).map(|r| Some(Self::counted_report(r)))
+    }
+
+    /// [`Layer::load_fields_counted`] of every field the source currently has, and no geometry.
+    /// Sized from the source header rather than the saved layer so columns appended since the
+    /// layer was saved are read along with the rest.
+    pub fn load_all_fields_counted(&self) -> Result<Option<(Dataset, Unreadable)>, String> {
+        if self.source.as_ref().is_none_or(|s| s.is_open() && !s.reads_fields(&[])) {
+            return Ok(None);
+        }
+        let Some(copy) = self.open_source()?.filter(|copy| copy.reads_fields(&[])) else { return Ok(None) };
+        let Some(count) = copy.info().map(|info| info.fields.len()) else { return Ok(None) };
+        let keep: Vec<usize> = (0..count).collect();
+        if !copy.reads_fields(&keep) {
+            return Ok(None);
+        }
+        let read = || copy.read_fields(&keep).unwrap_or_else(|| Err("the layer's source can't read some fields alone".into()));
+        self.read_source_kept(&copy, None, read).map(|r| Some(Self::counted_report(r)))
     }
 
     /// Reads a complete subset when the source can provide it and the caller can bound the
@@ -3153,8 +3175,13 @@ impl Layer {
 
     /// Its polygon rings whose area is ambiguous ([`source::AmbiguousAreas::from_features_in`]),
     /// kept until its rows, revision or system change. A ring is ambiguous only through both
-    /// poles, so a layer whose box in longitude/latitude ([`Layer::extent`], kept for a layer in
-    /// another system) doesn't reach both has none, found without reading its rings. Its own rows:
+    /// poles, or as a loop around a pole with no side to read, which spans more than 180° of
+    /// longitude, so a layer whose box in longitude/latitude ([`Layer::extent`], kept for a layer
+    /// in another system) does neither has none, found without reading its rings
+    /// ([`rustgis_geom::extent_may_hold_ambiguous_area`]). Asked here, on whatever thread asks,
+    /// only a layer whose box reaches both poles is read: one only wider than 180°, as most world
+    /// layers are, is read by the background measure ([`Layer::ambiguous_areas_measure`]), and
+    /// until that lands it counts none here, and nothing is kept (#5280). Its own rows:
     /// a streamed layer's counts come from its source. Any layer's: one of mixed shapes can hold
     /// polygons whatever kind it is declared.
     pub fn ambiguous_areas(&self) -> source::AmbiguousAreas {
@@ -3174,6 +3201,9 @@ impl Layer {
         };
         let areas = if rustgis_geom::extent_reaches_both_poles(&extent) {
             source::AmbiguousAreas::from_features_in(&self.dataset.features, crs)
+        } else if rustgis_geom::extent_may_hold_ambiguous_area(&extent) {
+            // Not kept, so the background measure is offered.
+            return source::AmbiguousAreas::default();
         } else {
             source::AmbiguousAreas::default()
         };
@@ -3182,8 +3212,9 @@ impl Layer {
     }
 
     /// Pending ambiguous-area scan for this layer if its cache is cold, its source does not
-    /// already report counts for these features, and no cached non-polar extent already rules out
-    /// polar rings (#4381). Runs in O(1) without scanning rows on the window thread: a layer whose
+    /// already report counts for these features, and no cached extent rules out an ambiguous ring:
+    /// one that neither reaches both poles nor spans more than 180° of longitude
+    /// ([`rustgis_geom::extent_may_hold_ambiguous_area`], #4381, #5280). Runs in O(1) without scanning rows on the window thread: a layer whose
     /// extent cache is cold is measured on the background worker rather than boxing its rows here.
     /// Returns `None` when [`Layer::ambiguous_areas`] can answer immediately without scanning.
     pub fn ambiguous_areas_measure(&self) -> Option<AreasMeasure> {
@@ -3206,7 +3237,7 @@ impl Layer {
             None => self.extent_cache.peek(&self.dataset, rev).or_else(|| self.dataset.kept_lonlat_extent()),
         };
         if let Some(extent) = cached_extent
-            && !rustgis_geom::extent_reaches_both_poles(&extent)
+            && !rustgis_geom::extent_may_hold_ambiguous_area(&extent)
         {
             return None;
         }
@@ -6495,6 +6526,7 @@ impl Layer {
             raster_mask: _,
             shadow: _,
             glow: _,
+            tone: _,
             display_filters: _,
             aggregation: _,
             extrusion: _,
@@ -9939,6 +9971,39 @@ mod tests {
         ds.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
         ds.push(Some(ring(&[(-180.0, 90.0), (180.0, 90.0), (-90.0, -90.0), (90.0, -80.0), (-180.0, 90.0)])), vec![]);
         assert_eq!(Layer::new(0, ds).ambiguous_areas(), one);
+    }
+
+    /// A loop around a pole with no side to read (#1354), a ring along 0.3° N all the way round,
+    /// is counted though its box reaches neither pole; an ordinary layer as wide, and a loop with a
+    /// side to read, have none.
+    #[test]
+    fn a_refused_loop_is_counted_though_its_box_reaches_no_pole() {
+        let parallel = |lat: f64| {
+            let ring: Vec<Coord> = (0..12).map(|i| Coord::new(-30.0 * f64::from(i), lat)).chain([Coord::new(0.0, lat)]).collect();
+            Geometry::Polygon(vec![vec![ring]])
+        };
+        let layer = |g: Geometry| {
+            let mut ds = Dataset::new("Band", GeometryType::Polygon, vec![]);
+            ds.push(Some(g), vec![]);
+            Layer::new(0, ds)
+        };
+        // Counted by the background measure, and kept: asked on the spot, nothing is read or kept.
+        let counted = |l: &Layer| {
+            assert_eq!(l.ambiguous_areas(), source::AmbiguousAreas::default());
+            let measure = l.ambiguous_areas_measure().unwrap();
+            assert!(l.keep_ambiguous_areas(&measure, measure.run().unwrap()));
+            assert!(l.ambiguous_areas_measure().is_none());
+            l.ambiguous_areas()
+        };
+        assert_eq!(counted(&layer(parallel(0.3))), source::AmbiguousAreas { rings: 1, features: 1 });
+        assert_eq!(counted(&layer(parallel(80.0))), source::AmbiguousAreas::default());
+        let wide = Geometry::Polygon(vec![vec![
+            [(-170.0, 0.0), (170.0, 0.0), (170.0, 10.0), (-170.0, 10.0), (-170.0, 0.0)].iter().map(|&(x, y)| Coord::new(x, y)).collect(),
+        ]]);
+        assert_eq!(counted(&layer(wide)), source::AmbiguousAreas::default());
+        // Only a box wider than 180° of longitude, or reaching both poles, is read for one.
+        assert!(rustgis_geom::extent_may_hold_ambiguous_area(&Extent::new(-330.0, 0.3, 0.0, 0.3)));
+        assert!(!rustgis_geom::extent_may_hold_ambiguous_area(&Extent::new(0.0, -80.0, 180.0, 80.0)));
     }
 
     /// A remote source with complete-extent bounds stays on the existing whole-area path rather
