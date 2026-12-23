@@ -354,7 +354,7 @@ impl Dialogs {
     /// stays the target while the dialog is open, whatever Layers selects.
     pub fn open_on_layer(&mut self, which: &str, s: &Session, id: u32) -> Result<(), String> {
         if !matches!(which, "addField" | "calculateField") {
-            return Err(format!("dialog '{which}' doesn't open on a layer"));
+            return Err(i18n::fmt("dialog '{which}' doesn't open on a layer", &[("which", which)]));
         }
         self.open_for(which, s, Some(id))
     }
