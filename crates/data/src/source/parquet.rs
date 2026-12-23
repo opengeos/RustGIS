@@ -4185,22 +4185,30 @@ fn write_group_bytes() -> usize {
     WRITE_GROUP_BYTES
 }
 
-/// What a row comes to in a row group being written, about: 16 bytes a coordinate of its geometry,
-/// its text, and 8 bytes a value. From what the row holds, not how, so a layer in memory and its
-/// rows as features are cut into the same groups.
-pub(crate) fn group_row_bytes(row: crate::RowRef<'_>) -> usize {
-    let width = row.values().len();
-    let text = (0..width).fold(0usize, |n, i| match row.value(i) {
+/// What a row comes to in a row group being written, about: 16 bytes a coordinate of `geometry`
+/// (the row's geometry as the file takes it), the text of its `text` columns ([`text_columns`])
+/// and 8 bytes for each of its `width` values. From what the row holds, not how, so a layer in
+/// memory and its rows as features are cut into the same groups. WKB's headers (9 bytes a
+/// geometry or part, 4 a ring) are left out: beside 16 bytes a coordinate they count only for
+/// geometries of a few coordinates, which come nowhere near the bound.
+pub(crate) fn group_row_bytes(row: crate::RowRef<'_>, geometry: Option<&crate::Geometry>, text: &[usize], width: usize) -> usize {
+    let text = text.iter().fold(0usize, |n, &k| match row.value(k) {
         crate::ValueRef::Text(s) => n.saturating_add(s.len()),
         _ => n,
     });
-    let coords = row.geometry().map_or(0, crate::Geometry::coord_count);
+    let coords = geometry.map_or(0, crate::Geometry::coord_count);
     coords.saturating_mul(16).saturating_add(text).saturating_add(width.saturating_mul(8))
+}
+
+/// The columns of `fields` holding text, which [`group_row_bytes`] reads.
+pub(crate) fn text_columns(fields: &[Field]) -> Vec<usize> {
+    fields.iter().enumerate().filter(|(_, f)| f.ty == FieldType::Text).map(|(k, _)| k).collect()
 }
 
 /// Where the row group starting at row `start` of `len` ends: after [`WRITE_GROUP_ROWS`] rows, or
 /// before the row that would take it past [`WRITE_GROUP_BYTES`], `bytes` giving each row's size.
-/// A group has at least one row.
+/// A group has at least one row. It looks at no Cancel: sizing a group is a short step beside
+/// encoding it, which looks at Cancel as it goes.
 pub(crate) fn group_end(start: usize, len: usize, bytes: impl Fn(usize) -> usize) -> usize {
     let (mut end, mut held, most) = (start, 0usize, write_group_bytes());
     while end < len && end - start < WRITE_GROUP_ROWS {
@@ -4525,11 +4533,14 @@ fn write_features_on<W: std::io::Write + Send>(
     out: W,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[Feature]) -> Result<()>) -> Result<()>,
 ) -> Result<(W, Vec<usize>, Vec<crate::loss::Note>)> {
-    write_groups_on(threads, layout, geometry_type, fields, crs, out, &mut |_, add| {
+    let (text, width) = (text_columns(fields), fields.len());
+    write_groups_on(threads, layout, geometry_type, fields, crs, out, &mut |geometry, add| {
         feed(&mut |features| {
+            let size = |i: usize| features.get(i).map_or(0, |f| group_row_bytes(f.as_row(), f.geometry.as_ref(), &text, width));
             let mut start = 0;
             while start < features.len() {
-                let end = group_end(start, features.len(), |i| features.get(i).map_or(0, |f| group_row_bytes(f.as_row())));
+                // The pass that lays out the date-time columns doesn't depend on where groups end.
+                let end = if geometry { group_end(start, features.len(), size) } else { group_end(start, features.len(), |_| 0) };
                 add(&features.get(start..end).unwrap_or_default())?;
                 start = end;
             }
@@ -5142,48 +5153,66 @@ mod tests {
     }
 
     /// Large polygons are written in row groups of about the byte bound, from a layer in memory
-    /// and from features alike, and read back as the rows of one group are; rows within the
-    /// bound are one group, as before.
+    /// and from features alike (held, in spatial order, and converted leaving one out, which is
+    /// sized as the copy holds it: without its geometry), and read back as the rows of one group
+    /// are; rows within the bound are one group, as before.
     #[test]
     fn large_polygons_are_written_in_groups_of_about_the_byte_bound() {
         use crate::{Coord, Dataset, Geometry};
-        let ring = |x: f64| {
-            let mut ring: Vec<Coord> =
-                (0..200).map(|k| f64::from(k) * std::f64::consts::TAU / 200.0).map(|a| Coord::new(x + a.cos(), a.sin())).collect();
+        let utm = Crs::from_epsg(32631).unwrap();
+        // 201 vertices about a centre in UTM zone 31N, 300 m apart; the fourth 1e9 m east, which
+        // has no place in longitude/latitude.
+        let ring = |i: usize| {
+            let x = if i == 3 { 1e9 } else { 451_000.0 + i as f64 * 300.0 };
+            let mut ring: Vec<Coord> = (0..200)
+                .map(|k| f64::from(k) * std::f64::consts::TAU / 200.0)
+                .map(|a| Coord::new(x + 100.0 * a.cos(), 5_411_000.0 + 100.0 * a.sin()))
+                .collect();
             ring.push(ring[0]);
             ring
         };
         let fields = [Field::new("name", FieldType::Text)];
         let mut ds = Dataset::new("big", GeometryType::Polygon, fields.to_vec());
         for i in 0..24 {
-            ds.push(Some(Geometry::Polygon(vec![vec![ring(f64::from(i) * 3.0)]])), vec![Value::Text(format!("polygon {i}"))]);
+            ds.push(Some(Geometry::Polygon(vec![vec![ring(i)]])), vec![Value::Text(format!("polygon {i}"))]);
         }
-        let per_row = ds.features.row(0).map_or(0, group_row_bytes);
-        let written = |bounded: bool| {
-            GROUP_BYTES.with(|b| b.set(bounded.then_some(6 * per_row + per_row / 2)));
-            let layer = write_layer(&ds, Crs::LonLat, ParquetLayout::default(), &mut crate::io::Placing::held(), Vec::new()).unwrap().0;
-            let rows: Vec<Feature> = ds.features.rows().map(crate::RowRef::to_feature).collect();
-            let features = write_features(GeometryType::Polygon, &fields, Crs::LonLat, Vec::new(), &mut |add| add(&rows)).unwrap().0;
-            GROUP_BYTES.with(|b| b.set(None));
-            assert!(layer == features, "a layer in memory and its features wrote other files (bounded: {bounded})");
-            layer
+        (ds.held_in, ds.crs) = (utm, Some(utm));
+        let per_row = ds.features.row(0).map_or(0, |r| group_row_bytes(r, r.geometry(), &[0], 1));
+        let to = utm.to(Crs::LonLat).unwrap();
+        let (copy, left_out) = crate::io::project_leaving_out(&ds, Crs::LonLat).unwrap();
+        assert_eq!(left_out, 1);
+        let spatial = ParquetLayout { spatial_order: Some(true), ..ParquetLayout::default() };
+        let rows = |ds: &Dataset, order: Option<Vec<usize>>| -> Vec<Feature> {
+            let order = order.unwrap_or_else(|| (0..ds.features.len()).collect());
+            order.into_iter().filter_map(|i| ds.features.row(i)).map(crate::RowRef::to_feature).collect()
         };
         let groups = |bytes: &[u8]| {
             let reader = SerializedFileReader::new(Bytes::copy_from_slice(bytes)).unwrap();
             reader.metadata().row_groups().iter().map(|g| g.num_rows()).collect::<Vec<_>>()
         };
-        let (bounded, whole) = (written(true), written(false));
-        assert_eq!(groups(&bounded), [6, 6, 6, 6]);
-        assert_eq!(groups(&whole), [24]);
-        let read = |bytes: Vec<u8>| {
-            let src = ParquetSource::open_bytes(bytes, "big").unwrap();
-            super::super::read_area(&src, Extent::new(-10.0, -10.0, 100.0, 10.0), None, false).unwrap().0
+        let written = |bounded: bool, case: &str| {
+            GROUP_BYTES.with(|b| b.set(bounded.then_some(6 * per_row + per_row / 2)));
+            let (layout, crs, features) = match case {
+                "held" => (ParquetLayout::default(), utm, rows(&ds, None)),
+                "spatial" => (spatial, utm, rows(&ds, Some(crate::hilbert::order(&ds.features).unwrap()))),
+                _ => (ParquetLayout::default(), Crs::LonLat, rows(&copy, None)),
+            };
+            let mut placing = if crs == utm { crate::io::Placing::held() } else { crate::io::Placing::converting(&to, true) };
+            let layer = write_layer(&ds, crs, layout, &mut placing, Vec::new()).unwrap().0;
+            let geometry_type = GeometryType::Polygon;
+            let from_features = write_features_laid(layout, geometry_type, &fields, crs, Vec::new(), &mut |add| add(&features)).unwrap().0;
+            GROUP_BYTES.with(|b| b.set(None));
+            assert!(layer == from_features, "{case}: a layer in memory and its features wrote other files (bounded: {bounded})");
+            layer
         };
-        let (bounded, whole) = (read(bounded), read(whole));
-        assert_eq!(bounded.features.len(), 24);
-        for (a, b) in bounded.features.rows().zip(whole.features.rows()) {
-            assert_eq!(a.geometry(), b.geometry());
-            assert_eq!(a.value(0), b.value(0));
+        for (case, want) in [("held", [6, 6, 6, 6]), ("spatial", [6, 6, 6, 6]), ("converted", [7, 6, 6, 5])] {
+            let (bounded, whole) = (written(true, case), written(false, case));
+            assert_eq!(groups(&bounded), want, "{case}");
+            assert_eq!(groups(&whole), [24], "{case}");
+            let read = |bytes: Vec<u8>| crate::io::read_bytes("big.parquet", &bytes).unwrap().0;
+            let (bounded, whole) = (read(bounded), read(whole));
+            assert_eq!(bounded.features.len(), 24, "{case}");
+            assert!(bounded.features.rows().eq(whole.features.rows()), "{case}: the groups read back other rows");
         }
     }
 
