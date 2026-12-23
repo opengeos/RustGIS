@@ -439,7 +439,9 @@ fn read_tiles(found: &[Tile], list: &Path, whole: Part, each: usize, threads: us
     let slots: Mutex<Vec<Option<Result<Option<super::PartRead>>>>> = Mutex::new(found.iter().map(|_| None).collect());
     let inputs = Mutex::new(Vec::new());
     let (probe, guard, capture) = (crate::progress::current(), crate::open_guard::current(), crate::provenance::active());
-    let work = || {
+    // Each tile's own decoding may start threads: they share the count with the tile threads.
+    let share = (crate::threads::max() / threads.max(1)).max(1);
+    let work_on_tiles = || {
         let _probe = crate::progress::install(probe.clone());
         crate::open_guard::with_guard(guard.clone(), || {
             let capture = capture.then(crate::provenance::Capture::start);
@@ -466,6 +468,7 @@ fn read_tiles(found: &[Tile], list: &Path, whole: Part, each: usize, threads: us
             }
         });
     };
+    let work = || crate::threads::within_share(share, work_on_tiles);
     std::thread::scope(|scope| {
         let others: Vec<_> = (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
         work();

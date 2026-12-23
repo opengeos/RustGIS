@@ -39,7 +39,36 @@ pub fn cores() -> usize {
 /// The most threads one piece of work may use now: the setting, or [`DEFAULT_MAX`] without one,
 /// never more than the cores; one in the browser.
 pub fn max() -> usize {
-    effective(setting(), cores())
+    let all = effective(setting(), cores());
+    match SHARE.with(std::cell::Cell::get) {
+        0 => all,
+        share => all.min(share),
+    }
+}
+
+thread_local! {
+    /// The most threads the work on this thread may start, `0` for no limit: a thread of a pool
+    /// shares the count with the others, so what it starts within doesn't multiply it.
+    static SHARE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `work` with [`max`] held to `share` on this thread (at least one), as one thread of a pool
+/// that took the count between its threads: a tile reader whose own decoding starts threads keeps
+/// the two levels within the count (#4795). The limit ends with `work`, panic or not.
+pub fn within_share<R>(share: usize, work: impl FnOnce() -> R) -> R {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SHARE.with(|s| s.set(self.0));
+        }
+    }
+    // Nested, the inner share narrows the outer one and never widens it.
+    let share = match SHARE.with(std::cell::Cell::get) {
+        0 => share.max(1),
+        outer => share.max(1).min(outer),
+    };
+    let _restore = Restore(SHARE.with(|s| s.replace(share)));
+    work()
 }
 
 /// [`max`] without a setting: the cores, at most [`DEFAULT_MAX`].
@@ -105,6 +134,17 @@ mod tests {
         assert_eq!(effective(Some(48), 64), 48, "higher than the default cap");
         assert_eq!(effective(Some(48), 8), 8, "never more than the cores");
         assert_eq!(effective(Some(4), 0), 1, "at least one");
+    }
+
+    #[test]
+    fn a_pool_threads_share_holds_what_it_starts_and_ends_with_its_work() {
+        let all = max();
+        assert_eq!(within_share(1, max), 1);
+        assert_eq!(within_share(0, max), 1, "at least one");
+        assert_eq!(within_share(usize::MAX, max), all, "never more than the count");
+        // Nested: the inner share ends, the outer holds.
+        assert_eq!(within_share(1, || (within_share(all.max(2), max), max())), (1, 1));
+        assert_eq!(max(), all, "no limit after");
     }
 
     #[test]
