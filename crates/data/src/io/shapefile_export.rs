@@ -893,7 +893,9 @@ mod tests {
         most: std::sync::atomic::AtomicUsize,
         /// Whether a staged archive (a file not named `out.zip` or `plain.txt`) was seen, and
         /// whether one was open to others.
+        #[cfg(unix)]
         staged: std::sync::atomic::AtomicBool,
+        #[cfg(unix)]
         shared: std::sync::atomic::AtomicBool,
     }
 
@@ -905,7 +907,9 @@ mod tests {
                 checks: Default::default(),
                 folders: Default::default(),
                 most: Default::default(),
+                #[cfg(unix)]
                 staged: Default::default(),
+                #[cfg(unix)]
                 shared: Default::default(),
             }
         }
@@ -919,14 +923,12 @@ mod tests {
                 self.folders.store(true, Relaxed);
             }
             self.most.fetch_max(entries.len(), Relaxed);
+            #[cfg(unix)]
             for entry in entries.iter().filter(|e| e.file_name() != "out.zip" && e.file_name() != "plain.txt") {
                 self.staged.store(true, Relaxed);
-                #[cfg(unix)]
                 if entry.metadata().is_ok_and(|m| std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o077 != 0) {
                     self.shared.store(true, Relaxed);
                 }
-                #[cfg(not(unix))]
-                let _ = entry;
             }
             self.checks.fetch_add(1, Relaxed) >= self.after
         }
