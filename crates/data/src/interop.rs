@@ -152,7 +152,7 @@ pub(crate) fn write_kml_of<'a>(
     out: &mut impl Write,
 ) -> crate::Result<()> {
     start_kml(ds, out)?;
-    write_kml_rows(ds, rows, name_field, out)?;
+    write_kml_rows(ds, rows, name_field, &mut false, out)?;
     finish_kml(out)
 }
 
@@ -164,25 +164,22 @@ pub(crate) fn start_kml(ds: &Dataset, out: &mut impl Write) -> crate::Result<()>
     )?;
     write_xml(out, &ds.name, false)?;
     out.write_all(b"</name>\n")?;
-    // Declare columns independently of populated values, so all-null columns survive a read.
-    out.write_all(b"<Schema id=\"fields\">")?;
     for field in &ds.fields {
         crate::progress::check()?;
         check_xml(&field.name, "KML", || format!("{}, field name '{}'", ds.name, field.name.escape_debug()))?;
-        // ExtendedData's Data/value entries are text. Keep their inferred-reader behavior;
-        // a 64-bit integer must not be mislabeled as KML's 32-bit int type.
-        out.write_all(b"<SimpleField name=\"")?;
-        write_xml(out, &field.name, true)?;
-        out.write_all(b"\" type=\"string\"/>")?;
     }
-    out.write_all(b"</Schema>\n")?;
     Ok(())
 }
 
+/// The placemarks of `rows`. The document's first one also names the fields it has no value for, in
+/// `Data` without a `value`, so a column that is null throughout survives a read; `named` is whether
+/// one has. Not a `Schema`: with one, GDAL reads only the `Data` whose name it declares, and never a
+/// name GDAL itself changes, such as `Shape.STArea()`.
 pub(crate) fn write_kml_rows<'a>(
     ds: &Dataset,
     rows: impl Iterator<Item = Row<'a>>,
     name_field: Option<usize>,
+    named: &mut bool,
     out: &mut impl Write,
 ) -> crate::Result<()> {
     // KML's description is text. Other types and differently-cased columns stay in
@@ -232,6 +229,13 @@ pub(crate) fn write_kml_rows<'a>(
             out.write_all(if kml_typed_string(fd) { b"\"><value xsi:type=\"xs:string\">".as_slice() } else { b"\"><value>".as_slice() })?;
             write_xml(out, &v.file_text(), false)?;
             out.write_all(b"</value></Data>")?;
+        }
+        if !std::mem::replace(named, true) {
+            for (fd, _) in ds.fields.iter().zip(f.values()).filter(|(_, v)| v.is_null()) {
+                out.write_all(b"<Data name=\"")?;
+                write_xml(out, &fd.name, true)?;
+                out.write_all(b"\"/>")?;
+            }
         }
         out.write_all(b"</ExtendedData>")?;
         write_kml_geometry(out, g)?;
