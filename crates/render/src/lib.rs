@@ -7061,6 +7061,9 @@ fn render_frame_attempt(
         // Whether anything of its own drawing shows: a layer wholly transparent draws only what
         // takes no transparency, its labels and its selection's highlight.
         let shows = opacity > 0.0;
+        // Whether its features are drawn: when they show, and in a layer with a selection, whose
+        // highlight draws a selected line's marks over it and says those it leaves out.
+        let draws = shows || !layer.selection.is_empty();
         let mask = masks.iter().find(|(id, _)| *id == layer.id).map(|(_, m)| m);
         let (blend, layer_blend) = (blend_mode(layer.blend), layer.blend);
         // A vector layer's drop shadow and outer glow (#3734), cast from its own drawing: none from
@@ -7538,7 +7541,7 @@ fn render_frame_attempt(
             (true, false, Some(pic)) => Canvas::padded(pic, pad),
             (true, true, None) => pm.sub(w, h)?,
             // Wholly transparent, nothing is drawn on it (see `shows`).
-            (true, false, None) if !shows => Canvas::new(1, 1)?,
+            (true, false, None) if !draws => Canvas::new(1, 1)?,
             (true, false, None) => Canvas::new(w, h)?,
             (false, ..) => Canvas::new(1, 1)?,
         };
@@ -7850,7 +7853,7 @@ fn render_frame_attempt(
                 approximations::merged_past_memory(&layer.name);
             }
             // (None for a layer wholly transparent, which draws no fills or strokes.)
-            let merged = (merging && !in_place && merge_room && shows)
+            let merged = (merging && !in_place && merge_room && draws)
                 .then(|| {
                     let kept: Vec<usize> = (0..unmerged.len())
                         .filter(|&r| rows.get(r) == Some(&true) && unmerged.get(r).is_some_and(Option::is_some))
@@ -7875,7 +7878,7 @@ fn render_frame_attempt(
                     made
                 })
                 .flatten();
-            if merging && !in_place && merged.is_none() && shows {
+            if merging && !in_place && merged.is_none() && draws {
                 // Drawn apart for want of memory: a frame kept from it would go on drawing the
                 // layer apart, unsaid, once there is room.
                 shadow_left_out = true;
@@ -7909,7 +7912,7 @@ fn render_frame_attempt(
             if let Some(why) = layer.inverted_apart_on(on_globe, in_place) {
                 approximations::inverted_not_drawn(&layer.name, why);
             }
-            let inverted = (layer.inverts() && !on_globe && !in_place && shows)
+            let inverted = (layer.inverts() && !on_globe && !in_place && draws)
                 .then(|| {
                     // A tilted view's bands each show what the whole view does.
                     let view_box = TILTED_VIEW.with(std::cell::Cell::get).unwrap_or_else(|| cull_extent(view, 0.0));
@@ -8101,7 +8104,7 @@ fn render_frame_attempt(
             // The layer's diagram, its fields, and how far a chart reaches past its feature (map
             // units). Graphics take none (`layer.diagram` refuses them).
             // (None drawn in a layer wholly transparent: they take its opacity.)
-            let diagram = layer.diagram.as_ref().filter(|_| !layer.graphics && shows).map(|d| {
+            let diagram = layer.diagram.as_ref().filter(|_| !layer.graphics && draws).map(|d| {
                 // Grown by the largest diagram, as a point's marks are.
                 (d, d.field_indices(ds_ptr), f64::from(diagrams::reach(d) * ctx.ppp) * map_per_px)
             });
@@ -8148,8 +8151,8 @@ fn render_frame_attempt(
             let upright_layer = upright.contains(&lid);
             let mut drawn_here = true;
             // Its fills, strokes, markers, pictures, diagrams and aggregates, drawn only when they
-            // show; its labels and selection come below whether or not.
-            if !gpu_done && shows {
+            // show (or for a selection, see `draws`); its labels and highlight come below either way.
+            if !gpu_done && draws {
                 #[cfg(test)]
                 OWN_DRAWING.with_borrow_mut(|d| d.push(layer.name.clone()));
                 let dest = if direct { &mut pm } else { &mut target };
@@ -8540,7 +8543,7 @@ fn render_frame_attempt(
                 cpu_dirty |= drawn_here;
                 layer_drew |= drawn_here;
             }
-            if !complete_source && shows {
+            if !complete_source && draws {
                 if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
                     draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
                 }
@@ -10595,7 +10598,7 @@ fn render_frame_attempt(
             let dest = if direct { &mut pm } else { &mut target };
             dest.place(sheet, Transform::identity(), 1.0, rustgis_map::effects::Blend::Normal, None);
         }
-        if complete_source && shows {
+        if complete_source && draws {
             if let (Some(a), Some(base)) = (&layer.aggregation, aggregate_symbol) {
                 draw_aggregate(if direct { &mut pm } else { &mut target }, ctx, a, &base, &bins, heat_grid.as_ref());
             }
@@ -23763,17 +23766,24 @@ mod tests {
         m.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(symbol(Marker::Picture(Picture::new(&picture_png())), 2e5));
         let r = render(&mut m, &view).unwrap();
         assert!(r.pixmap.pixel(100, 100).is_some_and(|p| p.green() > 200 && p.red() < 60), "the circle");
-        // Standing up in a tilted view, the image takes its layer's transparency.
+        // Standing up in a tilted view, the image takes its layer's transparency; wholly
+        // transparent, it stands up only selected, for its halo.
         m.layer_mut(id).unwrap().renderer = rustgis_map::Renderer::Single(symbol(Marker::Picture(Picture::new(&picture_png())), 40.0));
         let camera = Camera { center: Coord::new(0.0, 0.0), res: 1000.0, bearing: 30.0, pitch: 70.0 };
         let view = View { width: 400.0, height: 300.0, pixels_per_point: 1.0, camera, sky: false };
         for (transparency, shows) in [(0.0, true), (100.0, false)] {
             m.layer_mut(id).unwrap().transparency = transparency;
             let up = upright_markers(&mut m, &view, 0.3);
-            assert!(up.first().is_some_and(|u| (u.opacity - (1.0 - transparency / 100.0)).abs() < 1e-6));
+            if shows {
+                assert!(up.first().is_some_and(|u| (u.opacity - (1.0 - transparency / 100.0)).abs() < 1e-6));
+            } else {
+                assert!(up.is_empty());
+            }
             let r = render(&mut m, &view).unwrap();
             assert_eq!(r.pixmap.pixels().iter().any(|p| red(*p)), shows, "{transparency}");
         }
+        m.layer_mut(id).unwrap().selection = vec![0];
+        assert!(upright_markers(&mut m, &view, 0.3).first().is_some_and(|u| u.selected && u.opacity == 0.0));
     }
 
     #[test]

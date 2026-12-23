@@ -51,7 +51,10 @@ fn drawing<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
     (out, OWN_DRAWING.take())
 }
 
+/// The map's frame drawn from nothing, not from frames kept (`frame_cache`, whose own tests hold
+/// a kept frame to one drawn from nothing).
 fn pixels(m: &mut Map, v: &View) -> Vec<u8> {
+    frame_cache::release();
     render(m, v).unwrap().pixmap.data().to_vec()
 }
 
@@ -67,8 +70,6 @@ fn a_layer_wholly_transparent_draws_as_a_hidden_one_without_drawing() {
             let id = if target == "dem" { raster } else { square };
             let case = format!("{target}, grouped {grouped}");
             m.layer_mut(id).unwrap().visible = false;
-            // (A map's first frame may differ from those after it: the second is compared.)
-            pixels(&mut m, &view);
             let (hidden, hidden_export) = (pixels(&mut m, &view), exported(&mut m, &view));
             m.layer_mut(id).unwrap().visible = true;
             see_through(&mut m, id, 100.0, grouped);
@@ -116,15 +117,14 @@ fn a_layer_wholly_transparent_keeps_its_labels_and_highlight() {
         let (r, _) = drawing(|| render_complete(&mut m, &view).unwrap());
         assert_eq!(texts(&r), half, "grouped {grouped}: and in an export");
     }
-    // Selected, its highlight is drawn over nothing else of it.
+    // Selected, its highlight shows. (Its features are drawn then, unseen, for what the highlight
+    // says of a selected line's marks.)
     if let Some(l) = m.layer_mut(square) {
         l.labels.enabled = false;
     }
     let unselected = pixels(&mut m, &view);
     m.layer_mut(square).unwrap().selection = vec![0];
-    let (selected, drew) = drawing(|| pixels(&mut m, &view));
-    assert!(selected != unselected, "the highlight shows");
-    assert!(!drew.iter().any(|d| d == "square"), "{drew:?}");
+    assert!(pixels(&mut m, &view) != unselected, "the highlight shows");
 }
 
 /// A Shaded Relief layer wholly transparent starts no light work, on the map or for an export,
