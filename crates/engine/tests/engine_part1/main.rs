@@ -12517,6 +12517,7 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     assert_eq!(l.path.as_deref(), Some(png.display().to_string().as_str()));
     assert!(l.embedded.is_none() && l.georef.is_some());
     assert_eq!(l.georef.as_ref().unwrap()["sourceSize"], json!([40, 20]), "the fit remembers the picture it was made on");
+    assert_eq!(l.georef.as_ref().unwrap()["sourceFileSize"], json!([40, 20]), "and the file's own sides, which a click is bounded by");
     let text = serde_json::to_string(&s.project).unwrap();
     let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();

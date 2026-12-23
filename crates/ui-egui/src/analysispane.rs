@@ -667,7 +667,8 @@ pub(crate) fn georef_mark_at(
         .flat_map(|m| [(m.number, false, m.image), (m.number, true, m.map)])
         .filter_map(|(n, map, c)| Some((n.checked_sub(1)?, map, to_screen(c?)?.distance(at))))
         .filter(|(.., d)| *d <= REACH)
-        .min_by(|a, b| a.2.total_cmp(&b.2))
+        // `false` sorts before `true`, so an equal distance goes to the image mark, whatever the rows.
+        .min_by(|a, b| a.2.total_cmp(&b.2).then(a.1.cmp(&b.1)))
         .map(|(row, map, _)| (row, map))
 }
 
@@ -1103,9 +1104,12 @@ pub(crate) fn georef_cancel_edit(w: &mut Workflow) {
 /// The scan a mark's drag was started on: its map, its layer and whether it is fitted, as the marks are placed by that. The
 /// drag ends when this changes (Undo of the fit, another map, another layer), as a release then would write a place of another
 /// picture.
-pub(crate) fn georef_drag_target(app: &RustGisApp) -> Option<(u64, u64, bool)> {
+pub(crate) fn georef_drag_target(app: &RustGisApp) -> Option<(u64, u64, bool, usize)> {
     let layer = georef_active_raster(app)?;
-    Some((app.session.map().instance_id(), layer.instance_id(), layer.raster.as_ref()?.georef.is_some()))
+    let raster = layer.raster.as_ref()?;
+    // The pixels' address stands for the placement: an Apply that replaces the fit puts other pixels on the same layer.
+    let pixels = raster.data.as_ref().map_or(0, |d| std::sync::Arc::as_ptr(d) as usize);
+    Some((app.session.map().instance_id(), layer.instance_id(), raster.georef.is_some(), pixels))
 }
 
 /// Starts (or, on the row being edited, ends) the edit of row `row`: the next two map clicks, the image point and then the
@@ -5259,6 +5263,24 @@ mod tests {
         georef_move_map_mark(&mut app, 0, rustgis_engine::geom::Coord::new(0.0, 89.9));
         assert_eq!(app.workflow.georef[0].1, cells);
         assert!(app.workflow.error.is_some());
+    }
+
+    /// #5493: two marks at the same distance from the pointer go to the image mark, also when the map mark is an earlier
+    /// row's (rows are offered in order, and the first of equals would win).
+    #[test]
+    fn a_tie_between_rows_goes_to_the_image_mark() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        app.workflow.georef.push((true, ["1".into(), "1".into(), "7".into(), "8".into()]));
+        let to_screen = |c: rustgis_engine::geom::Coord| Some(egui::pos2(c.x as f32 * 100.0, c.y as f32 * 100.0));
+        let image = georef_marks(&app)[1].image.expect("row 2's point is on the image");
+        // Row 1's map point sits exactly where row 2's image point is drawn.
+        app.workflow.georef[0].1 = ["1".into(), "2".into(), image.x.to_string(), image.y.to_string()];
+        let marks = georef_marks(&app);
+        assert_eq!(marks[0].map, Some(image), "row 1's map point is where row 2's image point is");
+        assert_eq!(georef_mark_at(&app, to_screen(image).unwrap(), to_screen), Some((1, false)));
     }
 
     /// #5493: on a fitted scan an image point is drawn where the kept fit shows its pixel (not from the last Apply's

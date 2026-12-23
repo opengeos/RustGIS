@@ -89,7 +89,7 @@ enum DragKind {
         /// The row's map point (the square), not its image point (the circle).
         map: bool,
         /// The scan it was grabbed on ([`crate::analysispane::georef_drag_target`]): another by the release ends the drag.
-        target: Option<(u64, u64, bool)>,
+        target: Option<(u64, u64, bool, usize)>,
     },
 }
 
@@ -9140,6 +9140,21 @@ mod tests {
         });
         h.step();
         assert_eq!(h.state().workflow.georef[0].1, kept, "and the release changes nothing");
+        // Another Apply on the same layer replaces its pixels and keeps its map, layer and fitted state: the drag ends all
+        // the same.
+        h.state_mut().session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap().georef = None;
+        h.step();
+        let from = screen(&h, Coord::new(3.05, 1.95));
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(30.0, 0.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::GeorefMark { .. }))), "the drag starts on the layer");
+        let raster = h.state_mut().session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap();
+        raster.data = raster.data.as_ref().map(|d| std::sync::Arc::new((**d).clone()));
+        h.step();
+        assert!(h.state().map.drag.is_none(), "the pixels were replaced under the drag");
     }
 
     /// #5493: the map point (the square) of a row is dragged the same way, and its x and y follow it; the map stays.
