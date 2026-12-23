@@ -461,16 +461,25 @@ Unsupported details of a saved data source were left out when this session repla
 
 **What to do:** Review the saved data source and re-enter its details in a version of RustGIS that supports them.
 
+### `dropped.sort-order` { #dropped.sort-order }
+
+A file written again no longer says its rows are sorted: they are written in the layer's order, which edits may have changed.
+
+**Where you see it:** publishing a layer's edits back to its GeoParquet (Publish to Source).
+
+**What to do:** If a program relies on the file's sort order, sort the file again with that program after publishing.
+
 ### `dropped.reference` { #dropped.reference }
 
 Something that refers to an item that isn't there, such as a layout element or map series tied to a map frame its layout lacks, was left out.
 
-**Where you see it:** opening a project or importing a layout file; exporting a layout, or changing
-the titles, text size or order of a bivariate key, when the key's layer, or its frame's map, is no
-longer there, so the key draws an empty placeholder; giving a bivariate key another layer, whose
-classes its order doesn't name.
+**Where you see it:** opening a project, importing a layout file, or deleting a field
+(`edit.deleteField`) used as a relationship key; exporting a layout, or changing the titles, text
+size or order of a bivariate key, when the key's layer, or its frame's map, is no longer there, so
+the key draws an empty placeholder; giving a bivariate key another layer, whose classes its order
+doesn't name.
 
-**What to do:** Correct the file so it holds the item referred to, or add what was left out again.
+**What to do:** Correct the file so it holds the item referred to, or add what was left out again. After deleting a relationship's key field, Undo brings the relationship back; otherwise define it again.
 
 ### `dropped.symbol-layers` { #dropped.symbol-layers }
 

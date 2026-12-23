@@ -696,6 +696,7 @@ fn reset_with_reports(s: &mut Session, mut p: Project, report_views: bool, set_a
     s.wait_in_place_raster_reads();
     say_opened_raster_losses(s);
     repair_and_report_opened_views(s, report_views);
+    say_opened_source_notes(s);
     Ok(())
 }
 
@@ -731,6 +732,32 @@ fn say_opened_raster_losses(s: &mut Session) {
         }
     }
     super::raster::say_losses(s, lost);
+}
+
+/// Drains each layer's queued read notes (including saved-source opening notes) as the project
+/// opens. Pending local opens in headless sessions have already landed in
+/// `wait_in_place_point_clouds` and `settle_saved_conversions`; a source still opening off the
+/// window is said by [`Session::notice_landed_rasters`] when it lands.
+fn say_opened_source_notes(s: &mut Session) {
+    let notes: Vec<_> = s
+        .project
+        .maps
+        .iter_mut()
+        .flat_map(|map| &mut map.layers)
+        .flat_map(|layer| {
+            let name = layer.name.clone();
+            layer
+                .source
+                .as_mut()
+                .map(|source| source.take_read_notes())
+                .unwrap_or_default()
+                .into_iter()
+                .map(move |note| note.prefixed(&name))
+        })
+        .collect();
+    for note in notes {
+        s.say(note);
+    }
 }
 
 fn repair_and_report_opened_views(s: &mut Session, report_views: bool) {
@@ -1981,6 +2008,16 @@ pub fn layer_description_with_fields(layer: &rustgis_map::Layer, fields: Option<
 /// `localExtent` is its box in its own metres; so are the map's `center` and `extent` on its map.
 /// Project inventory; additive element addresses leave existing map-frame summaries intact.
 fn info(s: &mut Session, p: &Value) -> CmdResult {
+    info_with_archive_metadata(s, p, true)
+}
+
+/// Project metadata that is entirely in memory. Archive-internal source-layer names are omitted,
+/// so this cannot start an MBTiles or PMTiles metadata read.
+pub fn info_without_archive_metadata(s: &mut Session, p: &Value) -> CmdResult {
+    info_with_archive_metadata(s, p, false)
+}
+
+fn info_with_archive_metadata(s: &mut Session, p: &Value, archive_metadata: bool) -> CmdResult {
     let filter = ps(p, "nameFilter").map(|f| f.trim().to_lowercase()).filter(|f| !f.is_empty());
     let named = |name: &str| filter.as_deref().is_none_or(|f| name.to_lowercase().contains(f));
     let fields = super::b(p, "includeFields").unwrap_or(true);
@@ -2025,6 +2062,9 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
                 o.extend(extra);
                 o.insert("group".into(), json!(m.group_of(l.id).map(|g| g.name.as_str())));
                 o.insert("transparency".into(), json!(percent(l.transparency)));
+                if let Some(tone) = l.tone {
+                    o.insert("tone".into(), super::effects::tone_json(tone));
+                }
                 o.insert("source".into(), json!(source(l)));
                 // A definition query: what the map draws, beside the table's own `features` and `extent`.
                 if l.raster.is_none() && l.definition_query.as_deref().is_some_and(|q| !q.trim().is_empty()) {
@@ -2063,7 +2103,9 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
             json!({"name": lo.name, "width": lo.width, "height": lo.height, "mapFrames": frames, "elements": super::layout::element_list(lo)})
         })
         .collect();
-    Ok(json!({
+    let (tile_layers, skipped_archives) =
+        if archive_metadata { (super::tiles::list(s, true), 0) } else { super::tiles::list_without_archive_metadata(s, true) };
+    let out = json!({
         "name": s.project.name,
         "path": s.path.as_ref().map(|p| p.display().to_string()),
         "coordinateSystem": project_crs_json(&s.project),
@@ -2090,7 +2132,7 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
         // Web tile layers (XYZ, WMS, vector tiles, styles, archives), each drawn over the map layer
         // its `over` names, or under them all.
         // Their addresses lose keys and tokens: the AI Assistant sends this to its provider.
-        "tileLayers": super::tiles::list(s, true),
+        "tileLayers": tile_layers,
         "tables": s.project.tables.iter().filter(|t| named(&t.name)).map(|t| {
             let mut v = json!({"id": t.id, "name": t.name, "rows": t.features.len(), "fields": field_list(&t.fields)});
             if let Some(o) = v.as_object_mut() {
@@ -2104,7 +2146,15 @@ fn info(s: &mut Session, p: &Value) -> CmdResult {
             v
         }).collect::<Vec<_>>(),
         "layouts": layouts,
-    }))
+    });
+    if !archive_metadata && skipped_archives > 0 {
+        let noun = if skipped_archives == 1 { "tile archive" } else { "tile archives" };
+        s.notify(
+            format!("Source-layer names were not read for {skipped_archives} {noun}: archive metadata needs approval or access here."),
+            false,
+        );
+    }
+    Ok(out)
 }
 
 fn list(s: &mut Session, _: &Value) -> CmdResult {
