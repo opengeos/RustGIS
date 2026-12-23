@@ -3702,6 +3702,9 @@ fn permission_policy_assistant_project_folder_reads_and_creates_inside() {
     }
     // What was just made is there now: writing it again is overwriting.
     pending(&s, &folder, &calls[3]);
+    // A map with a layer read in place opens its file again as it is drawn, and asks.
+    assert!(s.map().layer_by_name("Linked cities").unwrap().is_streamed());
+    pending(&s, &folder, &Call::command("share.exportMap", json!({"path": at("again.png")})));
     // The same session with no file of its own has no folder.
     let mut unsaved = world();
     assert_eq!(unsaved.assistant_project_folder(), Err(crate::policy::NoProjectFolder::Unsaved));
