@@ -2316,6 +2316,25 @@ enum StagePrivacy {
     ReplaceOnly,
     /// Owner-only (`0600`) at open time for new files as well as replacements, with no `chmod` on new files.
     Always,
+    /// Owner-only (`0600`) while written, for new files as well as replacements. A new file is then
+    /// installed with the mode it was opened with (`0666` less the umask), as with
+    /// [`StagePrivacy::ReplaceOnly`]: it is narrowed only once opened, before anything is written.
+    #[cfg(not(target_arch = "wasm32"))]
+    WhileWritten,
+}
+
+/// [`write_atomic_with`] for a write that takes a while: on Unix the temporary file is owner-only
+/// (`0600`) while it is written, whether it replaces a file or not, and is installed with the mode
+/// [`write_atomic_with`] would give it (the replaced file's, or for a new one `0666` less the
+/// umask). On Windows it inherits its folder's access rules, as there.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_atomic_private_while_written_with<T, E: From<std::io::Error>>(
+    path: &Path,
+    write: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    crate::open_guard::check(path)?;
+    let path = link_target(path)?;
+    atomic_write_at_with(path, StagePrivacy::WhileWritten, write)
 }
 
 /// Stages and installs a write, retaining the old file on error or cancellation.
@@ -2385,6 +2404,8 @@ fn open_staged_mode(
     let private = match privacy {
         StagePrivacy::Default => false,
         StagePrivacy::ReplaceOnly => destination_permissions.is_some(),
+        #[cfg(not(target_arch = "wasm32"))]
+        StagePrivacy::WhileWritten => destination_permissions.is_some(),
         StagePrivacy::Always => true,
     };
     #[cfg(unix)]
@@ -2394,6 +2415,12 @@ fn open_staged_mode(
     }
     // Opened before the guard, so a name already taken is never removed.
     let file = options.open(&tmp)?;
+    // A new file to be made owner-only while written: its mode as opened is the one installed.
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
+    let new_mode = match privacy {
+        StagePrivacy::WhileWritten if !private => Some(file.metadata()?.permissions()),
+        _ => None,
+    };
     let staged = StagedWrite {
         path,
         tmp: Some(tmp),
@@ -2401,7 +2428,19 @@ fn open_staged_mode(
         folder: None,
         #[cfg(unix)]
         destination_permissions,
+        #[cfg(unix)]
+        new_mode,
     };
+    #[cfg(unix)]
+    if let Some(mode) = &staged.new_mode {
+        use std::os::unix::fs::PermissionsExt;
+        let owner_only = std::fs::Permissions::from_mode(0o600);
+        if *mode != owner_only {
+            // The file is still empty. On a mount that can't change modes it stays as opened,
+            // as a write staged without this would be.
+            let _ = file.set_permissions(owner_only);
+        }
+    }
     // The new file takes the old one's mode before any content is written, so a private file
     // (0600) never becomes readable by others. On Windows a new file inherits its folder's access
     // rules, and copying a read-only flag would only make the rename fail.
@@ -2442,6 +2481,10 @@ pub struct StagedWrite {
     /// Mode copied to the temporary file before writing.
     #[cfg(unix)]
     destination_permissions: Option<std::fs::Permissions>,
+    /// For a new destination written owner-only ([`StagePrivacy::WhileWritten`]), the mode it is
+    /// installed with.
+    #[cfg(unix)]
+    new_mode: Option<std::fs::Permissions>,
     /// The destination reserved, and the folder made for it ([`stage_streamed_new`]).
     reserved: Option<std::path::PathBuf>,
     folder: Option<std::path::PathBuf>,
@@ -2503,7 +2546,8 @@ impl StagedWrite {
             // is the one installed, not the one copied at staging. Mounts that can't chmod need no
             // call when the staged file already has it.
             #[cfg(unix)]
-            if let Some(mode) = destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone())
+            if let Some(mode) =
+                destination_permissions(&self.path)?.or_else(|| self.destination_permissions.clone()).or_else(|| self.new_mode.clone())
                 && std::fs::metadata(tmp)?.permissions() != mode
             {
                 std::fs::set_permissions(tmp, mode)?;
