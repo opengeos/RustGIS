@@ -98,6 +98,9 @@ fn written(of: &Raster, corner: [f64; 2], every: bool, options: ExportOptions) -
     let mut files = vec![("tif", tif.unwrap())];
     if !every {
         files.push(("cog", cogwrite::write_as(of, 0, options).unwrap()));
+    }
+    // The layout is the same whatever the pixels: once, for the raster of several tiles.
+    if of.width > 512 {
         let mut big = std::io::Cursor::new(Vec::new());
         let (_, summary) = cogwrite::write_to_as(of, 0, options, Flavour::Big, &mut big).unwrap();
         files.push(("big cog", (big.into_inner(), summary)));
@@ -112,14 +115,17 @@ fn written(of: &Raster, corner: [f64; 2], every: bool, options: ExportOptions) -
     wrong
 }
 
+fn gray(size: (u32, u32), bands: Vec<Vec<f32>>, system: (Crs, [f64; 2], f64), nodata: Option<f64>, data_type: PixelType) -> Raster {
+    raster(size, bands, system, nodata, ColorHint::Gray, data_type)
+}
+
 #[test]
-fn gdal_reads_every_cell_of_our_geotiffs_and_cogs() {
+fn gdal_reads_every_pixel_type_we_write() {
     if !super::gdal::test_runs().unwrap() {
         return;
     }
     let mut wrong = Vec::new();
     let utm = SYSTEMS[1];
-    let gray = |size, bands, system, nodata, data_type| raster(size, bands, system, nodata, ColorHint::Gray, data_type);
     // Each pixel type, with the ends of its range, an empty cell and its no-data value.
     for data_type in PixelType::ALL {
         let (low, high, nodata) = match data_type {
@@ -138,7 +144,16 @@ fn gdal_reads_every_cell_of_our_geotiffs_and_cogs() {
         wrong.extend(written(&r, utm.1, false, options));
         wrong.extend(written(&r, utm.1, true, options));
     }
-    // Each system.
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn gdal_reads_every_system_colour_and_tile_we_write() {
+    if !super::gdal::test_runs().unwrap() {
+        return;
+    }
+    let mut wrong = Vec::new();
+    let utm = SYSTEMS[1];
     for system in SYSTEMS {
         let r = gray((3, 2), vec![vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]], system, None, PixelType::UInt8);
         wrong.extend(written(&r, system.1, false, ExportOptions::default()));
