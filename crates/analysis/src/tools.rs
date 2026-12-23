@@ -53,7 +53,6 @@ const AREA_UNITS: &[&str] = &["m2", "km2", "ha", "ac", "ft2", "mi2"];
 const LENGTH_UNITS: &[&str] = &["m", "km", "ft", "mi"];
 /// Where Feature To Point places each point: inside its polygon, or at its centroid.
 const POINT_LOCATIONS: &[&str] = &["inside", "centroid"];
-/// The separator CONCATENATE joins values with, in the tools that take a statistics list.
 /// Where a network's lines join, for the tools over one ([`crate::network::Joins`]).
 const CONNECT: P = P {
     name: "connect",
@@ -72,6 +71,7 @@ const LEVEL_FIELD: P = P {
     help: "Each line's level as a number, such as 1 for a bridge; empty is 0. Lines at different levels join only where both end.",
 };
 
+/// The separator CONCATENATE joins values with, in the tools that take a statistics list.
 const SEPARATOR: P = P {
     name: "separator",
     label: "Separator",

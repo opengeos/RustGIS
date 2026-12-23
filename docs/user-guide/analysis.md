@@ -1743,8 +1743,9 @@ options to keep such lines apart, one or the other:
   split at each junction. A closed line, such as a roundabout, ends only where it starts.
 - **Level Field** (`levelField`): a field with each line's level, such as OpenStreetMap's `layer`: 0 on
   the ground, 1 for a bridge, −1 for a tunnel. Lines join where both end, whatever their levels, so a bridge joins the
-  road that carries on from it. At any other shared vertex they join only at the same level. A line
-  with no number there is at level 0, and a notice counts such lines.
+  road that carries on from it. At any other shared vertex they join only at the same level. So a
+  ramp at the bridge's level that ends where a road on the ground ends joins the bridge to that road.
+  A line with no number there is at level 0, and a notice counts such lines.
 
 ```text
 analysis.route={"layer":"streets","from":[4.99,52],"to":[5.01,52],"levelField":"layer"}

@@ -35,7 +35,8 @@ pub enum Joins {
     Ends,
     /// Where both end, whatever their levels, and at any other shared vertex only when this field
     /// gives both the same level: a bridge joins the road that carries on from it, not the one
-    /// beneath it. A line with no number there is at level 0.
+    /// beneath it. A line that ends there and joins both, such as a ramp, joins them to each other.
+    /// A line with no number there is at level 0.
     Levels(usize),
 }
 
@@ -3337,6 +3338,16 @@ mod tests {
             }
             assert_eq!(route(Joins::Levels(0), [0.03, 0.01], [0.02, 0.02]).unwrap().rows.len(), 2, "a T junction");
             assert!(route(Joins::Ends, [0.03, 0.01], [0.02, 0.02]).is_err(), "only ends join");
+        }
+        // A ramp from the bridge's vertex to a road that ends beneath it joins the two.
+        let ground: &[[f64; 2]] = &[[0.02, 0.0], [0.02, -0.01]];
+        let ramp: &[[f64; 2]] = &[[0.02, 0.0], [0.025, 0.005]];
+        let rows = [(bridge, Some(1)), (ground, Some(0)), (ramp, Some(1))];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let down = |ds: &Dataset| joined(ds, Joins::Levels(0), [0.01, 0.0], [0.02, -0.01]).is_ok();
+            assert!(down(&levelled(&order.map(|i| rows[i]))), "{order:?}");
+            let without: Vec<_> = order.into_iter().filter(|&i| i != 2).map(|i| rows[i]).collect();
+            assert!(!down(&levelled(&without)), "{order:?}");
         }
         // A side road at another level doesn't join the road it ends on.
         let ds = levelled(&[(road, Some(0)), (side, Some(1))]);

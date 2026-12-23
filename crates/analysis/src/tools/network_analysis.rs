@@ -1,6 +1,7 @@
 //! Service areas and origin–destination cost matrices over a line layer (#2344), searched on the
 //! network a route uses ([`crate::network::Graph`]): lines join where their vertices coincide,
-//! unless asked to join less ([`crate::network::Joins`]), and each line's length, on the WGS 84 ellipsoid, is multiplied by its cost field's value.
+//! or at fewer of those places when asked ([`crate::network::Joins`]), and each line's length, on the
+//! WGS 84 ellipsoid, is multiplied by its cost field's value.
 use super::*;
 use crate::network::{Graph, Joins, Placed, Search, Start};
 pub(super) mod trace;
