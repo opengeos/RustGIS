@@ -1057,6 +1057,8 @@ mod tests {
             let r = super::super::read_path_with_placing_in(&list, None, crs, false, false).unwrap();
             r.lost.iter().any(|n| n.text.contains("crs was ignored"))
         };
+        // A blank asset is unset: the default is read, not a key of spaces.
+        assert!(super::super::read_path_with_placing_in(&list, Some("  "), None, false, false).is_ok());
         assert!(said(Some("EPSG:3857")));
         assert!(!said(None) && !said(Some("  ")));
     }

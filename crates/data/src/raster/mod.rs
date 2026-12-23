@@ -2945,7 +2945,7 @@ fn read_path_with_placing_in(path: &Path, subdataset: Option<&str>, crs: Option<
         // The asset's key as given: ` red ` isn't the `red` asset (#4766).
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut r = mosaic::read(path, subdataset.filter(|s| !s.is_empty()))?;
+            let mut r = mosaic::read(path, subdataset.filter(|s| !s.trim().is_empty()))?;
             if crs.is_some_and(|c| !c.trim().is_empty()) {
                 r.lost.push(crate::loss::Note::plain("crs was ignored: a mosaic's tiles give their coordinate system"));
             }
