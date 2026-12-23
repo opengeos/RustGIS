@@ -616,6 +616,40 @@ fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Resul
         .ok_or_else(|| tl!("Click inside the image of the layer").to_string())
 }
 
+/// The row whose image mark is under `at` on the screen (within a few pixels of its circle), the nearest if several, while
+/// the Georeference section shows its marks (#5493).
+pub(crate) fn georef_mark_at(
+    app: &RustGisApp,
+    at: egui::Pos2,
+    to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>,
+) -> Option<usize> {
+    const REACH: f32 = 9.0;
+    georef_marks(app)
+        .into_iter()
+        .filter_map(|m| Some((m.number.checked_sub(1)?, to_screen(m.image?)?.distance(at))))
+        .filter(|(_, d)| *d <= REACH)
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(row, _)| row)
+}
+
+/// Moves row `row`'s image point to the place `c` on the map (a drag let go): its column and row become the file's
+/// pixel there, as a click gives them, and the rest of the row stays. A place that is no pixel of the file leaves the row
+/// as it was and says why.
+pub(crate) fn georef_move_mark(app: &mut RustGisApp, row: usize, c: rustgis_engine::geom::Coord) {
+    match image_position(app, c) {
+        Ok((col, line)) => {
+            // A thousandth of a pixel is finer than a drag resolves, as a click's is.
+            let thousandth = |v: f64| ((v * 1e3).round() / 1e3).to_string();
+            if let Some((_, cells)) = app.workflow.georef.get_mut(row) {
+                cells[0] = thousandth(col);
+                cells[1] = thousandth(line);
+                app.workflow.error = None;
+            }
+        }
+        Err(e) => app.workflow.error = Some(e),
+    }
+}
+
 /// Refuses a layer whose name another layer in `map` shares (case-insensitively): the engine's
 /// `layer_by_name` lookup matches every layer with ASCII case folding and takes the first hit.
 fn check_unique_name(map: &rustgis_engine::map::Map, name: &str) -> Result<(), String> {
@@ -4899,7 +4933,41 @@ mod tests {
         click(&mut app, 12.0, 49.95);
         assert_eq!(app.workflow.georef.len(), rows);
         assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("outside the image")), "{:?}", app.workflow.error);
+        // Its image point let go on another place of the warped image moves to the file's pixel there; off the image the
+        // row stays as it was.
+        georef_move_mark(&mut app, 0, rustgis_engine::geom::Coord::new(10.2, 49.9));
+        let cells = app.workflow.georef[0].1.clone();
+        assert_eq!((cells[0].as_str(), cells[1].as_str()), ("20", "10"), "{cells:?}");
+        georef_move_mark(&mut app, 0, rustgis_engine::geom::Coord::new(12.0, 49.9));
+        assert_eq!(app.workflow.georef[0].1, cells);
+        assert!(app.workflow.error.is_some());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #5493: the image mark under the pointer is the one a drag takes (the nearest, within a few pixels), and its
+    /// row's column and row become the pixel it is let go on.
+    #[test]
+    fn a_mark_is_grabbed_under_the_pointer_and_moved_to_the_pixel_it_is_let_go_on() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        let to_screen = |c: rustgis_engine::geom::Coord| Some(egui::pos2(c.x as f32 * 100.0, c.y as f32 * 100.0));
+        // Pixel (1, 2) of this 2 × 2 scan is outside it: the row is no mark until it is on the image.
+        assert_eq!(georef_mark_at(&app, egui::pos2(0.0, 0.0), to_screen), None);
+        app.workflow.georef[0].1 = ["1".into(), "1".into(), "3".into(), "4".into()];
+        let at = georef_marks(&app)[0].image.expect("the point is on the image");
+        let screen = to_screen(at).unwrap();
+        assert_eq!(georef_mark_at(&app, screen + egui::vec2(4.0, -4.0), to_screen), Some(0));
+        assert_eq!(georef_mark_at(&app, screen + egui::vec2(30.0, 0.0), to_screen), None);
+        // Let go on the first pixel (its place is 0.25, 0.75).
+        georef_move_mark(&mut app, 0, rustgis_engine::geom::Coord::new(0.25, 0.75));
+        assert_eq!(&app.workflow.georef[0].1[..2], ["0.5".to_string(), "0.5".to_string()]);
+        assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
+        // Off the image the row stays and the reason shows.
+        georef_move_mark(&mut app, 0, rustgis_engine::geom::Coord::new(5.0, 5.0));
+        assert_eq!(&app.workflow.georef[0].1[..2], ["0.5".to_string(), "0.5".to_string()]);
+        assert!(app.workflow.error.is_some());
     }
 
     /// #5468: on a fitted scan the image points are drawn where the fit places them (the end of the residual line),

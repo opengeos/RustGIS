@@ -82,6 +82,11 @@ enum DragKind {
     Label {
         origin: Pos2,
     },
+    /// Moving the image point of a row of the Georeference table, grabbed on its mark (#5493): the row's index. It
+    /// ends on release, which writes the point's new column and row.
+    GeorefMark {
+        row: usize,
+    },
 }
 
 /// Graphic shapes drawn by dragging rather than clicking.
@@ -4180,6 +4185,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             let rows = layer_ref.dataset.features.allocation_key();
             app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, layer_instance, replacement, rows });
             DragKind::Label { origin }
+        } else if let Some(row) =
+            plain_grab.then(|| crate::analysispane::georef_mark_at(app, origin, |c| lonlat_to_screen(app, rect, c))).flatten()
+        {
+            DragKind::GeorefMark { row }
         } else if middle {
             crate::boxedit::cancel(app);
             crate::circleedit::cancel(app);
@@ -4421,6 +4430,16 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     {
         app.map.drag = None;
         crate::vertexedit::drag_stop(app);
+        return;
+    }
+    if resp.drag_stopped()
+        && let Some((_, DragKind::GeorefMark { row })) = app.map.drag
+    {
+        app.map.drag = None;
+        let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        if let Some(c) = at.and_then(|p| screen_to_lonlat(app, rect, p)) {
+            crate::analysispane::georef_move_mark(app, row, c);
+        }
         return;
     }
     if let Some((_, DragKind::Turn)) = app.map.drag {
@@ -5030,6 +5049,10 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     crate::workspacepanes::paint_cursor(app, p, t, |c| lonlat_to_screen(app, rect, c));
     // The Georeference table's rows, each under its own number.
     crate::georefmarks::paint(app, p, |c| lonlat_to_screen(app, rect, c));
+    // The image point being dragged follows the pointer.
+    if let (Some((_, DragKind::GeorefMark { .. })), Some(at)) = (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
+        p.circle_stroke(at, 8.0, Stroke::new(2.0, crate::georefmarks::IMAGE));
+    }
     // Points picked for a workflow.
     if let Some(pick) = &app.workflow.pick {
         let pts = pick.points.clone();
