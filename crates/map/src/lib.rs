@@ -81,9 +81,9 @@ use rustgis_data::{Dataset, Geometry, GeometryType};
 use rustgis_geom::{Coord, Extent};
 use serde::{Deserialize, Serialize};
 
-/// What a layer read in place says when its labels or symbols read `@row_number` and the rows
-/// drawn can't be placed in the whole layer.
-const UNNUMBERED: &str = "its labels or symbols use @row_number, but the features' positions in the whole layer aren't known in this view, so the number is left empty. Use Load All Features";
+/// What a layer read in place says when its labels, symbols or display filters read `@row_number`
+/// and the rows drawn can't be placed in the whole layer.
+const UNNUMBERED: &str = "its labels, symbols or display filters use @row_number, but the features' positions in the whole layer aren't known in this view, so the number is left empty and a display filter using it may hide features. Use Load All Features";
 
 const RENUMBERED_SELECTION_CLEARED: &str = "the selection was cleared: the layer's source has no key, so its features are numbered as read, and the new definition query numbers them anew";
 
@@ -3944,8 +3944,9 @@ impl Map {
         }
     }
 
-    /// A copy to draw elsewhere (an export on a thread of its own): its layers keep this map's
-    /// identities, and its streamed layers read for themselves (see [`source::SourceLayer::detach_read`]).
+    /// A copy to draw elsewhere (exports, label placement, reports and other outputs on their own
+    /// copy): its layers keep this map's identities, and [`Map::detach_output`] leaves reads under
+    /// way to this map, forgets read notes already said, and starts with a fresh read.
     pub fn detached(&self) -> Map {
         let mut copy = self.clone();
         copy.detach_output();
@@ -8730,11 +8731,25 @@ mod tests {
         assert_eq!(numbers(&layer), [Value::Null], "the window's first row isn't the layer's");
         assert!(said(&mut layer).is_empty());
 
+        // A display filter reading `@row_number` hides unnumbered rows and says so once, while
+        // keeping matching rows on a numbered window.
+        layer.symbol_by.size = None;
+        layer.source.as_mut().unwrap().forget_read_notes();
+        layer.display_filters =
+            vec![effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: "@row_number >= 1".into() }];
+        layer.sync_source(&around(1), true);
+        assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [false]);
+        let notes = said(&mut layer);
+        assert_eq!(notes.texts().collect::<Vec<_>>(), [UNNUMBERED]);
+        assert_eq!(notes[0].loss, Some(rustgis_data::loss::LossCode::DroppedCalculationResult));
+
         // The file's first features, and all of them, are numbered.
         layer.sync_source(&around(0), true);
         assert_eq!(numbers(&layer), [Value::Int(1)]);
+        assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [true]);
         layer.sync_source(&Extent::WORLD_LONLAT, true);
         assert_eq!(numbers(&layer), [1, 2, 3].map(Value::Int));
+        assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [true, true, true]);
     }
 
     /// An output drawn on a copy reads its layers itself, though an earlier one left the map a window
