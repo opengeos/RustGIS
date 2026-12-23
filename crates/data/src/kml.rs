@@ -1276,6 +1276,7 @@ mod tests {
         let xml = crate::interop::to_kml(&ds, None).unwrap();
         assert_eq!(xml.matches("<Data name=\"never\"/>").count(), 1, "{xml}");
         assert_eq!(xml.matches("<Data name=\"later\"/>").count(), 1, "{xml}");
+        assert!(!xml.contains("<Schema"));
         let back = read("t.kml", xml.as_bytes()).unwrap().remove(0);
         assert!(back.report.messages.is_empty(), "{:?}", back.report.messages);
         let column = |name: &str| {
@@ -1285,6 +1286,32 @@ mod tests {
         assert_eq!(column("never"), [Value::Null, Value::Null, Value::Null]);
         assert_eq!(column("later"), [Value::Null, Value::Text("b".into()), Value::Null]);
         assert_eq!(column("Shape.STArea()")[0], Value::Text("5 ha".into()));
+    }
+
+    /// With no placemark to name the columns in, a `Schema` does.
+    #[test]
+    fn a_kml_without_placemarks_still_names_its_columns() {
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![Field::new("a b", FieldType::Text)]);
+        for _ in 0..2 {
+            let xml = crate::interop::to_kml(&ds, None).unwrap();
+            assert!(xml.contains("<SimpleField name=\"a b\" type=\"string\"/>"), "{xml}");
+            ds.push(None, vec![Value::Text("no place".into())]);
+        }
+    }
+
+    /// In any file, a `Data` without a value is null, and a value given for its name elsewhere counts.
+    #[test]
+    fn data_without_a_value_names_a_column_and_gives_none() {
+        let xml = br#"<kml><Document>
+          <Placemark><ExtendedData><Data name="k"/><Data name="k"><value>7</value></Data><Data name="only"/></ExtendedData><Point><coordinates>1,2</coordinates></Point></Placemark>
+          <Placemark><ExtendedData><Data name="k"/><Data name="e"><value></value></Data></ExtendedData><Point><coordinates>3,4</coordinates></Point></Placemark>
+        </Document></kml>"#;
+        let layer = read("t.kml", xml).unwrap().remove(0);
+        assert!(layer.report.messages.is_empty(), "{:?}", layer.report.messages);
+        let ds = &layer.dataset;
+        let value = |row, name: &str| ds.value(row, ds.field_index(name).unwrap()).to_value();
+        assert_eq!([value(0, "k"), value(1, "k")], [Value::Int(7), Value::Null]);
+        assert_eq!([value(0, "only"), value(1, "only")], [Value::Null, Value::Null]);
     }
 
     /// Numeric-looking source identifiers are opaque text even when an accepted input id is

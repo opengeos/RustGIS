@@ -152,8 +152,9 @@ pub(crate) fn write_kml_of<'a>(
     out: &mut impl Write,
 ) -> crate::Result<()> {
     start_kml(ds, out)?;
-    write_kml_rows(ds, rows, name_field, &mut false, out)?;
-    finish_kml(out)
+    let mut named = false;
+    write_kml_rows(ds, rows, name_field, &mut named, out)?;
+    finish_kml(ds, named, out)
 }
 
 pub(crate) fn start_kml(ds: &Dataset, out: &mut impl Write) -> crate::Result<()> {
@@ -231,7 +232,7 @@ pub(crate) fn write_kml_rows<'a>(
             out.write_all(b"</value></Data>")?;
         }
         if !std::mem::replace(named, true) {
-            for (fd, _) in ds.fields.iter().zip(f.values()).filter(|(_, v)| v.is_null()) {
+            for (_, fd) in ds.fields.iter().enumerate().filter(|&(i, _)| f.value(i).is_null()) {
                 out.write_all(b"<Data name=\"")?;
                 write_xml(out, &fd.name, true)?;
                 out.write_all(b"\"/>")?;
@@ -244,7 +245,18 @@ pub(crate) fn write_kml_rows<'a>(
     Ok(())
 }
 
-pub(crate) fn finish_kml(out: &mut impl Write) -> crate::Result<()> {
+/// Ends the document. One without a placemark, where nothing has `named` the fields, names them in a
+/// `Schema`: it has no `Data` for GDAL to leave out.
+pub(crate) fn finish_kml(ds: &Dataset, named: bool, out: &mut impl Write) -> crate::Result<()> {
+    if !named {
+        out.write_all(b"<Schema id=\"fields\">")?;
+        for field in &ds.fields {
+            out.write_all(b"<SimpleField name=\"")?;
+            write_xml(out, &field.name, true)?;
+            out.write_all(b"\" type=\"string\"/>")?;
+        }
+        out.write_all(b"</Schema>\n")?;
+    }
     out.write_all(b"</Document></kml>\n")?;
     Ok(())
 }

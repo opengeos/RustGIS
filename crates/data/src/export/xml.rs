@@ -53,7 +53,7 @@ pub(super) fn write(ds: &Dataset, path: &Path, ext: &str, feed: &mut Feed<'_>) -
                 count(chunk)?;
                 write_kml_rows(ds, chunk.iter().map(Feature::as_row).map(Row::held), name, &mut named, out)
             })?;
-            finish_kml(out)
+            finish_kml(ds, named, out)
         };
         if ext == "kmz" {
             // ZIP chooses between stored and compressed data by size. The staged document
