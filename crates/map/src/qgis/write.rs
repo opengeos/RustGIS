@@ -655,6 +655,7 @@ fn scaled_layers(size: Setting, s: &Symbol, marks: &[LineStroke], layers: &mut [
     let marks: Vec<(&LineStroke, LineMarkers)> = marks.iter().filter_map(|st| Some((st, st.markers?))).collect();
     let largest = marks.iter().map(|(_, m)| mark_size(m)).fold(0.0, f32::max);
     if marks.is_empty() {
+        said.dropped("its sizes from a field or an expression on a point's strokes with no marker, which draw nothing and a QGIS style can't keep undrawn");
         return;
     }
     if !(s.size.is_finite() && s.size > 0.0) || largest <= 0.0 {

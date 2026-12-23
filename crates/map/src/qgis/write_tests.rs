@@ -2293,6 +2293,16 @@ fn sizes_of_stacked_marks_read_back_as_written() {
     assert_eq!(back.marker_rotation, mixed.marker_rotation);
     let flags: Vec<bool> = back.line_strokes.iter().map(|st| st.markers.unwrap().rotate).collect();
     assert_eq!(flags, [false, true]);
+    // Point strokes with no marker draw nothing: a size expression on them is dropped and said.
+    let mut empty = layer(GeometryType::Point);
+    empty.renderer = Renderer::Single(s(12.0));
+    empty.line_strokes = vec![LineStroke { markers: None, ..LineStroke::default() }];
+    empty.symbol_by.size = Some("\"v\"".into());
+    assert!(
+        codes(&write_style(&empty).unwrap())
+            .iter()
+            .any(|(c, t)| *c == Some(LossCode::DroppedQgisExport) && t.contains("strokes with no marker"))
+    );
     // A symbol of no size gives the marks nothing to scale against: said.
     l.renderer = Renderer::Single(s(0.0));
     l.symbol_by.size = Some("\"v\"".into());

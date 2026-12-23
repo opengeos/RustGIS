@@ -74,6 +74,12 @@ fn node_turns_by_field(node: Node) -> bool {
     active_properties(node).into_iter().any(|(name, p)| name == "angle" && field_angle(p).is_some())
 }
 
+/// Whether a symbol or symbol-layer node turns: by a field angle, or by an active angle expression
+/// when the symbol kept an angle expression (`has_angle_expr`).
+fn node_turns_angle(node: Node, has_angle_expr: bool) -> bool {
+    active_properties(node).into_iter().any(|(name, p)| name == "angle" && (field_angle(p).is_some() || has_angle_expr))
+}
+
 /// Whether the marker symbol `sym` turns by a field (its data-defined angle, or a layer's).
 pub(super) fn turns_by_field(sym: Node) -> bool {
     sym.attribute("type") == Some("marker")
@@ -289,11 +295,11 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
     } else {
         left_out(layers.iter().map(|(l, _)| *l), reference, layer, report)
     };
-    let sym_turns = is_marker && node_turns_by_field(sym);
+    let sym_turns = is_marker && node_turns_angle(sym, by.angle.is_some());
     let mut out = match sym.attribute("type") {
         Some("fill") => fill(&layers, reference, levels, layer, report),
         Some("line") => line(&layers, reference, levels, layer, report),
-        _ => marker(&layers, reference, turned, sym_turns, levels, layer, report),
+        _ => marker(&layers, reference, turned, sym_turns, by.angle.is_some(), levels, layer, report),
     };
     out.rotation = rotation;
     out.effects = effects;
@@ -1542,13 +1548,16 @@ fn marker_offset(p: &[(String, String)], rotate: bool, reference: Option<f64>, l
     (super::in_points(x, unit, reference, layer, report), super::in_points(y, unit, reference, layer, report))
 }
 
-/// `turned`: the layer's markers turn by a field; `sym_turns`: this symbol node itself does
-/// (otherwise each layer turns only if it has its own field angle).
+/// `turned`: the layer's markers turn by a field; `sym_turns`: this symbol node itself turns
+/// (otherwise each layer turns only if it has its own field angle, or an angle expression when
+/// `has_angle_expr` is true).
+#[expect(clippy::too_many_arguments, reason = "marker layers, symbol rotation flags, and report")]
 fn marker(
     layers: &[(Node, Props)],
     reference: Option<f64>,
     turned: bool,
     sym_turns: bool,
+    has_angle_expr: bool,
     levels: bool,
     layer: &str,
     report: &mut Report,
@@ -1604,7 +1613,7 @@ fn marker(
         // Its symbol level, for a layer drawn in levels (QGIS's pass: 0 where it has none, or none
         // QGIS reads as a number; past the last level, the last).
         let pass = levels.then(|| pass_of(*l, true, layer, report).unwrap_or(0));
-        let turns = !turned || sym_turns || node_turns_by_field(*l);
+        let turns = !turned || sym_turns || node_turns_angle(*l, has_angle_expr);
         marks.push(LineStroke {
             color: Some(fill),
             width: Some(width),

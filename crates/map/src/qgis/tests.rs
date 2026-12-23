@@ -3628,6 +3628,14 @@ fn a_marker_sized_as_a_whole_reads_as_sizes_by_the_field() {
     read_style(&style(&[circle, bad_share]), "points", &mut report).unwrap();
     assert!(report.notes.iter().any(|n| n.text.starts_with("data-defined symbol settings")), "{:?}", report.notes);
     assert!(report.notes.iter().any(|n| n.text.starts_with("the offsets of a marker's layers")), "{:?}", report.notes);
+    // Mixed angle properties: a layer with an expression angle stays rotating beside a field-rotated
+    // sibling, while a layer with no angle stays fixed.
+    let field_turn = layer_of("circle", "4", "0,0", &dd(&[("angle", "&quot;heading&quot;")]));
+    let expr_turn = layer_of("square", "2", "0,0", &dd(&[("angle", "&quot;heading&quot; + 90")]));
+    let fixed_mark = layer_of("triangle", "2", "0,0", "");
+    let s = read_style(&style(&[fixed_mark, field_turn, expr_turn]), "points", &mut Report::default()).unwrap();
+    let flags: Vec<bool> = s.line_strokes.unwrap().iter().map(|st| st.markers.unwrap().rotate).collect();
+    assert_eq!(flags, [false, true, true]);
 }
 
 /// QGIS's line marker is a hash mark, on points and along lines: in its outline's colour and width,
