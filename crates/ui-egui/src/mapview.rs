@@ -82,10 +82,12 @@ enum DragKind {
     Label {
         origin: Pos2,
     },
-    /// Moving the image point of a row of the Georeference table, grabbed on its mark (#5493): the row's index. It
-    /// ends on release, which writes the point's new column and row.
+    /// Moving a point of a row of the Georeference table, grabbed on its mark (#5493): the row's index. It ends on
+    /// release, which writes the image point's new column and row, or the map point's new x and y.
     GeorefMark {
         row: usize,
+        /// The row's map point (the square), not its image point (the circle).
+        map: bool,
     },
 }
 
@@ -4191,10 +4193,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             let rows = layer_ref.dataset.features.allocation_key();
             app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, layer_instance, replacement, rows });
             DragKind::Label { origin }
-        } else if let Some(row) =
+        } else if let Some((row, map)) =
             (plain_grab && !touch).then(|| crate::analysispane::georef_mark_at(app, origin, |c| lonlat_to_screen(app, rect, c))).flatten()
         {
-            DragKind::GeorefMark { row }
+            DragKind::GeorefMark { row, map }
         } else if middle {
             crate::boxedit::cancel(app);
             crate::circleedit::cancel(app);
@@ -4439,14 +4441,18 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         return;
     }
     if resp.drag_stopped()
-        && let Some((_, DragKind::GeorefMark { row })) = app.map.drag
+        && let Some((_, DragKind::GeorefMark { row, map })) = app.map.drag
     {
         app.map.drag = None;
         let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         // egui ends a drag on Esc with the button still down: that is a cancel, not a drop.
         let released = !ui.input(|i| i.pointer.primary_down());
         if let Some(c) = at.filter(|_| released).and_then(|p| screen_to_lonlat(app, rect, p)) {
-            crate::analysispane::georef_move_mark(app, row, c);
+            if map {
+                crate::analysispane::georef_move_map_mark(app, row, c);
+            } else {
+                crate::analysispane::georef_move_mark(app, row, c);
+            }
         }
         return;
     }
@@ -5057,9 +5063,9 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     crate::workspacepanes::paint_cursor(app, p, t, |c| lonlat_to_screen(app, rect, c));
     // The Georeference table's rows, each under its own number.
     crate::georefmarks::paint(app, p, |c| lonlat_to_screen(app, rect, c));
-    // The image point being dragged follows the pointer.
-    if let (Some((_, DragKind::GeorefMark { .. })), Some(at)) = (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
-        p.circle_stroke(at, 8.0, Stroke::new(2.0, crate::georefmarks::IMAGE));
+    // The point being dragged follows the pointer, in its own color.
+    if let (Some((_, DragKind::GeorefMark { map, .. })), Some(at)) = (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
+        p.circle_stroke(at, 8.0, Stroke::new(2.0, if map { crate::georefmarks::MAP } else { crate::georefmarks::IMAGE }));
     }
     // Points picked for a workflow.
     if let Some(pick) = &app.workflow.pick {
@@ -9108,6 +9114,43 @@ mod tests {
         });
         h.step();
         assert_eq!(h.state().workflow.georef[0].1, kept, "and the release changes nothing");
+    }
+
+    /// #5493: the map point (the square) of a row is dragged the same way, and its x and y follow it; the map stays.
+    #[test]
+    fn dragging_a_georeference_map_mark_moves_its_coordinates_and_not_the_map() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: -1.0, origin_y: 5.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("scan", 60, 60, vec![vec![0.0; 3600]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = h.state_mut().session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        // The map point is far from the image point (pixel (20, 30) is at (1.05, 1.95)).
+        h.state_mut().workflow.georef.push((true, ["20".into(), "30".into(), "-0.5".into(), "4.0".into()]));
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        let (from, to) = (screen(&h, Coord::new(-0.5, 4.0)), screen(&h, Coord::new(2.0, 3.0)));
+        let center = h.state().session.map().camera.center;
+        let primary = egui::PointerButton::Primary;
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + (to - from) * 0.5));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::GeorefMark { map: true, .. }))));
+        h.event(egui::Event::PointerMoved(to));
+        h.step();
+        h.event(egui::Event::PointerButton { pos: to, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        let cells = h.state().workflow.georef[0].1.clone();
+        let (x, y): (f64, f64) = (cells[2].parse().unwrap(), cells[3].parse().unwrap());
+        assert!((x - 2.0).abs() < 0.05 && (y - 3.0).abs() < 0.05, "{cells:?}");
+        assert_eq!((cells[0].as_str(), cells[1].as_str()), ("20", "30"), "its image point stays");
+        assert_eq!(h.state().session.map().camera.center, center, "the map stays");
+        assert!(h.state().map.drag.is_none());
     }
 
     #[test]

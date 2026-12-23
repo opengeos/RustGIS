@@ -650,14 +650,36 @@ pub(crate) fn georef_mark_at(
     app: &RustGisApp,
     at: egui::Pos2,
     to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>,
-) -> Option<usize> {
+) -> Option<(usize, bool)> {
     const REACH: f32 = 9.0;
+    // Each row offers its image point, then its map point (`true`): on a tie the image point wins.
     georef_marks(app)
         .into_iter()
-        .filter_map(|m| Some((m.number.checked_sub(1)?, to_screen(m.image?)?.distance(at))))
-        .filter(|(_, d)| *d <= REACH)
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|(row, _)| row)
+        .flat_map(|m| [(m.number, false, m.image), (m.number, true, m.map)])
+        .filter_map(|(n, map, c)| Some((n.checked_sub(1)?, map, to_screen(c?)?.distance(at))))
+        .filter(|(.., d)| *d <= REACH)
+        .min_by(|a, b| a.2.total_cmp(&b.2))
+        .map(|(row, map, _)| (row, map))
+}
+
+/// Moves row `row`'s map point to the place `c` on the map (a drag let go): its x and y become that place in the table's
+/// system, as a pick gives them, and the rest of the row stays. A place that system can't hold leaves the row as it was
+/// and says why.
+pub(crate) fn georef_move_map_mark(app: &mut RustGisApp, row: usize, c: rustgis_engine::geom::Coord) {
+    let crs = georef_entry_crs(app);
+    match crate::georefcrs::click_cells(crs, c) {
+        Some([x, y]) => match app.workflow.georef.get_mut(row) {
+            Some((_, cells)) => {
+                cells[2] = x;
+                cells[3] = y;
+                app.workflow.error = None;
+            }
+            None => app.workflow.error = Some(tl!("That row was removed while its point was dragged").to_string()),
+        },
+        None => {
+            app.workflow.error = Some(crate::i18n::fmt("That place can't be given in {crs}: click another", &[("crs", &crs.label())]));
+        }
+    }
 }
 
 /// Moves row `row`'s image point to the place `c` on the map (a drag let go): its column and row become the file's
@@ -4997,7 +5019,7 @@ mod tests {
         app.workflow.georef[0].1 = ["1".into(), "1".into(), "3".into(), "4".into()];
         let at = georef_marks(&app)[0].image.expect("the point is on the image");
         let screen = to_screen(at).unwrap();
-        assert_eq!(georef_mark_at(&app, screen + egui::vec2(4.0, -4.0), to_screen), Some(0));
+        assert_eq!(georef_mark_at(&app, screen + egui::vec2(4.0, -4.0), to_screen), Some((0, false)));
         assert_eq!(georef_mark_at(&app, screen + egui::vec2(30.0, 0.0), to_screen), None);
         // Let go on the first pixel (its place is 0.25, 0.75).
         georef_move_mark(&mut app, 0, rustgis_engine::geom::Coord::new(0.25, 0.75));
@@ -5006,6 +5028,23 @@ mod tests {
         // Off the image the row stays and the reason shows.
         georef_move_mark(&mut app, 0, rustgis_engine::geom::Coord::new(5.0, 5.0));
         assert_eq!(&app.workflow.georef[0].1[..2], ["0.5".to_string(), "0.5".to_string()]);
+        assert!(app.workflow.error.is_some());
+        // The map point (the square) is grabbed too, away from the image point, and let go it gives the row's x and y.
+        let map = georef_marks(&app)[0].map.expect("the row's map point");
+        let square = to_screen(map).unwrap();
+        assert_eq!(georef_mark_at(&app, square + egui::vec2(3.0, 3.0), to_screen), Some((0, true)));
+        georef_move_map_mark(&mut app, 0, rustgis_engine::geom::Coord::new(7.0, 8.0));
+        let cells = app.workflow.georef[0].1.clone();
+        assert_eq!(&cells[..2], ["0.5".to_string(), "0.5".to_string()], "its image point stays");
+        assert!(
+            (cells[2].parse::<f64>().unwrap() - 7.0).abs() < 1e-6 && (cells[3].parse::<f64>().unwrap() - 8.0).abs() < 1e-6,
+            "{cells:?}"
+        );
+        assert!(app.workflow.error.is_none(), "{:?}", app.workflow.error);
+        // A place the table's system can't hold leaves the row and says so.
+        app.workflow.georef_table_crs = Some(rustgis_engine::data::raster::Crs::WebMercator);
+        georef_move_map_mark(&mut app, 0, rustgis_engine::geom::Coord::new(0.0, 89.9));
+        assert_eq!(app.workflow.georef[0].1, cells);
         assert!(app.workflow.error.is_some());
     }
 
