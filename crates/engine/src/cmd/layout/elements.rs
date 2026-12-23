@@ -1186,8 +1186,10 @@ pub(in crate::cmd::layout) fn add_element(s: &mut Session, p: &Value) -> CmdResu
             e.set_rotation(turn);
         }
     }
-    if kind == "legend" {
+    if tells_legend_fit(s, i, id, p, true) {
         say_legend_fit(s, i, id);
+    }
+    if kind == "legend" {
         say_raster_keys(s, i, id);
     }
     if kind == "chart" {

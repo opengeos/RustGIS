@@ -33,7 +33,8 @@ pub(in crate::cmd::layout) fn overflows((w, h): (f64, f64), (room_w, room_h): (f
 /// What a legend drawn in `columns` columns loses in its box when its rows are `too_wide` or
 /// `too_tall` for it, each said once. A manual legend says it as it always has; a fit that still
 /// leaves them out says what it tried: the smallest text, the most columns its box takes across,
-/// or both.
+/// or both. One column set by hand and only too narrow leaves nothing out: a long label is drawn
+/// past the box, and that is said.
 pub(in crate::cmd::layout) fn legend_fit_warnings(fit: LegendFit, columns: usize, (too_wide, too_tall): (bool, bool)) -> Vec<String> {
     let smallest = LAYOUT_TEXT_SIZE.start();
     let across = if columns == 1 { "one column".to_string() } else { format!("{columns} columns") };
@@ -54,6 +55,8 @@ pub(in crate::cmd::layout) fn legend_fit_warnings(fit: LegendFit, columns: usize
         if too_tall {
             said.push(format!("the legend lists more than fits its box{even}: its last rows are left out"));
         }
+    } else if !too_tall && too_wide && matches!(fit.kept(), LegendFit::Manual | LegendFit::Invalid) {
+        said.push("the legend lists more than fits its box's width: the ends of long labels run past it".into());
     } else if too_wide || too_tall {
         said.push(format!("the legend lists more than fits its box{even}: its last rows or the ends of long labels are left out"));
     }
@@ -117,20 +120,23 @@ pub(in crate::cmd::layout) fn say_raster_keys(s: &mut Session, li: usize, id: u3
     }
 }
 
-/// Whether a legend `kind`, after `layout.update` with `p`, says what it loses in its box (#2581),
-/// as an added one always does. Told when it is given what sets what it needs of its box (its
+/// Whether the legend `id` of the layout `li`, `added` or updated with `p`, says what it loses in its
+/// box (#2581): the one rule `layout.addElement` and `layout.update` both take. Told when it is given what sets what it needs of its box (its
 /// columns, its missing-value row, its fit, its layer names, its title, which wraps to the box and
 /// takes the rows' room (#3129), or its text size, `null` included, which gives the default back)
-/// or labels (text chosen for the box), and when its box or what it lists changes. A move changes
-/// neither.
-pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) -> bool {
-    if !matches!(kind, ElementKind::Legend { .. }) {
+/// or labels (text chosen for the box), and when it is added or its box or what it lists changes. A
+/// move changes neither. For a legend of one column, set by hand at the usual text size, those last
+/// don't tell it when its frame shows a layer read in place, which telling reads whole: its export
+/// says it.
+pub(in crate::cmd::layout) fn tells_legend_fit(s: &Session, li: usize, id: u32, p: &Value, added: bool) -> bool {
+    let Some(l) = s.project.layouts.get(li) else { return false };
+    let Some(ElementKind::Legend { frame, columns, column_breaks, one_row, text_size, fit, .. }) = l.element(id).map(|e| &e.kind) else {
         return false;
-    }
+    };
     let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     ["columns", "showNoData", "labels", "classLabels", "hiddenClasses", "patches", "fit", "showLayerNames", "showCounts", "title", "subtitle", "sizes", "oneRow"]
         .iter()
-        .chain(&["headings", "classDetails", "w", "h", "allClasses", "hideOther", "exclude", "layerOrder"])
+        .chain(&["headings", "classDetails"])
         .any(|k| given(k))
         || given("patchWidth")
         || given("patchHeight")
@@ -141,6 +147,24 @@ pub(in crate::cmd::layout) fn tells_legend_fit(kind: &ElementKind, p: &Value) ->
         || super::text::gives_font(p)
         || p.get("textSize").is_some()
         || given("columnBreaks")
+        || (added || ["w", "h", "allClasses", "hideOther", "exclude", "layerOrder"].iter().any(|k| given(k)))
+            && (*columns > 1
+                || *one_row
+                || !column_breaks.is_empty()
+                || *text_size != rustgis_map::layout::LEGEND_TEXT_PT
+                || fit.kept() != LegendFit::Manual
+                || !shows_layer_in_place(s, l, *frame))
+}
+
+/// Whether the frame `frame` of `l` shows a map with a layer read in place in chunks, which a
+/// legend's rows are found by reading whole.
+fn shows_layer_in_place(s: &Session, l: &rustgis_map::layout::Layout, frame: u32) -> bool {
+    let Some(ElementKind::MapFrame { map, .. }) = l.element(frame).map(|f| &f.kind) else { return false };
+    s.project
+        .maps
+        .iter()
+        .find(|m| m.name.eq_ignore_ascii_case(map))
+        .is_some_and(|m| m.layers.iter().any(|l| l.source.as_ref().and_then(|s| s.chunk_source()).is_some()))
 }
 
 /// Says what a legend's headings name that it doesn't show under them (#5196), the first ten.
@@ -339,7 +363,8 @@ pub(in crate::cmd::layout) fn say_unfitted_legends(s: &mut Session, unfitted: &[
 /// one does: a report draws several layouts, whose legends' ids can be the same, and names each
 /// legend's layout (shortened as its name is), `"Legend" (3) in "Atlas"`. A legend is the same
 /// legend by its layout's index and its id: listed again (another page of a series, cut another
-/// way that a reason's words don't tell apart), it is named and counted once under that reason.
+/// way that a reason's words don't tell apart), it is named and counted once under that reason, as a
+/// loss if any page leaves its rows out, though the page listed first only draws a label past the box.
 pub(in crate::cmd) fn say_unfitted_legends_in(
     s: &mut Session,
     unfitted: &[(Option<(usize, String)>, rustgis_render::layout::UnfittedLegend)],

@@ -9508,6 +9508,11 @@ fn a_default_legend_in_too_small_a_box_says_what_it_leaves_out() {
     let mark = s.notice_mark();
     s.run("layout.addElement", &json!({"kind": "legend", "x": 150, "y": 10, "w": 120, "h": 12})).unwrap();
     assert_eq!(legend_said(&s, mark), [cut]);
+    // One column only too narrow for its labels draws them past its box: it isn't said to leave
+    // anything out.
+    let mark = s.notice_mark();
+    s.run("layout.addElement", &json!({"kind": "legend", "columns": 1, "x": 150, "y": 10, "w": 15, "h": 190})).unwrap();
+    assert_eq!(legend_said(&s, mark), ["the legend lists more than fits its box's width: the ends of long labels run past it"]);
     let mark = s.notice_mark();
     crate::cmd::layout::layout_png(&mut s, 0, 48.0, None).unwrap();
     let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains(cut)).cloned().collect();
@@ -9955,11 +9960,12 @@ fn fnv_bytes(b: &[u8]) -> u64 {
 
 /// What [`legend_notices_and_publications_are_as_before`] heard and laid out before legends had a
 /// fit or more than three columns, in the built-in face: what each of its legends was told, in
-/// turn. A one-column legend at the default size (2 and 5) is since told when its box changes too.
+/// turn. A one-column legend at the default size (2 and 5) is since told when its box changes too,
+/// and one only too narrow (2) that its labels run past the box, not that they are left out.
 #[cfg(not(target_arch = "wasm32"))]
 const PINNED_LEGEND_NOTICES: [u64; 6] = [
     0x214b_b413_045f_6d4e, // 1: two columns, too narrow and too short
-    0x6033_d3f4_38b6_a49e, // 2: one column, too narrow, and said again once shorter
+    0x2a03_2912_1394_bded, // 2: one column, too narrow, and too short as well once shorter
     0x98c3_7e4b_aff1_2feb, // 3: text of 20 points
     0x66ee_667f_12a6_c320, // 4: three columns that fit, then too short
     0xbeac_65b5_9e45_eda0, // 5: no-data rows, what the frame draws, and said again once shorter

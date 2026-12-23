@@ -2095,16 +2095,21 @@ pub(super) fn legend_headed(
         }
     }
     undrawn.say();
-    // As set, a legend says what its drawing lost: the rows left out, and columns closed up. One
-    // column's long label is drawn past the box, none of it left out.
-    let fitted = fitted.unwrap_or_else(|| Fitted {
-        columns,
-        size: opts.size,
-        text_size: opts.text_size,
-        too_wide: columns > 1 && beyond(across / ppp, r.width() / ppp, opts.size),
-        too_tall: !rows.is_empty() && !whole,
-        starts,
-    });
+    // A legend says what its drawing lost: the rows left out, and columns closed up. One column's
+    // long label, as set, is drawn past the box, none of it left out. A fit measures its pictures
+    // before closed-up columns narrow them, so its rows too are left out only as drawn.
+    let too_tall = !rows.is_empty() && !whole;
+    let fitted = match fitted {
+        Some(f) => Fitted { too_tall, ..f },
+        None => Fitted {
+            columns,
+            size: opts.size,
+            text_size: opts.text_size,
+            too_wide: columns > 1 && beyond(across / ppp, r.width() / ppp, opts.size),
+            too_tall,
+            starts,
+        },
+    };
     (missing, Some(fitted))
 }
 
