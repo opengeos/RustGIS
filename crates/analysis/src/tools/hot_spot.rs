@@ -30,8 +30,10 @@ const MAX_SPAN: f64 = 180.0;
 /// taken, so a point with many coincident points has exactly `neighbors` distinct others, and the
 /// result is the same on any number of threads.
 ///
-/// Known limit: on a longitude/latitude layer, points spanning more than 180 degrees of longitude
-/// are refused rather than ranked across the antimeridian (wrapping around is not done yet).
+/// Known limits: on a longitude/latitude layer, points spanning more than 180 degrees of longitude
+/// are refused rather than ranked across the antimeridian (wrapping around is not done yet), and
+/// points degrees can't hold (metres, say) are refused. Metres that fall within what degrees hold
+/// can't be told from degrees, as in IDW Interpolation.
 ///
 /// Rows with no usable value or no single point are kept with empty results and said once, as a
 /// loss. The work looks at Cancel between and within items of 64 points; the index is built in
@@ -114,6 +116,21 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
         return Err(too_big(fixed.saturating_add(per_thread)));
     }
     if !own {
+        // Coordinates degrees can't hold are in other units, such as metres held as longitude/latitude
+        // (a layer with no system): their cosine of latitude would rank neighbors by nonsense (#4136).
+        let mut past = 0usize;
+        for (i, (c, _)) in points.iter().enumerate() {
+            if i % LOOK_EVERY == 0 {
+                crate::control::check()?;
+            }
+            past += usize::from(beyond_degrees(&Extent::new(c.x, c.y, c.x, c.y)));
+        }
+        if past > 0 {
+            return Err(format!(
+                "{TOOL}: {past} of {n} point(s) of '{}' are past what degrees hold ({POINT_DEGREES_HOLD}): if the layer's coordinates are in metres or feet, give it the system they are in with Define Projection; if only some points are wrong, fix those",
+                ds.name
+            ));
+        }
         let (low, high) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (c, _)| (lo.min(c.x), hi.max(c.x)));
         if high - low > MAX_SPAN {
             return Err(format!(
@@ -426,9 +443,10 @@ mod tests {
         ds
     }
 
-    /// The tool in a projected layer's own plane (`projected`), or on longitude/latitude.
+    /// The tool in a projected layer's own plane (`projected`, a UTM zone: Web Mercator and the other
+    /// world projections run on longitude/latitude), or on longitude/latitude.
     fn run_tool(ds: Dataset, projected: bool, extra: Json) -> Result<ToolResult, String> {
-        let m = layers(ds, if projected { Crs::Epsg(3857) } else { Crs::LonLat });
+        let m = layers(ds, if projected { Crs::Epsg(32633) } else { Crs::LonLat });
         let mut params = serde_json::json!({"input": "pts", "field": "v"});
         if let (Some(base), Some(more)) = (params.as_object_mut(), extra.as_object()) {
             base.extend(more.clone());
@@ -749,6 +767,36 @@ mod tests {
         assert!(run_tool(points(&rows), true, serde_json::json!({"neighbors": 2})).is_ok());
     }
 
+    /// Metres held as longitude/latitude (a layer with no system) are refused, counted and naming Define
+    /// Projection, whatever their extent: not ranked by the cosine of a latitude of thousands, and not
+    /// refused with the antimeridian's message. The same numbers in a projected plane are analyzed.
+    #[test]
+    fn points_degrees_cannot_hold_are_refused_on_longitude_latitude_only() {
+        let big = [
+            (500_000.0, 4_000_000.0, 1.0),
+            (500_900.0, 4_000_300.0, 5.0),
+            (501_500.0, 4_000_800.0, 2.0),
+            (502_000.0, 4_001_200.0, 9.0),
+            (502_700.0, 4_001_500.0, 4.0),
+            (503_100.0, 4_002_000.0, 7.0),
+        ];
+        let e = run_tool(points(&big), false, serde_json::json!({"neighbors": 2})).unwrap_err();
+        assert!(e.contains("6 of 6 point(s)") && e.contains("Define Projection") && !e.contains("antimeridian"), "{e}");
+        // A small extent of metres (latitudes past 90) is refused too, not ranked by cos(y) of a thousand.
+        let small = [(10.0, 1000.0, 1.0), (11.0, 1010.0, 5.0), (12.0, 1020.0, 2.0), (13.0, 1030.0, 9.0)];
+        let e = run_tool(points(&small), false, serde_json::json!({"neighbors": 1})).unwrap_err();
+        assert!(e.contains("4 of 4 point(s)") && e.contains("Define Projection"), "{e}");
+        // One point among others in degrees is counted, not skipped.
+        let mixed = [(10.0, 45.0, 1.0), (11.0, 46.0, 5.0), (12.0, 47.0, 2.0), (13.0, 48.0, 9.0), (14.0, 49.0, 4.0), (15.0, 9_000.0, 7.0)];
+        let e = run_tool(points(&mixed), false, serde_json::json!({"neighbors": 2})).unwrap_err();
+        assert!(e.contains("1 of 6 point(s)"), "{e}");
+        // The poles and a longitude a turn from Greenwich are degrees degrees can hold.
+        let edges = [(-90.0, -90.0, 1.0), (-60.0, -45.0, 5.0), (-30.0, 0.0, 2.0), (0.0, 45.0, 9.0), (30.0, 80.0, 4.0), (90.0, 90.0, 7.0)];
+        assert!(run_tool(points(&edges), false, serde_json::json!({"neighbors": 2})).is_ok());
+        // The same metres in a projected plane are analyzed.
+        assert!(run_tool(points(&big), true, serde_json::json!({"neighbors": 2})).is_ok());
+    }
+
     #[test]
     fn the_same_scores_come_back_on_any_number_of_threads() {
         // 300 scattered points, five chunks, with repeated places and values.
@@ -775,7 +823,7 @@ mod tests {
 
     #[test]
     fn only_selected_rows_are_analyzed_and_written_in_layer_order() {
-        let mut m = layers(line(), Crs::Epsg(3857));
+        let mut m = layers(line(), Crs::Epsg(32633));
         m.selection = vec![4, 0, 2, 1, 3];
         let params = serde_json::json!({"input": "pts", "field": "v", "neighbors": 2});
         let r = crate::run("getisOrdGiStar", &m, &params).unwrap();

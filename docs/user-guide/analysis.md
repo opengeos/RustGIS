@@ -302,8 +302,8 @@ Line, Split Line At Vertices, Feature Envelope To Polygon, Unsplit Line, Feature
 Points, Check Geometry, Repair Geometry and Compare Repairs; the overlays Clip, Erase, Intersect, Identity, Union,
 Symmetrical Difference, Update, Split and Dissolve; Minimum Bounding Geometry (convex hull),
 Feature To Point and Summarize Within; Select Layer By Location and Spatial Join; Buffer,
-Simplify, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation, Kriging, Kernel Density, Zonal
-Statistics and Tabulate Area (the last five as said below). Their other vector inputs are converted
+Simplify, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation,
+Kriging, Kernel Density, Zonal Statistics and Tabulate Area (the last five as said below). Their other vector inputs are converted
 into that system for the run, and their new layers are kept in it, so the coordinates of what they
 copy stay exactly as they were. An overlay there takes each edge as straight in that system, not in
 Web Mercator as it does in longitude/latitude, so where an edge crosses another can differ from the
@@ -1643,12 +1643,17 @@ every point can't be analyzed. With a selection, only the selected points are an
 Of equally distant neighbors the first in the layer is taken. On a longitude/latitude layer
 neighbors are ranked by an approximate flat distance, with east-west differences scaled by the
 cosine of each point's latitude, which the run's message says; the points of a layer in a local
-projected system (a UTM zone, a national grid) are ranked in its own plane. Points spanning more than 180 degrees of longitude are refused on a
-longitude/latitude layer: select the points on one side of the antimeridian, or use a layer in a
-local projected system, such as a UTM zone or a national grid (Web Mercator and the other world
-projections are worked on in longitude/latitude). A point with no value (or none that is a finite number), no geometry, a
-coordinate that isn't a finite number, or an empty or multi-part geometry is kept with empty
-results, and counted in a notice (`dropped.calculation-result`). Polygon layers aren't supported yet.
+projected system (a UTM zone, a national grid) are ranked in its own plane. Web Mercator and the
+other world projections are worked on in longitude/latitude.
+
+On a longitude/latitude layer, points spanning more than 180 degrees of longitude are refused:
+select the points on one side of the antimeridian, or use a layer in a local projected system.
+Points degrees can't hold (a latitude past 90, say), which are coordinates in metres or feet held
+as degrees, are refused too, with a hint to give the layer the system they are in with Define
+Projection; metres that happen to fall within what degrees hold can't be told from degrees. A
+point with no value (or none that is a finite number), no geometry, a coordinate that isn't a
+finite number, or an empty or multi-part geometry is kept with empty results, and counted in a
+notice (`dropped.calculation-result`). Polygon layers aren't supported yet.
 
 ### Network tools
 
