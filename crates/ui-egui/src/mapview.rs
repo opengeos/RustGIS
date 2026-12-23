@@ -9040,6 +9040,42 @@ mod tests {
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
     }
 
+    /// #5493: an image mark of the Georeference table, grabbed and let go on another place of the scan, moves its row to
+    /// the pixel there, and the map does not pan under that drag.
+    #[test]
+    fn dragging_a_georeference_image_mark_moves_its_row_and_not_the_map() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: -1.0, origin_y: 5.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("scan", 60, 60, vec![vec![0.0; 3600]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = h.state_mut().session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        h.state_mut().workflow.georef.push((true, ["20".into(), "30".into(), "1".into(), "2".into()]));
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        // Pixel (20, 30) is at (1.05, 1.95); pixel (40, 30) at (3.05, 1.95).
+        let (from, to) = (screen(&h, Coord::new(1.05, 1.95)), screen(&h, Coord::new(3.05, 1.95)));
+        let center = h.state().session.map().camera.center;
+        let primary = egui::PointerButton::Primary;
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + (to - from) * 0.5));
+        h.step();
+        h.event(egui::Event::PointerMoved(to));
+        h.step();
+        h.event(egui::Event::PointerButton { pos: to, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        let cells = h.state().workflow.georef[0].1.clone();
+        let (col, line): (f64, f64) = (cells[0].parse().unwrap(), cells[1].parse().unwrap());
+        assert!((col - 40.0).abs() < 1.0 && (line - 30.0).abs() < 1.0, "{cells:?}");
+        assert_eq!(h.state().session.map().camera.center, center, "the map stays");
+        assert!(h.state().map.drag.is_none());
+    }
+
     #[test]
     fn annotation_navigation_pans_and_zooms_without_changing_viewing_angle() {
         let mut h = selection_harness();

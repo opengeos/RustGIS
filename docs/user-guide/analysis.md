@@ -2764,8 +2764,12 @@ commands described here aren't on the tab or part of the extension, and run whet
   as it is (the command is `raster.georeference` with `name` on the fitted scan). Pressing it again adds
   another layer; the scan is never replaced.
 
-  For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is
-  not picked with the mouse (its pixels are the warp's): type its points in the table. If its file is
+  For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is picked
+  with the mouse all the same: its pixels are the warp's, so the click is taken back through the fit the
+  layer keeps to the pixel of the file under it (`raster.georefPixel`, with `lon` and `lat`), within the
+  warped image's cell; a click outside the image is refused. The orange image mark of a row can be dragged
+  to move that point: letting go writes the column and row of the file's pixel under it (the same command
+  on a fitted scan), and Apply fits again. If its file is
   missing on open the layer opens with a notice and no pixels; Repair Data Source relinks it, keeping the fit.
   **Check Fit** shows the RMSE and each point's residual and
   leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
