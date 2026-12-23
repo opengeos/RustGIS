@@ -16,6 +16,9 @@ const MAX_WORK: usize = crate::rasterops::MAX_IDW_WORK;
 /// The widest span of longitudes, in degrees, whose neighbors are found without wrapping around
 /// the antimeridian.
 const MAX_SPAN: f64 = 180.0;
+/// The largest coordinate, in a projected plane's unit, whose squared differences (and their sums)
+/// stay finite: past it distinct distances overflow to the same infinity and tie.
+const MAX_COORD: f64 = 1e150;
 
 /// Getis-Ord Gi* (Ord and Getis, 1995) with binary weights, the point itself included: for each
 /// point, its value and those of its `neighbors` nearest other points are summed and compared with
@@ -137,8 +140,18 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
                 "{TOOL}: the points span more than {MAX_SPAN} degrees of longitude, and neighbors are not found across the antimeridian yet; select or clip the points to one side of it, or use a layer in a local projected system, such as a UTM zone or a national grid (not Web Mercator or another world projection)"
             ));
         }
+    } else if points.iter().any(|(c, _)| c.x.abs() > MAX_COORD || c.y.abs() > MAX_COORD) {
+        return Err(format!(
+            "{TOOL}: a coordinate is past {MAX_COORD:e}, too large to rank neighbors by distance; check the layer's coordinate system"
+        ));
     }
-    let stats = Stats::of(&points)?;
+    // Values are taken from the first one: the statistic doesn't depend on where they start, and sums
+    // of values large against their spread would lose different low bits in each point's order.
+    let origin = points.first().map_or(0.0, |&(_, v)| v);
+    for (_, v) in &mut points {
+        *v -= origin;
+    }
+    let stats = Stats::of(&points, origin)?;
 
     let work_per_point = crate::knn::query_work(n, k + 1).saturating_add(k);
     let work = n.saturating_mul(work_per_point);
@@ -347,11 +360,12 @@ struct Stats {
 }
 
 impl Stats {
-    fn of(points: &[(Coord, f64)]) -> Result<Stats, String> {
+    /// The statistics of `points`' values, which are taken from `origin` (so a constant field says its value).
+    fn of(points: &[(Coord, f64)], origin: f64) -> Result<Stats, String> {
         let n = points.len() as f64;
         let (low, high) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), (_, v)| (lo.min(*v), hi.max(*v)));
         if low == high {
-            return Err(format!("{TOOL} needs values that differ: every value of the field is {low}"));
+            return Err(format!("{TOOL} needs values that differ: every value of the field is {}", low + origin));
         }
         let mean = points.iter().map(|(_, v)| v).sum::<f64>() / n;
         let spread = (points.iter().map(|(_, v)| (v - mean) * (v - mean)).sum::<f64>() / n).sqrt();
@@ -797,6 +811,30 @@ mod tests {
         assert!(run_tool(points(&big), true, serde_json::json!({"neighbors": 2})).is_ok());
     }
 
+    /// A shift shared by every value doesn't change the scores, even one past what a double's low bits
+    /// hold beside the spread (2^53 here, with values 2 apart): the values are taken from the first.
+    #[test]
+    fn a_shared_offset_in_the_values_changes_nothing() {
+        let shift = 9_007_199_254_740_992.0;
+        let rows = [(0.0, 0.0, 2.0), (1.0, 0.0, 4.0), (3.0, 0.0, 6.0), (7.0, 0.0, 8.0), (12.0, 0.0, 10.0), (18.0, 0.0, 12.0)];
+        let shifted: Vec<(f64, f64, f64)> = rows.iter().map(|&(x, y, v)| (x, y, v + shift)).collect();
+        let out = table(run_tool(points(&shifted), true, serde_json::json!({"neighbors": 2})).unwrap());
+        let (a, b) = (1.963_961_012_123_931, 0.654_653_670_707_977_1);
+        assert_close(&column(&out, "gi_z"), &[-a, -a, -a, b, a, a], 1e-9);
+    }
+
+    /// Projected coordinates whose squared differences overflow would tie distinct distances at infinity
+    /// and take the lowest layer index as nearest, without a word: they are refused.
+    #[test]
+    fn projected_coordinates_too_large_to_measure_between_are_refused() {
+        let rows = [(0.0, 0.0, 1.0), (4e200, 0.0, 5.0), (1e200, 0.0, 2.0), (2e200, 0.0, 9.0), (3e200, 0.0, 4.0)];
+        let e = run_tool(points(&rows), true, serde_json::json!({"neighbors": 2})).unwrap_err();
+        assert!(e.contains("a coordinate is past 1e150"), "{e}");
+        // Up to the limit they are ranked as usual.
+        let fine = [(0.0, 0.0, 1.0), (4e149, 0.0, 5.0), (1e149, 0.0, 2.0), (2e149, 0.0, 9.0), (3e149, 0.0, 4.0)];
+        assert!(run_tool(points(&fine), true, serde_json::json!({"neighbors": 2})).is_ok());
+    }
+
     #[test]
     fn the_same_scores_come_back_on_any_number_of_threads() {
         // 300 scattered points, five chunks, with repeated places and values.
@@ -816,8 +854,8 @@ mod tests {
         let one = bits(1);
         assert_eq!(one, bits(4));
         assert_eq!(one, bits(3));
-        // And it agrees with the reference on the places where kx = cos(lat) matters little: the
-        // statistic exists everywhere.
+        // Every row gets a statistic. The reference above ranks by flat distance, which a
+        // longitude/latitude run doesn't do, so the scores aren't compared with it here.
         assert!(one[0].iter().all(Option::is_some));
     }
 
