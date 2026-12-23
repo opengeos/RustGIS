@@ -351,7 +351,8 @@ fn painted_by_expressions(layer: &Layer, g: GeometryType, strokes: &[LineStroke]
     };
     let has = |e: &Option<String>| e.as_deref().is_some_and(|e| !e.trim().is_empty());
     let ink = match g {
-        GeometryType::Point => has(&by.size) || has(&by.fill) || has(&by.stroke) || has(&by.stroke_width),
+        // (Stacked marks take the size: [`scaled_layers`].)
+        GeometryType::Point => (plain && has(&by.size)) || has(&by.fill) || has(&by.stroke) || has(&by.stroke_width),
         GeometryType::Polyline => has(&by.stroke) || has(&by.stroke_width),
         _ => has(&by.fill) || has(&by.stroke) || has(&by.stroke_width),
     };
