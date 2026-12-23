@@ -511,7 +511,10 @@ Shapefile with its `.shx`, `.dbf`, `.prj` and `.cpg`, a CSV, a GeoJSON, a GeoPac
 to a new `.rgis`, or to the open project's own, run without approval, as in `rustgis-cli run`.
 Those files include the QGIS style (`.qml`) Add Data reads beside the file; for the agent it
 reads only the pictures embedded in that style, not those it names by file, which could be
-anywhere (`"qgisStyle": false` leaves the style unread). A save that would replace another
+anywhere (`"qgisStyle": false` leaves the style unread). Exporting a map or a layout
+(`share.exportMap`, `layout.export`) runs without approval too when its layers are held in memory
+or read in place from files on this computer; one with a layer read in place from the web,
+tiles from a local archive, or a source whose files RustGIS can't list, asks. A save that would replace another
 existing file asks. The standalone server can't ask for approval, so it returns an error
 wherever the level still requires it. The error says what held the call back and what lets it
 run. At Full access it names the file when RustGIS can identify it (not, for example, a raster
