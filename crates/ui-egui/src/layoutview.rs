@@ -1045,6 +1045,7 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             _ => None,
         };
         if let Some(text) = format::send(app, &key, &current, text) {
+            let settles = format::order_settles(field, &current, &text);
             let mut p = match shape_layer {
                 Some((layer, buffer)) => json!({"shape": {"layer": layer, "where": text, "buffer": buffer}}),
                 None => format::field_change(&key.2, &current, text, place),
@@ -1052,6 +1053,9 @@ fn save_fields(app: &mut RustGisApp, keys: Vec<format::DraftKey>) {
             p["layout"] = json!(key.0);
             p["element"] = json!(key.1);
             let _ = app.run("layout.update", p);
+            if settles {
+                app.layout.sent.remove(&key);
+            }
         }
     }
 }

@@ -219,6 +219,31 @@ fn a_key_whose_layer_is_gone_is_said() {
 }
 
 /// A saved project and a layout file with a key require `layout-bivariate`; one without don't.
+/// A report says of the key on its layout page what the layout's own export says.
+#[test]
+fn a_report_says_what_its_layouts_keys_dont_draw() {
+    let (mut s, id) = keyed(json!({}));
+    let layout = s.project.layouts[0].name.clone();
+    s.run("report.new", &json!({"layer": "Countries", "name": "R"})).unwrap();
+    s.run("report.existingTemplate", &json!({"report": "R", "layout": layout, "end": true})).unwrap();
+    s.run("layer.symbology", &json!({"layer": "Countries", "type": "single"})).unwrap();
+    let (_, own) = exported(&mut s, "page.png");
+    assert_eq!(own.len(), 1, "{own:?}");
+    let dir = std::env::temp_dir().join(format!("rustgis-5197-report-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = s.notice_mark();
+    s.run("report.export", &json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(said_since(&s, mark), [format!("The report, layout \"{layout}\": {}", own[0])]);
+    // Hidden, it isn't drawn, and nothing is said.
+    update(&mut s, id, json!({"visible": false})).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mark = s.notice_mark();
+    s.run("report.export", &json!({"report": "R", "path": dir.join("r.pdf"), "dpi": 36})).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(said_since(&s, mark), [""; 0]);
+}
+
 #[test]
 fn a_key_requires_its_capability() {
     let requires = |p: &Project| serde_json::to_value(p).unwrap()["requires"].to_string();

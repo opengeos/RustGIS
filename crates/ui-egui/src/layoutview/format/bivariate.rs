@@ -28,6 +28,14 @@ pub(super) fn order_named(text: &str) -> Value {
     json!(text.split(',').map(str::trim).filter(|part| !part.is_empty()).collect::<Vec<_>>())
 }
 
+/// Whether `text`, typed in the order box `field` of a key whose axis is drawn in the order `drawn`,
+/// asks for the usual order or the one drawn already: once it is sent, the box goes back to the
+/// order drawn, where a text its command refused stays.
+pub(in crate::layoutview) fn order_settles(field: &Field, drawn: &str, text: &str) -> bool {
+    let named = order_named(text);
+    matches!(field, Field::Own("xClasses" | "yClasses")) && (named == json!([]) || named == order_named(drawn))
+}
+
 /// A bivariate key's rows in the grid.
 pub(super) fn bivariate_rows(
     app: &mut RustGisApp,
@@ -68,12 +76,8 @@ pub(super) fn bivariate_rows(
         let input_label =
             ui.label(label).on_hover_text(tl!("The axis' classes, low to high, separated by commas; empty for the usual order"));
         if let Some(text) = text_field(app, ui, (li, id, field), &order, false, input_label.id) {
-            let named = order_named(&text);
-            let settled = named == json!([]) || named == order_named(&order);
-            update(app, json!({field: named}));
-            // The usual order, or the one drawn already: the box goes back to it, as one the
-            // command refused would stay.
-            if settled {
+            update(app, json!({field: order_named(&text)}));
+            if order_settles(&Field::Own(field), &order, &text) {
                 app.layout.sent.remove(&(li, id, Field::Own(field)));
             }
         }
