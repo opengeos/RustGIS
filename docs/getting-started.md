@@ -90,12 +90,15 @@ Press ++ctrl+k++ to find a command by name wherever a step doesn't say where it 
 6. **Delete Tokyo again.** Repeat step 4 so that Tokyo is gone from the saved project.
    **Edit › Manage Edits › Status** lists what was added, changed and deleted since the last save.
 7. **Save.** Choose **Edit › Manage Edits › Save** (++ctrl+s++). The first save asks where to put
-   the `.rgis` project file (**Download** in the web app), which keeps the edited layer with it.
-   Open the file again with **Project › Open** to see the point, the changed name and the
-   deleted city as you left them.
+   the `.rgis` project file; in the web app it asks for a file name, and **Save** downloads the
+   file to your browser's download folder. The edited layer is kept inside the project. Open the
+   file again with **Project › Open** to see the point, the changed name and the deleted city as
+   you left them.
 
 Saving the project keeps your edits inside it. To write the edited layer as a file of its own,
-see [Select and export a list](#select-and-export-a-list), step 5.
+click *Cities* in the Layers pane and choose **Data › Export › Export Features…**, as in step 5 of
+[Select and export a list](#select-and-export-a-list). The layer made in that walkthrough is a copy
+taken before these edits, so exporting it would leave them out.
 
 ## Your own data
 
