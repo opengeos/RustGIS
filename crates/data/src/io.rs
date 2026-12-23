@@ -718,14 +718,25 @@ impl<'a> Placing<'a> {
         if project_geometry(&mut g, to, placed) { Ok((None, true)) } else { Ok((Some(Cow::Owned(g)), false)) }
     }
 
-    /// Converts `ds`'s rows in order on this thread up to the first with a place converted, so
-    /// a writer that then converts its rows on several threads ([`Placing::place`]) has its
-    /// conversion meet first the place one thread meets first, as [`project_pieces_leaving_out`]
-    /// says why.
+    /// Whether the rows are converted.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn meet_first_place(&self, ds: &Dataset) -> Result<()> {
+    pub(crate) fn converts(&self) -> bool {
+        self.to.is_some_and(|to| !to.is_identity())
+    }
+
+    /// Converts `ds`'s first `head` rows in order on this thread up to the first with a place
+    /// converted, so a writer that then converts its rows on several threads ([`Placing::place`])
+    /// has its conversion meet first the place one thread meets first, as
+    /// [`project_pieces_leaving_out`] says why. Only a system without an EPSG code needs it, as
+    /// nothing else asks earlier, and only rows converted on several threads: `head`, the rows of
+    /// a writer's first batch, bounds what is converted here when none has a place.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn meet_first_place(&self, ds: &Dataset, head: usize) -> Result<()> {
         let Some(to) = self.to.filter(|to| !to.is_identity()) else { return Ok(()) };
-        for row in ds.features.rows() {
+        if crate::threads::max() <= 1 || (to.source().epsg() != 0 && to.target().epsg() != 0) {
+            return Ok(());
+        }
+        for row in ds.features.rows().take(head) {
             crate::progress::check()?;
             let Some(g) = row.geometry() else { continue };
             let mut placed = rustgis_geom::Extent::EMPTY;
@@ -1551,7 +1562,7 @@ fn write_path_as(
         check_projected(&ext, crs)?;
     }
     let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
-    if !matches!(writer, PathWriter::Special(_)) {
+    if !matches!(writer, PathWriter::Special(_) | PathWriter::Shapefile) {
         if crs != Crs::LonLat && !holds_a_system(&ext) {
             return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
         }
@@ -1574,9 +1585,9 @@ fn write_path_as(
     let mut unplaced = 0;
     let mut placed = None;
     let src = ds;
-    // On the desktop a Shapefile, plain or zipped, converts each row as it encodes it, on every
-    // pass it makes over them, so no converted copy of the layer is made either.
-    let in_writer = cfg!(not(target_arch = "wasm32")) && (ext == "shp" || matches!(writer, PathWriter::Archive));
+    // On the desktop a `.shp` converts each row as it writes it, so no converted copy of the layer
+    // is made either. An archive converts a copy: converting again for its passes costs more.
+    let in_writer = cfg!(not(target_arch = "wasm32")) && matches!(writer, PathWriter::Shapefile);
     let ds = if crs == ds.coord_crs() {
         ds
     } else if fed.is_some() || in_writer {
@@ -1607,7 +1618,11 @@ fn write_path_as(
     });
     let mut placing = placing.unwrap_or_else(Placing::held);
     let mut written = match (writer, streamed, fed) {
-        (PathWriter::Special(write), _, _) => {
+        (PathWriter::Special(_) | PathWriter::Shapefile, _, _) => {
+            let write = match writer {
+                PathWriter::Special(write) => write,
+                _ => vector_write::shapefile,
+            };
             let written = write(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?;
             if in_writer {
                 (unplaced, placed) = (placing.unplaced, placing.placed());
@@ -1626,9 +1641,7 @@ fn write_path_as(
             let declaration_changes =
                 if compare && path.try_exists().unwrap_or(true) { DeclarationChanges::Unavailable } else { DeclarationChanges::Unchanged };
             let base = vector_write::zipped_base(&ds.name);
-            let (left_out, notes) =
-                shapefile_export::write_zipped(ds, path, crs, &base, leaving_out.then_some(target.as_ref()), &mut placing)?;
-            (unplaced, placed) = (placing.unplaced, placing.placed());
+            let (left_out, notes) = shapefile_export::write_zipped(ds, path, crs, &base, leaving_out.then_some(target.as_ref()))?;
             PathWritten { left_out, table: None, notes, declaration_changes }
         }
         (_, Some(text), _) => {

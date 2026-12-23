@@ -21,6 +21,8 @@ pub(crate) enum PathWriter {
     /// A ZIP of Shapefile parts whose previous declarations cannot be compared.
     Archive,
     Special(fn(PathInput<'_, '_>) -> Result<PathWritten>),
+    /// A Shapefile's parts ([`shapefile`]), which on the desktop convert each row as they encode it.
+    Shapefile,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
