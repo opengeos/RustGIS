@@ -1401,6 +1401,18 @@ fn draw_region(
     };
     // RGBA images carry their transparency in band 4.
     let alpha_band = renderer_alpha(r, &style.renderer);
+    // A turned raster's pixels are found turned back about its centre: a relief's smoothing and
+    // its lights cover where they fall, not the unturned box.
+    let turned: Vec<_> = if rotated && relief.is_some() {
+        let back = |(x, y): (f64, f64)| {
+            let (dx, dy) = (x - centre.0, y - centre.1);
+            source(r, view, place, direct.as_ref(), k, centre.0 + dx * cos - dy * sin, centre.1 + dx * sin + dy * cos)
+        };
+        (0..gw * gh).map(|i| back(((gx0 + i % gw * STEP) as f64, (gy0 + i / gw * STEP) as f64))).collect()
+    } else {
+        Vec::new()
+    };
+    let reach = if rotated && relief.is_some() { &turned } else { &grid };
     let pass1 = Pass1 {
         r,
         clip: sample_clip,
@@ -1415,6 +1427,7 @@ fn draw_region(
         bw,
         grid: &grid,
         gw,
+        reach,
         // Half a turn of a geographic grid's columns.
         seam: if r.transformer().is_geographic() { 180.0 / r.transform.pixel_width.abs() } else { f64::INFINITY },
         wrap_width: full_turn_width(r),
@@ -1436,21 +1449,7 @@ fn draw_region(
             _ => None,
         },
         smoothed: match generalisation(&style.renderer) {
-            Some(generalize) => {
-                // A turned raster's pixels are found turned back about its centre: the smoothing
-                // covers where they fall, not the unturned box.
-                let turned: Vec<_> = if rotated {
-                    let back = |(x, y): (f64, f64)| {
-                        let (dx, dy) = (x - centre.0, y - centre.1);
-                        source(r, view, place, direct.as_ref(), k, centre.0 + dx * cos - dy * sin, centre.1 + dx * sin + dy * cos)
-                    };
-                    (0..gw * gh).map(|i| back(((gx0 + i % gw * STEP) as f64, (gy0 + i / gw * STEP) as f64))).collect()
-                } else {
-                    Vec::new()
-                };
-                let reached = if rotated { &turned } else { &grid };
-                bands.first().map(|&b| Smoothed::new(generalize, r, &style.mask, b, full_turn_width(r), reached, threads))
-            }
+            Some(generalize) => bands.first().map(|&b| Smoothed::new(generalize, r, &style.mask, b, full_turn_width(r), reach, threads)),
             _ => None,
         },
         resampling,
@@ -1993,6 +1992,9 @@ struct Pass1<'a> {
     /// Exact source positions every `STEP` pixels, `gw` to a row.
     grid: &'a [Option<(f64, f64)>],
     gw: usize,
+    /// Where the pixels of each grid point's place fall in the raster: `grid`, or for a turned
+    /// raster its points turned back about its centre.
+    reach: &'a [Option<(f64, f64)>],
     /// Columns between neighbouring grid points further apart than this straddle a geographic
     /// grid's jump at the antimeridian (or the map's edge): not interpolated across.
     seam: f64,
@@ -2052,18 +2054,21 @@ impl Pass1<'_> {
         let lerp = |p: f64, q: f64, t: f64| p + (q - p) * t;
         // Each grid column's source position at this row, interpolated down the grid.
         let mut cols: Vec<Option<(f64, f64)>> = vec![None; self.gw];
+        let rows = vals.len() / (bw * nb).max(1);
+        // A relief's lights, worked out once a cell for a stripe of rows (see [`CellLights`]).
+        let stripe = (MAX_LIGHT_CELLS / bw.max(1)).clamp(STEP, LIGHT_STRIPE);
+        let mut table: Option<CellLights> = None;
         for (dy, row_vals) in vals.chunks_mut(bw * nb).enumerate() {
             let py = py0 + dy;
-            let v = (py - self.y0) as f64 + 0.5;
-            let gy = (v / STEP as f64) as usize;
-            let fy = v / STEP as f64 - gy as f64;
-            let g = |x: usize, y: usize| self.grid.get(y * self.gw + x).copied().flatten();
-            for (gx, c) in cols.iter_mut().enumerate() {
-                *c = match (g(gx, gy), g(gx, gy + 1)) {
-                    (Some(a), Some(b)) if (a.0 - b.0).abs() <= self.seam => Some((lerp(a.0, b.0, fy), lerp(a.1, b.1, fy))),
-                    _ => None,
-                };
+            self.cols_at(py, &mut cols);
+            if let (Some(relief), Some(&b), 0) = (self.relief, self.bands.first(), dy % stripe) {
+                table = self.cell_lights(b, relief, (py, py0 + rows.min(dy + stripe)));
             }
+            let table = table.as_ref();
+            let cell_light = |i: i64, j: i64, band: usize, relief: (f64, f64, f64)| match table.and_then(|t| t.get((i, j))) {
+                Some(light) => light,
+                None => self.cell_light(band, relief, (i, j)),
+            };
             // Nearest sampling: the last cell read, and the pixel it was read for.
             let mut last: Option<((i64, i64), usize)> = None;
             // Bilinear relief: the last four cells' lights, by the first's column and row; and the
@@ -2179,7 +2184,7 @@ impl Pass1<'_> {
                     let blended = (self.resampling == Resampling::Bilinear && span() < 1.0).then(|| {
                         let (x, y) = (c - 0.5, row - 0.5);
                         let at = (x.floor() as i64, y.floor() as i64);
-                        let cell_light = |i, j| self.cell_light(b, relief, (i, j));
+                        let cell_light = |i, j| cell_light(i, j, b, relief);
                         let lights = match quad {
                             Some((q, lights)) if q == at => lights,
                             // One cell east or west: two of the lights are the last four's.
@@ -2189,14 +2194,18 @@ impl Pass1<'_> {
                             Some(((qi, qj), [nw, _, sw, _])) if qj == at.1 && qi - 1 == at.0 => {
                                 [cell_light(at.0, at.1), nw, cell_light(at.0, at.1 + 1), sw]
                             }
-                            _ => self.quad_lights(b, relief, at),
+                            _ => [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(di, dj)| cell_light(at.0 + di, at.1 + dj)),
                         };
                         quad = Some((at, lights));
                         blend(lights, x - x.floor(), y - y.floor())
                     });
-                    let light = blended.flatten().unwrap_or_else(|| {
-                        let centre = value(r, self.mask, b, cell.0, cell.1, self.wrap_width).unwrap_or(0.0);
-                        self.light(b, relief, cell, f64::from(centre))
+                    let light = blended.flatten().unwrap_or_else(|| match table.and_then(|t| t.get(cell)).flatten() {
+                        // Its cell's lights, worked out for the stripe (with its height as centre).
+                        Some(light) => light,
+                        None => {
+                            let centre = value(r, self.mask, b, cell.0, cell.1, self.wrap_width).unwrap_or(0.0);
+                            self.light(b, relief, cell, f64::from(centre))
+                        }
                     });
                     if let Some(s) = shade.get_mut(i) {
                         *s = light.direct.round().clamp(0.0, 255.0) as u8;
@@ -2233,6 +2242,8 @@ impl Pass1<'_> {
     /// masked or outside the grid. Every light a cell gets is worked out here, so that
     /// [`blend`] smooths each of them.
     fn light(&self, band: usize, (az, alt, zf): (f64, f64, f64), (ci, ri): (i64, i64), centre: f64) -> Lit {
+        #[cfg(test)]
+        LIGHTS_WORKED.with(|n| n.set(n.get() + 1));
         let r = self.r;
         // A water cell (#1915): flat ground's own light, with no cast shadow, the whole sky and no
         // fill or rock (both are nothing on flat ground).
@@ -2304,10 +2315,63 @@ impl Pass1<'_> {
         Some(self.light(band, relief, (ci, j), f64::from(centre)))
     }
 
-    /// The lights of the four cells whose centres are around a point, from the cell `(i, j)` at
-    /// its top left: `(i, j)`, `(i + 1, j)`, `(i, j + 1)` and `(i + 1, j + 1)`.
-    fn quad_lights(&self, band: usize, relief: (f64, f64, f64), (i, j): (i64, i64)) -> [Option<Lit>; 4] {
-        [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(di, dj)| self.cell_light(band, relief, (i + di, j + dj)))
+    /// Each grid column's source position at the screen row `py`, interpolated down the grid
+    /// (`None` where a neighbour has none, or across a seam), into `cols`.
+    fn cols_at(&self, py: usize, cols: &mut [Option<(f64, f64)>]) {
+        let lerp = |p: f64, q: f64, t: f64| p + (q - p) * t;
+        let v = (py - self.y0) as f64 + 0.5;
+        let gy = (v / STEP as f64) as usize;
+        let fy = v / STEP as f64 - gy as f64;
+        let g = |x: usize, y: usize| self.grid.get(y * self.gw + x).copied().flatten();
+        for (gx, c) in cols.iter_mut().enumerate() {
+            *c = match (g(gx, gy), g(gx, gy + 1)) {
+                (Some(a), Some(b)) if (a.0 - b.0).abs() <= self.seam => Some((lerp(a.0, b.0, fy), lerp(a.1, b.1, fy))),
+                _ => None,
+            };
+        }
+    }
+
+    /// The lights of the cells the screen rows `rows` (half-open) reach, each worked out once
+    /// ([`Pass1::cell_light`]): `None` when they are no fewer than the rows' pixels (a page as
+    /// coarse as the grid or coarser, where each pixel lights a cell of its own), or past
+    /// [`MAX_LIGHT_CELLS`]. A pixel interpolated between grid points lies within their box, so the
+    /// box of the rows' first and last positions and the grid rows between them, a cell past it
+    /// for a bilinear blend's neighbours, holds every cell the rows light; a turned raster's
+    /// pixels are found within the grid rows around the stripe turned back. A position found
+    /// otherwise (exactly, near the projection's edge) can fall outside: its lights are worked
+    /// out as they come, as are a whole turn's columns past its edge.
+    fn cell_lights(&self, band: usize, relief: (f64, f64, f64), (a, b): (usize, usize)) -> Option<CellLights> {
+        #[cfg(test)]
+        if NO_LIGHT_TABLE.with(std::cell::Cell::get) {
+            return None;
+        }
+        if b <= a {
+            return None;
+        }
+        let row_of = |py: usize| ((py - self.y0) as f64 + 0.5) / STEP as f64;
+        let (ga, gb) = (row_of(a) as usize, row_of(b - 1) as usize);
+        let rows = |from: usize, to: usize| self.reach.get(from * self.gw..(to * self.gw).min(self.reach.len())).unwrap_or_default();
+        let positions: Vec<_> = if self.rotated.is_some() {
+            rows(ga, gb + 2).to_vec()
+        } else {
+            let (mut first, mut last) = (vec![None; self.gw], vec![None; self.gw]);
+            self.cols_at(a, &mut first);
+            self.cols_at(b - 1, &mut last);
+            first.into_iter().chain(last).chain(rows(ga + 1, gb + 1).iter().copied()).collect()
+        };
+        let ((c0, c1), (r0, r1)) = cells_reached(self.r, &positions, None, (1, 1));
+        let (cols, height) = (usize::try_from(c1 - c0).ok()?, usize::try_from(r1 - r0).ok()?);
+        let cells = cols.checked_mul(height)?;
+        // The rows' pixels on the grid, about: as many of them as of the positions fall on it (a
+        // turned raster's box is the whole view).
+        let (w, h) = (f64::from(self.r.width), f64::from(self.r.height));
+        let on = positions.iter().flatten().filter(|(c, row)| (0.0..w).contains(&self.r.wrap_col(*c)) && (0.0..h).contains(row)).count();
+        let drawn = (self.bw * (b - a)).saturating_mul(on) / positions.len().max(1);
+        if cells == 0 || cells > MAX_LIGHT_CELLS || cells >= drawn {
+            return None;
+        }
+        let lights = (r0..r1).flat_map(|j| (c0..c1).map(move |i| (i, j))).map(|at| self.cell_light(band, relief, at)).collect();
+        Some(CellLights { origin: (c0, r0), cols, lights })
     }
 }
 
@@ -2329,7 +2393,48 @@ struct Lit {
     rock: f64,
 }
 
-/// The four cells' lights of [`Pass1::quad_lights`] blended bilinearly at `(fx, fy)` (0 to 1)
+#[cfg(test)]
+thread_local! {
+    /// The cells' lights worked out on this thread ([`Pass1::light`]).
+    static LIGHTS_WORKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether this thread's stripes go without a table of their lights ([`Pass1::cell_lights`]).
+    static NO_LIGHT_TABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Screen rows whose relief's lights are worked out together, once a cell ([`CellLights`]).
+const LIGHT_STRIPE: usize = 128;
+
+/// The most cells whose lights one thread keeps for a stripe of rows ([`CellLights`]): 10 MiB.
+/// A stripe of a page so wide that its rows would light more takes fewer rows.
+const MAX_LIGHT_CELLS: usize = 1 << 18;
+
+// The table is a thread's scratch memory: well within the least a thread is given anywhere,
+// the browser and a phone included.
+const _: () = assert!(MAX_LIGHT_CELLS * std::mem::size_of::<Option<Lit>>() <= rustgis_data::memory::SCRATCH_FLOOR / 16);
+
+/// The lights of a box of a relief's cells, each worked out once ([`Pass1::cell_lights`]): a
+/// page finer than the grid draws several pixels from each cell, and lit each pixel's cells
+/// anew. Kept for a stripe of rows on one thread, not for the whole grid.
+struct CellLights {
+    /// The first column and row of the box, and how many columns it has.
+    origin: (i64, i64),
+    cols: usize,
+    /// Each cell's lights (none: no data, masked or off the grid), row by row.
+    lights: Vec<Option<Lit>>,
+}
+
+impl CellLights {
+    /// The cell `(i, j)`'s lights, as [`Pass1::cell_light`] gives them; `None` outside the box.
+    fn get(&self, (i, j): (i64, i64)) -> Option<Option<Lit>> {
+        let (x, y) = (usize::try_from(i - self.origin.0).ok()?, usize::try_from(j - self.origin.1).ok()?);
+        if x >= self.cols {
+            return None;
+        }
+        self.lights.get(y * self.cols + x).copied()
+    }
+}
+
+/// The four cells' lights around a point (see [`Pass1::cell_light`]) blended bilinearly at `(fx, fy)` (0 to 1)
 /// from the first, each light on its own. A cell without lights is left out and the others'
 /// weights scaled up: the light is clamped at the grid's edge, and a clipped or masked edge isn't
 /// darkened. At a cell's centre this is that cell's lights exactly. `None` when none of the four
@@ -3274,6 +3379,75 @@ mod tests {
             adapt: 0.0,
             z_adjust: None,
             tones: None,
+        }
+    }
+
+    /// A page finer than the elevation grid works each cell's lights out once (#4678 E7), with
+    /// the same pixels as working them out for each pixel, at any resampling and turn, with every
+    /// light a relief has, on one thread or several; a page as coarse as the grid or coarser works
+    /// out what it did.
+    #[test]
+    fn a_relief_finer_than_its_grid_lights_each_cell_once() {
+        let r = crate::testing::grid(Crs::WebMercator, (0.0, 6000.0), 100.0, (60, 60), |x, y| {
+            200.0 * ((x / 700.0).sin() + (y / 900.0).cos()) + if (x - 3000.0).abs() < 400.0 { 300.0 } else { 0.0 }
+        })
+        .unwrap();
+        let cells = 60 * 60;
+        let grid = |k: usize| (0..cells).map(|i| ((i * k) % 256) as u8).collect::<Vec<u8>>();
+        let (shadow, sky, texture, turns) = (grid(7), grid(13), grid(29), grid(3));
+        let lights = Lights { shadow: Some(&shadow), sky: Some(&sky), texture: Some(&texture), turns: Some(&turns), ..Lights::default() };
+        let place = Place::Flat(&Flat::Mercator, "mercator");
+        let worked = |pm: &mut Pixmap, style: &RasterStyle, view: &View, threads: usize, table: bool| {
+            NO_LIGHT_TABLE.with(|t| t.set(!table));
+            LIGHTS_WORKED.with(|n| n.set(0));
+            draw_with(pm, &r, style, None, view, 1.0, true, place, threads, lights);
+            NO_LIGHT_TABLE.with(|t| t.set(false));
+            LIGHTS_WORKED.with(std::cell::Cell::get)
+        };
+        let full = |mut renderer: RasterRenderer| {
+            if let RasterRenderer::ShadedRelief { fill, rock, flats, terrain_type, .. } = &mut renderer {
+                (*fill, *rock, *flats, *terrain_type) =
+                    (0.6, Some(Rock { from: 5.0, to: 30.0, color: rustgis_map::Rgba::rgb(200, 100, 50) }), Some(Flats::DEFAULT), 0.5);
+            }
+            renderer
+        };
+        let generalised = |mut renderer: RasterRenderer| {
+            if let RasterRenderer::ShadedRelief { generalize, .. } = &mut renderer {
+                *generalize = 300.0;
+            }
+            renderer
+        };
+        let plain = grey_relief(315.0, 45.0, 2.0, 0.7, 0.5);
+        for (name, renderer) in [("plain", plain.clone()), ("every light", full(plain.clone())), ("generalised", generalised(plain))] {
+            for resampling in [Resampling::Nearest, Resampling::Bilinear] {
+                for rotation in [0.0, 30.0] {
+                    let style = RasterStyle { renderer: renderer.clone(), resampling, rotation, ..RasterStyle::default_for(&r) };
+                    let case = format!("{name}, {resampling:?}, turned {rotation}");
+                    // About four pixels a cell each way, and a cell over two pixels.
+                    for (res, finer) in [(25.0, true), (200.0, false)] {
+                        let view = View {
+                            width: 300.0,
+                            height: 260.0,
+                            pixels_per_point: 1.0,
+                            camera: Camera::new(Coord::new(3000.0, 3000.0), res),
+                            sky: false,
+                        };
+                        let (mut each, mut once, mut spread) =
+                            (Pixmap::new(300, 260).unwrap(), Pixmap::new(300, 260).unwrap(), Pixmap::new(300, 260).unwrap());
+                        let by_pixel = worked(&mut each, &style, &view, 1, false);
+                        let by_cell = worked(&mut once, &style, &view, 1, true);
+                        worked(&mut spread, &style, &view, 7, true);
+                        assert!(each.pixels().iter().any(|p| p.alpha() == 255), "{case} at {res}: drawn");
+                        assert!(once.data() == each.data(), "{case} at {res}: the same pixels");
+                        assert!(spread.data() == each.data(), "{case} at {res}: on threads as on one");
+                        if finer {
+                            assert!(by_cell * 4 < by_pixel, "{case}: {by_cell} lights, against {by_pixel}");
+                        } else {
+                            assert_eq!(by_cell, by_pixel, "{case} coarser: as before");
+                        }
+                    }
+                }
+            }
         }
     }
 
