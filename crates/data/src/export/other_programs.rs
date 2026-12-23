@@ -122,35 +122,214 @@ fn held(ext: &str, name: &str, value: &Json) -> Option<(String, Json)> {
     })
 }
 
-/// The columns and rows (values by column, and the point's place) `program` reads from `path`.
-fn read(program: Program, path: &Path) -> (Vec<String>, Vec<(Json, Option<[f64; 2]>)>) {
+/// Systems a file can name, and where shapes go in each: metres; metres with the northing first in
+/// EPSG's definition; feet; and the web maps'.
+const SYSTEMS: [(Crs, [f64; 2]); 4] = [
+    (Crs::Epsg(32632), [8.5, 47.25]),
+    (Crs::Epsg(3035), [8.5, 47.25]),
+    (Crs::Epsg(2263), [-74.5, 40.25]),
+    (Crs::WebMercator, [8.5, 47.25]),
+];
+
+/// Layers of two shapes each, `N1` and `N2`, from the place `at`: shapes of several parts, with holes,
+/// and with a part inside a hole.
+fn shapes([x, y]: [f64; 2]) -> [(GeometryType, [Geometry; 2]); 3] {
+    let path = |of: &[[f64; 2]]| of.iter().map(|[dx, dy]| Coord::new(x + dx, y + dy)).collect::<Vec<_>>();
+    let square = |dx: f64, dy: f64, side: f64| path(&[[dx, dy], [dx + side, dy], [dx + side, dy + side], [dx, dy + side], [dx, dy]]);
+    let hole = |dx: f64, dy: f64, side: f64| square(dx, dy, side).into_iter().rev().collect::<Vec<_>>();
+    [
+        (GeometryType::Point, [Geometry::MultiPoint(path(&[[0.0, 0.0], [1.0, 1.0]])), Geometry::Point(Coord::new(x + 2.0, y))]),
+        (
+            GeometryType::Polyline,
+            [
+                Geometry::Line(vec![path(&[[0.0, 0.0], [0.5, 0.25], [1.0, 0.0]])]),
+                Geometry::Line(vec![path(&[[0.0, 1.0], [0.5, 1.25]]), path(&[[1.0, 1.0], [1.5, 1.5], [1.0, 2.0]])]),
+            ],
+        ),
+        (
+            GeometryType::Polygon,
+            [
+                Geometry::Polygon(vec![vec![square(0.0, 0.0, 1.0), hole(0.25, 0.25, 0.25), hole(0.625, 0.25, 0.25)]]),
+                Geometry::Polygon(vec![
+                    vec![square(2.0, 0.0, 1.0), hole(2.25, 0.25, 0.5)],
+                    vec![square(2.375, 0.375, 0.25)],
+                    vec![square(4.0, 0.0, 1.0)],
+                ]),
+            ],
+        ),
+    ]
+}
+
+/// The parts of a shape in millionths of a degree, as polygons of rings, whatever a program wraps
+/// them in. A ring starts anywhere and goes either way round, so each is put in one order.
+type Parts = Vec<Vec<Vec<[i64; 2]>>>;
+
+fn parts(polygons: Vec<Vec<Vec<Coord>>>) -> Parts {
+    let ring = |ring: Vec<Coord>| {
+        let mut ring: Vec<_> = ring.iter().map(|c| [c.x, c.y].map(|v| (v * 1e6).round() as i64)).collect();
+        if ring.len() > 3 && ring.first() == ring.last() {
+            ring.pop();
+            let first = (0..ring.len()).min_by_key(|&i| ring[i]).unwrap();
+            ring.rotate_left(first);
+            if ring[1] > ring[ring.len() - 1] {
+                ring[1..].reverse();
+            }
+        }
+        ring
+    };
+    polygons.into_iter().map(|rings| rings.into_iter().map(ring).collect()).collect()
+}
+
+/// The parts of a layer's shape a format holds, or `None` where it has no place for the shape, which
+/// the export says.
+fn held_shape(ext: &str, shape: &Geometry) -> Option<Parts> {
+    Some(parts(match (ext, shape) {
+        // Only points have a place in a CSV.
+        ("csv", _) => return None,
+        // Each point is a waypoint of its own, and a polygon's outlines are a track, without holes.
+        ("gpx", Geometry::MultiPoint(_)) => return None,
+        ("gpx", Geometry::Polygon(polygons)) => vec![polygons.iter().map(|rings| rings[0].clone()).collect()],
+        (_, Geometry::Point(c)) => vec![vec![vec![*c]]],
+        (_, Geometry::MultiPoint(points)) => vec![vec![points.clone()]],
+        (_, Geometry::Line(lines)) => vec![lines.clone()],
+        (_, Geometry::Polygon(polygons)) => polygons.clone(),
+    }))
+}
+
+/// The parts of a shape read as GeoJSON.
+fn read_parts(shape: &Json) -> Option<Parts> {
+    let mut nested = shape["coordinates"].clone();
+    let lists = match shape["type"].as_str()? {
+        "Point" => 3,
+        "MultiPoint" | "LineString" => 2,
+        "MultiLineString" | "Polygon" => 1,
+        "MultiPolygon" => 0,
+        _ => return None,
+    };
+    for _ in 0..lists {
+        nested = json!([nested]);
+    }
+    let polygons: Vec<Vec<Vec<[f64; 2]>>> = serde_json::from_value(nested).ok()?;
+    let coords = |ring: Vec<[f64; 2]>| ring.into_iter().map(|[x, y]| Coord::new(x, y)).collect();
+    Some(parts(polygons.into_iter().map(|rings| rings.into_iter().map(coords).collect()).collect()))
+}
+
+/// The GeoJSON of a shape DuckDB gives as text in `crs`, in longitude/latitude.
+fn from_wkt(wkt: &str, crs: Crs) -> Json {
+    let (kind, rest) = wkt.split_once(' ').unwrap();
+    let place = |pair: &str| {
+        let bare = pair.trim_matches(['(', ')', ' ']);
+        let (x, y) = bare.split_once(' ').unwrap();
+        let at = crs.transformer().unwrap().to_lonlat(Coord::new(x.parse().unwrap(), y.parse().unwrap())).unwrap();
+        pair.trim_start().replace(bare, &format!("[{},{}]", at.x, at.y)).replace('(', "[").replace(')', "]")
+    };
+    let lists: Json = serde_json::from_str(&rest.split(',').map(place).collect::<Vec<_>>().join(",")).unwrap();
+    let kind = ["Point", "MultiPoint", "LineString", "MultiLineString", "Polygon", "MultiPolygon"]
+        .into_iter()
+        .find(|k| k.eq_ignore_ascii_case(kind));
+    json!({"type": kind, "coordinates": if kind == Some("Point") { &lists[0] } else { &lists }})
+}
+
+/// The columns and rows (values by column, and the shape as GeoJSON in longitude/latitude) `program`
+/// reads from `path`, which must say it is in `crs`.
+fn read(program: Program, path: &Path, crs: Crs) -> (Vec<String>, Vec<(Json, Json)>) {
     let run = |command: &mut Command| -> Json {
         let out = command.output().unwrap();
         assert!(out.status.success(), "{}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
         serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
     };
     let names = |of: &Json| of.as_object().unwrap().keys().cloned().collect();
-    let point = |at: &Json| Some([at.get(0)?.as_f64()?, at.get(1)?.as_f64()?]);
     match program {
         Gdal => {
             let zip = path.extension().is_some_and(|e| e == "zip");
             let path = if zip { format!("/vsizip/{}", path.display()) } else { path.display().to_string() };
-            let read = run(Command::new(crate::source::gdal::program("ogrinfo").unwrap()).args(["-json", "-features", "-ro", &path]));
-            // A GPX has a layer for each of its kinds, points first.
-            let layer = &read["layers"][0];
+            let gdal = |name: &str| Command::new(crate::source::gdal::program(name).unwrap());
+            let rows = |features: &Json| -> Vec<_> {
+                features.as_array().unwrap().iter().map(|f| (f["properties"].clone(), f["geometry"].clone())).collect()
+            };
+            if crs != Crs::LonLat {
+                // GDAL takes the shapes out of the system the file names, and fails when it names none.
+                let read = run(gdal("ogr2ogr").args(["-f", "GeoJSON", "-t_srs", "EPSG:4326", "/vsistdout/", &path]));
+                return (names(&read["features"][0]["properties"]), rows(&read["features"]));
+            }
+            let read = run(gdal("ogrinfo").args(["-json", "-features", "-ro", &path]));
+            // A GPX has a layer for each of its kinds, and all but one are empty or that one's points.
+            let layer = read["layers"].as_array().unwrap().iter().find(|l| l["featureCount"] != 0).unwrap();
             let columns = layer["fields"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap().to_string()).collect();
-            let rows = layer["features"].as_array().unwrap();
-            (columns, rows.iter().map(|f| (f["properties"].clone(), point(&f["geometry"]["coordinates"]))).collect())
+            (columns, rows(&layer["features"]))
         }
         DuckDb => {
             let file = path.display().to_string().replace('\'', "''");
-            let sql = format!("SELECT * FROM read_parquet('{file}')");
+            let sql = format!("SELECT *, typeof(geometry) AS geometry_type FROM read_parquet('{file}')");
             let read = run(Command::new(crate::source::duckdb::program().unwrap()).args(["-json", "-c", &sql]));
             let rows = read.as_array().unwrap();
-            let place = |row: &Json| point(&json!([row["bbox"]["xmin"], row["bbox"]["ymin"]]));
-            (names(&rows[0]), rows.iter().map(|row| (row.clone(), place(row))).collect())
+            let named = rows[0]["geometry_type"].as_str().unwrap();
+            let system = match crs {
+                Crs::LonLat => "OGC:CRS84".to_string(),
+                // The definition written out, with its code.
+                _ => format!("\"id\":{{\"authority\":\"EPSG\",\"code\":{}}}", crs.epsg()),
+            };
+            assert!(named.contains(&system), "{}: {named}", path.display());
+            let shape = |row: &Json| from_wkt(row["geometry"].as_str().unwrap(), crs);
+            (names(&rows[0]), rows.iter().map(|row| (row.clone(), shape(row))).collect())
         }
     }
+}
+
+/// Writes `ds` in the format `ext`, whole and in chunks, in a new folder of `dir`.
+fn export(ds: &Dataset, ext: &str, crs: Crs, dir: &Path) -> Vec<std::path::PathBuf> {
+    let dir = tempfile::tempdir_in(dir).unwrap().keep();
+    let whole = dir.join(format!("whole.{ext}"));
+    crate::io::write_path_in(ds, &whole, crs).unwrap();
+    let mut files = vec![whole];
+    if streams(ext) {
+        let chunks = dir.join(format!("chunks.{ext}"));
+        write_chunks_in(&DatasetChunkSource::new(ds), ds, &chunks, crs, 1).unwrap();
+        files.push(chunks);
+    }
+    files
+}
+
+fn read_by(program: Program) -> impl Iterator<Item = &'static str> {
+    READ_BY.iter().filter(move |(_, by)| *by == program).map(|(ext, _)| *ext)
+}
+
+/// Exports lines, polygons and multipoints in each format `program` reads, and polygons in each of
+/// [`SYSTEMS`] where the format names one, and gives the shapes that aren't where they were.
+fn moved(program: Program) -> Vec<String> {
+    let dir = tempfile::tempdir().unwrap();
+    let mut wrong = Vec::new();
+    for ext in read_by(program) {
+        let names_system = crate::formats::by_extension(ext).and_then(|f| f.write.as_ref()).unwrap().crs.records_system();
+        let lonlat = shapes([8.5, 47.25]).map(|layer| (Crs::LonLat, layer));
+        let projected = SYSTEMS.into_iter().filter(|_| names_system).map(|(crs, at)| {
+            let [_, _, polygons] = shapes(at);
+            (crs, polygons)
+        });
+        for (crs, (kind, shapes)) in lonlat.into_iter().chain(projected) {
+            let mut ds = Dataset::new("shapes", kind, vec![Field::new("name", FieldType::Text)]);
+            for (shape, name) in shapes.iter().zip(["N1", "N2"]) {
+                ds.push_next(Some(shape.clone()), vec![Value::Text(name.into())]);
+            }
+            for file in export(&ds, ext, crs, dir.path()) {
+                let (_, rows) = read(program, &file, crs);
+                let expected = if ext == "gpx" && kind == GeometryType::Point { 3 } else { 2 };
+                if rows.len() != expected {
+                    wrong.push(format!("{ext}, {kind:?} in {crs:?}: {} rows", rows.len()));
+                }
+                let (key, _) = held(ext, "name", &json!("")).unwrap();
+                for (shape, name) in shapes.iter().zip(["N1", "N2"]) {
+                    let Some(expected) = held_shape(ext, shape) else { continue };
+                    let got = rows.iter().find(|(values, _)| values[&key] == name).map(|(_, shape)| shape);
+                    if got.and_then(read_parts) != Some(expected) {
+                        let file = file.file_name().unwrap().to_string_lossy();
+                        wrong.push(format!("{file}, {kind:?} in {crs:?}: {name} is {got:?}, not {shape:?}"));
+                    }
+                }
+            }
+        }
+    }
+    wrong
 }
 
 /// Exports the layer in each format `program` reads, whole and in chunks, and gives what it finds
@@ -159,28 +338,25 @@ fn differences(program: Program) -> Vec<String> {
     let dir = tempfile::tempdir().unwrap();
     let ds = layer();
     let mut wrong = Vec::new();
-    for &(ext, _) in READ_BY.iter().filter(|(_, by)| *by == program) {
-        let whole = dir.path().join(format!("whole.{ext}"));
-        crate::io::write_path_in(&ds, &whole, Crs::LonLat).unwrap();
-        let mut files = vec![whole];
-        if streams(ext) {
-            let chunks = dir.path().join(format!("chunks.{ext}"));
-            write_chunks_in(&DatasetChunkSource::new(&ds), &ds, &chunks, Crs::LonLat, 1).unwrap();
-            files.push(chunks);
-        }
-        for file in files {
+    for ext in read_by(program) {
+        for file in export(&ds, ext, Crs::LonLat, dir.path()) {
             let said = file.file_name().unwrap().to_string_lossy().into_owned();
-            let (found, rows) = read(program, &file);
+            let (found, rows) = read(program, &file, Crs::LonLat);
+            if rows.len() != PLACES.len() {
+                wrong.push(format!("{said}: {} rows", rows.len()));
+            }
             let (key, _) = held(ext, "name", &json!("")).unwrap();
             for (at, [x, y]) in PLACES.into_iter().enumerate() {
                 let row = json!(format!("N{}", at + 1));
-                let Some((values, place)) = rows.iter().find(|(values, _)| values[&key] == row) else {
+                let Some((values, shape)) = rows.iter().find(|(values, _)| values[&key] == row) else {
                     wrong.push(format!("{said}: no row {row}"));
                     continue;
                 };
-                // A CSV's place is in two columns.
-                if ext != "csv" && *place != Some([x, y]) {
-                    wrong.push(format!("{said}: {row} is at {place:?}"));
+                // GDAL gives a CSV's place as the two columns it is written in.
+                let column = |name: &str| -> Option<f64> { values[name].as_str()?.parse().ok() };
+                let place = if ext == "csv" { json!([column("longitude"), column("latitude")]) } else { shape["coordinates"].clone() };
+                if place != json!([x, y]) && place != json!([[x, y]]) {
+                    wrong.push(format!("{said}: {row} is at {place}"));
                 }
                 for (name, ty, layer) in columns() {
                     let Some((name, expected)) = held(ext, name, &layer[at]) else { continue };
@@ -228,5 +404,23 @@ fn duckdb_reads_every_column_and_value_of_our_exports() {
         return;
     }
     let wrong = differences(DuckDb);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn gdal_reads_every_shape_of_our_exports_in_place() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let wrong = moved(Gdal);
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+#[test]
+fn duckdb_reads_every_shape_of_our_exports_in_place() {
+    if !crate::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    let wrong = moved(DuckDb);
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
