@@ -3664,7 +3664,13 @@ fn a_marker_layer_sized_on_its_own_is_said() {
         );
         let mut report = Report::default();
         let s = read_style(&qml, "points", &mut report).unwrap();
-        let said = report.notes.iter().filter(|n| n.text.starts_with("the layers of a marker sized by expression")).count();
+        let said = report
+            .notes
+            .iter()
+            .filter(|n| {
+                n.text.starts_with("the layers of a marker sized by expression") && n.loss == Some(LossCode::ApproximatedQgisImport)
+            })
+            .count();
         (said, report.notes.len(), matches!(s.renderer, Some(Renderer::Proportional { .. })))
     };
     let big = sized("4", "MM", "\"v\"");
@@ -3682,6 +3688,8 @@ fn a_marker_layer_sized_on_its_own_is_said() {
         (sized("4", "MM", "(\"v\") * 0.5"), sized("2", "MM", "0.5*((\"v\") * 0.5)"), false),
         (sized("9.6", "Pixel", "\"v\""), sized("7.2", "Point", "(\"v\") * 0.75"), false),
         (ranged.clone(), sized("2", "MM", &format!("0.5*({whole})")), true),
+        (ranged.clone(), sized("2", "MM", &format!("0.5*(({whole}))")), true),
+        (big.clone(), sized("2", "MM", "(0.5*((\"v\")))"), false),
         // One over an expression holding commas, which stays one.
         (assistant("4", "MM", (1.0, 9.0), over), sized("2", "MM", &format!("0.5*({})", whole.replace("\"v\"", "max(\"v\", 3)"))), false),
     ] {
@@ -3710,6 +3718,27 @@ fn a_marker_layer_sized_on_its_own_is_said() {
             assert_eq!((said, proportional), (1, false), "{layers:?}");
         }
     }
+    // A symbol-level size expression takes `by.size` before the layers are read, so per-layer
+    // sizes are not treated as scaling with it and emit the coded approximation notice.
+    let sym_qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1">{}{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        dd(&[("size", "&quot;w&quot;")]),
+        sized("2", "MM", "0.5*(\"v\")"),
+        sized("4", "MM", "\"v\""),
+    );
+    let mut report = Report::default();
+    let s = read_style(&sym_qml, "points", &mut report).unwrap();
+    assert_eq!(
+        report
+            .notes
+            .iter()
+            .filter(|n| n.text.starts_with("the layers of a marker sized by expression") && n.loss == Some(LossCode::ApproximatedQgisImport))
+            .count(),
+        1,
+        "{:?}",
+        report.notes
+    );
+    assert!(!matches!(s.renderer, Some(Renderer::Proportional { .. })));
 }
 
 /// QGIS's line marker is a hash mark, on points and along lines: in its outline's colour and width,
