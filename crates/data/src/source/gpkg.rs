@@ -991,7 +991,7 @@ impl FeatureSource for GpkgSource {
     /// A read of an area gives its rows in a whole read's order ([`Self::order_by`]), so one that
     /// gave every row, as the read itself found ([`Batch::every_row`]), numbers them.
     fn window_row_order(&self, batch: &Batch) -> Option<super::WindowRowOrder> {
-        (batch.complete && batch.every_row).then_some(super::WindowRowOrder::WholeLayer)
+        (batch.complete && batch.every_row == Some(true)).then_some(super::WindowRowOrder::WholeLayer)
     }
 
     /// Its own system, in which it gives its features as the file holds them.
@@ -1143,7 +1143,9 @@ impl FeatureSource for GpkgSource {
             }
         }
         out.notes.extend(super::part_kept_note(part_kept));
-        out.every_row = req.extent.is_some() && out.complete && !self.has_rows_past(conn, out.features.len() as u64);
+        if req.extent.is_some() && out.complete {
+            out.every_row = Some(!self.has_rows_past(conn, out.features.len() as u64));
+        }
         Ok(out)
     }
 

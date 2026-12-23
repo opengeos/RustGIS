@@ -85,7 +85,7 @@ use serde::{Deserialize, Serialize};
 /// and the `features` drawn can't be placed in the whole layer.
 fn unnumbered(features: usize) -> String {
     format!(
-        "{features} feature(s) in this view have no @row_number, as their positions in the whole layer aren't known: labels and symbols using it leave it empty, and a display filter using it may hide them. Use Load All Features"
+        "{features} feature(s) in this view have no @row_number, as their positions in the whole layer aren't known: labels and symbols using it leave it empty, and a display filter or label class using it may leave them out. Use Load All Features"
     )
 }
 
@@ -1101,14 +1101,21 @@ impl Layer {
     /// read, and starts one when the view has moved beyond what was read. With `block`, reads in
     /// place and waits (for exports). Returns whether a read is still running.
     pub fn sync_source(&mut self, view: &Extent, block: bool) -> bool {
-        self.sync_source_with(view, None, block, &rustgis_data::query::Env::default())
+        self.sync_source_with(view, None, None, block, &rustgis_data::query::Env::default())
     }
 
     /// Updates the source window, using the page when its definition query depends on it. `own`
     /// is the view in map units with the map's system: taken when the source, once open, is in
     /// that system and tests its features against a box there
-    /// (`FeatureSource::reads_own_box`).
-    fn sync_source_with(&mut self, view: &Extent, own: Option<&MapView<'_>>, block: bool, env: &rustgis_data::query::Env) -> bool {
+    /// (`FeatureSource::reads_own_box`). `scale` is the one it is drawn at, when known.
+    fn sync_source_with(
+        &mut self,
+        view: &Extent,
+        own: Option<&MapView<'_>>,
+        scale: Option<f64>,
+        block: bool,
+        env: &rustgis_data::query::Env,
+    ) -> bool {
         let Some(src) = &mut self.source else { return false };
         if !src.is_open() {
             // Opened once after a project loads; a failure is kept, not retried every frame.
@@ -1223,7 +1230,7 @@ impl Layer {
                 source::Polled::Idle | source::Polled::Waiting => {}
             }
         }
-        self.say_unnumbered();
+        self.say_unnumbered(scale);
         self.source.as_ref().is_some_and(|s| s.is_pending())
     }
 
@@ -1874,14 +1881,19 @@ impl Layer {
     }
 
     /// The expressions the layer is drawn by, but for its definition query: its symbols', classes'
-    /// and heat map's, its display filters, and its labels' when they are on.
-    pub fn drawing_expressions(&self) -> Vec<&str> {
+    /// and heat map's, its display filters, and its labels' when they are on. Those of filters and
+    /// label classes that don't apply at `scale` are left out, when one is given.
+    pub fn drawing_expressions(&self, scale: Option<f64>) -> Vec<&str> {
         let by = &self.symbol_by;
         let mut texts = vec![self.renderer.expression()];
         texts.push(self.aggregation.as_ref().and_then(|a| a.heat.as_ref()).and_then(|h| h.weight.as_deref()));
-        texts.extend(self.display_filters.iter().map(|f| Some(f.where_.as_str())));
+        texts.extend(self.display_filters.iter().filter(|f| scale.is_none_or(|s| f.applies(s))).map(|f| Some(f.where_.as_str())));
         texts.extend([by.size.as_deref(), by.fill.as_deref(), by.stroke.as_deref(), by.stroke_width.as_deref(), by.angle.as_deref()]);
-        for class in self.labels.in_order().filter(|class| self.labels.enabled && class.visible) {
+        let drawn = |class: &LabelClass| {
+            let at = |s: f64| class.min_scale.is_none_or(|m| s <= m) && class.max_scale.is_none_or(|m| s >= m);
+            self.labels.enabled && class.visible && scale.is_none_or(at)
+        };
+        for class in self.labels.in_order().filter(|class| drawn(class)) {
             texts.extend([
                 class.where_.as_deref(),
                 class.by.text.as_deref(),
@@ -1898,11 +1910,11 @@ impl Layer {
     /// expressions the layer is drawn by, whose `@row_number` is then null. Not for a source the
     /// map draws a chunk at a time from its first row ([`source::SourceLayer::chunk_source`]),
     /// which numbers them.
-    fn say_unnumbered(&mut self) {
+    fn say_unnumbered(&mut self, scale: Option<f64>) {
         let count = self.dataset.features.len();
         if self.dataset.features.row_numbers() == rustgis_data::RowNumbers::Unknown
             && count > 0
-            && self.drawing_expressions().into_iter().any(rustgis_data::query::reads_row_number)
+            && self.drawing_expressions(scale).into_iter().any(rustgis_data::query::reads_row_number)
             && let Some(source) = self.source.as_mut().filter(|source| source.chunk_source().is_none())
         {
             source.saw_read_notes(&[rustgis_data::loss::Note::loss(
@@ -2906,15 +2918,15 @@ impl Layer {
             }
         }
         // The rows of a layer drawn a chunk at a time are numbered as it is drawn, not in this window:
-        // a filter by number leaves in those it may keep, or a click would miss features that are drawn.
+        // only a filter's conditions without the number apply, or a click would miss features that
+        // are drawn.
         let unnumbered = self.dataset.features.row_numbers() == rustgis_data::RowNumbers::Unknown
             && self.source.as_ref().is_some_and(|source| source.chunk_source().is_some());
         for f in self.display_filters.iter().filter(|f| f.applies(scale)) {
-            let unknown = unnumbered && rustgis_data::query::reads_row_number(&f.where_);
-            let keeps = if unknown { rustgis_data::query::may_match } else { rustgis_data::query::matches };
-            if let Ok(e) = rustgis_data::query::parse_fields(&f.where_, &self.dataset) {
+            let parsed = rustgis_data::query::parse_fields(&f.where_, &self.dataset).ok();
+            if let Some(e) = parsed.and_then(|e| if unnumbered { rustgis_data::query::without_row_number(&e) } else { Some(e) }) {
                 for (r, keep) in rows.iter_mut().enumerate() {
-                    *keep = *keep && keeps(&e, &self.dataset, r, env);
+                    *keep = *keep && rustgis_data::query::matches(&e, &self.dataset, r, env);
                 }
             }
         }
@@ -3169,6 +3181,7 @@ impl Layer {
             && rustgis_data::query::reads_row_number(text)
             && source.window().and(source.row_order).is_none()
         {
+            // A query that doesn't compile hides nothing, as below.
             rustgis_data::rows::Query::compile(Some(text), dataset).ok()?;
             return Some(std::sync::Arc::from(vec![false; dataset.features.len()]));
         }
@@ -5586,7 +5599,7 @@ impl Map {
             let l_view = grown.as_ref().map_or(view, |(v, _)| v);
             let l_own_ext = grown.as_ref().map_or(own.copied(), |(_, o)| *o);
             let l_own = l_own_ext.and_then(|o| own_sys.map(|system| MapView { flat: &flat, system, view: o }));
-            pending |= l.sync_source_with(l_view, l_own.as_ref(), block, env);
+            pending |= l.sync_source_with(l_view, l_own.as_ref(), Some(scale), block, env);
         }
         // A view kept for its frames fits in what its share leaves beside the rows it holds now,
         // hidden or not: a share shrunk by another streamed layer, or a larger view installed,
@@ -8587,7 +8600,7 @@ mod tests {
                 page: Some(std::sync::Arc::new(rustgis_data::query::SeriesPage { feature_id: 1, name: number.to_string(), number })),
                 ..Default::default()
             };
-            l.sync_source_with(&view, None, true, &env);
+            l.sync_source_with(&view, None, None, true, &env);
             assert_eq!(l.dataset.features.len(), 1);
             assert_eq!(l.dataset.value(0, 0), &Value::Int(number as i64 - 1));
             assert_eq!(l.drawn_rows_with(1e6, &env), [true]);
@@ -8724,7 +8737,7 @@ mod tests {
         layer.sync_source(&around(2), true);
         assert!(said(&mut layer).is_empty());
         layer.labels.classes[0].visible = true;
-        assert!(["@row_number", "@row_number = 3"].iter().all(|text| layer.drawing_expressions().contains(text)));
+        assert!(["@row_number", "@row_number = 3"].iter().all(|text| layer.drawing_expressions(None).contains(text)));
         layer.labels.classes.clear();
         layer.labels.enabled = false;
 
@@ -8743,8 +8756,12 @@ mod tests {
         layer.symbol_by.size = None;
         layer.source.as_mut().unwrap().forget_read_notes();
         layer.display_filters =
-            vec![effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: "@row_number >= 1".into() }];
-        layer.sync_source(&around(1), true);
+            vec![effects::DisplayFilter { name: "f".into(), min_scale: Some(1e5), max_scale: None, where_: "@row_number >= 1".into() }];
+        // Not at a scale the filter doesn't apply at.
+        layer.sync_source_with(&around(1), None, Some(1e6), true, &rustgis_data::query::Env::default());
+        assert!(said(&mut layer).is_empty());
+        layer.display_filters[0].min_scale = None;
+        layer.sync_source_with(&around(1), None, Some(1e6), true, &rustgis_data::query::Env::default());
         assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [false]);
         let notes = said(&mut layer);
         assert_eq!(notes.texts().collect::<Vec<_>>(), [unnumbered(1)]);
@@ -8795,12 +8812,18 @@ mod tests {
         assert_eq!(layer.dataset.features.row_numbers(), rustgis_data::RowNumbers::Unknown);
         assert!(layer.source.as_mut().unwrap().take_read_notes().is_empty());
         // A click still finds what a filter by number may have drawn.
-        layer.display_filters =
-            vec![effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: "@row_number >= 1".into() }];
-        assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [true]);
-        // But not what the rest of the filter leaves out.
-        layer.display_filters[0].where_ = "@row_number >= 1 AND $id < 0".into();
-        assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [false]);
+        // But not what its other conditions leave out, false or null.
+        for (where_, kept) in [
+            ("@row_number >= 1", true),
+            ("@row_number IS NOT NULL", true),
+            ("@row_number >= 1 AND $id > 0", true),
+            ("@row_number >= 1 AND $id < 0", false),
+            ("@row_number >= 1 AND nullif($id, $id) = 1", false),
+        ] {
+            layer.display_filters =
+                vec![effects::DisplayFilter { name: "f".into(), min_scale: None, max_scale: None, where_: where_.into() }];
+            assert_eq!(layer.drawn_rows_with(1e6, &rustgis_data::query::Env::default()), [kept], "{where_}");
+        }
         drop(layer);
         for extension in ["shp", "shx", "dbf", "prj", "cpg"] {
             let _ = std::fs::remove_file(path.with_extension(extension));

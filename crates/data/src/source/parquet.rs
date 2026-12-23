@@ -1729,7 +1729,7 @@ impl ParquetSource {
             null_text: Vec::new(),
             notes,
             not_utf8: Vec::new(),
-            every_row: false,
+            every_row: None,
         })
     }
 

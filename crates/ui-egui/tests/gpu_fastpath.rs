@@ -575,7 +575,7 @@ fn a_read_landing_mid_zoom_is_drawn_off_the_ui_thread() {
                 null_text: Vec::new(),
                 notes: Default::default(),
                 not_utf8: Vec::new(),
-                every_row: false,
+                every_row: None,
             })
         }
     }

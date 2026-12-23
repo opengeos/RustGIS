@@ -289,9 +289,9 @@ pub struct Batch {
     /// ([`FeatureSource::text_encoding`]), so hold U+FFFD in place of those bytes, counted for each
     /// field by its position. Said by [`not_utf8_note`].
     pub not_utf8: Vec<usize>,
-    /// Whether a read of an extent found, in the snapshot that gave `features`, that they are every
-    /// row of the source. Only a source that can tell sets it.
-    pub every_row: bool,
+    /// Whether `features`, a `complete` read of an extent, are every row of the source, asked in
+    /// the snapshot that gave them. `None` from a source that didn't ask.
+    pub every_row: Option<bool>,
 }
 
 /// What a read says of the `features` that kept only some of their parts
@@ -1008,6 +1008,7 @@ pub trait FeatureSource: Send + Sync {
             }
             memory::halve(&mut batch.features);
             batch.complete = false;
+            batch.every_row = None;
         }
         Ok(batch)
     }

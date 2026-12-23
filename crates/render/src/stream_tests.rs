@@ -29,7 +29,7 @@ impl FeatureSource for Chunks {
             null_text: Vec::new(),
             notes: Default::default(),
             not_utf8: Vec::new(),
-            every_row: false,
+            every_row: None,
         })
     }
     fn streams_chunks(&self) -> bool {
@@ -114,7 +114,7 @@ fn complete_chunks_preserve_painter_order_filters_transparency_labels_and_select
                 null_text: Vec::new(),
                 notes: Default::default(),
                 not_utf8: Vec::new(),
-                every_row: false,
+                every_row: None,
             })
         }
         fn streams_chunks(&self) -> bool {
@@ -1197,7 +1197,7 @@ fn pitched_mixed_sources_keep_windows_and_pending_on_the_owner() {
                 null_text: Vec::new(),
                 notes: Default::default(),
                 not_utf8: Vec::new(),
-                every_row: false,
+                every_row: None,
             })
         }
     }

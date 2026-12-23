@@ -3727,8 +3727,8 @@ impl SourceLayer {
             // Its rows are placed once, for the definition query and the numbers alike: asked again,
             // the source could answer otherwise.
             let order = if cache.row_order_refused { None } else { cache.row_order.or_else(|| source.window_row_order(&batch)) };
-            cache.whole = batch.complete
-                && (matches!(order, Some(WindowRowOrder::WholeLayer)) || source_holds_only(source, count, batch.features.len() as u64));
+            cache.whole =
+                batch.complete && batch.every_row.unwrap_or_else(|| source_holds_only(source, count, batch.features.len() as u64));
             cache.numbers = match order {
                 Some(WindowRowOrder::WholeLayer) => rustgis_data::RowNumbers::Rows,
                 Some(WindowRowOrder::IdsStartingAt(first)) => rustgis_data::RowNumbers::IdsStartingAt(first),
