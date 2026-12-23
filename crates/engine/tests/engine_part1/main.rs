@@ -16797,3 +16797,31 @@ fn a_place_on_a_fitted_scan_is_taken_back_to_its_file_pixel() {
     assert_eq!(s.map().layers.len(), before);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A scan fitted across the antimeridian is found from the longitude a globe reports (within ±180°) as from the one it is
+/// drawn at (#5493).
+#[test]
+fn a_place_past_180_degrees_on_a_fitted_scan_is_taken_back_from_either_longitude() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-pixel-180-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("plate.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    let points: Vec<Value> = [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0)]
+        .iter()
+        .map(|&(c, r)| json!([c, r, 178.0 + 0.1 * c, 50.0 - 0.1 * r]))
+        .collect();
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    s.run("raster.georeference", &json!({"layer": "plate", "transform": "affine", "points": points, "keepSource": true})).unwrap();
+    // Pixel (35, 10) is at 181.5°, which a globe reports as -178.5°.
+    for lon in [181.5, -178.5] {
+        let got = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": lon, "lat": 49.0})).unwrap();
+        assert!((got["column"].as_f64().unwrap() - 35.0).abs() < 0.02, "{lon}: {got}");
+    }
+    let e = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": 100.0, "lat": 49.0})).unwrap_err();
+    assert!(e.contains("outside the image"), "{e}");
+    std::fs::remove_dir_all(&dir).ok();
+}

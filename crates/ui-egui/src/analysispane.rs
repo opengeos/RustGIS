@@ -622,6 +622,12 @@ fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Resul
     // Its pixels are the warp's, so a click is a place on them: the engine takes it back through the fit to the file's.
     if raster.georef.is_some() {
         let id = layer.map(|l| l.id).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
+        // The fit the pane holds is the layer's own while it matches (no fit is made again for the click).
+        if let Some(kept) =
+            app.workflow.georef_kept.as_ref().filter(|(_, held, _)| raster.georef.as_ref() == Some(held)).and_then(|k| k.2.clone())
+        {
+            return kept.file_of(c.x, c.y);
+        }
         let at = app.session.run("raster.georefPixel", &json!({"layer": id, "lon": c.x, "lat": c.y}));
         return at.and_then(|a| Ok((a["column"].as_f64().ok_or("no column")?, a["row"].as_f64().ok_or("no row")?)));
     }
@@ -660,10 +666,13 @@ pub(crate) fn georef_move_mark(app: &mut RustGisApp, row: usize, c: rustgis_engi
         Ok((col, line)) => {
             // A thousandth of a pixel is finer than a drag resolves, as a click's is.
             let thousandth = |v: f64| ((v * 1e3).round() / 1e3).to_string();
-            if let Some((_, cells)) = app.workflow.georef.get_mut(row) {
-                cells[0] = thousandth(col);
-                cells[1] = thousandth(line);
-                app.workflow.error = None;
+            match app.workflow.georef.get_mut(row) {
+                Some((_, cells)) => {
+                    cells[0] = thousandth(col);
+                    cells[1] = thousandth(line);
+                    app.workflow.error = None;
+                }
+                None => app.workflow.error = Some(tl!("That row was removed while its point was dragged").to_string()),
             }
         }
         Err(e) => app.workflow.error = Some(e),
@@ -4911,7 +4920,7 @@ mod tests {
         app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: vec![rustgis_engine::geom::Coord::new(0.25, 0.75)] });
         georef_pick(&mut app);
         assert!(app.workflow.georef_image.is_none(), "no image point is taken from the warped pixels");
-        assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("no fit kept") || e.contains("fit")), "{:?}", app.workflow.error);
+        assert!(app.workflow.error.as_deref().is_some_and(|e| e.contains("doesn't say the size")), "{:?}", app.workflow.error);
     }
 
     /// A 40 × 20 scan from a file, fitted in its own layer (`keepSource`) with its corners a hundredth of a degree a pixel

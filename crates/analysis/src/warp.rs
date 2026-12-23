@@ -127,7 +127,9 @@ impl Placement {
         Ok(Placement { re: Reproject::new(points_crs, crs)?, out: crs.transformer()?, fit })
     }
 
-    /// The longitude and latitude of the file's pixel position (`col`, `row`): where the warped image shows it.
+    /// The longitude and latitude the fit puts the file's pixel position (`col`, `row`) at. The warp samples through the
+    /// fit's way back, which for a fit that is not exact (more points than the transform needs, or a polynomial) is its own
+    /// least-squares fit: the two differ by about the fit's residual.
     pub fn lonlat_of(&self, col: f64, row: f64) -> Option<Coord> {
         let (x, y) = self.fit.to_map(col, row).and_then(|(x, y)| self.re.forward(x, y))?;
         self.out.to_lonlat_unnoted(Coord::new(x, y)).filter(|c| c.x.is_finite() && c.y.is_finite())

@@ -4135,6 +4135,12 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         return;
     }
     cancel_changed_selection(app, rect);
+    // A mark's drag ends with the button (below). Esc, or egui no longer holding the drag (another tool took it), drops it.
+    if matches!(app.map.drag, Some((_, DragKind::GeorefMark { .. })))
+        && (ui.input(|i| i.key_pressed(egui::Key::Escape)) || !(resp.dragged() || resp.drag_started() || resp.drag_stopped()))
+    {
+        app.map.drag = None;
+    }
     if selection_tool(tool) && !middle && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
         selection_interact(app, ui, resp, rect);
         return;
@@ -4437,7 +4443,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     {
         app.map.drag = None;
         let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
-        if let Some(c) = at.and_then(|p| screen_to_lonlat(app, rect, p)) {
+        // egui ends a drag on Esc with the button still down: that is a cancel, not a drop.
+        let released = !ui.input(|i| i.pointer.primary_down());
+        if let Some(c) = at.filter(|_| released).and_then(|p| screen_to_lonlat(app, rect, p)) {
             crate::analysispane::georef_move_mark(app, row, c);
         }
         return;
@@ -9074,6 +9082,32 @@ mod tests {
         assert!((col - 40.0).abs() < 1.0 && (line - 30.0).abs() < 1.0, "{cells:?}");
         assert_eq!(h.state().session.map().camera.center, center, "the map stays");
         assert!(h.state().map.drag.is_none());
+        // Esc drops a drag under way: the row stays and nothing follows the pointer.
+        let kept = h.state().workflow.georef[0].1.clone();
+        let from = screen(&h, Coord::new(3.05, 1.95));
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(30.0, 0.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::GeorefMark { .. }))));
+        h.event(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(h.state().map.drag.is_none(), "Esc drops the drag");
+        h.event(egui::Event::PointerButton {
+            pos: from + vec2(30.0, 0.0),
+            button: primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert_eq!(h.state().workflow.georef[0].1, kept, "and the release changes nothing");
     }
 
     #[test]

@@ -1952,7 +1952,15 @@ impl KeptFit {
         let kind = ps(saved, "transform").and_then(Kind::parse).ok_or("the kept fit has no transform")?;
         let points_crs = crs_param_read(saved, "pointsCrs")?.0.unwrap_or(Crs::LonLat);
         let crs = crs_param_read(saved, "crs")?.0.unwrap_or(points_crs);
-        let fit = georef::fit(kind, &gcps(saved)?)?;
+        let points = gcps(saved)?;
+        // A spline solves two dense systems: past this the fit is not made for a click or a frame.
+        if kind == Kind::Spline && points.iter().filter(|g| g.on).count() > georef::MAX_SPLINE_LEAVE_ONE_OUT {
+            return Err(format!(
+                "a spline of more than {} points is not taken back for a click: use another transformation",
+                georef::MAX_SPLINE_LEAVE_ONE_OUT
+            ));
+        }
+        let fit = georef::fit(kind, &points)?;
         Ok(KeptFit { placement: warp::Placement::new(fit, points_crs, crs)?, size })
     }
 
@@ -1961,13 +1969,18 @@ impl KeptFit {
         self.placement.lonlat_of(col, row)
     }
 
-    /// The file's pixel position under a place on the warped image, or why there is none (off the image).
+    /// The file's pixel position under a place on the warped image, or why there is none (off the image). A longitude is
+    /// also tried a turn either side: a globe reports it within ±180° where the image lies past it.
     pub fn file_of(&self, lon: f64, lat: f64) -> Result<(f64, f64), String> {
-        let (column, row) = self.placement.file_of(lon, lat).ok_or("that place can't be taken back to the file's pixels")?;
-        if !(0.0..self.size.0 as f64).contains(&column) || !(0.0..self.size.1 as f64).contains(&row) {
-            return Err("that place is outside the image".into());
+        let mut found = false;
+        for at in [lon, lon + 360.0, lon - 360.0] {
+            let Some((column, row)) = self.placement.file_of(at, lat) else { continue };
+            found = true;
+            if (0.0..self.size.0 as f64).contains(&column) && (0.0..self.size.1 as f64).contains(&row) {
+                return Ok((column, row));
+            }
         }
-        Ok((column, row))
+        Err(if found { "that place is outside the image" } else { "that place can't be taken back to the file's pixels" }.into())
     }
 }
 
@@ -5348,5 +5361,35 @@ mod held_by_a_refit_tests {
         assert_eq!(held_by_a_refit(10, 10, &raster(10, 10)), 3 * 10 * 10 * 3 * 4);
         // A rotated scan's warp is larger than its file: its pixels and the output are the larger size.
         assert_eq!(held_by_a_refit(10, 10, &raster(20, 10)), (100 + 200 + 200) * 3 * 4);
+    }
+}
+
+#[cfg(test)]
+mod kept_fit_tests {
+    use super::*;
+
+    /// A fit of `n` points on a grid, as a layer saves it.
+    fn saved(transform: &str, n: usize) -> Value {
+        let points: Vec<Value> = (0..n)
+            .map(|i| json!([(i % 20) as f64 * 2.0, (i / 20) as f64 * 3.0, 10.0 + (i % 20) as f64 * 0.1, 50.0 - (i / 20) as f64 * 0.1]))
+            .collect();
+        json!({"transform": transform, "points": points, "sourceSize": [40, 60]})
+    }
+
+    #[test]
+    fn a_spline_of_many_points_is_not_made_again_for_a_click() {
+        assert!(KeptFit::of(&saved("spline", georef::MAX_SPLINE_LEAVE_ONE_OUT)).is_ok());
+        let e = KeptFit::of(&saved("spline", georef::MAX_SPLINE_LEAVE_ONE_OUT + 1)).err().unwrap_or_default();
+        assert!(e.contains("use another transformation"), "{e}");
+        // Another transformation takes as many points.
+        assert!(KeptFit::of(&saved("affine", georef::MAX_SPLINE_LEAVE_ONE_OUT + 1)).is_ok());
+    }
+
+    #[test]
+    fn a_saved_fit_that_cant_be_made_says_why() {
+        let mut no_size = saved("affine", 6);
+        no_size["sourceSize"] = Value::Null;
+        assert!(KeptFit::of(&no_size).err().unwrap_or_default().contains("size of its picture"));
+        assert!(KeptFit::of(&json!({"sourceSize": [4, 4]})).err().unwrap_or_default().contains("no transform"));
     }
 }
