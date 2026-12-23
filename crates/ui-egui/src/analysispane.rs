@@ -602,15 +602,17 @@ pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
 
 /// Makes the active scan's kept fit again when it is another one than the last frame's (#5493).
 fn refresh_kept_fit(app: &mut RustGisApp) {
-    let saved = georef_active_raster(app).and_then(|l| Some((l.instance_id(), l.raster.as_ref()?.georef.clone()?)));
-    match saved {
-        None => app.workflow.georef_kept = None,
-        Some((id, saved)) => {
-            if app.workflow.georef_kept.as_ref().is_none_or(|(i, held, _)| *i != id || *held != saved) {
-                let fit = rustgis_engine::cmd::imagery::KeptFit::of(&saved).ok().map(std::sync::Arc::new);
-                app.workflow.georef_kept = Some((id, saved, fit));
-            }
-        }
+    let layer = georef_active_raster(app);
+    let current = layer.and_then(|l| Some((l.instance_id(), l.raster.as_ref()?.georef.as_ref()?)));
+    let Some((id, saved)) = current else {
+        app.workflow.georef_kept = None;
+        return;
+    };
+    // Compared by reference first: the saved fit is copied only when it is another one.
+    if app.workflow.georef_kept.as_ref().is_none_or(|(i, held, _)| *i != id || held != saved) {
+        let saved = saved.clone();
+        let fit = rustgis_engine::cmd::imagery::KeptFit::of(&saved).ok().map(std::sync::Arc::new);
+        app.workflow.georef_kept = Some((id, saved, fit));
     }
 }
 
@@ -622,7 +624,7 @@ fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Resul
     // Its pixels are the warp's, so a click is a place on them: the engine takes it back through the fit to the file's.
     if raster.georef.is_some() {
         let id = layer.map(|l| l.id).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
-        // The fit the pane holds is the layer's own while it matches (no fit is made again for the click).
+        // The pane's cached fit is used while it matches the layer's saved fit; otherwise the engine makes it for this click.
         if let Some(kept) =
             app.workflow.georef_kept.as_ref().filter(|(_, held, _)| raster.georef.as_ref() == Some(held)).and_then(|k| k.2.clone())
         {

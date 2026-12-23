@@ -4192,7 +4192,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, layer_instance, replacement, rows });
             DragKind::Label { origin }
         } else if let Some(row) =
-            plain_grab.then(|| crate::analysispane::georef_mark_at(app, origin, |c| lonlat_to_screen(app, rect, c))).flatten()
+            (plain_grab && !touch).then(|| crate::analysispane::georef_mark_at(app, origin, |c| lonlat_to_screen(app, rect, c))).flatten()
         {
             DragKind::GeorefMark { row }
         } else if middle {
