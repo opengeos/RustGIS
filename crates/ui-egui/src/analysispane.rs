@@ -624,8 +624,12 @@ fn refresh_kept_fit(app: &mut RustGisApp) {
 fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Result<(f64, f64), String> {
     let layer = georef_active_raster(app);
     let raster = layer.and_then(|l| l.raster.as_ref()).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
-    // Its pixels are the warp's, so a click is a place on them: the engine takes it back through the fit to the file's.
+    // Its pixels are the warp's, so a click is a place on them: the engine takes it back through the fit to the file's. A scan
+    // whose pixels aren't loaded (a project just reopened) shows no picture to click, as an unfitted one says below.
     if raster.georef.is_some() {
+        if raster.data.is_none() {
+            return Err(raster.error.clone().unwrap_or_else(|| tl!("The layer's pixels aren't read yet").to_string()));
+        }
         let id = layer.map(|l| l.id).ok_or_else(|| tl!("Choose a raster layer").to_string())?;
         // The pane's cached fit is used while it matches the layer's saved fit; otherwise the engine makes it for this click.
         if let Some(kept) =
@@ -1089,6 +1093,19 @@ fn georef_edit_after_removal(w: &mut Workflow, removed: Option<usize>) {
         (Some(r), Some(e)) if r < e => w.georef_edit = Some(e - 1),
         _ => {}
     }
+}
+
+/// Ends the edit of a row (and its pick) from outside the pane: Esc and the tools are taken by the shortcuts before it draws.
+pub(crate) fn georef_cancel_edit(w: &mut Workflow) {
+    georef_end_edit(w);
+}
+
+/// The scan a mark's drag was started on: its map, its layer and whether it is fitted, as the marks are placed by that. The
+/// drag ends when this changes (Undo of the fit, another map, another layer), as a release then would write a place of another
+/// picture.
+pub(crate) fn georef_drag_target(app: &RustGisApp) -> Option<(u64, u64, bool)> {
+    let layer = georef_active_raster(app)?;
+    Some((app.session.map().instance_id(), layer.instance_id(), layer.raster.as_ref()?.georef.is_some()))
 }
 
 /// Starts (or, on the row being edited, ends) the edit of row `row`: the next two map clicks, the image point and then the
@@ -5130,6 +5147,35 @@ mod tests {
         app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
         georef_end_edit(&mut app.workflow);
         assert!(app.workflow.pick.is_some());
+    }
+
+    /// #5493: Esc and the tools reach the pane only as `tool.set`, which ends a row's edit; a pick that adds rows stays.
+    #[test]
+    fn choosing_a_tool_ends_a_rows_edit_and_not_a_pick_that_adds_rows() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(&mut app);
+        georef_toggle_edit(&mut app.workflow, 0);
+        app.run("tool.set", json!({"tool": "explore"})).unwrap();
+        assert!(app.workflow.georef_edit.is_none() && app.workflow.pick.is_none(), "the edit ended with its pick");
+        app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
+        app.run("tool.set", json!({"tool": "explore"})).unwrap();
+        assert!(app.workflow.pick.is_some(), "a pick that adds rows is not an edit");
+    }
+
+    /// #5493: a fitted scan whose pixels aren't loaded (a project just reopened) shows no picture, so a click on it is refused
+    /// as on an unfitted one, though its kept fit could answer.
+    #[test]
+    fn a_fitted_scan_without_its_pixels_takes_no_click() {
+        let (mut app, id, dir) = fitted_plate("no-pixels");
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        let here = rustgis_engine::geom::Coord::new(10.1, 49.95);
+        assert!(image_position(&mut app, here).is_ok());
+        app.session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap().data = None;
+        let e = image_position(&mut app, here).unwrap_err();
+        assert!(e.contains("aren't read yet"), "{e}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #5493: a row taken out of the table ends its own edit, moves a later row's edit up with it and leaves an earlier row's.

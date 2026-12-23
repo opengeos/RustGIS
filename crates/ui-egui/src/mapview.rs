@@ -88,6 +88,8 @@ enum DragKind {
         row: usize,
         /// The row's map point (the square), not its image point (the circle).
         map: bool,
+        /// The scan it was grabbed on ([`crate::analysispane::georef_drag_target`]): another by the release ends the drag.
+        target: Option<(u64, u64, bool)>,
     },
 }
 
@@ -4138,8 +4140,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     }
     cancel_changed_selection(app, rect);
     // A mark's drag ends with the button (below). Esc, or egui no longer holding the drag (another tool took it), drops it.
-    if matches!(app.map.drag, Some((_, DragKind::GeorefMark { .. })))
-        && (ui.input(|i| i.key_pressed(egui::Key::Escape)) || !(resp.dragged() || resp.drag_started() || resp.drag_stopped()))
+    if let Some((_, DragKind::GeorefMark { target, .. })) = app.map.drag
+        && (ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || !(resp.dragged() || resp.drag_started() || resp.drag_stopped())
+            || target != crate::analysispane::georef_drag_target(app))
     {
         app.map.drag = None;
     }
@@ -4198,7 +4202,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .then(|| crate::analysispane::georef_mark_at(app, origin, |c| lonlat_to_screen(app, rect, c)))
             .flatten()
         {
-            DragKind::GeorefMark { row, map }
+            DragKind::GeorefMark { row, map, target: crate::analysispane::georef_drag_target(app) }
         } else if middle {
             crate::boxedit::cancel(app);
             crate::circleedit::cancel(app);
@@ -4443,7 +4447,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         return;
     }
     if resp.drag_stopped()
-        && let Some((_, DragKind::GeorefMark { row, map })) = app.map.drag
+        && let Some((_, DragKind::GeorefMark { row, map, .. })) = app.map.drag
     {
         app.map.drag = None;
         let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
@@ -9108,6 +9112,26 @@ mod tests {
         });
         h.step();
         assert!(h.state().map.drag.is_none(), "Esc drops the drag");
+        h.event(egui::Event::PointerButton {
+            pos: from + vec2(30.0, 0.0),
+            button: primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert_eq!(h.state().workflow.georef[0].1, kept, "and the release changes nothing");
+        // The scan changing under a drag (an Undo of its fit makes it unfitted, or the reverse) ends the drag: the release
+        // would write a place of another picture.
+        let from = screen(&h, Coord::new(3.05, 1.95));
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(30.0, 0.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::GeorefMark { .. }))));
+        h.state_mut().session.map_mut().layers.iter_mut().find_map(|l| l.raster.as_mut()).unwrap().georef = Some(json!({}));
+        h.step();
+        assert!(h.state().map.drag.is_none(), "the scan changed under the drag");
         h.event(egui::Event::PointerButton {
             pos: from + vec2(30.0, 0.0),
             button: primary,
