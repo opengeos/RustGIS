@@ -172,9 +172,7 @@ mod desktop {
             // A file another run reused, which its list may name, is left (#4795); once the runs
             // using it are taken back too, the last one removes it.
             for file in &self.files {
-                if !claims::orphan(file) {
-                    let _ = std::fs::remove_file(file);
-                }
+                claims::remove_unheld(file);
             }
             // Only an empty folder is removed.
             for folder in &self.folders {
@@ -195,6 +193,9 @@ mod desktop {
         /// Who holds a file.
         #[derive(Default)]
         pub(super) struct Hold {
+            /// Which making of this entry it is: a claim made on an earlier one (the file was deleted
+            /// and made again meanwhile) is not this entry's.
+            id: u64,
             /// Runs still going that reuse it.
             live: usize,
             /// A finished run's list may name it: it stays.
@@ -211,21 +212,30 @@ mod desktop {
             CLAIMED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
         }
 
-        /// Whether `file`, which a run taken back made, is held: it is then left to its last holder
-        /// to remove. Not held: the caller removes it.
-        pub(super) fn orphan(file: &Path) -> bool {
+        /// The key a file is held under: its place as the file system has it, so one reached by
+        /// a relative and an absolute path, or through a link, is one file. A file that isn't there
+        /// is its folder's and its name.
+        fn key(path: &Path) -> PathBuf {
+            std::fs::canonicalize(path)
+                .ok()
+                .or_else(|| Some(std::fs::canonicalize(path.parent()?).ok()?.join(path.file_name()?)))
+                .unwrap_or_else(|| path.to_path_buf())
+        }
+
+        /// Removes `file`, which a run taken back made, unless a run holds it: then its last holder
+        /// removes it. The claims stay locked from the look to the removal, so none is taken between.
+        pub(super) fn remove_unheld(file: &Path) {
             let mut held = held();
-            match held.as_mut().and_then(|map| map.get_mut(file)) {
-                Some(hold) => {
-                    hold.orphan = true;
-                    true
+            match held.as_mut().and_then(|map| map.get_mut(&key(file))) {
+                Some(hold) => hold.orphan = true,
+                None => {
+                    let _ = std::fs::remove_file(file);
                 }
-                None => false,
             }
         }
 
         /// A run's use of a file already there.
-        pub(super) struct Claim(Option<PathBuf>);
+        pub(super) struct Claim(Option<(PathBuf, u64)>);
 
         impl Claim {
             /// Claims `path` when it is a file there now; `None` when it isn't.
@@ -234,19 +244,25 @@ mod desktop {
                 if !path.is_file() {
                     // A claim on a file since deleted is stale: what is made there next is its maker's.
                     if let Some(map) = held.as_mut() {
-                        map.remove(path);
+                        map.remove(&key(path));
                     }
                     return None;
                 }
-                held.get_or_insert_with(HashMap::new).entry(path.to_path_buf()).or_default().live += 1;
-                Some(Claim(Some(path.to_path_buf())))
+                let key = key(path);
+                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                let hold = held
+                    .get_or_insert_with(HashMap::new)
+                    .entry(key.clone())
+                    .or_insert_with(|| Hold { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Hold::default() });
+                hold.live += 1;
+                Some(Claim(Some((key, hold.id))))
             }
 
             /// Kept: the run finished and its list may name the file.
             pub(super) fn keep(mut self) {
-                if let Some(path) = self.0.take() {
+                if let Some((path, id)) = self.0.take() {
                     let mut held = held();
-                    if let Some(hold) = held.as_mut().and_then(|map| map.get_mut(&path)) {
+                    if let Some(hold) = held.as_mut().and_then(|map| map.get_mut(&path)).filter(|hold| hold.id == id) {
                         hold.kept = true;
                         hold.live = hold.live.saturating_sub(1);
                     }
@@ -256,10 +272,10 @@ mod desktop {
 
         impl Drop for Claim {
             fn drop(&mut self) {
-                let Some(path) = self.0.take() else { return };
+                let Some((path, id)) = self.0.take() else { return };
                 let mut held = held();
                 let Some(map) = held.as_mut() else { return };
-                if let Some(hold) = map.get_mut(&path) {
+                if let Some(hold) = map.get_mut(&path).filter(|hold| hold.id == id) {
                     hold.live = hold.live.saturating_sub(1);
                     if hold.live == 0 && !hold.kept {
                         let orphan = hold.orphan;
@@ -617,7 +633,7 @@ mod desktop {
             Ok(m) if m.file_type().is_symlink() => Err(format!("{} is a link: give list another name", path.display())),
             Ok(m) if m.is_file() => {
                 let most = path.file_name().map_or(rustgis_data::raster::mosaic::MAX_LIST_BYTES, |n| list_limit(&n.to_string_lossy()));
-                let earlier = (m.len() <= most).then(|| std::fs::read(path).ok()).flatten();
+                let earlier = read_bounded(path, most);
                 match earlier {
                     Some(bytes) if serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| is_a_list(&v)) => Ok(Some(bytes)),
                     _ => Err(format!("{} already exists and isn't a list: give list another name", path.display())),
@@ -1239,6 +1255,29 @@ mod desktop {
             other.keep();
             drop(reused);
             assert!(orphaned.exists());
+            // A claim on a file made again since isn't the new file's: A's claim, then X deleted and
+            // made again by B, reused by C. A taken back changes nothing of C's, and B taken back
+            // leaves what C's finished list names.
+            let again = dir.0.join("again.tif");
+            std::fs::write(&again, "1").unwrap();
+            let a = claims::Claim::take(&again).unwrap();
+            std::fs::remove_file(&again).unwrap();
+            assert!(claims::Claim::take(&again).is_none());
+            std::fs::write(&again, "2").unwrap();
+            let c = claims::Claim::take(&again).unwrap();
+            drop(a);
+            c.keep();
+            drop(Made { files: vec![again.clone()], folders: Vec::new() });
+            assert!(again.exists(), "named by a finished run's list");
+            // One file reached by two spellings of its folder is one claim.
+            let spelled = dir.0.join("spelled.tif");
+            std::fs::write(&spelled, "s").unwrap();
+            let other = dir.0.join(".").join("spelled.tif");
+            let (one, two) = (claims::Claim::take(&spelled).unwrap(), claims::Claim::take(&other).unwrap());
+            two.keep();
+            drop(Made { files: vec![spelled.clone()], folders: Vec::new() });
+            drop(one);
+            assert!(spelled.exists(), "kept through the other spelling");
             // One kept (its run finished) stays claimed.
             std::fs::write(&theirs, "b").unwrap();
             claims::Claim::take(&theirs).unwrap().keep();

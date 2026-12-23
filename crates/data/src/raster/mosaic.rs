@@ -85,6 +85,8 @@ mod parse {
     pub(super) struct Doc {
         pub(super) kind: Option<String>,
         pub(super) items: Option<Vec<Item>>,
+        /// The "features" that stayed was past the most items.
+        pub(super) over: bool,
     }
 
     /// An item's id and assets; another value than an object is an item with neither.
@@ -104,6 +106,9 @@ mod parse {
         let mut de = serde_json::Deserializer::from_slice(text);
         let doc = de.deserialize_map(DocVisitor(Most(most)))?;
         de.end()?;
+        if doc.over {
+            return Err(serde::de::Error::custom(TOO_MANY));
+        }
         Ok(doc)
     }
 
@@ -120,7 +125,7 @@ mod parse {
                 match key.as_str() {
                     "type" => doc.kind = map.next_value::<Value>()?.as_str().map(str::to_string),
                     // The last "features" wins, as for a GeoJSON file read.
-                    "features" => doc.items = map.next_value_seed(Items(self.0.0))?,
+                    "features" => (doc.items, doc.over) = map.next_value_seed(Items(self.0.0))?,
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -134,48 +139,61 @@ mod parse {
     struct Items(usize);
 
     impl<'de> serde::de::DeserializeSeed<'de> for Items {
-        type Value = Option<Vec<Item>>;
+        type Value = (Option<Vec<Item>>, bool);
         fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
             d.deserialize_any(self)
         }
     }
 
     impl<'de> Visitor<'de> for Items {
-        type Value = Option<Vec<Item>>;
+        type Value = (Option<Vec<Item>>, bool);
         fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
             f.write_str("a list of items")
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
             let mut items = Vec::new();
-            while let Some(item) = seq.next_element_seed(ItemSeed)? {
+            // Past the most, the rest is counted and not kept: a later "features" may replace this
+            // one, and only the one that stays is refused for its length.
+            let mut over = false;
+            loop {
                 if items.len() == self.0 {
-                    return Err(serde::de::Error::custom(TOO_MANY));
+                    if seq.next_element::<IgnoredAny>()?.is_none() {
+                        break;
+                    }
+                    over = true;
+                } else {
+                    match seq.next_element_seed(ItemSeed)? {
+                        Some(item) => items.push(item),
+                        None => break,
+                    }
                 }
-                items.push(item);
             }
-            Ok(Some(items))
+            if over {
+                items = Vec::new();
+            }
+            Ok((Some(items), over))
         }
         fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
             while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
-            Ok(None)
+            Ok((None, false))
         }
         fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
-            Ok(None)
+            Ok((None, false))
         }
         fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
-            Ok(None)
+            Ok((None, false))
         }
         fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
-            Ok(None)
+            Ok((None, false))
         }
         fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
-            Ok(None)
+            Ok((None, false))
         }
         fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
-            Ok(None)
+            Ok((None, false))
         }
         fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-            Ok(None)
+            Ok((None, false))
         }
     }
 
@@ -198,7 +216,12 @@ mod parse {
             while let Some(key) = map.next_key::<String>()? {
                 match key.as_str() {
                     "id" => item.id = map.next_value::<Value>()?.as_str().map(str::to_string),
-                    "assets" => item.assets = map.next_value::<Value>()?.as_object().cloned(),
+                    "assets" => {
+                        item.assets = match map.next_value::<Value>()? {
+                            Value::Object(a) => Some(a),
+                            _ => None,
+                        }
+                    }
                     _ => {
                         map.next_value::<IgnoredAny>()?;
                     }
@@ -451,7 +474,7 @@ fn read_tiles(found: &[Tile], list: &Path, whole: Part, each: usize, threads: us
                 // The tile's own progress would restart the count: it still stops on Cancel.
                 let read = crate::progress::without_counting(|| -> Result<Option<super::PartRead>> {
                     crate::open_guard::check_named_by(&tile.path, list)?;
-                    super::read_tile_part(&tile.path, whole, each)
+                    super::read_tile_part(&tile.path, list, whole, each)
                 });
                 let cancelled = matches!(read, Err(DataError::Cancelled));
                 if let Ok(mut slots) = slots.lock()
@@ -1048,6 +1071,16 @@ mod tests {
         // Tiles that each show leave nothing out.
         let r = read(&dir.list(&[("big", data("tiles/big.tif"))]), None).unwrap();
         assert!(r.lost.iter().next().is_none(), "{:?}", r.lost);
+    }
+
+    /// A list past the most items is refused only when the "features" that stays is: a later one
+    /// replaces an earlier, as for a GeoJSON read.
+    #[test]
+    fn the_item_limit_applies_to_the_features_that_stay() {
+        let long = r#"{"type":"FeatureCollection","features":[{},{},{}],"features":[{"id":"a"}]}"#;
+        assert_eq!(parse::doc(long.as_bytes(), 2).unwrap().items.map(|i| i.len()), Some(1));
+        let last = r#"{"type":"FeatureCollection","features":[{"id":"a"}],"features":[{},{},{}]}"#;
+        assert!(parse::doc(last.as_bytes(), 2).err().is_some_and(|e| e.to_string().starts_with(parse::TOO_MANY)));
     }
 
     /// A `crs` given for a list is said to be ignored; none given, nothing said (#4763).

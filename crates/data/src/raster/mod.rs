@@ -2743,15 +2743,26 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
 /// ([`apply_world_file`]): a notice when it places the tile differently. A tile placed only by its
 /// world file is refused, as a mosaic places its tiles by their tags.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn read_tile_part(path: &Path, part: Part, max: usize) -> Result<Option<PartRead>> {
+pub(crate) fn read_tile_part(path: &Path, list: &Path, part: Part, max: usize) -> Result<Option<PartRead>> {
     let Some(mut read) = read_path_part_by_tags(path, part, max, None)? else { return Ok(None) };
-    if world::beside(path).is_some() {
+    if let Some((found, wf)) = world::beside(path) {
+        // As the list itself is refused, before a word of what it holds is said: the guard binds the
+        // list, and a world file in another folder isn't named by it.
+        crate::open_guard::check_named_by(&found, list)?;
         if !read.raster.georeferenced {
             return Err(DataError::Format(
                 "it is placed only by the world file beside it, which a mosaic doesn't read: give it coordinates of its own".into(),
             ));
         }
-        read.raster = apply_world_file(path, read.raster)?;
+        // Named by its place, not its file name, so the tiles it is true of are said once with the names they have.
+        read.raster = place_by_world_file(
+            "beside it",
+            wf,
+            read.raster,
+            || sidecar_crs(path),
+            "put a .prj next to it",
+            crate::loss::LossCode::DroppedPlacement,
+        )?;
     }
     Ok(Some(read))
 }
