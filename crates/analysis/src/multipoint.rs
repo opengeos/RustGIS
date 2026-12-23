@@ -4,13 +4,19 @@ use geo::coordinate_position::CoordPos;
 use geo::kernels::{Kernel, Orientation, RobustKernel};
 use geo::{Coord, LineString, MultiPoint, MultiPolygon, Point};
 
+/// The points placed first, how many times larger each batch is than the one before, and the most
+/// in one: at up to 57 bytes of scratch a point, under 4 MB.
+const FIRST_BATCH: usize = 16;
+const BATCH_GROWTH: usize = 16;
+const LARGEST_BATCH: usize = 65_536;
+
 /// Whether `polygons` contain `points` (OGC: none outside, and at least one in the interior),
 /// however each ring is wound: a ring holds what it winds around, and a hole takes that out of its
 /// own polygon. geo's `Contains` for the same pair sums the winding of all rings together, which
 /// counts a point in a hole wound the same way as its exterior ring as inside.
 ///
-/// The points go in batches, each larger than the last, so one outside is found without placing all
-/// of them. Each batch is sorted by y, so a ring segment is compared only with the points it spans.
+/// The points go in batches that grow up to [`LARGEST_BATCH`], so one outside is found without placing
+/// all of them, and the scratch memory stays small. Each batch is sorted by y, so a ring segment is compared only with the points it spans.
 /// Where most segments span most points that is still points times segments, as in geo's index, and
 /// nothing looks at Cancel meanwhile.
 pub(crate) fn contains_points(polygons: &MultiPolygon<f64>, points: &MultiPoint<f64>) -> bool {
@@ -25,14 +31,10 @@ pub(crate) fn contains_points(polygons: &MultiPolygon<f64>, points: &MultiPoint<
         }
         inside |= placed.contains(&CoordPos::Inside);
         left = rest;
-        size = size.saturating_mul(BATCH_GROWTH);
+        size = size.saturating_mul(BATCH_GROWTH).min(LARGEST_BATCH);
     }
     inside
 }
-
-/// The points placed first, and how many times larger each batch is than the one before.
-const FIRST_BATCH: usize = 16;
-const BATCH_GROWTH: usize = 16;
 
 /// Where each of the points lies in the polygons, in order of y.
 fn place(polygons: &MultiPolygon<f64>, points: &[Point<f64>]) -> Vec<CoordPos> {
@@ -51,8 +53,8 @@ fn place(polygons: &MultiPolygon<f64>, points: &[Point<f64>]) -> Vec<CoordPos> {
         part.sort_unstable_by_key(|&(i, _)| i);
         for hole in polygon.interiors() {
             scan.place(hole, &sorted, |i, pos| {
-                let found = part.binary_search_by_key(&i, |&(i, _)| i).ok().and_then(|at| part.get_mut(at));
-                if let Some((_, held)) = found {
+                let at = part.binary_search_by_key(&i, |&(i, _)| i).ok();
+                if let Some((_, held)) = at.and_then(|at| part.get_mut(at)) {
                     // In a hole is outside the part, even on its exterior ring or another hole's edge.
                     if pos == CoordPos::Inside {
                         *held = CoordPos::Outside;
@@ -62,6 +64,7 @@ fn place(polygons: &MultiPolygon<f64>, points: &[Point<f64>]) -> Vec<CoordPos> {
                 }
             });
         }
+        // Inside any part is inside; on the edge of one is on the edge unless it is inside another.
         for &(i, pos) in &part {
             if let Some(held) = placed.get_mut(i)
                 && (*held == CoordPos::Outside || pos == CoordPos::Inside)

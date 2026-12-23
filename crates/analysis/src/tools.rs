@@ -24296,7 +24296,8 @@ mod tests {
             vec![],
         );
         let mut pts = Dataset::new("pts", GeometryType::Point, vec![]);
-        // Rows 0 and 1: in each hole. Rows 2 and 3: in each polygon, with a point on the hole's edge.
+        // Rows 0 and 1: in the first and second polygons' holes. Rows 2 and 3: in those polygons, with a
+        // point on the hole's edge.
         pts.push(Some(Geometry::MultiPoint(ring(&[(3.0, 3.0)]))), vec![]);
         pts.push(Some(Geometry::MultiPoint(ring(&[(13.0, 3.0)]))), vec![]);
         pts.push(Some(Geometry::MultiPoint(ring(&[(1.0, 1.0), (2.0, 3.0)]))), vec![]);
