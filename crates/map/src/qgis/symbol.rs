@@ -272,7 +272,12 @@ fn convert(sym: Node, reference: Option<f64>, turned: bool, levels: bool, drawn:
                 // isn't counted, which is said below.
                 None if marks && name == "size" && by.size.is_some() => {
                     let own = p.and_then(|p| Sizing::of(property, p, own_size(p), largest, reference, layer));
-                    sized_layers += usize::from(own.zip(taken.as_ref()).is_some_and(|(own, taken)| own.alike(taken)));
+                    if own.zip(taken.as_ref()).is_some_and(|(own, taken)| own.alike(taken)) {
+                        sized_layers += 1;
+                        if curved(property) {
+                            report.lost(layer, NoteKind::Approximated, LossCode::ApproximatedQgisImport, CURVED);
+                        }
+                    }
                 }
                 None if by_expression(sym.attribute("type"), name, property, p, part, reference, &mut by, &mut sized, layer, report) => {
                     // (A size on the symbol itself scales the whole symbol: nothing to turn.)
@@ -2261,8 +2266,14 @@ impl Sizing {
         let against = |own: f32| Some(k / f64::from(own)).filter(|by| by.is_finite());
         if let Some(a) = Assistant::of(property) {
             let of = match option(property, "type").map(str::trim) {
-                Some("2") => format!("\"{}\"", option(property, "field")?.replace('"', "\"\"")),
-                Some("3") => unwrapped(&super::expr::rustgis_scales(expression(property)?)).to_string(),
+                Some("2") => {
+                    let field = option(property, "field").filter(|f| f.chars().count() <= rustgis_data::query::MAX_LEN)?;
+                    format!("\"{}\"", field.replace('"', "\"\""))
+                }
+                Some("3") => {
+                    let expr = expression(property).filter(|e| e.chars().count() <= rustgis_data::query::MAX_LEN + 64)?;
+                    canonical_of(&super::expr::rustgis_scales(expr))
+                }
                 _ => return None,
             };
             return Some(Sizing { of, by: 1.0, assistant: Some(a.times(against(own)?)), none: false });
@@ -2281,8 +2292,8 @@ impl Sizing {
             (of, by) = (inner, next);
         }
         Some(match Assistant::written_over(of) {
-            Some((of, a)) => Sizing { of: of.to_string(), by: 1.0, assistant: Some(a.times(by)), none },
-            None => Sizing { of: of.to_string(), by, assistant: None, none },
+            Some((of, a)) => Sizing { of: canonical_of(of), by: 1.0, assistant: Some(a.times(by)), none },
+            None => Sizing { of: canonical_of(of), by, assistant: None, none },
         })
     }
 
@@ -2468,15 +2479,59 @@ fn factored(text: &str) -> Option<(f64, &str)> {
     (!name.replace("\"\"", "").contains('"')).then_some((n, of))
 }
 
-/// Strips redundant outer parentheses around `text`, preserving operator precedence.
-fn unwrapped(mut text: &str) -> &str {
-    text = text.trim();
-    while let Some(inner) =
-        text.strip_prefix('(').and_then(|s| s.strip_suffix(')')).filter(|inner| !inner.trim().is_empty() && enclosed(inner))
-    {
-        text = inner.trim();
+/// Strips redundant outer parentheses around `text` in a single pass, preserving operator precedence.
+fn unwrapped(text: &str) -> &str {
+    let text = text.trim();
+    if !text.starts_with('(') || !text.ends_with(')') {
+        return text;
     }
-    text
+    let mut opens = Vec::new();
+    let mut pairs = Vec::new();
+    let mut quote = None;
+    for (i, c) in text.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => opens.push(i),
+            (None, ')') => {
+                let Some(open) = opens.pop() else { return text };
+                pairs.push((open, i));
+            }
+            _ => {}
+        }
+    }
+    if quote.is_some() || !opens.is_empty() {
+        return text;
+    }
+    let mut slice = text;
+    let mut base = 0usize;
+    for (open, close) in pairs.into_iter().rev() {
+        let Some(rel_open) = open.checked_sub(base) else { break };
+        let Some(rel_close) = close.checked_sub(base) else { break };
+        if rel_open != 0 || rel_close + 1 != slice.len() {
+            break;
+        }
+        let Some(inner) = slice.get(1..rel_close) else { break };
+        let trimmed = inner.trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        let lead = inner.len() - inner.trim_start().len();
+        base += 1 + lead;
+        slice = trimmed;
+    }
+    slice
+}
+
+/// Normalizes a sizing input expression for comparison: unwraps redundant outer parentheses and
+/// quotes a simple bare field identifier (e.g. `v` -> `"v"`), leaving keywords as-is.
+fn canonical_of(text: &str) -> String {
+    let text = unwrapped(text);
+    let bare = !text.is_empty()
+        && text.bytes().enumerate().all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+        && !matches!(text.to_ascii_lowercase().as_str(), "true" | "false" | "null");
+    if bare { format!("\"{text}\"") } else { text.to_string() }
 }
 
 /// Whether brackets put round `inner` are its own: open nowhere below 0 inside it. (Brackets in

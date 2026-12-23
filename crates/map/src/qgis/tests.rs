@@ -3701,6 +3701,28 @@ fn a_marker_layer_sized_on_its_own_is_said() {
     let own = assistant("2", "MM", (0.5, 4.5), field);
     assert_eq!(read([own.clone(), ranged.clone()]), (0, 0, true));
     assert_eq!(read([ranged.clone(), own]), (0, 0, false));
+    // A bare field reference in an expression assistant matches a field assistant over the same field.
+    let bare_expr = r#"<Option name="expression" value="v"/><Option name="type" value="3"/>"#;
+    assert_eq!(read([assistant("2", "MM", (0.5, 4.5), bare_expr), ranged.clone()]), (0, 0, true));
+    // When both layers have a hand-drawn curve, both ignored curves are counted; when only the
+    // lower layer is curved, the mismatch notice fires.
+    let bent = |size: &str, (from, to): (f64, f64)| {
+        let p = format!(
+            r#"<data_defined_properties><Option type="Map"><Option name="properties" type="Map"><Option name="size" type="Map"><Option name="active" value="true"/>{field}<Option name="transformer" type="Map"><Option name="d" type="Map"><Option name="exponent" value="0.5"/><Option name="maxSize" value="{to}"/><Option name="maxValue" value="50"/><Option name="minSize" value="{from}"/><Option name="minValue" value="0"/><Option name="nullSize" value="{size}"/><Option name="scaleType" value="1"/><Option name="curve" type="Map"><Option name="x" value="0,0.5,1"/><Option name="y" value="0,0.2,1"/></Option></Option><Option name="t" value="1"/></Option></Option></Option></Option></data_defined_properties>"#
+        );
+        layer_of(size, "MM", &p)
+    };
+    let both_bent_qml = format!(
+        r#"<qgis version="4.4.0"><renderer-v2 type="singleSymbol"><symbols><symbol type="marker" name="0" alpha="1">{}{}</symbol></symbols></renderer-v2></qgis>"#,
+        bent("2", (0.5, 4.5)),
+        bent("4", (1.0, 9.0)),
+    );
+    let mut bent_report = Report::default();
+    read_style(&both_bent_qml, "points", &mut bent_report).unwrap();
+    let curve_note =
+        bent_report.notes.iter().find(|n| n.text.contains("curves drawn by hand") && n.loss == Some(LossCode::ApproximatedQgisImport));
+    assert_eq!(curve_note.map(|n| n.count), Some(2), "{:?}", bent_report.notes);
+    assert_eq!(read([bent("2", (0.5, 4.5)), ranged.clone()]), (1, 1, false));
     for (a, b) in [
         (big.clone(), sized("2", "MM", "\"w\" * 2")),
         // Both by the field itself, which QGIS draws at one size; and a share that isn't its own.
