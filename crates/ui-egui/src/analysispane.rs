@@ -611,7 +611,7 @@ fn refresh_kept_fit(app: &mut RustGisApp) {
         app.workflow.georef_kept = None;
         return;
     };
-    // Compared by reference first: the saved fit is copied only when it is another one.
+    // Compared by value (at most a thousand points a frame): the saved fit is copied only when it is another one.
     if app.workflow.georef_kept.as_ref().is_none_or(|(i, held, _)| *i != id || held != saved) {
         let saved = saved.clone();
         let fit = rustgis_engine::cmd::imagery::KeptFit::of(&saved).ok().map(std::sync::Arc::new);
@@ -634,7 +634,9 @@ fn image_position(app: &mut RustGisApp, c: rustgis_engine::geom::Coord) -> Resul
             return kept.file_of(c.x, c.y);
         }
         let at = app.session.run("raster.georefPixel", &json!({"layer": id, "lon": c.x, "lat": c.y}));
-        return at.and_then(|a| Ok((a["column"].as_f64().ok_or("no column")?, a["row"].as_f64().ok_or("no row")?)));
+        let no = |what: &str| crate::i18n::fmt("The answer has no {what}", &[("what", what)]);
+        return at
+            .and_then(|a| Ok((a["column"].as_f64().ok_or_else(|| no(tl!("column")))?, a["row"].as_f64().ok_or_else(|| no(tl!("row")))?)));
     }
     // A read that failed says why, rather than sounding like a wait.
     let r = raster
@@ -1077,6 +1079,15 @@ fn forget_georef_answer(w: &mut Workflow) {
 fn georef_end_edit(w: &mut Workflow) {
     if w.georef_edit.take().is_some() {
         w.pick = None;
+    }
+}
+
+/// A row taken out ends its own edit and moves the edit of a later one up with it.
+fn georef_edit_after_removal(w: &mut Workflow, removed: Option<usize>) {
+    match (removed, w.georef_edit) {
+        (Some(r), Some(e)) if r == e => georef_end_edit(w),
+        (Some(r), Some(e)) if r < e => w.georef_edit = Some(e - 1),
+        _ => {}
     }
 }
 
@@ -2772,12 +2783,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 let note = crate::i18n::fmt("Residuals in map units are in {crs}", &[("crs", &georef_entry_crs(app).label())]);
                 ui.label(egui::RichText::new(note).small().weak());
             }
-            // A row taken out ends its own edit and moves the edit of a later one up with it.
-            match (removed, app.workflow.georef_edit) {
-                (Some(r), Some(e)) if r == e => georef_end_edit(&mut app.workflow),
-                (Some(r), Some(e)) if r < e => app.workflow.georef_edit = Some(e - 1),
-                _ => {}
-            }
+            georef_edit_after_removal(&mut app.workflow, removed);
             if let Some(row) = edit {
                 georef_toggle_edit(&mut app.workflow, row);
             }
@@ -5124,6 +5130,47 @@ mod tests {
         app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
         georef_end_edit(&mut app.workflow);
         assert!(app.workflow.pick.is_some());
+    }
+
+    /// #5493: a row taken out of the table ends its own edit, moves a later row's edit up with it and leaves an earlier row's.
+    #[test]
+    fn a_removed_row_keeps_the_edit_on_the_row_it_was_on() {
+        let mut w = Workflow::default();
+        w.georef = (0..4).map(|_| (true, Default::default())).collect();
+        georef_toggle_edit(&mut w, 2);
+        georef_edit_after_removal(&mut w, Some(3));
+        assert_eq!(w.georef_edit, Some(2), "a later row's removal changes nothing");
+        georef_edit_after_removal(&mut w, None);
+        assert_eq!(w.georef_edit, Some(2));
+        georef_edit_after_removal(&mut w, Some(0));
+        assert_eq!(w.georef_edit, Some(1), "an earlier row's removal moves it up");
+        assert!(w.pick.is_some());
+        georef_edit_after_removal(&mut w, Some(1));
+        assert!(w.georef_edit.is_none() && w.pick.is_none(), "its own row's removal ends it");
+    }
+
+    /// #5493: the click on a fitted scan is taken back through the pane's cached fit while it matches the layer's saved one:
+    /// a cache made from another fit gives its answer, not the engine's.
+    #[test]
+    fn a_click_on_a_fitted_scan_uses_the_cached_fit_while_it_matches() {
+        let (mut app, id, dir) = fitted_plate("cached-fit");
+        app.run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        refresh_kept_fit(&mut app);
+        let here = rustgis_engine::geom::Coord::new(10.1, 49.95);
+        let (col, _) = image_position(&mut app, here).unwrap();
+        assert!((col - 10.0).abs() < 0.05, "{col}");
+        // The same saved fit with its places a degree east: the cache is built from it, so a click on the old place is off
+        // that image, where the engine's own fit would still say pixel 10.
+        let (instance, saved, _) = app.workflow.georef_kept.clone().unwrap();
+        let mut moved = saved.clone();
+        for p in moved["points"].as_array_mut().unwrap() {
+            p[2] = json!(p[2].as_f64().unwrap() + 1.0);
+        }
+        let other = rustgis_engine::cmd::imagery::KeptFit::of(&moved).unwrap();
+        app.workflow.georef_kept = Some((instance, saved, Some(std::sync::Arc::new(other))));
+        let err = image_position(&mut app, here).unwrap_err();
+        assert!(err.contains("outside the image"), "{err}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// #5493: the image mark under the pointer is the one a drag takes (the nearest, within a few pixels), and its

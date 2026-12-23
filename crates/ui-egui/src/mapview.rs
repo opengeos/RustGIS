@@ -4193,8 +4193,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             let rows = layer_ref.dataset.features.allocation_key();
             app.map.moving_label = Some(MovingLabel { label: l, layer, feature, class, project, map, layer_instance, replacement, rows });
             DragKind::Label { origin }
-        } else if let Some((row, map)) =
-            (plain_grab && !touch).then(|| crate::analysispane::georef_mark_at(app, origin, |c| lonlat_to_screen(app, rect, c))).flatten()
+        // A mark under the pointer is grabbed (a plugin waiting for a box keeps the drag, as for a shape above).
+        } else if let Some((row, map)) = (plain_grab && !touch && !crate::pluginpanel::picks_box(app))
+            .then(|| crate::analysispane::georef_mark_at(app, origin, |c| lonlat_to_screen(app, rect, c)))
+            .flatten()
         {
             DragKind::GeorefMark { row, map }
         } else if middle {

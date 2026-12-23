@@ -1985,7 +1985,9 @@ impl KeptFit {
 }
 
 /// `raster.georefPixel`: the file's pixel under a place on a fitted scan. The scan shows the warp's pixels, so a click on
-/// it is taken back through the fit it was warped by: the layer's kept one.
+/// it is taken back through the fit it was warped by: the layer's kept one. It runs on the window's thread, with no
+/// background path: the fit is made from at most [`georef::MAX_POINTS`] points (a spline from at most
+/// `MAX_SPLINE_LEAVE_ONE_OUT` switched on) and no pixels are read, so there is no wait worth a Cancel.
 fn georef_pixel(s: &mut Session, p: &Value) -> CmdResult {
     let name = raster_name(s.map(), p)?;
     let layer = s.map().layer_by_name(name).and_then(|l| l.raster.as_ref()).ok_or_else(|| format!("no raster layer '{name}'"))?;
