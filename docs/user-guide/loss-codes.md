@@ -198,7 +198,7 @@ The date the coordinates are valid at (the coordinate epoch) was not kept, so po
 
 Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON `"features"` member.
 
-**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging or Kernel Density. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read. A layout chart drawn as a range gives it for the rows it leaves out with a value in only one of its two fields, past its "bars" limit or past a number's range, and the features with no number in them.
+**Where you see it:** reading GeoJSON, GeoRSS, OpenStreetMap, spreadsheet, GRIB, GrADS or point-cloud (LAS and LAZ) files, reading back a GeoLibre tool's vector output, scanning the images in a GeoTIFF read in place, and running the Geostatistical Wizard, IDW Interpolation, Ordinary Kriging, Kernel Density or Aggregate Points to Grid. Points Along Lines gives it for point features and for lines with no measurable segment, and Tabulate Intersection for zone or class features with no polygon. Union, Symmetrical Difference and Update give it for a feature of the overlay or update layer left out for having no polygon or no area (Update writes a polygon whose parts have no area as it is): Update writes every usable feature, and Union and Symmetrical Difference write its part outside the input (Union also joins overlapping parts to input rows), so the left-out feature's attributes appear nowhere in the output. Clip, Erase, Split, Intersect and Identity give a plain notice instead (Clip gives the same plain notice for a single polygon with no area): they never write a row of the overlay or mask layer's own, and a feature with no polygon or no area gives them nothing to cut or join, so their output is the same. A feature service read page by page (by a command or the app's service dialog) gives it when a page or a description it needs can't be read, or its pages can't be followed, and the rest of the features aren't read. A layout chart drawn as a range gives it for the rows it leaves out with a value in only one of its two fields, past its "bars" limit or past a number's range, and the features with no number in them.
 
 **What to do:** Correct those features in the source, or read the source in the way the notice suggests.
 
@@ -206,7 +206,7 @@ Whole features, rows or items were left out because they could not be read, are 
 
 A feature's geometry could not be read or written, or its place can't be given in longitude and latitude. The feature was kept without its place, the place was left out, or the place was kept as the file holds it and doesn't draw.
 
-**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; reading a GeoParquet with a feature of several parts, of which only those that can be read, of one type (points, lines or polygons), are kept; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging or Kernel Density; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
+**Where you see it:** reading CSV with WKT, GPX, TopoJSON or MapInfo data; reading a GeoParquet with a feature of several parts, of which only those that can be read, of one type (points, lines or polygons), are kept; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging, Kernel Density or Aggregate Points to Grid; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
@@ -685,7 +685,10 @@ An element of an XML file that this reader doesn't keep was left out, such as th
 **Where you see it:** opening a GPX file whose waypoints, routes, tracks or their points carry
 elements other than the name, elevation, time, description, comment, symbol, type and number
 RustGIS reads, such as a fitness device's heart rate and cadence in `extensions`, or route points
-with details of their own (a route is read as a line, without its points' names or times).
+with details of their own (a route is read as a line, without its points' names or times); or a KML
+or KMZ file whose placemarks carry a time (`TimeStamp`, `TimeSpan`), address, phone number, snippet,
+link, author or `Metadata`, whose `gx:Track`s carry times (`when`), angles or data of their own, or
+that links to other KML files (`NetworkLink`), which aren't read.
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
@@ -1025,7 +1028,7 @@ A height or other value was interpolated across cells with no value: a place on 
 
 ### `approximated.resolution` { #approximated.resolution }
 
-A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).
+A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).
 
 **Where you see it:** exporting a layout (`layout.export`, Export Layout, Print), a report (`report.export`) or a presentation (`presentation.export`), or viewing a layout for the Assistant, when its page at the dpi asked would pass those limits (an A2 page at 300 dpi in the browser). A PNG is drawn at the lower dpi; in a PDF or SVG, its pictures and the detail of its vectors are.
 

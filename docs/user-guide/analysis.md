@@ -80,7 +80,7 @@ the map, and `ui.table.window` does either (`{"detached": true}` or `{"detached"
 of the two without it; with no table open, it only puts the window back). Closing the table (**×**)
 closes its window too, and the next table opened (++ctrl+t++) opens in a window again until it is
 attached. In the desktop window the shortcuts with Ctrl (⌘) work as in the app, acting on the
-table (++ctrl+a++ selects all its rows), the arrow keys and Enter move and open the current cell,
+table (++ctrl+a++ selects all the rows it shows), the arrow keys and Enter move and open the current cell,
 and other keys stay in the window. A modal dialog, a question or the command search comes up in
 the main window, which comes forward; the table waits,
 greyed, and says why. Whether the table is in its window, and where the desktop window was and how
@@ -242,7 +242,7 @@ to a file: right-click the table in the Layers pane, or search for it in Command
 use `share.exportTable`).
 
 Select a standalone table's rows as a layer's: click a row, Ctrl-click (⌘-click) to add or take
-one away, or press Ctrl+A (⌘A) for them all; **Selected only** then shows just those. While
+one away, or press Ctrl+A (⌘A) for all the rows shown; **Selected only** then shows just those. While
 editing is on, **Delete selected rows** in the toolbar, **Delete** in a row's menu or the Delete
 key deletes them, and Undo brings them back. A table's selection belongs to its view: it isn't
 saved with the project, selecting isn't an Undo step, and it is forgotten whenever the table's
@@ -1616,7 +1616,10 @@ instead.
   the cell holding them, and keeps only the cells that hold any. It adds `count` and
   `density_per_km2` (by that cell's area, since H3, S2 and hexagon cells differ in size), and a
   numeric field's `_sum` and `_mean`, where a feature's value counts once in each cell (a
-  multipoint's, however many of its points fall there). In the same system and resolution the two
+  multipoint's, however many of its points fall there). Features with no point to count (no
+  geometry, an empty one, or a line or polygon) are left out and counted in a notice
+  (`dropped.feature`); points with no usable position, and the points of a cell that can't be
+  drawn, are counted in another (`dropped.geometry`). In the same system and resolution the two
   tools give the same ids, so their layers join on the id field.
 - **Every layer** writes the cell's id, `resolution` and `area_km2`, the cell's own area on the
   ground, measured on the authalic sphere (the one with the WGS 84 ellipsoid's total area), so it
@@ -1627,8 +1630,9 @@ instead.
   the same cell whatever layer or extent it's gridded with. Its ids only mean something in that
   projection, which the `plane` field names. In a projection local to the area (a national or UTM
   system), every cell has about the same area on the ground; in Web Mercator, cells shrink on the
-  ground away from the equator, and stop at 85.05° north and south: an area past it is cut there,
-  and a point past it left out, each said in the run's message. A cell whose corners the
+  ground away from the equator, and stop at 85.05° north and south: Generate Tessellation cuts an
+  area past it there and says so in the run's message, and Aggregate Points to Grid leaves a
+  point past it out and counts it in its notice. A cell whose corners the
   projection can't take back to longitudes and latitudes is left out, and counted too.
 - **Limits:** a run makes at most 200,000 cells, and one whose area would need far more is refused
   before it's covered, with the count in the message.
@@ -1670,7 +1674,8 @@ follows a line layer from a point layer. For example, to find where a spill can 
 gp.run={"tool":"traceNetwork","params":{"network":"streams","starts":"spill","direction":"downstream","limit":500}}
 ```
 
-Lines join at shared vertices. By default flow follows the vertices from first to last.
+Lines join at shared vertices, unless **Connect At** or **Level Field** says otherwise (see
+[below](#where-lines-join)). By default flow follows the vertices from first to last.
 Use `upstream` to reverse the walk or `connected` to travel both ways regardless of flow.
 Select features to restrict the inputs. Starts and optional `barriers`
 snap to the nearest segment within `snapDistance` metres (default 1000). A barrier stops the walk
@@ -1712,7 +1717,7 @@ The CLI stops after the command under `--strict` unless you allow that loss, for
 
 
 **Service Area** (`serviceArea`) and **OD Cost Matrix** (`odCostMatrix`) search a line layer as a
-network, as the Network Analysis workflow's route does: lines join where their vertices meet, each
+network, as the Network Analysis workflow's route does: lines join [where their vertices meet](#where-lines-join), each
 line's length is measured on the WGS 84 ellipsoid, and a **Cost Field** multiplies it (a line with
 no number there costs its length, and one costing 0 or less is closed; each is counted in a
 notice). If multiplying by a positive cost overflows, the tool closes the line and reports
@@ -1736,7 +1741,25 @@ costing more, and **Destinations to Find** keeps only the cheapest few from each
 network doesn't connect have no row, and a notice counts them. The origins are searched on several
 threads on the desktop; a matrix may hold up to 10 million rows.
 
+#### Where lines join
+
+By default two lines join at any vertex they share, to about a centimetre. That is right for streets
+drawn through their junctions, but it also joins a bridge to the road beneath it when both have a
+vertex at the same place. When lines pass through one vertex and none ends there, a notice counts the places.
+Shortest routes (**Network Analysis**), Trace Network, Service Area and OD Cost Matrix take two
+options to keep such lines apart, one or the other:
+
+- **Connect At** (`connect`): `Line ends` joins lines only where both end. Use it when every line is
+  split at each junction. A closed line, such as a roundabout, ends only where it starts.
+- **Level Field** (`levelField`): a field with each line's level, such as OpenStreetMap's `layer`: 0 on
+  the ground, 1 for a bridge, −1 for a tunnel. Lines join where both end, whatever their levels, so a bridge joins the
+  road that carries on from it. At any other shared vertex they join only at the same level. So a
+  ramp at the bridge's level that ends where a road on the ground ends joins the bridge to that road.
+  A yes/no field, such as whether a line is a bridge, counts as 1 and 0. A line with no number there is
+  at level 0, and a notice counts such lines.
+
 ```text
+analysis.route={"layer":"streets","from":[4.99,52],"to":[5.01,52],"levelField":"layer"}
 gp.run={"tool":"serviceArea","params":{"network":"streets","facilities":"fire_stations","breaks":"1, 2, 3","units":"Miles"}}
 gp.run={"tool":"odCostMatrix","params":{"network":"streets","origins":"homes","destinations":"clinics","count":1}}
 ```
@@ -2358,7 +2381,7 @@ land-cover layer `cover` in one chain:
 
 Network routing solves each edge length on WGS 84 and reuses the most recent network graph
 across repeated routes, including command, model and script loops. Editing the network, changing
-its visible rows or choosing a different cost field rebuilds the graph. Route ends and snap
+its visible rows, or choosing a different cost field or way of joining lines, rebuilds the graph. Route ends and snap
 distance are checked separately for each request. The cache holds at most one graph with up to
 256 MiB of heap storage (including its row list); larger networks are rebuilt for each request.
 

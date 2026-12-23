@@ -18475,6 +18475,98 @@ fn explore_profile_domain_and_similar_on_a_streamed_layer_say_how_much_they_look
     );
 }
 
+/// A FlatGeobuf of a grid of small squares over the world (`n` × `n`), numbered: each has one of
+/// [`grid_fgb`]'s points as its lower left corner.
+#[cfg(not(target_arch = "wasm32"))]
+fn grid_squares_fgb(name: &str, n: usize) -> std::path::PathBuf {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    let mut ds = Dataset::new(name, GeometryType::Polygon, vec![Field::new("i", FieldType::Integer)]);
+    for i in 0..n {
+        for j in 0..n {
+            let (x, y) = (-179.0 + 358.0 * i as f64 / (n - 1) as f64, -80.0 + 160.0 * j as f64 / (n - 1) as f64);
+            let ring =
+                vec![Coord::new(x, y), Coord::new(x + 0.1, y), Coord::new(x + 0.1, y + 0.1), Coord::new(x, y + 0.1), Coord::new(x, y)];
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![V::Int((i * n + j) as i64)]);
+        }
+    }
+    let p = std::env::temp_dir().join(format!("rustgis-engine-{}-{name}.fgb", std::process::id()));
+    rustgis_data::io::write_path(&ds, &p).unwrap();
+    p
+}
+
+/// Simulation makes its points in the polygons read for the view of a layer read in place, and
+/// says how many of the layer's that is, as the other Workflows answers do (#4940). A selection is
+/// of polygons the layer holds, so a run on one says nothing; nor does a layer read in full for
+/// the view or loaded whole.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn simulation_on_a_streamed_layer_says_how_much_it_looked_at() {
+    let path = grid_squares_fgb("streamedsimulation", 50);
+    let _file = scopeguard_remove(&path);
+    // How many points a run made, and what it said of the part read.
+    let simulate = |s: &mut Session, layer: u32| {
+        let mark = s.notice_mark();
+        let made = s.run("analysis.simulate", &json!({"layer": layer, "count": 1})).unwrap();
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("read for the view")).collect();
+        (made["points"].as_u64().unwrap(), said)
+    };
+    // The layer read in place, its view holding part of it.
+    let open = || {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+        let layer = s.map().layers[0].id;
+        let v = view_of(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 60.0, 40.0));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        let read = s.map().layer(layer).unwrap().dataset.features.len();
+        assert!(read > 0 && read < 2500, "part of the layer is read: {read}");
+        (s, layer, read)
+    };
+    // Before any view is drawn, as on the command line: no polygon is read, so no point is made,
+    // and the run says so.
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    let (points, said) = simulate(&mut s, layer);
+    assert_eq!(points, 0, "nothing is read before a view is drawn");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("only 0 of its 2500 features read for the view were analyzed") && said[0].contains("layer.loadAll"),
+        "{said:?}"
+    );
+    let (mut s, layer, read) = open();
+    let (points, said) = simulate(&mut s, layer);
+    assert_eq!(points, read as u64, "a point in each polygon read for the view");
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].contains("streamedsimulation")
+            && said[0].contains(&format!("only {read} of its 2500 features read for the view were analyzed"))
+            && said[0].contains("layer.loadAll"),
+        "{said:?}"
+    );
+    // A selection is of polygons the layer holds: the run is on all of them, and says nothing.
+    s.map_mut().layer_mut(layer).unwrap().selection = vec![0];
+    let (points, said) = simulate(&mut s, layer);
+    assert_eq!((points, said.len()), (1, 0), "{said:?}");
+    s.map_mut().layer_mut(layer).unwrap().selection.clear();
+    // All of it read for the view, or loaded whole: nothing said.
+    let v = view_of(&mut s, rustgis_geom::Extent::new(-180.0, -80.0, 180.0, 80.0));
+    crate::render::render_png(s.map_mut(), &v).unwrap();
+    assert_eq!(s.map().layer(layer).unwrap().dataset.features.len(), 2500);
+    for loaded in [false, true] {
+        if loaded {
+            s.run("layer.loadAll", &json!({"layer": layer})).unwrap();
+        }
+        let (points, said) = simulate(&mut s, layer);
+        assert_eq!((points, said.len()), (2500, 0), "loaded {loaded}: {said:?}");
+    }
+    // With a definition query the notice is the one for filtered rows, as Exploratory Analysis gives it.
+    let (mut s, layer, _) = open();
+    s.run("layer.definitionQuery", &json!({"layer": layer, "where": "i >= 0"})).unwrap();
+    let (_, said) = simulate(&mut s, layer);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("read for the view were considered") && said[0].contains("layer.loadAll"), "{said:?}");
+}
+
 /// Select By Attributes on a layer read in place tried the clause on the part read for the view
 /// only, and says so, instead of "0 features selected" alone (#4498).
 #[cfg(not(target_arch = "wasm32"))]
@@ -24877,7 +24969,7 @@ fn geocoding_places_and_addresses() {
     let refusing = format!("{}/missing", serve(ANSWER, 2));
     let e = s.run("layer.geocode", &json!({"table": "sites", "address": ["street", "city"], "url": refusing})).unwrap_err();
     assert!(e.contains("none of the addresses"), "{e}");
-    assert!(s.notices.iter().any(|n| n.error && n.text.contains("2 addresses couldn't be looked up")));
+    assert!(s.notices.iter().any(|n| n.error && n.text.contains("2 addresses couldn't be looked up (5 Av. Anatole, Paris: ")));
     // A public server takes a hundred addresses a run.
     let g = Geocoder::new(None, None).unwrap();
     assert!(crate::cmd::geocode::check_batch(&g, 101).unwrap_err().contains("100"));
@@ -25041,10 +25133,16 @@ fn geocoding_skips_addresses_too_long_for_the_server() {
     let r = s
         .run("layer.geocode", &json!({"table": "lang", "address": "address", "provider": "locatieserver", "url": format!("{base}/free")}))
         .unwrap();
-    assert_eq!((r["matched"].as_u64(), r["unmatched"].as_u64()), (Some(1), Some(6)), "{r}");
+    assert_eq!((r["matched"].as_u64(), r["unmatched"].as_u64(), r["failed"].as_u64()), (Some(1), Some(0), Some(6)), "{r}");
+    let ds = &s.map().layer_by_name("lang (geocoded)").unwrap().dataset;
+    let status = ds.field_index("match_status").unwrap();
+    assert_eq!((ds.value(0, status).to_string(), ds.value(6, status).to_string()), ("failed".into(), "matched".into()));
     let failed: Vec<_> = s.notices.iter().filter(|n| n.text.contains("couldn't be looked up")).map(|n| n.text.clone()).collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
-    assert!(failed[0].starts_with("6 addresses") && failed[0].contains("401 characters"), "{failed:?}");
+    assert!(
+        failed[0].starts_with("6 addresses") && failed[0].contains("(ffff") && failed[0].contains("f…: a query of 401 characters"),
+        "{failed:?}"
+    );
     // Only the address that fits was sent.
     assert_eq!(asked.lock().unwrap().len(), 1);
 }
@@ -29829,6 +29927,44 @@ fn a_zarr_slice_says_a_typed_grid_only_when_it_uses_it() {
             // system says it as the file's.
             let typed_said = notices.iter().filter(|n| n.text.contains("the definition's")).count();
             assert_eq!(typed_said, usize::from(attrs == json!({}) && projected), "{attrs} following={following}: {notices:?}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A folder layer reopened with its project says its typed system's shift again, once, with its
+/// code, as when it was added (#5527); a clean typed system, and a store that gives its own, say
+/// no shift.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_reopened_zarr_layer_says_its_typed_grid_again() {
+    let _cache = zarr_cache_lock();
+    let (bound, _, _) = nad27_bound_by_conus();
+    for (attrs, typed, expected) in
+        [(json!({}), bound.as_str(), 1), (json!({}), "EPSG:32617", 0), (json!({"epsg_code": 32617}), bound.as_str(), 0)]
+    {
+        let (dir, path) = zarr_store_with("reopened-grid", &attrs, true);
+        for following in [false, true] {
+            let mut p = json!({"path": path, "variable": "t", "crs": typed});
+            if following {
+                p["time"] = json!(true);
+            } else {
+                p["index"] = json!({"time": 1});
+            }
+            let project = dir.join("p.rgis").display().to_string();
+            let mut s = Session::new(Project::default());
+            let id = s.run("layer.addZarr", &p).unwrap()["layer"].as_u64().unwrap() as u32;
+            s.run("project.saveAs", &json!({"path": project})).unwrap();
+            let mut t = Session::new(Project::default());
+            let mark = t.notice_mark();
+            t.run("project.open", &json!({"path": project})).unwrap();
+            assert!(t.map().layer(id).unwrap().raster.as_ref().unwrap().data.is_some(), "{attrs} following={following}");
+            let notices = t.notices_since(mark);
+            let said: Vec<_> = notices.iter().filter(|n| n.text.contains("(conus) isn't applied")).collect();
+            assert_eq!(said.len(), expected, "{typed} {attrs} following={following}: {notices:?}");
+            assert!(said.iter().all(|n| n.loss() == Some(rustgis_data::loss::LossCode::ApproximatedTransformation)), "{notices:?}");
+            let shifts = notices.iter().filter(|n| n.text.contains("isn't applied") || n.text.contains("has no conversion")).count();
+            assert_eq!(shifts, expected, "{typed} {attrs} following={following}: {notices:?}");
         }
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -35729,6 +35865,41 @@ fn outline_commands_indent_and_outdent_one_level_in_one_step() {
     s.run("group.setParent", &json!({"group": "E1", "parent": null, "before": null})).unwrap();
     let top = s.map().outline(None);
     assert_eq!(top.iter().rev().take(2).collect::<Vec<_>>(), [&rustgis_map::Outline::Group(e1), &rustgis_map::Outline::Group(e2)]);
+}
+
+/// Strict script planning binds `group.indent` without rejecting a nesting depth that an earlier
+/// step in the same script reduces, while `can_indent` still reports the current map's limit.
+#[test]
+fn assistant_script_outdent_then_indent_plans_and_runs_at_depth_limit() {
+    use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+    struct Live;
+    impl Revocation for Live {
+        fn allows(&self, _: Effects) -> bool {
+            true
+        }
+    }
+    let mut s = world();
+    s.run("group.add", &json!({"name": "Towns", "layers": ["Cities"]})).unwrap();
+    s.run("group.add", &json!({"name": "Water", "layers": ["Rivers"]})).unwrap();
+    let mut parent = "Water".to_string();
+    for level in 2..=rustgis_map::MAX_GROUP_DEPTH {
+        let name = format!("Level {level}");
+        s.run("group.add", &json!({"name": name, "parent": parent})).unwrap();
+        parent = name;
+    }
+    let towns = group_named(&s, "Towns");
+    let water = group_named(&s, "Water");
+    assert!(!crate::cmd::group::can_indent(s.map(), rustgis_map::Outline::Group(water)));
+    let deepest = format!("Level {}", rustgis_map::MAX_GROUP_DEPTH);
+    let script = format!("group.outdent {{\"group\":\"{deepest}\"}}\ngroup.indent {{\"group\":\"Water\"}}");
+    let scope = Scope::assistant(552401, std::sync::Arc::new(Live));
+    let call = Call::command("script.run", json!({"script": script}));
+    match s.review(&scope, &call) {
+        Outcome::Allowed => s.run_scoped(scope, &call).unwrap(),
+        Outcome::NeedsApproval(pending) => s.run_permitted(scope, pending.allow(), &call).unwrap(),
+        Outcome::Refused(e) => panic!("script should plan and run, got refusal: {e}"),
+    };
+    assert_eq!(s.map().group(water).unwrap().parent, Some(towns));
 }
 
 /// Large elevation models come as tiles in a projected coordinate system (#155): mosaic them on
@@ -55030,4 +55201,57 @@ fn the_getting_started_select_and_export_walkthrough_gives_the_cities_in_the_sel
     s.run("share.exportLayer", &json!({"layer": made, "path": path})).unwrap();
     let text = std::fs::read_to_string(&path).unwrap();
     assert_eq!(text.lines().count(), cities + 1, "a header and a row for each city");
+}
+
+/// Getting Started's "Edit a layer and save the result": editing on, a named point added to
+/// Cities, a name changed, a city deleted, Undo bringing it back, and the saved project holding
+/// the edits when it is opened again.
+#[test]
+fn the_getting_started_edit_and_save_walkthrough_keeps_the_edits_in_the_saved_project() {
+    let mut s = world();
+    // The folder goes even when an assertion fails.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = Folder(std::env::temp_dir().join(format!("rustgis-edit-walkthrough-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).unwrap();
+    let names = |s: &Session| -> Vec<String> {
+        let layer = s.map().layer_by_name("Cities").unwrap();
+        let i = layer.dataset.field_index("name").unwrap();
+        (0..layer.dataset.features.len()).map(|row| layer.dataset.value(row, i).to_string()).collect()
+    };
+    let start = names(&s);
+    assert!(start.iter().any(|n| n == "Paris") && start.iter().any(|n| n == "Tokyo"));
+    // 1. Turn editing on. 2. Add a point with a name to Cities.
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+    s.run("edit.addPoint", &json!({"layer": "Cities", "x": 14.3, "y": -41.2, "name": "Survey"})).unwrap();
+    assert_eq!(names(&s).len(), start.len() + 1, "one point was added to Cities, not to a new layer");
+    assert_eq!(names(&s).last().map(String::as_str), Some("Survey"));
+    // 3. Change a name in the attribute table.
+    let row = names(&s).iter().position(|n| n == "Paris").unwrap();
+    s.run("edit.setValue", &json!({"layer": "Cities", "row": row, "field": "name", "value": "Paris (capital)"})).unwrap();
+    // 4. Select a city and delete it.
+    s.run("select.byAttributes", &json!({"layer": "Cities", "where": "name = 'Tokyo'"})).unwrap();
+    s.run("edit.delete", &json!({})).unwrap();
+    assert!(!names(&s).iter().any(|n| n == "Tokyo"), "Tokyo was deleted");
+    // 5. Undo brings the deleted city back, and keeps the other two edits.
+    s.run("edit.undo", &json!({})).unwrap();
+    let undone = names(&s);
+    assert!(undone.iter().any(|n| n == "Tokyo"), "Undo restored Tokyo");
+    assert!(undone.iter().any(|n| n == "Survey") && undone.iter().any(|n| n == "Paris (capital)"));
+    // 6. Delete it again and save the project.
+    s.run("select.byAttributes", &json!({"layer": "Cities", "where": "name = 'Tokyo'"})).unwrap();
+    s.run("edit.delete", &json!({})).unwrap();
+    let path = dir.0.join("atlas.rgis");
+    s.run("project.saveAs", &json!({"path": path})).unwrap();
+    let mut reopened = Session::new(Project::default());
+    reopened.run("project.open", &json!({"path": path})).unwrap();
+    let saved = names(&reopened);
+    assert_eq!(saved.len(), start.len(), "one point added, one city deleted");
+    assert!(saved.iter().any(|n| n == "Survey"), "the added point is in the saved project");
+    assert!(saved.iter().any(|n| n == "Paris (capital)") && !saved.iter().any(|n| n == "Paris"), "the changed name is saved");
+    assert!(!saved.iter().any(|n| n == "Tokyo"), "the deleted city is gone from the saved project");
 }
