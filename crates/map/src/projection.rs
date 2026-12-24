@@ -477,6 +477,11 @@ impl Domain {
                 };
                 let (a, b) = (point("lat_1", "lon_1"), point("lat_2", "lon_2"));
                 let (x, y, z) = (a.0 + b.0, a.1 + b.1, a.2 + b.2);
+                // Points opposite each other have no middle, and one that isn't a number no place.
+                let apart = x.hypot(y).hypot(z);
+                if apart.is_nan() || apart < 1e-6 {
+                    return Domain::World;
+                }
                 let center = Coord::new(y.atan2(x).to_degrees(), z.atan2(x.hypot(y)).to_degrees());
                 Domain::Cap { center, radius: 120.0 }
             }
@@ -1282,6 +1287,11 @@ mod tests {
             assert!((away(0.0, 0.0) - away(60.0, 60.0)).abs() < 1.0 && radius == 120.0, "{center:?}");
             assert!(p.central_meridian().is_none());
             assert!(p.forward_checked(Coord::new(10.0, 50.0)).is_some() && p.forward_checked(Coord::new(-150.0, -40.0)).is_none());
+        }
+        // Two points opposite each other, or one that isn't a number, have no middle to be round.
+        for points in ["+lat_1=0 +lon_1=0 +lat_2=0 +lon_2=180", "+lat_1=nan +lon_1=0 +lat_2=0 +lon_2=10"] {
+            let domain = Domain::of(None, &format!("+proj=tpeqd {points}"), (0.0, 0.0), 0.0);
+            assert!(matches!(domain, Domain::World), "{points}: {domain:?}");
         }
     }
 

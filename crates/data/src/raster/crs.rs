@@ -2195,11 +2195,12 @@ struct Terrio {
     eck4: bool,
 }
 
-/// The world projections, pseudo-cylindrical but for a few, whose inverse may go on past their edges (Natural
-/// Earth's gives 179.8°W for a place a thousandth past 180°E, and a longitude for a place past a
-/// pole), by PROJ's name: what their inverse gives is taken forward again and must land where it
-/// was. A cylindrical projection's inverse past its east or west edge is a longitude round the
-/// world, as PROJ gives it, and stays.
+/// The world projections whose inverse may go on past their edges, by PROJ's name (Natural Earth's
+/// gives 179.8°W for a place a thousandth past 180°E, and a longitude for a place past a pole).
+/// Most are pseudo-cylindrical; Two-Point Equidistant (`tpeqd`) has no meridian for an edge, but
+/// its inverse goes on past its outline too. What their inverse gives is taken forward again and
+/// must land where it was. A cylindrical projection's inverse past its east or west edge is a
+/// longitude round the world, as PROJ gives it, and stays.
 const WRAPPING: &[&str] = &[
     "natearth",
     "wintri",
