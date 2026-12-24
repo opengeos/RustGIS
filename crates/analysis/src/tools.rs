@@ -8782,10 +8782,6 @@ fn kernel_density_tool(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String>
     // grid's), else from longitude/latitude.
     let to_grid = ToGrid::new(inp.work_crs(), crs)?;
 
-    if p.get("field").is_some_and(|v| !v.is_null() && !v.is_string()) {
-        return Err("field must be text".into());
-    }
-
     let field_name = s(p, "field").trim();
     let fi = if !field_name.is_empty() {
         let idx = find_field_case_insensitive(ds, field_name)?;
@@ -9058,7 +9054,8 @@ struct SummarizeZone {
 
 /// One feature's matches against zones, produced by a worker thread in [`count_points_with_limit`].
 struct FeatureSummaryMatch {
-    /// `(zone_index_in_zones, ground_measure_m_or_nan, share)` for each zone this feature meets.
+    /// `(zone_index_in_zones, ground_measure_m_or_nan, share)` for each zone this feature meets;
+    /// a line's share is 0 where the run has no weighted SUM to use it.
     met: Vec<(usize, f64, f64)>,
     /// True when this feature had no valid geometry of the summary layer's kind and was left out.
     left_out: bool,
@@ -9332,7 +9329,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 if kind == SummaryKind::Polygons {
                     summarize_polygon_feature(pts, r, &zones, &index, cand_buf, to, own_plane)
                 } else {
-                    summarize_line_feature(pts, r, &zones, &index, cand_buf, to)
+                    summarize_line_feature(pts, r, &zones, &index, cand_buf, to, num_w_sums > 0)
                 }
             }
         })?;
@@ -9898,6 +9895,27 @@ fn path_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Reproj
     Ok((total > 0.0 && total.is_finite()).then_some(total))
 }
 
+/// Whether [`path_length`] gives the line `g` a length, for a run that needs no more than that. In
+/// longitude/latitude the first step with a length settles it: between vertices that have a place,
+/// every step has one ([`crate::convert::from_plane`] stays within ±90°). In a projected system any
+/// step may have none, so the whole path is measured.
+fn path_has_length(g: &Geometry, step: f64, to_lonlat: &rustgis_data::raster::Reprojection) -> Result<bool, String> {
+    if !to_lonlat.is_identity() {
+        return Ok(path_length(g, step, to_lonlat)?.is_some());
+    }
+    let Geometry::Line(parts) = g else { return Ok(false) };
+    for (i, w) in parts.iter().flat_map(|p| p.windows(2)).enumerate() {
+        if (i + 1).is_multiple_of(CHECK_EVERY) {
+            crate::control::check()?;
+        }
+        let Geometry::Line(path) = along_path(&Geometry::Line(vec![w.to_vec()]), step) else { continue };
+        if path.iter().flat_map(|p| p.windows(2)).any(|s| ground_line_length(&Geometry::Line(vec![s.to_vec()])) > 0.0) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The line `g` with each segment cut into steps of at most `step` in the run's plane (at most
 /// [`PATH_STEPS`] a segment), each step straight in the plane as the overlay clips it, so that
 /// measured on the ground it follows the overlay's path rather than the shortest way between its
@@ -10043,6 +10061,8 @@ fn summarize_polygon_feature(
 }
 
 /// Clips one line summary feature against all candidate zones, returning `(zone_idx, ground_length_m, share)`.
+/// The shares, which take hundreds of geodesics a line, are measured only with `shares`: a weighted
+/// SUM alone uses them. Each is 0 without it.
 fn summarize_line_feature(
     pts: &Dataset,
     r: usize,
@@ -10050,6 +10070,7 @@ fn summarize_line_feature(
     index: &ExtentIndex,
     cand_buf: &mut Vec<usize>,
     to_lonlat: &rustgis_data::raster::Reprojection,
+    shares: bool,
 ) -> Result<FeatureSummaryMatch, String> {
     let Some(g) = pts.features.geometry(r).filter(|g| has_line_shape(g)) else {
         return Ok(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
@@ -10072,10 +10093,11 @@ fn summarize_line_feature(
     // stay as Calculate Geometry measures them.
     let step = ext.width().max(ext.height()) / f64::from(PATH_STEPS);
     let path_len = |part: &Geometry| path_length(part, step, to_lonlat);
-    let whole_path_len = if whole_ground_len.is_some() { path_len(g)? } else { None };
+    let whole_path_len = if shares && whole_ground_len.is_some() { path_len(g)? } else { None };
+    let has_path = if shares { whole_path_len.is_some() } else { whole_ground_len.is_some() && path_has_length(g, step, to_lonlat)? };
     // No length along the map's path either (a line from -180° to 180° has none between its ends
     // on the ground, but goes round the map): nothing to share out.
-    if whole_ground_len.is_some() && whole_path_len.is_none() {
+    if whole_ground_len.is_some() && !has_path {
         return Ok(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
     }
     let mut met = Vec::new();
@@ -10088,9 +10110,9 @@ fn summarize_line_feature(
             Some((piece, _)) => match to_lonlat_checked(to_lonlat, &piece) {
                 Some(ll) => {
                     let len = ground_line_length(&ll);
-                    let share = match (path_len(&piece)?, whole_path_len) {
-                        (Some(part), Some(whole)) => (part / whole).min(1.0),
-                        _ => 0.0,
+                    let share = match whole_path_len {
+                        Some(whole) => path_len(&piece)?.map_or(0.0, |part| (part / whole).min(1.0)),
+                        None => 0.0,
                     };
                     if len > 0.0 && len.is_finite() { Some((len, share)) } else { None }
                 }
@@ -10381,6 +10403,11 @@ fn merc_area_perimeter(mp: &MultiPolygon<f64>) -> (f64, f64) {
 /// in its unit, as the layer holds them; areas and lengths are still measured on the ground, each
 /// feature given in longitude/latitude for it (#2032 C2e-5). A feature with a place that can't be
 /// given there, or is given beyond the poles, gets no measures, and is counted in a notice.
+///
+/// A feature with nothing to measure gets no measures either, where 0 would read as one, and the
+/// notice counts it too: a feature with no geometry or an empty one; in a polygon or line layer,
+/// one of another kind (or a polygon with no outer ring, or with a hole on an empty outer ring);
+/// in a point layer (or one with no geometry type), one with no label point.
 fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     use geo::{Geodesic, Length};
     let ds = input(inp, p, "input")?;
@@ -10405,6 +10432,27 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         }
         g
     }
+    let unmeasurable = std::sync::atomic::AtomicUsize::new(0);
+    fn measurable<'a>(g: Option<&'a Geometry>, kind: GeometryType, unmeasurable: &std::sync::atomic::AtomicUsize) -> Option<&'a Geometry> {
+        // Nothing to measure, and counted: no geometry, an empty one, a polygon with no outer ring
+        // or with a hole on an empty outer ring, or one of another kind than the `kind` a polygon
+        // or line layer measures.
+        let g = g.filter(|g| match (g, kind) {
+            (Geometry::Polygon(polys), GeometryType::Polygon) => {
+                polys.iter().any(|rings| rings.first().is_some_and(|outer| !outer.is_empty()))
+                    && !polys.iter().any(|rings| {
+                        rings.first().is_some_and(|outer| outer.is_empty())
+                            && rings.get(1..).is_some_and(|holes| holes.iter().any(|h| !h.is_empty()))
+                    })
+            }
+            (Geometry::Line(parts), GeometryType::Polyline) => parts.iter().any(|p| !p.is_empty()),
+            _ => false,
+        });
+        if g.is_none() {
+            unmeasurable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        g
+    }
     match ds.geometry_type {
         GeometryType::Polygon => {
             let [fa, fp] = out.ensure_fields([("area_km2", FieldType::Double), ("perimeter_km", FieldType::Double)]);
@@ -10417,7 +10465,9 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 |_, row| {
                     // Validate every winding, including ones without a full-turn edge, in the
                     // cancellable worker pass. An unavailable area needs no further measurement.
-                    let Some(g) = ds.features.geometry(row) else { return Ok::<_, String>((Some((0.0, 0.0)), 0)) };
+                    let Some(g) = measurable(ds.features.geometry(row), GeometryType::Polygon, &unmeasurable) else {
+                        return Ok::<_, String>((None, 0));
+                    };
                     let Some(g) = counted(&to, g, &unplaced) else { return Ok((None, 0)) };
                     let rings = g.ambiguous_area_rings();
                     let measures = if rings == 0 { ground_area_perimeter_sided(&g, ds.polygon_on_left) } else { (f64::NAN, 0.0) };
@@ -10434,7 +10484,8 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                     rustgis_data::AMBIGUOUS_WHY
                 ));
             }
-            // (A feature that can't be given in longitude/latitude has no measures: empty.)
+            // (A feature with nothing to measure, or that can't be given in longitude/latitude, has
+            // no measures: empty.)
             for (row, (measures, _)) in measured.into_iter().enumerate() {
                 out.features.set_value(row, fa, measures.map_or(Value::Null, |(a, _)| Value::Float(a / 1e6)));
                 out.features.set_value(row, fp, measures.map_or(Value::Null, |(_, per)| Value::Float(per / 1e3)));
@@ -10448,10 +10499,13 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 PARALLEL_FEATURES,
                 || (),
                 |_, row| {
-                    let Some(g) = ds.features.geometry(row) else { return Ok::<_, String>(Some(0.0)) };
-                    Ok(counted(&to, g, &unplaced).map(|g| match &*g {
-                        Geometry::Line(parts) => parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>(),
-                        _ => 0.0,
+                    let Some(g) = measurable(ds.features.geometry(row), GeometryType::Polyline, &unmeasurable) else {
+                        return Ok::<_, String>(None);
+                    };
+                    Ok(counted(&to, g, &unplaced).and_then(|g| match &*g {
+                        Geometry::Line(parts) => Some(parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>()),
+                        // Only a line comes this far: anything else has no length, not 0.
+                        _ => None,
                     }))
                 },
             )?;
@@ -10462,7 +10516,12 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         _ => {
             let [fx, fy] = out.ensure_fields([("point_x", FieldType::Double), ("point_y", FieldType::Double)]);
             for row in 0..out.features.len() {
+                // (A geometry that gives no label point, an empty one for one: empty, as it was, and
+                // counted.)
                 let c = out.features.geometry(row).and_then(|g| g.label_point());
+                if c.is_none() {
+                    unmeasurable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
                 out.features.set_value(row, fx, c.map(|c| Value::Float(c.x)).unwrap_or(Value::Null));
                 out.features.set_value(row, fy, c.map(|c| Value::Float(c.y)).unwrap_or(Value::Null));
             }
@@ -10470,13 +10529,32 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     }
     let messages = vec![format!("Calculated geometry attributes for {}", ds.name)];
     let mut losses: Vec<rustgis_data::loss::LossMessage> = Vec::new();
+    // One notice for both ways a feature goes without its measures (one per kind of loss).
+    let mut unmeasured = Vec::new();
+    let unmeasurable = unmeasurable.into_inner();
+    if unmeasurable > 0 {
+        let why = match ds.geometry_type {
+            // (As the run was given them: a feature its caller couldn't give in longitude/latitude
+            // comes without its geometry.)
+            GeometryType::Polygon => "no polygon to measure (no geometry, an empty polygon, or a point or line)",
+            GeometryType::Polyline => "no line to measure (no geometry, an empty line, or a point or polygon)",
+            _ => "no point (no geometry, or one with no label point)",
+        };
+        unmeasured.push(format!("{unmeasurable} feature(s) of {} gave {why}, and weren't measured", ds.name));
+    }
     let unplaced = unplaced.into_inner();
     if unplaced > 0 {
-        losses.push(rustgis_data::loss::LossMessage { code: rustgis_data::loss::LossCode::DroppedCalculationResult, text: format!(
-            "Calculate Geometry Attributes: {unplaced} feature(s) of {} have a place with no longitude/latitude (beyond the poles, or not convertible from {}), and weren't measured",
+        unmeasured.push(format!(
+            "{unplaced} feature(s) of {} have a place with no longitude/latitude (beyond the poles, or not convertible from {}), and weren't measured",
             ds.name,
             to.source().label()
-        ) });
+        ));
+    }
+    if !unmeasured.is_empty() {
+        losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedCalculationResult,
+            text: format!("Calculate Geometry Attributes: {}", unmeasured.join("; ")),
+        });
     }
     Ok(ToolResult { findings: None, losses, output: Output::Update { layer: ds.name.clone(), dataset: out }, messages })
 }
@@ -14406,8 +14484,12 @@ mod tests {
         // Calculate Geometry, polygons and lines.
         let areas = layer(crate::run("calculateGeometry", &m, &serde_json::json!({"input": "polys"})).unwrap());
         for (f, out) in polys.features.iter().zip(areas.features.iter()) {
-            let (a, per) = f.geometry.as_ref().map_or((0.0, 0.0), ground_area_perimeter);
-            assert_eq!(out.attrs[1..].iter().map(bits).collect::<Vec<_>>(), [bits(&Value::Float(a / 1e6)), bits(&Value::Float(per / 1e3))]);
+            let want = match f.geometry.as_ref().map(ground_area_perimeter) {
+                Some((a, per)) => [bits(&Value::Float(a / 1e6)), bits(&Value::Float(per / 1e3))],
+                // The one with no geometry has no measures: empty, not 0.
+                None => [bits(&Value::Null), bits(&Value::Null)],
+            };
+            assert_eq!(out.attrs[1..].iter().map(bits).collect::<Vec<_>>(), want);
         }
         let lengths = layer(crate::run("calculateGeometry", &m, &serde_json::json!({"input": "lines"})).unwrap());
         for (f, out) in lines.features.iter().zip(lengths.features.iter()) {
@@ -16394,6 +16476,126 @@ mod tests {
         assert!((out.value(0, out.field_index("perimeter_km").unwrap()).as_f64().unwrap() - 65.97062684618793).abs() < 1e-6);
     }
 
+    /// Calculate Geometry Attributes on a layer of `kind` with these features: the fields it adds,
+    /// row by row, and what the run said.
+    fn calculated(name: &str, kind: GeometryType, features: Vec<Option<Geometry>>) -> (Vec<Vec<Value>>, Vec<String>) {
+        let mut ds = Dataset::new(name, kind, vec![]);
+        for g in features {
+            ds.push(g, vec![]);
+        }
+        let inputs = Map(HashMap::from([(name.to_string(), ds)]));
+        let r = crate::run("calculateGeometry", &inputs, &serde_json::json!({"input": name})).unwrap();
+        let told = said(&r);
+        let out = layer(r);
+        let rows = (0..out.features.len()).map(|row| (0..out.fields.len()).map(|f| out.value(row, f).to_value()).collect::<Vec<_>>());
+        (rows.collect::<Vec<_>>(), told)
+    }
+
+    /// A feature a polygon layer has nothing to measure for (no geometry, an empty polygon, a line
+    /// or a point) gets an empty area and perimeter, not 0, which a mean or a minimum would take
+    /// for a measure, and one coded notice counts them. The polygon beside them keeps its measures
+    /// to the bit, and a layer of polygons alone is told nothing of it.
+    #[test]
+    fn calculate_geometry_leaves_what_a_polygon_layer_cannot_measure_empty() {
+        let c = Coord::new;
+        let square = sq(0.0, 0.0, 1.0);
+        let line = Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0), c(2.0, 2.0)]]);
+        let (area, perimeter) = ground_area_perimeter(&square);
+        let measured = || vec![Value::Float(area / 1e6), Value::Float(perimeter / 1e3)];
+        let empty = || vec![Value::Null, Value::Null];
+        let hollow = Geometry::Polygon(vec![vec![vec![], vec![c(0.0, 0.0), c(1.0, 0.0), c(0.0, 1.0)]]]);
+        let multipart_hollow = Geometry::Polygon(vec![
+            vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 1.0), c(0.0, 0.0)]],
+            vec![vec![], vec![c(0.0, 0.0), c(0.5, 0.0), c(0.0, 0.5)]],
+        ]);
+        let features = vec![
+            Some(square.clone()),
+            None,
+            Some(Geometry::Polygon(vec![])),
+            Some(hollow),
+            Some(multipart_hollow),
+            Some(line),
+            Some(Geometry::Point(c(0.2, 0.3))),
+        ];
+        let (rows, told) = calculated("parcels", GeometryType::Polygon, features);
+        assert_eq!(rows, [measured(), empty(), empty(), empty(), empty(), empty(), empty()]);
+        assert_eq!(
+            told,
+            [
+                "Calculated geometry attributes for parcels",
+                "DroppedCalculationResult: Calculate Geometry Attributes: 6 feature(s) of parcels gave no polygon to measure (no geometry, an empty polygon, or a point or line), and weren't measured",
+            ]
+        );
+        let (rows, told) = calculated("parcels", GeometryType::Polygon, vec![Some(square)]);
+        assert_eq!(rows, [measured()]);
+        assert_eq!(told, ["Calculated geometry attributes for parcels"]);
+        // With a feature beyond the poles too, one notice says both.
+        let beyond = Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(0.0, 100.0), c(0.0, 0.0)]]]);
+        let (rows, told) = calculated("parcels", GeometryType::Polygon, vec![None, Some(beyond)]);
+        assert_eq!(rows, [empty(), empty()]);
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(
+            told[1].starts_with("DroppedCalculationResult: Calculate Geometry Attributes: 1 feature(s) of parcels gave no polygon to ")
+                && told[1].contains(", and weren't measured; 1 feature(s) of parcels have a place with no longitude/latitude (")
+                && told[1].ends_with(", and weren't measured"),
+            "{told:?}"
+        );
+    }
+
+    /// The same for a line layer: a feature with no geometry, an empty line, a polygon or a point
+    /// gets an empty length, not 0, and the line beside them keeps its length to the bit.
+    #[test]
+    fn calculate_geometry_leaves_what_a_line_layer_cannot_measure_empty() {
+        use geo::{Geodesic, Length};
+        let c = Coord::new;
+        let path = [c(0.0, 0.0), c(1.0, 1.0), c(2.0, 2.0)];
+        let measured = || vec![Value::Float(Geodesic.length(&lonlat_line(&path)) / 1e3)];
+        let empty = || vec![Value::Null];
+        let line = Geometry::Line(vec![path.to_vec()]);
+        // A line that goes nowhere has a length, 0: it is measured, and not counted.
+        let still = Geometry::Line(vec![vec![c(1.0, 1.0), c(1.0, 1.0)]]);
+        let unmeasured = [None, Some(Geometry::Line(vec![])), Some(sq(0.0, 0.0, 1.0)), Some(Geometry::Point(c(0.2, 0.3)))];
+        let features = [Some(line.clone()), Some(still)].into_iter().chain(unmeasured).collect();
+        let (rows, told) = calculated("roads", GeometryType::Polyline, features);
+        assert_eq!(rows, [measured(), vec![Value::Float(0.0)], empty(), empty(), empty(), empty()]);
+        assert_eq!(
+            told,
+            [
+                "Calculated geometry attributes for roads",
+                "DroppedCalculationResult: Calculate Geometry Attributes: 4 feature(s) of roads gave no line to measure (no geometry, an empty line, or a point or polygon), and weren't measured",
+            ]
+        );
+        let (rows, told) = calculated("roads", GeometryType::Polyline, vec![Some(line)]);
+        assert_eq!(rows, [measured()]);
+        assert_eq!(told, ["Calculated geometry attributes for roads"]);
+    }
+
+    /// A point layer already left `point_x` and `point_y` empty for a feature with no geometry or
+    /// one that gives no label point, without a word: the notice counts them too. A feature of another kind keeps
+    /// its label point, where it has one.
+    #[test]
+    fn calculate_geometry_counts_the_points_it_leaves_empty() {
+        let c = Coord::new;
+        let at = |x: f64, y: f64| vec![Value::Float(x), Value::Float(y)];
+        let empty = || vec![Value::Null, Value::Null];
+        let line = Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0), c(2.0, 2.0)]]);
+        // A polygon with vertices in a hole alone has no outer ring, so no label point.
+        let hollow = Geometry::Polygon(vec![vec![vec![], vec![c(0.0, 0.0), c(1.0, 0.0), c(0.0, 1.0)]]]);
+        let features = vec![Some(Geometry::Point(c(0.2, 0.3))), None, Some(Geometry::MultiPoint(vec![])), Some(line), Some(hollow)];
+        let (rows, told) = calculated("wells", GeometryType::Point, features);
+        assert_eq!(rows, [at(0.2, 0.3), empty(), empty(), at(1.0, 1.0), empty()]);
+        assert_eq!(
+            told,
+            [
+                "Calculated geometry attributes for wells",
+                "DroppedCalculationResult: Calculate Geometry Attributes: 3 feature(s) of wells gave no point (no geometry, or one with no label point), and weren't measured",
+            ]
+        );
+        let (rows, told) = calculated("wells", GeometryType::Point, vec![Some(Geometry::Point(c(0.2, 0.3)))]);
+        assert_eq!(rows, [at(0.2, 0.3)]);
+        assert_eq!(told, ["Calculated geometry attributes for wells"]);
+    }
+
     /// A cap above 80° N cut at ±180° and closed along the pole (#1353): a 360° edge along 80° N was
     /// unwrapped to no edge, so the ring measured 0 km². The WGS 84 zone is 3,908,572.76 km².
     #[test]
@@ -16556,7 +16758,8 @@ mod tests {
         let length = out.field_index("length_km").unwrap();
         let expected = 111.31949079327356 + 111.42072786973769 + 21.92787247793737;
         assert!((out.value(0, length).as_f64().unwrap() - expected).abs() < 1e-6);
-        assert_eq!(out.value(1, length).as_f64(), Some(0.0));
+        // The feature with no geometry has no length: empty, not 0.
+        assert_eq!(out.value(1, length).to_value(), Value::Null);
         assert_eq!(out.features[0].geometry, ds.features[0].geometry);
     }
 
@@ -16673,6 +16876,59 @@ mod tests {
                     && let Ok(serde_json::Value::String(d)) = serde_json::from_str::<serde_json::Value>(p.default)
                 {
                     assert!(c.contains(&d.as_str()), "{}: {} defaults to {d:?}", t.id, p.name);
+                }
+            }
+        }
+    }
+
+    /// A single-field parameter is a field name or null, never a silently ignored value (#5570).
+    #[test]
+    fn single_field_parameter_types_are_checked() {
+        let cases = [
+            ("dissolve", "field", "Dissolve Field", false, serde_json::json!({"input": "polys"})),
+            (
+                "serviceArea",
+                "costField",
+                "Cost Field",
+                false,
+                serde_json::json!({"network": "roads", "facilities": "stops", "breaks": "1"}),
+            ),
+            (
+                "odCostMatrix",
+                "costField",
+                "Cost Field",
+                false,
+                serde_json::json!({"network": "roads", "origins": "from", "destinations": "to"}),
+            ),
+            ("xyTableToPoint", "x", "X Field", true, serde_json::json!({"input": "places", "y": "lat"})),
+        ];
+        for (tool, parameter, label, required, mut params) in cases {
+            let spec = crate::tool(tool).unwrap();
+            for bad in [serde_json::json!(5), serde_json::json!(true), serde_json::json!(["field"])] {
+                params[parameter] = bad.clone();
+                params["unread"] = serde_json::json!(1);
+                assert_eq!(
+                    crate::resolve_params(spec, &params).unwrap_err(),
+                    format!(
+                        "[error.invalid-parameter] {}: '{label}' must be a field name (not {bad}) (given 'unread', which {} doesn't read)",
+                        spec.name, spec.name
+                    ),
+                    "{tool}.{parameter}"
+                );
+            }
+            params.as_object_mut().unwrap().remove("unread");
+            params[parameter] = serde_json::json!("field");
+            assert_eq!(crate::resolve_params(spec, &params).unwrap()[parameter], "field", "{tool}.{parameter}");
+            for empty in [serde_json::Value::Null, serde_json::json!("")] {
+                params[parameter] = empty.clone();
+                if required {
+                    assert_eq!(
+                        crate::resolve_params(spec, &params).unwrap_err(),
+                        format!("[error.missing-parameter] {}: '{label}' is required", spec.name),
+                        "{tool}.{parameter} {empty}"
+                    );
+                } else {
+                    assert_eq!(crate::resolve_params(spec, &params).unwrap()[parameter], empty, "{tool}.{parameter}");
                 }
             }
         }
@@ -19342,14 +19598,14 @@ mod tests {
 
         // 8. Reject invalid field parameter types (must be string or null/missing)
         let err_num_field = crate::run("kernelDensity", &m, &serde_json::json!({"input": "stations", "field": 123})).unwrap_err();
-        assert!(err_num_field.contains("field must be text"), "{err_num_field}");
+        assert!(err_num_field.contains("'Population Field' must be a field name (not 123)"), "{err_num_field}");
         let err_bool_field = crate::run("kernelDensity", &m, &serde_json::json!({"input": "stations", "field": true})).unwrap_err();
-        assert!(err_bool_field.contains("field must be text"), "{err_bool_field}");
+        assert!(err_bool_field.contains("'Population Field' must be a field name (not true)"), "{err_bool_field}");
         let err_arr_field = crate::run("kernelDensity", &m, &serde_json::json!({"input": "stations", "field": ["pop"]})).unwrap_err();
-        assert!(err_arr_field.contains("field must be text"), "{err_arr_field}");
+        assert!(err_arr_field.contains("'Population Field' must be a field name (not [\"pop\"])"), "{err_arr_field}");
         let err_obj_field =
             crate::run("kernelDensity", &m, &serde_json::json!({"input": "stations", "field": {"name": "pop"}})).unwrap_err();
-        assert!(err_obj_field.contains("field must be text"), "{err_obj_field}");
+        assert!(err_obj_field.contains("'Population Field' must be a field name (not {\"name\":\"pop\"})"), "{err_obj_field}");
 
         // Explicit null field runs successfully unweighted
         assert!(crate::run("kernelDensity", &m, &serde_json::json!({"input": "stations", "field": null})).is_ok());
@@ -20920,6 +21176,100 @@ mod tests {
             let Output::Layers(l1) = one.output else { panic!("layers") };
             let Output::Layers(l4) = four.output else { panic!("layers") };
             assert_eq!(format!("{l1:?}"), format!("{l4:?}"), "{target}");
+        }
+    }
+
+    /// Only a weighted SUM uses a line's share of a zone. Asking for one changes nothing else: the
+    /// counts, lengths, group table, messages and losses are those of a run with no statistic, with
+    /// a weighted MEAN, or with whole values, in longitude/latitude and in a projected system,
+    /// lines with no length on the ground or along the map's path included.
+    #[test]
+    fn summarize_within_lines_are_the_same_with_and_without_shares() {
+        fn line(parts: &[&[(f64, f64)]]) -> Option<Geometry> {
+            Some(Geometry::Line(parts.iter().map(|p| p.iter().map(|&(x, y)| Coord::new(x, y)).collect()).collect()))
+        }
+        let layers = |boxes: &[[f64; 4]], geometries: Vec<Option<Geometry>>| -> HashMap<String, Dataset> {
+            let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![Field::new("z", FieldType::Integer)]);
+            for (i, &[x0, y0, x1, y1]) in boxes.iter().enumerate() {
+                let ring = [(x0, y0), (x1, y0), (x1, y1), (x0, y1), (x0, y0)].map(|(x, y)| Coord::new(x, y)).to_vec();
+                zones.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i as i64)]);
+            }
+            let fields = vec![Field::new("id", FieldType::Integer), Field::new("v", FieldType::Double)];
+            let mut lines = Dataset::new("lines", GeometryType::Polyline, fields);
+            for (i, g) in geometries.into_iter().enumerate() {
+                lines.push(g, vec![Value::Int(i as i64), Value::Float(i as f64 + 0.5)]);
+            }
+            HashMap::from([("zones".to_string(), zones), ("lines".to_string(), lines)])
+        };
+        // All a run gives but its statistics: each zone's count and length, the group table (a row
+        // for each zone and line), the messages and the losses.
+        let without_statistics = |r: ToolResult| {
+            let ToolResult { output, messages, losses, .. } = r;
+            let Output::Layers(outputs) = output else { panic!("expected a layer and a table") };
+            let [OutputLayer::Vector(out), OutputLayer::Table(groups)] = &outputs[..] else { panic!("expected a layer and a table") };
+            let zones: Vec<Vec<Value>> = (0..out.features.len())
+                .map(|row| ["z", "line_count", "length_km"].map(|f| out.value(row, out.field_index(f).unwrap()).to_value()).to_vec())
+                .collect();
+            let messages: Vec<String> = messages.into_iter().filter(|m| !m.contains("weighted is false")).collect();
+            (format!("{zones:?}"), format!("{:?}", groups.features), messages, losses)
+        };
+        let params = |statistics: &[&str], weighted: bool| {
+            let statistics: Vec<_> = statistics.iter().map(|s| serde_json::json!({"field": "v", "statistic": s})).collect();
+            serde_json::json!({"polygons": "zones", "points": "lines", "groupField": "id", "weighted": weighted, "statistics": statistics})
+        };
+        let unshared = [params(&[], true), params(&["MEAN", "MAX"], true), params(&["SUM", "MEAN"], false)];
+
+        let lonlat = Map(layers(
+            &[[-1.0, -1.0, 1.0, 1.0], [1.0, -1.0, 3.0, 1.0], [0.5, -0.5, 1.5, 0.5], [-20.0, 79.0, 20.0, 90.0]],
+            vec![
+                line(&[&[(-0.6, -0.3), (-0.2, 0.1), (0.3, 0.2)]]),              // wholly inside a zone
+                line(&[&[(0.2, 0.1), (1.7, 0.3), (2.1, -0.4)]]),                // across zones, two of them overlapping
+                line(&[&[(1.0, -0.9), (1.0, 0.9)]]),                            // along the edge two zones share
+                line(&[&[(3.0, 0.0), (4.0, 0.0)]]),                             // from a zone's edge outwards
+                line(&[&[(10.0, 10.0), (11.0, 11.0)]]),                         // outside every zone
+                line(&[&[(0.2, 0.2), (0.2, 0.2)]]),                             // no length
+                line(&[&[(0.2, 0.2), (0.2, 0.2), (0.4, 0.2)]]),                 // a repeated vertex first
+                line(&[&[(-0.5, 0.5), (0.5, 0.5)], &[(2.0, 0.0), (5.0, 0.0)]]), // two parts, in two zones
+                line(&[&[(-0.5, 0.5)], &[(0.1, 0.1), (0.1, 0.4)]]),             // a part of one vertex
+                None,
+                line(&[&[(f64::NAN, 0.0), (0.5, 0.0)]]),
+                line(&[&[(0.0, 0.0), (1e-16, 0.0)]]), // shorter than the ellipsoid's measure tells apart
+                line(&[&[(0.3, 0.3), (0.3 + 1e-13, 0.3)]]), // shorter than the overlay tells apart
+                line(&[&[(179.0, 0.2), (-179.0, 0.2)]]), // over the antimeridian, not split there
+                line(&[&[(-180.0, 0.5), (180.0, 0.5)]]), // round the map, from a place to itself
+                line(&[&[(-10.0, 90.0), (10.0, 90.0)]]), // along a pole: a point on the ground
+                line(&[&[(-60.0, 80.0), (60.0, 86.0)]]),
+            ],
+        ));
+        let shared = params(&["SUM"], true);
+        let expected = without_statistics(crate::run("countPoints", &lonlat, &shared).unwrap());
+        assert_eq!(expected.3.len(), 2, "{:?}", expected.3); // lines approximated and left out
+        for p in &unshared {
+            assert_eq!(without_statistics(crate::run("countPoints", &lonlat, p).unwrap()), expected, "{p}");
+            let four = |p| without_statistics(count_points_on(&lonlat, p, Some(4)).unwrap());
+            assert_eq!(four(p), four(&shared), "4 threads: {p}");
+        }
+
+        let (x, y) = (500_000.0, 4_500_000.0);
+        let mut projected = layers(
+            &[[x, y, x + 1e4, y + 1e4], [x + 1e4, y, x + 2e4, y + 1e4]],
+            vec![
+                line(&[&[(x + 1e3, y + 1e3), (x + 5e3, y + 2e3), (x + 6e3, y + 4e3)]]),
+                line(&[&[(x + 5e3, y + 5e3), (x + 3e4, y + 6e3)]]),
+                line(&[&[(x + 1e4, y), (x + 1e4, y + 1e4)]]),
+                line(&[&[(x + 1e3, y + 1e3), (x + 1e3, y + 1e3)]]),
+                line(&[&[(x + 5e4, y), (x + 6e4, y)]]),
+                line(&[&[(x + 5e3, y + 5e3), (x + 5e3, y + 1e9)]]), // to a place with no longitude/latitude
+                None,
+            ],
+        );
+        for ds in projected.values_mut() {
+            ds.crs = Some(Crs::Epsg(32614));
+        }
+        let projected = ProjectedMap { layers: projected, selections: HashMap::new(), crs: Crs::Epsg(32614) };
+        let expected = without_statistics(crate::run("countPoints", &projected, &shared).unwrap());
+        for p in &unshared {
+            assert_eq!(without_statistics(crate::run("countPoints", &projected, p).unwrap()), expected, "{p}");
         }
     }
 
