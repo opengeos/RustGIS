@@ -1921,8 +1921,6 @@ fn decimate<R: Read + Seek>(
     Ok((bands, data_type, rounded))
 }
 
-/// [`decimate`] on `threads` threads, each with its own decoder taking the next chunk in turn.
-#[cfg(not(target_arch = "wasm32"))]
 /// The threads to decode `chunk_count` chunks of `chunk_bytes` each on. Up to the default count as
 /// before; past it (a high setting) no more than the threads' scratch budget holds, so the peak
 /// doesn't multiply with the setting. Under a scratch share (one tile reader of several, see
@@ -1940,6 +1938,8 @@ fn chunk_threads(chunk_bytes: usize, chunk_count: usize) -> usize {
     crate::threads::max().min(affordable).min(chunk_count)
 }
 
+/// [`decimate`] on `threads` threads, each with its own decoder taking the next chunk in turn.
+#[cfg(not(target_arch = "wasm32"))]
 fn decimate_parallel(
     chunks: Chunks,
     bands: Vec<Vec<f32>>,
