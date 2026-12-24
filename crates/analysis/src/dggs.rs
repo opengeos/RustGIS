@@ -1674,6 +1674,28 @@ mod tests {
         }
     }
 
+    /// A line with a vertex that isn't a number gives the extent of its other vertices, and the
+    /// run says so with a code. A line whose vertices are all numbers gives no notice.
+    #[test]
+    fn a_line_with_a_vertex_that_isnt_a_number_is_coded() {
+        let (a, b) = (Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.7));
+        let said = "Generate Tessellation: 1 feature has vertices without a usable position, which were left out of the area to cover";
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "roads"});
+            let run = |line: Vec<Coord>| {
+                let mut d = Dataset::new("roads", GeometryType::Polyline, vec![]);
+                d.push(Some(Geometry::Line(vec![line])), vec![]);
+                grid(&One(d, None), &p).unwrap()
+            };
+            let clean = run(vec![a, b]);
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            assert_eq!(clean.messages.len(), 1, "{system}: {:?}", clean.messages);
+            let lossy = run(vec![a, Coord::new(f64::NAN, 4.6), b]);
+            assert_eq!(coded(&lossy), [(DroppedGeometry, said)], "{system}");
+            assert_eq!(lossy.messages.len(), 1, "{system}: {:?}", lossy.messages);
+        }
+    }
+
     /// Inputs with one layer, a view and a flat map projection: a plain plate carrée in metres,
     /// so the hexagon grid's plane is one the test can check by hand.
     struct Flat(Dataset, Option<Extent>);
