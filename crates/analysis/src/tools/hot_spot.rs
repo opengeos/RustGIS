@@ -155,11 +155,12 @@ fn run_on_with_budget(inp: &dyn Inputs, p: &Json, threads: Option<usize>, budget
             left.summary().map_or(String::new(), |why| format!(" ({why})"))
         ));
     }
-    // A band keeps nothing per query, so a thread holds only its chunk.
+    // Each thread holds one chunk of `Cell` results, plus the candidate buffer in nearest mode.
+    let chunk_bytes = CHUNK.saturating_mul(std::mem::size_of::<Cell>());
     let per_thread =
-        if banded { CHUNK * 16 } else { k.saturating_add(1).saturating_mul(std::mem::size_of::<Candidate>()).saturating_add(CHUNK * 16) };
-    // A band's results, a `Cell` a point, are held twice at the peak: in each chunk's vector, then joined.
-    let fixed = fixed.saturating_add(if banded { n.saturating_mul(2 * std::mem::size_of::<Cell>()) } else { 0 });
+        if banded { chunk_bytes } else { k.saturating_add(1).saturating_mul(std::mem::size_of::<Candidate>()).saturating_add(chunk_bytes) };
+    // Per-point `Cell` results are held twice at the peak: in each chunk's vector, then joined.
+    let fixed = fixed.saturating_add(n.saturating_mul(2 * std::mem::size_of::<Cell>()));
     if fixed.saturating_add(per_thread) > budget {
         return Err(too_big(fixed.saturating_add(per_thread)));
     }
@@ -1398,5 +1399,28 @@ mod tests {
         assert_eq!(one, bits(4));
         assert_eq!(one, bits(3));
         assert!(one[0].iter().any(Option::is_some) && one[0].iter().any(Option::is_none));
+    }
+
+    #[test]
+    fn a_distance_band_counts_its_results_and_output_against_the_budget() {
+        use crate::convert::{EAST_NORTH, Plane, RunPlane, install};
+        let _metres = install(RunPlane { plane: Plane::Own, unit_m: 1.0, axes: EAST_NORTH });
+        let params =
+            serde_json::json!({"input": "pts", "field": "v", "neighborhood": "Distance band", "distance": 0.02, "units": "Meters"});
+        let e = run_on_with_budget(&layers(wide_line(10_000), Crs::Epsg(32633)), &params, Some(1), 50_000).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&e), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded), "{e}");
+        run_on_with_budget(&layers(wide_line(1), Crs::Epsg(32633)), &params, Some(1), 50_000).unwrap();
+        // Counting the two copies of `Cell` results (48 bytes a point) plus a chunk buffer refuses a
+        // budget that only covers `ROW_BYTES`, the k-d index and the output copy.
+        let rows: Vec<(f64, f64, f64)> = (0..100).map(|i| (f64::from(i), 0.0, f64::from((i * 7) % 13))).collect();
+        let ds = points(&rows);
+        let picked: Vec<usize> = (0..rows.len()).collect();
+        let without_cells = rows.len() * ROW_BYTES + crate::knn::index_bytes(rows.len()) + output_bytes(&ds, &picked).unwrap();
+        let band_params =
+            serde_json::json!({"input": "pts", "field": "v", "neighborhood": "Distance band", "distance": 1.5, "units": "Meters"});
+        let e = run_on_with_budget(&layers(ds.clone(), Crs::Epsg(32633)), &band_params, Some(1), without_cells).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&e), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded), "{e}");
+        let with_cells = without_cells + rows.len() * 2 * std::mem::size_of::<Cell>() + CHUNK * std::mem::size_of::<Cell>();
+        run_on_with_budget(&layers(ds, Crs::Epsg(32633)), &band_params, Some(1), with_cells).unwrap();
     }
 }
