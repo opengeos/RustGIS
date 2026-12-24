@@ -536,13 +536,8 @@ fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&cra
     // The record of the files as they will be, made before any is placed: once they are, the
     // publish has happened, whatever comes after. Hashed while the rows read back are, unless
     // they are the layer's, to the bit.
-    let ((rows, native), record) = match known.and_then(|k| k.of_same(&read_back)) {
-        Some(digests) => (digests, FileSync::of_written_among(&now, &targets)?),
-        None => {
-            let (digests, record) = crate::sync::digests_beside(&read_back, || FileSync::of_written_among(&now, &targets));
-            (digests?, record?)
-        }
-    };
+    let same = known.and_then(|k| k.of_same(&read_back));
+    let ((rows, native), record) = crate::sync::digests_and_record(&read_back, same, || FileSync::of_written_among(&now, &targets))?;
 
     // Written beside the old parts, checked, and placed.
     let staged = crate::io::stage_shapefile(&targets)?;

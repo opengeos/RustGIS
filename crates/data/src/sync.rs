@@ -296,6 +296,24 @@ pub(crate) fn digests_beside<T>(ds: &crate::Dataset, beside: impl FnOnce() -> T)
     })
 }
 
+/// The digests of `back`, rows read back from files a publish is about to place, and the record
+/// `files` makes of those files: `same` when they are already known to be `back`'s
+/// ([`Known::of_same`]), else hashed while `files` runs ([`digests_beside`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn digests_and_record<T>(
+    back: &crate::Dataset,
+    same: Option<(u64, Option<u64>)>,
+    files: impl FnOnce() -> crate::Result<T>,
+) -> crate::Result<((u64, Option<u64>), T)> {
+    match same {
+        Some(digests) => Ok((digests, files()?)),
+        None => {
+            let (digests, record) = digests_beside(back, files);
+            Ok((digests?, record?))
+        }
+    }
+}
+
 /// [`rows_digest`] over the geometry as the dataset holds it, in its own system, without
 /// converting it to longitude/latitude; the same as [`rows_digest`] for a dataset held in
 /// longitude/latitude.

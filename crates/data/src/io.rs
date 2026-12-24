@@ -1049,10 +1049,12 @@ pub fn define_projection(ds: &Dataset, crs: Crs) -> Result<Dataset> {
     // As they are while held in the system it was read in, as a file read now is.
     let mut out = project(ds, from)?;
     let to = crs.to(Crs::LonLat).map_err(DataError::Format)?;
-    // Each place has one in longitude/latitude, within it: checked on threads once there are
-    // many, and the first feature in order with one that hasn't named.
-    // The box of those it has is given too: the count goes on threads from the first feature
-    // with one ([`crate::ReadPlaces::by`]).
+    // Every place must convert to longitude/latitude and land within ±180°, ±90°. Counted on
+    // threads once there are many ([`crate::ReadPlaces::by`], which goes on threads from the first
+    // feature with a converted place, so the box of those is given too); when any doesn't, the
+    // error names the first feature, in order, with a place that doesn't. Should a grid arrive
+    // between the count and that lookup, so that none fails any more, the layer is taken as it now
+    // converts.
     let fits = |g: &Geometry| {
         let (mut valid, mut e) = (true, rustgis_geom::Extent::EMPTY);
         g.for_each_coord(|c| match to.point(c).filter(|l| l.is_finite() && l.x.abs() <= 180.0 && l.y.abs() <= 90.0) {
