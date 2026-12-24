@@ -58,6 +58,25 @@ pub struct Zm {
     /// A value per vertex, or with both the heights then the measures.
     values: Values,
     has: Has,
+    /// The [`layout`] of the geometry they were given with, by [`Shape::with_zm`]; 0 before.
+    /// Not part of what they are: two with the same values are equal.
+    of: u64,
+}
+
+/// A number for a geometry's kind and how many vertices each of its parts and rings has, which a
+/// geometry keeps while its vertices only move: what tells a row's heights and measures that a
+/// geometry is still theirs. Geometries laid out differently could share one, though hardly.
+fn layout(geometry: &Geometry) -> u64 {
+    let mix = |seen: u64, n: usize| (seen ^ n as u64).wrapping_mul(0x0000_0100_0000_01b3).rotate_left(23);
+    let ring = |seen: u64, r: &Vec<crate::Coord>| mix(seen, r.len());
+    let parts = |seen: u64, p: &Vec<Vec<crate::Coord>>| p.iter().fold(mix(seen, p.len()), ring);
+    let seen = 0xcbf2_9ce4_8422_2325;
+    match geometry {
+        Geometry::Point(_) => mix(seen, 1),
+        Geometry::MultiPoint(p) => ring(mix(seen, 2), p),
+        Geometry::Line(p) => parts(mix(seen, 3), p),
+        Geometry::Polygon(p) => p.iter().fold(mix(mix(seen, 4), p.len()), parts),
+    }
 }
 
 /// A [`Zm`]'s values: one allocation, or none for the one or two a point has, so a point with a
@@ -104,7 +123,7 @@ impl Zm {
             }
         };
         match values.iter().filter(|v| v.is_infinite()).count() {
-            0 => Ok(Zm { values: Values::of(values), has }),
+            0 => Ok(Zm { values: Values::of(values), has, of: 0 }),
             n => Err(ZmError::Infinite(n)),
         }
     }
@@ -194,11 +213,12 @@ impl Shape {
 
     /// `geometry` with the heights and measures `zm` of its vertices, which must hold a value
     /// for each of them.
-    pub fn with_zm(geometry: Geometry, zm: Zm) -> Result<Shape, ZmError> {
+    pub fn with_zm(geometry: Geometry, mut zm: Zm) -> Result<Shape, ZmError> {
         let (vertices, values) = (geometry.coord_count(), zm.vertices());
         if vertices != values {
             return Err(ZmError::Vertices { vertices, values });
         }
+        zm.of = layout(&geometry);
         Ok(Shape(Entry::Tall(Box::new(Tall { geometry, zm }))))
     }
 
@@ -232,11 +252,12 @@ impl Shape {
     }
 
     /// The heights and measures a [`crate::Feature`] carries that are its geometry's: none
-    /// without a geometry or with one of another number of vertices. The count is a last check
-    /// and can't tell vertices put in another order: code that gives a feature another geometry
-    /// gives it the values with it ([`crate::Feature::set_shape`]).
+    /// without a geometry, or with one of another kind or with other numbers of vertices in its
+    /// parts and rings than the one they were given with. That is a last check, and can't tell
+    /// vertices put in another order: code that gives a feature another geometry gives it the
+    /// values with it (`Feature::set_shape`).
     pub(crate) fn kept<'a>(geometry: Option<&Geometry>, zm: Option<&'a Zm>) -> Option<&'a Zm> {
-        zm.filter(|zm| geometry.is_some_and(|g| g.coord_count() == zm.vertices()))
+        zm.filter(|zm| geometry.is_some_and(|g| g.coord_count() == zm.vertices() && layout(g) == zm.of))
     }
 
     /// A row's entry from a [`crate::Feature`]'s geometry and the heights and measures it
@@ -521,7 +542,7 @@ mod tests {
     #[test]
     fn geometry_rewritten_in_place_keeps_the_heights_of_its_vertices() {
         let (a, b) = (tall(1, true), tall(1, false));
-        let mut features = layer([a, b, a, b]);
+        let mut features = layer([a, b, a, b, a, b]);
         let before = features.clone();
         features.with_geometry_rows(|rows| {
             // A change of coordinate system moves each place where it lies.
@@ -531,7 +552,9 @@ mod tests {
             // Another geometry altogether isn't these heights' geometry.
             rows[2].geometry = Some(Geometry::Point(Coord::new(0.0, 0.0)));
             // Another geometry given with its own heights has those.
-            rows[3].set_shape(shape_of(a));
+            rows[3].set_shape(shape_of(a)); // As many vertices of another kind, or in other parts, aren't these heights' either.
+            rows[4].geometry = Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 3]));
+            rows[5].geometry = Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0); 2], vec![Coord::new(1.0, 1.0)]]));
         });
         let moved = shape_of(a).unwrap().geometry().map_coords(&|c| Coord::new(c.x + 1000.0, c.y));
         let rows: Vec<Option<Shape>> = features.rows().map(RowRef::shape).collect();
@@ -539,7 +562,9 @@ mod tests {
         assert_eq!(rows[1], None);
         assert_eq!(rows[2], Some(Shape::flat(Geometry::Point(Coord::new(0.0, 0.0)))));
         assert_eq!(rows[3], shape_of(a));
-        assert_own(&before, [a, b, a, b]);
+        assert_eq!(rows[4], Some(Shape::flat(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 3]))));
+        assert_eq!(rows[5], Some(Shape::flat(Geometry::Line(vec![vec![Coord::new(0.0, 0.0); 2], vec![Coord::new(1.0, 1.0)]]))));
+        assert_own(&before, [a, b, a, b, a, b]);
     }
 
     #[test]
@@ -594,6 +619,6 @@ mod tests {
         };
         assert_eq!(point(Some(vec![7.0]), None).held_bytes(), size_of::<Tall>());
         assert_eq!(point(Some(vec![7.0]), Some(vec![8.0])).held_bytes(), size_of::<Tall>());
-        assert_eq!(size_of::<Tall>(), 64);
+        assert_eq!(size_of::<Tall>(), 72);
     }
 }

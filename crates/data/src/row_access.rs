@@ -31,8 +31,8 @@ impl Feature {
     }
 
     /// [`Feature::new`] of a geometry with the heights and measures of its vertices, when
-    /// `shape` has them.
-    pub fn with_shape(id: u64, shape: Option<Shape>, attrs: Vec<Value>) -> Feature {
+    /// `shape` has them. This crate's alone for now, as [`Features::set_shape`] is.
+    pub(crate) fn with_shape(id: u64, shape: Option<Shape>, attrs: Vec<Value>) -> Feature {
         let (geometry, zm) = Shape::into_feature(shape);
         Feature { id, geometry, attrs, zm }
     }
@@ -102,7 +102,7 @@ impl<'a> RowRef<'a> {
     }
 
     /// A copy of the row's geometry with the heights and measures of its vertices when it has
-    /// them: what [`Features::set_shape`] takes to give another row the same.
+    /// them.
     pub fn shape(self) -> Option<Shape> {
         match self.at {
             At::Row(f) => Shape::of_feature(f.geometry.clone(), f.zm.clone()),
@@ -375,8 +375,9 @@ impl Features {
 
     /// Sets row `row`'s geometry in x and y, returning the one it replaced; `None`, and nothing
     /// changes, when there is no row `row`. The row is left without heights or measures, as
-    /// [`Shape::flat`] leaves it: no layer holds any yet, and before one does, a change to a row
-    /// that has them goes through [`Features::set_shape`] or says that it drops them (#726).
+    /// [`Shape::flat`] leaves it. No row has any yet, and no other crate can give a row some
+    /// (`Features::set_shape` is this crate's): before one can, this refuses a row that has them
+    /// or says that it drops them (#726).
     pub fn set_geometry(&mut self, row: usize, geometry: Option<Geometry>) -> Option<Option<Geometry>> {
         let old = self.set_shape(row, geometry.map(Shape::flat))?;
         Some(old.map(|shape| shape.into_parts().0))
@@ -384,8 +385,9 @@ impl Features {
 
     /// Sets row `row`'s geometry to `shape`, with the heights and measures of its vertices when
     /// it has them, returning the one it replaced; `None`, and nothing changes, when there is no
-    /// row `row`.
-    pub fn set_shape(&mut self, row: usize, shape: Option<Shape>) -> Option<Option<Shape>> {
+    /// row `row`. This crate's alone until a write in x and y to a row that has them is refused
+    /// or said (#726).
+    pub(crate) fn set_shape(&mut self, row: usize, shape: Option<Shape>) -> Option<Option<Shape>> {
         if row >= self.len() {
             return None;
         }
@@ -813,7 +815,7 @@ impl Features {
     /// geometry in place (a change of coordinate system); the geometry and ids are put back by
     /// position afterwards, the values untouched. A row's heights and measures go out and back
     /// with its feature: `f` moves a geometry's vertices where they are, keeping their number and
-    /// order, takes a row's geometry away, or gives it another with [`Feature::set_shape`]. A
+    /// order, takes a row's geometry away, or gives it another with `Feature::set_shape`. A
     /// geometry put back with another number of vertices is left without heights or measures,
     /// which is a last check and not a way to replace one. Geometry is moved, not
     /// copied, except out of parts a copy of the layer (an Undo snapshot) holds. The slice keeps
