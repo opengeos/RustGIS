@@ -244,12 +244,18 @@ impl Original {
 /// serializing one geometry runs to its end. It holds the file's parts, the file as read and one
 /// of its two writes at a time; each is let go once its check passes.
 pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
-    shapefile_known(ds, path, synced, None)
+    shapefile_with(ds, path, synced, None)
 }
 
-/// [`shapefile`], given the digests of `ds` made before ([`crate::sync::Known`]): when the file
-/// reads back as `ds` is, to the bit, they are the rows read back's too, which aren't hashed again.
-pub fn shapefile_known(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known>) -> Result<Published> {
+/// [`shapefile`], of the layer `known` holds, given its digests made before
+/// ([`crate::sync::Known`]): when the file reads back as the layer is, to the bit, they are the
+/// rows read back's too, which aren't hashed again.
+pub fn shapefile_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synced) -> Result<Published> {
+    shapefile_with(known.layer(), path, synced, Some(known))
+}
+
+/// [`shapefile`], with any digests of `ds` made before: `known`, of `ds` itself.
+fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     let _lock = source_lock(path)?;
     // Its parts, found once: each is read from and written back to the name it has.
     let files = Sidecars::shapefile(path);
@@ -530,7 +536,7 @@ pub fn shapefile_known(ds: &Dataset, path: &Path, synced: &Synced, known: Option
     // The record of the files as they will be, made before any is placed: once they are, the
     // publish has happened, whatever comes after. Hashed while the rows read back are, unless
     // they are the layer's, to the bit.
-    let ((rows, native), record) = match known.and_then(|k| k.of_same(ds, &read_back)) {
+    let ((rows, native), record) = match known.and_then(|k| k.of_same(&read_back)) {
         Some(digests) => (digests, FileSync::of_written_among(&now, &targets)?),
         None => {
             let (digests, record) = crate::sync::digests_beside(&read_back, || FileSync::of_written_among(&now, &targets));
@@ -1592,7 +1598,7 @@ mod tests {
             let (mut ds, sync) = written(&parcels(), &path);
             ds.features.set_value(0, 0, value);
             let known = crate::sync::Known::of(&ds).unwrap();
-            let published = shapefile_known(&ds, &path, &sync, Some(&known)).unwrap();
+            let published = shapefile_known(&known, &path, &sync).unwrap();
             let (again, _) = crate::io::read_path(&path).unwrap();
             assert_eq!((published.rows, published.native), crate::sync::digests(&again).unwrap());
             assert_eq!(published.rows == known.rows(), same);

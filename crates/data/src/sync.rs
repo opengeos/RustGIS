@@ -145,23 +145,33 @@ fn digests_on(ds: &crate::Dataset, threads: usize) -> crate::Result<(u64, Option
     Ok((rows.unwrap_or_default(), native))
 }
 
-/// The [`digests`] of a layer, and the grid generation they were made in: a publish that reads
-/// the layer back exactly as it is ([`Known::of_same`]) takes them for the rows read back rather
-/// than hashing those again.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Known {
+/// The [`digests`] of a layer, the layer they were made of, and the grid generation they were
+/// made in: a publish that reads the layer back exactly as it is ([`Known::of_same`]) takes them
+/// for the rows read back rather than hashing those again. It borrows the layer, so the layer
+/// can't change while they are kept, and the publish writes the layer it holds, so they can't be
+/// given to the publish of another. Desktop only: the browser doesn't publish.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+pub struct Known<'a> {
+    layer: &'a crate::Dataset,
     rows: u64,
     native: Option<u64>,
     generation: u64,
 }
 
-impl Known {
+#[cfg(not(target_arch = "wasm32"))]
+impl<'a> Known<'a> {
     /// The [`digests`] of `ds`, as made now.
-    pub fn of(ds: &crate::Dataset) -> crate::Result<Self> {
+    pub fn of(ds: &'a crate::Dataset) -> crate::Result<Self> {
         // Taken before: a grid that comes while they are made counts as come after.
         let generation = crate::raster::crs::grid_generation();
         let (rows, native) = digests(ds)?;
-        Ok(Known { rows, native, generation })
+        Ok(Known { layer: ds, rows, native, generation })
+    }
+
+    /// The layer they were made of.
+    pub fn layer(&self) -> &'a crate::Dataset {
+        self.layer
     }
 
     /// Its [`rows_digest`].
@@ -174,14 +184,13 @@ impl Known {
         self.native
     }
 
-    /// Its digests, for `back`, when they are `back`'s: when `back` holds what `ds`, the layer
-    /// they were made of, holds, to the bit ([`same_to_the_bit`]), and no grid came or went since
-    /// they were made, which could convert the same places otherwise. `None` otherwise, and once
-    /// the run is cancelled. Desktop only: the browser doesn't publish.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn of_same(&self, ds: &crate::Dataset, back: &crate::Dataset) -> Option<(u64, Option<u64>)> {
+    /// Its digests, for `back`, when they are `back`'s: when `back` holds what the layer they
+    /// were made of holds, to the bit ([`same_to_the_bit`]), and no grid came or went since they
+    /// were made, which could convert the same places otherwise. `None` otherwise, and once the
+    /// run is cancelled.
+    pub(crate) fn of_same(&self, back: &crate::Dataset) -> Option<(u64, Option<u64>)> {
         let now = crate::raster::crs::grid_generation();
-        (now == self.generation && same_to_the_bit(ds, back).unwrap_or(false) && now == crate::raster::crs::grid_generation())
+        (now == self.generation && same_to_the_bit(self.layer, back).unwrap_or(false) && now == crate::raster::crs::grid_generation())
             .then_some((self.rows, self.native))
     }
 }
@@ -220,10 +229,9 @@ pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::
         (ValueRef::Float(x), ValueRef::Float(y)) => x.to_bits() == y.to_bits(),
         (v, w) => v == w,
     };
-    for (i, (f, g)) in a.features.rows().zip(b.features.rows()).enumerate() {
-        if i % 1024 == 0 {
-            crate::progress::check()?;
-        }
+    let mut pace = Pace::default();
+    for (f, g) in a.features.rows().zip(b.features.rows()) {
+        pace.row(f)?;
         if !geometry(f.geometry(), g.geometry())
             || f.values().len() != g.values().len()
             || !f.values().zip(g.values()).all(|(v, w)| value(v, w))
@@ -232,6 +240,31 @@ pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::
         }
     }
     Ok(true)
+}
+
+/// Looks at Cancel once rows of about [`Pace::WORK`] places and values have gone by, so a step
+/// between looks takes about as long whatever the rows hold.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+pub(crate) struct Pace(usize);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Pace {
+    /// The places and values between looks at Cancel: some milliseconds of comparing.
+    const WORK: usize = 1 << 16;
+
+    /// Counts row `f`, looking at Cancel first when it is time.
+    pub(crate) fn row(&mut self, f: crate::RowRef<'_>) -> crate::Result<()> {
+        if self.0 == 0 {
+            crate::progress::check()?;
+        }
+        let work = f.geometry().map_or(0, crate::Geometry::coord_count).saturating_add(f.values().len()).saturating_add(1);
+        self.0 = self.0.saturating_add(work);
+        if self.0 >= Self::WORK {
+            self.0 = 0;
+        }
+        Ok(())
+    }
 }
 
 /// [`digests`] of `ds`, made on a thread of its own (on this one, should the OS refuse a thread)
@@ -382,11 +415,12 @@ impl serde::Serialize for Saved<'_> {
 }
 
 /// The bytes after which a thread of [`Pass::rows`] ends a piece of rows, for both digests, and
-/// the rows it takes at most: the pieces held at once stay a few megabytes, so they add little to
-/// the publish's peak, while a thread's start costs little against its share. A row [`row_bytes`]
-/// says may write more than [`STRAIGHT_BYTES`] goes straight to the digests, so a piece holds at
-/// most both.
-const PIECE_BYTES: usize = 1 << 19;
+/// the rows it takes at most: the pieces held at once stay a megabyte or two, so they add little
+/// to the publish's peak (each thread's allocator keeps what its pieces held: four times this
+/// added 10 MiB to a small publish's peak on four threads), while a piece is still many rows
+/// against the lock it is taken under. A row [`row_bytes`] says may write more than
+/// [`STRAIGHT_BYTES`] goes straight to the digests, so a piece holds at most both.
+const PIECE_BYTES: usize = 1 << 17;
 const PIECE_ROWS: usize = 4096;
 const STRAIGHT_BYTES: usize = 2 * PIECE_BYTES;
 
@@ -513,10 +547,15 @@ impl Pass<'_> {
     /// among them, and the pieces' bytes go to the digests in their order, by this thread: the
     /// same bytes as one thread's. A thread takes rows planned by their shapes alone
     /// ([`Pass::shape_bytes`]), writes them out until it has written [`PIECE_BYTES`], and gives
-    /// back the rest, which is taken first; so no value is read while the threads wait. This thread writes out a piece itself only while the
-    /// next one in order isn't ready, and no other takes a piece more than [`PIECES_AHEAD`] per
-    /// thread past the last one in the digests, so the bytes held stay a few megabytes. One
-    /// thread, and the browser, write every row in order. A row that may write more than
+    /// back the rest, which is taken first; so no value is read while the threads wait.
+    ///
+    /// No thread takes a piece more than [`PIECES_AHEAD`] per thread past the last one in the
+    /// digests, so the pieces held stay within that many: a few megabytes a thread. This thread
+    /// writes out pieces itself while the next one in order isn't ready, within the same bound,
+    /// and past it only the rows given back from that next one: those it waits for. Anything
+    /// else it waits for is being written by another thread, so it never waits on itself.
+    ///
+    /// One thread, and the browser, write every row in order. A row that may write more than
     /// [`STRAIGHT_BYTES`] is written straight to the digests. A thread the OS refuses leaves its
     /// share to the others; one that panics passes its panic on.
     fn rows(&self, features: &crate::Features, threads: usize, a: &mut Fnv, b: &mut Fnv) -> crate::Result<()> {
@@ -535,13 +574,19 @@ impl Pass<'_> {
         let changed = std::sync::Condvar::new();
         let lock = || shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // Rows to write out, if any, and buffers a folded piece gave back to write them into: the
-        // first of those given back, else the next rows not yet taken. Another thread than this
-        // one takes them only within `ahead` pieces of the digests.
-        let take = |p: &mut Pieces, this: bool| {
-            if p.stop || (!this && p.out >= ahead) {
+        // first of those given back, else the next rows not yet taken, within `ahead` pieces of
+        // the digests. Past that, this thread, waiting for the piece from row `at`
+        // (`waiting`), takes only the rows given back from there.
+        let take = |p: &mut Pieces, waiting: Option<usize>| {
+            if p.stop {
                 return None;
             }
             let first = p.back.iter().enumerate().min_by_key(|(_, r)| r.start).map(|(i, _)| i);
+            if p.out >= ahead {
+                let i = first.filter(|&i| waiting.is_some() && p.back.get(i).map(|r| r.start) == waiting)?;
+                p.out += 1;
+                return Some((p.back.swap_remove(i), p.spare.pop().unwrap_or_default()));
+            }
             let rows = match first {
                 Some(i) => p.back.swap_remove(i),
                 None if p.next < n => {
@@ -604,7 +649,7 @@ impl Pass<'_> {
             let _stop = Stop(&shared, &changed);
             let mut p = lock();
             while !p.stop && (p.next < n || !p.back.is_empty()) {
-                match take(&mut p, false) {
+                match take(&mut p, None) {
                     Some((rows, spare)) => {
                         drop(p);
                         let written = write(rows, spare);
@@ -633,7 +678,7 @@ impl Pass<'_> {
                         if p.stop {
                             return Ok(());
                         }
-                        match take(&mut p, true) {
+                        match take(&mut p, Some(at)) {
                             Some((rows, spare)) => {
                                 drop(p);
                                 let written = write(rows, spare);
@@ -1321,7 +1366,7 @@ mod tests {
         aliased.fields[0].alias = Some("N".into());
         assert!(same_to_the_bit(&a, &aliased).unwrap());
         let known = Known::of(&a).unwrap();
-        assert_eq!(known.of_same(&a, &aliased), Some(digests(&aliased).unwrap()));
+        assert_eq!(known.of_same(&aliased), Some(digests(&aliased).unwrap()));
         let mut held = layer(0.0, Value::Float(1.0));
         held.held_in = crate::raster::Crs::WebMercator;
         let mut typed = layer(0.0, Value::Float(1.0));
@@ -1336,7 +1381,7 @@ mod tests {
             (multi, "a multipoint for a point"),
         ] {
             assert!(!same_to_the_bit(&a, &other).unwrap(), "{why}");
-            assert_eq!(known.of_same(&a, &other), None, "{why}");
+            assert_eq!(known.of_same(&other), None, "{why}");
         }
     }
 

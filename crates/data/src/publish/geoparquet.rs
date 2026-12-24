@@ -62,26 +62,31 @@ use std::path::Path;
 /// checked against the bytes meant, and renamed over it while the source lock is held. Looks at
 /// Cancel throughout.
 pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
-    geoparquet_known(ds, path, synced, None)
+    geoparquet_with(ds, path, synced, None)
 }
 
-/// Whether `rewind` turns none of `ds`'s rings, looking at Cancel between rows.
+/// Whether `rewind` turns none of `ds`'s rings, looking at Cancel as it goes ([`crate::sync::Pace`]).
 fn none_turned(ds: &Dataset, rewind: &dyn Fn(&crate::Geometry) -> Option<crate::Geometry>) -> Result<bool> {
-    for (i, g) in ds.features.rows().filter_map(crate::RowRef::geometry).enumerate() {
-        if i % 1024 == 0 {
-            crate::progress::check()?;
-        }
-        if rewind(g).is_some() {
+    let mut pace = crate::sync::Pace::default();
+    for f in ds.features.rows() {
+        pace.row(f)?;
+        if f.geometry().is_some_and(|g| rewind(g).is_some()) {
             return Ok(false);
         }
     }
     Ok(true)
 }
 
-/// [`geoparquet`], given the digests of `ds` made before ([`crate::sync::Known`]): when the file
-/// reads back as `ds` is, to the bit, with no ring to turn, they are the rows read back's too, and
-/// neither those nor the layer are hashed again to compare them.
-pub fn geoparquet_known(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known>) -> Result<Published> {
+/// [`geoparquet`], of the layer `known` holds, given its digests made before
+/// ([`crate::sync::Known`]): when the file reads back as the layer is, to the bit, with no ring to
+/// turn, they are the rows read back's too, and neither those nor the layer are hashed again to
+/// compare them.
+pub fn geoparquet_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synced) -> Result<Published> {
+    geoparquet_with(known.layer(), path, synced, Some(known))
+}
+
+/// [`geoparquet`], with any digests of `ds` made before: `known`, of `ds` itself.
+fn geoparquet_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -166,7 +171,7 @@ pub fn geoparquet_known(ds: &Dataset, path: &Path, synced: &Synced, known: Optio
     // the layer's digests are theirs.
     let rewind = |g: &crate::Geometry| form.rewind(g);
     let same = match known {
-        Some(known) if none_turned(ds, &rewind)? => known.of_same(ds, &read),
+        Some(known) if none_turned(ds, &rewind)? => known.of_same(&read),
         _ => None,
     };
     if same.is_none() && synced.digest_of(&read)? != synced.digest_of_rewritten(ds, &rewind)? {

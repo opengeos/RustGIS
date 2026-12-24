@@ -1051,13 +1051,18 @@ pub fn define_projection(ds: &Dataset, crs: Crs) -> Result<Dataset> {
     let to = crs.to(Crs::LonLat).map_err(DataError::Format)?;
     // Each place has one in longitude/latitude, within it: checked on threads once there are
     // many, and the first feature in order with one that hasn't named.
+    // The box of those it has is given too: the count goes on threads from the first feature
+    // with one ([`crate::ReadPlaces::by`]).
     let fits = |g: &Geometry| {
-        let mut valid = true;
-        g.for_each_coord(|c| valid &= to.point(c).is_some_and(|l| l.is_finite() && l.x.abs() <= 180.0 && l.y.abs() <= 90.0));
-        valid
+        let (mut valid, mut e) = (true, rustgis_geom::Extent::EMPTY);
+        g.for_each_coord(|c| match to.point(c).filter(|l| l.is_finite() && l.x.abs() <= 180.0 && l.y.abs() <= 90.0) {
+            Some(l) => e.expand(l),
+            None => valid = false,
+        });
+        (e, valid)
     };
-    if crate::ReadPlaces::by(&out.features, |g| (rustgis_geom::Extent::EMPTY, fits(g)))?.unplaced > 0
-        && let Some(f) = out.features.rows().find(|f| f.geometry().is_some_and(|g| !fits(g)))
+    if crate::ReadPlaces::by(&out.features, fits)?.unplaced > 0
+        && let Some(f) = out.features.rows().find(|f| f.geometry().is_some_and(|g| !fits(g).1))
     {
         return Err(DataError::Format(format!(
             "feature {} can't be interpreted in {}; import the original file with a crs override",

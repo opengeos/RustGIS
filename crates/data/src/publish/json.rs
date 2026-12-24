@@ -16,12 +16,18 @@ use std::path::Path;
 /// seen; rendering, source hashing and number-text validation check Cancel between features or
 /// blocks. The source lock covers every check through the final atomic rename.
 pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
-    geojson_known(ds, path, synced, None)
+    geojson_with(ds, path, synced, None)
 }
 
-/// [`geojson`], given the digests of `ds` made before ([`crate::sync::Known`]): when the file reads
-/// back as `ds` is, to the bit, they are the rows read back's too, which aren't hashed again.
-pub fn geojson_known(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known>) -> Result<Published> {
+/// [`geojson`], of the layer `known` holds, given its digests made before ([`crate::sync::Known`]):
+/// when the file reads back as the layer is, to the bit, they are the rows read back's too, which
+/// aren't hashed again.
+pub fn geojson_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synced) -> Result<Published> {
+    geojson_with(known.layer(), path, synced, Some(known))
+}
+
+/// [`geojson`], with any digests of `ds` made before: `known`, of `ds` itself.
+fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -139,7 +145,7 @@ pub fn geojson_known(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&
     };
     let targets = vec![(path.to_path_buf(), written)];
     // The file as it will be, hashed while the rows read back are, unless they are the layer's.
-    let ((rows, native), files) = match known.and_then(|k| k.of_same(ds, &read)) {
+    let ((rows, native), files) = match known.and_then(|k| k.of_same(&read)) {
         Some(digests) => (digests, FileSync::of_written(path, &targets)?),
         None => {
             let (digests, files) = crate::sync::digests_beside(&read, || FileSync::of_written(path, &targets));
