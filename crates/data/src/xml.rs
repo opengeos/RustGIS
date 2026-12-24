@@ -359,18 +359,19 @@ pub fn entity_with_markup(decl: &[u8]) -> bool {
     false
 }
 
-/// Maximum distinct `(place, element)` kinds tracked in [`LeftOut`]; additional kinds are folded
-/// into its overflow counter so crafted XML with many unique tag names stays bounded in memory.
+/// Maximum distinct `(place, element)` kinds tracked in [`LeftOut`]; once full, additional
+/// untracked kinds set an overflow flag so crafted XML with many unique tag names stays bounded in
+/// memory without miscounting repeated untracked names as distinct kinds.
 pub(crate) const MAX_LEFT_OUT_KINDS: usize = 256;
 
 /// Details of features that are kept, left out because their reader doesn't read them: how many
-/// features (by what they are) had an element of each name, bounded to [`MAX_LEFT_OUT_KINDS`]
-/// distinct kinds plus an overflow counter.
+/// features (by what they are) had an element of each name, bounded to the first
+/// [`MAX_LEFT_OUT_KINDS`] distinct kinds seen plus an overflow flag when further kinds are dropped.
 #[derive(Default)]
 pub(crate) struct LeftOut {
     counts: BTreeMap<&'static str, BTreeMap<String, usize>>,
     tracked: usize,
-    overflow: usize,
+    overflowed: bool,
 }
 
 impl LeftOut {
@@ -379,7 +380,7 @@ impl LeftOut {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.tracked == 0 && self.overflow == 0
+        self.tracked == 0 && !self.overflowed
     }
 
     pub(crate) fn add(&mut self, place: &'static str, name: &str, count: usize) {
@@ -394,7 +395,7 @@ impl LeftOut {
             self.counts.entry(place).or_default().insert(name.to_string(), count);
             self.tracked += 1;
         } else {
-            self.overflow = self.overflow.saturating_add(1);
+            self.overflowed = true;
         }
     }
 
@@ -404,7 +405,7 @@ impl LeftOut {
                 self.add(place, &name, count);
             }
         }
-        self.overflow = self.overflow.saturating_add(other.overflow);
+        self.overflowed |= other.overflowed;
     }
 
     #[cfg(test)]
@@ -413,8 +414,8 @@ impl LeftOut {
     }
 
     #[cfg(test)]
-    pub(crate) fn overflow(&self) -> usize {
-        self.overflow
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflowed
     }
 }
 
@@ -449,9 +450,14 @@ pub(crate) fn left_out_list(left_out: &LeftOut) -> String {
             format!("{element} on {n} {place}")
         })
         .collect();
-    let more = by_count.len().saturating_sub(6).saturating_add(left_out.overflow);
-    if more > 0 {
-        parts.push(format!("{more} more kinds"));
+    if left_out.overflowed {
+        let at_least = by_count.len().saturating_sub(6).saturating_add(1);
+        parts.push(format!("at least {at_least} more kinds (from first {MAX_LEFT_OUT_KINDS} tracked)"));
+    } else {
+        let more = by_count.len().saturating_sub(6);
+        if more > 0 {
+            parts.push(format!("{more} more kinds"));
+        }
     }
     parts.join(", ")
 }
@@ -673,25 +679,36 @@ mod tests {
         count_elements(&doc.root_element(), "waypoint", |_| true, &mut left_out);
 
         assert_eq!(left_out.tracked_kinds(), MAX_LEFT_OUT_KINDS);
-        assert_eq!(left_out.overflow(), 44);
+        assert!(left_out.overflowed());
         assert!(!left_out.is_empty());
 
-        // Existing tracked keys still increment without growing tracked_kinds or overflow.
+        // Existing tracked keys still increment without growing tracked_kinds.
         left_out.add("waypoint", "t0000", 5);
         assert_eq!(left_out.tracked_kinds(), MAX_LEFT_OUT_KINDS);
-        assert_eq!(left_out.overflow(), 44);
+        assert!(left_out.overflowed());
 
+        let expected_tail = format!("at least {} more kinds (from first {MAX_LEFT_OUT_KINDS} tracked)", MAX_LEFT_OUT_KINDS - 6 + 1);
         let list = left_out_list(&left_out);
         assert!(list.starts_with("t0000 on 6 waypoints, "), "{list}");
-        assert!(list.ends_with(&format!("{} more kinds", total - 6)), "{list}");
+        assert!(list.ends_with(&expected_tail), "{list}");
 
-        // Merging another LeftOut respects the cap and preserves overflow counts.
+        // Repeating the same untracked kind across multiple features does not inflate the
+        // reported kind count.
+        let repeat_xml = "<r><untracked_repeat/></r>";
+        let repeat_doc = parse(repeat_xml, ParsingOptions::default()).unwrap();
+        for _ in 0..5 {
+            count_elements(&repeat_doc.root_element(), "waypoint", |_| true, &mut left_out);
+        }
+        assert_eq!(left_out.tracked_kinds(), MAX_LEFT_OUT_KINDS);
+        assert!(left_out_list(&left_out).ends_with(&expected_tail));
+
+        // Merging another LeftOut respects the cap and propagates overflow.
         let mut other = LeftOut::new();
         other.add("route", "brand_new_a", 2);
         other.add("route", "brand_new_b", 1);
         left_out.merge(other);
         assert_eq!(left_out.tracked_kinds(), MAX_LEFT_OUT_KINDS);
-        assert_eq!(left_out.overflow(), 46);
-        assert!(left_out_list(&left_out).ends_with(&format!("{} more kinds", total - 6 + 2)));
+        assert!(left_out.overflowed());
+        assert!(left_out_list(&left_out).ends_with(&expected_tail));
     }
 }
