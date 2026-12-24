@@ -31,7 +31,8 @@ impl Feature {
     }
 
     /// [`Feature::new`] of a geometry with the heights and measures of its vertices, when
-    /// `shape` has them. This crate's alone for now, as [`Features::set_shape`] is.
+    /// `shape` has them: how this crate's tests build a row that has some, until a reader does.
+    #[cfg(test)]
     pub(crate) fn with_shape(id: u64, shape: Option<Shape>, attrs: Vec<Value>) -> Feature {
         let (geometry, zm) = Shape::into_feature(shape);
         Feature { id, geometry, attrs, zm }
@@ -115,8 +116,8 @@ impl<'a> RowRef<'a> {
     pub(crate) fn try_shape(self) -> Result<Option<Shape>, std::collections::TryReserveError> {
         match self.at {
             At::Row(f) => {
-                let geometry = f.geometry.as_ref().map(Geometry::try_clone).transpose()?;
-                Ok(Shape::of_feature(geometry, f.zm().map(Zm::try_clone).transpose()?.map(Box::new)))
+                let Some(geometry) = &f.geometry else { return Ok(None) };
+                Shape::try_of(geometry.try_clone()?, f.zm().map(Zm::try_clone).transpose()?).map(Some)
             }
             At::Part(p, i) => p.geoms.get(i).and_then(Option::as_ref).map(Shape::try_clone).transpose(),
         }
@@ -601,7 +602,7 @@ impl Features {
                 for v in row.values() {
                     values.push(v.try_to_value()?);
                 }
-                out.try_push_row(Feature::with_shape(if keep_ids { row.id() } else { id }, row.try_shape()?, values))?;
+                out.try_push_shape(if keep_ids { row.id() } else { id }, row.try_shape()?, values)?;
             }
         }
         out.max_id = (!keep_ids).then_some(id);
@@ -724,6 +725,20 @@ impl Features {
         let id = feature.id;
         let mut copy = crate::rows_copy::fire;
         Table::try_push_row(&mut self.table, feature, &mut copy)?;
+        self.appended(id);
+        Ok(())
+    }
+
+    /// [`Features::try_push_row`] of a row given as its id, its geometry as stored and its values:
+    /// no allocation is made for the row but those it reserves.
+    pub(crate) fn try_push_shape(
+        &mut self,
+        id: u64,
+        shape: Option<Shape>,
+        attrs: Vec<Value>,
+    ) -> Result<(), std::collections::TryReserveError> {
+        let mut copy = crate::rows_copy::fire;
+        Table::try_push_entry(&mut self.table, id, shape, attrs, &mut copy)?;
         self.appended(id);
         Ok(())
     }

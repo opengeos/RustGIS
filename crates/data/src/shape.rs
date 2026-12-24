@@ -7,6 +7,7 @@
 
 use crate::Geometry;
 use crate::columns::CellBytes;
+use std::collections::TryReserveError;
 
 /// Why heights and measures can't be kept ([`Zm::new`], [`Shape::with_zm`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -157,7 +158,7 @@ impl Zm {
 
     /// A copy, its values reserved fallibly, so a large copy can give an allocation error where
     /// `clone` would end the program.
-    pub(crate) fn try_clone(&self) -> Result<Zm, std::collections::TryReserveError> {
+    pub(crate) fn try_clone(&self) -> Result<Zm, TryReserveError> {
         let values = match &self.values {
             Values::One(one) => Values::One(*one),
             Values::Two(two) => Values::Two(*two),
@@ -211,13 +212,57 @@ pub struct Shape(Entry);
 #[derive(Clone, Debug, PartialEq)]
 enum Entry {
     Flat(Geometry),
-    Tall(Box<Tall>),
+    Tall(Held),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Tall {
     geometry: Geometry,
     zm: Zm,
+}
+
+/// A [`Tall`] in an allocation of its own: an array of one, which a vector can reserve and hand
+/// over where a `Box` of one could only be allocated outright, so a copy of many rows can give
+/// an allocation error where that would end the program.
+#[derive(Clone, Debug, PartialEq)]
+struct Held(Box<[Tall; 1]>);
+
+impl Held {
+    fn new(tall: Tall) -> Held {
+        Held(Box::new([tall]))
+    }
+
+    fn try_new(tall: Tall) -> Result<Held, TryReserveError> {
+        let mut one = Vec::new();
+        one.try_reserve_exact(1)?;
+        one.push(tall);
+        Held::of_one(one)
+    }
+
+    fn of_one(one: Vec<Tall>) -> Result<Held, TryReserveError> {
+        match <Box<[Tall; 1]>>::try_from(one) {
+            Ok(held) => Ok(Held(held)),
+            // Not reached, as it holds one: an allocation error, as no reservation is this large.
+            Err(other) => {
+                Vec::<u8>::new().try_reserve_exact(usize::MAX)?;
+                Held::of_one(other)
+            }
+        }
+    }
+
+    fn into_inner(self) -> Tall {
+        let [tall] = *self.0;
+        tall
+    }
+}
+
+impl std::ops::Deref for Held {
+    type Target = Tall;
+
+    fn deref(&self) -> &Tall {
+        let [tall] = &*self.0;
+        tall
+    }
 }
 
 impl Shape {
@@ -235,17 +280,29 @@ impl Shape {
             return Err(ZmError::Vertices { vertices, values });
         }
         zm.of = layout(&geometry);
-        Ok(Shape(Entry::Tall(Box::new(Tall { geometry, zm }))))
+        Ok(Shape(Entry::Tall(Held::new(Tall { geometry, zm }))))
     }
 
-    /// A copy of the entry, its geometry's and its values' buffers reserved fallibly
-    /// ([`Geometry::try_clone`]); the fixed few bytes an entry with heights or measures keeps
-    /// them in are allocated as `Box` allocates.
-    pub(crate) fn try_clone(&self) -> Result<Shape, std::collections::TryReserveError> {
+    /// A copy of the entry, every allocation of it reserved fallibly ([`Geometry::try_clone`]).
+    pub(crate) fn try_clone(&self) -> Result<Shape, TryReserveError> {
         Ok(Shape(match &self.0 {
             Entry::Flat(geometry) => Entry::Flat(geometry.try_clone()?),
-            Entry::Tall(tall) => Entry::Tall(Box::new(Tall { geometry: tall.geometry.try_clone()?, zm: tall.zm.try_clone()? })),
+            Entry::Tall(tall) => Entry::Tall(Held::try_new(Tall { geometry: tall.geometry.try_clone()?, zm: tall.zm.try_clone()? })?),
         }))
+    }
+
+    /// `geometry` with `zm` where they are its own ([`Shape::kept`]), the entry's allocation
+    /// reserved fallibly.
+    pub(crate) fn try_of(geometry: Geometry, zm: Option<Zm>) -> Result<Shape, TryReserveError> {
+        match zm {
+            Some(zm) if Shape::kept(Some(&geometry), Some(&zm)).is_some() => Ok(Shape(Entry::Tall(Held::try_new(Tall { geometry, zm })?))),
+            _ => Ok(Shape::flat(geometry)),
+        }
+    }
+
+    /// [`Shape::of_feature`], the entry's allocation reserved fallibly.
+    pub(crate) fn try_of_feature(geometry: Option<Geometry>, zm: Option<Box<Zm>>) -> Result<Option<Shape>, TryReserveError> {
+        geometry.map(|geometry| Shape::try_of(geometry, zm.map(|zm| *zm))).transpose()
     }
 
     /// Its places in x and y.
@@ -271,7 +328,7 @@ impl Shape {
         match self.0 {
             Entry::Flat(geometry) => (geometry, None),
             Entry::Tall(tall) => {
-                let Tall { geometry, zm } = *tall;
+                let Tall { geometry, zm } = tall.into_inner();
                 (geometry, Some(zm))
             }
         }
@@ -291,7 +348,9 @@ impl Shape {
     pub(crate) fn of_feature(geometry: Option<Geometry>, zm: Option<Box<Zm>>) -> Option<Shape> {
         let geometry = geometry?;
         match zm {
-            Some(zm) if Shape::kept(Some(&geometry), Some(&zm)).is_some() => Some(Shape(Entry::Tall(Box::new(Tall { geometry, zm: *zm })))),
+            Some(zm) if Shape::kept(Some(&geometry), Some(&zm)).is_some() => {
+                Some(Shape(Entry::Tall(Held::new(Tall { geometry, zm: *zm }))))
+            }
             _ => Some(Shape::flat(geometry)),
         }
     }
@@ -394,6 +453,10 @@ mod tests {
         let tall = Shape::with_zm(line(3), zm.clone()).unwrap();
         assert_eq!((tall.geometry(), tall.zm()), (&line(3), Some(&zm)));
         assert_ne!(tall, Shape::flat(line(3)));
+        // A copy that reserves its memory is the same entry.
+        assert_eq!(tall.try_clone().ok().as_ref(), Some(&tall));
+        let (xy, values) = tall.clone().into_parts();
+        assert_eq!(Shape::try_of(xy, values).ok().as_ref(), Some(&tall));
         assert_eq!(tall.into_parts(), (line(3), Some(zm)));
     }
 

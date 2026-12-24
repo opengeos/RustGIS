@@ -1199,14 +1199,19 @@ impl Part {
 
     /// Builds a part from rows, every one given `ncols` values (Null where a row has fewer).
     fn of_rows(rows: impl ExactSizeIterator<Item = Feature>, ncols: usize) -> Part {
+        Part::of_entries(rows.map(Feature::into_shape_parts), ncols)
+    }
+
+    /// [`Part::of_rows`] of rows given as their id, stored geometry and values.
+    fn of_entries(rows: impl ExactSizeIterator<Item = (u64, Option<Shape>, Vec<Value>)>, ncols: usize) -> Part {
         let n = rows.len();
         let mut ids = Vec::with_capacity(n);
         let mut geoms = Vec::with_capacity(n);
         let mut cols: Vec<Vec<Value>> = (0..ncols).map(|_| Vec::with_capacity(n)).collect();
-        for f in rows {
-            ids.push(f.id);
-            geoms.push(Shape::of_feature(f.geometry, f.zm));
-            let mut values = f.attrs.into_iter();
+        for (id, shape, attrs) in rows {
+            ids.push(id);
+            geoms.push(shape);
+            let mut values = attrs.into_iter();
             for col in &mut cols {
                 col.push(values.next().unwrap_or(Value::Null));
             }
@@ -2146,12 +2151,25 @@ impl Table {
     /// Appends `f`, propagating allocation failures when growing the table's part or column
     /// buffers. On error the table is left unchanged.
     pub(crate) fn try_push_row(table: &mut Arc<Self>, f: Feature, copy: &mut dyn FnMut(usize)) -> Result<(), TryReserveError> {
-        let extra = f.attrs.len().saturating_sub(table.ncols);
+        let Feature { id, geometry, attrs, zm } = f;
+        let shape = Shape::try_of_feature(geometry, zm)?;
+        Self::try_push_entry(table, id, shape, attrs, copy)
+    }
+
+    /// [`Table::try_push_row`] of a row given as its id, stored geometry and values.
+    pub(crate) fn try_push_entry(
+        table: &mut Arc<Self>,
+        id: u64,
+        shape: Option<Shape>,
+        attrs: Vec<Value>,
+        copy: &mut dyn FnMut(usize),
+    ) -> Result<(), TryReserveError> {
+        let extra = attrs.len().saturating_sub(table.ncols);
         if extra == 0 {
             Self::try_reserve_rows(table, 1)?;
             let t = Arc::make_mut(table);
             t.changing();
-            t.push(f, copy);
+            t.push_entry(id, shape, attrs, copy);
             return Ok(());
         }
         // Empty table with no spare reservation: widen `ncols` transiently so `reserve_rows`
@@ -2159,13 +2177,13 @@ impl Table {
         if table.parts.is_empty() && table.spare.is_empty() && Arc::strong_count(table) == 1 {
             let t = Arc::make_mut(table);
             let old_ncols = t.ncols;
-            t.ncols = f.attrs.len();
+            t.ncols = attrs.len();
             if let Err(e) = t.reserve_rows(1) {
                 t.ncols = old_ncols;
                 return Err(e);
             }
             t.changing();
-            t.push(f, copy);
+            t.push_entry(id, shape, attrs, copy);
             return Ok(());
         }
         // Build the new Null columns for every existing part before mutating the table.
@@ -2190,10 +2208,10 @@ impl Table {
                 cols.extend(extra_cols);
                 parts.push(Part { ids: p.ids.clone(), geoms: p.geoms.clone(), cols });
             }
-            let mut detached = Table { starts, parts, ncols: f.attrs.len(), uniform: table.uniform, ..Table::default() };
+            let mut detached = Table { starts, parts, ncols: attrs.len(), uniform: table.uniform, ..Table::default() };
             detached.reserve_rows(1)?;
             detached.changing();
-            detached.push(f, copy);
+            detached.push_entry(id, shape, attrs, copy);
             *table = Arc::new(detached);
             return Ok(());
         }
@@ -2205,7 +2223,7 @@ impl Table {
         let old_spare = std::mem::take(&mut t.spare);
         let old_skip = t.skip_tail;
         t.skip_tail = false;
-        t.ncols = f.attrs.len();
+        t.ncols = attrs.len();
         for (p, extra_cols) in t.parts.iter_mut().zip(added) {
             p.cols.extend(extra_cols);
         }
@@ -2219,14 +2237,20 @@ impl Table {
             return Err(e);
         }
         t.changing();
-        t.push(f, copy);
+        t.push_entry(id, shape, attrs, copy);
         Ok(())
     }
 
     /// Appends a row, giving it `ncols` values; more add columns of Null to the other rows.
     pub(crate) fn push(&mut self, f: Feature, copy: &mut dyn FnMut(usize)) {
-        if f.attrs.len() > self.ncols {
-            self.add_columns(f.attrs.len() - self.ncols, &Value::Null);
+        let (id, shape, attrs) = f.into_shape_parts();
+        self.push_entry(id, shape, attrs, copy);
+    }
+
+    /// [`Table::push`] of a row given as its id, stored geometry and values.
+    fn push_entry(&mut self, id: u64, shape: Option<Shape>, attrs: Vec<Value>, copy: &mut dyn FnMut(usize)) {
+        if attrs.len() > self.ncols {
+            self.add_columns(attrs.len() - self.ncols, &Value::Null);
         }
         if !self.appends_to_tail() {
             if let Some(part) = self.spare.pop_front() {
@@ -2236,14 +2260,13 @@ impl Table {
                     self.clear_reservation();
                 }
             } else {
-                self.start_part(Part::of_rows(std::iter::once(f), self.ncols));
+                self.start_part(Part::of_entries(std::iter::once((id, shape, attrs)), self.ncols));
                 return;
             }
         }
         if let Some(p) = self.parts.last_mut() {
-            let Feature { id, geometry, attrs, zm } = f;
             grow(make_mut(&mut p.ids, copy)).push(id);
-            grow(make_mut(&mut p.geoms, copy)).push(Shape::of_feature(geometry, zm));
+            grow(make_mut(&mut p.geoms, copy)).push(shape);
             let mut values = attrs.into_iter();
             for c in &mut p.cols {
                 grow(make_dense_mut(c, copy)).push(values.next().unwrap_or(Value::Null));
@@ -2331,8 +2354,9 @@ impl Table {
                 cols.push(col);
             }
             for f in rows.by_ref().take(tail) {
+                let shape = Shape::try_of_feature(f.geometry, f.zm)?;
                 ids.push(f.id);
-                geoms.push(Shape::of_feature(f.geometry, f.zm));
+                geoms.push(shape);
                 let mut attrs = f.attrs.into_iter();
                 for c in &mut cols {
                     c.push(attrs.next().unwrap_or(Value::Null));
@@ -2358,8 +2382,9 @@ impl Table {
                 values.push(reserved(n)?);
             }
             for f in rows.by_ref().take(n) {
+                let shape = Shape::try_of_feature(f.geometry, f.zm)?;
                 ids.push(f.id);
-                geoms.push(Shape::of_feature(f.geometry, f.zm));
+                geoms.push(shape);
                 let mut attrs = f.attrs.into_iter();
                 for c in &mut values {
                     c.push(attrs.next().unwrap_or(Value::Null));
