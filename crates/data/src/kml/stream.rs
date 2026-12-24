@@ -53,8 +53,16 @@ pub fn reads_from_file(path: &Path) -> bool {
         return false;
     }
     // A list that can't be read is the whole read's to refuse, saying why.
-    crate::zip::entries(&mut file, |n| n.to_ascii_lowercase().ends_with(".kml"))
-        .is_ok_and(|docs| docs.iter().fold(0u64, |n, e| n.saturating_add(e.size)) > above)
+    let mut total = 0u64;
+    crate::zip::visit_entries(
+        &mut file,
+        |n| n.to_ascii_lowercase().ends_with(".kml"),
+        |e, _| {
+            total = total.saturating_add(e.size);
+            Ok(())
+        },
+    )
+    .is_ok_and(|_| total > above)
 }
 
 thread_local! {
@@ -243,6 +251,7 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
         layers.push(Layer { dataset, report, styles });
     }
     let overlays = doc.pictures(scan.overlays, scan.all_overlays, &mut room)?;
+    doc.version.check(&doc.file, &file_name)?;
     Ok(FileRead { layers, overlays, room, _reserved: reserved })
 }
 
@@ -431,12 +440,26 @@ impl Doc {
         let format = |e: String| DataError::Format(format!("{file_name}: {e}"));
         // Only the documents, as the whole read takes only them: the pictures are found when
         // they are copied, and another member, damaged or encrypted, doesn't stop the layers.
-        let entries = crate::zip::entries(&mut file, |n| n.to_ascii_lowercase().ends_with(".kml")).map_err(format)?;
-        let held = entries.iter().map(|e| super::kept_bytes(&e.name).saturating_add(size_of::<crate::zip::Entry>())).sum();
-        // doc.kml by convention, else the shallowest .kml.
-        let mut docs: Vec<&crate::zip::Entry> = entries.iter().collect();
-        docs.sort_by_key(|e| (!e.name.eq_ignore_ascii_case("doc.kml"), e.name.matches('/').count(), e.name.clone()));
-        let entry = docs.first().map(|e| (*e).clone()).ok_or_else(|| format("no .kml document in the archive".into()))?;
+        // Pick the winning document on the fly so an archive with thousands of .kml entries
+        // never retains every name at once: doc.kml by convention, else the shallowest .kml.
+        fn rank(name: &str) -> (bool, usize, &str) {
+            (!name.eq_ignore_ascii_case("doc.kml"), name.matches('/').count(), name)
+        }
+        let mut best: Option<(crate::zip::Entry, u64)> = None;
+        let len = crate::zip::visit_entries(
+            &mut file,
+            |n| n.to_ascii_lowercase().ends_with(".kml"),
+            |entry, local| {
+                if best.as_ref().is_none_or(|(b, _)| rank(&entry.name) < rank(&b.name)) {
+                    best = Some((entry, local));
+                }
+                Ok(())
+            },
+        )
+        .map_err(format)?;
+        let (entry, local) = best.ok_or_else(|| format("no .kml document in the archive".into()))?;
+        let entry = crate::zip::resolve_entry(&mut file, len, entry, local).map_err(format)?;
+        let held = super::kept_bytes(&entry.name).saturating_add(size_of::<crate::zip::Entry>());
         let dir = entry.name.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
         let size = entry.size;
         // Read a window at a time, never held whole: each pass reads it again from its start.
@@ -488,10 +511,37 @@ impl Doc {
                     Vec::new()
                 } else {
                     let mut file = &self.file;
-                    match crate::zip::entries(&mut file, |n| wanted.contains(&n.to_ascii_lowercase())) {
-                        Ok(entries) => entries,
+                    // Retain at most one entry per wanted name (bounded by MAX_OVERLAYS and `left`)
+                    // while still validating every matching directory record (e.g. encryption).
+                    let mut seen: HashSet<String> = HashSet::new();
+                    let mut kept: Vec<(crate::zip::Entry, u64)> = Vec::new();
+                    let mut kept_bytes = 0usize;
+                    let len = match crate::zip::visit_entries(
+                        &mut file,
+                        |n| wanted.contains(&n.to_ascii_lowercase()),
+                        |entry, local| {
+                            let lower = entry.name.to_ascii_lowercase();
+                            if seen.insert(lower) {
+                                let cost = super::kept_bytes(&entry.name).saturating_add(size_of::<crate::zip::Entry>());
+                                if kept_bytes.saturating_add(cost) <= left {
+                                    kept_bytes = kept_bytes.saturating_add(cost);
+                                    kept.push((entry, local));
+                                }
+                            }
+                            Ok(())
+                        },
+                    ) {
+                        Ok(len) => len,
                         Err(e) => return Ok(Err(e)),
+                    };
+                    let mut resolved = Vec::with_capacity(kept.len());
+                    for (entry, local) in kept {
+                        match crate::zip::resolve_entry(&mut file, len, entry, local) {
+                            Ok(e) => resolved.push(e),
+                            Err(e) => return Ok(Err(e)),
+                        }
                     }
+                    resolved
                 }
             }
             None => Vec::new(),
@@ -710,6 +760,9 @@ fn walk(
                 _ => None,
             };
             if let Some(what) = what {
+                if namespace_bytes.saturating_add(e.len()) > room {
+                    return Err(xml.get_ref().too_large_error(file_name, room));
+                }
                 let mut head = wrapper(&namespaces);
                 head.push(b'<');
                 head.extend_from_slice(e.as_bytes());

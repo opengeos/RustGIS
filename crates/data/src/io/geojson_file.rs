@@ -63,7 +63,7 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
     let mut scan = CollectionScan { limit, summary, ..CollectionScan::default() };
     let (rest, members) = {
         let cursor = Cursor::default();
-        let input = Capped { inner: BufReader::with_capacity(BUFFER, &mut file), cursor: cursor.clone() };
+        let input = Capped { inner: BufReader::with_capacity(BUFFER, &mut file), cursor: cursor.clone(), paced: 0 };
         let mut de = serde_json::Deserializer::from_reader(input);
         let mut failure = None;
         let read = Top { scan: &mut scan, failure: &mut failure, cursor: cursor.clone() }.deserialize(&mut de);
@@ -94,6 +94,9 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
                 super::max_bytes() >> 20,
                 len.div_ceil(1 << 20)
             )));
+        }
+        None if len > super::max_bytes() => {
+            return Err(DataError::Format(super::file_too_large(&path.to_string_lossy(), len, super::max_bytes())));
         }
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     }
@@ -130,11 +133,15 @@ impl Cursor {
     }
 }
 
+/// Bytes read between looks at Cancel inside [`Capped::read`], including trailing white space.
+const CANCEL_PACE: usize = 1 << 16;
+
 /// The file as the first pass reads it. Serde takes a byte at a time and looks at most one ahead,
 /// which it doesn't after a value's last byte, so the count after a feature is where it ends.
 struct Capped<R> {
     inner: R,
     cursor: Cursor,
+    paced: usize,
 }
 
 impl<R: Read> Read for Capped<R> {
@@ -153,6 +160,13 @@ impl<R: Read> Read for Capped<R> {
         };
         let n = self.inner.read(buf)?;
         self.cursor.read.set(read.saturating_add(n as u64));
+        self.paced = self.paced.saturating_add(n);
+        if self.paced >= CANCEL_PACE {
+            self.paced = 0;
+            if crate::progress::check().is_err() {
+                return Err(std::io::Error::other("cancelled"));
+            }
+        }
         Ok(n)
     }
 }
@@ -211,17 +225,32 @@ impl<'de> Visitor<'de> for Top<'_> {
                 self.cursor.allow((room / 2).max(16));
                 let seed = Features { scan: &mut *self.scan, failure: &mut *self.failure, cursor: self.cursor.clone(), room };
                 match map.next_value_seed(seed)? {
-                    FeaturesMember::Array(count) => members.record(count),
+                    FeaturesMember::Array(count) => {
+                        members.record(count);
+                        if let Some(old) = rest.remove("features") {
+                            root_bytes = root_bytes.saturating_sub(super::geojson_decoded_bytes(&old).saturating_add(key_bytes));
+                            let _ = self.scan.root_workspace(root_bytes.saturating_add(super::json_map_blocks(rest.len())));
+                        }
+                    }
                     // Another value is a member like the others, and the collection has no features.
                     FeaturesMember::Other(value) => {
                         members.record(0);
-                        root_bytes = root_bytes.saturating_add(key_bytes).saturating_add(super::geojson_decoded_bytes(&value));
-                        // The root's own storage too, counted before it grows.
+                        let value_bytes = super::geojson_decoded_bytes(&value);
+                        // Charge both old and new while both are live, then release the replaced one.
                         let map = super::json_map_blocks(rest.len().saturating_add(1));
-                        if let Err(error) = self.scan.root_workspace(root_bytes.saturating_add(map)) {
+                        if let Err(error) =
+                            self.scan.root_workspace(root_bytes.saturating_add(key_bytes).saturating_add(value_bytes).saturating_add(map))
+                        {
                             return Err(self.fail(error));
                         }
-                        rest.insert(key, value);
+                        let replaced = rest.insert(key, value);
+                        root_bytes = root_bytes
+                            .saturating_sub(replaced.as_ref().map_or(0, |v| super::geojson_decoded_bytes(v).saturating_add(key_bytes)))
+                            .saturating_add(key_bytes)
+                            .saturating_add(value_bytes);
+                        if let Err(error) = self.scan.root_workspace(root_bytes.saturating_add(super::json_map_blocks(rest.len()))) {
+                            return Err(self.fail(error));
+                        }
                     }
                 }
                 continue;
@@ -525,6 +554,7 @@ mod tests {
         for (name, text) in [
             ("model.json", format!(r#"{{"CityObjects":{{}},"vertices":[],"pad":"{pad}","type":"CityJSON","version":"2.0"}}"#)),
             ("list.json", format!(r#"[{POINT},"{pad}"]"#)),
+            ("plain.json", format!(r#"{{"a":1,"pad":"{pad}"}}"#)),
         ] {
             let other = path.with_file_name(name);
             std::fs::write(&other, text).unwrap();
@@ -601,5 +631,25 @@ mod tests {
         });
         let refused = refused.unwrap_err().to_string();
         assert!(refused.contains("the whole-read budget is 65536 bytes."), "{refused}");
+    }
+
+    /// Repeated non-array `features` members release the replaced value's charge, and Cancel
+    /// stops a read while consuming trailing white space.
+    #[test]
+    fn replaced_features_release_charge_and_trailing_space_checks_cancel() {
+        let chunk = "x".repeat(32 << 10);
+        let repeated = (0..6).map(|_| format!(r#""features":"{chunk}""#)).collect::<Vec<_>>().join(",");
+        let text = format!(r#"{{"type":"FeatureCollection",{repeated},"features":[{POINT}]}}"#);
+        let (_dir, path) = file(&text);
+        let (ds, _) = read_limited(&path, false, 160 << 10).unwrap();
+        assert_eq!(ds.features.len(), 1);
+
+        let after = format!(r#"{{"type":"FeatureCollection","features":[{POINT}]}}{}"#, "\n".repeat(256 << 10));
+        let (_dir, path) = file(&after);
+        // Cancel fires after the single feature is processed, during trailing white space.
+        let probe = crate::progress::tests::Counted::cancelling_after(4);
+        let _installed = crate::progress::install(Some(probe));
+        let e = read_limited(&path, false, 128 << 10).err();
+        assert!(matches!(e, Some(DataError::Cancelled)), "{e:?}");
     }
 }
