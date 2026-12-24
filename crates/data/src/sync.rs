@@ -177,7 +177,8 @@ impl Known {
     /// Its digests, for `back`, when they are `back`'s: when `back` holds what `ds`, the layer
     /// they were made of, holds, to the bit ([`same_to_the_bit`]), and no grid came or went since
     /// they were made, which could convert the same places otherwise. `None` otherwise, and once
-    /// the run is cancelled.
+    /// the run is cancelled. Desktop only: the browser doesn't publish.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn of_same(&self, ds: &crate::Dataset, back: &crate::Dataset) -> Option<(u64, Option<u64>)> {
         let now = crate::raster::crs::grid_generation();
         (now == self.generation && same_to_the_bit(ds, back).unwrap_or(false) && now == crate::raster::crs::grid_generation())
@@ -191,6 +192,7 @@ impl Known {
 /// geometry (each coordinate by its bits, parts and rings nested alike). Their digests are then
 /// the same, without hashing either. Much cheaper than a digest: nothing converted or written.
 /// Stops at the first difference, and once the run is cancelled.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::Result<bool> {
     use crate::{Geometry, ValueRef};
     let fields = |x: &crate::Field, y: &crate::Field| x.name == y.name && x.ty == y.ty;
