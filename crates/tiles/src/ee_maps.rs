@@ -214,13 +214,13 @@ pub fn refusal(status: u16, body: &[u8]) -> String {
     refusal_without(status, body, &[])
 }
 
-/// [`refusal`], what the request carried in `secrets` (none empty) taken out of the message before
+/// [`refusal`], what the request carried in `secrets` taken out of the message before
 /// it is cut to 300 characters, so no part of it is left.
 pub(crate) fn refusal_without(status: u16, body: &[u8], secrets: &[&str]) -> String {
     let message = serde_json::from_slice::<Value>(body)
         .ok()
         .and_then(|v| v.pointer("/error/message").and_then(Value::as_str).map(str::to_string))
-        .map(|m| secrets.iter().fold(m, |m, secret| m.replace(secret, "…")))
+        .map(|m| secrets.iter().filter(|secret| !secret.is_empty()).fold(m, |m, secret| m.replace(secret, "…")))
         .map(|m| m.chars().take(300).collect::<String>())
         .filter(|m| !m.trim().is_empty());
     match message {
@@ -269,10 +269,18 @@ mod native {
         create_map_using(sign_in, image, look, &mut post_json, &mut |url, body| crate::arcgis_auth::post_form_to("Google", url, body))
     }
 
+    /// How long a request with `bytes` of JSON may take: 30 s, and 10 s more for each megabyte sent.
+    fn wait_for(bytes: usize) -> std::time::Duration {
+        std::time::Duration::from_secs(30 + bytes as u64 / 100_000)
+    }
+
     /// The status and body of a JSON POST to `url` with `authorization`.
     fn post_json(url: &str, authorization: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
         let resp = crate::arcgis_auth::agent(true)
             .post(url)
+            .config()
+            .timeout_global(Some(wait_for(body.len())))
+            .build()
             .header("Authorization", authorization)
             .header("Content-Type", "application/json")
             .header("Accept", "application/json")
@@ -285,7 +293,7 @@ mod native {
     /// [`create_map`], its requests sent by `post` (Earth Engine's) and `renew` (the token
     /// endpoint's). Looks at Cancel ([`rustgis_data::progress::check`]) between its up to four
     /// sequential HTTP requests; each blocking request itself has no check inside it and is bounded
-    /// by `arcgis_auth`'s 30 s timeout.
+    /// by its timeout ([`wait_for`]; 30 s for a renewal).
     pub(crate) fn create_map_using(
         sign_in: &SignIn,
         image: &super::Image,
@@ -302,8 +310,8 @@ mod native {
     /// Sends `body` to `url` with the token of `sign_in` (renewed first when it is about to expire) and
     /// returns a successful answer. Refused with HTTP 401 while `renewed` is false, the token is
     /// renewed once and the request sent again; any other refusal says Earth Engine's message,
-    /// without the token, and a sign-in that ended or was replaced stops it. A `body` past [`super::MAX_REQUEST`] isn't sent. Looks at Cancel before
-    /// each request and before a renewal.
+    /// without the token, and a sign-in that ended or was replaced stops it. A `body` past
+    /// [`super::MAX_REQUEST`] isn't sent. Looks at Cancel before each request and before a renewal.
     pub(crate) fn post_renewing(
         sign_in: &SignIn,
         url: &str,

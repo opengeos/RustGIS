@@ -243,13 +243,14 @@ fn a_tile_whose_computation_fails_says_why() {
         answer("400 Bad Request", said("User memory limit exceeded.").as_bytes()),
         answer("400 Bad Request", said("Bearer tile-\\u0074oken is no good").as_bytes()),
         answer("400 Bad Request", said("tile%2Dtoken is no good").as_bytes()),
+        answer("400 Bad Request", said("tile\\u00252Dtoken is no good").as_bytes()),
         busy.into_bytes(),
         answer("500 Internal Server Error", b"<html>tile-token</html>"),
     ]);
     set_test_api(Some(&base));
     sign_in("tile-token", None);
     let tile = format!("{base}/v1/projects/my-ee-project/maps/m1/tiles/3/1/2");
-    let got: Vec<_> = (0..5).map(|_| crate::cache::download_blocking(&tile).unwrap_err()).collect();
+    let got: Vec<_> = (0..6).map(|_| crate::cache::download_blocking(&tile).unwrap_err()).collect();
     let _ = crate::ee_auth::sign_out();
     set_test_api(None);
     assert!(asked.recv().unwrap().to_ascii_lowercase().contains("authorization: bearer tile-token"));
@@ -257,6 +258,7 @@ fn a_tile_whose_computation_fails_says_why() {
         got,
         [
             "Earth Engine answered HTTP 400: User memory limit exceeded.",
+            "Earth Engine answered HTTP 400",
             "Earth Engine answered HTTP 400",
             "Earth Engine answered HTTP 400",
             "Earth Engine answered HTTP 429: Too many concurrent aggregations. (retry after 7 s)",
@@ -372,11 +374,13 @@ fn cancelled_during_map_request_skips_renewal_and_retry() {
 #[test]
 fn project_change_during_renewal_never_sends_new_token_to_old_project() {
     let _turn = crate::ee_auth::turn();
-    // Another sign-in to the same project isn't the one a request was asked under either.
+    // Another sign-in to the same project isn't the one a request was asked under either: it isn't
+    // used, nor renewed for it.
     sign_in("first", None);
     let first = SignIn::now().unwrap();
-    sign_in("second", None);
     let unsent = &mut |_: &str, _: &str, _: &str| -> Result<(u16, Vec<u8>), String> { panic!("nothing is sent") };
+    let due = Grant { access_token: "due".into(), refresh_token: Some("1//r".into()), expires_at: now() + 30, username: String::new() };
+    crate::ee_auth::sign_in("my-ee-project", "42-x.apps.googleusercontent.com", None, due);
     let replaced = create_map_using(&first, &asset("A/b"), &Look::default(), unsent, &mut |_, _| panic!("no renewal"));
     assert_eq!(replaced, Err(SIGN_IN_CHANGED.to_string()));
     // Session for project A that is due for renewal.

@@ -295,21 +295,19 @@ pub fn holds_client(client_id: &str) -> bool {
 /// The `Authorization` header's value for an Earth Engine request, while the access token hasn't
 /// expired.
 pub fn authorization() -> Option<String> {
-    authorization_inner(None)
+    authorization_inner(|_| true)
 }
 
 /// The `Authorization` header's value for an Earth Engine request to `project`, while the current
 /// session belongs to `project` and its access token hasn't expired.
 pub fn authorization_for(project: &str) -> Option<String> {
-    authorization_inner(Some(project))
+    authorization_inner(|s| s.project == project)
 }
 
-fn authorization_inner(project: Option<&str>) -> Option<String> {
+/// [`authorization`], when the session kept is one `whose` takes.
+fn authorization_inner(whose: impl Fn(&Session) -> bool) -> Option<String> {
     let now = now_secs();
-    session()
-        .as_ref()
-        .filter(|s| project.is_none_or(|p| s.project == p) && s.expires_at > now)
-        .map(|s| format!("Bearer {}", s.access_token))
+    session().as_ref().filter(|s| whose(s) && s.expires_at > now).map(|s| format!("Bearer {}", s.access_token))
 }
 
 /// A renewal to send: the token request renewing the session.
@@ -331,16 +329,14 @@ pub struct Renewal {
 /// The renewal the session needs: it has a refresh token or a service account's key, its access
 /// token is about to expire, and Google wasn't just found unreachable.
 pub fn renewal_due() -> Option<Renewal> {
-    renewal_due_for(None)
+    renewal_due_for(|_| true)
 }
 
-fn renewal_due_for(project: Option<&str>) -> Option<Renewal> {
+/// [`renewal_due`], when the session kept is one `whose` takes.
+fn renewal_due_for(whose: impl Fn(&Session) -> bool) -> Option<Renewal> {
     let now = now_secs();
     let guard = session();
-    let s = guard.as_ref()?;
-    if project.is_some_and(|p| s.project != p) {
-        return None;
-    }
+    let s = guard.as_ref().filter(|s| whose(s))?;
     let key = s.service.as_ref().map(|k| k.path.clone());
     let refresh = match (&s.refresh_token, &key) {
         (Some(refresh), _) => refresh.clone(),
@@ -846,9 +842,7 @@ mod native {
         /// when it is about to expire (`post` sends the token request); `None` when it has expired, was
         /// signed out or was replaced.
         pub(crate) fn authorization_fresh_using(&self, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
-            // Looked at after too: replaced meanwhile, the token may be the new sign-in's.
-            let authorization = self.is_current().then(|| authorization_fresh_for_using(&self.project, post))??;
-            self.is_current().then_some(authorization)
+            authorization_fresh_inner(|s| s.generation == self.generation, post)
         }
     }
 
@@ -859,21 +853,24 @@ mod native {
 
     /// [`authorization_fresh`], its token request sent by `post` (a test's token endpoint).
     pub(crate) fn authorization_fresh_using(post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
-        authorization_fresh_inner(None, post)
+        authorization_fresh_inner(|_| true, post)
     }
 
     /// [`authorization_fresh_for`], its token request sent by `post` (a test's token endpoint).
     pub(crate) fn authorization_fresh_for_using(project: &str, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
-        authorization_fresh_inner(Some(project), post)
+        authorization_fresh_inner(|s| s.project == project, post)
     }
 
-    fn authorization_fresh_inner(project: Option<&str>, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
-        if super::renewal_due_for(project).is_some() {
+    fn authorization_fresh_inner(
+        whose: impl Fn(&super::Session) -> bool,
+        post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>,
+    ) -> Option<String> {
+        if super::renewal_due_for(&whose).is_some() {
             // One renewal at a time: the others wait for it, then find the token fresh. A service
             // account's renewal reads its key file under this lock too: only a regular file of at
             // most 64 KiB is read, never a pipe that could hold the others.
             let _one = renewing().lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(r) = super::renewal_due_for(project) {
+            if let Some(r) = super::renewal_due_for(&whose) {
                 let answer = match &r.key {
                     // A key file that can't be read or signed with now, or that holds another
                     // account's key, is told as Google not reached: the token kept stays until it expires.
@@ -888,7 +885,7 @@ mod native {
                 super::renewal_done(&r, answer.as_deref().map_err(String::clone));
             }
         }
-        super::authorization_inner(project)
+        super::authorization_inner(whose)
     }
 }
 

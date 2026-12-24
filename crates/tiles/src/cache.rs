@@ -4629,11 +4629,17 @@ mod native {
     }
 
     /// Whether `text` repeats one of `secrets`, or any active login's, also in the ways a server may
-    /// spell a value: with its `%XX` escapes (any case of hex digit) and its JSON string escapes read.
+    /// spell a value: with its `%XX` escapes (any case of hex digit) and its JSON string escapes read,
+    /// in either order.
     fn spells_a_secret(text: &str, secrets: &[String]) -> bool {
         let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
         let decoded = rustgis_data::address::percent_decode(text);
-        echoed(text) || echoed(&decoded) || echoed(&json_unescaped(text)) || echoed(&json_unescaped(&decoded))
+        let unescaped = json_unescaped(text);
+        echoed(text)
+            || echoed(&decoded)
+            || echoed(&unescaped)
+            || echoed(&json_unescaped(&decoded))
+            || echoed(&rustgis_data::address::percent_decode(&unescaped))
     }
 
     /// An answer with an error status (#509): its kept headers and the start of its body. One that

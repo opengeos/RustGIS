@@ -237,13 +237,16 @@ fn request(p: &Value) -> Result<Request, String> {
 /// four sequential HTTP requests (token renewal, map POST, and one 401 retry), and
 /// `ee_pixels::read_box` before each of its requests and after each answer is placed, counting
 /// them as progress; each blocking request itself has no Cancel check inside it and is bounded by
-/// a timeout (30 s for a map; for a box's request 2 minutes, or 6 for an expression's). An
+/// a timeout (30 s for a map, and more to send a large expression; for a box's request 2 minutes, or
+/// 6 for an expression's). An
 /// expression is read there too, with no check inside: one parse of the parameter's JSON.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_add(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     // Refused here, not left to the command: by then the view may be another.
-    let work = work(s, p, &request(p)?)?;
-    Ok(Some(super::reads::ahead("Add Earth Engine Layer", "ee.add".into(), work)).into())
+    let r = request(p)?;
+    let work = work(s, p, &r)?;
+    let ahead = move || -> Ahead { (r, work()) };
+    Ok(Some(super::reads::ahead("Add Earth Engine Layer", "ee.add".into(), ahead)).into())
 }
 
 /// What Earth Engine made for `ee.add`: the image's map, or its box read as a raster. (The
@@ -265,6 +268,11 @@ struct BoxRead {
     /// Whether Earth Engine's answer gave no no-data value.
     unmarked: bool,
 }
+
+/// What [`prepare_add`] made: the request as read then (its expression may be megabytes, so it isn't
+/// read again) and what Earth Engine answered.
+#[cfg(not(target_arch = "wasm32"))]
+type Ahead = (Request, Result<Asked<Made>, String>);
 
 /// What was made and the sign-in it was asked under ([`Asked::made`] looks at it again).
 #[cfg(not(target_arch = "wasm32"))]
@@ -326,8 +334,8 @@ fn kept_note(name: &str, image: &Given) -> crate::notice_text::NoticeText {
 }
 
 fn add(s: &mut Session, p: &Value) -> CmdResult {
-    let r = request(p)?;
-    let map = match made(s, p, &r)? {
+    let (r, made) = made(s, p)?;
+    let map = match made {
         Made::Map(map) => map,
         Made::Raster(read) => return add_box(s, &r, *read),
     };
@@ -382,17 +390,23 @@ fn box_note(name: &str, (columns, rows, cell): (u32, u32, f64), requests: usize,
 /// What Earth Engine made before the command ran ([`prepare_add`]), or made here (the command
 /// line waits).
 #[cfg(not(target_arch = "wasm32"))]
-fn made(s: &mut Session, p: &Value, r: &Request) -> Result<Made, String> {
-    match super::reads::take::<Result<Asked<Made>, String>>(s, "ee.add") {
-        Some(asked) => asked?.made(),
-        None => work(s, p, r)?()?.made(),
-    }
+fn made(s: &mut Session, p: &Value) -> Result<(Request, Made), String> {
+    let (r, asked) = match super::reads::take::<Ahead>(s, "ee.add") {
+        Some(ahead) => ahead,
+        None => {
+            let r = request(p)?;
+            let asked = work(s, p, &r)?();
+            (r, asked)
+        }
+    };
+    Ok((r, asked?.made()?))
 }
 
 /// The browser doesn't sign in to Earth Engine (`ee.signIn`), so it can't make a map or read a box.
 #[cfg(target_arch = "wasm32")]
-fn made(s: &mut Session, p: &Value, r: &Request) -> Result<Made, String> {
-    let _ = (s, p, &r.image, &r.look, r.cell);
+fn made(_: &mut Session, p: &Value) -> Result<(Request, Made), String> {
+    let r = request(p)?;
+    let _ = (&r.image, &r.look, r.cell);
     Err("adding an Earth Engine image needs the desktop app or the command line, where ee.signIn signs in".into())
 }
 
