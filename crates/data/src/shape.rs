@@ -182,8 +182,8 @@ impl Zm {
 
     /// What a row's entry holds for these beyond its geometry's vectors, once the row is stored
     /// ([`Shape::held_bytes`]).
-    pub(crate) fn stored_bytes(&self) -> usize {
-        size_of::<Tall>().saturating_add(self.heap_bytes(&|bytes| bytes))
+    pub(crate) fn stored_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
+        block(size_of::<Tall>()).saturating_add(self.heap_bytes(block))
     }
 }
 
@@ -639,6 +639,12 @@ mod tests {
         let held = 3 * size_of::<Tall>() + (6 + 3 + 6) * size_of::<f64>();
         assert_eq!(features.held_bytes(), flat.held_bytes() + held);
         assert_eq!(Features::held_bytes_for_rows(&features.to_rows()), Features::held_bytes_for_rows(&flat.to_rows()) + held);
+        // A feature counts the values it owns, though its geometry is no longer theirs.
+        let mut loose = features.to_rows().swap_remove(0);
+        let owned = crate::source::chunk_memory::shape_bytes(&loose);
+        loose.geometry = None;
+        assert_eq!(crate::source::chunk_memory::shape_bytes(&loose), size_of::<Zm>() + 6 * size_of::<f64>());
+        assert!(owned > size_of::<Zm>() + 6 * size_of::<f64>());
         // And in the pieces an edit's memory is read from.
         let pieces = |features: &Features| features.pieces().map(|p| p.measure(|bytes| bytes)).sum::<usize>();
         assert_eq!(pieces(&features), pieces(&flat) + held);

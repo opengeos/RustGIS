@@ -1976,7 +1976,7 @@ impl Table {
             row_bytes(width).saturating_mul(rows.len()).saturating_add(part.saturating_mul(parts)).saturating_add(size_of::<usize>());
         rows.iter().fold(buffers, |n, f| {
             n.saturating_add(f.geometry.as_ref().map_or(0, crate::source::chunk_memory::geometry_bytes))
-                .saturating_add(f.zm().map_or(0, crate::Zm::stored_bytes))
+                .saturating_add(f.zm().map_or(0, |zm| zm.stored_bytes(&|bytes| bytes)))
                 .saturating_add(f.attrs.iter().fold(0usize, |v, cell| v.saturating_add(cell.heap_bytes(&|bytes| bytes))))
         })
     }

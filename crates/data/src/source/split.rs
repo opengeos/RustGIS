@@ -237,8 +237,9 @@ fn value_bytes(row: crate::RowRef<'_>, width: usize) -> usize {
 /// The most a copy of `row`, of `width` values, holds in columns.
 fn row_bytes(row: crate::RowRef<'_>, width: usize) -> usize {
     value_bytes(row, width)
-        .saturating_add(size_of::<u64>() + size_of::<Option<crate::Geometry>>())
+        .saturating_add(size_of::<u64>() + size_of::<Option<crate::Shape>>())
         .saturating_add(row.geometry().map_or(0, |g| g.heap_bytes(&block)))
+        .saturating_add(row.zm().map_or(0, |zm| zm.stored_bytes(&block)))
 }
 
 /// What is said of the `features` whose geometry mixed types, each now in several layers: nothing
@@ -336,6 +337,18 @@ pub(crate) fn lost_note(rows: &ReadRows<'_>, features: usize) -> Option<Note> {
 mod tests {
     use super::*;
     use crate::{Coord, Geometry};
+
+    /// A row copied out of a mixed part is charged for the heights copied with it.
+    #[test]
+    fn a_copied_rows_estimate_counts_its_heights() {
+        use crate::{Shape, Zm};
+        let point = Geometry::Point(Coord::new(1.0, 2.0));
+        let tall = Shape::with_zm(point.clone(), Zm::new(Some(vec![3.0]), None).unwrap()).ok();
+        let (tall, flat) = (Feature::with_shape(1, tall, Vec::new()), Feature::new(1, Some(point), Vec::new()));
+        // One allocation for the entry: the geometry and its values.
+        let entry = block(size_of::<Geometry>() + size_of::<Zm>());
+        assert_eq!(super::row_bytes(tall.as_row(), 0), super::row_bytes(flat.as_row(), 0) + entry);
+    }
 
     /// A database row holding a collection gives a whole read a row of each type, with its id and
     /// attributes, and says no loss; a read a view at a time keeps its first type and says the loss.
