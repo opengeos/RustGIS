@@ -147,9 +147,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
             let mut route_kept = LINE_ELEMENTS.to_vec();
             route_kept.push("rtept");
             count_left_out(&r, "route", &route_kept, &mut left_out);
-            for (k, v) in route_left_out {
-                *left_out.entry(k).or_default() += v;
-            }
+            left_out.merge(route_left_out);
         } else {
             // Left out whole, said with the routes; its points aren't also a kept route's loss.
             skipped += 1;
@@ -194,9 +192,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<(Dataset, ReadReport)>>
             let mut track_kept = LINE_ELEMENTS.to_vec();
             track_kept.push("trkseg");
             count_left_out(&t, "track", &track_kept, &mut left_out);
-            for (k, v) in track_left_out {
-                *left_out.entry(k).or_default() += v;
-            }
+            left_out.merge(track_left_out);
             tracks.push_next(Some(Geometry::Line(parts)), line_attrs(&t, count));
         }
     }
