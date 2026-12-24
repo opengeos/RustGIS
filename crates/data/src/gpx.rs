@@ -485,4 +485,22 @@ mod tests {
         assert!(notes.contains("z on 3 route points"), "{notes}");
         assert!(!notes.contains("discarded_tag"), "{notes}");
     }
+
+    #[test]
+    fn discarded_single_point_route_details_are_not_counted() {
+        let xml = r#"<gpx>
+            <rte>
+                <rtept lat="0" lon="0"><z>1</z></rtept>
+                <rtept lat="1" lon="1"><z>2</z></rtept>
+            </rte>
+            <rte>
+                <rtept lat="4" lon="4"><discarded_tag>x</discarded_tag></rtept>
+            </rte>
+        </gpx>"#;
+        let out = read("a.gpx", xml.as_bytes()).unwrap();
+        let notes: Vec<&str> = out[0].1.messages.iter().map(|m| m.as_str()).collect();
+        let notes = notes.join("; ");
+        assert!(notes.contains("z on 2 route points"), "{notes}");
+        assert!(!notes.contains("discarded_tag"), "{notes}");
+    }
 }
