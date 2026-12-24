@@ -2,7 +2,7 @@
 
 use rustgis_data::io::read_geojson;
 use rustgis_geom::{Coord, lonlat_to_merc};
-use rustgis_map::{Bookmark, Camera, ClassMethod, Marker, Ramp, Renderer, Rgba, Symbol};
+use rustgis_map::{Bookmark, Camera, ClassMethod, Map, Marker, Ramp, Renderer, Rgba, Symbol};
 
 use crate::Project;
 
@@ -221,9 +221,39 @@ pub fn holds_countries(s: &crate::Session, v: View) -> bool {
     dataset(v).is_some_and(|d| s.map().layers.iter().any(|l| l.name == "Countries" && l.dataset.features == d.features))
 }
 
-/// Swaps an untouched sample project's countries from view `from` to `to`: only in a project
-/// that is unsaved, unchanged and has nothing to undo, and only a layer named `Countries` holding
-/// exactly the built-in countries of `from`. Returns whether a layer was swapped.
+/// The largest areas one country administers and another claims, cut from the built-in countries
+/// (#5647) and then into stripes: a pattern fill would keep the sample's map off the GPU and make
+/// it a picture in a PDF.
+const DISPUTED: &str = include_str!("../data/disputed.geojson");
+const DISPUTED_NAME: &str = "Disputed areas";
+
+/// Hatches the disputed areas in a layer just above the countries: for the built-in countries
+/// only, whose outlines they follow.
+fn add_disputed(map: &mut Map) {
+    let Ok((ds, _)) = read_geojson(DISPUTED, DISPUTED_NAME) else { return };
+    let id = map.add_dataset(ds);
+    if let Some(l) = map.layer_mut(id) {
+        // Light stripes with dark edges, to show on every population class.
+        l.renderer = Renderer::Single(Symbol {
+            fill: Rgba::new(255, 255, 255, 208),
+            stroke: Rgba::rgb(0x4A, 0x56, 0x60),
+            stroke_width: 0.5,
+            size: 0.0,
+            marker: Marker::Circle,
+        });
+    }
+    let at = |hit: &dyn Fn(&rustgis_map::Layer) -> bool| map.layers.iter().position(hit);
+    if let (Some(from), Some(countries)) = (at(&|l| l.id == id), at(&|l| l.name == "Countries"))
+        && countries > from + 1
+    {
+        let _ = map.move_layer(from, countries - 1);
+    }
+}
+
+/// Swaps an untouched sample project's countries from view `from` to `to`, and drops or adds the
+/// disputed areas' layer, which only the default view has. Only in a project that is unsaved,
+/// unchanged and has nothing to undo, and only a layer named `Countries` holding exactly the
+/// built-in countries of `from`. Returns whether a layer was swapped.
 ///
 /// It runs on the UI thread, where the app applies a chosen worldview, and copies the view's
 /// countries read ahead of time. The copy shares the features (`Features` is copy on write):
@@ -242,6 +272,16 @@ pub fn swap_countries(s: &mut crate::Session, from: View, to: View) -> bool {
     l.dataset = new.clone();
     l.selection.clear();
     l.touch_geometry();
+    let countries = l.id;
+    if from == View::DEFAULT {
+        let gone: Vec<u32> = s.map().layers.iter().filter(|l| l.name == DISPUTED_NAME).map(|l| l.id).collect();
+        s.map_mut().remove_layers(&gone);
+        if s.active_layer.is_some_and(|id| gone.contains(&id)) {
+            s.active_layer = Some(countries);
+        }
+    } else if to == View::DEFAULT {
+        add_disputed(s.map_mut());
+    }
     true
 }
 
@@ -263,7 +303,7 @@ pub fn world_project() -> Project {
             .get_or_init(|| {
                 // This bundled project is shared by later sessions, even if its first caller cancels.
                 let _probe = rustgis_data::progress::install(None);
-                build_world_project(COUNTRIES)
+                build_world_project(COUNTRIES, true)
             })
             .clone();
         for map in &mut p.maps {
@@ -276,10 +316,10 @@ pub fn world_project() -> Project {
     }
     // `view` gives a view only once its countries are at hand, so `text` has them; the fallback
     // is what `countries` takes too.
-    build_world_project(text(shown).unwrap_or(COUNTRIES))
+    build_world_project(text(shown).unwrap_or(COUNTRIES), false)
 }
 
-fn build_world_project(countries_text: &str) -> Project {
+fn build_world_project(countries_text: &str, disputed: bool) -> Project {
     let mut p = Project::new("World Atlas");
     // A finished atlas drawn in Web Mercator, not a new project: a layer added to it doesn't give
     // it a system.
@@ -344,6 +384,9 @@ fn build_world_project(countries_text: &str) -> Project {
         l.labels.default.bold = true;
         l.labels.default.color = Rgba::rgb(0x5A, 0x2A, 0x14);
         l.max_scale = None;
+    }
+    if disputed {
+        add_disputed(map);
     }
     map.bookmarks = vec![
         Bookmark::new("World", cam(10.0, 15.0, 26_000.0)),

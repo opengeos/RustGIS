@@ -3672,6 +3672,9 @@ fn a_legend_listing_no_layer(params: &serde_json::Value, gone: Option<&str>) -> 
 fn legend_tree(extra: u32, params: serde_json::Value) -> (egui_kittest::Harness<'static, RustGisApp>, usize, u32) {
     use egui_kittest::kittest::Queryable;
     let mut app = RustGisApp::with_sample();
+    // The sample's disputed areas would only lengthen the lists.
+    let id = app.session.map().layer_by_name("Disputed areas").unwrap().id;
+    app.session.map_mut().remove_layers(&[id]);
     app.run("layer.symbology", json!({"layer": "Countries", "type": "unique", "field": "continent"})).unwrap();
     for i in 0..extra {
         let mut copy = app.session.map().layers.iter().find(|l| l.name == "Cities").unwrap().clone();
