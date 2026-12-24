@@ -883,13 +883,10 @@ impl Col {
         self.stored(i).map(Cow::into_owned)
     }
 
-    /// [`Col::cloned`], copying text fallibly where the column holds it as a value.
+    /// [`Col::cloned`], copying text fallibly, whether the column keeps it as a value, in its
+    /// dictionary or packed.
     pub(crate) fn try_cloned(&self, i: usize) -> Result<Option<Value>, TryReserveError> {
-        match self.stored(i) {
-            Some(Cow::Borrowed(v)) => try_clone_value(v).map(Some),
-            Some(Cow::Owned(v)) => Ok(Some(v)),
-            None => Ok(None),
-        }
+        self.value(i).map(ValueRef::try_to_value).transpose()
     }
 
     /// The `Value` row `i` is kept as, for tests of chunks kept as values.
@@ -2537,6 +2534,11 @@ impl Table {
     /// its ids, when kept); the listed rows of the other parts are copied into new parts, their
     /// columns encoded as a reader's are, so a copy takes no more than its rows did. `step` is told
     /// how many listed rows each part of this table gave, and stops the copy with its error.
+    ///
+    /// Every buffer the copy fills (the part list, ids, geometry, columns and their text) is
+    /// reserved fallibly, a refusal stopping it with [`CopyStop::Memory`]. Only the small headers
+    /// (an `Arc` around a part's buffer or column, the box around a dictionary or packed column)
+    /// are allocated as usual; the encoder keeps a column as values if its own room is refused.
     pub(crate) fn subset<E>(
         &self,
         rows: &[usize],
@@ -2579,7 +2581,9 @@ impl Table {
                     Arc::new(ids)
                 };
                 out.parts.try_reserve(1)?;
-                out.parts.push(Part { ids, geoms: Arc::clone(&part.geoms), cols: part.cols.clone() });
+                let mut cols = reserved(part.cols.len())?;
+                cols.extend(part.cols.iter().cloned());
+                out.parts.push(Part { ids, geoms: Arc::clone(&part.geoms), cols });
                 continue;
             }
             // As many rows at a time as the part being gathered has room for.
@@ -2590,7 +2594,7 @@ impl Table {
                 for &r in now {
                     let i = r.saturating_sub(start);
                     copied.ids.push(if keep_ids { part.ids.get(i).copied().unwrap_or_default() } else { next_id() });
-                    copied.geoms.push(part.geoms.get(i).cloned().flatten());
+                    copied.geoms.push(part.geoms.get(i).and_then(Option::as_ref).map(Geometry::try_clone).transpose()?);
                     for (k, col) in copied.cols.iter_mut().enumerate() {
                         col.push(part.cols.get(k).map(|c| c.try_cloned(i)).transpose()?.flatten().unwrap_or(Value::Null));
                     }

@@ -483,7 +483,8 @@ impl Features {
     /// ascending order, each part whose rows are all listed is shared with these rows rather than
     /// copied; any other listed row is copied, as compactly as a reader holds it. A row past the
     /// last is left out. `step` is told, a part at a time, how many listed rows were handled, and
-    /// stops the copy with its error (Cancel).
+    /// stops the copy with its error (Cancel); memory the computer refuses for the copy stops it
+    /// with [`CopyStop::Memory`].
     pub fn subset<E>(&self, rows: &[usize], step: impl FnMut(usize) -> Result<(), E>) -> Result<Features, CopyStop<E>> {
         self.subset_with(rows, false, step)
     }
@@ -525,7 +526,8 @@ impl Features {
                 for v in row.values() {
                     values.push(v.try_to_value()?);
                 }
-                out.try_push_row(Feature::new(if keep_ids { row.id() } else { id }, row.geometry().cloned(), values))?;
+                let geometry = row.geometry().map(Geometry::try_clone).transpose()?;
+                out.try_push_row(Feature::new(if keep_ids { row.id() } else { id }, geometry, values))?;
             }
         }
         out.max_id = (!keep_ids).then_some(id);
