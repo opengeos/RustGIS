@@ -10393,8 +10393,9 @@ fn merc_area_perimeter(mp: &MultiPolygon<f64>) -> (f64, f64) {
 /// given there, or is given beyond the poles, gets no measures, and is counted in a notice.
 ///
 /// A feature with nothing to measure gets no measures either, where 0 would read as one, and the
-/// notice counts it too: a feature with no geometry or an empty one, in a polygon or line layer
-/// one of another kind, and in a point layer one with no label point.
+/// notice counts it too: a feature with no geometry or an empty one; in a polygon or line layer,
+/// one of another kind (or a polygon with no outer ring, or with a hole on an empty outer ring);
+/// in a point layer (or one with no geometry type), one with no label point.
 fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     use geo::{Geodesic, Length};
     let ds = input(inp, p, "input")?;
@@ -10421,9 +10422,20 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     }
     let unmeasurable = std::sync::atomic::AtomicUsize::new(0);
     fn measurable<'a>(g: Option<&'a Geometry>, kind: GeometryType, unmeasurable: &std::sync::atomic::AtomicUsize) -> Option<&'a Geometry> {
-        // Nothing to measure, and counted: no geometry, an empty one, or one of another kind than
-        // the `kind` a polygon or line layer measures.
-        let g = g.filter(|g| g.kind() == kind && g.coord_count() > 0);
+        // Nothing to measure, and counted: no geometry, an empty one, a polygon with no outer ring
+        // or with a hole on an empty outer ring, or one of another kind than the `kind` a polygon
+        // or line layer measures.
+        let g = g.filter(|g| match (g, kind) {
+            (Geometry::Polygon(polys), GeometryType::Polygon) => {
+                polys.iter().any(|rings| rings.first().is_some_and(|outer| !outer.is_empty()))
+                    && !polys.iter().any(|rings| {
+                        rings.first().is_some_and(|outer| outer.is_empty())
+                            && rings.get(1..).is_some_and(|holes| holes.iter().any(|h| !h.is_empty()))
+                    })
+            }
+            (Geometry::Line(parts), GeometryType::Polyline) => parts.iter().any(|p| !p.is_empty()),
+            _ => false,
+        });
         if g.is_none() {
             unmeasurable.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
@@ -10478,10 +10490,10 @@ fn calculate_geometry(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                     let Some(g) = measurable(ds.features.geometry(row), GeometryType::Polyline, &unmeasurable) else {
                         return Ok::<_, String>(None);
                     };
-                    Ok(counted(&to, g, &unplaced).map(|g| match &*g {
-                        Geometry::Line(parts) => parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>(),
-                        // (Only a line comes this far.)
-                        _ => 0.0,
+                    Ok(counted(&to, g, &unplaced).and_then(|g| match &*g {
+                        Geometry::Line(parts) => Some(parts.iter().map(|p| Geodesic.length(&lonlat_line(p))).sum::<f64>()),
+                        // Only a line comes this far: anything else has no length, not 0.
+                        _ => None,
                     }))
                 },
             )?;
@@ -16476,14 +16488,27 @@ mod tests {
         let (area, perimeter) = ground_area_perimeter(&square);
         let measured = || vec![Value::Float(area / 1e6), Value::Float(perimeter / 1e3)];
         let empty = || vec![Value::Null, Value::Null];
-        let features = vec![Some(square.clone()), None, Some(Geometry::Polygon(vec![])), Some(line), Some(Geometry::Point(c(0.2, 0.3)))];
+        let hollow = Geometry::Polygon(vec![vec![vec![], vec![c(0.0, 0.0), c(1.0, 0.0), c(0.0, 1.0)]]]);
+        let multipart_hollow = Geometry::Polygon(vec![
+            vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 1.0), c(0.0, 0.0)]],
+            vec![vec![], vec![c(0.0, 0.0), c(0.5, 0.0), c(0.0, 0.5)]],
+        ]);
+        let features = vec![
+            Some(square.clone()),
+            None,
+            Some(Geometry::Polygon(vec![])),
+            Some(hollow),
+            Some(multipart_hollow),
+            Some(line),
+            Some(Geometry::Point(c(0.2, 0.3))),
+        ];
         let (rows, told) = calculated("parcels", GeometryType::Polygon, features);
-        assert_eq!(rows, [measured(), empty(), empty(), empty(), empty()]);
+        assert_eq!(rows, [measured(), empty(), empty(), empty(), empty(), empty(), empty()]);
         assert_eq!(
             told,
             [
                 "Calculated geometry attributes for parcels",
-                "DroppedCalculationResult: Calculate Geometry Attributes: 4 feature(s) of parcels gave no polygon to measure (no geometry, an empty polygon, or a point or line), and weren't measured",
+                "DroppedCalculationResult: Calculate Geometry Attributes: 6 feature(s) of parcels gave no polygon to measure (no geometry, an empty polygon, or a point or line), and weren't measured",
             ]
         );
         let (rows, told) = calculated("parcels", GeometryType::Polygon, vec![Some(square)]);
