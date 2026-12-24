@@ -1093,7 +1093,7 @@ pub static TOOLS: &[ToolSpec] = &[
                 kind: K::Number,
                 required: false,
                 default: "",
-                help: "With Distance band: how far from a point, in Units, the points it is compared with can be, one exactly that far included. Above 0. A point with no other point in its band, or with every point in it, gets no score and is reported; a band so wide that it reaches most points is refused as too much work.",
+                help: "With Distance band: how far from a point, in Units, the points it is compared with can be, one exactly that far included. Above 0. A point with no other point in its band, or with every point in it, gets no score and is reported; a band so wide that it reaches most points is refused as too much work unless the desktop app can cancel the run.",
             },
             P { name: "units", label: "Distance Units", kind: K::Choice(UNITS), required: false, default: "\"Kilometers\"", help: "" },
             P {

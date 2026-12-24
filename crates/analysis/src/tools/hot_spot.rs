@@ -209,7 +209,7 @@ fn run_on_with_budget(inp: &dyn Inputs, p: &Json, threads: Option<usize>, budget
         // A band's work isn't known before it runs; its most is every point from each, so a layer
         // too small for threads to pay is on one, and a larger one is not held to the default's.
         let t = crate::parallel::threads_for_rows(n, if banded { n.saturating_mul(n) } else { work }, per_thread);
-        remaining.checked_div(per_thread).map_or(t, |extra| t.min(1 + extra))
+        remaining.saturating_sub(per_thread).checked_div(per_thread).map_or(t, |extra| t.min(1 + extra))
     });
     let cap = crate::parallel::work_cap(MAX_WORK, threads);
     if !banded && work > cap {
