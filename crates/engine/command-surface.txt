@@ -1,7 +1,7 @@
 analysis.interpolate layer field crs? cellSize? power? neighbors? name? ran?
 analysis.lineOfSight layer from to band? observerHeight? targetHeight? name?
 analysis.neighborhood lon lat radius layers? select?
-analysis.route layer from to costField? snapDistance? name?
+analysis.route layer from to costField? connect? levelField? snapDistance? name?
 analysis.simulate layer count? seed? field? rate? name?
 analysis.suitability criteria name? ran?
 analysis.viewshed layer lon lat band? height? radius? heights? name? ran?
@@ -90,7 +90,7 @@ edit.addField layer? table? name type
 edit.addPoint x y crs? layer? newLayer? name?
 edit.applyShapeConversion preview confirm
 edit.boxInfo layer? row
-edit.calculateField layer? table? field expression
+edit.calculateField layer? table? rows? field expression
 edit.calculateGeometry layer? field create overwrite property unit epsg? scope
 edit.circleInfo layer? row
 edit.convertField layer? table? field type format? pivotYear?
@@ -499,11 +499,12 @@ raster.dra layer? on?
 raster.editPixels layer polygon value? band?
 raster.elevationFromTiles bbox? zoom? tiles? encoding? crs? cellSize? name? ran?
 raster.enhance layer? brightness? contrast? gamma?
-raster.function layer function units? method? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
+raster.function layer function units? method? computeEdges? band? expression? resampling? ranges? value? keep? nir? red? azimuth? altitude? zFactor? target? name? ran?
 raster.functionChain layer steps name? ran?
 raster.gcpFit points transform? compare? leaveOneOut?
 raster.gcpRead text format? offset? limit?
 raster.gcpWrite points crs format transform? target? offset? limit?
+raster.georefPixel layer lon lat
 raster.georeference layer points? extent? transform? pointsCrs? crs? resampling? cellSize? name? path? keepSource?
 raster.imageGrid layer?
 raster.index layer index red? green? blue? nir? swir? name? ran?

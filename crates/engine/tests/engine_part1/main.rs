@@ -45,6 +45,8 @@ fn worldview_swaps_only_untouched_sample_countries() {
     let mut s = world();
     s.mark_saved();
     let n = countries(&s);
+    let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
+    let sample_names = names(&s);
     // Not before the view's countries are at hand.
     assert!(!sample::ready(japan));
     assert!(!swap_countries(&mut s, View::DEFAULT, japan));
@@ -52,11 +54,27 @@ fn worldview_swaps_only_untouched_sample_countries() {
     assert!(sample::ready(japan));
     // The layer holds the default countries, not Japan's.
     assert!(!swap_countries(&mut s, japan, View::DEFAULT));
+    // The disputed areas fit the default countries only, so their layer goes and comes back.
+    s.active_layer = s.map().layer_by_name("Disputed areas").map(|l| l.id);
+    s.table_layer = s.active_layer;
     assert!(swap_countries(&mut s, View::DEFAULT, japan));
     assert_eq!(countries(&s), n - 1);
+    assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
+    assert_eq!((s.active_layer, s.table_layer), (s.map().layer_by_name("Countries").map(|l| l.id), None));
     assert!(!s.dirty());
     assert!(swap_countries(&mut s, japan, View::DEFAULT));
     assert_eq!(countries(&s), n);
+    assert_eq!(names(&s), sample_names);
+    assert!(!s.dirty());
+    // Someone's own layer of that name stays, and isn't joined by the sample's.
+    let mut own = world();
+    let cities = own.map().layer_by_name("Cities").unwrap().dataset.clone();
+    own.map_mut().layers.iter_mut().find(|l| l.name == "Disputed areas").unwrap().dataset = cities;
+    own.mark_saved();
+    assert!(swap_countries(&mut own, View::DEFAULT, japan));
+    assert_eq!(names(&own), sample_names);
+    assert!(swap_countries(&mut own, japan, View::DEFAULT));
+    assert_eq!(names(&own), sample_names);
     // Not in a project with changes, or a saved one; it still holds the sample's countries (the
     // app then says they're kept).
     s.mark_unsaved();
@@ -125,14 +143,14 @@ fn an_original_worldview_downloads_gzipped() {
 fn sample_project_loads() {
     let s = world();
     let names: Vec<&str> = s.map().layers.iter().map(|l| l.name.as_str()).collect();
-    assert_eq!(names, ["Cities", "Rivers", "Lakes", "Countries"]);
+    assert_eq!(names, ["Cities", "Rivers", "Lakes", "Disputed areas", "Countries"]);
     assert!(s.active_layer.is_some());
     assert!(!sample::world_project().map().bookmarks.is_empty());
 }
 
 #[test]
 fn layer_move_reorders_in_one_undo_step() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     let depth = s.undo_depth();
     // Down three places: one command, one undo step.
@@ -4611,7 +4629,7 @@ fn project_save_and_open_roundtrip() {
     s.run("project.saveAs", &json!({"path": path.display().to_string()})).unwrap();
     let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": path.display().to_string()})).unwrap();
-    assert_eq!(t.map().layers.len(), 4);
+    assert_eq!(t.map().layers.len(), 5);
     let png = dir.join("map.png");
     t.run("share.exportMap", &json!({"path": png.display().to_string(), "width": 320, "height": 200})).unwrap();
     assert!(std::fs::metadata(&png).unwrap().len() > 1000);
@@ -4662,7 +4680,7 @@ fn project_extension_is_rgis_and_legacy_rgisx_opens() {
     std::fs::copy(&saved, &legacy).unwrap();
     let mut t = new_session(Project::default());
     t.run("project.open", &json!({"path": legacy.display().to_string()})).unwrap();
-    assert_eq!(t.map().layers.len(), 4);
+    assert_eq!(t.map().layers.len(), 5);
     for (name, is) in [("a.rgis", true), ("A.RGISX", true), ("a.rgismap", false), ("a.rgispkg", false), ("rgis", false)] {
         assert_eq!(rustgis_engine::project::is_project_file(name), is, "{name}");
     }
@@ -10650,8 +10668,7 @@ fn a_legend_takes_a_text_size() {
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "textSize": 9})).unwrap();
     assert_eq!(said(&s, mark), "");
-    // Added in a box too small for it: told whenever a text size is given, 9 included, as
-    // `"columns"` is; given nothing, it says nothing, as before.
+    // Added in a box too small for it: told with a text size given, 9 included, and with none.
     for pt in [40, 9] {
         let mark = s.notice_mark();
         s.run("layout.addElement", &json!({"kind": "legend", "textSize": pt, "x": 10, "y": 10, "w": 5, "h": 5})).unwrap();
@@ -10659,9 +10676,9 @@ fn a_legend_takes_a_text_size() {
     }
     let mark = s.notice_mark();
     s.run("layout.addElement", &json!({"kind": "legend", "x": 10, "y": 10, "w": 5, "h": 5})).unwrap();
-    assert_eq!(said(&s, mark), "", "nothing given, nothing said");
-    // With a size of its own, a box made too small for it says so too, in one column; at the
-    // default size a resize says nothing, as before.
+    assert!(said(&s, mark).contains("are left out"), "{}", said(&s, mark));
+    // A box made too small for it says so too, in one column, at a size of its own and at the
+    // default one, which the same box holds.
     s.run("layout.update", &json!({"element": id, "w": 150, "h": 150})).unwrap();
     s.run("layout.update", &json!({"element": id, "textSize": 40})).unwrap();
     let mark = s.notice_mark();
@@ -10670,7 +10687,10 @@ fn a_legend_takes_a_text_size() {
     s.run("layout.update", &json!({"element": id, "textSize": null, "w": 150, "h": 150})).unwrap();
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "w": 40, "h": 40})).unwrap();
-    assert_eq!(said(&s, mark), "", "a default legend is told on a resize only in columns");
+    assert_eq!(said(&s, mark), "", "it still fits");
+    s.run("layout.update", &json!({"element": id, "w": 5, "h": 5})).unwrap();
+    assert!(said(&s, mark).contains("are left out"), "{}", said(&s, mark));
+    s.run("layout.update", &json!({"element": id, "w": 40, "h": 40})).unwrap();
     // `null` columns or missing-value row changes nothing and says nothing; a `null` text size gives
     // 9 points back and is told, as a new size is.
     let mark = s.notice_mark();
@@ -10684,7 +10704,7 @@ fn a_legend_takes_a_text_size() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// A legend given `"columns"` says when its box doesn't hold them, and only then.
+/// A legend says when its box doesn't hold its columns, and only then.
 #[test]
 fn a_legends_columns_say_when_its_box_is_too_small() {
     let dir = std::env::temp_dir().join(format!("rustgis-legend-box-{}", std::process::id()));
@@ -10742,11 +10762,11 @@ fn a_legends_columns_say_when_its_box_is_too_small() {
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "w": 12})).unwrap();
     assert!(said(&s, mark).contains("they close up"), "{}", said(&s, mark));
-    // In one column a change of its box says nothing, as before columns.
+    // In one column a change of its box is told too.
     s.run("layout.update", &json!({"element": id, "w": 150, "h": 150, "columns": 1})).unwrap();
     let mark = s.notice_mark();
     s.run("layout.update", &json!({"element": id, "h": 15})).unwrap();
-    assert_eq!(said(&s, mark), "");
+    assert!(said(&s, mark).contains("its last rows or the ends of long labels are left out"), "{}", said(&s, mark));
     // Nothing listed: nothing to lose, in a box shorter than its title too.
     let mut empty = new_session(Project::default());
     empty.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
@@ -12435,6 +12455,64 @@ fn a_scan_warped_onto_its_points_is_placed_for_real() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// #5493: a scan turned by its EXIF orientation is drawn with its sides swapped, but its points and a click taken back are in
+/// the file's pixels. Apply keeps both sizes, and a click is bounded by the file's, before and after the project reopens.
+#[test]
+fn a_turned_scans_fit_keeps_the_files_own_sides() {
+    use image::ImageEncoder as _;
+    let dir = std::env::temp_dir().join(format!("rustgis-turned-fit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // 40 wide and 20 high in the file; EXIF 6 turns it a quarter, so it is shown 20 wide and 40 high.
+    let jpg = dir.join("plate.jpg");
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 95);
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+    exif.extend([6, 0, 0, 0, 0, 0, 0, 0]);
+    encoder.set_exif_metadata(exif).unwrap();
+    encoder
+        .write_image(
+            image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])).as_raw(),
+            40,
+            20,
+            image::ExtendedColorType::Rgb8,
+        )
+        .unwrap();
+    std::fs::write(&jpg, bytes).unwrap();
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": jpg.display().to_string()})).unwrap();
+    let name = "plate";
+    // Points in the file's pixels: ten metres a pixel.
+    let points: Vec<Value> = [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0), (10.0, 15.0)]
+        .iter()
+        .map(|&(c, r)| json!([c, r, 500_000.0 + 10.0 * c, 4_000_000.0 - 10.0 * r]))
+        .collect();
+    s.run(
+        "raster.georeference",
+        &json!({"layer": name, "transform": "affine", "pointsCrs": 32613, "points": points, "resampling": "nearest", "keepSource": true}),
+    )
+    .unwrap();
+    let fit = |s: &Session| s.map().layer_by_name(name).unwrap().raster.as_ref().unwrap().georef.clone().unwrap();
+    assert_eq!(fit(&s)["sourceSize"], json!([20, 40]), "the picture as it is shown");
+    assert_eq!(fit(&s)["sourceFileSize"], json!([40, 20]), "and the file's own sides");
+    // A place a click is taken back to: the file's pixel (30, 5) is inside, (5, 30) is not a pixel of a 40 × 20 file.
+    let click = |s: &mut Session, col: f64, row: f64| {
+        let (x, y) = (500_000.0 + 10.0 * col, 4_000_000.0 - 10.0 * row);
+        let at = rustgis_geom::utm::from_utm(13, true, x, y).unwrap();
+        s.run("raster.georefPixel", &json!({"layer": name, "lon": at.x, "lat": at.y}))
+    };
+    let ok = click(&mut s, 30.0, 5.0).unwrap();
+    assert!((ok["column"].as_f64().unwrap() - 30.0).abs() < 0.5 && (ok["row"].as_f64().unwrap() - 5.0).abs() < 0.5, "{ok}");
+    assert!(click(&mut s, 5.0, 30.0).unwrap_err().contains("outside the image"));
+    // The project saves both sizes and the reopened layer answers the same.
+    let text = serde_json::to_string(&s.project).unwrap();
+    let mut t = new_session(Project::default());
+    t.run("project.openText", &json!({"text": text})).unwrap();
+    assert_eq!(fit(&t)["sourceFileSize"], json!([40, 20]));
+    assert!(click(&mut t, 5.0, 30.0).unwrap_err().contains("outside the image"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// With `keepSource`, Apply adjusts the scan's own layer and keeps what it was fitted from: the file,
 /// the control points and the fit's choices. A second Apply starts from the file again, so it equals
 /// a first one with the same points (warps never stack), the layer keeps its identity, and the
@@ -12517,6 +12595,7 @@ fn applying_control_points_in_place_keeps_the_source_and_the_fit() {
     assert_eq!(l.path.as_deref(), Some(png.display().to_string().as_str()));
     assert!(l.embedded.is_none() && l.georef.is_some());
     assert_eq!(l.georef.as_ref().unwrap()["sourceSize"], json!([40, 20]), "the fit remembers the picture it was made on");
+    assert_eq!(l.georef.as_ref().unwrap()["sourceFileSize"], json!([40, 20]), "and the file's own sides, which a click is bounded by");
     let text = serde_json::to_string(&s.project).unwrap();
     let mut t = new_session(Project::default());
     t.run("project.openText", &json!({"text": text})).unwrap();
@@ -12681,6 +12760,75 @@ fn a_fitted_scan_answers_its_residuals_and_generates_the_definitive_layer_from_i
         assert!(e.contains("pixels are not loaded"), "{e}");
     }
     assert_eq!(s.map().layers.len(), n);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A fine `cellSize` can ask for a much larger output grid than the scan's file or the layer's current
+/// warp grid (#5498). First fit, refit, Generate Result and project reopen all count the requested
+/// output grid before reading the scan file or warping it; normal `cellSize` requests still succeed.
+#[test]
+fn georeference_refuses_fine_cell_size_before_reading_the_file() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-cellsize-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("plate.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    // 10 m per pixel on a 40 × 20 scan covers 400 × 200 m.
+    let points: Vec<Value> = [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0), (10.0, 15.0)]
+        .iter()
+        .map(|&(c, r)| json!([c, r, 500_000.0 + 10.0 * c, 4_000_000.0 - 10.0 * r]))
+        .collect();
+    let call = |extra: Value, cell: f64| {
+        let mut p = json!({
+            "layer": "plate",
+            "transform": "affine",
+            "pointsCrs": 32613,
+            "points": points,
+            "resampling": "nearest",
+            "cellSize": cell,
+        });
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        p
+    };
+
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    // First fit with a very fine cellSize is refused by the pre-admission budget check.
+    let e = s.run("raster.georeference", &call(json!({"keepSource": true}), 0.0001)).unwrap_err();
+    assert!(e.contains("too large to fit"), "{e}");
+
+    // Normal cellSize (5 m -> 80 × 40) succeeds.
+    let ok = s.run("raster.georeference", &call(json!({"keepSource": true}), 5.0)).unwrap();
+    assert_eq!((ok["width"].as_u64(), ok["height"].as_u64()), (Some(80), Some(40)), "{ok}");
+
+    let saved = serde_json::to_string(&s.project).unwrap();
+    // Remove the file so any call that tries to read it fails with a file error instead of the memory refusal.
+    std::fs::remove_file(&png).unwrap();
+    let e = s.run("raster.georeference", &call(json!({"keepSource": true}), 0.0001)).unwrap_err();
+    assert!(e.contains("too large to fit again"), "{e}");
+    let e = s.run("raster.georeference", &call(json!({"name": "copy"}), 0.0001)).unwrap_err();
+    assert!(e.contains("too large to make a layer from its file"), "{e}");
+
+    // Restore the file and reopen a project whose saved georef requests the fine cellSize.
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    let mut doc: Value = serde_json::from_str(&saved).unwrap();
+    doc.pointer_mut("/maps/0/layers/0/raster/georef").expect("saved fit")["cellSize"] = json!(0.0001);
+    let mut reopened = new_session(Project::default());
+    let _ = reopened.run("project.openText", &json!({"text": doc.to_string()}));
+    let rl = reopened.map().layer_by_name("plate").unwrap().raster.clone().unwrap();
+    assert!(rl.data.is_none(), "reopen should refuse without loading pixels");
+    assert!(rl.error.as_deref().is_some_and(|e| e.contains("too large to fit as the project opens")), "{:?}", rl.error);
+
+    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/scan_fit_cell_size.rgis")).unwrap();
+    let georef = fixture.maps[0].layers[0].raster.as_ref().unwrap().georef.as_ref().unwrap();
+    assert_eq!(georef["cellSize"], json!(7.5));
+
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -13579,6 +13727,65 @@ fn gdal_import_says_the_z_and_m_values_it_drops() {
         } else {
             assert!(zm.is_empty(), "{notices:?}");
         }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// GeoJSON Lines with list properties open whole through GDAL without dropping features (#5511).
+/// Skipped without GDAL.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn gdal_geojsonl_with_list_properties_opens_whole() {
+    if !rustgis_data::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    let dir = std::env::temp_dir().join(format!("rustgis-engine-gdal-lists-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let seq = dir.join("lists.geojsonl");
+    std::fs::write(
+        &seq,
+        "{\"type\":\"Feature\",\"properties\":{\"a\":[\"u\",\"v\"]},\"geometry\":{\"type\":\"Point\",\"coordinates\":[5.1,52.1]}}\n\
+         {\"type\":\"Feature\",\"properties\":{\"a\":[\"x\"]},\"geometry\":{\"type\":\"Point\",\"coordinates\":[5.2,52.2]}}\n",
+    )
+    .unwrap();
+    for stream in [false, true] {
+        let mut s = new_session(Project::default());
+        let mark = s.notice_mark();
+        let r = s.run("layer.addData", &json!({"path": seq.display().to_string(), "stream": stream})).unwrap();
+        let notices = s.notices_since(mark);
+        assert!(
+            !notices.iter().any(|n| n.text.contains("left out") || n.loss() == Some(rustgis_data::loss::LossCode::DroppedFeature)),
+            "stream={stream}: {notices:?}"
+        );
+        let id = r["layer"].as_u64().unwrap() as u32;
+        let l = s.map().layer(id).unwrap();
+        let mut values: Vec<Value> = if stream {
+            let src = l.source.as_ref().unwrap();
+            let fgb = rustgis_data::source::open_path(std::path::Path::new(src.path.as_deref().unwrap()), None).unwrap();
+            let batch = fgb.read(&rustgis_data::source::Request { extent: None, limit: 10, own: None }).unwrap();
+            let idx = fgb.info().fields.iter().position(|f| f.name == "a").unwrap();
+            batch
+                .features
+                .iter()
+                .map(|f| match &f.attrs[idx] {
+                    rustgis_data::Value::Text(t) => serde_json::from_str(t).unwrap(),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        } else {
+            assert_eq!(l.dataset.features.len(), 2);
+            let idx = l.dataset.fields.iter().position(|f| f.name == "a").unwrap();
+            l.dataset
+                .features
+                .iter()
+                .map(|f| match &f.attrs[idx] {
+                    rustgis_data::Value::Text(t) => serde_json::from_str(t).unwrap(),
+                    other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        };
+        values.sort_by_key(ToString::to_string);
+        assert_eq!(values, vec![json!(["u", "v"]), json!(["x"])], "stream={stream}");
     }
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -16716,4 +16923,203 @@ fn area_archive_restore_cannot_invalidate_a_saved_filter() {
     let result = session.run("data.archiveRestore", &json!({"layer":"Archived area","time":0}));
     assert!(result.is_err_and(|error| error.to_string().contains("area is ambiguous")));
     assert_eq!(session.map().layer(id).unwrap().dataset.features[0], clean);
+}
+
+/// A GTFS zip whose `stop_times.txt` expands past the 1,024 MiB member limit still opens the other
+/// tables (`stops.txt`, `routes.txt`, `trips.txt`) across `layer.addData`, `layer.addDataBytes` and
+/// picking a single `"layer"`, and emits a `dropped.over-limit` notice naming the skipped table,
+/// its size and the limit (#5515). A clean GTFS zip opens all four tables without that notice.
+#[test]
+fn a_gtfs_zip_with_an_oversized_table_opens_the_other_tables_with_a_loss_notice() {
+    use base64::Engine;
+    use rustgis_data::loss::LossCode;
+
+    let files = vec![
+        ("routes.txt".into(), b"route_id,route_short_name\nr1,Main\n".to_vec()),
+        ("stop_times.txt".into(), b"trip_id,stop_id\nt1,s1\n".to_vec()),
+        ("stops.txt".into(), b"stop_id,stop_name,stop_lat,stop_lon\ns1,Central,35.1,-89.9\n".to_vec()),
+        ("trips.txt".into(), b"route_id,trip_id\nr1,t1\n".to_vec()),
+    ];
+    let clean = rustgis_data::zip::write(&files).unwrap();
+    let mut oversized = clean.clone();
+    let mut at = 0;
+    while let Some(i) = oversized.get(at..).and_then(|z| z.windows(4).position(|w| w == b"PK\x01\x02")).map(|i| at + i) {
+        let len = usize::from(u16::from_le_bytes([oversized[i + 28], oversized[i + 29]]));
+        let name = String::from_utf8_lossy(&oversized[i + 46..i + 46 + len]).into_owned();
+        if name == "stop_times.txt" {
+            oversized[i + 24..i + 28].copy_from_slice(&(1033u32 << 20).to_le_bytes());
+        }
+        at = i + 46;
+    }
+
+    let dir = std::env::temp_dir().join(format!("rustgis-gtfs-over-limit-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("transit.zip");
+    std::fs::write(&path, &oversized).unwrap();
+
+    // 1. layer.addData from a file path.
+    let mut s = new_session(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string()})).unwrap();
+    assert_eq!(s.map().layers.len(), 1, "stops.txt opens as a point layer");
+    let tables: Vec<&str> = s.project.tables.iter().map(|t| t.dataset.name.as_str()).collect();
+    assert_eq!(tables, ["routes", "trips"], "{tables:?}");
+    let notices = s.notices_since(mark);
+    assert!(
+        notices.iter().any(|n| n.loss() == Some(LossCode::DroppedOverLimit)
+            && n.text.contains("stop_times.txt")
+            && n.text.contains("1033 MiB")
+            && n.text.contains("1024 MiB")),
+        "{notices:?}"
+    );
+
+    // 2. layer.addDataBytes.
+    let mut s = new_session(Project::default());
+    let mark = s.notice_mark();
+    let data = base64::engine::general_purpose::STANDARD.encode(&oversized);
+    s.run("layer.addDataBytes", &json!({"fileName": "transit.zip", "data": data})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
+    assert_eq!(s.project.tables.len(), 2);
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedOverLimit)
+            && n.text.contains("stop_times.txt")
+            && n.text.contains("1033 MiB")
+            && n.text.contains("1024 MiB")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+
+    // 3. layer.addData picking a single layer still forwards the archive-wide notice.
+    let mut s = new_session(Project::default());
+    let mark = s.notice_mark();
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "layer": "stops"})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss() == Some(LossCode::DroppedOverLimit)
+            && n.text.contains("stop_times.txt")
+            && n.text.contains("1033 MiB")
+            && n.text.contains("1024 MiB")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+
+    // 4. Clean GTFS zip opens all four with no DroppedOverLimit notice.
+    let mut s = new_session(Project::default());
+    let mark = s.notice_mark();
+    let data = base64::engine::general_purpose::STANDARD.encode(&clean);
+    s.run("layer.addDataBytes", &json!({"fileName": "transit.zip", "data": data})).unwrap();
+    assert_eq!(s.map().layers.len(), 1);
+    assert_eq!(s.project.tables.len(), 3);
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(LossCode::DroppedOverLimit)), "{:?}", s.notices_since(mark));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A place on a fitted scan is taken back to the file's pixel through the layer's kept fit (#5493): the pixel whose map
+/// position is the place, for every transform and whether the fit's system is the output's or another one.
+#[test]
+fn a_place_on_a_fitted_scan_is_taken_back_to_its_file_pixel() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-pixel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("plate.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    // A turned and sheared placement, so the way back is not a shift.
+    let place = |c: f64, r: f64| (500_000.0 + 10.0 * c + 2.0 * r, 4_000_000.0 - 10.0 * r + 1.0 * c);
+    let points: Vec<Value> = [0.0, 13.0, 26.0, 40.0]
+        .iter()
+        .flat_map(|&c| [0.0, 7.0, 13.0, 20.0].map(|r| (c, r)))
+        .map(|(c, r)| {
+            let (x, y) = place(c, r);
+            json!([c, r, x, y])
+        })
+        .collect();
+    let utm = rustgis_data::raster::Crs::parse_coded("32613").unwrap();
+    let lonlat = |x: f64, y: f64| {
+        let at = utm.transformer().unwrap().to_lonlat(rustgis_geom::Coord::new(x, y)).unwrap();
+        (at.x, at.y)
+    };
+    for (transform, crs) in [
+        ("similarity", None),
+        ("affine", None),
+        ("projective", None),
+        ("polynomial2", None),
+        ("polynomial3", None),
+        ("spline", None),
+        ("affine", Some(4326)),
+    ] {
+        let mut s = world();
+        s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+        let mut ask = json!({"layer": "plate", "transform": transform, "pointsCrs": 32613, "points": points, "keepSource": true});
+        if let Some(crs) = crs {
+            ask["crs"] = json!(crs);
+        }
+        s.run("raster.georeference", &ask).unwrap();
+        // Similarity can't hold the shear: only the others are exact, and the check is on the ones that can.
+        let exact = transform != "similarity";
+        for (c, r) in [(1.0, 1.0), (20.0, 10.0), (38.5, 18.25), (10.0, 15.0)] {
+            let (x, y) = place(c, r);
+            let (lon, lat) = lonlat(x, y);
+            let got = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": lon, "lat": lat}));
+            if !exact {
+                assert!(got.is_ok(), "{transform}: {got:?}");
+                continue;
+            }
+            let got = got.unwrap_or_else(|e| panic!("{transform} {crs:?} ({c}, {r}): {e}"));
+            let (gc, gr) = (got["column"].as_f64().unwrap(), got["row"].as_f64().unwrap());
+            assert!((gc - c).abs() < 0.02 && (gr - r).abs() < 0.02, "{transform} {crs:?}: ({c}, {r}) came back as ({gc}, {gr})");
+        }
+        // Past the image's edge, or anywhere off the scan, is refused, and the layers stay as they are.
+        let (x, y) = place(60.0, 10.0);
+        let (lon, lat) = lonlat(x, y);
+        let e = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": lon, "lat": lat})).unwrap_err();
+        assert!(e.contains("outside the image"), "{e}");
+    }
+    // A scan with no fit kept, a missing layer and parameters that are not numbers are errors, not panics.
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    let before = s.map().layers.len();
+    let e = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": 1, "lat": 2})).unwrap_err();
+    assert!(e.contains("no fit kept"), "{e}");
+    for p in [
+        json!({"layer": "nope", "lon": 1, "lat": 2}),
+        json!({"layer": "plate"}),
+        json!({"layer": "plate", "lon": "x", "lat": null}),
+        json!({"lon": 1, "lat": 2}),
+    ] {
+        assert!(s.run("raster.georefPixel", &p).is_err(), "{p}");
+    }
+    assert_eq!(s.map().layers.len(), before);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A scan fitted across the antimeridian is found from the longitude a globe reports (within ±180°) as from the one it is
+/// drawn at (#5493).
+#[test]
+fn a_place_past_180_degrees_on_a_fitted_scan_is_taken_back_from_either_longitude() {
+    let dir = std::env::temp_dir().join(format!("rustgis-georef-pixel-180-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("plate.png");
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(40, 20, |x, y| image::Rgb([x as u8, y as u8, 9])))
+        .save_with_format(&png, image::ImageFormat::Png)
+        .unwrap();
+    let points: Vec<Value> = [(0.0, 0.0), (40.0, 0.0), (0.0, 20.0), (40.0, 20.0), (20.0, 10.0)]
+        .iter()
+        .map(|&(c, r)| json!([c, r, 178.0 + 0.1 * c, 50.0 - 0.1 * r]))
+        .collect();
+    let mut s = world();
+    s.run("layer.addData", &json!({"path": png.display().to_string()})).unwrap();
+    s.run("raster.georeference", &json!({"layer": "plate", "transform": "affine", "points": points, "keepSource": true})).unwrap();
+    // Pixel (35, 10) is at 181.5°, which a globe reports as -178.5°.
+    for lon in [181.5, -178.5] {
+        let got = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": lon, "lat": 49.0})).unwrap();
+        assert!((got["column"].as_f64().unwrap() - 35.0).abs() < 0.02, "{lon}: {got}");
+    }
+    let e = s.run("raster.georefPixel", &json!({"layer": "plate", "lon": 100.0, "lat": 49.0})).unwrap_err();
+    assert!(e.contains("outside the image"), "{e}");
+    std::fs::remove_dir_all(&dir).ok();
 }

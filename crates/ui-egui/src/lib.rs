@@ -22,6 +22,7 @@ mod assistantpictures;
 mod autosave;
 mod backstage;
 mod bookmarkpane;
+mod calcread;
 mod catalogsui;
 mod chrome;
 mod comets;
@@ -4495,6 +4496,16 @@ impl RustGisApp {
         RustGisApp::new(s)
     }
 
+    /// [`Self::with_sample`] without its disputed areas: tests that list the layers don't depend on
+    /// the worldview, which every test in the process shares.
+    #[cfg(test)]
+    pub(crate) fn with_four_layer_sample() -> Self {
+        let mut app = Self::with_sample();
+        let ids: Vec<u32> = app.session.map().layers.iter().filter(|l| l.name == "Disputed areas").map(|l| l.id).collect();
+        app.session.map_mut().remove_layers(&ids);
+        app
+    }
+
     /// Applies the worldview preference, downloading its countries if they aren't at hand; an
     /// untouched sample project's countries follow it.
     fn apply_worldview(&mut self) {
@@ -5931,6 +5942,8 @@ impl RustGisApp {
             self.map.cancel_sketch();
             // Esc chooses Explore: a plugin's pick stops waiting for the map, as for any tool.
             pluginpanel::cancel_pick(self);
+            // And so does a row's Edit in the Georeference section: the key never reaches that pane.
+            analysispane::georef_cancel_edit(&mut self.workflow);
         }
         if let Err(e) = &r {
             self.command_failed(id, e, notice_mark);
@@ -6408,7 +6421,7 @@ impl RustGisApp {
             Self::record_full_file_database(&mut again, "path");
             finished = again;
             (id, &finished)
-        } else if matches!(id, "raster.reliefPreset" | "labels.placement") {
+        } else if matches!(id, "raster.reliefPreset" | "labels.placement" | "select.byAttributes") {
             // A relief preset is named: a saved one lives in this app's preferences, and a
             // built-in one may change between versions. The step holds the settings it applied (those
             // given with it, as they are), so a replay elsewhere lights the layer the same.
@@ -6420,8 +6433,9 @@ impl RustGisApp {
                     o.insert("settings".into(), Value::Object(settings));
                 }
             }
-            // The Label Weights window names its layer by id, which another map's layer can have: the
-            // step names it by its name, unless another layer of the map shares that name (case aside).
+            // The Label Weights window and Select By Attributes name their layer by id, which another
+            // map's layer can have: the step names it by its name, unless another layer of the map
+            // shares that name (case aside).
             // Then a name would replay on the first of them, so the id is kept and that is said, once a
             // recording for each name (on another map the id may be another layer's).
             match Self::layer_named_in(self.session.map(), params) {
@@ -8969,27 +8983,24 @@ impl RustGisApp {
                 if p.get("table").is_some_and(|t| !t.is_null()) {
                     let i = self.session.table_index(p)?;
                     let id = self.session.project.tables.get(i).map(|t| t.id).ok_or("no such table")?;
+                    if self.dialogs.asked_again(which, &self.session, Some(id), None) {
+                        return Ok(Value::Null);
+                    }
                     self.dialogs.open_on_table(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
-                // Add Field and Calculate Field opened from a layer table act on its layer, like
-                // Calculate Geometry; the dialog keeps it while it is open.
-                if matches!(which, "addField" | "calculateField") && p.get("layer").is_some_and(|v| !v.is_null()) {
+                // Add Field, Calculate Field and Select By Attributes opened from a layer table act on
+                // its layer, like Calculate Geometry; the dialog keeps it while it is open. Select By
+                // Attributes opened as a failure's fix targets the layer that failed.
+                if matches!(which, "addField" | "calculateField" | "selectByAttributes") && p.get("layer").is_some_and(|v| !v.is_null()) {
                     let id = self.session.layer_id(p)?;
+                    if self.dialogs.asked_again(which, &self.session, None, Some(id)) {
+                        return Ok(Value::Null);
+                    }
                     self.dialogs.open_on_layer(which, &self.session, id)?;
                     return Ok(Value::Null);
                 }
-                // Select By Attributes opened as a failure's fix targets the layer that failed.
-                let select_layer = if which == "selectByAttributes" && p.get("layer").is_some_and(|v| !v.is_null()) {
-                    let id = self.session.layer_id(p)?;
-                    self.session.map().layer(id).map(|l| l.name.clone())
-                } else {
-                    None
-                };
                 self.dialogs.open(which, &self.session)?;
-                if let Some(layer) = select_layer {
-                    self.dialogs.layer = layer;
-                }
                 // Rename Map / Rename Layout remember which one (`target`, by name; default the
                 // one in view), so renaming another from the Browser leaves the view alone.
                 if matches!(which, "renameMap" | "renameLayout") {
@@ -13066,6 +13077,22 @@ mod record_tests {
         assert_eq!(said(&app), 1);
     }
 
+    /// Select By Attributes gives its layer by id: the step has the layer's name, for another map,
+    /// unless another layer shares it.
+    #[test]
+    fn a_select_by_attributes_step_names_its_layer() {
+        let mut app = RustGisApp::with_sample();
+        let [rivers, lakes] = ["Rivers", "Lakes"].map(|name| app.session.map().layer_by_name(name).unwrap().id);
+        app.ws.recording = Some(Vec::new());
+        let select = json!({"layer": rivers, "where": "name IS NOT NULL", "mode": "new"});
+        app.run("select.byAttributes", select.clone()).unwrap();
+        app.session.map_mut().layers.iter_mut().find(|l| l.id == lakes).unwrap().name = "Rivers".into();
+        app.run("select.byAttributes", select).unwrap();
+        let layers: Vec<_> = app.ws.recording.iter().flatten().map(|s| s.params["layer"].clone()).collect();
+        assert_eq!(layers, [json!("Rivers"), json!(rivers)]);
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Two layers are named Rivers")).count(), 1);
+    }
+
     /// The actual URL completion receiver says when a successful download cannot be recorded.
     /// Failed and revoked deliveries neither add a layer nor claim a recording omission.
     #[test]
@@ -14004,7 +14031,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as V};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
         for i in 0..3u64 {
-            ds.features.push_row(Feature { id: i + 1, geometry: None, attrs: vec![V::Int(i as i64), V::Text("x".into())] });
+            ds.features.push_row(Feature::new(i + 1, None, vec![V::Int(i as i64), V::Text("x".into())]));
         }
         let bytes = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let mut app = RustGisApp::with_sample();
@@ -14573,7 +14600,7 @@ mod record_tests {
         use rustgis_engine::render::rustgis_tiles::cache;
         use std::io::{Read, Write};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer), Field::new("b", FieldType::Text)]);
-        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7), Cell::Text("x".into())] });
+        ds.features.push_row(Feature::new(1, None, vec![Cell::Int(7), Cell::Text("x".into())]));
         let body = rustgis_engine::data::source::parquet::write(&ds).unwrap();
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let origin = format!("http://{}", server.local_addr().unwrap());
@@ -14623,7 +14650,7 @@ mod record_tests {
                     char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
                 })
                 .collect();
-            ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+            ds.features.push_row(Feature::new(i, None, vec![Cell::Int(i as i64), Cell::Text(b)]));
         }
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         let mut app = RustGisApp::with_sample();
@@ -14942,7 +14969,7 @@ mod record_tests {
         use rustgis_engine::data::{Dataset, Feature, Field, FieldType, GeometryType, Value as Cell};
         let _turn = crate::fetching::turn();
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("a", FieldType::Integer)]);
-        ds.features.push_row(Feature { id: 1, geometry: None, attrs: vec![Cell::Int(7)] });
+        ds.features.push_row(Feature::new(1, None, vec![Cell::Int(7)]));
         let slow = crate::fetching::slow_ranges(rustgis_engine::data::source::parquet::write(&ds).unwrap());
         // Held: nothing lands while what was started is looked at.
         slow.open.store(false, std::sync::atomic::Ordering::Relaxed);
