@@ -238,11 +238,14 @@ fn layer_geojson(inputs: &dyn Inputs, key: &str, name: &str, fields: &mut InputF
     if sel.is_empty() {
         return encode(ds);
     }
+    // The selected rows as columns, sharing the parts whose every row is selected, rather than a
+    // copy of them as rows beside the GeoJSON made from them (#4678).
+    let Ok(selected) = ds.features.subset_keeping_ids(sel, |_| Ok::<(), std::convert::Infallible>(()));
     let sub = rustgis_data::Dataset {
         name: ds.name.clone(),
         geometry_type: ds.geometry_type,
         fields: ds.fields.clone(),
-        features: sel.iter().filter_map(|&i| ds.features.row(i).map(|f| f.to_feature())).collect(),
+        features: selected,
         source: None,
         dbf_encoding: None,
         crs: None,

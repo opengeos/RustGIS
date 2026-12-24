@@ -2058,19 +2058,24 @@ impl Table {
         spare_ids.saturating_add(spare_geoms).saturating_add(spare_cols)
     }
 
-    /// Unused row-slot bytes the unfinished last part would hold right after appending one row of
-    /// `width` values, computed before the growth allocation happens.
-    pub(crate) fn next_push_spare_bytes(&self, width: usize) -> usize {
-        let ncols = self.ncols.max(width);
-        if !self.appends_to_tail() || self.parts.last().is_none_or(|p| !p.is_owned()) {
-            if let Some(p) = self.spare.front() {
+    /// Unused row-slot bytes the unfinished last part would hold right after
+    /// [`Table::try_push_row`] appends one row of `width` values, computed before the growth
+    /// allocation happens. A table another owner shares is detached first, without its
+    /// reservation, so the row starts a part of its own of one row.
+    pub(crate) fn next_push_spare_bytes(table: &Arc<Self>, width: usize) -> usize {
+        if Arc::strong_count(table) > 1 {
+            return 0;
+        }
+        let ncols = table.ncols.max(width);
+        if !table.appends_to_tail() || table.parts.last().is_none_or(|p| !p.is_owned()) {
+            if let Some(p) = table.spare.front() {
                 let cap = p.capacity().max(1);
                 return cap.saturating_sub(1).saturating_mul(row_bytes(ncols));
             }
             // A fresh part starts with capacity 1, so its first row leaves no spare slots.
             return 0;
         }
-        let Some(p) = self.parts.last() else { return 0 };
+        let Some(p) = table.parts.last() else { return 0 };
         let next_len = p.len().saturating_add(1);
         if next_len >= PART {
             return 0;
@@ -2463,13 +2468,18 @@ impl Table {
         Ok(Table { starts: self.starts.clone(), uniform: self.uniform, ncols: self.ncols, parts, ..Table::default() })
     }
 
-    /// The rows `rows` lists as new rows with ids numbered from 1, or None unless they are in
-    /// ascending order, each once and each a row of this table. A part whose rows are all listed is
-    /// shared, its geometry and columns not copied; the listed rows of the other parts are copied
-    /// into new parts, their columns encoded as a reader's are, so a copy takes no more than its
-    /// rows did. `step` is told how many listed rows each part of this table gave, and stops the
-    /// copy with its error.
-    pub(crate) fn subset<E>(&self, rows: &[usize], step: &mut dyn FnMut(usize) -> Result<(), E>) -> Option<Result<Table, E>> {
+    /// The rows `rows` lists as new rows, with their own ids when `keep_ids` and ids numbered from 1
+    /// otherwise, or None unless they are in ascending order, each once and each a row of this
+    /// table. A part whose rows are all listed is shared, its geometry and columns not copied (and
+    /// its ids, when kept); the listed rows of the other parts are copied into new parts, their
+    /// columns encoded as a reader's are, so a copy takes no more than its rows did. `step` is told
+    /// how many listed rows each part of this table gave, and stops the copy with its error.
+    pub(crate) fn subset<E>(
+        &self,
+        rows: &[usize],
+        keep_ids: bool,
+        step: &mut dyn FnMut(usize) -> Result<(), E>,
+    ) -> Option<Result<Table, E>> {
         if !rows.windows(2).all(|w| w.first() < w.get(1)) || rows.last().is_some_and(|&r| r >= self.len()) {
             return None;
         }
@@ -2496,13 +2506,13 @@ impl Table {
             }
             if listed.len() == part.len() && part.cols.len() == self.ncols {
                 copied.flush(&mut out.parts);
-                let ids = (0..part.len()).map(|_| next_id()).collect();
-                out.parts.push(Part { ids: Arc::new(ids), geoms: Arc::clone(&part.geoms), cols: part.cols.clone() });
+                let ids = if keep_ids { Arc::clone(&part.ids) } else { Arc::new((0..part.len()).map(|_| next_id()).collect()) };
+                out.parts.push(Part { ids, geoms: Arc::clone(&part.geoms), cols: part.cols.clone() });
                 continue;
             }
             for &r in listed {
                 let i = r.saturating_sub(start);
-                copied.ids.push(next_id());
+                copied.ids.push(if keep_ids { part.ids.get(i).copied().unwrap_or_default() } else { next_id() });
                 copied.geoms.push(part.geoms.get(i).cloned().flatten());
                 for (k, col) in copied.cols.iter_mut().enumerate() {
                     col.push(part.cols.get(k).and_then(|c| c.cloned(i)).unwrap_or(Value::Null));
@@ -3044,10 +3054,10 @@ mod tests {
         let t = Table::from_rows(source.clone());
         // Half the first part, all of the second, then the third's last row and the tail.
         let listed: Vec<usize> = (0..PART).step_by(2).chain(PART..PART * 2).chain(PART * 3 - 1..PART * 3 + 10).collect();
-        let s = t.subset(&listed, &mut |_| Ok::<(), ()>(())).unwrap().unwrap();
+        let s = t.subset(&listed, false, &mut |_| Ok::<(), ()>(())).unwrap().unwrap();
         // Rows out of order, repeated or past the last are refused.
         for bad in [&[2, 1][..], &[1, 1], &[PART * 3 + 10]] {
-            assert!(t.subset(bad, &mut |_| Ok::<(), ()>(())).is_none(), "{bad:?}");
+            assert!(t.subset(bad, false, &mut |_| Ok::<(), ()>(())).is_none(), "{bad:?}");
         }
         assert_eq!(s.len(), listed.len());
         // Half a part copied, a part shared, one row copied, the short tail shared.
@@ -3434,7 +3444,7 @@ mod tests {
 
     /// `try_push_row` grows each part fallibly, packs full parts as `push` does, widens columns
     /// when a later row is wider, detaches a shared snapshot without copying its buffers, and
-    /// predicts the unfinished part's spare capacity accurately.
+    /// predicts the unfinished part's spare capacity accurately, after a clone too.
     #[test]
     fn try_push_row_grows_fallibly_packs_full_parts_and_tracks_tail_spare() {
         let row = |i: usize| Feature {
@@ -3464,6 +3474,14 @@ mod tests {
         assert_eq!(features.width(), 3);
         assert_eq!(features.row(0).map(|r| r.value(2)), Some(ValueRef::Null));
         assert_eq!(features.row(n).map(|r| r.to_feature()), Some(wide));
+
+        // So does a clone sharing the table: the next row starts a part of its own, of one row.
+        let shared = features.clone();
+        let predicted = features.next_push_spare_bytes(3);
+        let after = Feature { id: (n + 2) as u64, geometry: None, attrs: vec![Value::Int(1), Value::Text("E".into()), Value::Bool(false)] };
+        features.try_push_row(after).unwrap();
+        assert_eq!(features.tail_spare_bytes(), predicted, "after a clone");
+        assert_eq!((shared.len(), features.len()), (n + 1, n + 2));
     }
 
     #[test]

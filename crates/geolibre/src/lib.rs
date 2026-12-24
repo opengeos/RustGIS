@@ -914,7 +914,10 @@ struct InputFields {
 fn vector_bytes(ds: &Dataset, rows: &[usize], crs: Crs, tf: &Transformer, fields: &mut InputFields) -> Result<(Vec<u8>, usize), String> {
     let mut out = ds.clone();
     if !rows.is_empty() {
-        out.features = rows.iter().filter_map(|&r| ds.features.row(r).map(|f| f.to_feature())).collect();
+        // The selected rows as columns, sharing the parts whose every row is selected, rather than
+        // a copy of them as rows beside the GeoJSON made from them (#4678).
+        let Ok(selected) = ds.features.subset_keeping_ids(rows, |_| Ok::<(), std::convert::Infallible>(()));
+        out.features = selected;
     }
     // A layer in a local engineering system has no place on the Earth: written as before.
     let held = if ds.coord_crs() == Crs::Engineering { Crs::LonLat } else { ds.coord_crs() };
