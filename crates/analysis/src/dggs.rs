@@ -1068,7 +1068,8 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                     return Err(control::Cancelled.into());
                 }
                 match ds.features.geometry(r) {
-                    Some(Geometry::Polygon(polys)) if !polys.is_empty() => {
+                    // A polygon with no vertex in any part is an empty one, not a part left out.
+                    Some(Geometry::Polygon(polys)) if polys.iter().flatten().flatten().next().is_some() => {
                         // A polygon whose outline isn't a ring is left out; so is a hole that isn't one.
                         for poly in polys {
                             if !poly.first().is_some_and(|r| usable(r)) {
@@ -1081,11 +1082,13 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                     }
                     // A point's or a line's extent. With no vertex, like a polygon with no parts, it
                     // has nothing to cover, as a feature with no geometry has. With vertices and
-                    // none of them a number, its place can't be read; with some of them not a
-                    // number, the extent is of its other vertices alone.
+                    // none of them a number, its place can't be read, as a point's past a pole
+                    // can't; with some of them not a number, the extent is of its other vertices
+                    // alone.
                     Some(other) => {
                         let e = other.extent();
-                        if !e.is_empty() {
+                        let past_a_pole = matches!(other, Geometry::Point(c) if c.y.abs() > 90.0);
+                        if !e.is_empty() && !past_a_pole {
                             extent = extent.union(&e);
                             partial += usize::from(!other.is_finite());
                         } else if other.coord_count() == 0 {
