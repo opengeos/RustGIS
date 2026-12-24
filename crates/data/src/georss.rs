@@ -448,6 +448,15 @@ mod tests {
             said("usgs.atom", atom),
             [["usgs: GeoRSS details this reader doesn't keep were left out: author on 1 item, elev on 1 item"]]
         );
+        // A second place of another kind is a place the reader doesn't keep: a polygon beside
+        // the point it reads, a W3C point beside the line it reads.
+        let second = r#"<rss version="2.0" xmlns:georss="http://www.georss.org/georss" xmlns:geo="http://www.w3.org/2003/01/geo/wgs84_pos#">
+<channel><item><title>Both</title><georss:point>38.91 43.7259</georss:point>
+<georss:polygon>45 -110 46 -110 46 -111 45 -110</georss:polygon></item>
+<item><title>Fault</title><georss:line>45 -110 46 -111</georss:line><geo:lat>45</geo:lat><geo:long>-110</geo:long></item>
+</channel></rss>"#;
+        let places = "s: GeoRSS details this reader doesn't keep were left out: lat on 1 item, long on 1 item, polygon on 1 item";
+        assert_eq!(said("s.rss", second), [vec![places.to_string()], Vec::new()]);
         // Everything read and nothing else: no notice, and each spelling's value is kept.
         let layers = read("c.atom", clean.as_bytes()).unwrap();
         let notes: Vec<&str> = layers.iter().flat_map(|(_, r)| r.messages.texts()).collect();
