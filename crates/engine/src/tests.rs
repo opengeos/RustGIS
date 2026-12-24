@@ -756,12 +756,13 @@ fn a_copy_hands_over_the_losses_its_queue_let_go() {
     for i in 0..200 {
         copy.notify(format!("notice {i}"), false);
     }
-    let said = copy.take_said("out.pdf");
+    let said = copy.take_said(String::from("out.pdf").into());
     assert_eq!(said.len(), 202);
     let counts: Vec<_> = said.iter().skip(200).map(|n| (n.loss(), n.text.as_str())).collect();
     assert_eq!(counts[0].0, Some(LossCode::DroppedRing));
     assert!(counts[0].1.starts_with("out.pdf: 2 earlier notice(s) of a loss aren't shown (dropped.ring): "), "{counts:?}");
     assert_eq!(counts[1], (None, "out.pdf: 1 earlier notice(s) aren't shown"));
+    assert!(said.iter().skip(200).all(|n| n.localized.is_some()), "the counts can be translated");
     let mut s = Session::new(Project::default());
     for notice in said {
         s.relay_notice(notice);
@@ -774,16 +775,16 @@ fn a_copy_hands_over_the_losses_its_queue_let_go() {
     for i in 0..200 {
         s.notify(format!("notice {i}"), false);
     }
-    let since = s.said_since(mark, &given, "Edit");
+    let since = s.said_since(mark, &given, String::from("Edit").into());
     assert_eq!(since.len(), 201);
     assert!(since[200].text.starts_with("Edit: 1 earlier notice(s) of a loss aren't shown (dropped.ring): "), "{}", since[200].text);
     // What it says next is its own, and one that lost nothing says nothing more.
     copy.notify("later", false);
-    assert_eq!(copy.take_said("out.pdf").iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["later"]);
+    assert_eq!(copy.take_said(String::from("out.pdf").into()).iter().map(|n| n.text.as_str()).collect::<Vec<_>>(), ["later"]);
     for i in 0..201 {
         copy.notify(format!("notice {i}"), false);
     }
-    assert!(copy.take_said("out.pdf").iter().all(|n| n.loss().is_none()));
+    assert!(copy.take_said(String::from("out.pdf").into()).iter().all(|n| n.loss().is_none()));
 }
 
 #[test]

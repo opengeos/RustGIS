@@ -2538,7 +2538,7 @@ pub(crate) fn script_table(
     });
     let result = answer.clone().and_then(|answer| {
         let output = s.project.table(id).ok_or("no such table")?.dataset.clone();
-        Ok((output, answer, s.said_since(mark, &given, command)))
+        Ok((output, answer, s.said_since(mark, &given, command.to_string().into())))
     });
     if let Some(Ahead::Recording(ran)) = &mut s.tools_ahead {
         ran.push(RanAhead::Table(Box::new(ScriptTableEdit {
@@ -2578,7 +2578,7 @@ pub(crate) fn table_ahead(s: &Session, command: &str, p: &Json) -> Result<Option
             copy.map_mut().editing.settings.enabled = editing;
             let answer = handler(&mut copy, &p)?;
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            let said = copy.take_said(name);
+            let said = copy.take_said(crate::notice_text::NoticeText::term(name));
             let output = copy.project.tables.into_iter().next().ok_or("no such table")?.dataset;
             Ok((output, answer, said))
         })();
@@ -2633,7 +2633,7 @@ fn layer_schema_ahead(s: &Session, command: &str, p: &Json) -> Result<super::rea
                     Ok::<_, String>((fields, range))
                 })
                 .transpose()?;
-            Ok((output, answer, copy.take_said(name), diagram_range))
+            Ok((output, answer, copy.take_said(crate::notice_text::NoticeText::term(name)), diagram_range))
         })();
         LayerSchema { opened, id, instance, input, result }
     }))

@@ -653,7 +653,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<super::exports::Work
         // A return spends its package: the rows it gave are let go once the return is written.
         let spent = spent_package(&copy);
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
-        let (errors, other): (Vec<_>, Vec<_>) = copy.take_said(&path).into_iter().partition(|n| n.error);
+        let (errors, other): (Vec<_>, Vec<_>) = copy.take_said(path.clone().into()).into_iter().partition(|n| n.error);
         let diagnostics = errors.into_iter().map(|n| (n.severity, n.text)).collect();
         let next = copy.project;
         let change = (before != (next.origin_id.clone(), area_ids(&next))).then_some((next.origin_id, next.offline_areas));

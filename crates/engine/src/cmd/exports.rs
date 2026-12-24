@@ -773,7 +773,7 @@ fn say_refused_losses(s: &mut Session, written_path: Option<&str>, losses: &[(ru
                 ("path", path.to_string().into()),
                 ("count", count.to_string().into()),
                 ("code", spec.id.to_string().into()),
-                ("meaning", spec.meaning.to_string().into()),
+                ("meaning", crate::notice_text::NoticeText::term(spec.meaning)),
             ],
         );
         s.notify_loss(*code, text);
@@ -1013,7 +1013,10 @@ pub(crate) fn drawn_on(copy: &mut Session, written: Result<Value, String>, path:
 /// and its loss code, to say again where the export lands ([`Session::take_said`]). `path` names
 /// the file in the counts of those the copy no longer keeps.
 pub(crate) fn copy_notices_coded(copy: &mut Session, path: &str) -> Vec<(rustgis_data::diagnostics::Severity, rustgis_data::loss::Note)> {
-    copy.take_said(path).into_iter().map(|n| (n.severity, rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None })).collect()
+    copy.take_said(path.to_string().into())
+        .into_iter()
+        .map(|n| (n.severity, rustgis_data::loss::Note { loss: n.loss(), text: n.text, tally: None }))
+        .collect()
 }
 
 /// [`say`] for notices with their loss codes: one with a code is said as that loss.
