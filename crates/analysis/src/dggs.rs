@@ -1081,17 +1081,22 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                         }
                     }
                     // A point's or a line's extent. With no vertex, like a polygon with no parts, it
-                    // has nothing to cover, as a feature with no geometry has. With vertices and
-                    // none of them a number, its place can't be read, as a point's past a pole
-                    // can't; with some of them not a number, the extent is of its other vertices
-                    // alone.
+                    // has nothing to cover, as a feature with no geometry has. A vertex is one it
+                    // can use when it is a number and not past a pole: with none of those, its
+                    // place can't be read; with some, the extent is of those alone.
                     Some(other) => {
-                        let e = other.extent();
-                        let past_a_pole = matches!(other, Geometry::Point(c) if c.y.abs() > 90.0);
-                        if !e.is_empty() && !past_a_pole {
+                        let (mut e, mut all, mut used) = (Extent::EMPTY, 0usize, 0usize);
+                        other.for_each_coord(|c| {
+                            all += 1;
+                            if c.is_finite() && c.y.abs() <= 90.0 {
+                                e.expand(c);
+                                used += 1;
+                            }
+                        });
+                        if used > 0 {
                             extent = extent.union(&e);
-                            partial += usize::from(!other.is_finite());
-                        } else if other.coord_count() == 0 {
+                            partial += usize::from(used < all);
+                        } else if all == 0 {
                             shapeless += 1;
                         } else {
                             placeless += 1;
