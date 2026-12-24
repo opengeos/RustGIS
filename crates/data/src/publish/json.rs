@@ -16,6 +16,18 @@ use std::path::Path;
 /// seen; rendering, source hashing and number-text validation check Cancel between features or
 /// blocks. The source lock covers every check through the final atomic rename.
 pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
+    geojson_with(ds, path, synced, None)
+}
+
+/// [`geojson`], of the layer `known` holds, given its digests made before ([`crate::sync::Known`]):
+/// when the file reads back as the layer is, to the bit, they are the rows read back's too, which
+/// aren't hashed again.
+pub fn geojson_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synced) -> Result<Published> {
+    geojson_with(known.layer(), path, synced, Some(known))
+}
+
+/// [`geojson`], with any digests of `ds` made before: `known`, of `ds` itself.
+fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -131,9 +143,10 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
             removed.iter().take(5).map(|n| n.chars().take(80).collect::<String>()).collect::<Vec<_>>().join(", ")
         )]
     };
-    let (rows, native) = crate::sync::digests(&read)?;
     let targets = vec![(path.to_path_buf(), written)];
-    let files = FileSync::of_written(path, &targets)?;
+    // The file as it will be, hashed while the rows read back are, unless they are the layer's.
+    let same = known.and_then(|k| k.of_same(&read));
+    let ((rows, native), files) = crate::sync::digests_and_record(&read, same, || FileSync::of_written(path, &targets))?;
     let staged = crate::io::stage_shapefile(&targets)?;
     let placed = (|| -> Result<()> {
         let (temporary, _) = staged.first().ok_or_else(|| refused(path, "no file was staged"))?;
@@ -841,7 +854,28 @@ fn grow(acc: &mut Option<[f64; 4]>, [w, s, e, n]: [f64; 4]) {
 /// is compared as the decimal it says, without rounding through f64, in fixed-point or exponent
 /// form alike (`1e16` and `10000000000000000` match).
 fn keep_numbers(out: &mut Json, original: &Json) -> Result<()> {
-    crate::progress::check()?;
+    keep_numbers_looking(out, original, &mut 0)
+}
+
+/// The values between two looks at Cancel in a walk over a document's values ([`keep_numbers`],
+/// [`unique_keys`]): a look asks whether the run may go on (Cancel, and that the request's logins
+/// are still the ones it began with), which costs more than a value, so a look for each value
+/// took a sixth of a publish. A few thousand values take well under a millisecond.
+const VALUES_PER_LOOK: usize = 4096;
+
+/// Looks at Cancel at the first value and every [`VALUES_PER_LOOK`]th after, `looked` counting
+/// them.
+fn look_now(looked: &mut usize) -> Result<()> {
+    if looked.is_multiple_of(VALUES_PER_LOOK) {
+        crate::progress::check()?;
+    }
+    *looked = looked.wrapping_add(1);
+    Ok(())
+}
+
+/// [`keep_numbers`], looking at Cancel as [`look_now`] says, `looked` counting the values seen.
+fn keep_numbers_looking(out: &mut Json, original: &Json, looked: &mut usize) -> Result<()> {
+    look_now(looked)?;
     match (out, original) {
         (Json::Number(a), Json::Number(b)) => {
             if a == b {
@@ -856,13 +890,13 @@ fn keep_numbers(out: &mut Json, original: &Json) -> Result<()> {
         (Json::Object(out), Json::Object(original)) => {
             for (key, value) in out {
                 if let Some(old) = original.get(key) {
-                    keep_numbers(value, old)?;
+                    keep_numbers_looking(value, old, looked)?;
                 }
             }
         }
         (Json::Array(out), Json::Array(original)) => {
             for (value, old) in out.iter_mut().zip(original) {
-                keep_numbers(value, old)?;
+                keep_numbers_looking(value, old, looked)?;
             }
         }
         _ => {}
@@ -966,14 +1000,23 @@ fn canonical_numbers(text: &str) -> std::result::Result<(), String> {
 }
 
 /// Rejects duplicate decoded keys and deeply nested containers at every depth without allocating a
-/// JSON tree. Containers check Cancel per member and bound recursion to serde's 128-level limit.
+/// JSON tree. Containers look at Cancel between members ([`look_now`]) and bound recursion to
+/// serde's 128-level limit.
 fn unique_keys(text: &str) -> std::result::Result<(), String> {
-    unique_keys_depth(text, 0)
+    unique_keys_depth(text, 0, &std::cell::Cell::new(0))
 }
 
-fn unique_keys_depth(text: &str, depth: usize) -> std::result::Result<(), String> {
-    struct Keys(usize);
-    impl<'de> serde::de::Visitor<'de> for Keys {
+fn unique_keys_depth(text: &str, depth: usize, looked: &std::cell::Cell<usize>) -> std::result::Result<(), String> {
+    struct Keys<'a>(usize, &'a std::cell::Cell<usize>);
+    impl Keys<'_> {
+        fn look<E: serde::de::Error>(&self) -> std::result::Result<(), E> {
+            let mut n = self.1.get();
+            let looked = look_now(&mut n);
+            self.1.set(n);
+            looked.map_err(E::custom)
+        }
+    }
+    impl<'de> serde::de::Visitor<'de> for Keys<'_> {
         type Value = ();
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
             f.write_str("a JSON object or array")
@@ -982,20 +1025,20 @@ fn unique_keys_depth(text: &str, depth: usize) -> std::result::Result<(), String
         fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
             let mut keys = std::collections::HashSet::new();
             while let Some(key) = map.next_key::<String>()? {
-                crate::progress::check().map_err(serde::de::Error::custom)?;
+                self.look()?;
                 if !keys.insert(key.clone()) {
                     return Err(serde::de::Error::custom(format!("duplicate key '{}'", key.chars().take(80).collect::<String>())));
                 }
                 let raw: &serde_json::value::RawValue = map.next_value()?;
-                unique_keys_depth(raw.get(), self.0 + 1).map_err(serde::de::Error::custom)?;
+                unique_keys_depth(raw.get(), self.0 + 1, self.1).map_err(serde::de::Error::custom)?;
             }
             Ok(())
         }
         /// Borrows each element's JSON so the traversal doesn't allocate another array.
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
             while let Some(raw) = seq.next_element::<&serde_json::value::RawValue>()? {
-                crate::progress::check().map_err(serde::de::Error::custom)?;
-                unique_keys_depth(raw.get(), self.0 + 1).map_err(serde::de::Error::custom)?;
+                self.look()?;
+                unique_keys_depth(raw.get(), self.0 + 1, self.1).map_err(serde::de::Error::custom)?;
             }
             Ok(())
         }
@@ -1006,7 +1049,8 @@ fn unique_keys_depth(text: &str, depth: usize) -> std::result::Result<(), String
         if depth >= 127 {
             return Err("recursion limit exceeded".into());
         }
-        serde::de::Deserializer::deserialize_any(&mut serde_json::Deserializer::from_str(text), Keys(depth)).map_err(|e| e.to_string())
+        serde::de::Deserializer::deserialize_any(&mut serde_json::Deserializer::from_str(text), Keys(depth, looked))
+            .map_err(|e| e.to_string())
     } else {
         // Still validate primitive JSON syntax at root or leaves.
         let mut de = serde_json::Deserializer::from_str(text);
@@ -1087,6 +1131,22 @@ mod tests {
     }
 
     /// Mutates an attribute through the shared feature container's copy-on-write API.
+    /// A file that reads back as the layer is, to the bit, takes the layer's digests made before;
+    /// one that reads back otherwise (a number in the text field, which the file then reads back
+    /// as a number field) is hashed as it reads. Either way the record is the file's as it reads.
+    #[test]
+    fn a_file_read_back_to_the_bit_takes_the_layers_digests() {
+        for (value, same) in [(Value::Text("Jones".into()), true), (Value::Int(1), false)] {
+            let (_dir, path, mut ds, sync) = loaded(SOURCE);
+            ds.features.set_value(0, 0, value);
+            let known = crate::sync::Known::of(&ds).unwrap();
+            let published = geojson_known(&known, &path, &sync).unwrap();
+            let (again, _) = crate::io::read_path(&path).unwrap();
+            assert_eq!((published.rows, published.native), crate::sync::digests(&again).unwrap());
+            assert_eq!(published.rows == known.rows(), same);
+        }
+    }
+
     fn rename_owner(ds: &mut Dataset, owner: &str) {
         let mut rows: Vec<_> = ds.features.iter().cloned().collect();
         rows.first_mut().unwrap().attrs[0] = Value::Text(owner.into());

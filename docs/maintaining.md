@@ -217,6 +217,10 @@ requirements also cover executable task steps, replayable history and notebook c
 The same saved containers require `terrain-method` for `raster.function` or `raster.functionChain`
 terrain steps (`slope`, `aspect`, `hillshade`) with `"method": "ground"`, so older readers refuse
 instead of running them as planar; omitted `method` and `"planar"` require nothing extra.
+They require `terrain-edges` for those steps when `"computeEdges"` reads as false (`false`, `0`,
+`"false"`, or unreadable text such as `"maybe"`), so older readers refuse instead of computing
+the clamped or centre-filled edges the step asks to leave empty; omitted `computeEdges`, `true`,
+and ignored non-text values require nothing extra.
 The same saved containers require `tabulate-intersection-unit` for Tabulate Intersection
 with a non-default `areaUnit`, so older readers refuse instead of silently using km².
 Omitted units and explicit `km2` require nothing extra; omitted zone fields need no
@@ -700,6 +704,14 @@ and saving the legend again without them (#3735). Saved `layout.addElement` and 
 commands whose `hiddenClasses` name a class require it too; `null`, an empty list and an empty
 object need nothing. A saved `layout.import` whose `text` has such a legend requires it as well,
 and a layout file (`.rgislayout`) with one lists it in its header.
+
+Projects with a legend that gives a class a title (`class_details` on a legend element) require
+`layout-legend-class-titles`, so an older reader refuses them instead of drawing the labels alone
+and saving the legend again without them (#5196). A code or a text beside it isn't drawn, which is
+said on opening and drawing, and this name doesn't stand for them. Saved `layout.addElement` and
+`layout.update` commands whose `classDetails` give one require it too; `null`, a blank title and an
+empty object need nothing. A saved `layout.import` whose `text` has such a legend requires it as
+well, and a layout file (`.rgislayout`) with one lists it in its header.
 
 Projects with a legend that gives a layer or class a patch of its own (`patches` on a legend
 element) require `layout-legend-patches`, so an older reader refuses them instead of drawing the

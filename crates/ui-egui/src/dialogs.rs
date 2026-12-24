@@ -63,8 +63,9 @@ pub struct Dialogs {
     pub projection_layer: Option<u32>,
     /// Map-local layer IDs require the dialog to retain its original project and map as well.
     pub projection_map: Option<MapOwner>,
-    /// The layer Add Field and Calculate Field act on (its id and live instance), captured when
-    /// they open: changing what Layers selects must not retarget them.
+    /// The layer Add Field, Calculate Field and Select By Attributes act on (its id and live
+    /// instance), captured when they open, and in Select By Attributes also when another is picked
+    /// ([`Self::hold_layer`]): changing what Layers selects must not retarget them.
     pub field_layer: Option<(u32, u64)>,
     /// The map `field_layer` lives in: its ids are only good while that map is in view.
     pub field_map: Option<MapOwner>,
@@ -76,11 +77,16 @@ pub struct Dialogs {
     #[cfg(not(target_arch = "wasm32"))]
     pub reload: Option<crate::reloaddata::Form>,
     pub open: Option<&'static str>,
+    /// The open dialog was asked for again: it comes to the front.
+    pub(crate) forward: bool,
     pub layer: String,
     /// The standalone table Add Field and Calculate Field act on, when opened from its view: the
     /// project it is in ([`Session::opened`]) and its id, which another project may give again;
     /// None for the active layer.
     pub table: Option<(u64, u32)>,
+    /// The live instance captured with `table`, so a replacement table with the same id resets the
+    /// dialog instead of retaining a stale draft.
+    pub(crate) table_instance: Option<u64>,
     /// PostGIS and GeoPackage save/discard targets use IDs because display names can repeat.
     pub source_layer: Option<u32>,
     /// The live instance captured with the map-local ID; Undo can make that ID reusable.
@@ -110,8 +116,10 @@ pub struct Dialogs {
     /// Add From Database: load the PostgreSQL table whole, to be edited and saved back.
     pub edit: bool,
     pub mode: &'static str,
-    /// The box of a dialog drawn by [`name_box`], which a refused name gives the focus back.
-    pub(crate) name_box: Option<egui::Id>,
+    /// The box a dialog opens in ([`focus_dialog_box`]), which a refused name gives the focus back.
+    pub(crate) dialog_box: Option<egui::Id>,
+    /// That box is still to take the focus: the dialog just opened, or what it holds was refused.
+    pub(crate) ask_focus: bool,
     /// Export Features' GeoPackage destination: one of [`GPKG_MODES`]' codes (empty: a new file).
     pub gpkg_mode: &'static str,
     /// Export Features' GeoParquet version: one of [`GEOPARQUET_VERSIONS`]' codes (empty: 1.1).
@@ -160,6 +168,8 @@ pub struct Dialogs {
     /// Select By Attributes' count of the rows its clause matches: counted once per clause and
     /// set of rows, off the frame (#2946).
     pub matching: crate::matchcount::Count,
+    /// Calculate Field's expression as last read, kept while its text and layer are the same.
+    pub calculation: crate::calcread::Reading,
     /// Reset collapsed then closed dialogs when reopening
     pub reset_collapse: bool,
 }
@@ -261,6 +271,24 @@ impl Dialogs {
         *self = next;
     }
 
+    /// Add Field or Calculate Field asked for again where it is already open, on the same
+    /// standalone table (`table`) or layer: it comes to the front with what was typed (#5572).
+    /// `false` when it has to be opened.
+    pub(crate) fn asked_again(&mut self, which: &str, s: &Session, table: Option<u32>, layer: Option<u32>) -> bool {
+        let same_target = match (table, layer) {
+            (Some(id), _) => {
+                self.table == Some((s.opened, id)) && s.project.table(id).is_some_and(|t| self.table_instance == Some(t.instance_id()))
+            }
+            (None, Some(id)) => s.map().layer(id).is_some_and(|l| {
+                self.field_layer == Some((id, l.instance_id())) && self.field_map.as_ref().is_some_and(|owner| owner.holds(s))
+            }),
+            (None, None) => false,
+        };
+        let again = matches!(which, "addField" | "calculateField") && self.open == Some(which) && same_target;
+        self.forward |= again;
+        again
+    }
+
     /// Opens Add Field, Calculate Field or Export Table (`which`) on standalone table `id`.
     pub fn open_on_table(&mut self, which: &str, s: &Session, id: u32) -> Result<(), String> {
         // The name kept is a `&'static str`, as `open` keeps it.
@@ -272,7 +300,17 @@ impl Dialogs {
         };
         let table = s.project.table(id).ok_or("no such table")?;
         let opened = self.opened + 1;
-        *self = Dialogs { open: Some(name), mode: "new", reset_collapse: true, table: Some((s.opened, id)), opened, ..Dialogs::default() };
+        let table_instance = Some(table.instance_id());
+        *self = Dialogs {
+            open: Some(name),
+            mode: "new",
+            ask_focus: true,
+            reset_collapse: true,
+            table: Some((s.opened, id)),
+            table_instance,
+            opened,
+            ..Dialogs::default()
+        };
         match name {
             "addField" => self.b = "Double".into(),
             "exportTable" => {
@@ -324,9 +362,26 @@ impl Dialogs {
         }
     }
 
-    /// `p` with what Add Field and Calculate Field act on: `"table"` for a standalone table, else
-    /// `"layer"` for the one they captured. Refused once that map or layer is gone, so nothing
-    /// is written to another one.
+    /// Makes `l` the layer the dialog acts on, whatever is renamed or picked in Layers while it is
+    /// open.
+    fn hold_layer(&mut self, s: &Session, l: &rustgis_engine::map::Layer) {
+        self.layer.clone_from(&l.name);
+        self.field_layer = Some((l.id, l.instance_id()));
+        self.field_map = Some(MapOwner::of(s));
+    }
+
+    /// The name of the layer or standalone table Add Field and Calculate Field act on; None once
+    /// it is gone.
+    fn field_target_name<'a>(&self, s: &'a Session) -> Option<&'a str> {
+        match self.table {
+            Some((opened, id)) => s.project.table(id).filter(|_| opened == s.opened).map(|t| t.name.as_str()),
+            None => self.field_target(s).map(|l| l.name.as_str()),
+        }
+    }
+
+    /// `p` with what Add Field, Calculate Field and Select By Attributes act on: `"table"` for a
+    /// standalone table, else `"layer"` for the one they captured. Refused once that map or layer is
+    /// gone, so nothing is written to or selected in another one.
     fn on_field(&self, s: &Session, p: Value) -> Result<Value, String> {
         let mut p = self.on_table(s, p)?;
         if self.table.is_some() {
@@ -350,10 +405,10 @@ impl Dialogs {
         self.open_for(which, s, None)
     }
 
-    /// Opens Add Field or Calculate Field on layer `id`, as its attribute table asks: the layer
-    /// stays the target while the dialog is open, whatever Layers selects.
+    /// Opens Add Field, Calculate Field or Select By Attributes on layer `id`, as its attribute
+    /// table asks: the layer stays the target while the dialog is open, whatever Layers selects.
     pub fn open_on_layer(&mut self, which: &str, s: &Session, id: u32) -> Result<(), String> {
-        if !matches!(which, "addField" | "calculateField") {
+        if !matches!(which, "addField" | "calculateField" | "selectByAttributes") {
             return Err(i18n::fmt("dialog '{which}' doesn't open on a layer", &[("which", which)]));
         }
         self.open_for(which, s, Some(id))
@@ -431,14 +486,25 @@ impl Dialogs {
         }
         // Each opening is counted, kept across the reset a new dialog starts from.
         let opened = self.opened + 1;
-        *self = Dialogs { open: Some(name), mode: "new", edit: which == "pgAddLayer", reset_collapse: true, opened, ..Dialogs::default() };
+        *self = Dialogs {
+            open: Some(name),
+            mode: "new",
+            ask_focus: true,
+            edit: which == "pgAddLayer",
+            reset_collapse: true,
+            opened,
+            ..Dialogs::default()
+        };
         self.layer = active.or_else(|| s.map().layers.first()).map(|l| l.name.clone()).unwrap_or_default();
-        if matches!(name, "addField" | "calculateField")
-            && layer.is_some()
-            && let Some(l) = active
-        {
-            self.field_layer = Some((l.id, l.instance_id()));
-            self.field_map = Some(MapOwner::of(s));
+        // Select By Attributes has a box for its layer, so it keeps the one it opens on however it
+        // is opened; the other two follow Layers unless a layer was named.
+        let captured = match name {
+            "selectByAttributes" => active.or_else(|| s.map().layers.first()),
+            "addField" | "calculateField" if layer.is_some() => active,
+            _ => None,
+        };
+        if let Some(l) = captured {
+            self.hold_layer(s, l);
         }
         match name {
             "defineProjection" => {
@@ -546,6 +612,18 @@ impl Dialogs {
         }
         Ok(id)
     }
+}
+
+/// Calculate Field's command parameters, including the standalone table view's selected source
+/// rows when it has any. Omitted rows mean every row.
+pub(crate) fn calculation_params(app: &RustGisApp, p: Value) -> Result<Value, String> {
+    let mut p = app.dialogs.on_field(&app.session, p)?;
+    if let Some((_, id)) = app.dialogs.table
+        && let Some(rows) = crate::table::calculation_rows_param(app, id)?
+    {
+        p["rows"] = rows;
+    }
+    Ok(p)
 }
 
 /// Whether `error` is a target refusal from [`Dialogs::source_target`], which a later valid
@@ -1056,9 +1134,11 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
             }
             "addField" => {
+                field_target_label(app, ui);
                 egui::Grid::new("af").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
                     let input_label = ui.label(tl!("Field name"));
-                    ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).desired_width(220.0)).labelled_by(input_label.id);
+                    let name = ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).desired_width(220.0)).labelled_by(input_label.id);
+                    focus_dialog_box(app, ui, name.id);
                     ui.end_row();
                     let input_label = ui.label(tl!("Data type"));
                     // Each type as the command names it, and as the interface shows it.
@@ -1087,7 +1167,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 });
                 close = buttons(app, ui, "Add", |app| {
                     let p = app.dialogs.on_field(&app.session, json!({"name": app.dialogs.a, "type": app.dialogs.b}))?;
-                    app.run("edit.addField", p).map(|_| ())
+                    crate::table::add_field(app, p)
                 });
             }
             "calculateField" => {
@@ -1103,6 +1183,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                         None => dialogs.field_target(session).map(|l| &l.dataset),
                     }
                 }
+                field_target_label(app, ui);
                 let fields: Vec<String> = data(app).map(|d| calculation_fields(d).map(|f| f.name.clone()).collect()).unwrap_or_default();
                 ui.horizontal(|ui| {
                     let input_label = ui.label(tl!("Field"));
@@ -1128,26 +1209,40 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                 }
                 let id = egui::Id::unique("cf_expression");
                 crate::exprcomplete::expr_edit(ui, id, &mut app.dialogs.text, ds, style).labelled_by(input_label.id);
+                focus_dialog_box(app, ui, id);
                 // Read once no suggestion is offered: a word still being chosen isn't an error yet.
                 let text = app.dialogs.text.trim();
-                // Once it reads, what it would write in the rows Calculate writes first (#2817): the
-                // first three of the selection, in the order Calculate takes it, else the first three.
-                // A layer's checks too, which say which rows the edit would be refused for (#2837);
-                // a standalone table has none.
+                // Once it reads, what it would write in the rows Calculate writes first (#2817):
+                // the first three of the layer or standalone table selection, in the order
+                // Calculate takes it, else the first three. Include the same selection checks
+                // which can refuse the edit (#2837, #5559).
                 let layer = app.dialogs.field_target(&app.session);
-                let selected = layer.map_or(&[][..], |l| &l.selection[..]);
+                let selected = match app.dialogs.table {
+                    Some((_, id)) => crate::table::calculation_rows(app, id),
+                    None => Ok(layer.map_or(&[][..], |l| &l.selection[..])),
+                };
                 let design = layer.map(|l| &l.design);
                 let field = Some(&app.dialogs.a).filter(|a| fields.contains(a));
-                let reads = data(app).filter(|_| !text.is_empty() && !crate::exprcomplete::offering(ui, id)).map(|d| {
-                    // A selected row the layer no longer has gets nothing written: it takes no place.
-                    let rows: Vec<usize> = if selected.is_empty() {
+                let ds = data_of(&app.dialogs, &app.session).filter(|_| !text.is_empty() && !crate::exprcomplete::offering(ui, id));
+                // The rows it previews, taken before the cache below is borrowed: a standalone
+                // table's selection is read through the whole app.
+                // A selected row the layer no longer has gets nothing written: it takes no place.
+                let rows = selected.map(|selected| -> Vec<usize> {
+                    let len = ds.map_or(0, |d| d.features.len());
+                    if selected.is_empty() {
                         (0..PREVIEW_ROWS).collect()
                     } else {
-                        selected.iter().copied().filter(|r| *r < d.features.len()).take(PREVIEW_ROWS).collect()
-                    };
+                        selected.iter().copied().filter(|r| *r < len).take(PREVIEW_ROWS).collect()
+                    }
+                });
+                let calculation = &mut app.dialogs.calculation;
+                let reads = ds.map(|d| {
+                    let rows = rows?;
+                    // Read once per change, not per frame: one with an area looks at every geometry.
+                    let calc = calculation.of(text, d)?;
                     match field.and_then(|f| d.field_index(f)) {
-                        Some(fi) => rustgis_engine::cmd::edit::preview_calculation(text, d, fi, &rows, design).map(Some),
-                        None => rustgis_engine::cmd::edit::check_calculation(text, d).map(|()| None),
+                        Some(fi) => rustgis_engine::cmd::edit::preview_checked(calc, d, fi, &rows, design).map(Some),
+                        None => Ok(None),
                     }
                 });
                 match reads {
@@ -1160,22 +1255,15 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
                     }
                     _ => {}
                 }
-                // A standalone table has no selection: every row.
-                let help = if app.dialogs.table.is_some() {
-                    tl!(
-                        "Fields, numbers, 'text', + - * / % ^, || to join text, comparisons, CASE and functions such as round(), upper(), if() or scale_linear(). Applies to every row of the table."
-                    )
-                } else {
-                    tl!(
-                        "Fields, numbers, 'text', + - * / % ^, || to join text, comparisons, CASE and functions such as round(), upper(), if() or scale_linear(). Applies to the selected rows, or every row when none is selected."
-                    )
-                };
+                let help = tl!(
+                    "Fields, numbers, 'text', + - * / % ^, || to join text, comparisons, CASE and functions such as round(), upper(), if() or scale_linear(). Applies to the selected rows, or every row when none is selected."
+                );
                 ui.label(egui::RichText::new(help).small().weak());
                 close = buttons(app, ui, "Calculate", |app| {
-                    let p = app.dialogs.on_field(&app.session, json!({"field": app.dialogs.a, "expression": app.dialogs.text}))?;
                     if !fields.contains(&app.dialogs.a) {
                         return Err(tl!("Choose a field from the list: the previous choice is missing or shadowed by an earlier field with the same name ignoring case.").into());
                     }
+                    let p = calculation_params(app, json!({"field": app.dialogs.a, "expression": app.dialogs.text}))?;
                     app.run("edit.calculateField", p).map(|_| ())
                 });
             }
@@ -1229,7 +1317,7 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             ui.label(egui::RichText::new(i).color(t.green));
         }
     };
-    window.show(ctx, |ui| {
+    let shown = window.show(ctx, |ui| {
         if compact {
             // Keep tall forms and rows with minimum widths reachable in compact dialogs.
             egui::ScrollArea::both().auto_shrink([false, true]).show(ui, contents);
@@ -1237,12 +1325,23 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
             contents(ui);
         }
     });
+    let forward = std::mem::take(&mut app.dialogs.forward);
+    // Where the table's window is inside the app (the browser), picking rows in it raises the
+    // table over Add Field and Calculate Field, which work on those rows: raise them again only
+    // when the detached table is above them, so unrelated windows can still come to the front
+    // (#5572).
+    let over_table = matches!(which, "addField" | "calculateField") && app.table.window.out && ctx.embed_viewports();
+    if let Some(shown) = shown.filter(|s| forward || (over_table && detached_table_above(ctx, s.response.layer_id))) {
+        ctx.move_to_top(shown.response.layer_id);
+        ctx.request_repaint();
+    }
     if (!open || close) && app.dialogs.open == Some(which) {
         app.dialogs.open = None;
         // Its values read are dropped with the dialog.
         app.dialogs.values = Default::default();
         // And so is a count still on its way (dropping it stops the worker).
         app.dialogs.matching = Default::default();
+        app.dialogs.calculation = Default::default();
         if which == "addDatabase" {
             app.dialogs.b.clear();
         }
@@ -1267,36 +1366,62 @@ pub fn show(app: &mut RustGisApp, ctx: &egui::Context) {
     }
 }
 
+/// Whether the detached attribute table's window is visible and currently stacked above `dialog`.
+fn detached_table_above(ctx: &egui::Context, dialog: egui::LayerId) -> bool {
+    let table = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("detached_window", "table")));
+    ctx.memory(|m| {
+        m.areas().visible_last_frame(&table) && {
+            let mut seen = m.layer_ids().filter(|&l| l == dialog || l == table);
+            seen.next() == Some(dialog) && seen.next() == Some(table)
+        }
+    })
+}
+
+/// What Add Field or Calculate Field will change, named at the top: the dialog stays open while
+/// Layers and the tables show something else.
+fn field_target_label(app: &RustGisApp, ui: &mut egui::Ui) {
+    if let Some(name) = app.dialogs.field_target_name(&app.session) {
+        ui.label(egui::RichText::new(crate::i18n::shaped(name)).strong());
+    }
+}
+
 /// The dialog's one-line box for a name, `label` above it. As the dialog opens the box takes the
 /// focus with its text selected, so typing replaces the name (#5374).
 fn name_box(app: &mut RustGisApp, ui: &mut egui::Ui, label: &str) {
+    let label = ui.label(label);
+    let mut edit = egui::TextEdit::singleline(&mut app.dialogs.text).desired_width(f32::INFINITY).show(ui);
+    // A refused name keeps its cursor, to be corrected.
+    if focus_dialog_box(app, ui, edit.response.id) && app.dialogs.error.is_none() {
+        let end = app.dialogs.text.chars().count();
+        edit.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
+        edit.state.store(ui.ctx(), edit.response.id);
+    }
+    edit.response.response.labelled_by(label.id);
+}
+
+/// Gives the dialog's box `id` the focus as the dialog opens, and again once what it holds is
+/// refused (it is kept in [`Dialogs::dialog_box`] for that). True in a frame that asks for it.
+fn focus_dialog_box(app: &mut RustGisApp, ui: &egui::Ui, id: egui::Id) -> bool {
     // Command Search opened in the same frame is over the dialog and keeps the focus.
     let ask = app.ui.command_search.is_none();
     let dialogs = &mut app.dialogs;
-    let label = ui.label(label);
-    let mut edit = egui::TextEdit::singleline(&mut dialogs.text).desired_width(f32::INFINITY).show(ui);
-    dialogs.name_box = Some(edit.response.id);
-    if matches!(dialogs.mode, "new" | "refused") {
-        // Spent once the box is seen with the focus, not when it asks: on the frame of the click
-        // that opened the dialog, a pane drawn later can read the box's response, and egui then
-        // takes the focus off it. The box's own focus, not the window's: behind another window it
-        // would never be seen.
-        if ui.memory(|m| m.has_focus(edit.response.id)) {
-            dialogs.mode = "";
-        } else if ask {
-            edit.response.request_focus();
-            // A refused name keeps its cursor, to be corrected.
-            if dialogs.mode == "new" {
-                let end = dialogs.text.chars().count();
-                edit.state
-                    .cursor
-                    .set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(end))));
-                edit.state.store(ui.ctx(), edit.response.id);
-            }
-            ui.ctx().request_repaint();
-        }
+    dialogs.dialog_box = Some(id);
+    if !dialogs.ask_focus {
+        return false;
     }
-    edit.response.response.labelled_by(label.id);
+    // Spent once the box is seen with the focus, not when it asks: on the frame of the click
+    // that opened the dialog, a pane drawn later can read the box's response, and egui then
+    // takes the focus off it. The box's own focus, not the window's: behind another window it
+    // would never be seen.
+    if ui.memory(|m| m.has_focus(id)) {
+        dialogs.ask_focus = false;
+        return false;
+    }
+    if ask {
+        ui.memory_mut(|m| m.request_focus(id));
+        ui.ctx().request_repaint();
+    }
+    ask
 }
 
 /// Save Project As in the browser, which has no save dialog: the file name to download the
@@ -1405,14 +1530,15 @@ fn export_table_choice(app: &mut RustGisApp, ui: &mut egui::Ui) {
     let picked = app.dialogs.export_table;
     let is_picked = |t: &Table| picked == Some((t.id, t.instance_id()));
     let tables = &app.session.project.tables;
-    let shown = tables.iter().find(|t| is_picked(t)).map_or_else(String::new, |t| table_label(tables, t.id));
+    let labels = numbered_labels(tables.iter().map(|t| (t.id, t.dataset.name.as_str())));
+    let shown = tables.iter().zip(&labels).find(|(t, _)| is_picked(t)).map_or("", |(_, (_, label))| label);
     let mut chosen = None;
     egui::ComboBox::from_id_salt("export_table_choice")
         .selected_text(shown)
         .width(220.0)
         .show_ui(ui, |ui| {
-            for t in tables {
-                if ui.selectable_label(is_picked(t), table_label(tables, t.id)).clicked() {
+            for (t, (_, label)) in tables.iter().zip(&labels) {
+                if ui.selectable_label(is_picked(t), label).clicked() {
                     chosen = Some(t.id);
                 }
             }
@@ -1424,17 +1550,26 @@ fn export_table_choice(app: &mut RustGisApp, ui: &mut egui::Ui) {
     }
 }
 
-/// How Export Table names standalone table `id` among `tables`: its name, and where names repeat
-/// (the project allows it), which of them it is, in the Layers pane's order.
-fn table_label(tables: &[Table], id: u32) -> String {
-    let Some(name) = tables.iter().find(|t| t.id == id).map(|t| t.dataset.name.as_str()) else { return String::new() };
-    let same: Vec<u32> = tables.iter().filter(|t| t.dataset.name == name).map(|t| t.id).collect();
-    match same.iter().position(|&other| other == id) {
-        Some(k) if same.len() > 1 => {
-            crate::i18n::fmt("{name} ({k} of {n})", &[("name", name), ("k", &(k + 1).to_string()), ("n", &same.len().to_string())])
-        }
-        _ => crate::i18n::shaped(name),
+/// How a picker names each of `items` (its id and name; layers and tables may share one): its name,
+/// and where names repeat, which of them it is, in the order given.
+fn numbered_labels<'a>(items: impl Iterator<Item = (u32, &'a str)> + Clone) -> Vec<(u32, String)> {
+    // How many have each name, and how many of those are numbered so far.
+    let mut names: std::collections::HashMap<&str, (usize, usize)> = Default::default();
+    for (_, name) in items.clone() {
+        names.entry(name).or_default().0 += 1;
     }
+    items
+        .map(|(id, name)| {
+            let (n, k) = names.entry(name).or_default();
+            *k += 1;
+            let label = if *n > 1 {
+                crate::i18n::fmt("{name} ({k} of {n})", &[("name", name), ("k", &k.to_string()), ("n", &n.to_string())])
+            } else {
+                crate::i18n::shaped(name)
+            };
+            (id, label)
+        })
+        .collect()
 }
 
 /// Export Features (the active layer) and Export Table (`table`: a standalone table), in a format
@@ -3504,9 +3639,9 @@ fn buttons_with_enter(
                 Err(e) => {
                     app.dialogs.error = Some(e);
                     // Enter or the click took the focus: the next key is for the name, not the pane
-                    // behind. `name_box` asks again if a pane drawn later takes it off.
-                    if let Some(name) = app.dialogs.name_box {
-                        app.dialogs.mode = "refused";
+                    // behind. `focus_dialog_box` asks again if a pane drawn later takes it off.
+                    if let Some(name) = app.dialogs.dialog_box {
+                        app.dialogs.ask_focus = true;
                         ui.memory_mut(|m| m.request_focus(name));
                     }
                 }
@@ -3627,15 +3762,26 @@ pub(crate) fn field_chips_with(
 }
 
 fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> bool {
-    let layers: Vec<String> = app.session.map().layers.iter().map(|l| l.name.clone()).collect();
+    // Its box follows a new name of the layer, and keeps the last one once the layer is gone.
+    let target = app.dialogs.field_target(&app.session).map(|l| (l.id, l.name.clone()));
+    if let Some((_, name)) = &target {
+        app.dialogs.layer.clone_from(name);
+    }
+    let held = target.map(|(id, _)| id);
+    let layers = numbered_labels(app.session.map().layers.iter().map(|l| (l.id, l.name.as_str())));
+    let shown = layers.iter().find(|(id, _)| held == Some(*id)).map(|(_, label)| label.clone());
+    let shown = shown.unwrap_or_else(|| crate::i18n::shaped(&app.dialogs.layer));
+    let mut picked = None;
     egui::Grid::new("sba").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
         let input_label = ui.label(tl!("Input Rows"));
         egui::ComboBox::from_id_salt("sba_layer")
-            .selected_text(crate::i18n::shaped(&app.dialogs.layer))
+            .selected_text(shown)
             .width(260.0)
             .show_ui(ui, |ui| {
-                for l in &layers {
-                    ui.selectable_value(&mut app.dialogs.layer, l.clone(), crate::i18n::shaped(l));
+                for (id, label) in &layers {
+                    if ui.selectable_label(held == Some(*id), label).clicked() {
+                        picked = Some(*id);
+                    }
                 }
             })
             .response
@@ -3664,9 +3810,13 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
             .labelled_by(input_label.id);
         ui.end_row();
     });
+    // A layer just picked is held at once.
+    if let Some(l) = picked.and_then(|id| app.session.map().layer(id)) {
+        app.dialogs.hold_layer(&app.session, l);
+    }
     let input_label = ui.label(egui::RichText::new(tl!("Where")).font(semibold(12.5)));
     // Suggestions as it's typed: the fields, functions, variables and keywords (#1240).
-    let ds = app.session.map().layer_by_name(&app.dialogs.layer).map(|l| &l.dataset);
+    let ds = app.dialogs.field_target(&app.session).map(|l| &l.dataset);
     let id = egui::Id::unique("sba_where");
     let edit = crate::exprcomplete::expr_edit_lines(ui, id, &mut app.dialogs.text, ds, |text| {
         text_box(text)
@@ -3677,7 +3827,7 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
     })
     .labelled_by(input_label.id);
     // The Values list is of the field last clicked, or typed in the box.
-    app.dialogs.values.follow(&app.dialogs.layer);
+    app.dialogs.values.follow(app.dialogs.field_layer);
     if let Some(ds) = ds.filter(|_| edit.has_focus()) {
         app.dialogs.values.follow_box(ui, id, &app.dialogs.text, ds);
     }
@@ -3698,10 +3848,8 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
     // Counted once per clause and set of rows, off the frame (#2946); nothing while a word is
     // still being chosen, nor for an empty clause.
     let dialogs = &mut app.dialogs;
-    let shown = app
-        .session
-        .map()
-        .layer_by_name(&dialogs.layer)
+    let shown = dialogs
+        .field_target(&app.session)
         .filter(|_| !offering && !dialogs.text.trim().is_empty())
         .map(|l| dialogs.matching.of(ui.ctx(), &dialogs.text, &l.name, &l.dataset, !cfg!(target_arch = "wasm32")));
     match shown {
@@ -3723,9 +3871,10 @@ fn select_by_attributes(app: &mut RustGisApp, ui: &mut egui::Ui, t: &Tokens) -> 
         }
         None => {}
     }
+    focus_dialog_box(app, ui, id);
     buttons(app, ui, "Apply", |app| {
-        let layer = app.dialogs.layer.clone();
-        app.run("select.byAttributes", json!({"layer": layer, "where": app.dialogs.text, "mode": app.dialogs.mode})).map(|_| ())
+        let p = app.dialogs.on_field(&app.session, json!({"where": app.dialogs.text, "mode": app.dialogs.mode}))?;
+        app.run("select.byAttributes", p).map(|_| ())
     })
 }
 
@@ -4206,10 +4355,9 @@ mod tests {
         let first = app.session.project.add_table(Dataset::new("totals", GeometryType::None, vec![]));
         let other = app.session.project.add_table(Dataset::new("ranks", GeometryType::None, vec![]));
         let second = app.session.project.add_table(Dataset::new("totals", GeometryType::None, vec![]));
-        let tables = &app.session.project.tables;
-        assert_eq!(table_label(tables, first), "totals (1 of 2)");
-        assert_eq!(table_label(tables, second), "totals (2 of 2)");
-        assert_eq!(table_label(tables, other), "ranks");
+        let labels = numbered_labels(app.session.project.tables.iter().map(|t| (t.id, t.dataset.name.as_str())));
+        let expected = [(first, "totals (1 of 2)"), (other, "ranks"), (second, "totals (2 of 2)")];
+        assert_eq!(labels, expected.map(|(id, label)| (id, label.to_string())));
     }
 
     /// The GeoPackage prompt belongs to the map it opened on, wherever that map goes among the maps;
@@ -4432,11 +4580,17 @@ mod tests {
         assert_eq!(h.state().dialogs.error, None, "and didn't run");
     }
 
+    /// The first layer named `name`, as picked in Select By Attributes' Input Rows.
+    fn choose(app: &mut RustGisApp, name: &str) {
+        let layer = app.session.map().layer_by_name(name).unwrap();
+        app.dialogs.hold_layer(&app.session, layer);
+    }
+
     /// Select By Attributes on Countries with a clause that matches, in the app harness.
     fn sba_ready() -> egui_kittest::Harness<'static, RustGisApp> {
         let mut app = RustGisApp::with_sample();
         app.run("ui.dialog", json!({"name": "selectByAttributes"})).unwrap();
-        app.dialogs.layer = "Countries".into();
+        choose(&mut app, "Countries");
         app.dialogs.text = "pop_est > 100000000".into();
         let mut h = app_harness(app);
         h.run_steps(3);
@@ -4474,6 +4628,205 @@ mod tests {
         }
         assert_eq!(h.state().dialogs.matching.starts, 1, "not counted again by frames");
         assert!(h.query_by_label("Valid expression · 14 matching rows").is_some(), "the number as before");
+    }
+
+    /// Adds a layer of three rows, 1 to 3 in `field`, on top of the map in view; returns its id.
+    fn add(app: &mut RustGisApp, name: &str, field: &str) -> u32 {
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value};
+        let mut ds = Dataset::new(name, GeometryType::Point, vec![Field::new(field, FieldType::Integer)]);
+        (1..=3).for_each(|v| ds.push(None, vec![Value::Int(v)]));
+        app.session.map_mut().add_dataset(ds)
+    }
+
+    /// Two layers may have one name: the dialog reads and selects in the one it was opened on, from
+    /// its table or as the layer picked in Layers, and in another once its name is chosen.
+    #[test]
+    fn select_by_attributes_keeps_its_layer_among_two_of_one_name() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for from_table in [true, false] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            let [below, above, lakes] =
+                [("Places", "pop"), ("Places", "height"), ("Lakes", "depth")].map(|(name, field)| add(&mut app, name, field));
+            let mut open = json!({"name": "selectByAttributes"});
+            app.session.active_layer = Some(below);
+            if from_table {
+                app.session.active_layer = Some(above);
+                open["layer"] = json!(below);
+            }
+            app.run("ui.dialog", open).unwrap();
+            // Another layer picked in Layers while the dialog is open doesn't change its layer.
+            app.session.active_layer = Some(above);
+            app.dialogs.text = "pop > 1".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            let field = |name: &str| h.query_by_role_and_label(Role::Button, name).is_some();
+            assert!(field("pop") && !field("height"), "its fields, from its table: {from_table}");
+            counted(&mut h);
+            assert!(h.query_by_label("Valid expression · 2 matching rows").is_some(), "its rows");
+            h.get_by_role_and_label(Role::Button, "Apply").click();
+            h.run_steps(2);
+            let selected = |h: &egui_kittest::Harness<'static, RustGisApp>| {
+                [below, above, lakes].map(|id| h.state().session.map().layer(id).unwrap().selection.clone())
+            };
+            assert_eq!(h.state().dialogs.error, None);
+            assert_eq!(selected(&h), [vec![1, 2], vec![], vec![]], "from its table: {from_table}");
+
+            h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+            choose(h.state_mut(), "Lakes");
+            h.state_mut().dialogs.text = "depth = 1".into();
+            h.run_steps(3);
+            h.get_by_role_and_label(Role::Button, "Apply").click();
+            h.run_steps(2);
+            assert_eq!(selected(&h), [vec![], vec![], vec![0]], "another chosen in the dialog");
+        }
+    }
+
+    /// Once the layer Select By Attributes was opened on is gone, or another map is in view, Apply is
+    /// refused as Add Field's is, though a layer of that name is there.
+    #[test]
+    fn select_by_attributes_refuses_once_its_layer_is_gone() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        for (command, why) in [("layer.remove", "no longer in the map"), ("map.new", "active project or map changed")] {
+            let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+            let below = add(&mut app, "Places", "pop");
+            let mut other = add(&mut app, "Places", "height");
+            app.run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+            app.run(command, json!({"layer": below, "name": "Second"})).unwrap();
+            if command == "map.new" {
+                other = add(&mut app, "Places", "height");
+            }
+            app.dialogs.text = "height > 1".into();
+            let mut h = app_harness(app);
+            h.run_steps(3);
+            assert!(h.query_by_role_and_label(Role::Button, "height").is_none(), "{command}: another layer's fields");
+            h.get_by_role_and_label(Role::Button, "Apply").click();
+            h.run_steps(2);
+            let error = h.state().dialogs.error.clone().unwrap_or_default();
+            assert!(error.contains(why), "{command}: {error:?}");
+            assert!(h.state().session.map().layer(other).unwrap().selection.is_empty(), "{command}");
+        }
+    }
+
+    /// A layer picked in Select By Attributes' list is held in the frame it is picked in: a rename
+    /// before the next one can't put another in its place.
+    #[test]
+    fn select_by_attributes_holds_a_picked_layer_at_once() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let [lakes, places] = [("Lakes", "depth"), ("Places", "pop")].map(|(name, field)| add(&mut app, name, field));
+        app.run("ui.dialog", json!({"name": "selectByAttributes", "layer": places})).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Input Rows").click();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Lakes").click();
+        for _ in 0..5 {
+            h.step();
+            if h.state().dialogs.layer == "Lakes" {
+                break;
+            }
+        }
+        assert_eq!(h.state().dialogs.layer, "Lakes");
+        assert_eq!(h.state().dialogs.field_layer.map(|(id, _)| id), Some(lakes));
+    }
+
+    /// Input Rows tells layers of one name apart by their place in the drawing order, and the one
+    /// picked is the one read and selected in; a name used once stays as it is (#5609).
+    #[test]
+    fn select_by_attributes_picks_between_layers_of_one_name() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let [below, above, _] =
+            [("Places", "pop"), ("Places", "height"), ("Lakes", "depth")].map(|(name, field)| add(&mut app, name, field));
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        app.run("edit.addField", json!({"layer": above, "name": "pop", "type": "Long"})).unwrap();
+        app.run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        // The field clicked is the one Values lists, until another layer is picked.
+        h.get_by_role_and_label(Role::Button, "pop").click();
+        h.run_steps(2);
+        let input = |h: &egui_kittest::Harness<'static, RustGisApp>| h.get_by_role_and_label(Role::ComboBox, "Input Rows").value();
+        assert_eq!(input(&h).as_deref(), Some("Places (2 of 2)"));
+        h.get_by_role_and_label(Role::ComboBox, "Input Rows").click();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Lakes").is_some(), "a name used once");
+        h.get_by_role_and_label(Role::Button, "Places (1 of 2)").click();
+        h.run_steps(3);
+        assert_eq!(input(&h).as_deref(), Some("Places (1 of 2)"));
+        assert!(h.query_by_role_and_label(Role::Button, "height").is_some(), "the picked layer's fields");
+        h.get_by_role_and_label(Role::Button, "Values ▾").click();
+        h.run_steps(2);
+        let none = "Click a field, or put the cursor in one, to list its values";
+        assert!(h.query_by_label(none).is_some(), "the field was the other layer's, though this one has its name too");
+        h.key_press(egui::Key::Escape);
+        h.step();
+        h.state_mut().dialogs.text = "height > 1".into();
+        counted(&mut h);
+        assert!(h.query_by_label("Valid expression · 2 matching rows").is_some(), "the picked layer's rows");
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        assert_eq!(h.state().dialogs.error, None);
+        let selected = [above, below].map(|id| h.state().session.map().layer(id).unwrap().selection.clone());
+        assert_eq!(selected, [vec![1, 2], vec![]]);
+    }
+
+    /// Renamed while Select By Attributes is open on it, a layer is still the one it selects in.
+    #[test]
+    fn select_by_attributes_follows_its_layers_new_name() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::new(Session::new(rustgis_engine::Project::default()));
+        let [below, above] = ["pop", "height"].map(|field| add(&mut app, "Places", field));
+        app.run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+        app.run("layer.rename", json!({"layer": below, "name": "Towns"})).unwrap();
+        app.dialogs.text = "pop > 1".into();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.layer, "Towns", "the box has the new name");
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        let selected = |h: &egui_kittest::Harness<'static, RustGisApp>, id| h.state().session.map().layer(id).unwrap().selection.clone();
+        assert_eq!(h.state().dialogs.error, None);
+        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![1, 2], vec![]], "renamed");
+        // The other layer still has the old name: chosen, it is the one.
+        h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": below})).unwrap();
+        h.state_mut().run("layer.rename", json!({"layer": below, "name": "Villages"})).unwrap();
+        h.run_steps(2);
+        choose(h.state_mut(), "Places");
+        h.state_mut().dialogs.text = "height = 3".into();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        assert_eq!([below, above].map(|id| selected(&h, id)), [vec![], vec![2]], "the other of the old name chosen");
+        // Also when it was renamed while another layer was chosen.
+        let lakes = add(h.state_mut(), "Lakes", "depth");
+        h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": lakes})).unwrap();
+        choose(h.state_mut(), "Places");
+        h.run_steps(2);
+        h.state_mut().run("layer.rename", json!({"layer": lakes, "name": "Ponds"})).unwrap();
+        h.state_mut().run("layer.rename", json!({"layer": below, "name": "Lakes"})).unwrap();
+        h.run_steps(2);
+        choose(h.state_mut(), "Lakes");
+        h.state_mut().dialogs.text = "pop = 1".into();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![0], vec![], vec![]], "renamed with another chosen");
+        // Nor does the layer it was opened on take the place of the one chosen by taking its name.
+        h.state_mut().run("ui.dialog", json!({"name": "selectByAttributes", "layer": lakes})).unwrap();
+        choose(h.state_mut(), "Places");
+        h.run_steps(2);
+        h.state_mut().run("layer.rename", json!({"layer": lakes, "name": "Places"})).unwrap();
+        h.state_mut().dialogs.text = "height = 2".into();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::Button, "Apply").click();
+        h.run_steps(2);
+        assert_eq!([below, above, lakes].map(|id| selected(&h, id)), [vec![], vec![1], vec![]], "renamed to the name chosen");
     }
 
     /// An edit to the layer, another clause or another layer is counted again; none is answered
@@ -4518,14 +4871,14 @@ mod tests {
         h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.features.set_value(row, pop, Value::Int(0));
         counted(&mut h);
         assert!(h.query_by_label("Valid expression · 13 matching rows").is_some(), "one fewer, the same length");
-        h.state_mut().dialogs.layer = "Cities".into();
+        choose(h.state_mut(), "Cities");
         counted(&mut h);
         assert!(h.query_by_label_contains("Valid expression · 13").is_none(), "not Countries' number for Cities");
         assert!(
             h.query_by_label_contains("matching rows").is_some() || h.query_by_label_contains("Invalid:").is_some(),
             "Cities has its own answer"
         );
-        h.state_mut().dialogs.layer = "Countries".into();
+        choose(h.state_mut(), "Countries");
         counted(&mut h);
         h.state_mut().session.run("layer.remove", &json!({"layer": "Countries"})).unwrap();
         h.run_steps(3);
@@ -4538,6 +4891,8 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut h = sba_ready();
         counted(&mut h);
+        // Out of the box: put in from outside, the clause would leave its cursor on a word to complete.
+        h.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("sba_where")));
         h.state_mut().dialogs.text = "(1".into();
         h.step();
         h.get_by_label("Invalid: The expression is missing a closing parenthesis.");
@@ -4630,6 +4985,8 @@ mod tests {
         assert_eq!(h.state().dialogs.error, None);
         assert_eq!(selected(h.state()), n);
         let mut h = sba_ready();
+        h.ctx.memory_mut(|m| m.surrender_focus(egui::Id::unique("sba_where")));
+        h.step();
         assert_eq!(h.ctx.memory(|m| m.focused()), None, "nothing focused");
         h.key_press(egui::Key::Enter);
         h.step();
@@ -5186,6 +5543,42 @@ mod tests {
         assert!(e.contains("active project or map changed"), "{e}");
     }
 
+    /// Add Field and Calculate Field name the layer or table they will change, also once Layers
+    /// has picked another one.
+    #[test]
+    fn field_dialogs_name_what_they_change() {
+        use egui_kittest::kittest::Queryable;
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.addDataText", json!({"fileName": "notes.csv", "text": "Name\nfirst\n"})).unwrap();
+        app.run("edit.enable", json!({"on": true})).unwrap();
+        let table = app.session.project.tables[0].id;
+        let id = |app: &RustGisApp, name: &str| app.session.map().layers.iter().find(|l| l.name == name).unwrap().id;
+        let (cities, countries) = (id(&app, "Cities"), id(&app, "Countries"));
+        app.session.active_layer = Some(cities);
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        // The names Layers itself shows, before a dialog adds one.
+        let shown = |h: &egui_kittest::Harness<'_, RustGisApp>| ["Cities", "Countries", "notes"].map(|n| h.query_all_by_label(n).count());
+        let [c, o, t] = shown(&h);
+        for which in ["addField", "calculateField"] {
+            // Opened from a layer's table: that layer, whatever Layers picks next.
+            h.state_mut().run("ui.dialog", json!({"name": which, "layer": cities})).unwrap();
+            h.state_mut().session.active_layer = Some(countries);
+            h.run_steps(3);
+            assert_eq!(shown(&h), [c + 1, o, t], "{which} on a layer's table");
+            // Opened from the ribbon: the layer picked in Layers, as it changes.
+            h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+            h.run_steps(3);
+            assert_eq!(shown(&h), [c, o + 1, t], "{which} on the picked layer");
+            h.state_mut().session.active_layer = Some(cities);
+            h.run_steps(3);
+            assert_eq!(shown(&h), [c + 1, o, t], "{which} once Layers picks another");
+            h.state_mut().run("ui.dialog", json!({"name": which, "table": table})).unwrap();
+            h.run_steps(3);
+            assert_eq!(shown(&h), [c, o, t + 1], "{which} on a standalone table");
+        }
+    }
+
     /// Add Field opened from the ribbon or command search follows whatever Layers picks, as before.
     #[test]
     fn ribbon_field_dialog_still_follows_layers() {
@@ -5493,7 +5886,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut app = RustGisApp::with_sample();
         app.run("ui.dialog", json!({"name": "selectByAttributes"})).unwrap();
-        app.dialogs.layer = "Countries".into();
+        choose(&mut app, "Countries");
         let mut h = app_harness(app);
         h.run_steps(3);
         // Counted, as the field buttons under the box name them too.
@@ -5531,7 +5924,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut app = RustGisApp::with_sample();
         app.run("ui.dialog", json!({"name": "selectByAttributes"})).unwrap();
-        app.dialogs.layer = "Countries".into();
+        choose(&mut app, "Countries");
         let mut h = app_harness(app);
         h.run_steps(3);
         // A Values click opens the popup and the next frame places it using its measured size.
@@ -5582,12 +5975,12 @@ mod tests {
         // Another layer has no field chosen: the list is dropped with the layer.
         h.key_press(egui::Key::Escape);
         h.step();
-        h.state_mut().dialogs.layer = "Cities".into();
+        choose(h.state_mut(), "Cities");
         h.run_steps(2);
         values(&mut h);
         assert!(h.query_by_label("Click a field, or put the cursor in one, to list its values").is_some());
         // Dropped with the dialog.
-        h.state_mut().dialogs.layer = "Countries".into();
+        choose(h.state_mut(), "Countries");
         h.run_steps(2);
         h.get_by_role_and_label(Role::Button, "continent").click();
         h.step();
@@ -5608,7 +6001,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut app = RustGisApp::with_sample();
         app.run("ui.dialog", json!({"name": "selectByAttributes"})).unwrap();
-        app.dialogs.layer = "Countries".into();
+        choose(&mut app, "Countries");
         let mut h = app_harness(app);
         h.run_steps(3);
         let id = egui::Id::unique("sba_where");
@@ -5635,7 +6028,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut app = RustGisApp::with_sample();
         app.run("ui.dialog", json!({"name": "selectByAttributes"})).unwrap();
-        app.dialogs.layer = "Countries".into();
+        choose(&mut app, "Countries");
         let mut h = app_harness(app);
         h.run_steps(3);
         h.get_by_role_and_label(Role::Button, "continent").click();
@@ -5663,7 +6056,7 @@ mod tests {
         use rustgis_engine::data::Value;
         let mut app = RustGisApp::with_sample();
         app.run("ui.dialog", json!({"name": "selectByAttributes"})).unwrap();
-        app.dialogs.layer = "Countries".into();
+        choose(&mut app, "Countries");
         let mut h = app_harness(app);
         h.run_steps(3);
         let layer = |h: &egui_kittest::Harness<'static, RustGisApp>| {
@@ -5742,7 +6135,7 @@ mod tests {
         use egui_kittest::kittest::Queryable;
         let mut app = RustGisApp::with_sample();
         app.run("ui.dialog", json!({"name": "selectByAttributes"})).unwrap();
-        app.dialogs.layer = "Countries".into();
+        choose(&mut app, "Countries");
         let mut h = app_harness(app);
         h.run_steps(3);
         // Process each input even while the background match count requests repaints.
@@ -5908,6 +6301,135 @@ mod tests {
         let mut h = app_harness(app);
         h.run_steps(3);
         assert!(h.query_by_label("Preview: 15 · 30 · 45 (refused: 45 isn't allowed in v (its domain))").is_some(), "the third refused");
+    }
+
+    /// A square with sides of `side` metres, its corner at (`x`, 5 400 000) in UTM zone 31N; one
+    /// at 1e9 m east has no place in longitude/latitude.
+    fn utm_square(x: f64, side: f64) -> rustgis_engine::data::Geometry {
+        use rustgis_engine::data::{Coord, Geometry};
+        let y = 5_400_000.0;
+        let ring = [(x, y), (x, y + side), (x + side, y + side), (x + side, y), (x, y)];
+        Geometry::Polygon(vec![vec![ring.map(|(x, y)| Coord::new(x, y)).to_vec()]])
+    }
+
+    /// Calculate Field with `$area` on five squares of different sizes held in UTM zone 31N, in
+    /// the app harness, and the layer's id.
+    fn area_ready() -> (egui_kittest::Harness<'static, RustGisApp>, u32) {
+        use rustgis_engine::data::{Dataset, Field, FieldType, GeometryType, Value, raster::Crs};
+        let fields = vec![Field::new("n", FieldType::Double), Field::new("whole", FieldType::Integer)];
+        let mut ds = Dataset::new("squares", GeometryType::Polygon, fields);
+        for i in 1..=5 {
+            let i = f64::from(i);
+            ds.push(Some(utm_square(400_000.0 + i * 1000.0, i * 100.0)), vec![Value::Float(i), Value::Int(0)]);
+        }
+        let utm = Crs::from_epsg(32631).unwrap();
+        (ds.held_in, ds.crs) = (utm, Some(utm));
+        let mut session = Session::new(rustgis_engine::Project::default());
+        let id = session.map_mut().add_dataset(ds);
+        session.active_layer = Some(id);
+        let mut app = RustGisApp::new(session);
+        app.run("ui.dialog", json!({"name": "calculateField"})).unwrap();
+        app.dialogs.a = "n".into();
+        app.dialogs.text = "$area".into();
+        let mut h = app_harness(app);
+        h.run_steps(3);
+        (h, id)
+    }
+
+    /// The preview line for what the dialog holds now, worked out afresh over `rows`.
+    fn fresh_preview(app: &RustGisApp, id: u32, rows: &[usize]) -> String {
+        let l = app.session.map().layer(id).unwrap();
+        let field = l.dataset.field_index(&app.dialogs.a).unwrap();
+        let design = Some(&l.design);
+        let preview = rustgis_engine::cmd::edit::preview_calculation(&app.dialogs.text, &l.dataset, field, rows, design).unwrap();
+        super::calculation_preview(&preview)
+    }
+
+    /// The preview of an expression that reads areas is always the one for the layer as it is:
+    /// after another expression, selection, field, geometry, check, field name or coordinate
+    /// system, and it says a place that can't be measured in a row it doesn't show.
+    #[test]
+    fn calculate_field_area_preview_follows_the_layer() {
+        use egui_kittest::kittest::Queryable;
+        use rustgis_engine::data::raster::Crs;
+        let (mut h, id) = area_ready();
+        let mut before = String::new();
+        let mut follows = |h: &mut egui_kittest::Harness<'static, RustGisApp>, rows: &[usize], what: &str| {
+            h.run_steps(2);
+            let line = fresh_preview(h.state(), id, rows);
+            assert_ne!(line, before, "{what} changes the preview");
+            assert!(h.query_by_label(&line).is_some(), "{what}: {line}");
+            before = line;
+        };
+        follows(&mut h, &[0, 1, 2], "the first rows");
+        h.state_mut().dialogs.text = "$area * 2".into();
+        follows(&mut h, &[0, 1, 2], "another expression");
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().selection = vec![3, 4];
+        follows(&mut h, &[3, 4], "a selection");
+        h.state_mut().dialogs.a = "whole".into();
+        follows(&mut h, &[3, 4], "another field");
+        let reshape = |h: &mut egui_kittest::Harness<'static, RustGisApp>, row: usize, x: f64, side: f64| {
+            let l = h.state_mut().session.map_mut().layer_mut(id).unwrap();
+            l.dataset.features.set_geometry(row, Some(utm_square(x, side))).unwrap();
+        };
+        reshape(&mut h, 3, 404_000.0, 50.0);
+        follows(&mut h, &[3, 4], "a geometry edit");
+        h.state_mut().session.run("data.domain", &json!({"layer": "squares", "field": "whole", "min": 0, "max": 10})).unwrap();
+        follows(&mut h, &[3, 4], "a check");
+        // Row 0 isn't previewed, but its area is read by the whole layer's check.
+        reshape(&mut h, 0, 1e9, 100.0);
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("area can't be measured for 1 feature(s)").is_some(), "a place that can't be measured is said");
+        assert!(h.query_by_label_contains("Preview:").is_none());
+        reshape(&mut h, 0, 401_000.0, 100.0);
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("area can't be measured").is_none(), "and no longer once it is mended");
+        assert!(h.query_by_label(&fresh_preview(h.state(), id, &[3, 4])).is_some());
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.held_in = Crs::WebMercator;
+        follows(&mut h, &[3, 4], "another coordinate system");
+        h.state_mut().dialogs.text = "n + 1".into();
+        follows(&mut h, &[3, 4], "a field");
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.fields[0].name = "m".into();
+        h.run_steps(2);
+        assert!(h.query_by_label_contains("no field named 'n'").is_some(), "a field renamed no longer reads");
+    }
+
+    /// The expression is read once for its text and layer, not once per frame: an area is looked
+    /// for in every geometry of the layer. The selection and the field don't read it again; the
+    /// rows, the coordinate system and the text do.
+    #[test]
+    fn calculate_field_reads_its_expression_once_per_change_not_per_frame() {
+        use egui_kittest::kittest::Queryable;
+        let (mut h, id) = area_ready();
+        assert_eq!(h.state().dialogs.calculation.reads, 1);
+        h.run_steps(10);
+        for x in [200.0, 300.0, 250.0] {
+            h.hover_at(egui::pos2(x, 300.0));
+            h.step();
+        }
+        assert_eq!(h.state().dialogs.calculation.reads, 1, "not read again by frames");
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().selection = vec![3, 4];
+        h.run_steps(3);
+        assert!(h.query_by_label(&fresh_preview(h.state(), id, &[3, 4])).is_some(), "the rows selected");
+        h.state_mut().dialogs.a = "whole".into();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 1, "nor by another selection or field");
+        h.state_mut().dialogs.text = "area('ha')".into();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 2, "another expression");
+        let far = Some(utm_square(1e9, 100.0));
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.features.set_geometry(0, far).unwrap();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 3, "a geometry edit");
+        assert!(h.query_by_label_contains("area can't be measured").is_some());
+        // One that doesn't read is kept too, with or without a field to write.
+        h.state_mut().dialogs.a.clear();
+        h.run_steps(3);
+        assert!(h.query_by_label_contains("area can't be measured").is_some());
+        assert_eq!(h.state().dialogs.calculation.reads, 3, "its error kept between frames");
+        h.state_mut().session.map_mut().layer_mut(id).unwrap().dataset.held_in = rustgis_engine::data::raster::Crs::WebMercator;
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.calculation.reads, 4, "another coordinate system");
     }
 
     /// A refused row's value is followed by what refuses it, after what writing it loses.

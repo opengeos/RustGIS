@@ -164,8 +164,8 @@ loss_codes! {
     DroppedCells => (
         "dropped.cells",
         Dropped,
-        "Cells of a raster inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example.",
-        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster."
+        "Cells of a raster, or of a tessellation, inside the area asked for were left out, because they could not be laid out in one grid with the rest of the area. An area across the antimeridian on a grid that does not go round the globe is one example, and one past the latitudes a map projection reaches is another.",
+        "Where the notice says a box on each side reaches them, ask for one area on each side of the antimeridian; else read the whole raster. For a tessellation, choose a grid system that covers the globe (A5, H3 or S2), or a map projection that reaches the area."
     ),
     DroppedOverlap => (
         "dropped.overlap",
@@ -273,7 +273,7 @@ loss_codes! {
         "dropped.over-limit",
         Dropped,
         "RustGIS included only part of the data because it is past a size limit.",
-        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it."
+        "Use less data at once, such as by filtering or clipping the source first, or keep fewer fields (columns) in it. In Simulation, lower the rate or count, simulate fewer polygons at a time, or split multi-part and thin polygons first."
     ),
     DroppedGlyph => (
         "dropped.glyph",
@@ -377,6 +377,12 @@ loss_codes! {
         "A legend dropped what it held for a layer, such as its label, its class labels or the classes it leaves out, because the layer was renamed to a name another layer already has, and a legend holds them by layer name.",
         "Rename the layer to a name no other layer has, then set the label, class labels or hidden classes on the legend again.",
     ),
+    DroppedLegendDetail => (
+        "dropped.legend-detail",
+        Dropped,
+        "A legend left out a code, title or text it gives a class (classDetails), or a classLabels text where the class also has a title: sizes drawn one inside another have room for their labels alone, a code or a text a file gives a class is kept but not drawn, and a title takes the classLabels text's place.",
+        "List the sizes one under another (`sizes`: `rows`); clear the class's details (`null` or `{}`) before putting a code or shortened text (at most 200 characters) in its title; take off either the classLabels text or the title.",
+    ),
     DroppedLabelMove => (
         "dropped.label-move",
         Dropped,
@@ -398,8 +404,8 @@ loss_codes! {
     DroppedLockedLabel => (
         "dropped.locked-label",
         Dropped,
-        "Labels were locked while a labelled layer drawn from the rows read for the view was still loading or had failed to read, so features whose rows arrived afterwards have no label while the lock holds.",
-        "Turn Lock off and on once the layer has loaded.",
+        "Labels were locked while a labelled layer was still loading, had failed to read or was drawn as a sample, so features whose rows are drawn afterwards have no label while the lock holds.",
+        "Turn Lock off and on once the layer is drawn in full: loaded, or zoomed in past a sample. A layer that couldn't be read needs the view moved or its source fixed first.",
     ),
     DroppedLockedTileLabel => (
         "dropped.locked-tile-label",
@@ -460,6 +466,18 @@ loss_codes! {
         Dropped,
         "Elevation tiles of a hillshade or color-relief layer couldn't be read (a server error, a timeout or a tile that isn't heights), so the ground they cover was drawn flat, without shading or color.",
         "Check the layer's elevation tile address and that its server answers, then draw or export again. A map view says this once a project, with the count of the first view that had failures; an export says it again for its own. A tile that failed is asked for again after the tile cache's retry delay (60 seconds, or the delay the server asked for)."
+    ),
+    DroppedReliefLight => (
+        "dropped.relief-light",
+        Dropped,
+        "Shaded Relief was drawn without its cast shadows, sky visibility, texture shading or landform-adapted light, because they couldn't be worked out (the raster is read in place with only its overview held, or they need more memory than is planned for them) or were still being worked out when the picture was made.",
+        "Draw a raster read in place from a loaded copy, such as one clipped to the area drawn, and clip one that needs too much memory; where they were still being worked out, export again once the map shows them."
+    ),
+    DroppedTableDetail => (
+        "dropped.table-detail",
+        Dropped,
+        "A GeoPackage table was replaced, and the old table's indexes, triggers, titles and descriptions (its own or its columns'), metadata links or extension records went with it, as the new table is made without them.",
+        "Add the layer as a new table to keep the old one, or make them again on the new table with a GeoPackage or SQLite tool, from a copy of the file made before replacing."
     ),
     DroppedRasterTiles => (
         "dropped.raster-tiles",
@@ -698,7 +716,7 @@ loss_codes! {
     ApproximatedResolution => (
         "approximated.resolution",
         Approximated,
-        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 60 million pixels in all (25 million in the browser).",
+        "A page was drawn at a lower resolution than asked, because a page holds at most 12,000 pixels a side and 100 million pixels in all (25 million in the browser).",
         "Export a smaller page to keep the resolution asked. You can also ask for the dpi the notice gives when it is at least the lowest the command takes (36 dpi for a layout, 48 for a presentation, 72 for a report); a lower request is raised to that, so the notice comes back."
     ),
     ApproximatedTerrainTiles => (
@@ -712,6 +730,12 @@ loss_codes! {
         Approximated,
         "A height or other value was interpolated across cells with no value: a place on a line whose cell is no-data, or that lies between vertices with no-data between them, got a value from the nearest vertices with one on either side.",
         "Fill the no-data cells of the elevation model (Fill Depressions, or Fill No Data) before measuring, or check the rows the notice counts."
+    ),
+    ApproximatedKrigingFallback => (
+        "approximated.kriging-fallback",
+        Approximated,
+        "Ordinary Kriging could not solve the kriging equations of some cells or cross-validated points, so each of them took the inverse distance weighting of its nearest points instead, with the variogram's sill as its variance: a stand-in, not a kriging estimate or a measure of its uncertainty.",
+        "Run Ordinary Kriging again with a small `nugget`, such as 1% of the `sill`. Joining points that lie almost at one place can be enough, and so can fewer `neighbours` or the Spherical or Exponential `model` when the `model` is Gaussian. Each of these changes the estimates, so check the new surface and its variance."
     ),
     ApproximatedSightLine => (
         "approximated.sight-line",

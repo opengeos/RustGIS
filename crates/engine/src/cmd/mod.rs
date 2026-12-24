@@ -295,6 +295,15 @@ pub(crate) fn ps<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
 
+/// An optional field name: absent or null is none, text is its name, and another type is refused.
+pub(crate) fn field_param<'a>(p: &'a Value, k: &str) -> Result<Option<&'a str>, String> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(name)) => Ok(Some(name)),
+        Some(other) => Err(ErrorCode::InvalidParameter.message(format!("{k} must be text, not {other}"))),
+    }
+}
+
 pub(crate) fn f(p: &Value, k: &str) -> Option<f64> {
     p.get(k).and_then(|v| v.as_f64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok()))).filter(|x: &f64| x.is_finite())
 }
@@ -488,6 +497,15 @@ pub fn asks_anonymous(p: &Value) -> bool {
     read_flag(p, "anonymous")
 }
 
+/// How [`b`] reads a true/false parameter without recording an unread-value notice: `None` for
+/// null, [`bool_value`] first, then any other text as `false`, and any other value as `None`.
+pub(crate) fn bool_param_value(v: &Value) -> Option<bool> {
+    if v.is_null() {
+        return None;
+    }
+    bool_value(v).or_else(|| v.is_string().then_some(false))
+}
+
 /// A true/false parameter, as [`bool_value`] reads it. Other text (such as `"auto"`) is read as
 /// false, as before; another number, a list or an object is `None` (left as it was), as before;
 /// either way the command's notice names it (#1600). A missing or null parameter is `None`.
@@ -521,7 +539,7 @@ pub(crate) fn b(p: &Value, k: &str) -> Option<bool> {
             }
         });
     }
-    read.or_else(|| v.is_string().then_some(false))
+    bool_param_value(v)
 }
 
 /// Reads the true/false parameter `k` of `p` now, on the command's thread (where an unreadable
@@ -918,6 +936,19 @@ impl Inputs {
         let mut inputs = Self::layers(std::iter::empty());
         inputs.unresolved = true;
         inputs
+    }
+    /// Lists the files an export of `maps` to `p`'s `path` reads and writes, when they can all be
+    /// listed ([`whole::drawn_file_places`]), or keeps why not.
+    pub fn list_export<'a>(&mut self, maps: impl IntoIterator<Item = &'a rustgis_map::Map>, p: &serde_json::Value) {
+        match whole::drawn_file_places(maps) {
+            Ok(places) => {
+                self.file_places = places.zip(ps(p, "path")).map(|(mut places, path)| {
+                    places.push(path.into());
+                    places
+                });
+            }
+            Err(unlisted) => self.unlisted = unlisted,
+        }
     }
     /// Combines operation-owned dependency selections without widening to unrelated namespaces.
     pub fn extend(&mut self, other: Self) {

@@ -161,6 +161,7 @@ enum Completion {
     ImageGrid(u64),
     InfoChart(u64),
     DelimitedText(Box<crate::dialogs::CsvRetry>),
+    AddField(crate::table::RevealField),
     #[cfg(not(target_arch = "wasm32"))]
     TaskStep {
         task: String,
@@ -184,6 +185,7 @@ impl Completion {
             Self::InfoChart(request) => crate::infocharts::landed(app, request, result),
             Self::ImageGrid(request) => crate::annotation::landed(app, request, result),
             Self::DelimitedText(retry) => crate::dialogs::csv_add_landed(app, *retry, result),
+            Self::AddField(target) => crate::table::add_field_landed(app, target, result),
             #[cfg(not(target_arch = "wasm32"))]
             Self::TaskStep { task, step, request } => crate::workspacepanes::task_step_ran(app, &task, step, request, result),
         }
@@ -274,6 +276,11 @@ pub(crate) fn run_image_grid(app: &mut RustGisApp, p: Value, request: u64) -> Re
 /// file, explicit column picks, CRS, and separator if the background read fails.
 pub(crate) fn run_delimited_text(app: &mut RustGisApp, p: Value, retry: crate::dialogs::CsvRetry) -> Result<Value, String> {
     run_presented(app, "layer.addData", p, Some(Completion::DelimitedText(Box::new(retry))), None, None)
+}
+
+/// Runs `edit.addField` through the read queue and reveals the new column once it lands.
+pub(crate) fn run_add_field(app: &mut RustGisApp, p: Value, reveal: Option<crate::table::RevealField>) -> Result<Value, String> {
+    run_presented(app, "edit.addField", p, reveal.map(Completion::AddField), None, None)
 }
 
 /// Keeps a service layer's title and connection display name outside recorded parameters
@@ -625,6 +632,7 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "project.importQgis") => tl_raw!("Import QGIS Project"),
         (true, "service.add") => tl_raw!("Add Service Layer"),
         (true, "service.layers") => tl_raw!("List Service Layers"),
+        (true, "ee.add") => tl_raw!("Add Earth Engine Layer"),
         (true, "info.fileLayers") => tl_raw!("List Layers in File"),
         (true, "edit.previewShapeConversion") => tl_raw!("Preview Shape Conversion"),
         (true, "raster.imageGrid") => tl_raw!("Original Image Grid"),
@@ -1485,7 +1493,7 @@ mod tests {
             let mut ds = Dataset::new("t", geometry, vec![Field::new("n", FieldType::Integer)]);
             for i in 0..3u32 {
                 let at = (geometry == GeometryType::Point).then(|| Geometry::Point(rustgis_engine::geom::Coord::new(f64::from(i), 1.0)));
-                ds.features.push_row(Feature { id: u64::from(i) + 1, geometry: at, attrs: vec![V::Int(i64::from(i))] });
+                ds.features.push_row(Feature::new(u64::from(i) + 1, at, vec![V::Int(i64::from(i))]));
             }
             base64::engine::general_purpose::STANDARD.encode(rustgis_engine::data::source::parquet::write(&ds).unwrap())
         };
@@ -3893,6 +3901,36 @@ mod tests {
             assert!(app.run("data.similar", p).unwrap_err().contains("background worker could not start"));
             assert_eq!(app.session.map().layer(id).unwrap().selection, before);
         }
+    }
+
+    /// Earth Engine is asked off the window's thread, with the read queue's progress and Cancel, for
+    /// the interface and an attached agent alike, and never here when no thread starts. Signed out,
+    /// the worker says so before any request.
+    #[test]
+    fn earth_engine_is_asked_on_the_read_queue_for_ui_and_relay() {
+        use std::io::{BufRead, BufReader};
+        let p = json!({"expression": {"result": "0", "values": {"0": {"constantValue": 1}}}});
+        let said = "sign in to Earth Engine first (ee.signIn)";
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        assert_eq!(app.run("ee.add", p.clone()).unwrap(), json!({"started": "Add Earth Engine Layer"}));
+        landed(&mut app, 60);
+        assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(said)), "{:?}", app.session.notices);
+
+        let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, "ee.add", p.clone()));
+        admitted(&mut app, ahead, relay.clone());
+        landed(&mut app, 60);
+        let mut text = String::new();
+        BufReader::new(client).read_line(&mut text).unwrap();
+        assert!(text.contains(said), "{text}");
+        relay.stop();
+
+        // Refused at once, not queued to be tried again later on the window's thread.
+        let refused = app.run("ee.add", json!({"asset": "A/b", "bbox": [170, 0, -170, 10], "cellSize": 1})).unwrap_err();
+        assert!(refused.contains("bbox") && !crate::readjob::busy(&app), "{refused}");
+
+        app.reads.fail_spawn = true;
+        assert!(app.run("ee.add", p).unwrap_err().contains("background worker could not start"));
     }
 
     /// UI and direct relay routing requests run off the window thread, handle queued back-to-back

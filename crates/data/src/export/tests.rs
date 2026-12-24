@@ -643,7 +643,16 @@ fn a_streamed_export_into_an_existing_geopackage_starts_again_inside_its_transac
     assert_eq!(src.passes.load(std::sync::atomic::Ordering::Relaxed), 3, "written three times");
     assert_eq!(
         (e.written, table),
-        (20, Some(GpkgWritten { table: "both".into(), replaced: false, dependents: vec![], declaration_changes: Default::default() }))
+        (
+            20,
+            Some(GpkgWritten {
+                table: "both".into(),
+                replaced: false,
+                dependents: vec![],
+                declaration_changes: Default::default(),
+                dropped: Default::default()
+            })
+        )
     );
     let whole = d.join("whole.gpkg");
     crate::io::write_path(&both, &whole).unwrap();
@@ -979,6 +988,28 @@ fn streamed_xml_matches_whole_writer_and_counts_losses() {
         let notes = crate::io::export_losses_notes(&ds, ext, name, &path.to_string_lossy()).unwrap();
         assert_eq!(exported.format_notes, notes, "{ext}");
     }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// However many chunks a KML is written in, its first placemark alone names the columns it has no
+/// value for, even after a chunk with nothing to draw; with no placemark at all, a `Schema` does.
+#[test]
+fn a_kml_written_in_chunks_names_its_empty_columns_once() {
+    let dir = folder("kml-empty-columns");
+    let fields = vec![Field::new("n", FieldType::Integer), Field::new("never", FieldType::Text)];
+    let mut ds = Dataset::new("t", GeometryType::Point, fields);
+    for i in 0..9i64 {
+        ds.push((i >= 3).then(|| Geometry::Point(Coord::new(i as f64, 40.0))), vec![Value::Int(i), Value::Null]);
+    }
+    let path = dir.join("t.kml");
+    let written = |ds: &Dataset| {
+        write_source_in(&Runs::new(ds, 2), ds, &path, Crs::LonLat).unwrap();
+        let xml = std::fs::read_to_string(&path).unwrap();
+        (xml.matches("<Data name=\"never\"/>").count(), xml.matches("<SimpleField").count())
+    };
+    assert_eq!(written(&ds), (1, 0));
+    ds.features.edit_rows(|rows| rows.truncate(3));
+    assert_eq!(written(&ds), (0, 2));
     std::fs::remove_dir_all(dir).unwrap();
 }
 

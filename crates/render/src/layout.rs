@@ -114,7 +114,7 @@ pub fn frame_page_env<'a>(layout: &Layout, maps: &'a [Map], frame: u32) -> Resul
 /// Largest page drawn, in pixels per side and in all (less in the browser, where memory is
 /// tighter): a larger page is drawn at a lower resolution.
 pub const MAX_SIDE: f64 = 12_000.0;
-pub(crate) const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 60_000_000.0 };
+pub(crate) const MAX_PIXELS: f64 = if cfg!(target_arch = "wasm32") { 25_000_000.0 } else { 100_000_000.0 };
 
 /// Whether skipping a failed frame would omit required complete-source content.
 pub(crate) fn frame_requires_complete(map: &Map, view: &View) -> bool {
@@ -752,8 +752,11 @@ fn draw_page(
     // the layer's status in `map.tiles` (#4201).
     let _off_view = rustgis_tiles::status::off_view();
     let ppp = k / PT_PER_MM;
-    let mut pm =
-        if record.is_some() { Canvas::recording(bounds.width(), bounds.height())? } else { Canvas::new(bounds.width(), bounds.height())? };
+    let mut pm = if record.is_some() {
+        Canvas::try_recording(bounds.width(), bounds.height())?
+    } else {
+        Canvas::try_new(bounds.width(), bounds.height())?
+    };
     if element.is_none() {
         // The page's colour (#2855), white unless given.
         let paper = layout.paper.unwrap_or(Rgba::rgb(0xFF, 0xFF, 0xFF));
@@ -791,7 +794,9 @@ fn draw_page(
             let lonlat = crate::view_lonlat(map, &view);
             let view_own = crate::view_own(map, &view);
             let scale = map.ground_res_at(&cam) / rustgis_geom::PIXEL_M;
-            map.sync_sources_in(&lonlat, view_own.as_ref(), scale, true, env);
+            // The distance the frame's draw reads label classes' `closest`/`farthest` against (#5507).
+            let distance = Some(crate::viewing_distance(map.ground_res_at(&cam), view.height));
+            map.sync_sources_in(&lonlat, view_own.as_ref(), scale, distance, true, env);
             #[cfg(test)]
             LEGEND_SYNCS.with(|n| n.set(n.get() + 1));
             let mut failed_source = None;
@@ -923,6 +928,7 @@ fn draw_page(
                     hide_graticule: e.kind.hides_graticule(),
                 };
                 let mut failed_source = None;
+                let mut allocation_failed = false;
                 let mut cut_here = false;
                 let drawn = match frame_canvas(
                     map,
@@ -931,6 +937,7 @@ fn draw_page(
                     (&mut pending.frames, &mut cut_here),
                     over,
                     &mut failed_source,
+                    &mut allocation_failed,
                     env,
                 ) {
                     Ok(drawn) => drawn,
@@ -940,6 +947,9 @@ fn draw_page(
                     }
                 };
                 let Some(mut frame_pm) = drawn else {
+                    if allocation_failed {
+                        return None;
+                    }
                     if frame_requires_complete(map, &view) {
                         *source_error = failed_source_error(map, failed_source);
                         return None;
@@ -952,13 +962,23 @@ fn draw_page(
                 let too_large =
                     frame_pm.overflowed() || pm.recorded_cost().saturating_add(frame_pm.recorded_cost()) > crate::vector::max_cost();
                 if frame_pm.is_recording() && too_large {
-                    match frame_canvas(map, &view, false, (&mut pending.frames, &mut cut_here), over, &mut None, env) {
+                    match frame_canvas(
+                        map,
+                        &view,
+                        false,
+                        (&mut pending.frames, &mut cut_here),
+                        over,
+                        &mut None,
+                        &mut allocation_failed,
+                        env,
+                    ) {
                         Ok(Some(pixels)) => {
                             frame_pm = pixels;
                             if let Some(list) = record.as_deref_mut() {
                                 list.push((e.id, e.name.clone()));
                             }
                         }
+                        Ok(None) if allocation_failed => return None,
                         Ok(None) => {}
                         Err(why) => {
                             *source_error = Some(why);
@@ -1144,6 +1164,7 @@ fn draw_page(
                 class_labels,
                 hidden_classes,
                 headings,
+                class_details,
                 patches,
                 show_counts,
                 subtitle,
@@ -1210,11 +1231,12 @@ fn draw_page(
                     // Whether a picture was still on its way when the rows were made: the very lookup
                     // that drew the legend, not an earlier one a retry or an eviction could outdate.
                     let ink = color.unwrap_or(INK);
+                    let rows = (&headings.list[..], Some(class_details));
                     let (missing, fitted) =
-                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, &headings.list), drawn, opts, ink, ppp);
+                        legend_headed(&mut pm, r, map, ((title, subtitle), *columns, *fit, rows), drawn, opts, ink, ppp);
                     let missing = missing && on_canvas;
                     pending.legends |= missing;
-                    // A fit still leaving rows out, for an export to say ([`unfitted_legends`]).
+                    // One leaving rows out, for an export to say ([`unfitted_legends`]).
                     if let Some(f) = fitted.filter(|f| on_canvas && !f.fits()) {
                         unfitted((e.id, &e.name), *fit, &f);
                     }
@@ -1425,7 +1447,7 @@ fn draw_page(
         }
     }
     pm.layer(None);
-    Some(pm)
+    (!pm.allocation_failed()).then_some(pm)
 }
 
 /// An arrow's head: a filled triangle, its tip at `tip` and pointing along `(dx, dy)` (a unit
@@ -2058,6 +2080,7 @@ pub(crate) fn legend_pin_pages() -> Vec<(Layout, Vec<Map>)> {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),

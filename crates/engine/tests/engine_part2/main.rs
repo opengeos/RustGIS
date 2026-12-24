@@ -364,7 +364,11 @@ fn exporting_features_adds_or_replaces_a_table_in_an_existing_geopackage() {
     let out =
         s.run("share.exportLayer", &json!({"layer": "Countries", "path": path, "mode": "replaceTable", "tableName": "Cities"})).unwrap();
     assert_eq!(out["replaced"].as_bool(), Some(true));
-    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("replaced its table Cities, dropping")));
+    // The old table had nothing the new one is made without, so replacing it is no loss.
+    let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.loss(), n.text.clone())).collect();
+    assert!(said.iter().any(|(loss, t)| loss.is_none() && t.ends_with("replaced its table Cities")), "{said:?}");
+    let detail = Some(rustgis_data::loss::LossCode::DroppedTableDetail);
+    assert!(said.iter().all(|(loss, _)| *loss != detail), "{said:?}");
     let countries = s.map().layer_by_name("Countries").map(|l| l.dataset.features.len()).unwrap();
     let count = |t: &str| rustgis_data::source::open_path(&path, Some(t)).unwrap().info().count;
     assert_eq!(count("Cities"), Some(countries as u64));
@@ -1593,13 +1597,22 @@ fn zarr_stores_in_folders_and_handed_over() {
     // A slice the app read: its GeoTIFF handed over by id, named by its store and selection.
     let tif = rustgis_data::raster::geotiff::write(&again, 0).unwrap();
     let id = s.download_started();
-    assert!(s.download_landed(id, tif));
+    assert!(s.download_landed(id, tif.clone()));
     let r = s
         .run("layer.addZarr", &json!({"url": "https://example.org/data/air.zarr", "variable": "t", "index": {"time": 1}, "ran": id}))
         .unwrap();
     let l = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
     assert!(l.name.starts_with("air t[time=1]"), "{}", l.name);
     assert!(s.run("layer.addZarr", &json!({"url": "https://example.org/a.zarr", "ran": id})).is_err(), "used once");
+    // A slice keeps the system given for its store; a summary, which has no series, doesn't (#5540).
+    for (summary, kept) in [(false, Some("EPSG:4326")), (true, None)] {
+        let id = s.download_started();
+        assert!(s.download_landed(id, tif.clone()));
+        let p = json!({"url": "https://example.org/a.zarr", "variable": "t", "crs": "EPSG:4326", "summary": summary, "ran": id});
+        let layer = s.run("layer.addZarr", &p).unwrap()["layer"].as_u64().unwrap() as u32;
+        let raster = s.map().layer(layer).unwrap().raster.as_ref().unwrap();
+        assert_eq!((raster.crs.as_deref(), raster.subdataset.is_some()), (kept, !summary));
+    }
     for bad in [
         json!({}),
         json!({"path": path, "variable": "nope"}),
@@ -5214,7 +5227,7 @@ fn buffer_point_adds_only_the_buffer() {
 #[test]
 fn layer_groups_hold_related_layers_together() {
     use rustgis_engine::render::View;
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
     let depth = s.undo_depth();
@@ -5329,7 +5342,7 @@ fn layer_groups_hold_related_layers_together() {
 
 #[test]
 fn hand_edited_layer_groups_open_bounded_and_unambiguous() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("group.add", &json!({"name": "A", "layers": ["Cities"]})).unwrap();
     let mut v: Value = serde_json::from_str(&serde_json::to_string(&s.project).unwrap()).unwrap();
     let map = &mut v["maps"][0];
@@ -5359,7 +5372,7 @@ fn hand_edited_layer_groups_open_bounded_and_unambiguous() {
 
 #[test]
 fn a_new_layer_goes_above_a_group_rather_than_into_it() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     // A group at the top of the drawing order: a new layer goes on top (#808), above the group.
     s.run("group.add", &json!({"name": "Base", "layers": ["Cities", "Rivers"]})).unwrap();
@@ -5372,7 +5385,7 @@ fn a_new_layer_goes_above_a_group_rather_than_into_it() {
 
 #[test]
 fn a_layer_drops_into_and_out_of_a_group_at_a_place() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     let g = s.run("group.add", &json!({"name": "Water", "layers": ["Rivers", "Lakes"]})).unwrap()["group"].clone();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
@@ -5406,7 +5419,7 @@ fn a_layer_drops_into_and_out_of_a_group_at_a_place() {
 #[test]
 fn a_layer_drops_at_the_end_with_explicit_null_before() {
     for in_group in [false, true] {
-        let mut s = world();
+        let mut s = four_layer_world();
         let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
         let g = s.run("group.add", &json!({"name": "Water", "layers": ["Rivers", "Lakes"]})).unwrap()["group"].clone();
         let group = if in_group { g } else { Value::Null };
@@ -5431,7 +5444,7 @@ fn a_layer_drops_at_the_end_with_explicit_null_before() {
 
 #[test]
 fn a_moved_group_never_lands_inside_another() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     s.run("group.add", &json!({"name": "A", "layers": ["Cities"]})).unwrap();
     s.run("group.add", &json!({"name": "B", "layers": ["Lakes", "Countries"]})).unwrap();
@@ -5443,7 +5456,7 @@ fn a_moved_group_never_lands_inside_another() {
 
 #[test]
 fn a_layer_leaving_a_group_never_splits_it() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     s.run("group.add", &json!({"name": "A", "layers": ["Rivers", "Lakes", "Countries"]})).unwrap();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
@@ -5537,7 +5550,7 @@ fn hostile_group_params_never_panic() {
 
 #[test]
 fn hand_edited_group_parents_open_without_loops_or_too_many_levels() {
-    let mut s = world();
+    let mut s = four_layer_world();
     s.run("group.add", &json!({"name": "A", "layers": ["Cities"]})).unwrap();
     let mut v: Value = serde_json::from_str(&serde_json::to_string(&s.project).unwrap()).unwrap();
     let id = |n: &str| s.map().layer_by_name(n).unwrap().id;
@@ -7264,7 +7277,7 @@ fn a_legends_labels_say_when_they_dont_fit() {
     let mut s = new_session(sample::world_project());
     s.run("layout.new", &json!({"name": "Rótulos"})).unwrap();
     let said = |s: &Session, mark: u64| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>().join(" | ");
-    let cut = "the ends of long labels are left out";
+    let cut = "the ends of long labels run past it";
     let box_ = json!({"kind": "legend", "x": 10, "y": 10, "w": 150, "h": 180});
     let with = |labels: Value| {
         let mut p = box_.clone();
@@ -7682,7 +7695,7 @@ fn layer_selection_survives_a_failed_project_open() {
 
 #[test]
 fn several_layers_move_to_the_top_with_one_in_a_group() {
-    let mut s = world();
+    let mut s = four_layer_world();
     let names = |s: &Session| s.map().layers.iter().map(|l| l.name.clone()).collect::<Vec<_>>();
     s.run("group.add", &json!({"layers": ["Lakes", "Countries"]})).unwrap();
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
@@ -14354,6 +14367,15 @@ fn route_read_ahead_lands_once_rejects_stale_and_supports_scripts() {
     // Invalid costField is refused at read_ahead admission rather than deferred to landing.
     let bad = json!({"layer": id, "from": [0.0, 0.0], "to": [0.1, 0.0], "costField": "no_such_field"});
     assert!(read_ahead(&mut s, "analysis.route", &bad).err().is_some_and(|e| e.contains("no field")));
+    for bad in [json!(5), json!(true)] {
+        let params = json!({"layer": id, "from": [0.0, 0.0], "to": [0.1, 0.0], "costField": bad});
+        assert_eq!(
+            read_ahead(&mut s, "analysis.route", &params).err().unwrap(),
+            format!("[error.invalid-parameter] costField must be text, not {bad}")
+        );
+    }
+    let null_cost = json!({"layer": id, "from": [0.0, 0.0], "to": [0.1, 0.0], "costField": Value::Null});
+    assert!(read_ahead(&mut s, "analysis.route", &null_cost).is_ok(), "null costField");
 
     // Changing the project CRS invalidates a route on a WGS 84 layer (whose effective output CRS
     // changes), while leaving a route on a projected layer valid (source CRS determines output).
@@ -14646,6 +14668,165 @@ fn simulate_notifies_when_polygons_have_unusable_extents_and_not_when_clean() {
     assert!(clean_notices.is_empty(), "clean simulate must emit no notice: {clean_notices:?}");
 }
 
+/// A session with a new polygon layer `areas` of `rows`, each with its number in the field `n`,
+/// and the layer's id. A row's corners make a polygon; two make a line, one a point, and none a
+/// row without geometry.
+fn simulate_areas(rows: &[(&[(f64, f64)], i64)]) -> (Session, u32) {
+    use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+
+    let mut ds = Dataset::new("areas", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    for (corners, n) in rows {
+        let corners: Vec<_> = corners.iter().map(|&(x, y)| rustgis_geom::Coord::new(x, y)).collect();
+        let shape = match corners.len() {
+            0 => None,
+            1 => Some(Geometry::Point(corners[0])),
+            2 => Some(Geometry::Line(vec![corners])),
+            _ => Some(Geometry::Polygon(vec![vec![corners]])),
+        };
+        ds.push(shape, vec![Attr::Int(*n)]);
+    }
+    let mut s = world();
+    let id = rustgis_engine::cmd::layer::add_dataset(&mut s, ds);
+    (s, id)
+}
+
+/// Runs `analysis.simulate` on the layer [`simulate_areas`] makes of `rows`: the points made, and
+/// each notice with its loss.
+fn simulate_in(rows: &[(&[(f64, f64)], i64)], mut params: Value) -> (u64, Vec<(String, Option<rustgis_data::loss::LossCode>)>) {
+    let (mut s, id) = simulate_areas(rows);
+    params["layer"] = json!(id);
+    params["name"] = json!("dots");
+    let mark = s.notice_mark();
+    let points = s.run("analysis.simulate", &params).unwrap()["points"].as_u64().unwrap();
+    (points, s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect())
+}
+
+const SIMULATE_SQUARE: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0), (0.0, 0.0)];
+/// About a thousandth of its extent, so 200 tries a point aren't enough.
+const SIMULATE_STRIP: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0), (1.001, 1.0), (0.001, 0.0), (0.0, 0.0)];
+/// No area, so its extent can't be used.
+const SIMULATE_FLAT: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 0.0), (0.0, 0.0)];
+const SIMULATE_NO_GEOMETRY: &[(f64, f64)] = &[];
+
+/// `analysis.simulate` reports polygons whose random tries ran out as a loss, with the points made,
+/// leaves a polygon it can't use to that polygon's own notice, and says nothing when every polygon
+/// got its points.
+#[test]
+fn simulate_says_when_the_random_tries_run_out() {
+    use rustgis_data::loss::LossCode;
+
+    let (points, said) = simulate_in(&[(SIMULATE_STRIP, 0), (SIMULATE_SQUARE, 0), (SIMULATE_FLAT, 0)], json!({"count": 1000}));
+    let made = points - 1000;
+    assert!(made > 0 && made < 1000, "{made}");
+    let unusable = "dots: 1 polygon(s) of areas have an empty, zero-area or non-finite extent, so no points are simulated in them";
+    let short = format!(
+        "dots: the random tries ran out for 1 polygon(s) of areas, with {made} of 1000 points made: polygons that fill little of their extent use them up fastest"
+    );
+    assert_eq!(said, [(unusable.to_string(), Some(LossCode::DroppedFeature)), (short, Some(LossCode::DroppedOverLimit))]);
+
+    assert_eq!(simulate_in(&[(SIMULATE_SQUARE, 0)], json!({"count": 1000})), (1000, vec![]));
+}
+
+/// A `count` above the most points a polygon takes is a capped parameter, said plainly with the
+/// number given; counts above it read from a field are a loss.
+#[test]
+fn simulate_says_when_polygons_are_held_to_the_point_limit() {
+    use rustgis_data::loss::LossCode;
+
+    for (count, asked) in [(json!(100_001), "100001"), (json!(1e20), "100000000000000000000")] {
+        let text = format!("Simulation: count {asked} is above the most points a polygon takes (100000): using 100000");
+        assert_eq!(simulate_in(&[(SIMULATE_SQUARE, 0)], json!({"count": count})), (100_000, vec![(text, None)]));
+    }
+
+    let polygons = [(SIMULATE_SQUARE, 100_001), (SIMULATE_STRIP, 1000), (SIMULATE_SQUARE, 5), (SIMULATE_SQUARE, 0)];
+    let (points, said) = simulate_in(&polygons, json!({"field": "n"}));
+    let made = points - 100_005;
+    let combined = format!(
+        "dots: 1 polygon(s) of areas have a count from the field above the most points a polygon takes (100000) (each gets at most 100000), and the random tries ran out for 1 polygon(s), with {made} of 1000 points made: polygons that fill little of their extent use them up fastest"
+    );
+    assert_eq!(said, [(combined, Some(LossCode::DroppedOverLimit))]);
+
+    assert_eq!(simulate_in(&polygons[2..], json!({"field": "n"})), (5, vec![]));
+}
+
+/// A count from a field above the limit is said only of a polygon that gets points: a row left
+/// without any for another reason is counted for that reason alone.
+#[test]
+fn simulate_counts_a_row_as_held_to_the_point_limit_only_when_it_gets_points() {
+    use rustgis_data::loss::LossCode;
+
+    // The one row above the limit has an extent that can't be used: said as before, and no more.
+    let flat = "dots: 1 polygon(s) of areas have an empty, zero-area or non-finite extent, so no points are simulated in them";
+    let said = vec![(flat.to_string(), Some(LossCode::DroppedFeature))];
+    assert_eq!(simulate_in(&[(SIMULATE_FLAT, 200_000), (SIMULATE_SQUARE, 5)], json!({"field": "n"})), (5, said));
+
+    // Of three rows above the limit, the limit holds back the one that gets points.
+    let rows = [(SIMULATE_SQUARE, 200_000), (SIMULATE_FLAT, 200_000), (SIMULATE_NO_GEOMETRY, 200_000)];
+    let unused = "dots: 2 feature(s) of areas can't be used (1 with an empty, zero-area or non-finite extent, 1 with no geometry, or a point or line rather than a polygon), so no points are simulated in them";
+    let held =
+        "dots: 1 polygon(s) of areas have a count from the field above the most points a polygon takes (100000): each gets at most 100000";
+    let said = vec![(unused.to_string(), Some(LossCode::DroppedFeature)), (held.to_string(), Some(LossCode::DroppedOverLimit))];
+    assert_eq!(simulate_in(&rows, json!({"field": "n"})), (100_000, said));
+}
+
+/// `analysis.simulate` counts the rows that points were asked for in and that hold no polygon: no
+/// geometry, or a point or line, which a layer of polygons can hold. It says nothing of one that
+/// no points were asked for in.
+#[test]
+fn simulate_says_when_a_row_holds_no_polygon() {
+    let point: &[(f64, f64)] = &[(0.5, 0.5)];
+    let line: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0)];
+    let rows = [(SIMULATE_SQUARE, 5), (SIMULATE_NO_GEOMETRY, 3), (SIMULATE_NO_GEOMETRY, 0), (point, 2), (line, 0)];
+    for (params, counted) in [(json!({"count": 5}), 4), (json!({"field": "n"}), 2)] {
+        let text = format!(
+            "dots: {counted} feature(s) of areas have no geometry, or a point or line rather than a polygon, so no points are simulated in them"
+        );
+        let said = vec![(text, Some(rustgis_data::loss::LossCode::DroppedFeature))];
+        assert_eq!(simulate_in(&rows, params), (5, said));
+    }
+
+    let unasked = [(SIMULATE_SQUARE, 5), (SIMULATE_NO_GEOMETRY, 0), (point, 0), (line, 0)];
+    assert_eq!(simulate_in(&unasked, json!({"field": "n"})), (5, vec![]));
+}
+
+/// `analysis.simulate` looks at Cancel once its points are made, before it counts them polygon by
+/// polygon: with a count from a field, after each polygon's. Cancelled at any look, it adds no
+/// layer.
+#[test]
+fn simulate_looks_at_cancel_once_its_points_are_made() {
+    use rustgis_analysis::control::Control;
+
+    let squares = [(SIMULATE_SQUARE, 1_i64); 3];
+    let (mut s, id) = simulate_areas(&squares);
+    // How often a run looks at Cancel, having been cancelled at each of its looks in turn.
+    let mut looks_of = |params: Value| {
+        let layers = s.map().layers.len();
+        let mut looks = 0;
+        loop {
+            let control = Control::cancelled_at_look(looks + 1);
+            let result = {
+                let _probe = rustgis_data::progress::install(Some(control.clone()));
+                s.run("analysis.simulate", &params)
+            };
+            if control.looked() <= looks {
+                assert_eq!(result.unwrap()["points"], 3);
+                return looks;
+            }
+            looks += 1;
+            assert!(looks < 64, "Simulation looks at Cancel 64 times or more");
+            assert!(
+                result.as_ref().is_err_and(|e| e.contains("cancelled")),
+                "Simulation ran on after a Cancel at look {looks}: {result:?}"
+            );
+            assert_eq!(s.map().layers.len(), layers, "Simulation cancelled at look {looks} added a layer");
+        }
+    };
+    let fixed = looks_of(json!({"layer": id, "count": 1}));
+    let field = looks_of(json!({"layer": id, "field": "n"}));
+    // With a fixed number, once before the points are counted; from a field, after each polygon's.
+    assert_eq!(field, fixed + 2, "from a field, Simulation looks at Cancel after the points of each of its 3 polygons");
+}
+
 /// `profile.alongLine` reports a non-finite coordinate directly instead of "the line doesn't cross
 /// the raster".
 #[test]
@@ -14782,7 +14963,7 @@ fn a_parquet_table_whose_server_stops_answering_ranges_is_downloaded() {
                 char::from(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"[(seed >> 58) as usize])
             })
             .collect();
-        ds.features.push_row(Feature { id: i, geometry: None, attrs: vec![Cell::Int(i as i64), Cell::Text(b)] });
+        ds.features.push_row(Feature::new(i, None, vec![Cell::Int(i as i64), Cell::Text(b)]));
     }
     let body = std::sync::Arc::new(rustgis_data::source::parquet::write(&ds).unwrap());
     assert!(body.len() > 256 << 10, "{}", body.len());

@@ -860,6 +860,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("geotiff-crs", command_gives_geotiff_crs),
     ("slope-percent", command_uses_percent_slope),
     ("terrain-method", command_uses_terrain_method),
+    ("terrain-edges", command_uses_terrain_edges),
     ("layer-credit", command_sets_layer_credit),
     (super::ATTENTION_EXCLUSIONS, command_uses_attention_exclusions),
     ("tabulate-intersection-unit", command_uses_tabulate_unit),
@@ -915,6 +916,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("layout-legend-class-labels", command_uses_legend_class_labels),
     ("layout-legend-hidden-classes", command_uses_legend_hidden_classes),
     ("layout-legend-headings", command_uses_legend_headings),
+    ("layout-legend-class-titles", command_uses_legend_class_titles),
     ("layout-legend-patches", command_uses_legend_patches),
     ("layout-legend-counts", command_uses_legend_counts),
     ("layout-legend-subtitle", command_uses_legend_subtitle),
@@ -1881,6 +1883,26 @@ fn command_uses_legend_headings(id: &str, params: &Value) -> bool {
 /// Whether a layout element is a legend with headings.
 fn legend_has_headings(e: &rustgis_map::layout::Element) -> bool {
     e.kind.legend_has_headings()
+}
+
+/// A layout command that gives a legend's class a title (#5196): an older reader ignores
+/// `classDetails`, and a legend saved with them, writing the labels alone. `null`, a blank title and
+/// an empty object only take them off.
+fn command_uses_legend_class_titles(id: &str, params: &Value) -> bool {
+    match id {
+        "layout.addElement" | "layout.update" => params.get("classDetails").and_then(Value::as_object).is_some_and(|layers| {
+            let mut classes = layers.values().filter_map(Value::as_object).flat_map(|c| c.values());
+            classes.any(|d| d.get("title").and_then(Value::as_str).is_some_and(|t| !t.trim().is_empty()))
+        }),
+        "layout.import" | "report.existingTemplate" => imported_layout_uses(id, params, &["\"class_details\""], legend_details_classes),
+        "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_uses_legend_class_titles)),
+        _ => false,
+    }
+}
+
+/// Whether a layout element is a legend that gives a class a code, title or text.
+fn legend_details_classes(e: &rustgis_map::layout::Element) -> bool {
+    e.kind.legend_details_classes()
 }
 
 /// A layout command that gives a legend's layer or class a patch of its own (#3735): an older reader
@@ -3475,6 +3497,24 @@ fn command_uses_terrain_method(id: &str, params: &serde_json::Value) -> bool {
     }
 }
 
+/// A saved `raster.function` or `raster.functionChain` terrain step whose `computeEdges`
+/// evaluates to false (#5520): an older reader ignores `computeEdges` and computes the clamped
+/// or centre-filled edges. Uses [`crate::cmd::bool_param_value`] so it matches `cmd::b`.
+fn command_uses_terrain_edges(id: &str, params: &serde_json::Value) -> bool {
+    let empty = |p: &serde_json::Value| {
+        matches!(p.get("function").and_then(serde_json::Value::as_str), Some("slope" | "aspect" | "hillshade"))
+            && p.get("computeEdges").and_then(crate::cmd::bool_param_value) == Some(false)
+    };
+    match id {
+        "raster.function" => empty(params),
+        "raster.functionChain" => params.get("steps").and_then(serde_json::Value::as_array).is_some_and(|steps| steps.iter().any(empty)),
+        "script.run" => {
+            params.get("script").and_then(serde_json::Value::as_str).is_some_and(|s| script_uses(s, command_uses_terrain_edges))
+        }
+        _ => false,
+    }
+}
+
 /// Blank and km² unit choices need no capability.
 fn command_uses_tabulate_unit(id: &str, params: &Value) -> bool {
     tabulate_uses(id, params, |p| {
@@ -4441,6 +4481,7 @@ fn project_any_saved_crs(project: &Project, pred: impl Fn(rustgis_data::raster::
         removed_shared_keys: _,
         read_notices: _,
         styles_unread: _,
+        class_texts_undrawn: _,
         unread_rasters: _,
         halos_unread: _,
         turns_dropped: _,
@@ -4646,6 +4687,7 @@ fn layout_capabilities(layouts: &[rustgis_map::layout::Layout]) -> Vec<&'static 
         (elements().any(legend_labels_classes), "layout-legend-class-labels"),
         (elements().any(legend_hides_classes), "layout-legend-hidden-classes"),
         (elements().any(legend_has_headings), "layout-legend-headings"),
+        (elements().any(legend_details_classes), "layout-legend-class-titles"),
         (elements().any(legend_has_patches), "layout-legend-patches"),
         (elements().any(legend_counts_features), "layout-legend-counts"),
         (elements().any(legend_subtitle_features), "layout-legend-subtitle"),
@@ -6180,6 +6222,15 @@ mod tests {
             (&["slope-percent"], "raster.functionChain", json!({"steps": [{"function": "slope", "units": "percent"}]})),
             (&["terrain-method"], "raster.function", json!({"function": "slope", "method": "ground"})),
             (&["terrain-method"], "raster.functionChain", json!({"steps": [{"function": "hillshade", "method": "ground"}]})),
+            (&["terrain-edges"], "raster.function", json!({"function": "hillshade", "computeEdges": false})),
+            (&["terrain-edges"], "raster.functionChain", json!({"steps": [{"function": "slope", "computeEdges": false}]})),
+            (&["terrain-edges"], "raster.function", json!({"function": "slope", "computeEdges": "maybe"})),
+            (&["terrain-edges"], "raster.functionChain", json!({"steps": [{"function": "aspect", "computeEdges": "auto"}]})),
+            (&[], "raster.function", json!({"function": "hillshade", "computeEdges": true})),
+            (&[], "raster.function", json!({"function": "hillshade"})),
+            (&[], "raster.function", json!({"function": "slope", "computeEdges": 2})),
+            (&[], "raster.function", json!({"function": "threshold", "computeEdges": false})),
+            (&[], "raster.function", json!({"function": "threshold", "computeEdges": "maybe"})),
             (&["tabulate-intersection-unit"], "tabulateIntersection", json!({"areaUnit": "ac"})),
             (&["tabulate-intersection-empty-zones"], "tabulateIntersection", json!({"includeEmptyZones": true})),
             (&["layout-element-background"], "layout.update", json!({"element": 1, "background": {}})),
@@ -6222,6 +6273,7 @@ mod tests {
             (&["layout-legend-class-labels"], "layout.update", json!({"element": 1, "classLabels": {"a": {"x": "X"}}})),
             (&["layout-legend-hidden-classes"], "layout.update", json!({"element": 1, "hiddenClasses": {"a": ["x"]}})),
             (&["layout-legend-headings"], "layout.update", json!({"element": 1, "headings": [{"text": "H"}]})),
+            (&["layout-legend-class-titles"], "layout.update", json!({"element": 1, "classDetails": {"a": {"x": {"title": "T"}}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"fill": "#8C8C8C"}}})),
             (&["layout-legend-patches"], "layout.update", json!({"element": 1, "patches": {"a": {"x": {"outline": "#FFFFFF"}}}})),
             (&["layout-legend-counts"], "layout.update", json!({"element": 1, "showCounts": true})),
@@ -7292,6 +7344,84 @@ mod tests {
         }
         let mut document = base;
         let script = "raster.function {\"function\":\"hillshade\",\"method\":\"ground\"}";
+        document["notebooks"] = json!([
+            {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
+            {"name": "Foreign", "cells": [{"kind": "code", "source": script}],
+             "jupyter": {"metadata": {"kernelspec": {"language": "python"}}}}
+        ]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+    }
+
+    /// Every saved executable container protects `computeEdges: false` terrain steps, while
+    /// default/explicit edge computation, non-terrain steps carrying the key and non-executable
+    /// notebook text stay readable without the capability.
+    #[test]
+    fn terrain_edges_capability_follows_saved_executables() {
+        let mut fixture = Project::from_json(include_str!("../../../schema/fixtures/terrain_edges.rgis")).unwrap();
+        assert_eq!(fixture.models[0].steps[0].params["computeEdges"], false);
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["terrain-edges"]));
+        fixture.models.clear();
+        let base = serde_json::to_value(&fixture).unwrap();
+        for function in ["slope", "aspect", "hillshade"] {
+            for edges in [
+                None,
+                Some(json!(true)),
+                Some(json!(null)),
+                Some(json!(2)),
+                Some(json!(false)),
+                Some(json!("false")),
+                Some(json!("maybe")),
+                Some(json!("auto")),
+            ] {
+                let mut step = json!({"function": function, "layer": "DEM"});
+                if let Some(edges) = &edges {
+                    step["computeEdges"] = edges.clone();
+                }
+                for (id, params) in [("raster.function", step.clone()), ("raster.functionChain", json!({"layer": "DEM", "steps": [step]}))]
+                {
+                    let script = format!("# Terrain\n{id}= {params}");
+                    for (field, value) in [
+                        ("models", json!([{"name": "Steps", "steps": [{"tool": id, "params": params}]}])),
+                        (
+                            "models",
+                            json!([{"name": "Graph", "graph": {"nodes": [{"id": "s", "kind": "tool", "tool": id, "params": params}]}}]),
+                        ),
+                        ("tasks", json!([{"name": "Task", "steps": [{"title": "Terrain", "command": id, "params": params}]}])),
+                        (
+                            "tasks",
+                            json!([{"name": "Script", "steps": [{"title": "Terrain", "command": "script.run", "params": {"script": script}}]}]),
+                        ),
+                        ("notebooks", json!([{"name": "Notebook", "cells": [{"kind": "code", "source": script}]}])),
+                        (
+                            "gp_history",
+                            json!([{"tool": "Terrain", "params": {}, "command": [id, params], "ok": true, "messages": [], "millis": 0}]),
+                        ),
+                    ] {
+                        let mut document = base.clone();
+                        document[field] = value;
+                        let project = Project::from_json(&document.to_string()).unwrap();
+                        let saved = serde_json::to_value(&project).unwrap();
+                        let off = edges
+                            .as_ref()
+                            .is_some_and(|e| *e == json!(false) || *e == json!("false") || *e == json!("maybe") || *e == json!("auto"));
+                        if off {
+                            assert_eq!(saved["requires"], json!(["terrain-edges"]), "{function} {id} {field}");
+                        } else {
+                            assert!(saved.get("requires").is_none(), "{function} {id} {field} {edges:?}");
+                        }
+                    }
+                }
+            }
+        }
+        // A non-terrain step carrying the key changes nothing an older reader would compute.
+        let step = json!({"function": "threshold", "layer": "DEM", "computeEdges": false});
+        let mut document = base.clone();
+        document["models"] = json!([{"name": "Steps", "steps": [{"tool": "raster.function", "params": step}]}]);
+        let project = Project::from_json(&document.to_string()).unwrap();
+        assert!(serde_json::to_value(&project).unwrap().get("requires").is_none());
+        let mut document = base;
+        let script = "raster.function {\"function\":\"hillshade\",\"computeEdges\":false}";
         document["notebooks"] = json!([
             {"name": "Notes", "cells": [{"kind": "markdown", "source": script}]},
             {"name": "Foreign", "cells": [{"kind": "code", "source": script}],

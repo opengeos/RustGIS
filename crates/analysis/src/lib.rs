@@ -385,7 +385,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "kernelDensity",
     "zonalStats",
     "tabulateArea",
-    // Neighbors of points ranked in the system's own plane.
+    // Neighbors of points (nearest or in a distance band) measured in the system's own plane.
     "getisOrdGiStar",
     // A point's x and y in the system's own unit, areas and lengths still on the ground; networks
     // searched on the ground, kept under the layer as it is held (#2032 C2e-5).
@@ -761,6 +761,20 @@ fn params_for(spec: &ToolSpec, params: &Value, built_in: bool) -> Result<Value, 
         {
             *v = boolean(spec, ps, v)
                 .map_err(|e| rustgis_data::error::ErrorCode::InvalidParameter.message(format!("{e}{}", unread(spec, params))))?;
+        }
+        if matches!(ps.kind, ParamKind::Field | ParamKind::NumericField | ParamKind::CoordinateField)
+            && built_in
+            && let Some(v) = p.get(ps.name)
+            && !v.is_null()
+            && !v.is_string()
+        {
+            return Err(rustgis_data::error::ErrorCode::InvalidParameter.message(format!(
+                "{}: '{}' must be a field name (not {}){}",
+                spec.name,
+                ps.label,
+                shown(v),
+                unread(spec, params)
+            )));
         }
     }
     Ok(Value::Object(p))

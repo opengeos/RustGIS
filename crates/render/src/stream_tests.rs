@@ -835,6 +835,7 @@ fn layout_export_keeps_all_drawn_legend_classes() {
             class_labels: Default::default(),
             hidden_classes: Default::default(),
             headings: Default::default(),
+            class_details: Default::default(),
             patches: Default::default(),
             show_counts: Default::default(),
             subtitle: Default::default(),
@@ -1264,11 +1265,7 @@ fn pitched_mixed_sources_keep_windows_and_pending_on_the_owner() {
 
 #[test]
 fn perspective_snapshot_budget_counts_all_layers_capacity_and_nested_values() {
-    let row = Feature {
-        id: 1,
-        geometry: Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 8])),
-        attrs: vec![Value::Text("large attribute".repeat(16))],
-    };
+    let row = Feature::new(1, Some(Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 8])), vec![Value::Text("large attribute".repeat(16))]);
     let row_bytes = rustgis_data::source::chunk_memory::feature_bytes(&row) + std::mem::size_of::<Feature>();
     let mut budget = SnapshotBudget::new(row_bytes);
     let mut first = Vec::new();

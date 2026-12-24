@@ -11,7 +11,7 @@ use rustgis_map::{
 };
 use serde_json::{Value, json};
 
-use super::{b, f, need_feature_layer, need_feature_layer_or_table, need_layer, ps, uint};
+use super::{b, f, field_param, need_feature_layer, need_feature_layer_or_table, need_layer, ps, uint};
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 /// The most characters a layer's name has (`layer.rename`, once trimmed): a longer one is refused,
@@ -3327,7 +3327,7 @@ pub(super) const FOLDER_LISTED: usize = 10_000;
 /// can't tell whether an entry was added (FAT doesn't change it). The work is bounded by `max`: it
 /// reads at most that many names from one folder, never a file's contents, as the reader's own
 /// world-file lookup does.
-fn raster_file_places(path: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
+pub(super) fn raster_file_places(path: &Path, max: usize) -> Result<Vec<std::path::PathBuf>, super::Unlisted> {
     use super::Unlisted::{LargeFolder, Unknown};
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
     // Each letter in lower case on its own, not by its neighbours (Rust's `to_lowercase` writes a
@@ -8527,6 +8527,16 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             parts,
             recorded_out.is_some().then_some(&mut recorded_reports),
         )?;
+        // A "may": DuckDB doesn't say what its KML reader left out, so this isn't a counted loss.
+        if duckdb::reads_kml(sql) {
+            s.notify_text(
+                crate::notice_text::NoticeText::format(
+                    "{name}: ST_Read may give only a KML or KMZ file's name and description, without its ExtendedData fields",
+                    [("name", name.to_string().into())],
+                ),
+                false,
+            );
+        }
         let landed_map = s.map().instance_id();
         let live_ids: Vec<u32> =
             added["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
@@ -13317,6 +13327,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
     let (mut labels_capped, mut listed_capped, mut class_labels_capped, mut hidden_classes_capped) = (0usize, 0usize, 0usize, 0usize);
     let (mut unheaded, mut headings_capped, mut headings_emptied) = (0usize, 0usize, 0usize);
     let mut patches_capped = 0usize;
+    let (mut undetailed, mut details_capped) = (0usize, 0usize);
     for layout in &mut s.project.layouts {
         let frames: Vec<u32> = layout
             .elements
@@ -13334,6 +13345,7 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                 class_labels,
                 hidden_classes,
                 headings,
+                class_details,
                 patches,
                 ..
             } = &mut e.kind
@@ -13396,6 +13408,20 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                     FollowClass::Shared => unhidden += 1,
                     FollowClass::AtLimit => hidden_classes_capped += 1,
                 }
+                // Its classes' details (#5196), the same way.
+                match follow_name(
+                    &mut class_details.by_layer,
+                    old,
+                    new,
+                    shared,
+                    copy,
+                    std::collections::BTreeMap::len,
+                    rustgis_map::layout::MAX_LEGEND_LABELS,
+                ) {
+                    FollowClass::Kept => {}
+                    FollowClass::Shared => undetailed += 1,
+                    FollowClass::AtLimit => details_capped += 1,
+                }
                 // Its own patches (#3735), the same way.
                 match follow_name(
                     &mut patches.by_layer,
@@ -13447,6 +13473,29 @@ pub(crate) fn legends_follow_layer(s: &mut Session, old: &str, new: Option<&str>
                 }
             }
         }
+    }
+    if let Some(n) = new.filter(|_| undetailed > 0) {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', lost its class details in {count} legend(s): another layer is called '{new}', and a legend gives class details by layer name",
+                [("old", old.to_string().into()), ("new", n.to_string().into()), ("count", undetailed.to_string().into())],
+            ),
+        );
+    }
+    if let Some(n) = new.filter(|_| details_capped > 0) {
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedLegendSetting,
+            crate::notice_text::NoticeText::format(
+                "'{old}', renamed '{new}', did not get its class details in {count} legend(s): the legend would pass its limit of {limit} classes with details",
+                [
+                    ("old", old.to_string().into()),
+                    ("new", n.to_string().into()),
+                    ("count", details_capped.to_string().into()),
+                    ("limit", rustgis_map::layout::MAX_LEGEND_LABELS.to_string().into()),
+                ],
+            ),
+        );
     }
     if let Some(n) = new.filter(|_| unpatched > 0) {
         s.notify_loss(
@@ -14631,6 +14680,8 @@ fn automatic_graduated_class_count(p: &Value) -> Result<usize, String> {
 /// download, so it has no background path yet (#1562). That one pass grows with the layer.
 fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
+    // Checked before anything else, whichever symbology reads it.
+    let given_field = field_param(p, "field")?;
     let kind = ps(p, "type").unwrap_or("single").to_ascii_lowercase();
     // The layer's own ramp: kept when no other is named and the type stays, and found by name even
     // after a custom ramp has been deleted from the project.
@@ -14655,12 +14706,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     let g = l.geometry_type();
     // A new symbology after No Fill draws fills again (#1301).
     let hidden = l.no_fill;
-    let base = l.renderer.base_symbol();
-    let base = if matches!(l.renderer, Renderer::Graduated { .. } | Renderer::Unique { .. }) {
-        rustgis_map::Symbol { ..rustgis_map::Symbol::default_for(g, id) }.with_fill(base.fill, g)
-    } else {
-        base
-    };
+    let base = l.renderer.shared_symbol(rustgis_map::Symbol::default_for(g, id), g);
     let base = match hidden {
         Some(NoFill::Symbols) if base.fill.a() == 0 => rustgis_map::Symbol { fill: base.fill.with_alpha(shown_fill_alpha()), ..base },
         _ => base,
@@ -14672,7 +14718,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
     }
     .filter(|f| l.dataset.field_index(f).is_some());
     let field = |numeric_only: bool| -> Result<String, String> {
-        if let Some(x) = ps(p, "field") {
+        if let Some(x) = given_field {
             return Ok(x.to_string());
         }
         last_field
@@ -14705,7 +14751,7 @@ fn symbology(s: &mut Session, p: &Value) -> CmdResult {
         Some(Value::String(t)) => Some(t.trim().to_string()),
         Some(_) => return Err("expression is text".into()),
     };
-    if expression.is_some() && ps(p, "field").is_some() {
+    if expression.is_some() && given_field.is_some() {
         return Err("give a field or an expression, not both".into());
     }
     if expression.is_some() && !matches!(kind.as_str(), "unique" | "uniquevalues") {
@@ -16322,7 +16368,7 @@ mod geodatabase_tests {
         use rustgis_data::{Dataset, Feature, Field, FieldType, GeometryType, Value};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
         let rows = rustgis_map::source::STREAM_ABOVE + 1;
-        ds.features = (1..=rows).map(|id| Feature { id, geometry: None, attrs: vec![Value::Int(id as i64)] }).collect();
+        ds.features = (1..=rows).map(|id| Feature::new(id, None, vec![Value::Int(id as i64)])).collect();
         let dir = std::env::temp_dir().join(format!("rustgis-link-parquet-table-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.parquet");

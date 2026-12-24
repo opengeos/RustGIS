@@ -480,6 +480,10 @@ FROM read_parquet('s3://overturemaps-us-west-2/release/2026-09-23.1/theme=places
 WHERE bbox.xmin BETWEEN -83.95 AND -83.89 AND bbox.ymin BETWEEN 35.94 AND 35.98
 ```
 
+A KML read with `ST_Read`, including one inside a KMZ (`/vsizip/places.kmz/doc.kml`), may give only
+each placemark's name and description, without its ExtendedData fields; `layer.addSql` says so.
+**Add Data** reads those fields, up to its size limit.
+
 The first geometry column becomes the layer's geometry; other columns become its attributes (types
 RustGIS doesn't read, such as lists, as text). `DATE` columns become dates, `TIMESTAMP` columns
 date-times without a zone and `TIMESTAMPTZ` columns instants in UTC; a `TIMESTAMP_NS` is a
@@ -1044,10 +1048,13 @@ are looked up, each distinct address once. The result is a new point layer holdi
 plus `geocoded`, what the geocoder called the place, and a text field `match_status`:
 
 - `matched`: the geocoder returned a usable point for the row's address.
-- `unmatched`: the row has no usable point, including an empty address or a failed lookup.
+- `unmatched`: the geocoder returned no place, or the row's address is empty.
+- `failed`: the lookup failed (a timeout, a refusal, or no place with a usable position), or the address
+  was not sent: it is too long, or the run stopped after repeated errors.
 
-Rows that weren't found stay in its table without a point, and a notice counts them; filter
-`match_status = 'unmatched'` to review them. A field of the same name in the input is kept, and
+Rows without a point stay in its table. One notice counts the `unmatched` rows, another the distinct
+addresses that failed; filter
+`match_status = 'unmatched'` or `match_status = 'failed'` to review them. A field of the same name in the input is kept, and
 the generated field gets underscores appended until its name is unique (`match_status_`,
 `match_status__`, and so on); filter the generated field. `matched` means the geocoder returned a point, not that
 it is the exact address: it may be placed along the street or at a broader place. The geocoders
