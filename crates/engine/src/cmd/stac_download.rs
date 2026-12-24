@@ -183,8 +183,8 @@ mod desktop {
 
     /// The files runs have reused that another run made (#4795): a run taken back (cancelled or
     /// failed) doesn't remove one, as the run that reused it may have listed it. A run that
-    /// finishes keeps its claims for as long as the app runs; one taken back gives them up, and
-    /// the last to do so removes a file whose maker was taken back and that no finished run kept.
+    /// finishes keeps its claims for as long as the app runs; one taken back gives them up. A file
+    /// reused is never removed by a cleanup, though every run that used it is taken back.
     mod claims {
         use std::collections::HashMap;
         use std::path::{Path, PathBuf};
@@ -200,8 +200,6 @@ mod desktop {
             live: usize,
             /// A finished run's list may name it: it stays.
             kept: bool,
-            /// Its maker was taken back while it was held.
-            orphan: bool,
         }
 
         static CLAIMED: Mutex<Option<HashMap<PathBuf, Hold>>> = Mutex::new(None);
@@ -222,12 +220,14 @@ mod desktop {
                 .unwrap_or_else(|| path.to_path_buf())
         }
 
-        /// Removes `file`, which a run taken back made, unless a run holds it: then its last holder
-        /// removes it. The claims stay locked from the look to the removal, so none is taken between.
+        /// Removes `file`, which a run taken back made, unless a run holds it. A held file stays: even
+        /// when the runs holding it are taken back too, nothing is removed that a run other than its
+        /// maker may have listed, at the cost of a file left behind. The claims stay locked from the
+        /// look to the removal, so none is taken between.
         pub(super) fn remove_unheld(file: &Path) {
             let mut held = held();
             match held.as_mut().and_then(|map| map.get_mut(&key(file))) {
-                Some(hold) => hold.orphan = true,
+                Some(_) => {}
                 None => {
                     let _ = std::fs::remove_file(file);
                 }
@@ -278,11 +278,7 @@ mod desktop {
                 if let Some(hold) = map.get_mut(&path).filter(|hold| hold.id == id) {
                     hold.live = hold.live.saturating_sub(1);
                     if hold.live == 0 && !hold.kept {
-                        let orphan = hold.orphan;
                         map.remove(&path);
-                        if orphan {
-                            let _ = std::fs::remove_file(&path);
-                        }
                     }
                 }
             }
@@ -636,6 +632,11 @@ mod desktop {
                 let earlier = read_bounded(path, most);
                 match earlier {
                     Some(bytes) if serde_json::from_slice::<Value>(&bytes).is_ok_and(|v| is_a_list(&v)) => Ok(Some(bytes)),
+                    None if m.len() > most => Err(format!(
+                        "{} is larger than the {} MB a list is read back at: give list another name",
+                        path.display(),
+                        most >> 20
+                    )),
                     _ => Err(format!("{} already exists and isn't a list: give list another name", path.display())),
                 }
             }
@@ -1240,19 +1241,12 @@ mod desktop {
             std::fs::write(&theirs, "c").unwrap();
             drop(Made { files: vec![theirs.clone()], folders: Vec::new() });
             assert!(!theirs.exists());
-            // Its maker taken back, then the run that reused it: nothing names it, so it goes.
+            // Its maker taken back, then the run that reused it: it stays, as a run other than its
+            // maker may have listed it, and nothing here is removed through a path it didn't make.
             let orphaned = dir.0.join("orphaned.tif");
             std::fs::write(&orphaned, "o").unwrap();
             let reused = claims::Claim::take(&orphaned).unwrap();
             drop(Made { files: vec![orphaned.clone()], folders: Vec::new() });
-            assert!(orphaned.exists(), "held while the run that reused it goes on");
-            drop(reused);
-            assert!(!orphaned.exists());
-            // But not when a run that finished kept it.
-            std::fs::write(&orphaned, "o").unwrap();
-            let (reused, other) = (claims::Claim::take(&orphaned).unwrap(), claims::Claim::take(&orphaned).unwrap());
-            drop(Made { files: vec![orphaned.clone()], folders: Vec::new() });
-            other.keep();
             drop(reused);
             assert!(orphaned.exists());
             // A claim on a file made again since isn't the new file's: A's claim, then X deleted and

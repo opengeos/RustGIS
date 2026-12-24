@@ -54,7 +54,7 @@ thread_local! {
 
 /// Runs `work` with [`max`] held to `share` on this thread (at least one), as one thread of a pool
 /// that took the count between its threads: a tile reader whose own decoding starts threads keeps
-/// the two levels within the count (#4795). The limit ends with `work`, panic or not.
+/// the two levels within the count. The limit ends with `work`, panic or not.
 pub fn within_share<R>(share: usize, work: impl FnOnce() -> R) -> R {
     struct Restore(usize);
     impl Drop for Restore {

@@ -2744,27 +2744,32 @@ pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Rast
 /// world file is refused, as a mosaic places its tiles by their tags.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_tile_part(path: &Path, list: &Path, part: Part, max: usize) -> Result<Option<PartRead>> {
-    let Some(mut read) = read_path_part_by_tags(path, part, max, None)? else { return Ok(None) };
-    if let Some((found, wf)) = world::beside(path) {
-        // As the list itself is refused, before a word of what it holds is said: the guard binds the
-        // list, and a world file in another folder isn't named by it.
-        crate::open_guard::check_named_by(&found, list)?;
-        if !read.raster.georeferenced {
-            return Err(DataError::Format(
-                "it is placed only by the world file beside it, which a mosaic doesn't read: give it coordinates of its own".into(),
-            ));
+    // What is read beside the tile (its world file, its `.prj`, its sidecars) is checked as the list
+    // is, as the guard binds the list and not the files beside its tiles.
+    crate::open_guard::with_named_by(list, || {
+        let Some(mut read) = read_path_part_by_tags(path, part, max, None)? else { return Ok(None) };
+        if let Some((found, wf)) = world::beside(path) {
+            // One the guard refuses stops the read, saying why, as a whole read does.
+            if wf.is_err() {
+                crate::open_guard::check(&found)?;
+            }
+            if !read.raster.georeferenced {
+                return Err(DataError::Format(
+                    "it is placed only by the world file beside it, which a mosaic doesn't read: give it coordinates of its own".into(),
+                ));
+            }
+            // Named by its place, not its file name, so the tiles it is true of are said once with the names they have.
+            read.raster = place_by_world_file(
+                "beside it",
+                wf,
+                read.raster,
+                || sidecar_crs(path),
+                "put a .prj next to it",
+                crate::loss::LossCode::DroppedPlacement,
+            )?;
         }
-        // Named by its place, not its file name, so the tiles it is true of are said once with the names they have.
-        read.raster = place_by_world_file(
-            "beside it",
-            wf,
-            read.raster,
-            || sidecar_crs(path),
-            "put a .prj next to it",
-            crate::loss::LossCode::DroppedPlacement,
-        )?;
-    }
-    Ok(Some(read))
+        Ok(Some(read))
+    })
 }
 
 /// [`read_path_part`] without its look for a world file.
