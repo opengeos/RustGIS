@@ -499,13 +499,16 @@ mod tests {
         // An element with a name that is read, but holding an address and nothing the reader takes
         // (its own or of an element inside it), is said. One marked as having no value (`xsi:nil`)
         // loses nothing, whatever else it carries; an attribute that is only named `nil` is kept.
+        // An item inside an item is read as a feature of its own, so the outer one doesn't lose it.
         let media = r#"<rss version="2.0" xmlns:georss="http://www.georss.org/georss" xmlns:media="http://search.yahoo.com/mrss/"
  xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
 <channel><item><title>A</title><georss:point>38.91 43.7259</georss:point><media:content url="https://x.org/1.jpg" type="image/jpeg"/>
 <georss:elev xsi:nil="true" unit="m"/><georss:radius xsi:nil="false"/><summary type="html"></summary></item>
 <item><title>B</title><georss:point>38.91 43.7259</georss:point><content type="xhtml"><div><img src="https://x.org/2.png"/></div></content></item>
 <item><title>C</title><georss:point>38.91 43.7259</georss:point><link url="https://x.org/a"/><category href="https://x.org/tag"/>
-<extra nil="payload"/></item></channel></rss>"#;
+<extra nil="payload"/></item>
+<item><title>D</title><georss:point>38.91 43.7259</georss:point><georss:elev xsi:nil="true">5</georss:elev>
+<item><title>Inside D</title><georss:point>38.91 43.7259</georss:point></item></item></channel></rss>"#;
         let addresses = "m: GeoRSS details this reader doesn't keep were left out: content on 2 items, category on 1 item, \
                          extra on 1 item, link on 1 item";
         assert_eq!(said("m.rss", media), [[addresses]]);
