@@ -860,9 +860,10 @@ to its code (such as `chn`, `ind` or `usa`), or pass `--worldview` to `rustgis-c
 
 With the built-in borders, the sample's *Disputed areas* layer hatches the largest areas that
 Natural Earth lists as administered by one country and claimed by another: parts of a country, never
-a whole one, of at least 20,000 km² counting touching areas together. These are Kashmir, Western
-Sahara west of the berm, Essequibo, Arunachal Pradesh and Crimea. The hatching takes no side and
-moves no border. Its stripes are the layer's shapes, so measure an area from another source. The
+a whole one, of at least 20,000 km² counting touching areas together. These are Kashmir (three
+features: Jammu and Kashmir, Gilgit-Baltistan and Azad Kashmir, and Aksai Chin and Shaksam Valley),
+Western Sahara west of the berm, Essequibo, Arunachal Pradesh and Crimea. The hatching takes no
+side and moves no border. Its stripes are the layer's shapes, so measure an area from another source. The
 other points of view and the detailed borders don't have the layer.
 
 A point of view isn't part of the app: it is downloaded from

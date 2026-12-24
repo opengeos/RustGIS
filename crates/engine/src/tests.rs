@@ -546,6 +546,27 @@ fn world_samples_are_copies_of_the_one_built() {
     assert_eq!(cities(&sample::world_project()).value(0, 0), built);
 }
 
+/// The sample's disputed areas are read whole: a file that lost one would only lose its hatching.
+#[test]
+fn the_samples_disputed_areas_are_all_read() {
+    let (ds, report) = rustgis_data::io::read_geojson(sample::DISPUTED, "Disputed areas").unwrap();
+    assert_eq!((report.skipped, report.messages.len()), (0, 0), "{:?}", report.messages);
+    let name = ds.fields.iter().position(|f| f.name == "name").unwrap();
+    let names: Vec<String> = (0..ds.features.len()).map(|i| ds.features.value(i, name).to_string()).collect();
+    assert_eq!(
+        names,
+        [
+            "Aksai Chin and Shaksam Valley",
+            "Jammu and Kashmir",
+            "Gilgit-Baltistan and Azad Kashmir",
+            "Western Sahara, west of the berm",
+            "West of Essequibo River",
+            "Arunachal Pradesh",
+            "Crimea",
+        ]
+    );
+}
+
 #[test]
 fn a_failed_worldview_download_doesnt_name_the_worldview_twice() {
     use sample::{Detail, View, Worldview};

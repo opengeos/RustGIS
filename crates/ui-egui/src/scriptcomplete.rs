@@ -4369,12 +4369,12 @@ mod tests {
     #[test]
     fn project_values_have_their_own_help_and_icons() {
         use super::{Of, item_help, item_icon};
-        let mut app = crate::RustGisApp::with_sample();
+        let mut app = crate::RustGisApp::with_four_layer_sample();
         named_objects(&mut app);
         let s = &app.session;
         let city = s.map().layer_by_name("Cities").unwrap().id;
         for (of, name, text, icon) in [
-            (Of::Maps, "Atlas", "5 layers", "map"),
+            (Of::Maps, "Atlas", "4 layers", "map"),
             (Of::Layouts, "Sheet", "297 × 210 mm", "new_layout"),
             (Of::Tables, "Stats", "2 rows", "table"),
             (Of::Classes(city), "Large", "pop_max > 1000000", "label"),

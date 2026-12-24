@@ -13310,7 +13310,7 @@ pub(crate) mod tests {
     fn a_tile_layer_is_listed_and_moved_among_the_layers() {
         let _turn = crate::fetching::turn();
         use egui_kittest::kittest::Queryable;
-        let mut app = RustGisApp::with_sample();
+        let mut app = RustGisApp::with_four_layer_sample();
         for c in ["Cities", "Countries"] {
             app.run("layer.expand", json!({"layer": c, "on": false})).unwrap();
         }
@@ -13342,13 +13342,13 @@ pub(crate) mod tests {
         h.run_steps(2);
         h.get_by_label("Move down").click();
         h.run_steps(4);
-        assert_eq!(names(&h), ["Cities", "Depths", "Rivers", "Lakes", "Disputed areas", "Countries"]);
+        assert_eq!(names(&h), ["Cities", "Depths", "Rivers", "Lakes", "Countries"]);
         assert!(y(&h, "Cities") < y(&h, "Depths") && y(&h, "Depths") < y(&h, "Rivers"));
         // Dragged below Lakes.
         let (from, lakes) = (h.get_by_label("Depths").rect().center(), h.get_by_label("Lakes").rect());
         drag_layer(&mut h, from, pos2(lakes.center().x, lakes.max.y - 2.0));
         h.run_steps(2);
-        assert_eq!(names(&h), ["Cities", "Rivers", "Lakes", "Depths", "Disputed areas", "Countries"]);
+        assert_eq!(names(&h), ["Cities", "Rivers", "Lakes", "Depths", "Countries"]);
         assert!(y(&h, "Lakes") < y(&h, "Depths") && y(&h, "Depths") < y(&h, "Countries"));
     }
 
@@ -13596,10 +13596,7 @@ pub(crate) mod tests {
     #[test]
     fn nested_groups_list_indented_and_take_drops_and_outline_keys() {
         use egui_kittest::kittest::Queryable;
-        let mut app = RustGisApp::with_sample();
-        // The sample's disputed areas would only lengthen the lists.
-        let id = layer(&app, "Disputed areas");
-        app.session.map_mut().remove_layers(&[id]);
+        let mut app = RustGisApp::with_four_layer_sample();
         app.run("group.add", json!({"name": "Base", "layers": ["Rivers", "Lakes", "Countries"]})).unwrap();
         app.run("group.add", json!({"name": "Water", "parent": "Base", "layers": ["Rivers", "Lakes"]})).unwrap();
         let (base, water) = {

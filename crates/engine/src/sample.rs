@@ -224,14 +224,21 @@ pub fn holds_countries(s: &crate::Session, v: View) -> bool {
 /// The largest areas one country administers and another claims, cut from the built-in countries
 /// (#5647) and then into stripes: a pattern fill would keep the sample's map off the GPU and make
 /// it a picture in a PDF.
-const DISPUTED: &str = include_str!("../data/disputed.geojson");
+pub(crate) const DISPUTED: &str = include_str!("../data/disputed.geojson");
 const DISPUTED_NAME: &str = "Disputed areas";
+const SAMPLE_NAME: &str = "World Atlas";
+
+/// The disputed areas, read once.
+fn disputed() -> Option<&'static rustgis_data::Dataset> {
+    static READ: std::sync::OnceLock<Option<rustgis_data::Dataset>> = std::sync::OnceLock::new();
+    READ.get_or_init(|| read_geojson(DISPUTED, DISPUTED_NAME).ok().map(|(ds, _)| ds)).as_ref()
+}
 
 /// Hatches the disputed areas in a layer just above the countries: for the built-in countries
 /// only, whose outlines they follow.
 fn add_disputed(map: &mut Map) {
-    let Ok((ds, _)) = read_geojson(DISPUTED, DISPUTED_NAME) else { return };
-    let id = map.add_dataset(ds);
+    let Some(ds) = disputed() else { return };
+    let id = map.add_dataset(ds.clone());
     if let Some(l) = map.layer_mut(id) {
         // Light stripes with dark edges, to show on every population class.
         l.renderer = Renderer::Single(Symbol {
@@ -242,10 +249,10 @@ fn add_disputed(map: &mut Map) {
             marker: Marker::Circle,
         });
     }
-    let at = |hit: &dyn Fn(&rustgis_map::Layer) -> bool| map.layers.iter().position(hit);
-    if let (Some(from), Some(countries)) = (at(&|l| l.id == id), at(&|l| l.name == "Countries"))
+    if let (Some(from), Some(countries)) = (map.layer_index(id), map.layers.iter().position(|l| l.name == "Countries"))
         && countries > from + 1
     {
+        // It can't fail: only a layer in a group is held in place, and the sample has no groups.
         let _ = map.move_layer(from, countries - 1);
     }
 }
@@ -274,12 +281,17 @@ pub fn swap_countries(s: &mut crate::Session, from: View, to: View) -> bool {
     l.touch_geometry();
     let countries = l.id;
     if from == View::DEFAULT {
-        let gone: Vec<u32> = s.map().layers.iter().filter(|l| l.name == DISPUTED_NAME).map(|l| l.id).collect();
-        s.map_mut().remove_layers(&gone);
+        // Only the sample's own layer: one that someone else gave the name stays.
+        let ours = |l: &&rustgis_map::Layer| l.name == DISPUTED_NAME && disputed().is_some_and(|d| l.dataset.features == d.features);
+        let gone: Vec<u32> = s.map().layers.iter().filter(ours).map(|l| l.id).collect();
+        crate::cmd::layer::drop_layers(s, &gone);
         if s.active_layer.is_some_and(|id| gone.contains(&id)) {
             s.active_layer = Some(countries);
         }
-    } else if to == View::DEFAULT {
+        if s.table_layer.is_some_and(|id| gone.contains(&id)) {
+            s.table_layer = None;
+        }
+    } else if to == View::DEFAULT && s.project.name == SAMPLE_NAME && s.map().layer_by_name(DISPUTED_NAME).is_none() {
         add_disputed(s.map_mut());
     }
     true
@@ -320,7 +332,7 @@ pub fn world_project() -> Project {
 }
 
 fn build_world_project(countries_text: &str, disputed: bool) -> Project {
-    let mut p = Project::new("World Atlas");
+    let mut p = Project::new(SAMPLE_NAME);
     // A finished atlas drawn in Web Mercator, not a new project: a layer added to it doesn't give
     // it a system.
     p.crs_from_first_layer = false;

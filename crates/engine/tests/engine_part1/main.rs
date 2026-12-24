@@ -56,15 +56,25 @@ fn worldview_swaps_only_untouched_sample_countries() {
     assert!(!swap_countries(&mut s, japan, View::DEFAULT));
     // The disputed areas fit the default countries only, so their layer goes and comes back.
     s.active_layer = s.map().layer_by_name("Disputed areas").map(|l| l.id);
+    s.table_layer = s.active_layer;
     assert!(swap_countries(&mut s, View::DEFAULT, japan));
     assert_eq!(countries(&s), n - 1);
     assert_eq!(names(&s), ["Cities", "Rivers", "Lakes", "Countries"]);
-    assert_eq!(s.active_layer, s.map().layer_by_name("Countries").map(|l| l.id));
+    assert_eq!((s.active_layer, s.table_layer), (s.map().layer_by_name("Countries").map(|l| l.id), None));
     assert!(!s.dirty());
     assert!(swap_countries(&mut s, japan, View::DEFAULT));
     assert_eq!(countries(&s), n);
     assert_eq!(names(&s), sample_names);
     assert!(!s.dirty());
+    // Someone's own layer of that name stays, and isn't joined by the sample's.
+    let mut own = world();
+    let cities = own.map().layer_by_name("Cities").unwrap().dataset.clone();
+    own.map_mut().layers.iter_mut().find(|l| l.name == "Disputed areas").unwrap().dataset = cities;
+    own.mark_saved();
+    assert!(swap_countries(&mut own, View::DEFAULT, japan));
+    assert_eq!(names(&own), sample_names);
+    assert!(swap_countries(&mut own, japan, View::DEFAULT));
+    assert_eq!(names(&own), sample_names);
     // Not in a project with changes, or a saved one; it still holds the sample's countries (the
     // app then says they're kept).
     s.mark_unsaved();
