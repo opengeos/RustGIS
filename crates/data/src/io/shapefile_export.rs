@@ -780,7 +780,16 @@ mod tests {
         shapes.finalize().unwrap();
         table.finalize().unwrap();
         drop((shapes, table));
-        [shp, shx, dbf].map(std::io::Cursor::into_inner)
+        let mut parts = [shp, shx, dbf].map(std::io::Cursor::into_inner);
+        // The crate leaves a Boolean without a value blank, which GDAL reads as no: `?` is neither.
+        let yes = 1 + columns.iter().take_while(|c| c.ty != b'L').map(|c| usize::from(c.len)).sum::<usize>();
+        let record = 1 + columns.iter().map(|c| usize::from(c.len)).sum::<usize>();
+        for row in parts[2][33 + 32 * columns.len()..].chunks_exact_mut(record) {
+            if row[yes] == b' ' {
+                row[yes] = b'?';
+            }
+        }
+        parts
     }
 
     /// The records are byte for byte the `shapefile` and `dbase` crates', however many threads

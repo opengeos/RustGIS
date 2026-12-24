@@ -376,10 +376,14 @@ pub(super) fn encode_dbf_record(
     out.resize(start + layout.record, b' ');
     let Some(record) = out.get_mut(start..) else { return Ok(()) };
     for (k, (cell, value)) in layout.cells.iter().zip(row.values()).enumerate() {
+        let Some(to) = record.get_mut(cell.at.clone()) else { continue };
+        if cell.ty == FieldType::Boolean {
+            // dBase's mark for neither yes nor no: GDAL reads a blank as no.
+            put_left(to, b"?");
+        }
         if value.is_null() {
             continue;
         }
-        let Some(to) = record.get_mut(cell.at.clone()) else { continue };
         let written = match cell.ty {
             FieldType::Text | FieldType::DateTime => {
                 let text = value.shown_text();
