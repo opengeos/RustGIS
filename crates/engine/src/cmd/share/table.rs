@@ -138,7 +138,11 @@ fn ordered(ds: &mut Dataset, sort: &[(usize, bool)], limit: Option<usize>) -> Re
     // The kept rows a part at a time, packed as a reader's are, and shared where they keep a whole
     // part in order (a limit without a sort), rather than all of them as rows first (#4678).
     rows.truncate(keep);
-    ds.features = ds.features.subset_keeping_ids(&rows, progress::step).map_err(|e| e.to_string())?;
+    ds.features = ds.features.subset_keeping_ids(&rows, progress::step).map_err(|e| match e {
+        rustgis_data::CopyStop::Step(e) => e.to_string(),
+        rustgis_data::CopyStop::Memory(e) => rustgis_data::error::ErrorCode::OutOfMemory
+            .message(format!("Export Table: not enough memory to copy the {} rows kept: {e}", rows.len())),
+    })?;
     Ok(omitted)
 }
 

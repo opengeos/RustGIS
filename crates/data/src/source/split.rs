@@ -212,7 +212,7 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
     }
     let mut moved = Vec::new();
     for (kind, rows) in listed.into_iter().filter(|(_, rows)| !rows.is_empty()) {
-        let mut features = ds.features.subset(&rows, |_| crate::progress::check())?;
+        let mut features = ds.features.subset(&rows, |_| crate::progress::check()).map_err(DataError::from)?;
         for (at, id) in rows.iter().filter_map(|&r| ds.features.row(r)).map(|r| r.id()).enumerate() {
             features.set_id(at, id);
         }

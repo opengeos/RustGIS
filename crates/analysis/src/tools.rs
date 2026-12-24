@@ -2307,8 +2307,8 @@ pub fn max_buffer_bytes() -> usize {
     rustgis_data::memory::planned(floor, BUFFER_BYTES_CEILING, 1)
 }
 
-/// Buffer's error when the computer refuses memory for its output: not its budget
-/// ([`BUFFER_STORAGE_ERROR`]), so it doesn't blame the selection.
+/// Buffer's error when the computer refuses memory for copying a feature's attributes or for its
+/// output: not its budget ([`BUFFER_STORAGE_ERROR`]), so it doesn't blame the selection.
 fn buffer_no_memory(e: TryReserveError) -> String {
     rustgis_data::error::ErrorCode::OutOfMemory.message(format!("Buffer: not enough memory for its output: {e}"))
 }
@@ -5816,7 +5816,7 @@ impl PointList {
     }
 
     /// The points, or what stopped them (the points freed, so that there is memory to say so). The
-    /// layer holds room for its points only, however far below its bound the count came.
+    /// layer holds no room for the count's bound, only its last part's spare room as it grew.
     fn finish(self) -> Result<rustgis_data::Features, Stopped> {
         match self.stopped {
             Some(e) => Err(e),
@@ -11623,11 +11623,7 @@ fn export_features(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
     // Shares the input's storage where it keeps every row of a part, rather than a second copy of them.
     crate::control::begin(rs.len());
-    out.features = ds.features.subset(&rs, |n| {
-        crate::control::check()?;
-        crate::control::advance(n);
-        Ok::<(), crate::control::Cancelled>(())
-    })?;
+    out.features = ds.features.subset(&rs, counted_step).map_err(copy_stopped("Export Features", rs.len()))?;
     crate::control::finish();
     // `copy_schema` gave the output the input's fields, so the rows fit them and this changes nothing,
     // except to give a layer with no rows its (empty) columns.
@@ -13208,6 +13204,25 @@ impl SelectedSubset {
     }
 }
 
+/// A step of a copy of rows ([`rustgis_data::Features::subset`]): looks at Cancel, and counts the
+/// `n` rows it reached.
+fn counted_step(n: usize) -> Result<(), crate::control::Cancelled> {
+    crate::control::check()?;
+    crate::control::advance(n);
+    Ok(())
+}
+
+/// What stopped `tool`'s copy of `rows` rows, as its error: Cancel as it is, or memory the computer
+/// refused for the copy.
+fn copy_stopped(tool: &str, rows: usize) -> impl FnOnce(rustgis_data::CopyStop<crate::control::Cancelled>) -> String + '_ {
+    move |e| match e {
+        rustgis_data::CopyStop::Step(cancelled) => cancelled.into(),
+        rustgis_data::CopyStop::Memory(e) => {
+            rustgis_data::error::ErrorCode::OutOfMemory.message(format!("{tool}: not enough memory to copy {rows} rows: {e}"))
+        }
+    }
+}
+
 /// Returns a borrowed dataset when `selection` covers the full dataset, or a new dataset
 /// containing only the selected rows, with their ids, schema, CRS, and windowed flag preserved.
 ///
@@ -13226,11 +13241,7 @@ fn subset<'a>(ds: &'a Dataset, selection: SelectedSubset) -> Result<Cow<'a, Data
             sub.polygon_on_left = ds.polygon_on_left;
             sub.windowed = ds.windowed;
             crate::control::check()?;
-            sub.features = ds.features.subset_keeping_ids(&rows, |n| {
-                crate::control::check()?;
-                crate::control::advance(n);
-                Ok::<(), crate::control::Cancelled>(())
-            })?;
+            sub.features = ds.features.subset_keeping_ids(&rows, counted_step).map_err(copy_stopped("Join Field", rows.len()))?;
             Ok(Cow::Owned(sub))
         }
     }
