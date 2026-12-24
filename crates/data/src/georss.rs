@@ -478,6 +478,13 @@ mod tests {
 </channel></rss>"#;
         let places = "s: GeoRSS details this reader doesn't keep were left out: lat on 1 item, long on 1 item, polygon on 1 item";
         assert_eq!(said("s.rss", second), [vec![places.to_string()], Vec::new()]);
+        // An element with a name that is read, but holding an address and no text, gives the reader
+        // nothing: it is said. One marked as having no value (`xsi:nil`) loses nothing.
+        let media = r#"<rss version="2.0" xmlns:georss="http://www.georss.org/georss" xmlns:media="http://search.yahoo.com/mrss/"
+ xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<channel><item><title>A</title><georss:point>38.91 43.7259</georss:point><media:content url="https://x.org/1.jpg" type="image/jpeg"/>
+<georss:elev xsi:nil="true"/><summary type="html"></summary></item></channel></rss>"#;
+        assert_eq!(said("m.rss", media), [["m: GeoRSS details this reader doesn't keep were left out: content on 1 item"]]);
         // Everything read and nothing else: no notice, and each spelling's value is kept.
         let layers = read("c.atom", clean.as_bytes()).unwrap();
         let notes: Vec<&str> = layers.iter().flat_map(|(_, r)| r.messages.texts()).collect();
