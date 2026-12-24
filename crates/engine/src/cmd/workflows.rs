@@ -5060,6 +5060,10 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
 /// read in place, those read for the view, which is said (#4940) unless a selection names the
 /// polygons, as it is of ones the layer holds. An unreadable saved query leaves those polygons
 /// unfiltered and is reported once.
+///
+/// Runs synchronously on the UI thread for now because it adds its output layer directly; moving
+/// it to a background desktop path with progress and Cancel is tracked in #5622 (the
+/// `progress::check()` calls cancel Assistant, MCP and Python runs).
 fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     let id = s.layer_id(p)?;
     let l = s.map().layer(id).ok_or("no such layer")?;
@@ -5207,24 +5211,39 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     // counted. The rows are called polygons unless one of them holds none.
     let dropped = unplaced + unusable + no_polygon;
     if dropped > 0 {
+        use crate::notice_text::NoticeText;
         let reasons = [
             (unplaced, "a place that can't be given in longitude/latitude"),
             (unusable, "an empty, zero-area or non-finite extent"),
             (no_polygon, "no geometry, or a point or line rather than a polygon"),
         ];
-        let found: Vec<_> = reasons.iter().filter(|(n, _)| *n > 0).collect();
+        let found: Vec<_> = reasons.into_iter().filter(|(n, _)| *n > 0).collect();
         let why = match found.as_slice() {
-            [(_, only)] => format!("have {only}"),
+            [(_, only)] => NoticeText::format("have {only}", [("only", NoticeText::term(only))]),
             several => {
-                let each: Vec<_> = several.iter().map(|(n, reason)| format!("{n} with {reason}")).collect();
-                format!("can't be used ({})", each.join(", "))
+                let each = NoticeText::list(several.iter().map(|(n, reason)| {
+                    NoticeText::format("{n} with {reason}", [("n", n.to_string().into()), ("reason", NoticeText::term(reason))])
+                }));
+                NoticeText::format("can't be used ({each})", [("each", each)])
             }
         };
-        let what = if no_polygon > 0 { "feature(s)" } else { "polygon(s)" };
-        s.say(rustgis_data::loss::Note::loss(
+        let template = if no_polygon > 0 {
+            "{name}: {dropped} feature(s) of {source} {why}, so no points are simulated in them"
+        } else {
+            "{name}: {dropped} polygon(s) of {source} {why}, so no points are simulated in them"
+        };
+        s.notify_loss(
             rustgis_data::loss::LossCode::DroppedFeature,
-            format!("{}: {dropped} {what} of {source} {why}, so no points are simulated in them", ds.name),
-        ));
+            NoticeText::format(
+                template,
+                [
+                    ("name", ds.name.clone().into()),
+                    ("dropped", dropped.to_string().into()),
+                    ("source", source.clone().into()),
+                    ("why", why),
+                ],
+            ),
+        );
     }
     // The polygons looked at are the part of a layer read in place that was read for the view.
     if let Some(what) = looked_at {
@@ -5240,35 +5259,57 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
             false,
         );
     }
-    if over_limit > 0 {
-        s.notify_loss(
-            rustgis_data::loss::LossCode::DroppedOverLimit,
-            crate::notice_text::NoticeText::format(
-                "{name}: {n} polygon(s) of {source} have a count from the field above the most points a polygon takes ({max}): each gets at most {max}",
-                [
-                    ("name", ds.name.clone().into()),
-                    ("n", over_limit.to_string().into()),
-                    ("source", source.clone().into()),
-                    ("max", MOST_EACH.to_string().into()),
-                ],
-            ),
-        );
-    }
+    // One `DroppedOverLimit` notice per run, carrying both causes when a field exceeds the cap and
+    // random tries also run out.
     let (short, made, wanted) = tried_out;
-    if short > 0 {
-        s.notify_loss(
-            rustgis_data::loss::LossCode::DroppedOverLimit,
-            crate::notice_text::NoticeText::format(
-                "{name}: the random tries ran out for {n} polygon(s) of {source}, with {made} of {wanted} points made: polygons that fill little of their extent use them up fastest",
-                [
-                    ("name", ds.name.clone().into()),
-                    ("n", short.to_string().into()),
-                    ("source", source.into()),
-                    ("made", made.to_string().into()),
-                    ("wanted", wanted.to_string().into()),
-                ],
-            ),
-        );
+    match (over_limit > 0, short > 0) {
+        (true, true) => {
+            s.notify_loss(
+                rustgis_data::loss::LossCode::DroppedOverLimit,
+                crate::notice_text::NoticeText::format(
+                    "{name}: {over} polygon(s) of {source} have a count from the field above the most points a polygon takes ({max}) (each gets at most {max}), and the random tries ran out for {short} polygon(s), with {made} of {wanted} points made: polygons that fill little of their extent use them up fastest",
+                    [
+                        ("name", ds.name.clone().into()),
+                        ("over", over_limit.to_string().into()),
+                        ("source", source.into()),
+                        ("max", MOST_EACH.to_string().into()),
+                        ("short", short.to_string().into()),
+                        ("made", made.to_string().into()),
+                        ("wanted", wanted.to_string().into()),
+                    ],
+                ),
+            );
+        }
+        (true, false) => {
+            s.notify_loss(
+                rustgis_data::loss::LossCode::DroppedOverLimit,
+                crate::notice_text::NoticeText::format(
+                    "{name}: {n} polygon(s) of {source} have a count from the field above the most points a polygon takes ({max}): each gets at most {max}",
+                    [
+                        ("name", ds.name.clone().into()),
+                        ("n", over_limit.to_string().into()),
+                        ("source", source.into()),
+                        ("max", MOST_EACH.to_string().into()),
+                    ],
+                ),
+            );
+        }
+        (false, true) => {
+            s.notify_loss(
+                rustgis_data::loss::LossCode::DroppedOverLimit,
+                crate::notice_text::NoticeText::format(
+                    "{name}: the random tries ran out for {n} polygon(s) of {source}, with {made} of {wanted} points made: polygons that fill little of their extent use them up fastest",
+                    [
+                        ("name", ds.name.clone().into()),
+                        ("n", short.to_string().into()),
+                        ("source", source.into()),
+                        ("made", made.to_string().into()),
+                        ("wanted", wanted.to_string().into()),
+                    ],
+                ),
+            );
+        }
+        (false, false) => {}
     }
     let nid = super::layer::add_dataset(s, ds);
     Ok(json!({"layer": nid, "points": n}))

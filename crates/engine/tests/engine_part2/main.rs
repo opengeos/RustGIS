@@ -14737,12 +14737,10 @@ fn simulate_says_when_polygons_are_held_to_the_point_limit() {
     let polygons = [(SIMULATE_SQUARE, 100_001), (SIMULATE_STRIP, 1000), (SIMULATE_SQUARE, 5), (SIMULATE_SQUARE, 0)];
     let (points, said) = simulate_in(&polygons, json!({"field": "n"}));
     let made = points - 100_005;
-    let held =
-        "dots: 1 polygon(s) of areas have a count from the field above the most points a polygon takes (100000): each gets at most 100000";
-    let short = format!(
-        "dots: the random tries ran out for 1 polygon(s) of areas, with {made} of 1000 points made: polygons that fill little of their extent use them up fastest"
+    let combined = format!(
+        "dots: 1 polygon(s) of areas have a count from the field above the most points a polygon takes (100000) (each gets at most 100000), and the random tries ran out for 1 polygon(s), with {made} of 1000 points made: polygons that fill little of their extent use them up fastest"
     );
-    assert_eq!(said, [(held.to_string(), Some(LossCode::DroppedOverLimit)), (short, Some(LossCode::DroppedOverLimit))]);
+    assert_eq!(said, [(combined, Some(LossCode::DroppedOverLimit))]);
 
     assert_eq!(simulate_in(&polygons[2..], json!({"field": "n"})), (5, vec![]));
 }
