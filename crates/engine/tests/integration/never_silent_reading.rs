@@ -734,6 +734,17 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             landxml(&irregular_line("<PntList2D>5 12 8 x</PntList2D>")),
             Expect::Classified(LossCode::DroppedGeometry, "1 LandXML IrregularLine point couldn't be read"),
         ),
+        case(
+            "LandXML: unreadable endpoint reference and irregular line point combine into one notice",
+            "a.xml",
+            landxml(
+                r#"<Alignments><Alignment name="Bank"><CoordGeom><Line><Start>0 0</Start><End>0 10</End></Line><IrregularLine><Start>0 10</Start><End>10 10</End><PntList2D>5 12 8 9</PntList2D></IrregularLine></CoordGeom></Alignment></Alignments>"#,
+            ),
+            landxml(
+                r#"<Alignments><Alignment name="Bank"><CoordGeom><Line><Start>0 0</Start><End>0 10</End></Line><IrregularLine><Start>bad</Start><End>10 10</End><PntList2D>5 12 8 x</PntList2D></IrregularLine></CoordGeom></Alignment></Alignments>"#,
+            ),
+            Expect::Classified(LossCode::DroppedGeometry, "2 LandXML shape points were left out"),
+        ),
         // Shapefile. 臺北101 as UTF-8, and in Big5, which isn't UTF-8.
         case(
             "Shapefile: text in a code page it doesn't name",

@@ -18,7 +18,7 @@ use crate::raster::Crs;
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
 
 mod irregular;
-use irregular::{Listed, Lost, no_memory, push_apart, push_listed};
+use irregular::{Endpoint, Listed, Lost, max_shape_points, no_memory, push_apart, push_listed, too_many_points};
 
 /// LandXML file types (often plain `.xml`, read when its contents say so).
 pub const EXTENSIONS: &[&str] = &["landxml"];
@@ -86,10 +86,21 @@ fn nez(s: &str) -> Option<(Coord, Option<f64>)> {
 /// Reads a LandXML file into its layers (those with features). `crs` is the coordinate system of
 /// a file that doesn't say.
 pub fn read(file_name: &str, bytes: &[u8], crs: Option<Crs>) -> Result<Vec<(Dataset, ReadReport)>> {
-    read_with_max_faces(file_name, bytes, crs, MAX_FACES)
+    read_with_limits(file_name, bytes, crs, MAX_FACES, max_shape_points())
 }
 
+#[cfg(test)]
 fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_faces: usize) -> Result<Vec<(Dataset, ReadReport)>> {
+    read_with_limits(file_name, bytes, crs, max_faces, max_shape_points())
+}
+
+fn read_with_limits(
+    file_name: &str,
+    bytes: &[u8],
+    crs: Option<Crs>,
+    max_faces: usize,
+    max_points: usize,
+) -> Result<Vec<(Dataset, ReadReport)>> {
     // Read as added, on the desktop's UI thread: within [`crate::io::BYTES_FLOOR`] by every route
     // (a coordinate system given, or a zip member), as `read_layers` holds it.
     if bytes.len() as u64 > crate::io::BYTES_FLOOR {
@@ -118,11 +129,10 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
     let mut skipped = 0usize;
     let mut missing_parcels = 0usize;
     let mut missing_alignments = 0usize;
-    // Point references (a Start or End) left out of a shape that is kept, unreadable or naming a
-    // point that isn't there: geometry lost, not features, which `skipped` counts.
-    let mut vertices = 0usize;
-    // What the shapes kept lost of an IrregularLine's list, said with the layer it is of.
+    // What the shapes kept lost of point references and IrregularLine lists, said with their layer.
     let (mut parcels_lost, mut alignments_lost) = (Lost::default(), Lost::default());
+    // Total vertices kept across parcel and alignment shapes, bounded by `max_points`.
+    let mut shape_points = 0usize;
 
     // Coordinate geometry points, by name too (parcels and alignments may refer to them).
     let mut points = Dataset::new(
@@ -157,7 +167,7 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
     };
     // The points along a CoordGeom: each Line, Curve or Spiral's start (and end), and those of an
     // IrregularLine's list between them.
-    let path = |cg: &Node, lost: &mut Lost| -> Result<Vec<Coord>> {
+    let path = |cg: &Node, lost: &mut Lost, held_points: usize| -> Result<Vec<Coord>> {
         let segments = || cg.children().filter(|c| c.is_element() && matches!(local(c), "Line" | "Curve" | "Spiral" | "IrregularLine"));
         // The lists are counted first, so the path's room is made once: for each Start and End,
         // every point listed, and the one the caller closes a parcel's ring with.
@@ -167,6 +177,9 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
         for seg in segments() {
             let list = if local(&seg) == "IrregularLine" { Listed::of(&seg)? } else { None };
             most = most.saturating_add(2).saturating_add(list.as_ref().map_or(0, |l| l.points()));
+            if held_points.saturating_add(most) > max_points {
+                return Err(too_many_points(file_name, max_points));
+            }
             segs.push((seg, list));
         }
         let mut pts: Vec<Coord> = Vec::new();
@@ -174,30 +187,33 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
         for (seg, list) in segs {
             // A curve's PI (where its tangents meet) is off the curve: its chord runs Start to End.
             let [start, end] = ["Start", "End"].map(|k| {
-                let c = pt(&seg.children().find(|c| c.is_element() && local(c) == k)?);
-                lost.references += usize::from(c.is_none());
-                c
+                let Some(node) = seg.children().find(|c| c.is_element() && local(c) == k) else {
+                    return Endpoint::Absent;
+                };
+                match pt(&node) {
+                    Some(c) => Endpoint::Present(c),
+                    None => {
+                        lost.references += 1;
+                        Endpoint::Unreadable
+                    }
+                }
             });
-            if let Some(c) = start {
+            if let Some(c) = start.coord() {
                 push_apart(&mut pts, c);
             }
             if let Some(list) = list {
                 push_listed(&list, start, end, &mut pts, lost)?;
             }
-            if let Some(c) = end {
+            if let Some(c) = end.coord() {
                 push_apart(&mut pts, c);
             }
         }
         // Ends that two segments share, and points repeated or left out, leave room unused. More
-        // than a quarter of what is kept, and the points move to room of their own size, with the
-        // closing point's; without the memory for that they stay where they are.
-        let kept = pts.len() + 1;
+        // than a quarter of what is kept, and the buffer shrinks in place to fit what is kept plus
+        // the closing point.
+        let kept = pts.len().saturating_add(1);
         if pts.capacity().saturating_sub(kept) > kept / 4 {
-            let mut exact = Vec::new();
-            if exact.try_reserve_exact(kept).is_ok() {
-                exact.extend_from_slice(&pts);
-                pts = exact;
-            }
+            pts.shrink_to(kept);
         }
         Ok(pts)
     };
@@ -213,7 +229,7 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
             continue;
         };
         let mut lost = Lost::default();
-        let mut ring = path(&cg, &mut lost)?;
+        let mut ring = path(&cg, &mut lost, shape_points)?;
         if ring.first() != ring.last()
             && let Some(f) = ring.first().copied()
         {
@@ -223,7 +239,7 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
             skipped += 1;
             continue;
         }
-        vertices += lost.references;
+        shape_points = shape_points.saturating_add(ring.len());
         parcels_lost.add(&lost);
         let area = p.attribute("area").and_then(|a| a.parse::<f64>().ok()).map(Value::Float).unwrap_or_default();
         let attr = |k: &str| p.attribute(k).map(|v| Value::Text(v.to_string())).unwrap_or_default();
@@ -243,12 +259,12 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
             continue;
         };
         let mut lost = Lost::default();
-        let line = path(&cg, &mut lost)?;
+        let line = path(&cg, &mut lost, shape_points)?;
         if line.len() < 2 {
             skipped += 1;
             continue;
         }
-        vertices += lost.references;
+        shape_points = shape_points.saturating_add(line.len());
         alignments_lost.add(&lost);
         let num = |k: &str| a.attribute(k).and_then(|v| v.parse::<f64>().ok()).map(Value::Float).unwrap_or_default();
         alignments.push_next(
@@ -366,14 +382,6 @@ fn read_with_max_faces(file_name: &str, bytes: &[u8], crs: Option<Crs>, max_face
                 format!("{skipped} points, faces or figures couldn't be read and were left out")
             },
         ));
-    }
-    if vertices > 0 {
-        let what = if vertices == 1 {
-            "point reference (a Start or End) couldn't be read and was left out of its shape"
-        } else {
-            "point references (a Start or End) couldn't be read and were left out of their shapes"
-        };
-        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, format!("{vertices} LandXML {what}")));
     }
     let mut out: Vec<(Dataset, ReadReport)> = Vec::new();
     let transformer = match crs.filter(|c| *c != Crs::LonLat) {
