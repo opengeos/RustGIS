@@ -204,7 +204,7 @@ const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
 /// has one that says it has no value, whatever else it carries.
 fn holds_something(n: &Node) -> bool {
     let held = |a: roxmltree::Attribute| !(a.namespace() == Some(XSI) && a.name() == "nil") && filled(a.value());
-    n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { !nil(&d) && d.attributes().any(held) })
+    !nil(n) && n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { !nil(&d) && d.attributes().any(held) })
 }
 
 /// Whether [`attrs`] takes anything from an element with one of [`FIELD_ELEMENTS`]' names, or
@@ -238,7 +238,10 @@ fn count_left_out(item: &Node, left_out: &mut LeftOut) {
         |c| {
             let name = local(c);
             let second = placed.is_some_and(|p| name != p && !(p == "point" && GEO_ELEMENTS.contains(&name)));
-            let read = (FIELD_ELEMENTS.contains(&name) && field_read(c)) || (PLACE_ELEMENTS.contains(&name) && !second);
+            // An item inside this one is read as a feature of its own.
+            let read = (FIELD_ELEMENTS.contains(&name) && field_read(c))
+                || (PLACE_ELEMENTS.contains(&name) && !second)
+                || matches!(name, "item" | "entry");
             !read && holds_something(c)
         },
         left_out,
