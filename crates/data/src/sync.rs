@@ -489,6 +489,16 @@ impl Pass<'_> {
         }
     }
 
+    /// About the bytes row `f`'s shape and the number of its values write to the digests, read
+    /// from neither its places nor its values: what a piece is planned by.
+    fn shape_bytes(&self, f: crate::RowRef<'_>) -> usize {
+        let shape = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(48));
+        shape
+            .saturating_add(f.values().len().saturating_mul(16))
+            .saturating_add(64)
+            .saturating_mul(usize::from(self.lonlat) + usize::from(self.native))
+    }
+
     /// About the most bytes row `f` writes to the digests ([`row_bytes`]); a rewritten geometry is
     /// taken to be about the size it was.
     fn bytes(&self, f: crate::RowRef<'_>) -> usize {
@@ -499,9 +509,9 @@ impl Pass<'_> {
     /// progress and stopping once the run is cancelled. A layer of more than one piece of rows
     /// ([`PIECE_BYTES`], [`PIECE_ROWS`]) is written out in pieces on `threads` threads, this one
     /// among them, and the pieces' bytes go to the digests in their order, by this thread: the
-    /// same bytes as one thread's. A thread takes up to [`PIECE_ROWS`] rows, writes them out until
-    /// it has written [`PIECE_BYTES`], and gives back the rest, which is taken first; so nothing
-    /// is estimated while the threads wait. This thread writes out a piece itself only while the
+    /// same bytes as one thread's. A thread takes rows planned by their shapes alone
+    /// ([`Pass::shape_bytes`]), writes them out until it has written [`PIECE_BYTES`], and gives
+    /// back the rest, which is taken first; so no value is read while the threads wait. This thread writes out a piece itself only while the
     /// next one in order isn't ready, and no other takes a piece more than [`PIECES_AHEAD`] per
     /// thread past the last one in the digests, so the bytes held stay a few megabytes. One
     /// thread, and the browser, write every row in order. A row that may write more than
@@ -533,9 +543,16 @@ impl Pass<'_> {
             let rows = match first {
                 Some(i) => p.back.swap_remove(i),
                 None if p.next < n => {
-                    let start = p.next;
-                    p.next = start.saturating_add(PIECE_ROWS).min(n);
-                    start..p.next
+                    // Planned by their shapes and how many values they have, not what the values
+                    // hold, which a thread reads only as it writes them: rows that write more are
+                    // cut where they have, and the rest given back.
+                    let (start, mut end, mut held) = (p.next, p.next, 0usize);
+                    while end < n && end - start < PIECE_ROWS && (end == start || held < PIECE_BYTES) {
+                        held = held.saturating_add(features.row(end).map_or(0, |f| self.shape_bytes(f)));
+                        end += 1;
+                    }
+                    p.next = end;
+                    start..end
                 }
                 None => return None,
             };
