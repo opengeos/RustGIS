@@ -69,8 +69,8 @@ pub use tiles::{Live, live as live_tiles};
 
 pub use rustgis_tiles;
 pub use tiles::{
-    draws_labels as tile_draws_labels, draws_pictures as tile_draws_pictures, fetch_error as tile_fetch_error,
-    source_layers as tile_source_layers, spec as tile_spec, style_view,
+    draws_pictures as tile_draws_pictures, fetch_error as tile_fetch_error, labelled_tile_layers, source_layers as tile_source_layers,
+    spec as tile_spec, style_view,
 };
 
 /// Drops what is kept only to draw again sooner, for a system short of memory: the tile cache
@@ -2528,7 +2528,9 @@ fn sync_view_sources(map: &mut Map, view: &View, scale: f64, block: bool, env: &
     let own = view_own(map, view);
     let flat = map.flat();
     let fades = tone_fades(map, scale, view.camera.res);
-    map.sync_sources_reaching(&lonlat, own.as_ref(), scale, block, env, |layer| {
+    // The distance the draw reads label classes' `closest`/`farthest` against (#5507).
+    let distance = Some(viewing_distance(map.ground_res_at(&view.camera), view.height));
+    map.sync_sources_reaching(&lonlat, own.as_ref(), scale, distance, block, env, |layer| {
         grown_for_shadow(&flat, own, view, scale, layer, fade_of(&fades, layer))
     })
 }
@@ -3051,7 +3053,7 @@ fn draw_fields(layer: &rustgis_map::Layer) -> Option<Vec<usize>> {
     let ds = &layer.dataset;
     let mut used = vec![false; ds.fields.len()];
     let mut names = vec![layer.renderer.field()];
-    let mut expressions = layer.drawing_expressions(None, true);
+    let mut expressions = layer.drawing_expressions(None, None, true);
     expressions.extend(layer.definition_query.as_deref());
     if let Some(r) = &layer.marker_rotation {
         names.push(Some(&r.field));
@@ -5666,8 +5668,10 @@ fn sync_tilted(map: &mut Map, view: &View, bands: &[rustgis_map::camera::Band], 
         bands.iter().map(|b| (band_view(view, b), map.ground_res_at(&b.camera) / rustgis_geom::PIXEL_M)).collect();
     let fades: Vec<(u32, f64)> = band_views.iter().flat_map(|(_, scale)| tone_fades(map, *scale, view.camera.res)).collect();
     let mut pending = false;
-    for &(_, scale) in &band_views {
-        pending |= map.sync_sources_reaching(&lonlat, own.as_ref(), scale, block, env, |layer| {
+    for (bv, scale) in &band_views {
+        // The distance this band's draw reads label classes' `closest`/`farthest` against (#5507).
+        let distance = Some(viewing_distance(map.ground_res_at(&bv.camera), bv.height));
+        pending |= map.sync_sources_reaching(&lonlat, own.as_ref(), *scale, distance, block, env, |layer| {
             let reach = band_views
                 .iter()
                 .filter(|(_, s)| layer.in_scale_range(*s))
@@ -14610,7 +14614,13 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     // to say: an earlier one's may have been drawn again with them. What frames before it said
     // is kept (see `shadows_said`).
     let before = (SHADOWS_TO_COME.with(|c| c.replace(false)), take_shadow_notices(), TURNS_TO_COME.with(|c| c.replace(false)));
+    // Held before this draws, so its frames leave tile labels out; a lock this takes itself
+    // hides none (see `complete_passes`).
+    let held = map.label_display.locked && map.label_lock.is_some();
     let mut r = complete_passes(map, view, record, failed_source, env);
+    if held && r.is_some() {
+        note_locked_tile_labels(map, &view.camera);
+    }
     if let Some(r) = &mut r {
         for (id, error) in overview_errors {
             // `complete_passes` polls every raster before drawing each pass, so a callback that
@@ -14651,8 +14661,29 @@ fn complete(map: &mut Map, view: &View, record: bool, failed_source: &mut Option
     r
 }
 
-/// [`complete`]'s passes, each saying afresh what it drew of cast shadows.
+/// Notes the tile layers whose labels a held lock left out of a picture of `map` (Never silent), in
+/// the words the map view says it in, once a picture however many frames draw the same layers.
+fn note_locked_tile_labels(map: &Map, camera: &rustgis_map::Camera) {
+    let layers = tiles::labelled_tile_layers(map, camera);
+    if layers.is_empty() {
+        return;
+    }
+    let names = layers.iter().map(|(_, name)| name.as_str()).collect::<Vec<_>>().join(", ");
+    approximations::note_loss(
+        format!("locked tile labels\0{names}"),
+        rustgis_data::loss::LossCode::DroppedLockedTileLabel,
+        format!(
+            "While Lock is on, a flat Web Mercator map draws no labels from these tile layers ({}): {names}. Turn Lock off to see them again, and Pause too if it is on.",
+            layers.len()
+        ),
+    );
+}
+
+/// [`complete`]'s passes, each saying afresh what it drew of cast shadows. With no lock held on
+/// entry, each pass starts without one: an earlier pass's, taken before the tiles came, would leave
+/// their labels out of the later ones.
 fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut Option<u64>, env: &Env) -> Option<Rendered> {
+    let unlocked = map.label_lock.is_none();
     // What had come when it drew: what lands meanwhile is news to the wait.
     let mut drawn_at = rustgis_tiles::cache::generation();
     // Elevation tiles that couldn't be read are the last pass's to count (a tile on its way in an
@@ -14689,6 +14720,10 @@ fn complete_passes(map: &mut Map, view: &View, record: bool, failed_source: &mut
             approximations::forget_terrain_tiles();
         }
         approximations::forget_elevation_gaps_but(&elevation_gaps_said);
+        if unlocked {
+            map.label_lock = None;
+            map.label_lock_line_anchors.clear();
+        }
         r = render_cpu(map, view, true, record, failed_source, env)?;
     }
     Some(r)
@@ -25464,11 +25499,11 @@ mod tests {
         m.label_display.locked = false;
         m.label_lock = None;
         // Wrapped at its spaces, centred; not curved character by character.
-        m.layer_mut(line).unwrap().dataset.features = vec![rustgis_data::Feature {
-            id: 0,
-            geometry: Some(Geometry::Line(vec![vec![Coord::new(-2.0, 0.0), Coord::new(2.0, 0.0)]])),
-            attrs: vec![Value::Text("Obere Töss".into())],
-        }]
+        m.layer_mut(line).unwrap().dataset.features = vec![rustgis_data::Feature::new(
+            0,
+            Some(Geometry::Line(vec![vec![Coord::new(-2.0, 0.0), Coord::new(2.0, 0.0)]])),
+            vec![Value::Text("Obere Töss".into())],
+        )]
         .into();
         m.layer_mut(line).unwrap().touch_geometry();
         let c = &mut m.layer_mut(line).unwrap().labels.default;

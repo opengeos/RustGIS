@@ -591,7 +591,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             vec![rustgis_data::Field::new("n", rustgis_data::FieldType::Integer)],
         );
         for i in 0..64 {
-            table.features.push_row(rustgis_data::Feature { id: i + 1, geometry: None, attrs: vec![rustgis_data::Value::Int(i as i64)] });
+            table.features.push_row(rustgis_data::Feature::new(i + 1, None, vec![rustgis_data::Value::Int(i as i64)]));
         }
         let data = base64::engine::general_purpose::STANDARD.encode(rustgis_data::source::parquet::write(&table).unwrap());
         read(&s, "layer.addDataBytes", &json!({"fileName": "t.parquet", "data": data}));
@@ -825,6 +825,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("countPoints", json!({"polygons": "Countries", "points": "Cities"})),
         // Case fields alone: no statistic, so only the group loop looks at Cancel.
         ("summaryStatistics", json!({"input": "Cities", "case": "featurecla"})),
+        // A point layer: the branch that measures one row after another on its own thread (#5612).
+        ("calculateGeometry", json!({"input": "Cities"})),
         ("convexHull", json!({"input": "Countries", "group": "None", "output": "Hulls_each"})),
         ("convexHull", json!({"input": "Countries", "group": "All", "output": "Hulls_all"})),
         ("kernelDensity", json!({"input": "Cities", "crs": "EPSG:3857", "pixelSize": if boundaries { 2000 } else { 1000000 }})),

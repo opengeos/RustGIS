@@ -26,7 +26,9 @@ a display filter hiding a feature keeps it out, and a click picks the feature dr
 selectable layers. **Select By Attributes** takes a SQL clause and checks it as you type and shows how many rows
 match, saying "Counting matching rows…" until the desktop app has the number (buttons
 add a field or an operator, and the **Functions** and **Variables** menus add the language's
-functions and variables); **Select By Location** picks features that touch another layer's features or lie
+functions and variables); layers that share a name are numbered under **Input Rows** from the
+top of the drawing order, as in *Roads (1 of 2)*;
+**Select By Location** picks features that touch another layer's features or lie
 within a search distance of them (or, inverted, those that don't). Selected features draw in
 cyan and are highlighted in the attribute table, and the selection is synced both ways. Switch,
 clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
@@ -105,9 +107,9 @@ Value and Delete act on its own selection.
 Right-click a column header for **Hide Column**, **Move Left**, **Move Right** and **Show All
 Columns**. A hidden column is only left out of the table: export, selection, expressions and the
 map are unchanged. The toolbar says how many columns are hidden, and clicking it shows them all.
-Hiding the column the rows are sorted by clears the sort. The order and hidden columns, like the
-text in **Filter rows…** and **Selected only**, are kept per table until another project is opened,
-and are not saved in the project.
+Hiding the column the rows are sorted by clears the sort. The order, widths and hidden columns, like
+the text in **Filter rows…** and **Selected only**, are kept per table until another project is
+opened, and are not saved in the project.
 
 **Rename Column…** in the same menu opens the column's name for typing: press Enter to show the
 column by the new name, or click elsewhere (including Close Table) to keep it. Escape cancels the
@@ -209,7 +211,8 @@ it belongs to the first of them.
 
 A standalone table opens from its right-click menu in Layers and is edited as a layer is:
 double-click a cell to change it, and use the toolbar to add a row, add a field or calculate a
-field over every row; a column's menu converts its field or deletes it (**Delete Field**).
+field over the selected rows, or every row when none is selected; a column's menu converts its
+field or deletes it (**Delete Field**).
 Cells, new rows and Calculate Field need editing on (**Edit › Edit**); adding, converting and
 deleting fields don't, as for a layer. Each edit is one undo step. On the desktop, table writes
 run in the background with progress or a busy indicator and **Cancel**. Queued edits run in
@@ -235,7 +238,10 @@ by case cannot be changed there.
 The `edit.*` commands take the table as `"table"` (its name or id) instead of `"layer"`:
 `edit.setValue`, `edit.addField`, `edit.deleteField`, `edit.convertField`, `edit.calculateField`,
 `edit.addFeature` with `"attributes"` and no geometry, which adds a row, and `edit.delete` with
-`"rows"`, which deletes them. As for a layer, a notice says when a field can't hold a value whole
+`"rows"`, which deletes them. `edit.calculateField` also accepts optional `"rows"` in that same
+number-and-run form; omitted or null `"rows"` calculates every row. The attribute-table dialog
+sends its view's selected rows explicitly, or omits `"rows"` when none are selected. As for a
+layer, a notice says when a field can't hold a value whole
 (a fraction in a whole-number field), and when an attribute names no field. A new row's
 attributes match exact field names first, then a unique match ignoring case; an ambiguous name is
 refused. When two keys reach the same field, a notice names the key left out.
@@ -1623,10 +1629,10 @@ instead.
   Overlapping** covers the area without gaps (H3, by its own rule, also keeps a cell that only
   touches the area's outline); **Center** keeps the cells whose centre is inside. A polygon part
   with no usable outline (fewer than three corners, for example, or a corner past a pole), a point
-  or line whose vertices aren't numbers or are past a pole and a cell that can't be drawn are
-  left out, and counted in a notice (`dropped.geometry`). So is a line or multipoint with only
-  some such vertices: the area is taken from its other vertices. A hole with no usable
-  outline is left out, so the area inside it is covered too, and counted in another
+  or line whose vertices aren't numbers, are past a pole or are past ±180° longitude, and a cell
+  that can't be drawn are left out, and counted in a notice (`dropped.geometry`). So is a line or
+  multipoint with only some such vertices: the area is taken from its other vertices. A hole with
+  no usable outline is left out, so the area inside it is covered too, and counted in another
   (`dropped.ring`). A feature with no geometry or an empty one has nothing to cover, and is counted
   in a plain notice.
 - **Aggregate Points to Grid** counts a point layer's points (its selection, when there is one) by
@@ -1648,8 +1654,8 @@ instead.
   projection, which the `plane` field names. In a projection local to the area (a national or UTM
   system), every cell has about the same area on the ground; in Web Mercator, cells shrink on the
   ground away from the equator, and stop at 85.05° north and south: Generate Tessellation cuts an
-  area past it there and says so in the run's message, and Aggregate Points to Grid leaves a
-  point past it out and counts it in its notice. A cell whose corners the
+  area past it there and says so in a notice (`dropped.cells`), and Aggregate Points to Grid leaves
+  a point past it out and counts it in its notice. A cell whose corners the
   projection can't take back to longitudes and latitudes is left out, and counted too.
 - **Limits:** a run makes at most 200,000 cells, and one whose area would need far more is refused
   before it's covered, with the count in the message.
@@ -2280,13 +2286,17 @@ statistics; converting a mean angle would not give the mean percent. The result'
 named **Slope (degrees)** or **Slope (percent)**, which `raster.info` shows and a saved project
 or GeoTIFF export keeps; a later step in a chain names it again.
 
-Slope, aspect and hillshade keep a missing centre cell as NoData. At the raster boundary,
-they use the nearest edge cell for a neighbour outside the grid. An invalid neighbour inside
-the grid is replaced by the centre cell's elevation. A notice names the function and counts
-the valid output cells using each treatment; a cell can appear in both counts. These choices
-also apply in the Function Editor. A function run in blocks counts only kept output cells.
-For an intermediate terrain step in a tiled chain, the notice gives an upper bound that can
-include repeated margin evaluations needed by later steps; it says when this applies.
+Slope, aspect and hillshade keep a missing centre cell as NoData. By default (`"computeEdges": true`),
+at the raster boundary they use the nearest edge cell for a neighbour outside the grid, and replace
+an invalid neighbour inside the grid with the centre cell's elevation. A notice names the function
+and counts the valid output cells using each treatment; a cell can appear in both counts. The
+Function Editor keeps this default edge treatment. Pass `"computeEdges": false` in
+`raster.function` or a `raster.functionChain` step's command parameters to leave any cell whose
+3 × 3 window leaves the grid or meets NoData without a value instead (matching `gdaldem`'s
+default), with no boundary substitution notice; cells with a full valid 3 × 3 window give the same
+result bit for bit. A function run in blocks counts only kept output cells. For an intermediate
+terrain step in a tiled chain, the notice gives an upper bound that can include repeated margin
+evaluations needed by later steps; it says when this applies.
 
 Slope, aspect and hillshade need the cell size in the elevation's unit. On a projected DEM the
 cell size is taken as it is, so elevations must be in the same unit as the coordinates (feet

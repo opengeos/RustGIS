@@ -8527,6 +8527,16 @@ fn add_sql(s: &mut Session, p: &Value) -> CmdResult {
             parts,
             recorded_out.is_some().then_some(&mut recorded_reports),
         )?;
+        // A "may": DuckDB doesn't say what its KML reader left out, so this isn't a counted loss.
+        if duckdb::reads_kml(sql) {
+            s.notify_text(
+                crate::notice_text::NoticeText::format(
+                    "{name}: ST_Read may give only a KML or KMZ file's name and description, without its ExtendedData fields",
+                    [("name", name.to_string().into())],
+                ),
+                false,
+            );
+        }
         let landed_map = s.map().instance_id();
         let live_ids: Vec<u32> =
             added["layers"].as_array().into_iter().flatten().filter_map(Value::as_u64).filter_map(|i| u32::try_from(i).ok()).collect();
@@ -16358,7 +16368,7 @@ mod geodatabase_tests {
         use rustgis_data::{Dataset, Feature, Field, FieldType, GeometryType, Value};
         let mut ds = Dataset::new("t", GeometryType::None, vec![Field::new("n", FieldType::Integer)]);
         let rows = rustgis_map::source::STREAM_ABOVE + 1;
-        ds.features = (1..=rows).map(|id| Feature { id, geometry: None, attrs: vec![Value::Int(id as i64)] }).collect();
+        ds.features = (1..=rows).map(|id| Feature::new(id, None, vec![Value::Int(id as i64)])).collect();
         let dir = std::env::temp_dir().join(format!("rustgis-link-parquet-table-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("t.parquet");
