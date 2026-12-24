@@ -24,7 +24,7 @@ const MAX_COORD: f64 = 1e150;
 /// is up to 0.6% longer or shorter, which the run's message says.
 const METRES_PER_DEGREE: f64 = 111_195.08;
 /// The neighborhood choice of a band: every point within a distance. The other, the nearest
-/// points, is what any other value (or none) means, as `Neighborhood` lists only the two.
+/// points, is what any other value (or none) means, as the tool's `neighborhood` choices list only the two.
 const BAND: &str = "Distance band";
 
 /// Whom each point is compared with.
@@ -147,6 +147,8 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
     // A band keeps nothing per query, so a thread holds only its chunk.
     let per_thread =
         if banded { CHUNK * 16 } else { k.saturating_add(1).saturating_mul(std::mem::size_of::<Candidate>()).saturating_add(CHUNK * 16) };
+    // A band's results, a `Cell` a point, are held twice at the peak: in each chunk's vector, then joined.
+    let fixed = fixed.saturating_add(if banded { n.saturating_mul(2 * std::mem::size_of::<Cell>()) } else { 0 });
     if fixed.saturating_add(per_thread) > budget {
         return Err(too_big(fixed.saturating_add(per_thread)));
     }
@@ -192,7 +194,9 @@ pub(super) fn run_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Resu
     let work = n.saturating_mul(work_per_point);
     let remaining = budget.saturating_sub(fixed);
     let threads = threads.unwrap_or_else(|| {
-        let t = crate::parallel::threads_for_rows(n, work, per_thread);
+        // A band's work isn't known before it runs; its most is every point from each, so a layer
+        // too small for threads to pay is on one, and a larger one is not held to the default's.
+        let t = crate::parallel::threads_for_rows(n, if banded { n.saturating_mul(n) } else { work }, per_thread);
         remaining.checked_div(per_thread).map_or(t, |extra| t.min(1 + extra))
     });
     let cap = crate::parallel::work_cap(MAX_WORK, threads);
@@ -401,7 +405,13 @@ fn around(p: &Json) -> Result<Around, String> {
     }
     let shown = given.as_str().map_or_else(|| given.to_string(), |t| t.trim().to_string());
     let unit = if units.is_empty() { "Kilometers" } else { units };
-    Ok(Around::Band { metres, shown: format!("{shown} {}", unit.to_lowercase()) })
+    // One is said in the singular: a kilometer, a mile, a foot.
+    let word = match (unit, distance == 1.0) {
+        ("Feet", true) => "foot".to_string(),
+        (u, true) => u.trim_end_matches('s').to_lowercase(),
+        (u, false) => u.to_lowercase(),
+    };
+    Ok(Around::Band { metres, shown: format!("{shown} {word}") })
 }
 
 /// The radius of a band of `metres` in the units its layer's points are in: a projected layer's own
@@ -410,8 +420,16 @@ fn around(p: &Json) -> Result<Around, String> {
 /// squared distances with (infinite for a band no layer could outgrow); a band too small to be
 /// told from none, or too large to hold, is an error.
 fn band_r2(metres: f64, own: bool) -> Result<f64, String> {
-    let radius = if own { crate::convert::own_length(metres).unwrap_or(metres) } else { metres / METRES_PER_DEGREE };
-    let r2 = radius * radius;
+    let radius = if own {
+        crate::convert::own_length(metres)
+            .ok_or_else(|| rustgis_data::error::ErrorCode::InvalidParameter.message("Distance has no length in this layer's units"))?
+    } else {
+        metres / METRES_PER_DEGREE
+    };
+    // The band's edge is in, but converting from metres rounds: seven feet come back as
+    // 6.999999999999999, and the points exactly that far would fall out. A few units of the last
+    // place of room keep them in, and take in none a real distance apart.
+    let r2 = radius * radius * (1.0 + 8.0 * f64::EPSILON);
     if !radius.is_finite() || radius <= 0.0 || r2 == 0.0 {
         return Err(rustgis_data::error::ErrorCode::InvalidParameter
             .message("Distance is too small or too large for this layer's units; give the band in units that suit the layer"));
@@ -1182,6 +1200,41 @@ mod tests {
             run_tool(unit_line(), true, serde_json::json!({"neighborhood": "Distance band", "distance": 1, "units": "Parsecs"})).is_err()
         );
         assert!(run_tool(unit_line(), true, serde_json::json!({"neighborhood": "Band", "distance": 1})).is_err());
+    }
+
+    /// The edge of a band is in whatever unit it is given: seven feet come back from metres as
+    /// 6.999999999999999, and points exactly seven feet apart are in each other's bands. A band
+    /// a foot shorter leaves each point alone.
+    #[test]
+    fn a_band_in_feet_includes_the_points_exactly_that_far() {
+        use crate::convert::{EAST_NORTH, Plane, RunPlane, install};
+        let _feet = install(RunPlane { plane: Plane::Own, unit_m: 0.3048, axes: EAST_NORTH });
+        let rows = [(0.0, 0.0, 1.0), (7.0, 0.0, 4.0), (14.0, 0.0, 2.0), (21.0, 0.0, 9.0)];
+        let band_of = |feet: f64| {
+            let m = layers(points(&rows), Crs::Epsg(2263));
+            let params =
+                serde_json::json!({"input": "pts", "field": "v", "neighborhood": "Distance band", "distance": feet, "units": "Feet"});
+            run_on(&m, &params, Some(1))
+        };
+        let out = table(band_of(7.0).unwrap());
+        let neighbors = column(&out, "gi_neighbors");
+        assert_eq!(neighbors, vec![Some(1.0), Some(2.0), Some(2.0), Some(1.0)]);
+        let e = band_of(6.0).unwrap_err();
+        assert!(e.contains("no point has a score"), "{e}");
+    }
+
+    /// One is said in the singular.
+    #[test]
+    fn a_distance_of_one_is_said_in_the_singular() {
+        let say = |units: &str, d: u32| match around(&serde_json::json!({"neighborhood": "Distance band", "distance": d, "units": units})) {
+            Ok(Around::Band { shown, .. }) => shown,
+            _ => String::new(),
+        };
+        assert_eq!(say("Kilometers", 1), "1 kilometer");
+        assert_eq!(say("Miles", 1), "1 mile");
+        assert_eq!(say("Feet", 1), "1 foot");
+        assert_eq!(say("Meters", 1), "1 meter");
+        assert_eq!(say("Feet", 2), "2 feet");
     }
 
     #[test]
