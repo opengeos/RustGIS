@@ -177,61 +177,68 @@ fn attrs(item: &Node) -> Vec<Value> {
     [child_text(item, "title"), link, desc, date, id, category].into_iter().map(|v| v.map(Value::Text).unwrap_or_default()).collect()
 }
 
-/// The child elements read from an item, by their names without a namespace as [`attrs`] and
-/// [`place`] look them up: its fields, in RSS's and Atom's spellings, and what gives its place.
+/// The child elements read from an item, by their names without a namespace: its fields, in
+/// RSS's and Atom's spellings, as [`attrs`] looks them up, and what gives its place, as [`place`]
+/// does. These lists must stay in step with those two functions.
 const FIELD_ELEMENTS: [&str; 12] =
     ["title", "link", "description", "summary", "content", "pubDate", "updated", "published", "date", "guid", "id", "category"];
 const PLACE_ELEMENTS: [&str; 9] = ["point", "line", "polygon", "box", "where", "Point", "lat", "long", "lon"];
+/// The place elements [`place`] reads first, in its order, and those of W3C Basic Geo, a point,
+/// which it reads when an item has none of the others: [`PLACE_ELEMENTS`] in two parts.
+const FIRST_PLACES: [&str; 5] = ["point", "line", "polygon", "box", "where"];
+const GEO_ELEMENTS: [&str; 4] = ["Point", "lat", "long", "lon"];
 
 /// Whether text holds anything but spaces.
 fn filled(text: &str) -> bool {
     !text.trim().is_empty()
 }
 
+/// Whether an element says it has no value: XML Schema's `xsi:nil`.
+fn nil(n: &Node) -> bool {
+    n.attribute((XSI, "nil")).is_some_and(|v| matches!(v.trim(), "true" | "1"))
+}
+const XSI: &str = "http://www.w3.org/2001/XMLSchema-instance";
+
 /// Whether an element holds anything: text, or an attribute's value (an `enclosure`'s address),
 /// its own or of an element inside it. An empty element has nothing to leave out, and neither
-/// has one that only says so (`xsi:nil`).
+/// has one that says it has no value, whatever else it carries.
 fn holds_something(n: &Node) -> bool {
-    let held = |a: roxmltree::Attribute| a.name() != "nil" && filled(a.value());
-    n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { d.attributes().any(held) })
+    let held = |a: roxmltree::Attribute| !(a.namespace() == Some(XSI) && a.name() == "nil") && filled(a.value());
+    n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { !nil(&d) && d.attributes().any(held) })
 }
 
-/// Whether [`attrs`] takes anything from an element with one of [`FIELD_ELEMENTS`]' names. A
-/// `link` and a `category` are read by their text or their attribute. The others are read by
-/// their text alone, so one with an address and no text, such as `<media:content url="…"/>` or
-/// Atom's `<content src="…"/>`, gives nothing. One with neither has nothing to give.
+/// Whether [`attrs`] takes anything from an element with one of [`FIELD_ELEMENTS`]' names, or
+/// the element has nothing to take. A `link` is read by its `href` or its text, a `category` by
+/// its `term` or its text, and the others by their text alone. One with none of that and an
+/// address (`url`, `href` or `src`), its own or of an element inside it, gives the reader
+/// nothing: `<media:content url="…"/>`, Atom's `<content src="…"/>`, an `img` in an XHTML
+/// `content`. One with neither, such as an empty `<summary type="html"/>`, has nothing to give.
 fn field_read(c: &Node) -> bool {
-    let address = || ["url", "href", "src"].iter().any(|a| c.attribute(*a).is_some_and(filled));
-    matches!(local(c), "link" | "category") || filled(&text_of(c)) || !address()
-}
-
-/// The elements of W3C Basic Geo among [`PLACE_ELEMENTS`]: a point, which [`place`] reads last.
-const GEO_ELEMENTS: [&str; 4] = ["Point", "lat", "long", "lon"];
-
-/// Whether [`place`] passes over a place element of an item, having read another: it reads the
-/// first it has of `point`, `line`, `polygon`, `box` and `where`, and W3C Basic Geo's otherwise.
-/// A W3C point beside a `point` is the same place given twice, which feeds do, and not a second
-/// one; neither is a second element of the name that is read.
-fn second_place(item: &Node, c: &Node) -> bool {
-    let has = |name: &str| item.children().any(|e| e.is_element() && local(&e) == name);
-    let Some(read) = ["point", "line", "polygon", "box", "where"].into_iter().find(|n| has(n)) else {
-        return false;
+    let taken = match local(c) {
+        "link" => link_of(c).is_some(),
+        "category" => c.attribute("term").is_some_and(filled) || filled(&text_of(c)),
+        _ => filled(&text_of(c)),
     };
-    let name = local(c);
-    name != read && !(read == "point" && GEO_ELEMENTS.contains(&name))
+    let address = || c.descendants().any(|d| d.is_element() && ["url", "href", "src"].iter().any(|a| d.attribute(*a).is_some_and(filled)));
+    taken || !address()
 }
 
 /// Counts, by name, the child elements of an item that aren't read and hold something, and so
 /// are left out of what is read: `elev`, `author`, `enclosure` and the like, and a second place
-/// of another kind, such as a `polygon` beside the `point` that is read. An Atom entry is an item
-/// here too, as in the notices beside this one.
+/// of another kind, such as a `polygon` beside the `point` that is read. A W3C point beside a
+/// `point` is the same place given twice, which feeds do, and not a second one; neither is a
+/// second element of the name that is read. An Atom entry is an item here too, as in the notices
+/// beside this one.
 fn count_left_out(item: &Node, left_out: &mut LeftOut) {
+    // The place `place` reads, found once for the item: the first it has of `FIRST_PLACES`.
+    let placed = FIRST_PLACES.into_iter().find(|n| item.children().any(|e| e.is_element() && local(&e) == *n));
     count_elements(
         item,
         "item",
         |c| {
             let name = local(c);
-            let read = (FIELD_ELEMENTS.contains(&name) && field_read(c)) || (PLACE_ELEMENTS.contains(&name) && !second_place(item, c));
+            let second = placed.is_some_and(|p| name != p && !(p == "point" && GEO_ELEMENTS.contains(&name)));
+            let read = (FIELD_ELEMENTS.contains(&name) && field_read(c)) || (PLACE_ELEMENTS.contains(&name) && !second);
             !read && holds_something(c)
         },
         left_out,
