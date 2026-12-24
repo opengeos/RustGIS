@@ -7273,7 +7273,7 @@ fn a_legends_labels_say_when_they_dont_fit() {
     let mut s = new_session(sample::world_project());
     s.run("layout.new", &json!({"name": "Rótulos"})).unwrap();
     let said = |s: &Session, mark: u64| s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>().join(" | ");
-    let cut = "the ends of long labels are left out";
+    let cut = "the ends of long labels run past it";
     let box_ = json!({"kind": "legend", "x": 10, "y": 10, "w": 150, "h": 180});
     let with = |labels: Value| {
         let mut p = box_.clone();
@@ -14363,6 +14363,15 @@ fn route_read_ahead_lands_once_rejects_stale_and_supports_scripts() {
     // Invalid costField is refused at read_ahead admission rather than deferred to landing.
     let bad = json!({"layer": id, "from": [0.0, 0.0], "to": [0.1, 0.0], "costField": "no_such_field"});
     assert!(read_ahead(&mut s, "analysis.route", &bad).err().is_some_and(|e| e.contains("no field")));
+    for bad in [json!(5), json!(true)] {
+        let params = json!({"layer": id, "from": [0.0, 0.0], "to": [0.1, 0.0], "costField": bad});
+        assert_eq!(
+            read_ahead(&mut s, "analysis.route", &params).err().unwrap(),
+            format!("[error.invalid-parameter] costField must be text, not {bad}")
+        );
+    }
+    let null_cost = json!({"layer": id, "from": [0.0, 0.0], "to": [0.1, 0.0], "costField": Value::Null});
+    assert!(read_ahead(&mut s, "analysis.route", &null_cost).is_ok(), "null costField");
 
     // Changing the project CRS invalidates a route on a WGS 84 layer (whose effective output CRS
     // changes), while leaving a route on a projected layer valid (source CRS determines output).

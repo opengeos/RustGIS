@@ -56,8 +56,11 @@ Click a column header to sort by it (a second click reverses the order, a third 
 keeps to the selected rows and **Filter rows…** keeps rows where any value contains the text typed,
 ignoring letter case. While **Selected only** is on or **Filter rows…** has text, the toolbar says
 how many rows are shown (**3 of 24 rows shown**); if none are left, **No rows to show** appears under
-the column names. The toolbar opens Select By Attributes and zooms to, switches, clears or deletes
-the selection, adds or calculates a field, and calculates geometry attributes.
+the column names. The toolbar opens Select By Attributes and zooms to, switches or clears the
+selection, deletes the table's selected rows, adds or calculates a field, and calculates geometry
+attributes. Its Delete, and the ++delete++ key while the table is in use, delete only this table's
+rows: features selected in other layers are kept, no longer selected. **Delete** on the ribbon
+deletes those too.
 The first column, **Feature ID**, shows each feature's identifier, not its current row position
 after sorting or filtering. It is not a dataset field: do not use it as a geoprocessing field name.
 
@@ -782,6 +785,12 @@ polygons lie on the left of their rings, where reversing a ring takes its other 
 `point_x` and `point_y`: longitude and latitude, or x and y in the projected system the layer is
 held in (see above). A feature with a place that can't be given in longitude/latitude, or lies
 beyond the poles (a latitude past ±90°), isn't measured, and a notice counts them.
+A feature with nothing to measure gets empty values too, not 0, which a mean or a minimum would
+take for a measure, and the notice counts it (`dropped.calculation-result`): a feature with no
+geometry or an empty one, a polygon with no outer ring (or with a hole on an empty outer ring),
+and in a polygon or line layer a feature of another kind (a line in a polygon layer, say). In a
+point layer a feature of another kind gets its label point, and one that has none is counted the
+same way; a layer with no geometry type takes that branch, so every row of it is counted.
 A ring through both poles can wind beyond one whole surface and bound no single
 region, and a ring looping around a pole whose two sides are each within 1% of half the Earth, or
 that winds around it more than 16 times, has no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
@@ -2823,8 +2832,17 @@ commands described here aren't on the tab or part of the extension, and run whet
   as it is (the command is `raster.georeference` with `name` on the fitted scan). Pressing it again adds
   another layer; the scan is never replaced.
 
-  For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is
-  not picked with the mouse (its pixels are the warp's): type its points in the table. If its file is
+  For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is picked
+  with the mouse all the same: its pixels are the warp's, so the click is taken back through the fit the
+  layer keeps to the pixel of the file under it (`raster.georefPixel`, with `lon` and `lat`); a click
+  outside the image is refused, and so is a spline of more than 250 points (use another transformation).
+  An image mark of a fitted scan is drawn where the fit puts its pixel, which differs from where the warped
+  image shows it by about the fit's residual when the points don't lie on the transformation. The orange image
+  mark of a row can be dragged (Esc drops the drag) to move that point: letting go writes the column and row of
+  the file's pixel under it, and Apply fits again. The blue square, the row's place on the map, is dragged the same
+  way and writes its x and y. A row's **Edit** button takes its two points again with two clicks on the map (the
+  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. A fit saved
+  before RustGIS kept the file's own size can be picked and drawn only on a square scan: Apply it again for the rest. If its file is
   missing on open the layer opens with a notice and no pixels; Repair Data Source relinks it, keeping the fit.
   **Check Fit** shows the RMSE and each point's residual and
   leave-one-out error for the chosen transformation, and **Compare All** the RMSE and leave-one-out
