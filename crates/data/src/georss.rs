@@ -189,9 +189,20 @@ fn filled(text: &str) -> bool {
 }
 
 /// Whether an element holds anything: text, or an attribute's value (an `enclosure`'s address),
-/// its own or of an element inside it. An empty element has nothing to leave out.
+/// its own or of an element inside it. An empty element has nothing to leave out, and neither
+/// has one that only says so (`xsi:nil`).
 fn holds_something(n: &Node) -> bool {
-    n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { d.attributes().any(|a| filled(a.value())) })
+    let held = |a: roxmltree::Attribute| a.name() != "nil" && filled(a.value());
+    n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { d.attributes().any(held) })
+}
+
+/// Whether [`attrs`] takes anything from an element with one of [`FIELD_ELEMENTS`]' names. A
+/// `link` and a `category` are read by their text or their attribute. The others are read by
+/// their text alone, so one with an address and no text, such as `<media:content url="…"/>` or
+/// Atom's `<content src="…"/>`, gives nothing. One with neither has nothing to give.
+fn field_read(c: &Node) -> bool {
+    let address = || ["url", "href", "src"].iter().any(|a| c.attribute(*a).is_some_and(filled));
+    matches!(local(c), "link" | "category") || filled(&text_of(c)) || !address()
 }
 
 /// The elements of W3C Basic Geo among [`PLACE_ELEMENTS`]: a point, which [`place`] reads last.
@@ -220,7 +231,7 @@ fn count_left_out(item: &Node, left_out: &mut LeftOut) {
         "item",
         |c| {
             let name = local(c);
-            let read = FIELD_ELEMENTS.contains(&name) || (PLACE_ELEMENTS.contains(&name) && !second_place(item, c));
+            let read = (FIELD_ELEMENTS.contains(&name) && field_read(c)) || (PLACE_ELEMENTS.contains(&name) && !second_place(item, c));
             !read && holds_something(c)
         },
         left_out,
