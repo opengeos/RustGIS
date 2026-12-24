@@ -716,6 +716,75 @@ impl<'a> Placing<'a> {
         Ok(())
     }
 
+    /// `g`, the geometry of feature `id`, converted as [`project`] converts it (or, `leaving_out`,
+    /// [`project_leaving_out`]): as it is when nothing is to be converted, and with `leaving_out`
+    /// `None` when a place of it has none in the target, which the second value says. `placed`
+    /// takes in the places converted, as [`project_each_leaving_out`] says. Counts nothing: the
+    /// caller counts what is left out, once.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn place<'g>(
+        &self,
+        id: u64,
+        g: Option<&'g Geometry>,
+        placed: &mut rustgis_geom::Extent,
+    ) -> Result<(Option<std::borrow::Cow<'g, Geometry>>, bool)> {
+        use std::borrow::Cow;
+        let (Some(g), Some(to)) = (g, self.to) else { return Ok((g.map(Cow::Borrowed), false)) };
+        if !self.leaving_out {
+            let Some(p) = to.whole_geometry(g) else {
+                return Err(DataError::Format(format!("feature {id} can't be placed in {}", to.target().label())));
+            };
+            return Ok((Some(Cow::Owned(p)), false));
+        }
+        if to.is_identity() {
+            return Ok((Some(Cow::Borrowed(g)), false));
+        }
+        let mut g = g.clone();
+        if project_geometry(&mut g, to, placed) { Ok((None, true)) } else { Ok((Some(Cow::Owned(g)), false)) }
+    }
+
+    /// Whether the rows are converted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn converts(&self) -> bool {
+        self.to.is_some_and(|to| !to.is_identity())
+    }
+
+    /// Converts `ds`'s rows in order on this thread up to the first with a place converted, so a
+    /// writer that then converts its rows on several threads ([`Placing::place`]) has its
+    /// conversion meet first the place one thread meets first, as [`project_pieces_leaving_out`]
+    /// says why. A row whose places all fail isn't enough: the transformer that notes a missing
+    /// grid is reached only by a place the way through WGS 84 gives. Rows without geometry cost
+    /// nothing to pass, and only a layer with no place in the target is converted here whole.
+    /// Only a system without an EPSG code needs it, as nothing else asks earlier, and only rows
+    /// converted on several threads. Gives how many rows it went through: none when it isn't needed.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn meet_first_place(&self, ds: &Dataset) -> Result<usize> {
+        let Some(to) = self.to.filter(|to| !to.is_identity()) else { return Ok(0) };
+        if crate::threads::max() <= 1 || (to.source().epsg() != 0 && to.target().epsg() != 0) {
+            return Ok(0);
+        }
+        let mut went = 0;
+        for row in ds.features.rows() {
+            if went % 64 == 0 {
+                crate::progress::check()?;
+            }
+            went += 1;
+            let Some(g) = row.geometry() else { continue };
+            let mut placed = rustgis_geom::Extent::EMPTY;
+            project_geometry(&mut g.clone(), to, &mut placed);
+            if !placed.is_empty() {
+                break;
+            }
+        }
+        Ok(went)
+    }
+
+    /// Counts, for the pass just made, the features left out and the places converted.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn counted(&mut self, unplaced: usize, converted: rustgis_geom::Extent) {
+        (self.unplaced, self.converted) = (unplaced, converted);
+    }
+
     /// Converts `run` by `to`, counting what is left out.
     fn convert(&mut self, run: &mut [crate::Feature], to: &crate::raster::Reprojection) -> Result<()> {
         if self.leaving_out {
@@ -1524,7 +1593,7 @@ fn write_path_as(
         check_projected(&ext, crs)?;
     }
     let writer = write_spec(&ext).map_or(PathWriter::Atomic, |write| write.path);
-    if !matches!(writer, PathWriter::Special(_)) {
+    if !matches!(writer, PathWriter::Special(_) | PathWriter::Shapefile) {
         if crs != Crs::LonLat && !holds_a_system(&ext) {
             return Err(DataError::Unsupported(format!(".{ext} in {} (it holds longitude/latitude only)", crs.label())));
         }
@@ -1547,9 +1616,14 @@ fn write_path_as(
     let mut unplaced = 0;
     let mut placed = None;
     let src = ds;
+    // On the desktop a `.shp` of lines or polygons converts each row as it writes it, so no
+    // converted copy of the layer is made either. A point layer converts a copy, which is small, as
+    // a point row left out can change its shape type and with it every record's size; so does an
+    // archive, as converting again for its passes costs more.
+    let in_writer = cfg!(not(target_arch = "wasm32")) && matches!(writer, PathWriter::Shapefile) && ds.geometry_type != GeometryType::Point;
     let ds = if crs == ds.coord_crs() {
         ds
-    } else if fed.is_some() {
+    } else if fed.is_some() || in_writer {
         // A local engineering drawing is written only in its own metres (#1971).
         ds.engineering_line(crs).map_err(DataError::Format)?;
         to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
@@ -1562,7 +1636,7 @@ fn write_path_as(
     // Compute any fallback extent before writing so Cancel never discards a committed file or
     // replaced GeoPackage table. When a fed writer converts into longitude/latitude on the fly,
     // `placing.placed()` produces the extent during the write without a second pass.
-    let fed_gives_lonlat = fed.is_some() && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
+    let fed_gives_lonlat = (fed.is_some() || in_writer) && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
     let pre_lonlat = if want_lonlat && !fed_gives_lonlat { Some(lonlat_extent_placed(src, crs, placed)?) } else { None };
     let target = path.to_string_lossy();
     let notes = |unplaced| {
@@ -1575,11 +1649,18 @@ fn write_path_as(
         ByteWriter::Text(text) if !text.zip_document => Some(text),
         _ => None,
     });
+    let mut placing = placing.unwrap_or_else(Placing::held);
     let mut written = match (writer, streamed, fed) {
-        (PathWriter::Special(write), _, _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare })?,
+        (PathWriter::Special(write), _, _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?,
+        (PathWriter::Shapefile, _, _) => {
+            let written = vector_write::shapefile(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?;
+            if in_writer {
+                (unplaced, placed) = (placing.unplaced, placing.placed());
+            }
+            written
+        }
         (_, _, Some(write)) => {
             crate::progress::begin(ds.features.len());
-            let mut placing = placing.unwrap_or_else(Placing::held);
             let left_out = write_atomic_with(path, |file| write(ds, crs, layout, &mut placing, file))?;
             (unplaced, placed) = (placing.unplaced, placing.placed());
             PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
@@ -4709,24 +4790,14 @@ fn settle_geojson(
     if let Some((crs, t)) = &declared {
         // Count the places that the declared system cannot give in longitude/latitude.
         // The coordinates are kept in their declared system, as for linked reads.
-        let (mut unconverted, mut placed, mut beyond) = (0usize, 0usize, 0usize);
-        let (mut all, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
-        for geometry in ds.features.rows().filter_map(|row| row.geometry()) {
-            crate::progress::check()?;
-            let (extent, ok) = places_lonlat(geometry, t);
-            all = all.union(&extent);
-            if ok {
-                placed += 1;
-                beyond += usize::from(extent.beyond_lonlat());
-            } else {
-                unconverted += 1;
-            }
-        }
+        // On several threads for a large file ([`crate::ReadPlaces::by`]).
+        let generation = crate::raster::crs::grid_generation();
+        let places = crate::ReadPlaces::by(&ds.features, |g| places_lonlat(g, t))?;
         ds.crs = Some(*crs);
         ds.held_in = *crs;
-        ds.features.keep_lonlat_extent(*crs, generation, all);
-        report.messages.extend(kept_unplaced_note("features", unconverted, placed == 0, *crs));
-        report.messages.extend(beyond_lonlat_note("features", beyond, *crs));
+        ds.features.keep_lonlat_extent(*crs, generation, places.all);
+        report.messages.extend(kept_unplaced_note("features", places.unplaced, places.placed == 0, *crs));
+        report.messages.extend(beyond_lonlat_note("features", places.beyond, *crs));
     } else {
         let mut swapped = 0;
         for geometry in ds.features.rows().filter_map(|row| row.geometry()) {
@@ -6531,22 +6602,12 @@ where
         // Kept as the file holds them, in its system; counted where they have no place in
         // longitude/latitude.
         ds.held_in = c;
-        let (mut lost, mut placed, mut beyond) = (0usize, 0usize, 0usize);
-        let (mut all, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
-        for g in ds.features.rows().filter_map(|f| f.geometry()) {
-            crate::progress::check()?;
-            let (e, ok) = places_lonlat(g, &t);
-            all = all.union(&e);
-            if ok {
-                placed += 1;
-                beyond += usize::from(e.beyond_lonlat());
-            } else {
-                lost += 1;
-            }
-        }
-        ds.features.keep_lonlat_extent(c, generation, all);
-        report.messages.extend(kept_unplaced_note("rows", lost, placed == 0, c));
-        report.messages.extend(beyond_lonlat_note("rows", beyond, c));
+        // On several threads for a large table ([`crate::ReadPlaces::by`]).
+        let generation = crate::raster::crs::grid_generation();
+        let places = crate::ReadPlaces::by(&ds.features, |g| places_lonlat(g, &t))?;
+        ds.features.keep_lonlat_extent(c, generation, places.all);
+        report.messages.extend(kept_unplaced_note("rows", places.unplaced, places.placed == 0, c));
+        report.messages.extend(beyond_lonlat_note("rows", places.beyond, c));
     }
     // Read as longitude/latitude as they are: no system given, or longitude/latitude itself. A
     // row a given system can't place is said above, as kept.
@@ -8879,6 +8940,7 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
             override_name,
             left,
             too_large,
+            true,
         )
     })();
     if let Some(fault) = fault(dbf).or_else(|| fault(shp)) {
@@ -9299,6 +9361,9 @@ fn shapefile_header_geometry_type(shape_type: shapefile::ShapeType) -> GeometryT
 
 /// Decodes attributes and shapes from borrowed slices without cloning the `.shp`, `.shx` or
 /// `.dbf` bodies. Callers guarantee the `.dbf` has no deleted records (as Publish verifies).
+/// Without `places`, the shapes' places in longitude/latitude aren't counted: the read says
+/// nothing of those it can't place, and the layer's box there is found when first asked for
+/// ([`Dataset::lonlat_extent`]). For a read only compared, whose report isn't kept.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_shapefile_slices_with_encoding(
     shp: &[u8],
@@ -9309,6 +9374,7 @@ pub(crate) fn read_shapefile_slices_with_encoding(
     name: &str,
     crs: Option<Crs>,
     override_name: Option<&str>,
+    places: bool,
 ) -> Result<(Dataset, ReadReport)> {
     use std::io::Cursor;
     let fmt = |e: shapefile::Error| DataError::Format(format!("Shapefile: {e}"));
@@ -9339,6 +9405,7 @@ pub(crate) fn read_shapefile_slices_with_encoding(
         override_name,
         usize::MAX,
         &too_large,
+        places,
     )
 }
 
@@ -9376,6 +9443,7 @@ pub(crate) fn read_shapefile_parts_with_encoding(
         override_name,
         usize::MAX,
         &|| DataError::Format(format!("{name}: the Shapefile's rows are too large")),
+        true,
     )
 }
 
@@ -9392,6 +9460,7 @@ fn read_shapefile_readers_with_encoding<RS, RD>(
     override_name: Option<&str>,
     left: usize,
     too_large: &dyn Fn() -> DataError,
+    places: bool,
 ) -> Result<(Dataset, ReadReport)>
 where
     RS: std::io::Read + std::io::Seek,
@@ -9445,13 +9514,9 @@ where
             t
         }),
     };
-    let (mut converted, mut unconverted, mut zm_shapes, mut not_numbers) = (0usize, 0usize, 0usize, 0usize);
-    // The box of the converted places in longitude/latitude, for the notice of a `.prj` that
-    // doesn't match the coordinates.
-    let mut beyond = 0usize;
-    // The layer's box in longitude/latitude, from the same pass ([`places_lonlat`]), and the datum
-    // grids it began with.
-    let (mut all_lonlat, generation) = (rustgis_geom::Extent::EMPTY, crate::raster::crs::grid_generation());
+    let (mut zm_shapes, mut not_numbers) = (0usize, 0usize);
+    // The datum grids the read began with, for the layer's box in longitude/latitude.
+    let generation = crate::raster::crs::grid_generation();
     let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
     let mut builder = ReadBuilder::new(&ds.fields);
     let mut source_kind = GeometryType::None;
@@ -9561,15 +9626,6 @@ where
             }
             g => g,
         };
-        // Kept as the file holds it, in its own system; counted when it has no place in
-        // longitude/latitude.
-        if let (Some(t), Some(g)) = (&to_lonlat, &geom) {
-            let (e, ok) = places_lonlat(g, t);
-            all_lonlat = all_lonlat.union(&e);
-            beyond += usize::from(ok && e.beyond_lonlat());
-            converted += usize::from(ok);
-            unconverted += usize::from(!ok);
-        }
         let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &take_text)?;
         drop(record);
         builder.push_next(geom, attrs, left, too_large)?;
@@ -9577,6 +9633,15 @@ where
     drop(shapes);
     drop(dbf);
     ds.features = builder.finish();
+    // Each shape is kept as the file holds it, in its own system, and counted when it has no
+    // place in longitude/latitude: every place converted to be checked, on several threads for a
+    // large file ([`crate::ReadPlaces::by`]), none kept but the layer's box there, for the notice
+    // of a `.prj` that doesn't match the coordinates.
+    let counted = match &to_lonlat {
+        Some(t) if places => Some(crate::ReadPlaces::by(&ds.features, |g| places_lonlat(g, t))?),
+        _ => None,
+    };
+    let places = counted.as_ref();
     ds.drop_zm(&mut report, zm_shapes);
     report.messages.extend(deleted_records_note(name, left_out, true));
     if extra_shapes > 0 {
@@ -9616,12 +9681,14 @@ where
     // longitude/latitude are checked for being so.
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
         ds.held_in = c;
-        ds.features.keep_lonlat_extent(c, generation, all_lonlat);
+        if let Some(places) = places {
+            ds.features.keep_lonlat_extent(c, generation, places.all);
+        }
     }
     // Beyond longitude/latitude: as the file's shapes come out there from the `.prj`'s system
     // (one that doesn't match them), counted; or as they are without a system to convert from.
     match ds.crs.filter(|_| to_lonlat.is_some()) {
-        Some(c) => report.messages.extend(beyond_lonlat_note("shapes", beyond, c)),
+        Some(c) => report.messages.extend(places.and_then(|p| beyond_lonlat_note("shapes", p.beyond, c))),
         None if ds.extent().beyond_lonlat() => {
             let text = "coordinates are not longitude/latitude; RustGIS reads them as WGS 84 and they may draw out of place";
             report.messages.push(if declared {
@@ -9644,7 +9711,7 @@ where
         )));
     }
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
-        report.messages.extend(kept_unplaced_note("shapes", unconverted, converted == 0, c));
+        report.messages.extend(places.and_then(|p| kept_unplaced_note("shapes", p.unplaced, p.placed == 0, c)));
     }
     Ok((ds, report))
 }

@@ -56,8 +56,11 @@ Click a column header to sort by it (a second click reverses the order, a third 
 keeps to the selected rows and **Filter rows…** keeps rows where any value contains the text typed,
 ignoring letter case. While **Selected only** is on or **Filter rows…** has text, the toolbar says
 how many rows are shown (**3 of 24 rows shown**); if none are left, **No rows to show** appears under
-the column names. The toolbar opens Select By Attributes and zooms to, switches, clears or deletes
-the selection, adds or calculates a field, and calculates geometry attributes.
+the column names. The toolbar opens Select By Attributes and zooms to, switches or clears the
+selection, deletes the table's selected rows, adds or calculates a field, and calculates geometry
+attributes. Its Delete, and the ++delete++ key while the table is in use, delete only this table's
+rows: features selected in other layers are kept, no longer selected. **Delete** on the ribbon
+deletes those too.
 The first column, **Feature ID**, shows each feature's identifier, not its current row position
 after sorting or filtering. It is not a dataset field: do not use it as a geoprocessing field name.
 
@@ -782,6 +785,12 @@ polygons lie on the left of their rings, where reversing a ring takes its other 
 `point_x` and `point_y`: longitude and latitude, or x and y in the projected system the layer is
 held in (see above). A feature with a place that can't be given in longitude/latitude, or lies
 beyond the poles (a latitude past ±90°), isn't measured, and a notice counts them.
+A feature with nothing to measure gets empty values too, not 0, which a mean or a minimum would
+take for a measure, and the notice counts it (`dropped.calculation-result`): a feature with no
+geometry or an empty one, a polygon with no outer ring (or with a hole on an empty outer ring),
+and in a polygon or line layer a feature of another kind (a line in a polygon layer, say). In a
+point layer a feature of another kind gets its label point, and one that has none is counted the
+same way; a layer with no geometry type takes that branch, so every row of it is counted.
 A ring through both poles can wind beyond one whole surface and bound no single
 region, and a ring looping around a pole whose two sides are each within 1% of half the Earth, or
 that winds around it more than 16 times, has no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings
@@ -1612,7 +1621,14 @@ instead.
 - **Generate Tessellation** makes the cells at a resolution over the map's extent, an input
   layer's polygons (or the extent of its points and lines), or the whole world. **Cells:
   Overlapping** covers the area without gaps (H3, by its own rule, also keeps a cell that only
-  touches the area's outline); **Center** keeps the cells whose centre is inside.
+  touches the area's outline); **Center** keeps the cells whose centre is inside. A polygon part
+  with no usable outline (fewer than three corners, for example, or a corner past a pole), a point
+  or line whose vertices aren't numbers or are past a pole and a cell that can't be drawn are
+  left out, and counted in a notice (`dropped.geometry`). So is a line or multipoint with only
+  some such vertices: the area is taken from its other vertices. A hole with no usable
+  outline is left out, so the area inside it is covered too, and counted in another
+  (`dropped.ring`). A feature with no geometry or an empty one has nothing to cover, and is counted
+  in a plain notice.
 - **Aggregate Points to Grid** counts a point layer's points (its selection, when there is one) by
   the cell holding them, and keeps only the cells that hold any. It adds `count` and
   `density_per_km2` (by that cell's area, since H3, S2 and hexagon cells differ in size), and a
@@ -2212,7 +2228,7 @@ click them on the map:
 | Geostatistical Wizard | An IDW surface from feature values, using 12 nearest neighbours by default |
 | Network Analysis | The shortest (or cheapest, by a cost field) route over a line layer |
 | Neighborhood Explorer | What lies within a distance of a point, with sums of numeric fields |
-| Simulation | Random points in polygons (a fixed number, or from a field × rate), spread in the layer's own coordinates when it is held in a projected system, else in longitude/latitude (then held in the project's coordinate system when it has one, other than a geocentric one; a polygon with a place that can't be given in longitude/latitude gets no points, and a notice counts them) |
+| Simulation | Random points in polygons (a fixed number, or from a field × rate), spread in the layer's own coordinates when it is held in a projected system, else in longitude/latitude (then held in the project's coordinate system when it has one, other than a geocentric one; a polygon with a place that can't be given in longitude/latitude gets no points, and a notice counts them). The same notice counts a feature that points are asked for in and that has no geometry, or is a point or line. A polygon gets at most 100,000 points, and at most 200 random tries for each point; with a fixed number, all the polygons also share 50 million tries, used in row order. So a polygon that fills little of its extent, such as a thin one or one whose parts lie far apart, can get fewer points than asked for (in the sample's Countries, Fiji, with parts on both sides of 180°, gets 46 of the default 100), and so can any polygon after the shared tries are used up. A notice counts these polygons, and those whose field asks for more than 100,000, as the loss [`dropped.over-limit`](loss-codes.md#dropped.over-limit). A fixed number above 100,000 is capped there, with a plain notice |
 | Data Engineering | Counts, nulls, distinct values, min, max and mean of every field |
 | Exploratory Analysis | Histograms and correlations of numeric fields |
 | Embeddings | The features most like the selected one, by their numeric attributes |
