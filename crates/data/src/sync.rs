@@ -379,21 +379,23 @@ impl serde::Serialize for Saved<'_> {
     }
 }
 
-/// The bytes a thread of [`Pass::rows`] writes out at most in one piece of rows, for both digests,
-/// as [`row_bytes`] estimates them, and the rows: the pieces held at once stay a few megabytes, so
-/// they add little to the publish's peak, while a thread's start costs little against its share.
+/// The bytes after which a thread of [`Pass::rows`] ends a piece of rows, for both digests, and
+/// the rows it takes at most: the pieces held at once stay a few megabytes, so they add little to
+/// the publish's peak, while a thread's start costs little against its share. A row [`row_bytes`]
+/// says may write more than [`STRAIGHT_BYTES`] goes straight to the digests, so a piece holds at
+/// most both.
 const PIECE_BYTES: usize = 1 << 19;
 const PIECE_ROWS: usize = 4096;
+const STRAIGHT_BYTES: usize = 2 * PIECE_BYTES;
 
 /// About the most bytes row `f` writes to one digest, its values in `order` when one is given:
-/// each place as JSON writes it (at most 64 bytes) and each part and ring, each text with its
-/// escapes, each other value at most 64 bytes (a number not finite is written twice). Cheap
-/// enough to take before a row is written out.
+/// each place as JSON writes it (at most 64 bytes) and each part and ring, each text as if all
+/// its bytes were escaped, each other value at most 64 bytes (a number not finite is written
+/// twice). Cheap enough to take before a row is written out: no text is read.
 fn row_bytes(f: crate::RowRef<'_>, order: Option<&[usize]>) -> usize {
     let value = |v: crate::ValueRef<'_>| match v {
-        crate::ValueRef::Text(s) => {
-            s.len().saturating_add(s.bytes().filter(|&b| b == b'"' || b == b'\\' || b < 0x20).count().saturating_mul(5)).saturating_add(16)
-        }
+        // As if each byte were escaped (`\u0000`), so its bytes needn't be read.
+        crate::ValueRef::Text(s) => s.len().saturating_mul(6).saturating_add(16),
         _ => 64,
     };
     let values = match order {
@@ -497,13 +499,14 @@ impl Pass<'_> {
     /// progress and stopping once the run is cancelled. A layer of more than one piece of rows
     /// ([`PIECE_BYTES`], [`PIECE_ROWS`]) is written out in pieces on `threads` threads, this one
     /// among them, and the pieces' bytes go to the digests in their order, by this thread: the
-    /// same bytes as one thread's. A piece is planned as it is taken, from the first row not yet
-    /// taken. This thread writes out a piece itself only while the next one in order isn't
-    /// ready, and no thread takes a piece more than [`PIECES_AHEAD`] per thread past the last one
-    /// in the digests, so the bytes held stay a few megabytes. One thread, and the browser, write
-    /// every row in order. A row of more bytes than a piece holds is written straight to the
-    /// digests. A thread the OS refuses leaves its share to the others; one that panics passes
-    /// its panic on.
+    /// same bytes as one thread's. A thread takes up to [`PIECE_ROWS`] rows, writes them out until
+    /// it has written [`PIECE_BYTES`], and gives back the rest, which is taken first; so nothing
+    /// is estimated while the threads wait. This thread writes out a piece itself only while the
+    /// next one in order isn't ready, and no other takes a piece more than [`PIECES_AHEAD`] per
+    /// thread past the last one in the digests, so the bytes held stay a few megabytes. One
+    /// thread, and the browser, write every row in order. A row that may write more than
+    /// [`STRAIGHT_BYTES`] is written straight to the digests. A thread the OS refuses leaves its
+    /// share to the others; one that panics passes its panic on.
     fn rows(&self, features: &crate::Features, threads: usize, a: &mut Fnv, b: &mut Fnv) -> crate::Result<()> {
         use std::io::Write;
         if threads <= 1 || cfg!(target_arch = "wasm32") || !over_one_piece(features, |f| self.bytes(f)) {
@@ -515,44 +518,56 @@ impl Pass<'_> {
         }
         self.meet_first_place(features)?;
         let n = features.len();
-        // A piece's bytes for the two digests, written into buffers a folded piece gave back so
-        // that no thread grows its own again; `None` for a row written straight to them.
-        let digests = (usize::from(self.lonlat) + usize::from(self.native)).max(1);
-        let written = |rows: &std::ops::Range<usize>, held: usize, (mut x, mut y): (Vec<u8>, Vec<u8>)| {
-            if held > PIECE_BYTES {
-                return None;
-            }
-            // Room for the most the rows write, made once rather than grown in steps.
-            x.reserve(if self.lonlat { held / digests } else { 0 });
-            y.reserve(if self.native { held / digests } else { 0 });
-            for f in rows.clone().filter_map(|i| features.row(i)) {
-                self.row(f, &mut x, &mut y);
-            }
-            Some((x, y))
-        };
         let ahead = threads.saturating_mul(PIECES_AHEAD);
         let shared = std::sync::Mutex::new(Pieces::default());
         let changed = std::sync::Condvar::new();
         let lock = || shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        // The next piece a thread may take, if any, within `ahead` of the digests: its number,
-        // its rows, the most bytes they write (a single row past a piece isn't written out) and
-        // buffers to write them into.
-        let take = |p: &mut Pieces| {
-            if p.stop || p.next >= n || p.taken >= p.folded.saturating_add(ahead) {
+        // Rows to write out, if any, and buffers a folded piece gave back to write them into: the
+        // first of those given back, else the next rows not yet taken. Another thread than this
+        // one takes them only within `ahead` pieces of the digests.
+        let take = |p: &mut Pieces, this: bool| {
+            if p.stop || (!this && p.out >= ahead) {
                 return None;
             }
-            let (start, mut end, mut held) = (p.next, p.next, 0usize);
-            while end < n && end - start < PIECE_ROWS {
-                let bytes = features.row(end).map_or(0, |f| self.bytes(f));
-                if end > start && held.saturating_add(bytes) > PIECE_BYTES {
-                    break;
+            let first = p.back.iter().enumerate().min_by_key(|(_, r)| r.start).map(|(i, _)| i);
+            let rows = match first {
+                Some(i) => p.back.swap_remove(i),
+                None if p.next < n => {
+                    let start = p.next;
+                    p.next = start.saturating_add(PIECE_ROWS).min(n);
+                    start..p.next
                 }
-                held = held.saturating_add(bytes);
-                end += 1;
+                None => return None,
+            };
+            p.out += 1;
+            Some((rows, p.spare.pop().unwrap_or_default()))
+        };
+        // `rows` written out from the first until [`PIECE_BYTES`] are, or up to a row that may
+        // write more than [`STRAIGHT_BYTES`], which is a piece of its own written straight to the
+        // digests (`None`) when it comes first: the piece, the rows left, and the buffers unused.
+        let write = |rows: std::ops::Range<usize>, (mut x, mut y): (Vec<u8>, Vec<u8>)| -> Written {
+            let start = rows.start;
+            for i in rows.clone() {
+                let Some(f) = features.row(i) else { continue };
+                if self.bytes(f) > STRAIGHT_BYTES {
+                    if i == start {
+                        return (start..i + 1, None, i + 1..rows.end, Some((x, y)));
+                    }
+                    return (start..i, Some((x, y)), i..rows.end, None);
+                }
+                self.row(f, &mut x, &mut y);
+                if x.len().saturating_add(y.len()) >= PIECE_BYTES {
+                    return (start..i + 1, Some((x, y)), i + 1..rows.end, None);
+                }
             }
-            p.next = end;
-            p.taken += 1;
-            Some((p.taken - 1, start..end, held, p.spare.pop().unwrap_or_default()))
+            (start..rows.end, Some((x, y)), rows.end..rows.end, None)
+        };
+        let place = |p: &mut Pieces, (rows, bytes, rest, unused): Written| {
+            p.ready.insert(rows.start, (rows.end, bytes));
+            if !rest.is_empty() {
+                p.back.push(rest);
+            }
+            p.spare.extend(unused);
         };
         // A panic on any thread stops the others, which may be waiting for it.
         struct Stop<'a>(&'a std::sync::Mutex<Pieces>, &'a std::sync::Condvar);
@@ -569,13 +584,13 @@ impl Pass<'_> {
             let _probe = crate::progress::install(probe.clone());
             let _stop = Stop(&shared, &changed);
             let mut p = lock();
-            while !p.stop && p.next < n {
-                match take(&mut p) {
-                    Some((k, rows, held, spare)) => {
+            while !p.stop && (p.next < n || !p.back.is_empty()) {
+                match take(&mut p, false) {
+                    Some((rows, spare)) => {
                         drop(p);
-                        let bytes = written(&rows, held, spare);
+                        let written = write(rows, spare);
                         p = lock();
-                        p.ready.insert(k, (rows, bytes));
+                        place(&mut p, written);
                         changed.notify_all();
                     }
                     None => p = changed.wait(p).unwrap_or_else(std::sync::PoisonError::into_inner),
@@ -587,29 +602,30 @@ impl Pass<'_> {
             let _stop = Stop(&shared, &changed);
             let done = (|| -> crate::Result<()> {
                 let mut p = lock();
-                for k in 0.. {
-                    // This piece's bytes, once some thread has written them out; meanwhile this
-                    // thread writes out the next piece it may take.
-                    let (rows, piece) = loop {
-                        if let Some(piece) = p.ready.remove(&k) {
+                let mut at = 0;
+                while at < n {
+                    // The piece from row `at`, once some thread has written it out; meanwhile
+                    // this thread writes out the next rows it may take.
+                    let (end, piece) = loop {
+                        if let Some(piece) = p.ready.remove(&at) {
                             break piece;
                         }
-                        // A thread panicked, its panic passed on once all are joined; or every
-                        // row is in the digests.
-                        if p.stop || (p.taken == k && p.next >= n) {
+                        // A thread panicked, its panic passed on once all are joined.
+                        if p.stop {
                             return Ok(());
                         }
-                        match take(&mut p) {
-                            Some((j, rows, held, spare)) => {
+                        match take(&mut p, true) {
+                            Some((rows, spare)) => {
                                 drop(p);
-                                let bytes = written(&rows, held, spare);
+                                let written = write(rows, spare);
                                 p = lock();
-                                p.ready.insert(j, (rows, bytes));
+                                place(&mut p, written);
+                                changed.notify_all();
                             }
                             None => p = changed.wait(p).unwrap_or_else(std::sync::PoisonError::into_inner),
                         }
                     };
-                    p.folded = k + 1;
+                    p.out = p.out.saturating_sub(1);
                     changed.notify_all();
                     drop(p);
                     let mut spare = None;
@@ -622,12 +638,13 @@ impl Pass<'_> {
                             spare = Some((x, y));
                         }
                         None => {
-                            for f in rows.clone().filter_map(|i| features.row(i)) {
+                            for f in (at..end).filter_map(|i| features.row(i)) {
                                 self.row(f, a, b);
                             }
                         }
                     }
-                    crate::progress::step(rows.len())?;
+                    crate::progress::step(end.saturating_sub(at))?;
+                    at = end.max(at + 1);
                     p = lock();
                     p.spare.extend(spare);
                 }
@@ -645,15 +662,21 @@ impl Pass<'_> {
     }
 }
 
-/// What the threads of [`Pass::rows`] share: the first row not yet taken, the pieces taken, those
-/// in the digests, the rows and bytes of those written out but not yet in them, the emptied
-/// buffers of those in them, and whether to stop (cancelled, failed or done).
+/// What a thread of [`Pass::rows`] wrote out of the rows it took: the piece's rows, its bytes for
+/// the two digests (`None` for a row written straight to them), the rows left, and the buffers it
+/// didn't use.
+type Written = (std::ops::Range<usize>, Option<(Vec<u8>, Vec<u8>)>, std::ops::Range<usize>, Option<(Vec<u8>, Vec<u8>)>);
+
+/// What the threads of [`Pass::rows`] share: the first row not yet taken, the pieces taken but
+/// not yet in the digests, the rows given back, the pieces written out (by their first row: their
+/// end and bytes), the emptied buffers of those in the digests, and whether to stop (cancelled,
+/// failed or done).
 #[derive(Default)]
 struct Pieces {
     next: usize,
-    taken: usize,
-    folded: usize,
-    ready: std::collections::BTreeMap<usize, (std::ops::Range<usize>, Option<(Vec<u8>, Vec<u8>)>)>,
+    out: usize,
+    back: Vec<std::ops::Range<usize>>,
+    ready: std::collections::BTreeMap<usize, (usize, Option<(Vec<u8>, Vec<u8>)>)>,
     spare: Vec<(Vec<u8>, Vec<u8>)>,
     stop: bool,
 }
