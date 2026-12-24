@@ -3,11 +3,12 @@
 //! archive ([`write_zipped`]). Rows are read twice, the first time for the widths and decimals of
 //! the `.dbf`'s columns; into an archive, once more to measure the parts, and then for each part.
 //!
-//! A layer in memory written to a `.shp` in another system is converted a row at a time as it is
-//! written, so no converted copy of it is made: its columns are sized from the rows as held, and
-//! it is written again in the rare case a row the conversion leaves out changes them. An archive
-//! is written from a converted copy, as converting again for its passes costs more than the copy
-//! saves.
+//! A line or polygon layer in memory written to a `.shp` in another system is converted a row at
+//! a time as it is written, so no converted copy of it is made: its columns are sized from the
+//! rows as held, and it is written again in the rare case a row the conversion leaves out changes
+//! them. A point layer is written from a converted copy, which is small, as a point row left out
+//! can change the shape type; so is an archive, as converting again for its passes costs more
+//! than the copy saves.
 
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
@@ -103,35 +104,18 @@ impl Sizing {
         self.maxima.iter_mut().zip(&other.maxima).for_each(|(to, from)| *to = to.max(*from));
     }
 
-    /// Counts rows `0..n`, their geometry as held, on at most `threads` threads. A point layer's
-    /// multipoints are counted as `placing` converts them, as one it leaves out changes the
-    /// shape type, and with it the size of every record: the shape type counted is then the one
-    /// written, so a write sized from this pass is never refused for a size its rows as converted
-    /// fit within.
-    fn count_all(
-        &mut self,
-        n: usize,
-        rows: Rows<'_>,
-        (fields, gt): (&[Field], GeometryType),
-        placing: &Placing<'_>,
-        threads: usize,
-    ) -> Result<()> {
+    /// Counts rows `0..n`, their geometry as held, on at most `threads` threads.
+    fn count_all(&mut self, n: usize, rows: Rows<'_>, (fields, gt): (&[Field], GeometryType), threads: usize) -> Result<()> {
         let measured = Measured::new(fields);
         let values = n.saturating_mul(1 + measured.text.len() + measured.doubles.len());
         let threads = if values < PARALLEL_VALUES { 1 } else { threads };
-        let converting_points = gt == GeometryType::Point && placing.converts();
         for part in on_threads(threads, threads, &|k| {
             let mut sizing = Self::new(fields);
-            let mut placed = crate::Extent::EMPTY;
             for (i, row) in part_of(0..n, k, threads).filter_map(rows).enumerate() {
                 if i % 64 == 0 {
                     crate::progress::check()?;
                 }
-                let geometry = match row.geometry() {
-                    g @ Some(Geometry::MultiPoint(_)) if converting_points => placing.place(row.id(), g, &mut placed)?.0,
-                    g => g.map(std::borrow::Cow::Borrowed),
-                };
-                let geometry = geometry.as_deref();
+                let geometry = row.geometry();
                 sizing.count(row, geometry, &measured, !measured.doubles.is_empty() && shapefile_keeps(geometry, gt));
             }
             Ok(sizing)
@@ -141,9 +125,10 @@ impl Sizing {
         Ok(())
     }
 
-    /// Whether `other` gives the `.dbf` the same columns and the `.shp` the same shape type.
-    fn same_layout(&self, other: &Self, fields: &[Field]) -> bool {
-        self.columns(fields) == other.columns(fields) && self.multipoints == other.multipoints
+    /// Whether `other` gives the `.dbf` the same columns and the `.shp` the same shape type, which
+    /// multipoints change only in a point layer.
+    fn same_layout(&self, other: &Self, (fields, gt): (&[Field], GeometryType)) -> bool {
+        self.columns(fields) == other.columns(fields) && (gt != GeometryType::Point || self.multipoints == other.multipoints)
     }
 
     fn columns(&self, fields: &[Field]) -> Vec<Spec> {
@@ -454,11 +439,9 @@ fn write_parts(
         dbf_out.write_all(&[DBF_EOF])?;
         dbf_out.seek(SeekFrom::Start(DBF_COUNT_AT as u64))?;
         dbf_out.write_all(&dbf_count(measure.records)?)?;
-        for (out, part) in [shp_out, shx_out, dbf_out].into_iter().zip([&shp, &shx, &dbf]) {
-            part.take_destination_mode(out.get_ref())?;
-            sync_staged(out)?;
-        }
-        if plan.measured.is_some() && !counted.sized.same_layout(sized, fields) {
+        // A pass that is refused stays owner-only: checked before the parts take the
+        // destination's mode. No row is converted after this.
+        if plan.measured.is_some() && !counted.sized.same_layout(sized, (fields, gt)) {
             if target.resized {
                 resized = Some(std::mem::replace(&mut counted.sized, Sizing::new(fields)));
                 return Err(DataError::Format("the Shapefile's columns are sized again".into()));
@@ -466,6 +449,10 @@ fn write_parts(
             return Err(DataError::Format("Shapefile source changed while measuring its fields and geometry; try the export again".into()));
         }
         check_grids(target.generation)?;
+        for (out, part) in [shp_out, shx_out, dbf_out].into_iter().zip([&shp, &shx, &dbf]) {
+            part.take_destination_mode(out.get_ref())?;
+            sync_staged(out)?;
+        }
         let mut staged = vec![("shp", shp), ("shx", shx), ("dbf", dbf)];
         if let Some(prj) = shapefile_prj(target.crs) {
             let (part, ()) = stage_at(files.path("prj"), 8 << 10, |out| out.write_all(prj.as_bytes()))?;
@@ -531,13 +518,13 @@ pub(crate) fn write_chunks(
     let may_read_ahead = threads > 1 && !reprojects;
     let ahead = may_read_ahead && rows.is_none_or(|n| n >= AHEAD_ROWS as u64);
     let mut sized = Sizing::new(&ds.fields);
-    let held = Placing::held();
     // Measuring keeps up with the read on one thread.
     // The chunks come converted to `crs` already.
-    each_chunk(feed, false, ahead, &mut |chunk| sized.count_all(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), layer, &held, 1))?;
+    each_chunk(feed, false, ahead, &mut |chunk| sized.count_all(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), layer, 1))?;
     let ahead = may_read_ahead && sized.rows >= AHEAD_ROWS;
     let target = Target { path, crs, leaving_out: true, compare: true, changing: true, resized: false, generation: None };
     let encoders = if ahead { threads - 1 } else { threads };
+    let held = Placing::held();
     let wrote = write_parts(layer, &target, (&sized, &held), encoders, |parts| {
         each_chunk(feed, true, ahead, &mut |chunk| parts.write(chunk.len(), &|i| chunk.get(i).map(Feature::as_row), &|_| Ok(())))
     })?;
@@ -586,11 +573,12 @@ fn write_dataset_counted(
     let (n, threads) = (ds.features.len(), crate::threads::max());
     let rows: Rows<'_> = &|i| ds.features.row(i);
     let generation = placing.converts().then(grid_generation);
-    // Sized from the rows as held, a point layer's multipoints as converted ([`Sizing::count_all`]):
-    // converting changes the columns only for a row it leaves out.
-    let mut sized = Sizing::new(&ds.fields);
-    sized.count_all(n, rows, layer, placing, threads)?;
+    // Before anything converts on several threads.
     placing.meet_first_place(ds)?;
+    // Sized from the rows as held, which converting changes only for a row it leaves out: of a
+    // line or polygon layer (a point layer is converted first), only its columns' decimals.
+    let mut sized = Sizing::new(&ds.fields);
+    sized.count_all(n, rows, layer, threads)?;
     let mut resized = placing.converts();
     loop {
         crate::progress::begin(n);
@@ -675,7 +663,7 @@ fn zipped_parts(ds: &Dataset, crs: Crs, base: &str, zip: &mut dyn FnMut(Entries<
     // A layer in another system comes converted already.
     let held = Placing::held();
     let mut sized = Sizing::new(fields);
-    sized.count_all(n, rows, (fields, ds.geometry_type), &held, threads)?;
+    sized.count_all(n, rows, (fields, ds.geometry_type), threads)?;
     let columns = sized.columns(fields);
     let mut header = dbf_header(&dbf_names(fields), &columns, None)?;
     let layout = DbfLayout::new(fields, &columns);
@@ -857,7 +845,7 @@ mod tests {
             let rows: Rows<'_> = &|i| ds.features.row(i);
             let layer = (ds.fields.as_slice(), gt);
             let mut sized = Sizing::new(&ds.fields);
-            sized.count_all(ds.features.len(), rows, layer, &Placing::held(), 3).unwrap();
+            sized.count_all(ds.features.len(), rows, layer, 3).unwrap();
             let columns = sized.columns(&ds.fields);
             assert_eq!(columns.iter().map(|spec| spec.len).collect::<Vec<_>>(), [254, 6, 18, 24, 24, 1, 8, 20]);
             let expected = by_the_crates(&ds, &columns);
@@ -1226,30 +1214,5 @@ mod tests {
         .unwrap();
         assert_eq!(tally.total.load(Relaxed), 4 * ROWS as u64);
         assert_eq!(tally.advanced.load(Relaxed), 4 * ROWS as u64);
-    }
-
-    #[test]
-    fn a_converted_point_layer_is_sized_with_the_shape_type_it_is_written_with() {
-        // Its only multipoint has no place in Web Mercator, so its records are points: sized as
-        // held, the first pass would write them as multipoints, larger, and could be refused for
-        // a size the points fit within.
-        let utm = Crs::from_epsg(32631).unwrap();
-        let mut ds = Dataset::new("a", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
-        ds.push_next(Some(Geometry::MultiPoint(vec![Coord::new(1e9, 5_411_000.0)])), vec![Value::Int(0)]);
-        for i in 1..3000 {
-            ds.push_next(Some(Geometry::Point(Coord::new(451_000.0, 5_411_000.0 + f64::from(i)))), vec![Value::Int(i64::from(i))]);
-        }
-        let rows: Rows<'_> = &|i| ds.features.row(i);
-        let layer = (ds.fields.as_slice(), GeometryType::Point);
-        let to = utm.to(Crs::WebMercator).unwrap();
-        let mut held = Sizing::new(&ds.fields);
-        held.count_all(ds.features.len(), rows, layer, &Placing::held(), 2).unwrap();
-        assert!(held.multipoints);
-        let mut sized = Sizing::new(&ds.fields);
-        sized.count_all(ds.features.len(), rows, layer, &Placing::converting(&to, true), 2).unwrap();
-        assert!(!sized.multipoints);
-        // Not leaving it out, its conversion fails the pass as it would fail the write.
-        let mut strict = Sizing::new(&ds.fields);
-        assert!(strict.count_all(ds.features.len(), rows, layer, &Placing::converting(&to, false), 2).is_err());
     }
 }

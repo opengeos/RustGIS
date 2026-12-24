@@ -41,9 +41,11 @@ impl rustgis_data::progress::Probe for Arrives {
 fn a_shapefile_written_as_grids_arrive_is_refused_and_leaves_the_destination() {
     let dir = tempfile::tempdir().unwrap();
     let nad27 = Crs::Epsg(4267);
-    let mut ds = Dataset::new("points", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    // Lines, as a point layer is written from a converted copy.
+    let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![Field::new("n", FieldType::Integer)]);
     for i in 0..5_000i32 {
-        ds.push(Some(Geometry::Point(Coord::new(-100.0 + f64::from(i) * 1e-4, 40.0))), vec![Value::Int(i64::from(i))]);
+        let x = -100.0 + f64::from(i) * 1e-4;
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(x, 40.0), Coord::new(x, 40.001)]])), vec![Value::Int(i64::from(i))]);
     }
     (ds.held_in, ds.crs) = (nad27, Some(nad27));
     let path = dir.path().join("out.shp");

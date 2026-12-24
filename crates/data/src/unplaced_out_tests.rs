@@ -127,8 +127,8 @@ fn a_shapefile_in_another_system_is_the_one_its_converted_copy_writes() {
 
 /// A layer large enough to be measured and encoded on several threads, in several batches, written
 /// to a projected system as a Shapefile: the same files and box as from its converted copy. A
-/// feature left out holds the largest number and, of a point layer, the only multipoint, so the
-/// rows as held would size the `.dbf` and the shape type otherwise than as converted.
+/// feature left out holds the largest number, so the rows as held size the `.dbf` otherwise than
+/// as converted, and, of a point layer (written from its copy), the only multipoint.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn a_large_shapefile_in_a_projected_system_is_the_one_its_converted_copy_writes() {
@@ -383,6 +383,28 @@ fn an_export_takes_its_box_from_its_one_conversion_on_any_number_of_threads() {
         let e = crate::io::project_each_leaving_out(&mut cancelled, &to, true).unwrap_err();
         assert!(matches!(e, crate::DataError::Cancelled), "cancelled after {after}: {e}");
     }
+}
+
+/// A point layer saved as a Shapefile in another system is written from its converted copy: a
+/// strict write names the first feature that can't be placed, a point before a multipoint, and
+/// the shape type is the converted rows', points once the only multipoint is left out.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_point_shapefile_in_another_system_is_typed_and_refused_by_its_converted_rows() {
+    let d = dir("points");
+    let mut ds = Dataset::new("points", crate::GeometryType::Point, vec![Field::new("name", FieldType::Text)]);
+    ds.push(Some(Geometry::Point(Coord::new(451_000.0, 5_411_000.0))), vec![Value::Text("paris".into())]);
+    ds.push(Some(Geometry::Point(Coord::new(1e9, 5_411_000.0))), vec![Value::Text("far point".into())]);
+    ds.push(Some(Geometry::MultiPoint(vec![Coord::new(1e9, 5_411_000.0)])), vec![Value::Text("far multipoint".into())]);
+    (ds.held_in, ds.crs) = (utm31(), Some(utm31()));
+    let path = d.join("points.shp");
+    let e = crate::io::write_path_in(&ds, &path, Crs::WebMercator).unwrap_err().to_string();
+    assert!(e.contains("feature 2"), "{e}");
+    let (written, _) = crate::io::write_path_placed(&ds, &path, Crs::WebMercator, &Default::default(), Default::default()).unwrap();
+    assert_eq!(written.left_out, 2);
+    let shp = std::fs::read(&path).unwrap();
+    assert_eq!(shp.get(32..36), Some(&1i32.to_le_bytes()[..]), "Point, not MultiPoint");
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 /// A Shapefile writer that converts a layer in memory on several threads first converts rows in

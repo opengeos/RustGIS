@@ -1591,9 +1591,11 @@ fn write_path_as(
     let mut unplaced = 0;
     let mut placed = None;
     let src = ds;
-    // On the desktop a `.shp` converts each row as it writes it, so no converted copy of the layer
-    // is made either. An archive converts a copy: converting again for its passes costs more.
-    let in_writer = cfg!(not(target_arch = "wasm32")) && matches!(writer, PathWriter::Shapefile);
+    // On the desktop a `.shp` of lines or polygons converts each row as it writes it, so no
+    // converted copy of the layer is made either. A point layer converts a copy, which is small, as
+    // a point row left out can change its shape type and with it every record's size; so does an
+    // archive, as converting again for its passes costs more.
+    let in_writer = cfg!(not(target_arch = "wasm32")) && matches!(writer, PathWriter::Shapefile) && ds.geometry_type != GeometryType::Point;
     let ds = if crs == ds.coord_crs() {
         ds
     } else if fed.is_some() || in_writer {
@@ -1624,12 +1626,9 @@ fn write_path_as(
     });
     let mut placing = placing.unwrap_or_else(Placing::held);
     let mut written = match (writer, streamed, fed) {
-        (PathWriter::Special(_) | PathWriter::Shapefile, _, _) => {
-            let write = match writer {
-                PathWriter::Special(write) => write,
-                _ => vector_write::shapefile,
-            };
-            let written = write(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?;
+        (PathWriter::Special(write), _, _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?,
+        (PathWriter::Shapefile, _, _) => {
+            let written = vector_write::shapefile(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?;
             if in_writer {
                 (unplaced, placed) = (placing.unplaced, placing.placed());
             }
