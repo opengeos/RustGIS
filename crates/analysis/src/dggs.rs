@@ -1684,25 +1684,45 @@ mod tests {
         }
     }
 
-    /// A line with a vertex that isn't a number gives the extent of its other vertices, and the
-    /// run says so with a code. A line whose vertices are all numbers gives no notice.
+    /// A line or multipoint with a vertex that isn't a number, or past a pole, gives the extent of
+    /// its other vertices, and the run says so with a code. With no vertex it can use, it is left
+    /// out as having no usable position. The cells are those of the usable vertices either way, and
+    /// a line whose vertices are all usable gives no notice.
     #[test]
-    fn a_line_with_a_vertex_that_isnt_a_number_is_coded() {
+    fn a_line_with_a_vertex_it_cant_use_is_coded() {
         let (a, b) = (Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.7));
-        let said = "Generate Tessellation: 1 feature has vertices without a usable position, which were left out of the area to cover";
+        let (nan, past) = (Coord::new(f64::NAN, 4.6), Coord::new(-74.1, 95.0));
+        let some = "Generate Tessellation: 1 feature has vertices without a usable position, which were left out of the area to cover";
+        let none = "Generate Tessellation: 1 feature without a usable position was left out";
+        let ids = |r: ToolResult| {
+            let d = layer(r);
+            (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>()
+        };
         for (system, res) in SYSTEMS {
             let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "roads"});
-            let run = |line: Vec<Coord>| {
+            let run = |shapes: Vec<Geometry>| {
                 let mut d = Dataset::new("roads", GeometryType::Polyline, vec![]);
-                d.push(Some(Geometry::Line(vec![line])), vec![]);
+                for g in shapes {
+                    d.push(Some(g), vec![]);
+                }
                 grid(&One(d, None), &p).unwrap()
             };
-            let clean = run(vec![a, b]);
+            let clean = run(vec![Geometry::Line(vec![vec![a, b]])]);
             assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
             assert_eq!(clean.messages.len(), 1, "{system}: {:?}", clean.messages);
-            let lossy = run(vec![a, Coord::new(f64::NAN, 4.6), b]);
-            assert_eq!(coded(&lossy), [(DroppedGeometry, said)], "{system}");
-            assert_eq!(lossy.messages.len(), 1, "{system}: {:?}", lossy.messages);
+            let clean = ids(clean);
+            let cases = [
+                (vec![Geometry::Line(vec![vec![a, nan, b]])], some),
+                (vec![Geometry::Line(vec![vec![a, past, b]])], some),
+                (vec![Geometry::MultiPoint(vec![a, nan, b])], some),
+                (vec![Geometry::Line(vec![vec![a, b]]), Geometry::Line(vec![vec![past, Coord::new(-74.0, -95.0)]])], none),
+            ];
+            for (n, (shapes, said)) in cases.into_iter().enumerate() {
+                let lossy = run(shapes);
+                assert_eq!(coded(&lossy), [(DroppedGeometry, said)], "{system}, case {n}");
+                assert_eq!(lossy.messages.len(), 1, "{system}, case {n}: {:?}", lossy.messages);
+                assert_eq!(ids(lossy), clean, "{system}, case {n}");
+            }
         }
     }
 
@@ -1724,6 +1744,12 @@ mod tests {
             let r = grid(&One(d, None), &p).unwrap();
             assert!(r.losses.is_empty(), "{system}: {:?}", r.losses);
             assert_eq!(r.messages[1..], [nothing], "{system}");
+            // An empty part beside a usable one is a part left out: the feature covers something.
+            let mut d = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            d.push(Some(Geometry::Polygon(vec![vec![square.clone()], vec![]])), vec![]);
+            let r = grid(&One(d, None), &p).unwrap();
+            let part = "Generate Tessellation: 1 polygon part without a usable outline was left out";
+            assert_eq!(coded(&r), [(DroppedGeometry, part)], "{system}");
             let points = |more: &[Coord]| {
                 let mut d = Dataset::new("pts", GeometryType::Point, vec![]);
                 for c in [Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.7)].iter().chain(more) {
