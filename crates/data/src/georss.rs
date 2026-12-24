@@ -194,14 +194,35 @@ fn holds_something(n: &Node) -> bool {
     n.descendants().any(|d| if d.is_text() { d.text().is_some_and(filled) } else { d.attributes().any(|a| filled(a.value())) })
 }
 
+/// The elements of W3C Basic Geo among [`PLACE_ELEMENTS`]: a point, which [`place`] reads last.
+const GEO_ELEMENTS: [&str; 4] = ["Point", "lat", "long", "lon"];
+
+/// Whether [`place`] passes over a place element of an item, having read another: it reads the
+/// first it has of `point`, `line`, `polygon`, `box` and `where`, and W3C Basic Geo's otherwise.
+/// A W3C point beside a `point` is the same place given twice, which feeds do, and not a second
+/// one; neither is a second element of the name that is read.
+fn second_place(item: &Node, c: &Node) -> bool {
+    let has = |name: &str| item.children().any(|e| e.is_element() && local(&e) == name);
+    let Some(read) = ["point", "line", "polygon", "box", "where"].into_iter().find(|n| has(n)) else {
+        return false;
+    };
+    let name = local(c);
+    name != read && !(read == "point" && GEO_ELEMENTS.contains(&name))
+}
+
 /// Counts, by name, the child elements of an item that aren't read and hold something, and so
-/// are left out of what is read: `elev`, `author`, `enclosure` and the like. An Atom entry is an
-/// item here too, as in the notices beside this one.
+/// are left out of what is read: `elev`, `author`, `enclosure` and the like, and a second place
+/// of another kind, such as a `polygon` beside the `point` that is read. An Atom entry is an item
+/// here too, as in the notices beside this one.
 fn count_left_out(item: &Node, left_out: &mut LeftOut) {
     count_elements(
         item,
         "item",
-        |c| !FIELD_ELEMENTS.contains(&local(c)) && !PLACE_ELEMENTS.contains(&local(c)) && holds_something(c),
+        |c| {
+            let name = local(c);
+            let read = FIELD_ELEMENTS.contains(&name) || (PLACE_ELEMENTS.contains(&name) && !second_place(item, c));
+            !read && holds_something(c)
+        },
         left_out,
     );
 }
