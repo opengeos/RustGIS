@@ -88,11 +88,13 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             // hashed here (a held layer read back in longitude/latitude) differs, so the layer
             // takes what was read back: refreshed, never out of step.
             let err = |e: rustgis_data::DataError| e.to_string();
-            let (lonlat_rows, native_rows) = if synced.native.is_none() || dataset.coord_crs() == rustgis_data::raster::Crs::LonLat {
-                let (rows, native) = rustgis_data::sync::digests(&dataset).map_err(err)?;
-                (Some(rows), native)
+            // Both kinds, kept for the publish: a file that reads back as the layer is, to the bit,
+            // takes them rather than being hashed again.
+            let (lonlat_rows, native_rows, known) = if synced.native.is_none() || dataset.coord_crs() == rustgis_data::raster::Crs::LonLat {
+                let known = rustgis_data::sync::Known::of(&dataset).map_err(err)?;
+                (Some(known.rows()), known.native(), Some(known))
             } else {
-                (None, Some(rustgis_data::sync::native_digest(&dataset).map_err(err)?))
+                (None, Some(rustgis_data::sync::native_digest(&dataset).map_err(err)?), None)
             };
             let of_kind = |native: bool| if native { native_rows } else { lonlat_rows };
             let rows = of_kind(synced.native.is_some());
@@ -120,13 +122,13 @@ pub(crate) fn publish_work(s: &Session, p: &Value) -> Result<super::exports::Wor
             }
             let lower = path.to_ascii_lowercase();
             let publish = if lower.ends_with(".shp") {
-                rustgis_data::publish::shapefile
+                rustgis_data::publish::shapefile_known
             } else if super::layer::is_parquet_name(&path) {
-                rustgis_data::publish::geoparquet
+                rustgis_data::publish::geoparquet_known
             } else {
-                rustgis_data::publish::geojson
+                rustgis_data::publish::geojson_known
             };
-            let published = publish(&dataset, std::path::Path::new(&path), &synced).map_err(|e| e.to_string())?;
+            let published = publish(&dataset, std::path::Path::new(&path), &synced, known.as_ref()).map_err(|e| e.to_string())?;
             // Already hashed before the files were placed: Cancel must not leave a successful
             // write without its sync record. Feature ids do not contribute to the digest.
             let new = rustgis_data::sync::Synced { files: published.files, rows: published.rows, native: published.native };

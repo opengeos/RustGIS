@@ -16,6 +16,12 @@ use std::path::Path;
 /// seen; rendering, source hashing and number-text validation check Cancel between features or
 /// blocks. The source lock covers every check through the final atomic rename.
 pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> {
+    geojson_known(ds, path, synced, None)
+}
+
+/// [`geojson`], given the digests of `ds` made before ([`crate::sync::Known`]): when the file reads
+/// back as `ds` is, to the bit, they are the rows read back's too, which aren't hashed again.
+pub fn geojson_known(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known>) -> Result<Published> {
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -132,9 +138,14 @@ pub fn geojson(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published> 
         )]
     };
     let targets = vec![(path.to_path_buf(), written)];
-    // The file as it will be, hashed while the rows read back are.
-    let (digests, files) = crate::sync::digests_beside(&read, || FileSync::of_written(path, &targets));
-    let ((rows, native), files) = (digests?, files?);
+    // The file as it will be, hashed while the rows read back are, unless they are the layer's.
+    let ((rows, native), files) = match known.and_then(|k| k.of_same(ds, &read)) {
+        Some(digests) => (digests, FileSync::of_written(path, &targets)?),
+        None => {
+            let (digests, files) = crate::sync::digests_beside(&read, || FileSync::of_written(path, &targets));
+            (digests?, files?)
+        }
+    };
     let staged = crate::io::stage_shapefile(&targets)?;
     let placed = (|| -> Result<()> {
         let (temporary, _) = staged.first().ok_or_else(|| refused(path, "no file was staged"))?;

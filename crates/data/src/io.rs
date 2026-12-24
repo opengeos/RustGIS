@@ -1049,19 +1049,21 @@ pub fn define_projection(ds: &Dataset, crs: Crs) -> Result<Dataset> {
     // As they are while held in the system it was read in, as a file read now is.
     let mut out = project(ds, from)?;
     let to = crs.to(Crs::LonLat).map_err(DataError::Format)?;
-    for f in &out.features {
-        if let Some(g) = f.geometry() {
-            let lonlat = to.geometry(g);
-            let mut valid = true;
-            lonlat.for_each_coord(|c| valid &= c.is_finite() && c.x.abs() <= 180.0 && c.y.abs() <= 90.0);
-            if !valid {
-                return Err(DataError::Format(format!(
-                    "feature {} can't be interpreted in {}; import the original file with a crs override",
-                    f.id(),
-                    crs.label()
-                )));
-            }
-        }
+    // Each place has one in longitude/latitude, within it: checked on threads once there are
+    // many, and the first feature in order with one that hasn't named.
+    let fits = |g: &Geometry| {
+        let mut valid = true;
+        g.for_each_coord(|c| valid &= to.point(c).is_some_and(|l| l.is_finite() && l.x.abs() <= 180.0 && l.y.abs() <= 90.0));
+        valid
+    };
+    if crate::ReadPlaces::by(&out.features, |g| (rustgis_geom::Extent::EMPTY, fits(g)))?.unplaced > 0
+        && let Some(f) = out.features.rows().find(|f| f.geometry().is_some_and(|g| !fits(g)))
+    {
+        return Err(DataError::Format(format!(
+            "feature {} can't be interpreted in {}; import the original file with a crs override",
+            f.id(),
+            crs.label()
+        )));
     }
     out.held_in = crs;
     out.crs = Some(crs);

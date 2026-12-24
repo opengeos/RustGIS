@@ -103,7 +103,7 @@ impl Synced {
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn digest_of_rewritten(&self, ds: &crate::Dataset, rewrite: Rewrite<'_>) -> crate::Result<u64> {
         let native = self.native.is_some() && ds.coord_crs() != crate::raster::Crs::LonLat;
-        let (rows, held) = hashes(ds, !native, native, None, Some(rewrite))?;
+        let (rows, held) = hashes(ds, !native, native, None, Some(rewrite), crate::threads::max())?;
         Ok(if native { held } else { rows }.unwrap_or_default())
     }
 
@@ -112,7 +112,7 @@ impl Synced {
     /// #4196 gave its fields, which a record saved then holds.
     pub fn digest_of_in(&self, ds: &crate::Dataset, order: &[usize]) -> crate::Result<u64> {
         let native = self.native.is_some() && ds.coord_crs() != crate::raster::Crs::LonLat;
-        let (rows, held) = hashes(ds, !native, native, Some(order), None)?;
+        let (rows, held) = hashes(ds, !native, native, Some(order), None, crate::threads::max())?;
         Ok(if native { held } else { rows }.unwrap_or_default())
     }
 }
@@ -129,17 +129,107 @@ pub(crate) type Rewrite<'a> = &'a (dyn Fn(&crate::Geometry) -> Option<crate::Geo
 /// does. Its work grows with the rows: each is counted as progress ([`crate::progress`]), and it
 /// stops once the run is cancelled; the desktop app runs it off the UI thread.
 pub fn rows_digest(ds: &crate::Dataset) -> crate::Result<u64> {
-    Ok(hashes(ds, true, false, None, None)?.0.unwrap_or_default())
+    Ok(hashes(ds, true, false, None, None, crate::threads::max())?.0.unwrap_or_default())
 }
 
 /// The digests [`Synced::record`] keeps of `ds`: its [`rows_digest`], and its [`native_digest`]
 /// when it is held in a system other than longitude/latitude.
 pub fn digests(ds: &crate::Dataset) -> crate::Result<(u64, Option<u64>)> {
-    if ds.coord_crs() == crate::raster::Crs::LonLat {
-        return Ok((rows_digest(ds)?, None));
-    }
-    let (rows, native) = hashes(ds, true, true, None, None)?;
+    digests_on(ds, crate::threads::max())
+}
+
+/// [`digests`] on `threads` threads.
+fn digests_on(ds: &crate::Dataset, threads: usize) -> crate::Result<(u64, Option<u64>)> {
+    let lonlat = ds.coord_crs() == crate::raster::Crs::LonLat;
+    let (rows, native) = hashes(ds, true, !lonlat, None, None, threads)?;
     Ok((rows.unwrap_or_default(), native))
+}
+
+/// The [`digests`] of a layer, and the grid generation they were made in: a publish that reads
+/// the layer back exactly as it is ([`Known::of_same`]) takes them for the rows read back rather
+/// than hashing those again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Known {
+    rows: u64,
+    native: Option<u64>,
+    generation: u64,
+}
+
+impl Known {
+    /// The [`digests`] of `ds`, as made now.
+    pub fn of(ds: &crate::Dataset) -> crate::Result<Self> {
+        // Taken before: a grid that comes while they are made counts as come after.
+        let generation = crate::raster::crs::grid_generation();
+        let (rows, native) = digests(ds)?;
+        Ok(Known { rows, native, generation })
+    }
+
+    /// Its [`rows_digest`].
+    pub fn rows(&self) -> u64 {
+        self.rows
+    }
+
+    /// Its [`native_digest`], when the layer is held in a system other than longitude/latitude.
+    pub fn native(&self) -> Option<u64> {
+        self.native
+    }
+
+    /// Its digests, for `back`, when they are `back`'s: when `back` holds what `ds`, the layer
+    /// they were made of, holds, to the bit ([`same_to_the_bit`]), and no grid came or went since
+    /// they were made, which could convert the same places otherwise. `None` otherwise, and once
+    /// the run is cancelled.
+    pub(crate) fn of_same(&self, ds: &crate::Dataset, back: &crate::Dataset) -> Option<(u64, Option<u64>)> {
+        let now = crate::raster::crs::grid_generation();
+        (now == self.generation && same_to_the_bit(ds, back).unwrap_or(false) && now == crate::raster::crs::grid_generation())
+            .then_some((self.rows, self.native))
+    }
+}
+
+/// Whether `a` and `b` hold the same, to the bit, for every digest: the same fields (their names
+/// and types; aliases aren't hashed), system and system held in, and rows in the same order with
+/// the same values (numbers by their bits: 0 isn't -0, and each NaN is itself) and the same
+/// geometry (each coordinate by its bits, parts and rings nested alike). Their digests are then
+/// the same, without hashing either. Much cheaper than a digest: nothing converted or written.
+/// Stops at the first difference, and once the run is cancelled.
+pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::Result<bool> {
+    use crate::{Geometry, ValueRef};
+    let fields = |x: &crate::Field, y: &crate::Field| x.name == y.name && x.ty == y.ty;
+    if a.fields.len() != b.fields.len()
+        || !a.fields.iter().zip(&b.fields).all(|(x, y)| fields(x, y))
+        || a.crs != b.crs
+        || a.coord_crs() != b.coord_crs()
+        || a.features.len() != b.features.len()
+    {
+        return Ok(false);
+    }
+    let coords = |p: &[crate::Coord], q: &[crate::Coord]| {
+        p.len() == q.len() && p.iter().zip(q).all(|(c, d)| c.x.to_bits() == d.x.to_bits() && c.y.to_bits() == d.y.to_bits())
+    };
+    let parts = |p: &[Vec<crate::Coord>], q: &[Vec<crate::Coord>]| p.len() == q.len() && p.iter().zip(q).all(|(c, d)| coords(c, d));
+    let geometry = |g: Option<&Geometry>, h: Option<&Geometry>| match (g, h) {
+        (None, None) => true,
+        (Some(Geometry::Point(c)), Some(Geometry::Point(d))) => coords(std::slice::from_ref(c), std::slice::from_ref(d)),
+        (Some(Geometry::MultiPoint(p)), Some(Geometry::MultiPoint(q))) => coords(p, q),
+        (Some(Geometry::Line(p)), Some(Geometry::Line(q))) => parts(p, q),
+        (Some(Geometry::Polygon(p)), Some(Geometry::Polygon(q))) => p.len() == q.len() && p.iter().zip(q).all(|(c, d)| parts(c, d)),
+        _ => false,
+    };
+    let value = |v: ValueRef<'_>, w: ValueRef<'_>| match (v, w) {
+        (ValueRef::Float(x), ValueRef::Float(y)) => x.to_bits() == y.to_bits(),
+        (v, w) => v == w,
+    };
+    for (i, (f, g)) in a.features.rows().zip(b.features.rows()).enumerate() {
+        if i % 1024 == 0 {
+            crate::progress::check()?;
+        }
+        if !geometry(f.geometry(), g.geometry())
+            || f.values().len() != g.values().len()
+            || !f.values().zip(g.values()).all(|(v, w)| value(v, w))
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// [`digests`] of `ds`, made on a thread of its own (on this one, should the OS refuse a thread)
@@ -148,15 +238,18 @@ pub fn digests(ds: &crate::Dataset) -> crate::Result<(u64, Option<u64>)> {
 /// and for a layer of one piece of rows, which takes about as long as starting a thread.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn digests_beside<T>(ds: &crate::Dataset, beside: impl FnOnce() -> T) -> (crate::Result<(u64, Option<u64>)>, T) {
-    if crate::threads::max() <= 1 || !over_one_piece(&ds.features, |f| row_bytes(f, None).saturating_mul(2)) {
+    let threads = crate::threads::max();
+    if threads <= 1 || !over_one_piece(&ds.features, |f| row_bytes(f, None).saturating_mul(2)) {
         let rows = digests(ds);
         return (rows, beside());
     }
     std::thread::scope(|scope| {
         let probe = crate::progress::current();
+        // One thread fewer for the digests while this one runs `beside`, so the two together
+        // take no more than the threads allowed.
         let rows = std::thread::Builder::new().spawn_scoped(scope, move || {
             let _probe = crate::progress::install(probe);
-            digests(ds)
+            digests_on(ds, threads - 1)
         });
         let given = beside();
         let rows = match rows.map(std::thread::ScopedJoinHandle::join) {
@@ -175,7 +268,7 @@ pub fn native_digest(ds: &crate::Dataset) -> crate::Result<u64> {
     if ds.coord_crs() == crate::raster::Crs::LonLat {
         return rows_digest(ds);
     }
-    Ok(hashes(ds, false, true, None, None)?.1.unwrap_or_default())
+    Ok(hashes(ds, false, true, None, None, crate::threads::max())?.1.unwrap_or_default())
 }
 
 /// The digests of `ds`: its [`rows_digest`] (its geometry in longitude/latitude) when `lonlat`,
@@ -188,6 +281,7 @@ fn hashes(
     native: bool,
     order: Option<&[usize]>,
     rewrite: Option<Rewrite<'_>>,
+    threads: usize,
 ) -> crate::Result<(Option<u64>, Option<u64>)> {
     // Whole Shapefile/GeoJSON reads record fields with no aliases. Clear display-only aliases
     // when comparing a layer, keeping the serialized form and existing saved digests unchanged.
@@ -220,7 +314,7 @@ fn hashes(
     };
     let pass = Pass { lonlat, native, converts: to.as_ref().filter(|t| !t.is_identity()), order, rewrite };
     crate::progress::begin(ds.features.len());
-    pass.rows(&ds.features, crate::threads::max(), &mut a, &mut b)?;
+    pass.rows(&ds.features, threads, &mut a, &mut b)?;
     Ok((lonlat.then_some(a.0), native.then_some(b.0)))
 }
 
@@ -292,9 +386,9 @@ const PIECE_BYTES: usize = 1 << 19;
 const PIECE_ROWS: usize = 4096;
 
 /// About the most bytes row `f` writes to one digest, its values in `order` when one is given:
-/// each place as JSON writes it (at most 64 bytes), each text with its escapes, each other value
-/// at most 64 bytes (a number not finite is written twice). Cheap enough to take before a row is
-/// written out.
+/// each place as JSON writes it (at most 64 bytes) and each part and ring, each text with its
+/// escapes, each other value at most 64 bytes (a number not finite is written twice). Cheap
+/// enough to take before a row is written out.
 fn row_bytes(f: crate::RowRef<'_>, order: Option<&[usize]>) -> usize {
     let value = |v: crate::ValueRef<'_>| match v {
         crate::ValueRef::Text(s) => {
@@ -308,7 +402,14 @@ fn row_bytes(f: crate::RowRef<'_>, order: Option<&[usize]>) -> usize {
     };
     // A height or a measure is written as its bits, at most 21 bytes each.
     let zm = f.zm().map_or(0, |zm| zm.vertices().saturating_mul(48).saturating_add(32));
-    f.geometry().map_or(0, |g| g.coord_count().saturating_mul(64)).saturating_add(zm).saturating_add(values).saturating_add(64)
+    // Each part and ring opens and closes a list (at most 8 bytes with its comma).
+    let nests = |g: &crate::Geometry| match g {
+        crate::Geometry::Point(_) | crate::Geometry::MultiPoint(_) => 1,
+        crate::Geometry::Line(parts) => parts.len(),
+        crate::Geometry::Polygon(polygons) => polygons.iter().map(|rings| rings.len() + 1).fold(0usize, usize::saturating_add),
+    };
+    let geometry = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(64).saturating_add(nests(g).saturating_mul(8)));
+    geometry.saturating_add(zm).saturating_add(values).saturating_add(64)
 }
 
 /// Whether `features` take more than one piece of rows ([`PIECE_BYTES`], [`PIECE_ROWS`]), each
@@ -416,10 +517,14 @@ impl Pass<'_> {
         let n = features.len();
         // A piece's bytes for the two digests, written into buffers a folded piece gave back so
         // that no thread grows its own again; `None` for a row written straight to them.
-        let written = |rows: &std::ops::Range<usize>, whole: bool, (mut x, mut y): (Vec<u8>, Vec<u8>)| {
-            if !whole {
+        let digests = (usize::from(self.lonlat) + usize::from(self.native)).max(1);
+        let written = |rows: &std::ops::Range<usize>, held: usize, (mut x, mut y): (Vec<u8>, Vec<u8>)| {
+            if held > PIECE_BYTES {
                 return None;
             }
+            // Room for the most the rows write, made once rather than grown in steps.
+            x.reserve(if self.lonlat { held / digests } else { 0 });
+            y.reserve(if self.native { held / digests } else { 0 });
             for f in rows.clone().filter_map(|i| features.row(i)) {
                 self.row(f, &mut x, &mut y);
             }
@@ -430,7 +535,8 @@ impl Pass<'_> {
         let changed = std::sync::Condvar::new();
         let lock = || shared.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // The next piece a thread may take, if any, within `ahead` of the digests: its number,
-        // its rows, whether they are written out (not a single row past a piece) and buffers.
+        // its rows, the most bytes they write (a single row past a piece isn't written out) and
+        // buffers to write them into.
         let take = |p: &mut Pieces| {
             if p.stop || p.next >= n || p.taken >= p.folded.saturating_add(ahead) {
                 return None;
@@ -446,7 +552,7 @@ impl Pass<'_> {
             }
             p.next = end;
             p.taken += 1;
-            Some((p.taken - 1, start..end, held <= PIECE_BYTES, p.spare.pop().unwrap_or_default()))
+            Some((p.taken - 1, start..end, held, p.spare.pop().unwrap_or_default()))
         };
         // A panic on any thread stops the others, which may be waiting for it.
         struct Stop<'a>(&'a std::sync::Mutex<Pieces>, &'a std::sync::Condvar);
@@ -465,9 +571,9 @@ impl Pass<'_> {
             let mut p = lock();
             while !p.stop && p.next < n {
                 match take(&mut p) {
-                    Some((k, rows, whole, spare)) => {
+                    Some((k, rows, held, spare)) => {
                         drop(p);
-                        let bytes = written(&rows, whole, spare);
+                        let bytes = written(&rows, held, spare);
                         p = lock();
                         p.ready.insert(k, (rows, bytes));
                         changed.notify_all();
@@ -494,9 +600,9 @@ impl Pass<'_> {
                             return Ok(());
                         }
                         match take(&mut p) {
-                            Some((j, rows, whole, spare)) => {
+                            Some((j, rows, held, spare)) => {
                                 drop(p);
-                                let bytes = written(&rows, whole, spare);
+                                let bytes = written(&rows, held, spare);
                                 p = lock();
                                 p.ready.insert(j, (rows, bytes));
                             }
@@ -1154,6 +1260,42 @@ mod tests {
         assert_eq!(rows_digest(&ds).unwrap(), 1_724_049_670_388_433_092);
         ds.fields[0].alias = Some("Street name".into());
         assert_eq!(rows_digest(&ds).unwrap(), 1_724_049_670_388_433_092, "an alias changes display, not file contents");
+    }
+
+    /// Two layers are the same to the bit only with the same fields (aliases aside), systems and
+    /// rows, numbers by their bits; then their digests are too, and a layer's known digests are
+    /// the other's.
+    #[test]
+    fn layers_the_same_to_the_bit_have_the_same_digests() {
+        use crate::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        let layer = |x: f64, value: Value| {
+            let mut ds = Dataset::new("a".to_string(), GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+            ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), vec![value]);
+            ds.push(Some(Geometry::Point(Coord::new(2.0, 1.0))), vec![Value::Float(f64::NAN)]);
+            ds
+        };
+        let a = layer(0.0, Value::Float(1.0));
+        let mut aliased = layer(0.0, Value::Float(1.0));
+        aliased.fields[0].alias = Some("N".into());
+        assert!(same_to_the_bit(&a, &aliased).unwrap());
+        let known = Known::of(&a).unwrap();
+        assert_eq!(known.of_same(&a, &aliased), Some(digests(&aliased).unwrap()));
+        let mut held = layer(0.0, Value::Float(1.0));
+        held.held_in = crate::raster::Crs::WebMercator;
+        let mut typed = layer(0.0, Value::Float(1.0));
+        typed.fields[0].ty = FieldType::Integer;
+        let mut multi = layer(0.0, Value::Float(1.0));
+        multi.features.set_geometry(0, Some(Geometry::MultiPoint(vec![Coord::new(0.0, 1.0)])));
+        for (other, why) in [
+            (layer(-0.0, Value::Float(1.0)), "-0 for 0"),
+            (layer(0.0, Value::Int(1)), "an integer for a number"),
+            (held, "held in another system"),
+            (typed, "a field of another type"),
+            (multi, "a multipoint for a point"),
+        ] {
+            assert!(!same_to_the_bit(&a, &other).unwrap(), "{why}");
+            assert_eq!(known.of_same(&a, &other), None, "{why}");
+        }
     }
 
     /// A large layer's digests, written out in pieces on several threads, are those of its rows
