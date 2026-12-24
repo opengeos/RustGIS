@@ -1049,7 +1049,7 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
     // Polygons left out for want of a usable outline, and holes for want of one: the area a
     // hole left out would have kept out is covered. And the features with nothing to cover, and
     // the points and lines with no usable position.
-    let (mut skipped, mut holes, mut shapeless, mut placeless) = (0usize, 0usize, 0usize, 0usize);
+    let (mut skipped, mut holes, mut shapeless, mut placeless, mut partial) = (0usize, 0usize, 0usize, 0usize, 0usize);
     let off = "is outside the globe's longitudes and latitudes (−180° to 180°, −90° to 90°)";
     let cells: Vec<u64> = if area == "World" {
         g.world(center)?
@@ -1081,11 +1081,13 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
                     }
                     // A point's or a line's extent. With no vertex, like a polygon with no parts, it
                     // has nothing to cover, as a feature with no geometry has. With vertices and
-                    // none of them a number, its place can't be read.
+                    // none of them a number, its place can't be read; with some of them not a
+                    // number, the extent is of its other vertices alone.
                     Some(other) => {
                         let e = other.extent();
                         if !e.is_empty() {
                             extent = extent.union(&e);
+                            partial += usize::from(!other.is_finite());
                         } else if other.coord_count() == 0 {
                             shapeless += 1;
                         } else {
@@ -1171,12 +1173,17 @@ fn tessellate(inp: &dyn Inputs, p: &Json, system: System) -> Result<ToolResult, 
         ));
     }
     // One notice for each code: the polygon parts, the points and lines with no usable position
-    // and the cells, each left out whole, and the holes left out of a polygon that's covered.
+    // and the cells, each left out whole, with the vertices left out of a point's or a line's
+    // extent, and the holes left out of a polygon that's covered.
     let said = |notes: &[String]| format!("Generate Tessellation: {}", notes.join("; "));
     let skipped_note = (skipped > 0).then(|| left_out(skipped, "polygon part", "outline"));
     let placeless_note = (placeless > 0).then(|| left_out(placeless, "feature", "position"));
+    let partial_note = (partial > 0).then(|| {
+        let has = if partial == 1 { "1 feature has".to_string() } else { format!("{partial} features have") };
+        format!("{has} vertices without a usable position, which were left out of the area to cover")
+    });
     let undrawn_note = (undrawn > 0).then(|| undrawable(undrawn, &g));
-    let whole: Vec<String> = skipped_note.into_iter().chain(placeless_note).chain(undrawn_note).collect();
+    let whole: Vec<String> = skipped_note.into_iter().chain(placeless_note).chain(partial_note).chain(undrawn_note).collect();
     let mut losses = Vec::new();
     if !whole.is_empty() {
         losses.push(LossMessage { code: LossCode::DroppedGeometry, text: said(&whole) });
