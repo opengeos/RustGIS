@@ -3,7 +3,11 @@
 //! Copied features are held by the session (with their schema) and also returned as GeoJSON, which
 //! the app puts on the system clipboard; paste takes either.
 
-use rustgis_data::{Dataset, Feature, FieldType, GeometryType, Value as Attr};
+use rustgis_data::{
+    Dataset, Feature, FieldType, Geometry, GeometryType, Value as Attr,
+    loss::{LossCode, Note},
+};
+use rustgis_geom::{LoopSide, pole_loop};
 use serde_json::{Value, json};
 
 use super::edit::{Cut, Cuts};
@@ -75,6 +79,40 @@ fn source(s: &Session) -> Option<u32> {
         .map(|l| l.id)
 }
 
+/// The rings of `g` (longitude/latitude) that loop around a pole and enclose another side where the
+/// layer says its polygons lie on the left of their rings than where nothing says which side.
+fn side_changing_rings(g: &Geometry) -> usize {
+    let Geometry::Polygon(polys) = g else { return 0 };
+    polys
+        .iter()
+        .flat_map(|rings| rings.iter().enumerate())
+        .filter(|(i, ring)| {
+            // A hole's polygon lies on its left too, so the hole itself is on its right.
+            let on_left = if *i == 0 { LoopSide::Left } else { LoopSide::Right };
+            pole_loop(ring, on_left) != pole_loop(ring, LoopSide::Smaller)
+        })
+        .count()
+}
+
+/// The GeoJSON text of copied features, how many are in it without their geometry, and how many of
+/// its rings read back as another side.
+fn copied_text(data: &Dataset) -> Result<(String, usize, usize), String> {
+    // A feature with a place that can't be given in longitude/latitude is in the text without its
+    // geometry, and said; the clipboard keeps it whole, as the layer holds it. A local engineering
+    // drawing's text is in its own metres, named ENGINEERING, as pasting reads it back (#1971).
+    if data.coord_crs() == rustgis_data::raster::Crs::Engineering {
+        return Ok((rustgis_data::io::to_geojson_text(data).map_err(|e| e.to_string())?, 0, 0));
+    }
+    let (lonlat, unplaced) = data.in_lonlat_leaving_out()?;
+    let changing = if data.polygon_on_left {
+        (0..lonlat.features.len()).filter_map(|i| lonlat.features.geometry(i)).map(side_changing_rings).sum()
+    } else {
+        0
+    };
+    // Its properties in the layer's order, which a `Json` made of it would sort (#4196).
+    Ok((rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?, unplaced, changing))
+}
+
 fn copy(s: &mut Session) -> CmdResult {
     let id = source(s).ok_or_else(|| rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED))?;
     let l = s.map().layer(id).ok_or("no such layer")?;
@@ -87,19 +125,11 @@ fn copy(s: &mut Session) -> CmdResult {
     data.crs_incomplete = l.dataset.crs_incomplete;
     // And the vertical system of its heights.
     data.crs_block = l.dataset.crs_block.clone();
+    data.polygon_on_left = l.dataset.polygon_on_left;
     data.features =
         l.selection.iter().filter_map(|r| l.dataset.features.row(*r).map(rustgis_data::RowRef::to_feature)).collect::<Vec<_>>().into();
     let n = data.features.len();
-    // A feature with a place that can't be given in longitude/latitude is in the text without its
-    // geometry, and said; the clipboard keeps it whole, as the layer holds it. A local engineering
-    // drawing's text is in its own metres, named ENGINEERING, as pasting reads it back (#1971).
-    let (text, unplaced) = if data.coord_crs() == rustgis_data::raster::Crs::Engineering {
-        (rustgis_data::io::to_geojson_text(&data).map_err(|e| e.to_string())?, 0)
-    } else {
-        let (lonlat, unplaced) = data.in_lonlat_leaving_out()?;
-        // Its properties in the layer's order, which a `Json` made of it would sort (#4196).
-        (rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?, unplaced)
-    };
+    let (text, unplaced, changing) = copied_text(&data)?;
     let renamed = rustgis_data::io::geojson_names_note(&data, "Copied text");
     let layer = l.name.clone();
     s.clipboard = Some(Clipboard { data });
@@ -109,6 +139,12 @@ fn copy(s: &mut Session) -> CmdResult {
     }
     if let Some(note) = rustgis_data::unplaced_note("Copied text", &layer, unplaced) {
         s.say(note);
+    }
+    if changing > 0 {
+        s.say(Note::loss(
+            LossCode::DroppedRingSide,
+            format!("Copied text: the source of {layer} says its polygons lie on the left of their rings, which the text doesn't keep: {changing} ring(s) going around a pole will read back as their smaller side"),
+        ));
     }
     Ok(json!({"copied": n, "layer": layer, "text": text}))
 }
@@ -257,6 +293,19 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
             want.label()
         ));
     }
+    // Where the copied features' source and the layer disagree on which side a ring around a pole
+    // encloses, rings can change side. GeoJSON text declares none, so it has none to lose, unless it
+    // is the text Copy gave for the clipboard's features, which a keyboard paste sends.
+    let on_left = l.dataset.polygon_on_left;
+    let source_on_left = match ps(p, "text").map(str::trim).filter(|t| !t.is_empty()) {
+        None => src.polygon_on_left,
+        Some(t) => match s.clipboard.as_ref().map(|c| &c.data) {
+            Some(c) if c.polygon_on_left != on_left && copied_text(c).is_ok_and(|(own, ..)| own.trim() == t) => c.polygon_on_left,
+            _ => on_left,
+        },
+    };
+    // Longitude/latitude, which the count needs, from the layer's coordinates.
+    let other_side = (source_on_left != on_left).then(|| l.dataset.lonlat_conversion().ok()).flatten();
     let samples = match prepared {
         Some(samples) => Some(samples),
         None => super::surface::sample(s, id, points)?,
@@ -282,11 +331,18 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     // the field can't hold.
     let mut unfit = vec![(Cuts::default(), 0usize); l.dataset.fields.len()];
     let mut wrong_shape = 0usize;
+    let mut changing = 0usize;
     // Each feature's shape whole, with the heights and measures of its vertices (#726).
     for (_, shape, values) in src.features.into_iter().map(Feature::into_shape_parts) {
         if shape.as_ref().is_some_and(|shape| want != GeometryType::None && shape.geometry().kind() != want) {
             wrong_shape += 1;
             continue;
+        }
+        if let Some(to) = &other_side
+            && let Some(g @ Geometry::Polygon(_)) = shape.as_ref().map(|shape| shape.geometry())
+            && let Ok(g) = Dataset::geometry_to_lonlat_by(to, g)
+        {
+            changing += side_changing_rings(&g);
         }
         next = next.saturating_add(1);
         let attrs = l
@@ -312,7 +368,6 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
     l.selection = (first..first + n).collect();
     let name = l.name.clone();
     let features = |n: usize| if n == 1 { "1 feature".to_string() } else { format!("{n} features") };
-    use rustgis_data::loss::{LossCode, Note};
     let mut notices = Vec::new();
     let dropped = unplaced.saturating_add(wrong_shape);
     if dropped > 0 {
@@ -332,6 +387,18 @@ fn paste(s: &mut Session, p: &Value) -> CmdResult {
                 format!("Paste: '{}' is null in {}, whose value isn't a {} value", f.name, features(n), f.ty.label()),
             ));
         }
+    }
+    if changing > 0 {
+        let why = if source_on_left {
+            format!(
+                "layer {name} doesn't say its polygons lie on the left of their rings as the copied features' source does, so {changing} pasted ring(s) going around a pole are read as their smaller side"
+            )
+        } else {
+            format!(
+                "layer {name}'s source says its polygons lie on the left of their rings and the copied features' source doesn't, so {changing} pasted ring(s) going around a pole are read as enclosing the side their winding gives"
+            )
+        };
+        notices.push(Note::loss(LossCode::DroppedRingSide, format!("Paste: {why}")));
     }
     super::design::apply_sampled(
         s,
@@ -399,7 +466,6 @@ mod tests {
 
     #[test]
     fn mixed_shape_paste_reports_skipped_rows() {
-        use rustgis_data::{Geometry, loss::LossCode};
         use rustgis_geom::Coord;
         for surface in [false, true] {
             for lossy in [false, true] {

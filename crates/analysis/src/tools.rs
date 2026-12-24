@@ -7036,6 +7036,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             * 1000.0;
     let mut out = copy_schema(ds, out_name(p, format!("{}_Simplified", ds.name)), ds.geometry_type);
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
+    out.polygon_on_left = ds.polygon_on_left;
     let (mut before, mut after, mut without) = (0usize, 0usize, 0usize);
     let mut notes = SimplifyNotes::default();
     let input_rows = rows(inp, p, "input", ds);
@@ -11772,6 +11773,7 @@ fn export_features(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     // Its features as they are: in the input's system, which exports use by default, with what it
     // lost on reading.
     (out.crs, out.crs_incomplete, out.zm_dropped) = (ds.crs, ds.crs_incomplete, ds.zm_dropped);
+    out.polygon_on_left = ds.polygon_on_left;
     // Shares the input's storage where it keeps every row of a part, rather than a second copy of them.
     crate::control::begin(rs.len());
     out.features = ds.features.subset(&rs, counted_step).map_err(copy_stopped("Export Features", rs.len()))?;
@@ -14161,6 +14163,27 @@ mod tests {
         );
         let neither = merged(&["c"]);
         assert!(neither.losses.is_empty() && matches!(&neither.output, Output::Layer(d) if !d.polygon_on_left));
+    }
+
+    /// Export Features and Simplify keep that their input's polygons lie on the left of their
+    /// rings (#1354), and claim nothing of an input that doesn't say so.
+    #[test]
+    fn export_features_and_simplify_keep_the_side_on_the_left() {
+        for left in [true, false] {
+            let mut ring: Vec<Coord> = [0.0, -90.0, 180.0, 90.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+            ring.push(Coord::new(0.0, 80.0));
+            let mut ds = Dataset::new("caps", GeometryType::Polygon, vec![]);
+            ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = left;
+            let m = Map([(ds.name.clone(), ds)].into_iter().collect());
+            for (tool, params) in [
+                ("exportFeatures", serde_json::json!({"input": "caps"})),
+                ("simplify", serde_json::json!({"input": "caps", "tolerance": 1})),
+            ] {
+                let out = crate::run(tool, &m, &params).unwrap();
+                assert!(matches!(&out.output, Output::Layer(d) if d.polygon_on_left == left), "{tool} {left}");
+            }
+        }
     }
 
     #[test]
