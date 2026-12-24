@@ -15,7 +15,10 @@ use roxmltree::{Node, ParsingOptions};
 use rustgis_geom::Coord;
 
 use crate::xml::{LeftOut, count_elements, left_out_list};
+
+mod stream;
 use crate::{DataError, Dataset, Field, FieldType, Geometry, GeometryType, ReadReport, Result, Value};
+pub use stream::{FileRead, read_file, reads_from_file, with_reads_from_file_above};
 
 /// Most extended-data columns (distinct names) a document gets.
 const MAX_KEYS: usize = 256;
@@ -105,22 +108,7 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<Layer>> {
     let text = text.trim_start_matches('\u{feff}');
     let opts = ParsingOptions { allow_dtd: false, nodes_limit: crate::io::XML_NODES, ..ParsingOptions::default() };
     let doc = crate::xml::parse(text, opts).map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
-    let mut r = Reader {
-        styles: HashMap::new(),
-        maps: HashMap::new(),
-        inline: HashMap::new(),
-        dropped_keys: 0,
-        duplicate_entries: 0,
-        duplicate_placemarks: 0,
-        rows: Vec::new(),
-        keys: Vec::new(),
-        declared: Vec::new(),
-        string_keys: Default::default(),
-        skipped: 0,
-        geometry_losses: GeometryLosses::default(),
-        left_out: LeftOut::new(),
-        network_links: 0,
-    };
+    let mut r = Reader::new();
     r.collect_styles(doc.root());
     r.walk(doc.root(), &schema_strings(doc.root()), &mut Vec::new(), 0);
     r.collect_fields(doc.root());
@@ -180,29 +168,14 @@ fn ground_overlays_within(file_name: &str, bytes: &[u8], budget: usize) -> Resul
     let mut pictures_left = budget.saturating_sub(held);
     let mut over_budget = 0usize;
     let all = doc.descendants().filter(|n| n.is_element() && local(n) == "GroundOverlay").count();
-    // Past the first 256, overlays are counted as not drawn.
-    undrawn += all.saturating_sub(256);
-    for g in doc.descendants().filter(|n| n.is_element() && local(n) == "GroundOverlay").take(256) {
-        let href = g.descendants().find(|n| n.is_element() && local(n) == "Icon").and_then(|i| child_text(&i, "href"));
-        let bbox = g.descendants().find(|n| n.is_element() && local(n) == "LatLonBox").and_then(|b| {
-            let v = |k: &str| child_text(&b, k).and_then(|t| t.trim().parse::<f64>().ok()).filter(|x| x.is_finite());
-            let (n, s, e, w) = (v("north")?, v("south")?, v("east")?, v("west")?);
-            Some(([w, s, e, n], v("rotation").unwrap_or(0.0)))
-        });
-        let (Some(href), Some(([w, s, e, n], rotation))) = (href, bbox) else {
+    // Past the first ones, overlays are counted as not drawn.
+    undrawn += all.saturating_sub(MAX_OVERLAYS);
+    for g in doc.descendants().filter(|n| n.is_element() && local(n) == "GroundOverlay").take(MAX_OVERLAYS) {
+        let Some(overlay) = overlay_of(&g) else {
             undrawn += 1;
             continue;
         };
-        if !(w < e
-            && s < n
-            && (-180.0..=180.0).contains(&w)
-            && (-180.0..=180.0).contains(&e)
-            && (-90.0..=90.0).contains(&s)
-            && (-90.0..=90.0).contains(&n))
-        {
-            undrawn += 1;
-            continue;
-        }
+        let href = &overlay.href;
         // A KMZ's picture, by its path relative to the document.
         let found = is_kmz.then(|| {
             let want = format!("{doc_dir}{}", href.trim_start_matches("./"));
@@ -219,10 +192,30 @@ fn ground_overlays_within(file_name: &str, bytes: &[u8], budget: usize) -> Resul
             pictures_left = left;
         }
         let picture = found.map(|b| b.cloned());
-        let name = child_text(&g, "name").unwrap_or_else(|| "Ground overlay".into());
-        out.push((GroundOverlay { name, href, bbox: [w, s, e, n], rotation }, picture.flatten()));
+        out.push((overlay, picture.flatten()));
     }
     Ok((out, undrawn, over_budget))
+}
+
+/// The most ground overlays a document lays out; past them, they are counted as not drawn.
+const MAX_OVERLAYS: usize = 256;
+
+/// A ground overlay as it is laid out, or `None` when it can't be drawn: no picture, or no box
+/// (`LatLonBox`) within longitude and latitude.
+fn overlay_of(g: &Node) -> Option<GroundOverlay> {
+    let href = g.descendants().find(|n| n.is_element() && local(n) == "Icon").and_then(|i| child_text(&i, "href"))?;
+    let b = g.descendants().find(|n| n.is_element() && local(n) == "LatLonBox")?;
+    let v = |k: &str| child_text(&b, k).and_then(|t| t.trim().parse::<f64>().ok()).filter(|x| x.is_finite());
+    let (n, s, e, w) = (v("north")?, v("south")?, v("east")?, v("west")?);
+    let rotation = v("rotation").unwrap_or(0.0);
+    let inside = w < e
+        && s < n
+        && (-180.0..=180.0).contains(&w)
+        && (-180.0..=180.0).contains(&e)
+        && (-90.0..=90.0).contains(&s)
+        && (-90.0..=90.0).contains(&n);
+    let name = child_text(g, "name").unwrap_or_else(|| "Ground overlay".into());
+    inside.then_some(GroundOverlay { name, href, bbox: [w, s, e, n], rotation })
 }
 
 /// One placemark, before it's put in a layer.
@@ -262,6 +255,46 @@ struct Reader {
     left_out: LeftOut,
     /// Links to other KML files, which aren't opened.
     network_links: usize,
+}
+
+/// The names of the fields the document's schemas declare, in order (empty ones left out).
+fn schema_fields<'a>(root: Node<'a, '_>) -> impl Iterator<Item = &'a str> {
+    let schemas = root.descendants().filter(|n| n.is_element() && local(n) == "Schema");
+    let fields = schemas.flat_map(|s| s.children().filter(|f| f.is_element() && local(f) == "SimpleField"));
+    fields.filter_map(|f| f.attribute("name")).filter(|n| !n.trim().is_empty())
+}
+
+/// The kinds of geometry a document's layers hold, in their order, with the word naming each.
+const KINDS: [(GeometryType, &str); 3] =
+    [(GeometryType::Point, "points"), (GeometryType::Polyline, "lines"), (GeometryType::Polygon, "polygons")];
+
+/// The columns every layer has, in order: the id only when a placemark has one.
+const FIXED: [&str; 5] = ["name", "description", "folder", "style", "id"];
+
+/// Whether row `r`'s value for the extended data key `k` only repeats its fixed column `i`
+/// ([`FIXED`]), or it has none.
+fn repeats(r: &Row, i: usize, k: &str) -> bool {
+    let fixed = match i {
+        0 => r.name.as_deref(),
+        1 => r.description.as_deref(),
+        2 => Some(r.folder.as_str()),
+        3 => r.style.as_deref(),
+        _ => r.id.as_deref(),
+    };
+    r.data.iter().find(|(dk, _)| dk == k).is_none_or(|(_, v)| match fixed {
+        Some(fixed) => v == fixed,
+        // An explicit empty Data id differs from an absent source identifier.
+        None => i != 4 && v.is_empty(),
+    })
+}
+
+/// The columns of a document's layers: the fixed ones, then each extended data key's.
+struct Columns {
+    fields: Vec<Field>,
+    fixed_fields: usize,
+    /// Each extended data key's column, as (key, column name).
+    keys: Vec<(String, String)>,
+    renamed: Vec<(String, String)>,
 }
 
 /// Resolve an explicit XML Schema string type by namespace, independent of the chosen prefix.
@@ -595,6 +628,25 @@ fn geometry(n: &Node, out: &mut Parts, depth: usize) {
 }
 
 impl Reader {
+    fn new() -> Self {
+        Reader {
+            styles: HashMap::new(),
+            maps: HashMap::new(),
+            inline: HashMap::new(),
+            dropped_keys: 0,
+            duplicate_entries: 0,
+            duplicate_placemarks: 0,
+            rows: Vec::new(),
+            keys: Vec::new(),
+            declared: Vec::new(),
+            string_keys: Default::default(),
+            skipped: 0,
+            geometry_losses: GeometryLosses::default(),
+            left_out: LeftOut::new(),
+            network_links: 0,
+        }
+    }
+
     /// Styles and style maps anywhere in the document, by id.
     fn collect_styles(&mut self, root: Node) {
         for n in root.descendants().filter(|n| n.is_element()) {
@@ -626,17 +678,27 @@ impl Reader {
     /// keys, so empty declarations cannot displace fields with values at the column cap. It retains
     /// only the existing bounded key list.
     fn collect_fields(&mut self, root: Node) {
+        self.add_declared(schema_fields(root));
+    }
+
+    /// [`Reader::collect_fields`] with the schemas' field names given.
+    fn add_declared<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
         let declared = std::mem::take(&mut self.declared);
-        let schemas = root.descendants().filter(|n| n.is_element() && local(n) == "Schema");
-        let fields = schemas.flat_map(|s| s.children().filter(|f| f.is_element() && local(f) == "SimpleField"));
-        let names = fields.filter_map(|f| f.attribute("name")).filter(|n| !n.trim().is_empty());
-        for name in names.chain(declared.iter().map(String::as_str)) {
-            if !self.keys.iter().any(|k| k == name) {
-                if self.keys.len() >= MAX_KEYS {
-                    self.dropped_keys += 1;
-                } else {
-                    self.keys.push(name.to_string());
-                }
+        for name in names {
+            self.declare(name);
+        }
+        for name in &declared {
+            self.declare(name);
+        }
+    }
+
+    /// Adds a declared column, unless it is known or the columns are full (counted).
+    fn declare(&mut self, name: &str) {
+        if !self.keys.iter().any(|k| k == name) {
+            if self.keys.len() >= MAX_KEYS {
+                self.dropped_keys += 1;
+            } else {
+                self.keys.push(name.to_string());
             }
         }
     }
@@ -817,24 +879,12 @@ impl Reader {
         }
     }
 
-    /// The layers: one per kind of geometry, in points, lines, polygons order.
-    fn layers(self, name: &str) -> Vec<Layer> {
-        let kinds = [(GeometryType::Point, "points"), (GeometryType::Polyline, "lines"), (GeometryType::Polygon, "polygons")];
-        let present: Vec<_> = kinds.iter().filter(|(k, _)| self.rows.iter().any(|r| r.geometry.kind() == *k)).collect();
-        let mut fields = vec![
-            Field::new("name", FieldType::Text),
-            Field::new("description", FieldType::Text),
-            Field::new("folder", FieldType::Text),
-            Field::new("style", FieldType::Text),
-        ];
-        let has_ids = self.rows.iter().any(|r| r.id.is_some());
-        if has_ids {
-            fields.push(Field::new("id", FieldType::Text));
-        }
+    /// The layers' columns ([`Columns`]). A key named like a fixed column, ignoring case, is left
+    /// out when it only repeats that column in every row (`all_repeat`; an exported name field
+    /// does), else kept under a free name.
+    fn columns(&self, has_ids: bool, all_repeat: impl Fn(usize, &str) -> bool) -> Columns {
+        let mut fields: Vec<Field> = FIXED.iter().take(if has_ids { 5 } else { 4 }).map(|n| Field::new(*n, FieldType::Text)).collect();
         let fixed_fields = fields.len();
-        // Each extended data key's column, as (key, column name). A key named like one of those,
-        // ignoring case, is left out when it only repeats that column (an exported name field
-        // does), else kept under a free name.
         let mut taken: Vec<Field> =
             fields.iter().cloned().chain(self.keys.iter().map(|k| Field::new(k.clone(), FieldType::Text))).collect();
         let mut keys: Vec<(String, String)> = Vec::new();
@@ -846,22 +896,8 @@ impl Reader {
                 keys.push((k.clone(), k.clone()));
                 continue;
             };
-            let repeats = |r: &Row| {
-                let fixed = match i {
-                    0 => r.name.as_deref(),
-                    1 => r.description.as_deref(),
-                    2 => Some(r.folder.as_str()),
-                    3 => r.style.as_deref(),
-                    _ => r.id.as_deref(),
-                };
-                r.data.iter().find(|(dk, _)| dk == k).is_none_or(|(_, v)| match fixed {
-                    Some(fixed) => v == fixed,
-                    // An explicit empty Data id differs from an absent source identifier.
-                    None => i != 4 && v.is_empty(),
-                })
-            };
             if (i != 1 || k == "description")
-                && self.rows.iter().all(repeats)
+                && all_repeat(i, k)
                 && let Some(slot) = represented.get_mut(i)
                 && !*slot
             {
@@ -874,6 +910,76 @@ impl Reader {
             keys.push((k.clone(), column));
         }
         fields.extend(keys.iter().map(|(_, c)| Field::new(c.clone(), FieldType::Text)));
+        Columns { fields, fixed_fields, keys, renamed }
+    }
+
+    /// What reading the document left out or renamed, said with its first layer.
+    fn notes(&self, name: &str, renamed: &[(String, String)], has_ids: bool, report: &mut ReadReport) {
+        self.geometry_losses.report(name, report);
+        if !self.left_out.is_empty() {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedElement,
+                format!("{name}: KML details this reader doesn't keep were left out: {}", left_out_list(&self.left_out)),
+            ));
+        }
+        if self.network_links > 0 {
+            let what = if self.network_links == 1 {
+                "link to another KML file (NetworkLink) was left out; the file it names"
+            } else {
+                "links to other KML files (NetworkLink) were left out; the files they name"
+            };
+            let verb = if self.network_links == 1 { "isn't" } else { "aren't" };
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedElement,
+                format!("{name}: {} {what} {verb} read", self.network_links),
+            ));
+        }
+        report.skipped = self.skipped;
+        if self.skipped > 0 {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!("{name}: {} placemarks without a geometry RustGIS draws were skipped", self.skipped),
+            ));
+        }
+        if self.duplicate_entries > 0 {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedValue,
+                format!(
+                    "{name}: {} repeated ExtendedData entries in {} placemarks were left out",
+                    self.duplicate_entries, self.duplicate_placemarks
+                ),
+            ));
+        }
+        if self.dropped_keys > 0 {
+            report.messages.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedOverLimit,
+                format!("{name}: extended data past {MAX_KEYS} distinct names was left out"),
+            ));
+        }
+        if !renamed.is_empty() {
+            let listed: Vec<String> = renamed
+                .iter()
+                .take(5)
+                .map(|(k, c)| format!("'{}' → '{}'", crate::io::dbf_notice_name(k), crate::io::dbf_notice_name(c)))
+                .collect();
+            let more = if renamed.len() > 5 { format!(" and {} more", renamed.len() - 5) } else { String::new() };
+            let count = if renamed.len() == 1 {
+                "1 extended data name was".to_string()
+            } else {
+                format!("{} extended data names were", renamed.len())
+            };
+            let columns = if has_ids { "name, description, folder, style and id" } else { "name, description, folder and style" };
+            report
+                .messages
+                .push(format!("{name}: {count} renamed, as RustGIS gives every placemark a {columns} column: {}{more}", listed.join(", ")));
+        }
+    }
+
+    /// The layers: one per kind of geometry, in points, lines, polygons order.
+    fn layers(self, name: &str) -> Vec<Layer> {
+        let present: Vec<_> = KINDS.iter().filter(|(k, _)| self.rows.iter().any(|r| r.geometry.kind() == *k)).collect();
+        let has_ids = self.rows.iter().any(|r| r.id.is_some());
+        let Columns { fields, fixed_fields, keys, renamed } = self.columns(has_ids, |i, k| self.rows.iter().all(|r| repeats(r, i, k)));
         let mut out = Vec::new();
         for (i, (kind, label)) in present.iter().enumerate() {
             let title = if present.len() == 1 { name.to_string() } else { format!("{name} {label}") };
@@ -915,65 +1021,7 @@ impl Reader {
             let mut report = ReadReport::default();
             // The notes go with the first layer only.
             if i == 0 {
-                self.geometry_losses.report(name, &mut report);
-                if !self.left_out.is_empty() {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedElement,
-                        format!("{name}: KML details this reader doesn't keep were left out: {}", left_out_list(&self.left_out)),
-                    ));
-                }
-                if self.network_links > 0 {
-                    let what = if self.network_links == 1 {
-                        "link to another KML file (NetworkLink) was left out; the file it names"
-                    } else {
-                        "links to other KML files (NetworkLink) were left out; the files they name"
-                    };
-                    let verb = if self.network_links == 1 { "isn't" } else { "aren't" };
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedElement,
-                        format!("{name}: {} {what} {verb} read", self.network_links),
-                    ));
-                }
-                report.skipped = self.skipped;
-                if self.skipped > 0 {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedFeature,
-                        format!("{name}: {} placemarks without a geometry RustGIS draws were skipped", self.skipped),
-                    ));
-                }
-                if self.duplicate_entries > 0 {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedValue,
-                        format!(
-                            "{name}: {} repeated ExtendedData entries in {} placemarks were left out",
-                            self.duplicate_entries, self.duplicate_placemarks
-                        ),
-                    ));
-                }
-                if self.dropped_keys > 0 {
-                    report.messages.push(crate::loss::Note::loss(
-                        crate::loss::LossCode::DroppedOverLimit,
-                        format!("{name}: extended data past {MAX_KEYS} distinct names was left out"),
-                    ));
-                }
-                if !renamed.is_empty() {
-                    let listed: Vec<String> = renamed
-                        .iter()
-                        .take(5)
-                        .map(|(k, c)| format!("'{}' → '{}'", crate::io::dbf_notice_name(k), crate::io::dbf_notice_name(c)))
-                        .collect();
-                    let more = if renamed.len() > 5 { format!(" and {} more", renamed.len() - 5) } else { String::new() };
-                    let count = if renamed.len() == 1 {
-                        "1 extended data name was".to_string()
-                    } else {
-                        format!("{} extended data names were", renamed.len())
-                    };
-                    let columns = if has_ids { "name, description, folder, style and id" } else { "name, description, folder and style" };
-                    report.messages.push(format!(
-                        "{name}: {count} renamed, as RustGIS gives every placemark a {columns} column: {}{more}",
-                        listed.join(", ")
-                    ));
-                }
+                self.notes(name, &renamed, has_ids, &mut report);
             }
             if zm_rows > 0 {
                 ds.zm_dropped = true;

@@ -3781,7 +3781,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
                     && m.len() > floor
                 {
                     return Err(format!(
-                        "{path}: a GeoJSON document that isn't a FeatureCollection is read whole, so at most {} MiB; it is {} MiB (a CityJSON model named .json: rename it .city.json)",
+                        "{path}: a GeoJSON document that isn't a FeatureCollection is read whole, so at most {} MiB; it is {} MiB. Save it as a FeatureCollection to open it whatever its size (a CityJSON model named .json: rename it .city.json)",
                         floor >> 20,
                         m.len().div_ceil(1 << 20)
                     ));
@@ -3922,6 +3922,16 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
             return add_picked(s, p, &full, reads, false, Vec::new(), None);
         }
         let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
+        // A KML or KMZ past the size every computer reads whole, read from its file a placemark at
+        // a time (ahead, off the UI thread, in the desktop app).
+        #[cfg(not(target_arch = "wasm32"))]
+        if large_kml(path) {
+            let read = match super::reads::take::<KmlRead>(s, &kml_key(path)) {
+                Some(read) => read,
+                None => read_kml_file(path),
+            }?;
+            return add_kml_read(s, p, read);
+        }
         // A file the desktop app doesn't read ahead (a KML or KMZ, with its overlays; a LandXML;
         // RSS or Atom) is read here, on the UI thread there: within the size every computer reads,
         // as before #2408, so the window isn't held longer; said first, as it is the limit that
@@ -3933,7 +3943,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         }
         let max = rustgis_data::io::max_bytes();
         if meta.len() > max {
-            return Err(rustgis_data::io::file_size_error(path, max));
+            return Err(rustgis_data::io::file_too_large(path, meta.len(), max));
         }
         let bytes = rustgis_data::provenance::read(path).map_err(|e| file_io_error(path, e))?;
         let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
@@ -3988,6 +3998,68 @@ fn layers_key(path: &str) -> String {
     format!("layers:{path}")
 }
 
+/// A KML or KMZ read from its file ([`rustgis_data::kml::read_file`]), with the full path it is
+/// read under.
+#[cfg(not(target_arch = "wasm32"))]
+type KmlRead = Result<(String, rustgis_data::kml::FileRead), String>;
+
+/// The key Add Data's read of the KML or KMZ at `path` from its file is taken by.
+#[cfg(not(target_arch = "wasm32"))]
+fn kml_key(path: &str) -> String {
+    format!("kml-file:{path}")
+}
+
+/// Whether Add Data reads the KML or KMZ at `path` from its file a placemark at a time, held to
+/// the whole-read budget: past the size every computer reads whole
+/// ([`rustgis_data::kml::reads_from_file`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn large_kml(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    (lower.ends_with(".kml") || lower.ends_with(".kmz"))
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && rustgis_data::kml::reads_from_file(m.len()))
+}
+
+/// Reads a large KML or KMZ ([`large_kml`]): the desktop app runs this off the UI thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn read_kml_file(path: &str) -> KmlRead {
+    let read = rustgis_data::kml::read_file(Path::new(path)).map_err(|e| e.to_string())?;
+    let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
+    Ok((full, read))
+}
+
+/// Adds the layers and ground overlays of a KML or KMZ read from its file, as [`add_layers`]
+/// adds those of one read whole.
+#[cfg(not(target_arch = "wasm32"))]
+fn add_kml_read(s: &mut Session, p: &Value, (full, read): (String, rustgis_data::kml::FileRead)) -> CmdResult {
+    let picked = ps(p, "layer").is_some_and(|l| !l.trim().is_empty());
+    let overlays = match read.overlays {
+        Ok(found) if !picked => overlays_drawn(s, &full, found, true),
+        found => {
+            overlays_left_out(s, &full, found);
+            Vec::new()
+        }
+    };
+    let reads = read
+        .layers
+        .into_iter()
+        .map(|l| rustgis_data::io::LayerRead { dataset: l.dataset, report: l.report, styles: l.styles, group: None })
+        .collect();
+    add_picked(s, p, &full, reads, false, overlays, None)
+}
+
+/// Says a document's ground overlays aren't added: with a layer picked, or as they couldn't be read.
+fn overlays_left_out(s: &mut Session, file_name: &str, overlays: Result<rustgis_data::kml::Overlays, String>) {
+    match overlays {
+        Ok((found, undrawn, over_budget)) if found.len() + undrawn + over_budget > 0 => {
+            let count = found.len() + undrawn + over_budget;
+            let what = if count == 1 { "ground overlay (picture) isn't" } else { "ground overlays (pictures) aren't" };
+            s.notify(format!("{file_name}: {count} {what} added with a layer picked; add the file without \"layer\" to draw them"), false)
+        }
+        Ok(_) => {}
+        Err(e) => s.notify(format!("{file_name}: its ground overlays (pictures) couldn't be read, so none is added: {e}"), false),
+    }
+}
+
 /// The refusal of a file of several layers of `len` bytes that the desktop app reads as it is
 /// added, on the UI thread (not [`read_ahead_whole`]: a KML or KMZ, a LandXML, RSS, Atom or
 /// GeoRSS), past the size every computer reads, as before #2408, so the window isn't held longer.
@@ -3998,7 +4070,7 @@ fn past_read_as_added(path: &str, len: u64) -> Option<String> {
     #[cfg(target_arch = "wasm32")]
     let ahead = false;
     let floor = rustgis_data::io::BYTES_FLOOR;
-    (!ahead && len > floor).then(|| rustgis_data::io::file_size_error(path, floor))
+    (!ahead && len > floor).then(|| rustgis_data::io::file_too_large(path, len, floor))
 }
 
 /// Whether the desktop app reads a file of several layers whole ahead, off the UI thread
@@ -4076,7 +4148,7 @@ fn read_archive(path: &str) -> Result<(String, Vec<u8>), String> {
     }
     let max = rustgis_data::io::max_bytes();
     if meta.len() > max {
-        return Err(rustgis_data::io::file_size_error(path, max));
+        return Err(rustgis_data::io::file_too_large(path, meta.len(), max));
     }
     let bytes = rustgis_data::provenance::read(path).map_err(|e| file_io_error(path, e))?;
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
@@ -4119,7 +4191,7 @@ fn read_dxf_file(p: &Value, path: &str) -> LayersRead {
     if let Ok(meta) = file.metadata()
         && meta.len() > max
     {
-        return Err(rustgis_data::io::file_size_error(path, max));
+        return Err(rustgis_data::io::file_too_large(path, meta.len(), max));
     }
     (&file).take(max + 1).read_to_end(&mut bytes).map_err(|e| file_io_error(path, e))?;
     if bytes.len() as u64 <= max {
@@ -4139,7 +4211,7 @@ fn dxf_reads(
 ) -> Result<Vec<rustgis_data::io::LayerRead>, String> {
     let max = rustgis_data::io::max_bytes();
     if bytes.len() as u64 > max {
-        return Err(rustgis_data::io::file_size_error(name, max));
+        return Err(rustgis_data::io::file_too_large(name, bytes.len() as u64, max));
     }
     let opts = rustgis_data::dxf::Options {
         crs,
@@ -4158,7 +4230,7 @@ fn dxf_reads(
 fn read_sheet_file(p: &Value, path: &str) -> WholeRead {
     let meta = std::fs::metadata(path).map_err(|e| file_io_error(path, e))?;
     if meta.len() > super::raster::MAX_UPLOAD_BYTES as u64 {
-        return Err(rustgis_data::io::file_size_error(path, super::raster::MAX_UPLOAD_BYTES as u64));
+        return Err(rustgis_data::io::file_too_large(path, meta.len(), super::raster::MAX_UPLOAD_BYTES as u64));
     }
     let bytes = rustgis_data::provenance::read(path).map_err(|e| file_io_error(path, e))?;
     // Read from disk: the table keeps the workbook's path, so an export can't replace it.
@@ -4174,7 +4246,7 @@ fn read_whole(p: &Value, path: &str) -> WholeRead {
         // The limit the text readers keep without options too.
         let max = rustgis_data::io::max_bytes();
         if meta.len() > max {
-            return Err(rustgis_data::io::file_size_error(path, max));
+            return Err(rustgis_data::io::file_too_large(path, meta.len(), max));
         }
         rustgis_data::provenance::read(path).map_err(|e| file_io_error(path, e))
     })?;
@@ -4234,7 +4306,10 @@ fn read_synced(path: &str, read: impl FnOnce() -> WholeRead) -> WholeRead {
     let over = |p: &Path| std::fs::metadata(p).is_ok_and(|m| m.len() > rustgis_data::io::max_bytes());
     let shp = path.to_ascii_lowercase().ends_with(".shp");
     if over(Path::new(path)) || (shp && over(&Path::new(path).with_extension("dbf"))) {
-        return read();
+        // Read from its file a part at a time, it opens; Publish to Source reads it whole: said.
+        let (ds, mut report) = read()?;
+        report.messages.extend(super::publish::past_publish_limit(path));
+        return Ok((ds, report));
     }
     let (read, files) = rustgis_data::sync::FileSync::around(Path::new(path), read).map_err(|e| format!("{path}: {e}"))?;
     let (mut ds, mut report) = read?;
@@ -5025,7 +5100,12 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     }
     // A ZIP, a city model, a GML or a GPX file: its layers, read whole. A model named `.json` (not
     // `.city.json`) is a file of several layers only with options given, which Add Data reads as
-    // it runs. A KML or KMZ (with its ground overlays) and a LandXML file are read as they are added.
+    // it runs. A KML or KMZ (with its ground overlays) and a LandXML file are read as they are added,
+    // except a KML or KMZ past the size every computer reads whole, read from its file here.
+    if large_kml(&path) {
+        let key = kml_key(&path);
+        return Some(ahead(NAME, key, move || read_kml_file(&path)));
+    }
     if let Some(layer) = zip_member_layer(p, &path) {
         let (key, layer) = (zip_member_key(&path, layer), layer.to_string());
         return Some(ahead(NAME, key, move || read_zip_member_file(&path, &layer)));
@@ -5086,18 +5166,7 @@ pub(crate) fn add_layers(
     let overlays = if kml && !picked && within { ground_overlays(s, file_name, bytes, local_file) } else { Vec::new() };
     // A layer picked leaves the document's ground overlays (pictures, not layers) out: said.
     if kml && picked && within {
-        match rustgis_data::kml::ground_overlays(file_name, bytes) {
-            Ok((found, undrawn, over_budget)) if found.len() + undrawn + over_budget > 0 => {
-                let count = found.len() + undrawn + over_budget;
-                let what = if count == 1 { "ground overlay (picture) isn't" } else { "ground overlays (pictures) aren't" };
-                s.notify(
-                    format!("{file_name}: {count} {what} added with a layer picked; add the file without \"layer\" to draw them"),
-                    false,
-                )
-            }
-            Ok(_) => {}
-            Err(e) => s.notify(format!("{file_name}: its ground overlays (pictures) couldn't be read, so none is added: {e}"), false),
-        }
+        overlays_left_out(s, file_name, rustgis_data::kml::ground_overlays(file_name, bytes).map_err(|e| e.to_string()));
     }
     // A GeoTIFF member of a zip: a raster layer, not one of its vector layers.
     if let Some(want) = zip_member_layer(p, file_name) {
@@ -5756,7 +5825,7 @@ pub(crate) fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
     if rustgis_data::sheets::is_sheet_name(path) {
         let meta = &metadata;
         if meta.len() > super::raster::MAX_UPLOAD_BYTES as u64 {
-            return Err(rustgis_data::io::file_size_error(path, super::raster::MAX_UPLOAD_BYTES as u64));
+            return Err(rustgis_data::io::file_too_large(path, meta.len(), super::raster::MAX_UPLOAD_BYTES as u64));
         }
         let bytes = rustgis_data::provenance::read(path).map_err(|e| file_io_error(path, e))?;
         let layers = rustgis_data::sheets::sheet_names(&bytes).map_err(err)?;
@@ -5772,7 +5841,7 @@ pub(crate) fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
         let meta = &metadata;
         let max = rustgis_data::io::max_bytes();
         if meta.len() > max {
-            return Err(rustgis_data::io::file_size_error(path, max));
+            return Err(rustgis_data::io::file_too_large(path, meta.len(), max));
         }
         let bytes = rustgis_data::provenance::read(path).map_err(|e| file_io_error(path, e))?;
         let layers = rustgis_data::dxf::layers(path, &bytes).map_err(err)?;
@@ -5790,7 +5859,7 @@ pub(crate) fn listed_layers(s: &mut Session, p: &Value) -> CmdResult {
         }
         let max = rustgis_data::io::max_bytes();
         if meta.len() > max {
-            return Err(rustgis_data::io::file_size_error(path, max));
+            return Err(rustgis_data::io::file_too_large(path, meta.len(), max));
         }
         let bytes = rustgis_data::provenance::read(path).map_err(|e| file_io_error(path, e))?;
         let zip = path.to_ascii_lowercase().ends_with(".zip");
@@ -9120,7 +9189,7 @@ pub fn columns_in_file(path: &str, p: &Value) -> CmdResult {
     let limit = if sheet { super::raster::MAX_UPLOAD_BYTES as u64 } else { rustgis_data::io::max_bytes() };
     let meta = &metadata;
     if meta.len() > limit {
-        return Err(rustgis_data::io::file_size_error(path, limit));
+        return Err(rustgis_data::io::file_too_large(path, meta.len(), limit));
     }
     if rustgis_data::io::is_gzip_text_name(path) {
         let reader = rustgis_data::provenance::open(path).map_err(|e| file_io_error(path, e))?;
@@ -15873,7 +15942,7 @@ mod tests {
         );
     }
 
-    /// Refuses a sparse KML before reading its bytes, with the same advice when listing its layers.
+    /// Refuses a sparse KML past the floor when listing its layers, before reading its bytes.
     #[test]
     fn oversized_kml_reports_limit_and_alternatives() {
         let dir = std::env::temp_dir().join(format!("rustgis-kml-limit-{}", std::process::id()));
@@ -15894,9 +15963,16 @@ mod tests {
             );
             assert!(error.contains("Split it into smaller files") && error.contains("FlatGeobuf"), "{error}");
         };
-        for command in ["layer.addData", "info.fileLayers"] {
-            check(session.run(command, &params).unwrap_err());
+        // Add Data on the desktop reads a KML past the floor from its file, so this one, all NULs,
+        // is refused for its one run of text; listing its layers still reads it whole.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let e = session.run("layer.addData", &params).unwrap_err();
+            assert!(e.contains("the whole-read budget leaves for it") && rustgis_data::io::file_size_error_args(&e).is_none(), "{e}");
         }
+        #[cfg(target_arch = "wasm32")]
+        check(session.run("layer.addData", &params).unwrap_err());
+        check(session.run("info.fileLayers", &params).unwrap_err());
         #[cfg(not(target_arch = "wasm32"))]
         check(super::read_layers_file(&params, path).err().unwrap());
         assert!(session.map().layers.is_empty());
