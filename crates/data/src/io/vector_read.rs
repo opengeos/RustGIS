@@ -364,8 +364,24 @@ fn past_text_limit(path: &Path, options: &ReadOptions<'_>) -> Result<Option<Vec<
         return Ok(None);
     }
     let file_name = path.to_string_lossy();
+    // The document's head, past any white space before it (read a piece at a time, Cancel looked
+    // at between pieces).
+    let mut file = std::io::BufReader::new(File::open(path)?);
+    loop {
+        crate::progress::check()?;
+        let piece = std::io::BufRead::fill_buf(&mut file)?;
+        if piece.is_empty() {
+            break;
+        }
+        let blank = piece.iter().take_while(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n')).count();
+        let done = blank < piece.len();
+        std::io::BufRead::consume(&mut file, blank);
+        if done {
+            break;
+        }
+    }
     let mut head = Vec::new();
-    File::open(path)?.take(512).read_to_end(&mut head)?;
+    file.take(512).read_to_end(&mut head)?;
     let head = String::from_utf8_lossy(&head);
     // Only an object can be a FeatureCollection: another JSON value is read whole, so refused by size.
     let object = head.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']).starts_with('{');
@@ -504,7 +520,7 @@ pub(crate) fn zip(input: BytesInput<'_>) -> Result<Vec<LayerRead>> {
 /// a time ([`crate::kml::read_file`]; its ground overlays aren't layers), else read whole within it.
 pub(crate) fn kml_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<LayerRead>> {
     crate::open_guard::check(path)?;
-    if crate::kml::reads_from_file(std::fs::metadata(path)?.len()) {
+    if crate::kml::reads_from_file(path) {
         return Ok(crate::kml::read_file(path)?
             .layers
             .into_iter()

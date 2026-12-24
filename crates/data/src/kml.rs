@@ -91,8 +91,14 @@ pub fn read(file_name: &str, bytes: &[u8]) -> Result<Vec<Layer>> {
         // Inflated within the size every computer reads (a KML or KMZ is read as it is added, on
         // the UI thread in the desktop app, so it stays there, #2408).
         let budget = usize::try_from(crate::io::BYTES_FLOOR).unwrap_or(usize::MAX);
-        let mut entries = crate::zip::read_matching_within(bytes, |n| n.to_ascii_lowercase().ends_with(".kml"), budget)
-            .map_err(|e| DataError::Format(format!("{file_name}: {e}")))?;
+        let mut entries =
+            crate::zip::read_matching_within_kind(bytes, |n| n.to_ascii_lowercase().ends_with(".kml"), budget).map_err(|e| match e {
+                // A document larger than the archive says is read from its file, whatever its size.
+                crate::zip::ReadWithinError::Budget(m) => {
+                    DataError::Format(format!("{file_name}: {m}; extract its .kml document from the archive and open that"))
+                }
+                crate::zip::ReadWithinError::Other(m) => DataError::Format(format!("{file_name}: {m}")),
+            })?;
         // doc.kml by convention, else the shallowest .kml.
         entries.sort_by_key(|(n, _)| (!n.eq_ignore_ascii_case("doc.kml"), n.matches('/').count(), n.clone()));
         owned = entries
@@ -674,9 +680,7 @@ impl Reader {
                         .find(|p| child_text(p, "key").as_deref() == Some("normal"));
                     if let Some(url) = normal.and_then(|p| child_text(&p, "styleUrl")) {
                         let url = url.trim_start_matches('#');
-                        if self.maps.insert(id.to_string(), url.to_string()).is_none() {
-                            self.held = self.held.saturating_add(kept_bytes(id)).saturating_add(kept_bytes(url));
-                        }
+                        self.map_to(id, url.to_string());
                     } else if let Some(s) = normal.and_then(|p| child(&p, "Style")) {
                         // A key no document id can be (ids can't hold '#').
                         let key = format!("#{id}-normal");
@@ -684,13 +688,21 @@ impl Reader {
                         if self.styles.insert(key.clone(), style_of(&s)).is_none() {
                             self.held = self.held.saturating_add(added).saturating_add(size_of::<Style>());
                         }
-                        if self.maps.insert(id.to_string(), key).is_none() {
-                            self.held = self.held.saturating_add(kept_bytes(id)).saturating_add(added);
-                        }
+                        self.map_to(id, key);
                     }
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Maps style map `id` to the style `to`, counting what is kept: a map of an id seen before
+    /// replaces it, and what the old one held is given back.
+    fn map_to(&mut self, id: &str, to: String) {
+        let added = kept_bytes(&to);
+        match self.maps.insert(id.to_string(), to) {
+            Some(old) => self.held = self.held.saturating_sub(kept_bytes(&old)).saturating_add(added),
+            None => self.held = self.held.saturating_add(kept_bytes(id)).saturating_add(added),
         }
     }
 

@@ -3376,6 +3376,12 @@ fn read_scan_limited<R: std::io::BufRead + std::io::Seek>(name: &str, mut source
     Ok(r)
 }
 
+/// A picture's width and height, read from its header without decoding it; `None` when its format
+/// isn't known or its header can't be read.
+pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()
+}
+
 /// A picture (PNG or JPEG) oriented by JPEG EXIF, laid over a longitude/latitude box (west, south, east, north) and
 /// turned `rotation` degrees counter-clockwise about its centre: an RGBA raster, as a KML ground
 /// overlay is. Pictures are at most 4096 pixels a side. After rotation the limits

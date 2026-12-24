@@ -4016,12 +4016,11 @@ fn kml_key(path: &str) -> String {
 
 /// Whether Add Data reads the KML or KMZ at `path` from its file a placemark at a time, held to
 /// the whole-read budget: past the size every computer reads whole
-/// ([`rustgis_data::kml::reads_from_file`]).
+/// ([`rustgis_data::kml::reads_from_file`]), or a KMZ whose documents expand past it.
 #[cfg(not(target_arch = "wasm32"))]
 fn large_kml(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
-    (lower.ends_with(".kml") || lower.ends_with(".kmz"))
-        && std::fs::metadata(path).is_ok_and(|m| m.is_file() && rustgis_data::kml::reads_from_file(m.len()))
+    (lower.ends_with(".kml") || lower.ends_with(".kmz")) && rustgis_data::kml::reads_from_file(Path::new(path))
 }
 
 /// Reads a large KML or KMZ ([`large_kml`]), and draws its ground overlays unless a layer is
@@ -4031,8 +4030,10 @@ fn read_kml_file(p: &Value, path: &str) -> KmlRead {
     let read = rustgis_data::kml::read_file(Path::new(path)).map_err(|e| e.to_string())?;
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
     let picked = ps(p, "layer").is_some_and(|l| !l.trim().is_empty());
+    // Drawn within what the whole-read budget leaves beside the layers, which `read` holds.
+    let room = read.room();
     let overlays = match read.overlays {
-        Ok(found) if !picked => Ok(draw_overlays(&full, found, true)),
+        Ok(found) if !picked => Ok(draw_overlays(&full, found, true, Some(room)).map_err(|e| e.to_string())?),
         found => Err(found),
     };
     Ok((full, read.layers, overlays))
@@ -4060,7 +4061,8 @@ fn add_kml_read(s: &mut Session, p: &Value, (full, layers, overlays): KmlFile) -
             read
         })
         .collect();
-    add_picked(s, p, &full, reads, false, overlays, None)
+    // The first layer's notices are the document's: kept with a layer picked, as read whole.
+    add_picked(s, p, &full, reads, true, overlays, None)
 }
 
 /// Says a document's ground overlays aren't added: with a layer picked, or as they couldn't be read.
@@ -5222,7 +5224,8 @@ pub(crate) fn add_layers(
     if dxf {
         return add_reads(s, p, file_name, reads, overlays, zoom);
     }
-    let whole = rustgis_data::io::is_city_model(file_name, bytes) || rustgis_data::osm::looks_like_osm_pbf(bytes);
+    // A KML's first layer holds what the document says too, kept with a later layer picked.
+    let whole = kml || rustgis_data::io::is_city_model(file_name, bytes) || rustgis_data::osm::looks_like_osm_pbf(bytes);
     add_picked(s, p, file_name, reads, whole, overlays, zoom)
 }
 
@@ -5558,7 +5561,8 @@ fn overlays_drawn(
     overlays: rustgis_data::kml::Overlays,
     local_file: bool,
 ) -> Vec<(String, rustgis_data::raster::Raster)> {
-    let drawn = draw_overlays(file_name, overlays, local_file);
+    // Read as it is added, with no Cancel to look at and within the size every computer reads.
+    let drawn = draw_overlays(file_name, overlays, local_file, None).unwrap_or_default();
     say_overlays(s, drawn)
 }
 
@@ -5574,12 +5578,24 @@ fn say_overlays(s: &mut Session, (out, note): OverlaysDrawn) -> Vec<(String, rus
 }
 
 /// Draws ground overlays (their pictures read, beside a local document too, and made rasters),
-/// with no session, so the desktop app can do it off the UI thread.
-fn draw_overlays(file_name: &str, (found, undrawn, over_budget): rustgis_data::kml::Overlays, local_file: bool) -> OverlaysDrawn {
+/// with no session, so the desktop app can do it off the UI thread. Within `room` bytes when
+/// given: a picture read from beside the document and each picture decoded are charged to it,
+/// sized by the picture's header before it is decoded, and one that doesn't fit is left out and
+/// counted. Cancel is looked at before each overlay, and stops the drawing.
+fn draw_overlays(
+    file_name: &str,
+    (found, undrawn, mut over_budget): rustgis_data::kml::Overlays,
+    local_file: bool,
+    mut room: Option<usize>,
+) -> rustgis_data::Result<OverlaysDrawn> {
     let mut out = Vec::new();
     let mut notes = Vec::new();
     let dir = local_file.then(|| Path::new(file_name).parent()).flatten().filter(|d| d.is_absolute());
+    // What decoding a picture of `pixels` takes at its peak, and what its raster keeps: its RGBA
+    // pixels and four bands of 4-byte cells, a turned one up to twice as many cells.
+    let decoding = |pixels: usize| pixels.saturating_mul(4 + 2 * 16);
     for (g, picture) in found {
+        rustgis_data::progress::check()?;
         let href = g.href.trim();
         // `Err(None)`: not in the file or beside it; `Err(Some(why))`: beside it but unreadable.
         let picture = picture.ok_or(None::<String>).or_else(|_| {
@@ -5597,6 +5613,10 @@ fn draw_overlays(file_name: &str, (found, undrawn, over_budget): rustgis_data::k
             // Only a missing picture isn't beside it; one that can't be looked at says why.
             // (Followed as the read follows it: a link to nothing is missing too.)
             match std::fs::metadata(&p) {
+                // Within the room, which the picture's file takes while it is read.
+                Ok(meta) if room.is_some_and(|room| usize::try_from(meta.len()).map_or(true, |len| len > room)) => {
+                    return Err(Some(String::new()));
+                }
                 Ok(_) => {}
                 // (A file named as a folder on its way, `a.png/b.png`, isn't beside it either.)
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Err(None),
@@ -5605,6 +5625,11 @@ fn draw_overlays(file_name: &str, (found, undrawn, over_budget): rustgis_data::k
             crate::project::read_file(&p, (256 << 20) - 1).map_err(Some)
         });
         let picture = match picture {
+            // Past the room left: counted with the others that don't fit.
+            Err(Some(why)) if why.is_empty() => {
+                over_budget += 1;
+                continue;
+            }
             Ok(p) => p,
             Err(None) => {
                 notes.push(format!("{} (its picture {href} isn't in the file or beside it)", g.name));
@@ -5615,8 +5640,25 @@ fn draw_overlays(file_name: &str, (found, undrawn, over_budget): rustgis_data::k
                 continue;
             }
         };
+        // Sized by its header before it is decoded; one whose size can't be read is decoded
+        // within the decoder's own limits and refused there, said.
+        if let Some(left) = room
+            && let Some((w, h)) = rustgis_data::raster::image_size(&picture)
+            && picture.len().saturating_add(decoding((w as usize).saturating_mul(h as usize))) > left
+        {
+            over_budget += 1;
+            continue;
+        }
         match rustgis_data::raster::from_image(&g.name, &picture, g.bbox, g.rotation) {
-            Ok(r) => out.push((g.name.clone(), r)),
+            Ok(r) => {
+                // What the raster keeps is held beside the layers.
+                if let Some(left) = room.as_mut() {
+                    let kept = r.bands.len().saturating_mul(r.width as usize).saturating_mul(r.height as usize).saturating_mul(4);
+                    *left = left.saturating_sub(kept);
+                }
+                out.push((g.name.clone(), r));
+            }
+            Err(rustgis_data::DataError::Cancelled) => return Err(rustgis_data::DataError::Cancelled),
             Err(e) => notes.push(format!("{} ({e})", g.name)),
         }
     }
@@ -5624,13 +5666,10 @@ fn draw_overlays(file_name: &str, (found, undrawn, over_budget): rustgis_data::k
         notes.push(format!("{undrawn} ground overlays without a picture or a box (LatLonBox)"));
     }
     if over_budget > 0 {
-        notes.push(format!(
-            "{over_budget} ground overlays left out: their pictures don't fit beside the archive in the {} MiB a KMZ is expanded within",
-            rustgis_data::io::BYTES_FLOOR >> 20
-        ));
+        notes.push(format!("{over_budget} ground overlays left out: their pictures don't fit in the memory left to read them"));
     }
     let note = (!notes.is_empty()).then(|| format!("{file_name}: {}", notes.join("; ")));
-    (out, note)
+    Ok((out, note))
 }
 
 /// Draws a layer in the styles its file declares (KML): unique values of its `style` field, each
@@ -15969,10 +16008,53 @@ mod tests {
         super::overlays_drawn(&mut s, "a.kmz", (Vec::new(), 0, 2), false);
         assert_eq!(s.notices_since(mark)[0].loss(), Some(rustgis_data::loss::LossCode::DroppedFeature));
         let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-        assert_eq!(
-            said,
-            ["a.kmz: 2 ground overlays left out: their pictures don't fit beside the archive in the 256 MiB a KMZ is expanded within"]
-        );
+        assert_eq!(said, ["a.kmz: 2 ground overlays left out: their pictures don't fit in the memory left to read them"]);
+    }
+
+    /// Pictures drawn within the room a read from the file leaves: one that fits is drawn and
+    /// takes from the room; one whose decoded size (from its header) or file doesn't fit is left
+    /// out, counted in the one notice, and the others are drawn all the same.
+    #[test]
+    fn overlays_are_drawn_within_the_room_left() {
+        let mut red = tiny_skia::Pixmap::new(64, 64).unwrap();
+        red.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+        let png = red.encode_png().unwrap();
+        let overlay = |name: &str| rustgis_data::kml::GroundOverlay {
+            name: name.into(),
+            href: "red.png".into(),
+            bbox: [10.0, 40.0, 11.0, 41.0],
+            rotation: 0.0,
+        };
+        let found = || (vec![(overlay("A"), Some(png.clone())), (overlay("B"), Some(png.clone()))], 0, 0);
+        // Room for both, for one, and for none.
+        let decoded = 64 * 64 * (4 + 2 * 16) + png.len();
+        let kept = 64 * 64 * 4 * 4;
+        for (room, drawn) in [(Some(usize::MAX), 2), (None, 2), (Some(decoded + kept - 1), 1), (Some(decoded - 1), 0)] {
+            let (out, note) = super::draw_overlays("big.kmz", found(), false, room).unwrap();
+            assert_eq!(out.len(), drawn, "{room:?}");
+            match 2 - drawn {
+                0 => assert_eq!(note, None, "{room:?}"),
+                n => assert_eq!(
+                    note.as_deref(),
+                    Some(
+                        format!("big.kmz: {n} ground overlays left out: their pictures don't fit in the memory left to read them").as_str()
+                    )
+                ),
+            }
+        }
+        // A plain KML's picture beside it, sized by its file before it is read.
+        let dir = std::env::temp_dir().join(format!("rustgis-overlay-room-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("red.png"), &png).unwrap();
+        let kml = dir.join("big.kml").display().to_string();
+        let beside = || (vec![(overlay("A"), None)], 0, 0);
+        assert_eq!(super::draw_overlays(&kml, beside(), true, Some(usize::MAX)).unwrap().0.len(), 1);
+        let (out, note) = super::draw_overlays(&kml, beside(), true, Some(png.len() - 1)).unwrap();
+        assert!(out.is_empty() && note.is_some_and(|n| n.contains("1 ground overlays left out")));
+        // Cancel stops the drawing, said as a cancel, not as a picture that couldn't be read.
+        let _stopped = rustgis_data::progress::also_stop_when(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        assert!(matches!(super::draw_overlays("big.kmz", found(), false, None), Err(rustgis_data::DataError::Cancelled)));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Refuses a sparse KML past the floor when listing its layers, before reading its bytes.

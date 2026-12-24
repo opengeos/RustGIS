@@ -31,10 +31,30 @@ const PACE: usize = 1 << 16;
 /// document's nodes, and the coordinates and values read from it.
 const ELEMENT_WORK: usize = 8;
 
-/// Whether Add Data reads a KML or KMZ of `len` bytes from its file ([`read_file`]): past the size
-/// every computer reads whole.
-pub fn reads_from_file(len: u64) -> bool {
-    len > TEST_ABOVE.with(std::cell::Cell::get).unwrap_or(crate::io::BYTES_FLOOR)
+/// Whether the KML or KMZ at `path` is read from its file ([`read_file`]): past the size every
+/// computer reads whole, or a KMZ whose documents, which the whole read expands together within
+/// that size, expand past it. Their sizes are the archive's claims, read from its list of members:
+/// a claim past the truth costs only the read from the file, which holds the real bytes to the
+/// budget, and one short of it is refused by the whole read, saying to open the document itself.
+pub fn reads_from_file(path: &Path) -> bool {
+    let above = TEST_ABOVE.with(std::cell::Cell::get).unwrap_or(crate::io::BYTES_FLOOR);
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    if meta.len() > above {
+        return true;
+    }
+    let Ok(mut file) = File::open(path) else { return false };
+    let mut head = [0u8; 4];
+    let kmz = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("kmz"))
+        || file.read(&mut head).is_ok_and(|n| head.get(..n).is_some_and(|h| h.starts_with(b"PK\x03\x04")));
+    if !kmz {
+        return false;
+    }
+    // A list that can't be read is the whole read's to refuse, saying why.
+    crate::zip::entries(&mut file, |n| n.to_ascii_lowercase().ends_with(".kml"))
+        .is_ok_and(|docs| docs.iter().fold(0u64, |n, e| n.saturating_add(e.size)) > above)
 }
 
 thread_local! {
@@ -61,6 +81,19 @@ pub fn with_reads_from_file_above<T>(len: u64, f: impl FnOnce() -> T) -> T {
 pub struct FileRead {
     pub layers: Vec<Layer>,
     pub overlays: std::result::Result<Overlays, String>,
+    /// The bytes the whole-read budget leaves beside the layers and a KMZ's pictures, for the
+    /// pictures to be drawn within ([`FileRead::room`]).
+    room: usize,
+    /// The budget, held while the pictures are drawn.
+    _reserved: crate::source::read_budget::Reserved,
+}
+
+impl FileRead {
+    /// What the whole-read budget leaves for the ground overlays' pictures to be drawn in: a plain
+    /// KML's pictures read from beside it, and every picture decoded. Held until this is dropped.
+    pub fn room(&self) -> usize {
+        self.room
+    }
 }
 
 /// Reads the KML or KMZ at `path` from its file ([`FileRead`]), as [`super::read`] reads it whole,
@@ -77,10 +110,14 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
     let mut doc = Doc::open(path, &file_name)?;
     // Each pass parses the same elements, so each may take the document's namespace work.
     let mut namespaces = crate::xml::namespace_budget(usize::try_from(doc.size).unwrap_or(usize::MAX)).saturating_mul(3);
-    let mut opts = Options { file_name: &file_name, budget, namespaces: &mut namespaces };
+    let mut opts = Options { file_name: &file_name, budget, namespaces: &mut namespaces, refusal: &refusal };
 
-    // What the read holds, counted as it grows, each element read refused past the budget.
-    let kept = std::cell::Cell::new(0usize);
+    // What the read holds, counted as it grows, each element read refused past the budget: a
+    // KMZ's list of its documents first.
+    if doc.held > budget {
+        return Err(refusal());
+    }
+    let kept = std::cell::Cell::new(doc.held);
     let keep = |bytes: usize| {
         if bytes > budget {
             return Err(refusal());
@@ -92,12 +129,14 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
     // What a placemark may name from anywhere in the document, and the ground overlays.
     let mut scan = Scan::default();
     let mut reader = Reader::new();
-    walk(&mut doc, opts.again(), Pass::Scan, &[], &|| kept.get(), |found, node, _| {
+    let listed = doc.held;
+    let no_names = HashMap::new();
+    walk(&mut doc, opts.again(), Pass::Scan, &no_names, &|| kept.get(), |found, node, _| {
         scan.collect(&mut reader, node);
         if let Found::FolderName(at) = found {
             scan.folder_name(at, super::text_of(&node.first_element_child().unwrap_or(node)));
         }
-        keep(scan.held.saturating_add(reader.held))
+        keep(listed.saturating_add(scan.held).saturating_add(reader.held))
     })?;
     let strings: HashSet<(&str, &str)> = scan.strings.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
 
@@ -116,11 +155,11 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
             Found::NetworkLink if super::names_a_file(&element) => reader.network_links += 1,
             _ => {}
         }
-        keep(scan.held.saturating_add(reader.held).saturating_add(tally.held))
+        keep(listed.saturating_add(scan.held).saturating_add(reader.held).saturating_add(tally.held))
     })?;
     doc.finish()?;
     reader.add_declared(scan.fields.iter().map(String::as_str));
-    keep(scan.held.saturating_add(reader.held).saturating_add(tally.held))?;
+    keep(listed.saturating_add(scan.held).saturating_add(reader.held).saturating_add(tally.held))?;
 
     // The columns, each typed by its values in its layer, as the whole read types them.
     let has_ids = tally.has_ids;
@@ -149,7 +188,7 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
     let mut again = Reader::new();
     lend(&mut reader, &mut again);
     // What is held besides the columns.
-    let besides = |again: &Reader| scan.held.saturating_add(again.held).saturating_add(tally.held);
+    let besides = |again: &Reader| listed.saturating_add(scan.held).saturating_add(again.held).saturating_add(tally.held);
     let built = std::cell::Cell::new(ReadBuilder::empty_bytes().saturating_mul(KINDS.len()));
     keep(besides(&again).saturating_add(built.get()))?;
     doc.rewind()?;
@@ -173,7 +212,7 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
     lend(&mut again, &mut reader);
     doc.version.check(&doc.file, &file_name)?;
     // A KMZ's pictures, within what the layers leave of the budget.
-    let pictures = budget.saturating_sub(kept.get());
+    let mut room = budget.saturating_sub(kept.get());
 
     let mut layers = Vec::new();
     for (i, &k) in present.iter().enumerate() {
@@ -203,8 +242,8 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
         let styles = tally.used.get(k).into_iter().flatten().filter_map(|id| reader.styles.get(id).map(|s| (id.clone(), *s))).collect();
         layers.push(Layer { dataset, report, styles });
     }
-    let overlays = doc.pictures(scan.overlays, scan.all_overlays, pictures)?;
-    Ok(FileRead { layers, overlays })
+    let overlays = doc.pictures(scan.overlays, scan.all_overlays, &mut room)?;
+    Ok(FileRead { layers, overlays, room, _reserved: reserved })
 }
 
 /// Moves what the passes share (styles, style maps, extended data keys, inline styles, and the
@@ -260,8 +299,8 @@ fn row_values(
 /// What the first pass collects from anywhere in the document.
 #[derive(Default)]
 struct Scan {
-    /// Each folder's name, by the order the folders open in.
-    folders: Vec<String>,
+    /// The names of the folders that have one, by the order the folders open in.
+    folders: HashMap<usize, String>,
     /// The (schema id, field name) pairs the schemas declare `string`.
     strings: HashSet<(String, String)>,
     /// The fields the schemas declare, in order.
@@ -297,16 +336,13 @@ impl Scan {
         }
     }
 
-    /// Keeps the name of the folder opened `at`th.
+    /// Keeps the name of the folder opened `at`th. Counted twice: the later passes hold a copy of
+    /// it while the folder is open.
     fn folder_name(&mut self, at: usize, name: String) {
-        if self.folders.len() <= at {
-            let more = at.saturating_add(1).saturating_sub(self.folders.len());
-            self.held = self.held.saturating_add(more.saturating_mul(size_of::<String>()));
-            self.folders.resize(at.saturating_add(1), String::new());
-        }
-        if let Some(kept) = self.folders.get_mut(at) {
-            self.held = self.held.saturating_sub(kept.len()).saturating_add(name.len());
-            *kept = name;
+        let held = |name: &str| super::kept_bytes(name).saturating_mul(2).saturating_add(size_of::<usize>());
+        self.held = self.held.saturating_add(held(&name));
+        if let Some(old) = self.folders.insert(at, name) {
+            self.held = self.held.saturating_sub(held(&old));
         }
     }
 }
@@ -371,8 +407,10 @@ impl Tally {
 struct Doc {
     file: File,
     version: crate::provenance::FileVersion,
-    /// A KMZ's document, its folder in the archive and the archive's other members.
-    member: Option<(crate::zip::Member<File>, String, Vec<crate::zip::Entry>)>,
+    /// A KMZ's document, and its folder in the archive.
+    member: Option<(crate::zip::Member<File>, String)>,
+    /// About the bytes the archive's list of its documents took while one was chosen.
+    held: usize,
     /// What the document holds, inflated.
     size: u64,
 }
@@ -388,25 +426,28 @@ impl Doc {
             || head.get(..read).is_some_and(|h| h.starts_with(b"PK\x03\x04"));
         if !kmz {
             let size = version.len();
-            return Ok(Doc { file, version, member: None, size });
+            return Ok(Doc { file, version, member: None, held: 0, size });
         }
         let format = |e: String| DataError::Format(format!("{file_name}: {e}"));
-        let entries = crate::zip::entries(&mut file, |_| true).map_err(format)?;
+        // Only the documents, as the whole read takes only them: the pictures are found when
+        // they are copied, and another member, damaged or encrypted, doesn't stop the layers.
+        let entries = crate::zip::entries(&mut file, |n| n.to_ascii_lowercase().ends_with(".kml")).map_err(format)?;
+        let held = entries.iter().map(|e| super::kept_bytes(&e.name).saturating_add(size_of::<crate::zip::Entry>())).sum();
         // doc.kml by convention, else the shallowest .kml.
-        let mut docs: Vec<&crate::zip::Entry> = entries.iter().filter(|e| e.name.to_ascii_lowercase().ends_with(".kml")).collect();
+        let mut docs: Vec<&crate::zip::Entry> = entries.iter().collect();
         docs.sort_by_key(|e| (!e.name.eq_ignore_ascii_case("doc.kml"), e.name.matches('/').count(), e.name.clone()));
         let entry = docs.first().map(|e| (*e).clone()).ok_or_else(|| format("no .kml document in the archive".into()))?;
         let dir = entry.name.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
         let size = entry.size;
         // Read a window at a time, never held whole: each pass reads it again from its start.
         let member = crate::zip::Member::new(file.try_clone()?, entry).map_err(format)?.held_whole_up_to(0);
-        Ok(Doc { file, version, member: Some((member, dir, entries)), size })
+        Ok(Doc { file, version, member: Some((member, dir)), held, size })
     }
 
     /// Reads it again from its start.
     fn rewind(&mut self) -> Result<()> {
         match &mut self.member {
-            Some((member, _, _)) => member.start_again(),
+            Some((member, _)) => member.start_again(),
             None => {
                 self.file.seek(SeekFrom::Start(0))?;
             }
@@ -416,7 +457,7 @@ impl Doc {
 
     /// Checks a KMZ's document was whole (its size and checksum), once read to its end.
     fn finish(&mut self) -> Result<()> {
-        if let Some((member, _, _)) = &mut self.member {
+        if let Some((member, _)) = &mut self.member {
             member.finish().map_err(DataError::Format)?;
         }
         Ok(())
@@ -425,22 +466,46 @@ impl Doc {
     /// The ground overlays laid out, with a KMZ's pictures copied within `room` bytes and within
     /// the size every computer reads ([`Overlays`]); another document names its pictures by `href`
     /// only. Cancel is looked at between pictures.
-    fn pictures(&self, overlays: Vec<Option<GroundOverlay>>, all: usize, room: usize) -> Result<std::result::Result<Overlays, String>> {
+    fn pictures(
+        &self,
+        overlays: Vec<Option<GroundOverlay>>,
+        all: usize,
+        room: &mut usize,
+    ) -> Result<std::result::Result<Overlays, String>> {
         let mut out = Vec::new();
         let mut undrawn = all.saturating_sub(MAX_OVERLAYS);
         let mut over_budget = 0usize;
-        let mut left = usize::try_from(crate::io::BYTES_FLOOR).unwrap_or(usize::MAX).min(room);
+        let floor = usize::try_from(crate::io::BYTES_FLOOR).unwrap_or(usize::MAX);
+        let mut left = floor.min(*room);
+        // A KMZ's members the overlays name, by their paths relative to the document, listed
+        // (only them) when the first is needed: a damaged or encrypted one is said for the
+        // overlays, and the layers are read all the same.
+        let named = |dir: &str, href: &str| [format!("{dir}{href}").to_ascii_lowercase(), href.to_ascii_lowercase()];
+        let entries = match &self.member {
+            Some((_, dir)) => {
+                let wanted: HashSet<String> = overlays.iter().flatten().flat_map(|o| named(dir, o.href.trim_start_matches("./"))).collect();
+                if wanted.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut file = &self.file;
+                    match crate::zip::entries(&mut file, |n| wanted.contains(&n.to_ascii_lowercase())) {
+                        Ok(entries) => entries,
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+            }
+            None => Vec::new(),
+        };
         for overlay in overlays {
             crate::progress::check()?;
             let Some(overlay) = overlay else {
                 undrawn += 1;
                 continue;
             };
-            let Some((_, dir, entries)) = &self.member else {
+            let Some((_, dir)) = &self.member else {
                 out.push((overlay, None));
                 continue;
             };
-            // A KMZ's picture, by its path relative to the document.
             let href = overlay.href.trim_start_matches("./");
             let want = format!("{dir}{href}");
             let found = entries.iter().find(|e| e.name.eq_ignore_ascii_case(&want) || e.name.eq_ignore_ascii_case(href));
@@ -457,6 +522,8 @@ impl Doc {
             };
             out.push((overlay, picture));
         }
+        // What the pictures took is held with them.
+        *room = room.saturating_sub(floor.min(*room).saturating_sub(left));
         Ok(Ok((out, undrawn, over_budget)))
     }
 }
@@ -464,7 +531,7 @@ impl Doc {
 impl Read for Doc {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         match &mut self.member {
-            Some((member, _, _)) => member.read(buf),
+            Some((member, _)) => member.read(buf),
             None => self.file.read(buf),
         }
     }
@@ -476,12 +543,14 @@ struct Options<'a> {
     file_name: &'a str,
     budget: usize,
     namespaces: &'a mut u64,
+    /// The refusal past the budget.
+    refusal: &'a dyn Fn() -> DataError,
 }
 
 impl Options<'_> {
     /// The options for another pass, which takes namespace work from the same budget.
     fn again(&mut self) -> Options<'_> {
-        Options { file_name: self.file_name, budget: self.budget, namespaces: self.namespaces }
+        Options { file_name: self.file_name, budget: self.budget, namespaces: self.namespaces, refusal: self.refusal }
     }
 }
 
@@ -511,8 +580,9 @@ struct Frame {
     /// The depth the walk visits its children at, when it does: those of the document, of `kml`,
     /// `Document` and `Folder` elements it visits, within [`MAX_DEPTH`].
     walk: Option<usize>,
-    /// The namespace declarations it makes.
+    /// The namespace declarations it makes, and the bytes they hold.
     declared: usize,
+    declared_bytes: usize,
     /// A folder the walk visits: the order it opened in, and whether its first `name` was met.
     folder: Option<(usize, bool)>,
 }
@@ -526,7 +596,7 @@ fn walk(
     doc: &mut Doc,
     mut opts: Options<'_>,
     pass: Pass,
-    folder_names: &[String],
+    folder_names: &HashMap<usize, String>,
     held: &dyn Fn() -> usize,
     mut found: impl FnMut(Found, Node<'_, '_>, &[String]) -> Result<()>,
 ) -> Result<()> {
@@ -542,13 +612,15 @@ fn walk(
     let mut frames: Vec<Frame> = Vec::new();
     // The namespace declarations of the open elements, as (attribute name, value as written).
     let mut namespaces: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+    // The bytes they hold, within the budget with what the read holds besides.
+    let mut namespace_bytes = 0usize;
     let mut folders: Vec<String> = Vec::new();
     let mut opened = 0usize;
     // An element being read alone: what it is, and the depth it opened at.
     let mut capture: Option<(Found, usize)> = None;
     let mut elements = false;
     loop {
-        let room = opts.budget.saturating_sub(held()) / ELEMENT_WORK;
+        let room = opts.budget.saturating_sub(held().saturating_add(namespace_bytes)) / ELEMENT_WORK;
         xml.get_mut().start_event(room);
         buf.clear();
         let event = match xml.read_event_into(&mut buf) {
@@ -577,6 +649,7 @@ fn walk(
             // An element closes.
             let Some(frame) = frames.pop() else { continue };
             namespaces.truncate(namespaces.len().saturating_sub(frame.declared));
+            namespace_bytes = namespace_bytes.saturating_sub(frame.declared_bytes);
             if frame.folder.is_some() && pass != Pass::Scan {
                 folders.pop();
             }
@@ -601,7 +674,7 @@ fn walk(
             Some(parent) => parent.walk,
             None => Some(0),
         };
-        let mut frame = Frame { walk: None, declared: 0, folder: None };
+        let mut frame = Frame { walk: None, declared: 0, declared_bytes: 0, folder: None };
         if capture.is_none() {
             if let Some(at) = visited {
                 if matches!(local, "Folder" | "Document" | "kml") {
@@ -610,7 +683,7 @@ fn walk(
                 if local == "Folder" {
                     frame.folder = Some((opened, false));
                     if pass != Pass::Scan {
-                        folders.push(folder_names.get(opened).cloned().unwrap_or_default());
+                        folders.push(folder_names.get(&opened).cloned().unwrap_or_default());
                     }
                     opened += 1;
                 }
@@ -656,8 +729,14 @@ fn walk(
             for attribute in e.attributes().with_checks(false).flatten() {
                 let key = attribute.key.as_ref();
                 if key == "xmlns" || key.starts_with("xmlns:") {
+                    let bytes = key.len().saturating_add(attribute.value.len()).saturating_add(size_of::<(Vec<u8>, Vec<u8>)>());
+                    if held().saturating_add(namespace_bytes).saturating_add(bytes) > opts.budget {
+                        return Err((opts.refusal)());
+                    }
                     namespaces.push((key.as_bytes().to_vec(), attribute.value.as_bytes().to_vec()));
+                    namespace_bytes = namespace_bytes.saturating_add(bytes);
                     frame.declared += 1;
+                    frame.declared_bytes = frame.declared_bytes.saturating_add(bytes);
                 }
             }
         }
@@ -1088,6 +1167,85 @@ mod tests {
             assert!(e.contains("the whole-read budget"), "{file_name}: {e}");
             same(file_name, text.as_bytes());
         }
+    }
+
+    /// A KMZ is read from its file past the size every computer reads whole, by the archive's
+    /// size or by what its documents expand to, as the archive lists them.
+    #[test]
+    fn a_kmz_is_read_from_its_file_by_what_its_documents_expand_to() {
+        let dir = std::env::temp_dir().join(format!("rustgis-kml-route-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let doc = format!(
+            "<kml {NS}><Document>{}</Document></kml>",
+            "<Placemark><Point><coordinates>1,1</coordinates></Point></Placemark>".repeat(200)
+        );
+        let path = dir.join("big.kmz");
+        std::fs::write(&path, crate::zip::write(&[("doc.kml".into(), doc.clone().into_bytes())]).unwrap()).unwrap();
+        let archive = std::fs::metadata(&path).unwrap().len();
+        let expands = doc.len() as u64;
+        assert!(archive < expands);
+        assert!(!with_reads_from_file_above(expands, || reads_from_file(&path)));
+        // Under the size by its length, past it by its document.
+        let between = archive.max(expands / 2);
+        assert!(between >= archive && between < expands);
+        assert!(with_reads_from_file_above(between, || reads_from_file(&path)));
+        let plain = dir.join("small.kml");
+        std::fs::write(&plain, &doc).unwrap();
+        assert!(!with_reads_from_file_above(expands, || reads_from_file(&plain)));
+        assert!(with_reads_from_file_above(expands - 1, || reads_from_file(&plain)));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A member of a KMZ that isn't its document, encrypted, doesn't stop its layers: only a
+    /// picture an overlay names is looked for, and one that can't be read is said for the overlays.
+    #[test]
+    fn an_encrypted_member_doesnt_stop_the_layers() {
+        let doc = format!(
+            r#"<kml {NS}><Document><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark><GroundOverlay><name>G</name><Icon><href>secret.png</href></Icon><LatLonBox><north>1</north><south>0</south><east>1</east><west>0</west></LatLonBox></GroundOverlay></Document></kml>"#
+        );
+        let mut kmz = crate::zip::write(&[("doc.kml".into(), doc.into_bytes()), ("secret.png".into(), b"png".to_vec())]).unwrap();
+        // The second central directory entry marked encrypted (general purpose flag bit 0).
+        let central: Vec<usize> = kmz.windows(4).enumerate().filter(|(_, w)| *w == b"PK\x01\x02").map(|(i, _)| i).collect();
+        let second = *central.get(1).unwrap();
+        kmz[second + 8] |= 1;
+        let read = from_file("locked.kmz", &kmz).unwrap();
+        assert_eq!(read.layers.len(), 1);
+        let e = read.overlays.err().unwrap();
+        assert!(e.contains("encrypted"), "{e}");
+    }
+
+    /// The namespaces declared around what is read count in the budget while they are in scope.
+    #[test]
+    fn declared_namespaces_are_held_to_the_budget() {
+        let value = "u".repeat(4 << 10);
+        let open: String = (0..40).map(|i| format!(r#"<x:e{i} xmlns:n{i}="{value}" xmlns:x="x">"#)).collect();
+        let close: String = (0..40).rev().map(|i| format!("</x:e{i}>")).collect();
+        let text = format!(
+            "<kml {NS}><Document>{open}{close}<Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"
+        );
+        let e =
+            crate::source::read_budget::with_bytes_for_test(64 << 10, || from_file("ns.kml", text.as_bytes())).err().unwrap().to_string();
+        assert!(e.contains("the whole-read budget"), "{e}");
+        same("ns.kml", text.as_bytes());
+    }
+
+    /// A style map of an id seen before replaces it, and what the reader counts follows it.
+    #[test]
+    fn a_style_map_replaced_counts_the_one_kept() {
+        let held = |maps: &[&str]| {
+            let maps: String = maps
+                .iter()
+                .map(|url| format!(r#"<StyleMap id="m"><Pair><key>normal</key><styleUrl>#{url}</styleUrl></Pair></StyleMap>"#))
+                .collect();
+            let text = format!("<kml {NS}><Document>{maps}</Document></kml>");
+            let doc = roxmltree::Document::parse(&text).unwrap();
+            let mut reader = Reader::new();
+            reader.collect_styles(doc.root_element());
+            reader.held
+        };
+        let long = "l".repeat(1000);
+        assert_eq!(held(&["s", &long]), held(&[&long]));
+        assert_eq!(held(&[&long, "s"]), held(&["s"]));
     }
 
     /// Cancel is looked at between pieces of the document.

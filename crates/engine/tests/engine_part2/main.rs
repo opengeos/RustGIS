@@ -13870,7 +13870,8 @@ fn large_kml_and_kmz_files_add_as_they_do_read_whole() {
     let kmz_path = dir.join("places.kmz");
     std::fs::write(&kmz_path, rustgis_data::zip::write(&[("doc.kml".into(), kml.as_bytes().to_vec())]).unwrap()).unwrap();
     for path in [&kml_path, &kmz_path] {
-        for params in [json!({"path": path}), json!({"path": path, "layer": "points"})] {
+        let mut whole_notices = Vec::new();
+        for params in [json!({"path": path}), json!({"path": path, "layer": "points"}), json!({"path": path, "layer": "lines"})] {
             let added = |large: bool| {
                 let mut s = new_session(Project::default());
                 let mark = s.notice_mark();
@@ -13895,6 +13896,21 @@ fn large_kml_and_kmz_files_add_as_they_do_read_whole() {
             };
             let (layers, notices) = added(true);
             assert!(!layers.is_empty(), "{params}");
+            // What the document says, it says whichever layer is picked, the second one too
+            // (ground overlays are drawn only with the whole file, and say so, and what a layer
+            // says is said with that layer).
+            if params.get("layer").is_none() {
+                whole_notices = notices
+                    .iter()
+                    .filter(|n| !n.contains("layer") && !n.contains("picture") && !n.starts_with("places points"))
+                    .cloned()
+                    .collect();
+                assert!(!whole_notices.is_empty(), "{notices:?}");
+            } else {
+                for said in &whole_notices {
+                    assert!(notices.contains(said), "{params}: {said} not in {notices:?}");
+                }
+            }
             assert_eq!((layers, notices), added(false), "{params}");
         }
     }

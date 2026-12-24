@@ -79,7 +79,12 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
     match rest.get("type").and_then(Json::as_str) {
         Some("FeatureCollection") => {}
         // A CityJSON model named .json, which is read whole: refused by its size, as before.
-        Some("CityJSON") => return Err(DataError::Format(super::file_too_large(&path.to_string_lossy(), len, super::max_bytes()))),
+        Some("CityJSON") => {
+            let refused = super::file_too_large(&path.to_string_lossy(), len, super::max_bytes());
+            return Err(DataError::Format(format!(
+                "{refused} It is a CityJSON model: renamed .city.json, it opens as one, within the same limit."
+            )));
+        }
         // Read whole as one value, which the file's size limit keeps within memory.
         Some(kind) => {
             return Err(DataError::Format(format!(
@@ -93,10 +98,10 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
         None => return Err(DataError::Format("GeoJSON: missing \"type\"".into())),
     }
     version.check(&file, "GeoJSON")?;
-    super::finish_collection(name, &rest, members, scan, budget, |ranges| {
+    super::finish_collection(name, &rest, members, scan, budget, |ranges, room| {
         let total = ranges.iter().fold(0usize, |n, (start, end)| n.saturating_add(end.saturating_sub(*start)));
         crate::progress::begin(total);
-        SecondPass { file: BufReader::with_capacity(BUFFER, file), version, at: None, ranges: ranges.into_iter(), limit }
+        SecondPass { file: BufReader::with_capacity(BUFFER, file), version, at: None, ranges: ranges.into_iter(), room }
     })
 }
 
@@ -211,10 +216,12 @@ impl<'de> Visitor<'de> for Top<'_> {
                     FeaturesMember::Other(value) => {
                         members.record(0);
                         root_bytes = root_bytes.saturating_add(key_bytes).saturating_add(super::geojson_decoded_bytes(&value));
-                        rest.insert(key, value);
-                        if let Err(error) = self.scan.root_workspace(root_bytes) {
+                        // The root's own storage too, counted before it grows.
+                        let map = super::json_map_blocks(rest.len().saturating_add(1));
+                        if let Err(error) = self.scan.root_workspace(root_bytes.saturating_add(map)) {
                             return Err(self.fail(error));
                         }
+                        rest.insert(key, value);
                     }
                 }
                 continue;
@@ -224,7 +231,10 @@ impl<'de> Visitor<'de> for Top<'_> {
             self.cursor.clear();
             let text = allocation_block(raw.get().len());
             let decode = super::json_decode_workspace(raw.get().as_bytes());
-            if let Err(error) = self.scan.root_workspace(root_bytes.saturating_add(key_bytes).saturating_add(text).saturating_add(decode)) {
+            // The root's own storage too, as it will be once the member is in, counted before.
+            let map = super::json_map_blocks(rest.len().saturating_add(1));
+            let planned = root_bytes.saturating_add(key_bytes).saturating_add(text).saturating_add(decode).saturating_add(map);
+            if let Err(error) = self.scan.root_workspace(planned) {
                 return Err(self.fail(error));
             }
             let value: Json = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
@@ -235,10 +245,12 @@ impl<'de> Visitor<'de> for Top<'_> {
                 .saturating_sub(replaced.as_ref().map_or(0, |v| super::geojson_decoded_bytes(v).saturating_add(key_bytes)))
                 .saturating_add(key_bytes)
                 .saturating_add(value_bytes);
-            if let Err(error) = self.scan.root_workspace(root_bytes) {
+            if let Err(error) = self.scan.root_workspace(root_bytes.saturating_add(super::json_map_blocks(rest.len()))) {
                 return Err(self.fail(error));
             }
         }
+        // What follows the root (white space) isn't held: read whatever its length.
+        self.cursor.clear();
         Ok((rest, members))
     }
 }
@@ -292,13 +304,12 @@ impl<'de> Visitor<'de> for Features<'_> {
                 return Err(serde::de::Error::custom("GeoJSON feature read"));
             }
             drop(raw);
-            if count.is_multiple_of(PACE) {
-                let step = crate::progress::step(usize::try_from(end.saturating_sub(paced_to)).unwrap_or(usize::MAX));
-                paced_to = end;
-                if let Err(error) = step {
-                    *self.failure = Some(error);
-                    return Err(serde::de::Error::custom("cancelled"));
-                }
+            // Cancel is looked at after each feature, and its bytes counted for the progress.
+            let step = crate::progress::step(usize::try_from(end.saturating_sub(paced_to)).unwrap_or(usize::MAX));
+            paced_to = end;
+            if let Err(error) = step {
+                *self.failure = Some(error);
+                return Err(serde::de::Error::custom("cancelled"));
             }
             count += 1;
         }
@@ -318,7 +329,9 @@ impl<'de> Visitor<'de> for Features<'_> {
             self.cursor.allow(self.room.saturating_sub(bytes));
             let raw = map.next_value::<Box<RawValue>>()?;
             self.cursor.clear();
-            let decode = allocation_block(raw.get().len()).saturating_add(super::json_decode_workspace(raw.get().as_bytes()));
+            let decode = allocation_block(raw.get().len())
+                .saturating_add(super::json_decode_workspace(raw.get().as_bytes()))
+                .saturating_add(super::json_map_blocks(members.len().saturating_add(1)));
             if bytes.saturating_add(decode) > self.room {
                 *self.failure = Some(one_too_large("GeoJSON"));
                 return Err(serde::de::Error::custom("GeoJSON features member"));
@@ -365,9 +378,6 @@ impl Features<'_> {
     }
 }
 
-/// Features between progress counts while the file is read.
-const PACE: u64 = 4096;
-
 /// The second pass: each feature read again from its place, once the schema is known.
 struct SecondPass {
     file: BufReader<File>,
@@ -375,13 +385,15 @@ struct SecondPass {
     /// Where the file is read to, when known.
     at: Option<u64>,
     ranges: std::vec::IntoIter<(usize, usize)>,
-    limit: usize,
+    /// What the columns built so far leave of the budget, set by the reader before each feature.
+    room: Rc<Cell<usize>>,
 }
 
 impl SecondPass {
     fn next_row(&mut self, start: usize, end: usize) -> Result<(GeoJsonRow<'static>, usize)> {
         let len = end.saturating_sub(start);
-        if allocation_block(len) > self.limit {
+        // Its text, within what the columns leave, refused before it is read.
+        if allocation_block(len) > self.room.get() {
             return Err(one_too_large("GeoJSON"));
         }
         // Features sit a separator apart, so the next one is a little way on: skipped to within
@@ -517,11 +529,10 @@ mod tests {
             let other = path.with_file_name(name);
             std::fs::write(&other, text).unwrap();
             let refused = super::super::with_max_bytes(64, || super::super::read_path(&other)).unwrap_err().to_string();
-            assert_eq!(
-                refused,
-                super::super::file_too_large(&other.to_string_lossy(), std::fs::metadata(&other).unwrap().len(), 64),
-                "{name}"
-            );
+            let too_large = super::super::file_too_large(&other.to_string_lossy(), std::fs::metadata(&other).unwrap().len(), 64);
+            assert!(refused.starts_with(&too_large), "{name}: {refused}");
+            // A CityJSON model says how to open it as one.
+            assert_eq!(refused.contains("renamed .city.json"), name == "model.json", "{name}: {refused}");
         }
     }
 
@@ -553,6 +564,31 @@ mod tests {
         let (_dir, path) = file(cut);
         let expected = super::super::read_geojson(cut, "sites").unwrap_err().to_string();
         assert_eq!(read_limited(&path, false, 64 << 20).unwrap_err().to_string(), expected);
+    }
+
+    /// Cancel is looked at after each feature read from the file.
+    #[test]
+    fn cancel_stops_the_read() {
+        let features = vec![POINT; 2000].join(",");
+        let (_dir, path) = file(&format!(r#"{{"type":"FeatureCollection","features":[{features}]}}"#));
+        let probe = crate::progress::tests::Counted::cancelling_after(1);
+        let _installed = crate::progress::install(Some(probe));
+        let e = read_limited(&path, false, 64 << 20).err();
+        assert!(matches!(e, Some(DataError::Cancelled)), "{e:?}");
+    }
+
+    /// What follows the document, and what comes before it, is read whatever its length: white
+    /// space past the room the last member left, and before the document past its first piece.
+    #[test]
+    fn white_space_around_the_document_is_read_whatever_its_length() {
+        let blank = "\n".repeat(256 << 10);
+        let after = format!(r#"{{"type":"FeatureCollection","features":[{POINT}]}}{blank}"#);
+        let (_dir, path) = file(&after);
+        assert_eq!(read_limited(&path, false, 128 << 10).unwrap(), super::super::read_geojson(&after, "sites").unwrap());
+        let before = format!("{}{{\"type\":\"FeatureCollection\",\"features\":[{POINT}]}}", " ".repeat(4096));
+        let (_dir, path) = file(&before);
+        let (ds, _) = super::super::with_max_bytes(64, || super::super::read_import(super::super::ReadInput::path(&path))).unwrap();
+        assert_eq!(ds.features.len(), 1);
     }
 
     /// The whole-read budget's refusal says how to change it.

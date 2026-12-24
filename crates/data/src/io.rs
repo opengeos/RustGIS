@@ -2990,7 +2990,7 @@ fn read_geojson_impl(text: &str, name: &str, budget: GeoJsonBudget, collections:
         CollectionScan { start: text.as_ptr() as usize, limit, summary, paste_budget: budget.paste, ..CollectionScan::default() };
     match stream_features(text, &mut scan) {
         Ok((rest, members)) => match rest.get("type").and_then(Json::as_str) {
-            Some("FeatureCollection") => finish_collection(name, &rest, members, scan, budget, |ranges| {
+            Some("FeatureCollection") => finish_collection(name, &rest, members, scan, budget, |ranges, _room| {
                 ranges.into_iter().map(|(start, end)| {
                     text.get(start..end)
                         .map(|value| (GeoJsonRow::Raw(value), 0))
@@ -3019,7 +3019,7 @@ fn finish_collection<'a, I: Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>>(
     members: FeatureMembers,
     mut scan: CollectionScan,
     budget: GeoJsonBudget,
-    second_pass: impl FnOnce(Vec<(usize, usize)>) -> I,
+    second_pass: impl FnOnce(Vec<(usize, usize)>, std::rc::Rc<std::cell::Cell<usize>>) -> I,
 ) -> Result<(Dataset, ReadReport, bool)> {
     if let Some(error) = scan.refused.take() {
         return Err(error);
@@ -3056,8 +3056,10 @@ fn finish_collection<'a, I: Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>>(
     }
     let staging = crate::memory::allocation_block(scan.ranges.capacity().saturating_mul(size_of::<(usize, usize)>()));
     let skipped_collection = scan.summary.skipped_collection;
-    let rows = second_pass(scan.ranges);
-    let (ds, report) = finish_geojson(name, rest, scan.summary, budget, staging, 0, rows)?;
+    // What the columns leave of the budget, set before each feature is read again.
+    let room = std::rc::Rc::new(std::cell::Cell::new(budget.limit()));
+    let rows = second_pass(scan.ranges, room.clone());
+    let (ds, report) = finish_geojson(name, rest, scan.summary, budget, staging, 0, Some(&room), rows)?;
     Ok((ds, said(report), skipped_collection))
 }
 
@@ -4723,6 +4725,7 @@ fn finish_geojson<'a>(
     budget: GeoJsonBudget,
     staging: usize,
     initial_rows: usize,
+    room: Option<&std::cell::Cell<usize>>,
     rows: impl Iterator<Item = Result<(GeoJsonRow<'a>, usize)>>,
 ) -> Result<(Dataset, ReadReport)> {
     let CollectionSummary { schema, kept, mut skipped, members, collections, skipped_collection: _ } = summary;
@@ -4785,7 +4788,14 @@ fn finish_geojson<'a>(
     // Only features kept count toward the heights dropped. Split rows share the input row ID.
     let (mut zm, mut mixed, mut id) = (0usize, 0usize, 0u64);
     let mut zm_by_kind = [false; 3];
-    for row in rows {
+    let mut rows = rows;
+    loop {
+        // A reader that reads each feature's text as it is asked for it reads within what the
+        // columns built so far leave.
+        if let Some(room) = room {
+            room.set(left.saturating_sub(builder.held_bytes()));
+        }
+        let Some(row) = rows.next() else { break };
         crate::progress::check()?;
         let (row, staged_rows) = row?;
         let row_limit = left.checked_sub(staged_rows).ok_or_else(too_large)?;
@@ -4972,7 +4982,7 @@ fn read_geojson_value_budget(
         Ok((GeoJsonRow::Parsed(row), decoded))
     });
     let skipped_collection = summary.skipped_collection;
-    let (ds, mut report) = finish_geojson(name, &top, summary, budget, 0, initial_rows, rows)?;
+    let (ds, mut report) = finish_geojson(name, &top, summary, budget, 0, initial_rows, None, rows)?;
     if names_point_clouds {
         report.messages.push(crate::loss::Note::plain(crate::vpc::NAMES_POINT_CLOUDS));
     }
