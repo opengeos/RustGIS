@@ -155,6 +155,22 @@ impl Zm {
         }
     }
 
+    /// A copy, its values reserved fallibly, so a large copy can give an allocation error where
+    /// `clone` would end the program.
+    pub(crate) fn try_clone(&self) -> Result<Zm, std::collections::TryReserveError> {
+        let values = match &self.values {
+            Values::One(one) => Values::One(*one),
+            Values::Two(two) => Values::Two(*two),
+            Values::Many(many) => {
+                let mut copy = Vec::new();
+                copy.try_reserve_exact(many.len())?;
+                copy.extend_from_slice(many);
+                Values::Many(copy.into_boxed_slice())
+            }
+        };
+        Ok(Zm { values, has: self.has, of: self.of })
+    }
+
     /// The memory its values take outside it, as `block` rounds an allocation: none for the one
     /// or two of a point.
     pub(crate) fn heap_bytes(&self, block: &impl Fn(usize) -> usize) -> usize {
@@ -220,6 +236,16 @@ impl Shape {
         }
         zm.of = layout(&geometry);
         Ok(Shape(Entry::Tall(Box::new(Tall { geometry, zm }))))
+    }
+
+    /// A copy of the entry, its geometry's and its values' buffers reserved fallibly
+    /// ([`Geometry::try_clone`]); the fixed few bytes an entry with heights or measures keeps
+    /// them in are allocated as `Box` allocates.
+    pub(crate) fn try_clone(&self) -> Result<Shape, std::collections::TryReserveError> {
+        Ok(Shape(match &self.0 {
+            Entry::Flat(geometry) => Entry::Flat(geometry.try_clone()?),
+            Entry::Tall(tall) => Entry::Tall(Box::new(Tall { geometry: tall.geometry.try_clone()?, zm: tall.zm.try_clone()? })),
+        }))
     }
 
     /// Its places in x and y.
@@ -372,14 +398,24 @@ mod tests {
     }
 
     #[test]
-    fn a_feature_s_values_stay_only_with_a_geometry_of_as_many_vertices() {
-        let zm = || Some(Box::new(Zm::new(Some(vec![1.0, 2.0]), None).unwrap()));
+    fn a_feature_s_values_stay_only_with_the_geometry_they_were_given_with() {
+        // As a feature carries them: taken off a line of two vertices.
+        let zm = || Shape::into_feature(Shape::with_zm(line(2), Zm::new(Some(vec![1.0, 2.0]), None).unwrap()).ok()).1;
         let kept = Shape::of_feature(Some(line(2)), zm()).unwrap();
         assert_eq!(kept.zm().and_then(Zm::z), Some(&[1.0, 2.0][..]));
         assert_eq!(Shape::into_feature(Some(kept)), (Some(line(2)), zm()));
+        // Its vertices moved, they are still its own.
+        let moved = line(2).map_coords(&|c| Coord::new(c.x + 5.0, c.y));
+        assert_eq!(Shape::of_feature(Some(moved.clone()), zm()).unwrap().zm().and_then(Zm::z), Some(&[1.0, 2.0][..]));
+        // Not with more vertices, as many of another kind, or none.
         assert_eq!(Shape::of_feature(Some(line(3)), zm()), Some(Shape::flat(line(3))));
+        let points = Geometry::MultiPoint(vec![Coord::new(0.0, 0.0); 2]);
+        assert_eq!(Shape::of_feature(Some(points.clone()), zm()), Some(Shape::flat(points)));
         assert_eq!(Shape::of_feature(None, zm()), None);
         assert_eq!(Shape::into_feature(None), (None, None));
+        // Nor values never given with a geometry.
+        let loose = Some(Box::new(Zm::new(Some(vec![1.0, 2.0]), None).unwrap()));
+        assert_eq!(Shape::of_feature(Some(line(2)), loose), Some(Shape::flat(line(2))));
     }
 
     /// Row `key`'s geometry: a line whose heights and measures say which row and which vertex

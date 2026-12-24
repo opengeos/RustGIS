@@ -1241,9 +1241,13 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         }
         // Shift without a shown anchor acts as a plain click, even when Ctrl/Cmd is also held.
         let mode = if !mods.shift && mods.command { if is_selected(&row) { "remove" } else { "add" } } else { "new" };
+        // Every row the Selected only view shows is already selected, so a plain click has
+        // nothing to pick: it leaves the selection as it is, keeping the other rows in the
+        // view and this one where the second click of a double-click finds it (#5547).
+        let picked = if selected_only && mode == "new" { Vec::new() } else { vec![row] };
         // This row becomes the anchor: Ctrl or Cmd too, so a Shift range that follows starts
         // from the row last clicked rather than from an older one.
-        (vec![row], mode, Anchor::new(key, table_instance, ds, row))
+        (picked, mode, Anchor::new(key, table_instance, ds, row))
     };
     // The place and field of the cell clicked.
     let mut pressed: Option<(usize, Option<usize>)> = None;
@@ -1268,10 +1272,14 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     let mut by_other_name = false;
     // The row right-clicked, or whose menu is open.
     let mut menu_row: Option<rowmenu::RowAt> = None;
-    egui::ScrollArea::horizontal().show(ui, |ui| {
+    // Each table scrolls by itself: another one shown starts at its first row and column. By the
+    // project too, as another one's standalone tables have the same ids.
+    let scroll = (key, app.session.opened);
+    egui::ScrollArea::horizontal().id_salt(scroll).show(ui, |ui| {
         // The table's width on screen.
         let view = ui.clip_rect().x_range();
         let mut tb = TableBuilder::new(ui)
+            .id_salt(scroll)
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
@@ -1685,14 +1693,17 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         if let Some(a) = anchor {
             app.table.anchor = Some(a);
         }
-        match key {
-            ViewKey::Layer(_) => {
-                let _ = app.run("select.rows", json!({"layer": layer_id, "rows": rows, "mode": mode}));
-            }
-            // A standalone table's selection is the view's own: no command, no Undo step.
-            ViewKey::Table(id) => {
-                if let Some(tb) = app.session.project.table(id) {
-                    app.table.select_table_rows(tb, &rows, mode);
+        // A plain click in the Selected only view picks nothing: its rows are all selected.
+        if !rows.is_empty() {
+            match key {
+                ViewKey::Layer(_) => {
+                    let _ = app.run("select.rows", json!({"layer": layer_id, "rows": rows, "mode": mode}));
+                }
+                // A standalone table's selection is the view's own: no command, no Undo step.
+                ViewKey::Table(id) => {
+                    if let Some(tb) = app.session.project.table(id) {
+                        app.table.select_table_rows(tb, &rows, mode);
+                    }
                 }
             }
         }
@@ -2027,6 +2038,75 @@ mod tests {
         h.run_steps(2);
         assert_eq!(indices(h.state()), [2, 1]);
         assert!(h.query_by_label("Aardvark parcel").is_some());
+    }
+
+    /// A table opened for another layer starts at its first row and column, and one gone back to is
+    /// where it was left (#5545). A new project's table with the id of the last one's starts afresh.
+    #[test]
+    fn each_table_has_its_own_scroll_position() {
+        use egui_kittest::kittest::NodeT;
+        let columns = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"];
+        let dataset = |name: &str| {
+            let mut ds = Dataset::new(name, rustgis_engine::data::GeometryType::None, fields(&columns));
+            for row in 0..200 {
+                ds.push(None, columns.iter().map(|c| V::Text(format!("{name} {c} {row}"))).collect());
+            }
+            ds
+        };
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let [cities, countries] = ["Cities", "Countries"].map(|name| app.session.map_mut().add_dataset(dataset(name)));
+        app.session.table_layer = Some(cities);
+        let mut h = egui_kittest::Harness::builder().with_size(vec2(1000.0, 800.0)).build_ui_state(
+            |ui, app: &mut RustGisApp| {
+                app.logic(&ui.ctx().clone());
+                show(app, ui);
+            },
+            app,
+        );
+        h.run_steps(3);
+        let first = h.get_by_label("Cities a 0").rect().min;
+        let scrolled = |h: &mut egui_kittest::Harness<'_, RustGisApp>| {
+            h.hover_at(first + vec2(200.0, 40.0));
+            h.event(egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(-300.0, -1000.0),
+                modifiers: egui::Modifiers::NONE,
+                phase: egui::TouchPhase::Move,
+                source: egui::MouseWheelSource::Wheel,
+            });
+            h.run_steps(10);
+        };
+        // The cells on screen and where they are, which both scroll offsets decide.
+        let cells = |h: &egui_kittest::Harness<'_, RustGisApp>, name: &str| -> Vec<_> {
+            h.get_all_by_label_contains(&format!("{name} ")).map(|cell| (cell.accesskit_node().label(), cell.rect().min)).collect()
+        };
+        let x = |h: &egui_kittest::Harness<'_, RustGisApp>| h.get_by_label("f").rect().min.x;
+        let unscrolled = x(&h);
+        scrolled(&mut h);
+        assert!(h.query_by_label("Cities a 0").is_none(), "scrolled down");
+        assert!(x(&h) < unscrolled, "scrolled sideways");
+        let left = cells(&h, "Cities");
+        let open = |h: &mut egui_kittest::Harness<'_, RustGisApp>, layer: u32| {
+            h.state_mut().run("table.open", json!({"layer": layer})).unwrap();
+            h.run_steps(3);
+        };
+        open(&mut h, countries);
+        assert_eq!(h.query_by_label("Countries a 0").map(|cell| cell.rect().min), Some(first), "its first row and column");
+        open(&mut h, cities);
+        assert_eq!(cells(&h, "Cities"), left, "where it was left");
+
+        let mut first_cell = None;
+        for name in ["Old", "New"] {
+            h.state_mut().run("project.new", json!({})).unwrap();
+            let id = h.state_mut().session.project.add_table(dataset(name));
+            h.state_mut().session.table_standalone = Some(id);
+            h.run_steps(3);
+            assert_eq!(id, 1, "ids start again");
+            let cell = h.get_by_label(&format!("{name} a 0")).rect().min;
+            assert_eq!(cell, *first_cell.get_or_insert(cell), "{name}: its first row and column");
+            scrolled(&mut h);
+            assert!(h.query_by_label(&format!("{name} a 0")).is_none(), "{name}: scrolled down");
+        }
     }
 
     /// The values of a one-column table in the order the table lists them.
@@ -4633,6 +4713,72 @@ mod tests {
         let head = h.get_by_label("Feature ID").rect();
         double_click(&mut h, egui::pos2(head.center().x, rank.center().y));
         assert!(h.state().table.editing.is_none(), "the Feature ID column stays read-only");
+    }
+
+    /// With Selected only on, every row the table shows is already selected, so a plain
+    /// click there picks nothing and the rows stay put. A double-click below the first row
+    /// therefore reaches the cell and opens its editor with the selection intact (#5547).
+    #[test]
+    fn a_double_click_with_selected_only_on_opens_the_cell_and_keeps_the_selection() {
+        let (app, id) = places();
+        let mut h = window(app);
+        let selected = |h: &Window| h.state().session.map().layer(id).unwrap().selection.clone();
+        h.get_by_label("Alpha").click();
+        h.run_steps(3);
+        h.get_by_label("Charlie").click_modifiers(egui::Modifiers::SHIFT);
+        h.run_steps(3);
+        assert_eq!(selected(&h), [0, 1, 2], "Alpha and the rows from it to Charlie");
+        h.get_by_label("Selected only").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Delta").is_none(), "only the selected rows are shown");
+
+        let (oid, col) = {
+            let ds = &h.state().session.map().layer(id).unwrap().dataset;
+            (ds.features.row(2).unwrap().id(), ds.field_index("Name").expect("Name is shown"))
+        };
+        let cell = h.get_by_label("Charlie").rect();
+        let at = cell.center();
+        let double_click = |h: &mut Window, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    h.event(egui::Event::PointerButton {
+                        pos: at,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::default(),
+                    });
+                }
+            }
+            h.run_steps(2);
+        };
+        double_click(&mut h, at);
+        assert_eq!(selected(&h), [0, 1, 2], "the rows being worked through stay selected");
+        assert_eq!(
+            h.state().table.editing.as_ref().map(|e| (e.fid, e.col)),
+            Some((oid, col)),
+            "a double-click on a row below the first opens its cell"
+        );
+        h.key_press(egui::Key::Escape);
+        h.run_steps(2);
+        assert!(h.state().table.editing.is_none(), "Escape leaves the editor");
+
+        // Ctrl/Cmd-click still takes a row out of the selection, and out of the view.
+        h.get_by_label("Bravo").click_modifiers(egui::Modifiers::COMMAND);
+        h.run_steps(3);
+        assert_eq!(selected(&h), [0, 2], "Ctrl-click takes Bravo out");
+        assert!(h.query_by_label("Bravo").is_none(), "and out of the Selected only view");
+
+        // A selected row a filter hides stays selected through a plain click on a shown one.
+        h.state_mut().table.seed_filter_for_tests("Alpha");
+        h.run_steps(3);
+        assert!(h.query_by_label("Charlie").is_none(), "the filter hides Charlie, still selected");
+        h.get_by_label("Alpha").click();
+        h.run_steps(3);
+        assert_eq!(selected(&h), [0, 2], "the hidden selected row stays selected");
+        h.state_mut().table.seed_filter_for_tests("");
+        h.run_steps(2);
+        assert!(h.query_by_label("Charlie").is_some(), "Charlie comes back with the filter cleared");
     }
 
     /// A date typed another way is refused with the form that works, which is then taken.
