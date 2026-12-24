@@ -4863,7 +4863,8 @@ mod native {
     /// - An ArcGIS sign-in's token goes to the portal and the servers it covers, asked for at each
     ///   hop like Earthdata's, unless the connection's own ArcGIS token applies ([`implicit_arcgis`]).
     /// - An Earth Engine sign-in's token goes to the tiles of its project's maps only, asked for at
-    ///   each hop and renewed first like Copernicus's, its refusal status-only too.
+    ///   each hop and renewed first like Copernicus's; its refusal gives Earth Engine's message, the
+    ///   token taken out.
     pub(super) fn sign_ins(bare: bool, login: Option<&crate::logins::Applied>, at: &str) -> Vec<(&'static str, String, bool)> {
         let mut out = Vec::new();
         if bare {
@@ -5101,6 +5102,17 @@ mod native {
                 // An Earth Engine map's tile refused, or its map gone (not a routine missing tile).
                 if !bare && let Some(message) = crate::ee_maps::tile_refused(&at, status) {
                     return Err(Failure::without_answer("", message.to_string(), Reason::Status(status)));
+                }
+                // Another refusal of one: a computation that failed is found out here, as its map is
+                // made before anything is computed (#5550), so Earth Engine's message is kept.
+                if !bare && status >= 400 && crate::ee_maps::map_tile_project(&at).is_some() {
+                    use std::io::Read;
+                    let mut body = Vec::new();
+                    // Cut short, it isn't JSON: the status alone is said.
+                    let _ = Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body);
+                    let message = crate::ee_maps::refusal_without(status, &body, &secrets);
+                    let message = crate::failure::with_retry_after(message, status, retry_after_header(&resp));
+                    return Err(Failure::without_answer("", message, Reason::Status(status)));
                 }
                 // A store that serves ranges but not the last bytes by their count (GitHub's release
                 // files, on Azure storage, answer `bytes=-n` with 501): the file's length from a
