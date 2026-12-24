@@ -1703,6 +1703,39 @@ mod tests {
         }
     }
 
+    /// A polygon with no vertex, however its empty parts are nested, covers nothing and is no loss.
+    /// A point past a pole has no usable position: it is coded, and the area isn't stretched to it.
+    #[test]
+    fn an_empty_polygon_is_no_loss_and_a_point_past_a_pole_is_one() {
+        let square =
+            vec![Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.5), Coord::new(-74.0, 4.7), Coord::new(-74.2, 4.7), Coord::new(-74.2, 4.5)];
+        let nothing = "Generate Tessellation: 2 feature(s) left out, covering nothing: no geometry or an empty one";
+        let placeless = "Generate Tessellation: 1 feature without a usable position was left out";
+        let ids = |d: &Dataset| (0..d.features.len()).map(|row| d.value(row, 0).to_string()).collect::<Vec<_>>();
+        for (system, res) in SYSTEMS {
+            let p = serde_json::json!({"system": system, "resolution": res, "area": "Input Layer", "input": "pts"});
+            let mut d = Dataset::new("pts", GeometryType::Polygon, vec![]);
+            for g in [vec![vec![square.clone()]], vec![vec![]], vec![vec![vec![]]]] {
+                d.push(Some(Geometry::Polygon(g)), vec![]);
+            }
+            let r = grid(&One(d, None), &p).unwrap();
+            assert!(r.losses.is_empty(), "{system}: {:?}", r.losses);
+            assert_eq!(r.messages[1..], [nothing], "{system}");
+            let points = |more: &[Coord]| {
+                let mut d = Dataset::new("pts", GeometryType::Point, vec![]);
+                for c in [Coord::new(-74.2, 4.5), Coord::new(-74.0, 4.7)].iter().chain(more) {
+                    d.push(Some(Geometry::Point(*c)), vec![]);
+                }
+                grid(&One(d, None), &p).unwrap()
+            };
+            let clean = points(&[]);
+            assert!(clean.losses.is_empty(), "{system}: {:?}", clean.losses);
+            let r = points(&[Coord::new(-74.1, 95.0)]);
+            assert_eq!(coded(&r), [(DroppedGeometry, placeless)], "{system}");
+            assert_eq!(ids(&layer(r)), ids(&layer(clean)), "{system}");
+        }
+    }
+
     /// Inputs with one layer, a view and a flat map projection: a plain plate carrée in metres,
     /// so the hexagon grid's plane is one the test can check by hand.
     struct Flat(Dataset, Option<Extent>);
