@@ -171,7 +171,10 @@ fn run_with_room(
         let geometry =
             if item.non_finite { None } else { f.geometry().map(crate::merge::clone_geometry).transpose().map_err(no_memory)? };
         // The input's id, so a row leads back to its feature.
-        list.push_parts(f.id(), geometry, attrs);
+        if let Err(e) = list.try_push_parts(f.id(), geometry, attrs) {
+            drop(list);
+            return Err(no_memory(e));
+        }
     }
     out.features = list;
 

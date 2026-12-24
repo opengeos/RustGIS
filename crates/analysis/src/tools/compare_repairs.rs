@@ -150,7 +150,10 @@ pub(super) fn run(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
                 float(r.removed),
                 r.differ.map_or(Value::Null, Value::Bool),
             ]);
-            list.push_parts(r.id, None, attrs);
+            if let Err(e) = list.try_push_parts(r.id, None, attrs) {
+                drop(list);
+                return Err(no_memory(e));
+            }
         }
     }
     let invalid = list.len();

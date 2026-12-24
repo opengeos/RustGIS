@@ -206,7 +206,8 @@ fn clone_attrs<'a>(own: impl IntoIterator<Item = rustgis_data::ValueRef<'a>>, wi
 }
 
 /// Splits without duplicating an unbounded attribute payload blindly: count once, probe the
-/// browser's output memory, and reserve the final list once. Native overcommit remains OS-managed.
+/// browser's output memory, and stream each segment into the output layer fallibly. Native
+/// overcommit remains OS-managed.
 pub(super) fn split(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     if ds.geometry_type != GeometryType::Polyline {
@@ -235,9 +236,8 @@ pub(super) fn split(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             }
             let id =
                 u64::try_from(segments.len()).ok().and_then(|n| n.checked_add(1)).ok_or("Split Line At Vertices: too many segments")?;
-            match segment_feature(id, pair, f.values(), ds.fields.len()) {
-                Ok(feature) => {
-                    segments.push_row(feature);
+            match segment_feature(id, pair, f.values(), ds.fields.len()).and_then(|feature| segments.try_push_row(feature)) {
+                Ok(()) => {
                     crate::control::advance(1);
                 }
                 Err(e) => {

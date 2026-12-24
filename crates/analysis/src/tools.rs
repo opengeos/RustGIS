@@ -2343,6 +2343,13 @@ impl BufferStorage {
         }
     }
 
+    /// Return previously charged temporary spare-capacity bytes to the budget once rows fill them.
+    fn release(&self, bytes: usize) {
+        if bytes > 0 {
+            self.0.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     /// Grow retained row storage geometrically, charging spare capacity as well as used rows.
     fn reserve<T>(&self, rows: &mut Vec<T>, additional: usize) -> Result<(), String> {
         let needed = rows.len().checked_add(additional).ok_or_else(|| BUFFER_STORAGE_ERROR.to_string())?;
@@ -2377,6 +2384,7 @@ fn buffer_rows(
 ) -> Result<(rustgis_data::Features, usize), String> {
     let storage = BufferStorage::new(bytes);
     let mut output = rustgis_data::Features::default();
+    let mut charged_spare = 0usize;
     let coarse = std::sync::atomic::AtomicUsize::new(0);
     crate::control::begin(geoms.len());
     for batch in geoms.chunks(BUFFER_BATCH) {
@@ -2409,11 +2417,28 @@ fn buffer_rows(
             },
         )?;
         for feature in made.into_iter().flatten() {
-            // A row's slot, charged at most as a row kept whole takes: a packed part holds less.
-            storage.charge(std::mem::size_of::<Feature>())?;
+            // Charge this row's slot plus any new unused capacity in the unfinished output part
+            // before growing its columns. As later rows fill those spare slots (or the full part
+            // packs), the temporary spare-slot charge is returned to the budget.
+            let row_slot = std::mem::size_of::<Feature>();
+            let next_spare = output.next_push_spare_bytes(fields);
+            let add = row_slot.saturating_add(next_spare);
+            let spare_after_charge = if add > charged_spare {
+                storage.charge(add - charged_spare)?;
+                next_spare
+            } else {
+                charged_spare - row_slot
+            };
             let (_, geometry, attrs) = feature.into_parts();
             let id = (output.len() as u64).saturating_add(1);
-            output.push_parts(id, geometry, attrs);
+            output.try_push_parts(id, geometry, attrs).map_err(|_| BUFFER_STORAGE_ERROR.to_string())?;
+            let actual_spare = output.tail_spare_bytes();
+            if actual_spare > spare_after_charge {
+                storage.charge(actual_spare - spare_after_charge)?;
+            } else {
+                storage.release(spare_after_charge - actual_spare);
+            }
+            charged_spare = actual_spare;
         }
     }
     Ok((output, coarse.into_inner()))
@@ -5711,9 +5736,9 @@ fn point_row<'a, const N: usize>(
 
 /// The points a tool writes, put into its output layer as they come, each part of the layer packed
 /// as it fills (as a reader's are), so the points are never held as rows whole; no more than the
-/// `cap` it counted. Each point's attributes are allocated fallibly, so running out of memory
-/// stops the tool with a message. (A desktop system that overcommits memory may instead close the
-/// app when it runs out.)
+/// `cap` it counted. Each point's attributes and output layer buffers are allocated fallibly, so
+/// running out of memory stops the tool with a message. (A desktop system that overcommits memory
+/// may instead close the app when it runs out.)
 struct PointList {
     points: rustgis_data::Features,
     cap: usize,
@@ -5766,7 +5791,10 @@ impl PointList {
         match point_row(own, kept, extra) {
             Ok(attrs) => {
                 let id = u64::try_from(self.points.len()).map_or(u64::MAX, |i| i.saturating_add(1));
-                self.points.push_parts(id, Some(Geometry::Point(c)), attrs);
+                if let Err(e) = self.points.try_push_parts(id, Some(Geometry::Point(c)), attrs) {
+                    self.stopped = Some(Stopped::Memory(e));
+                    return ControlFlow::Break(());
+                }
                 ControlFlow::Continue(())
             }
             Err(e) => {
@@ -5818,9 +5846,9 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
     if let Some(need) = need {
         check_room("Feature Vertices To Points", n, need, "select fewer features, or simplify ones with many vertices", web_has_room)?;
     }
-    // Each point's attributes are allocated fallibly, so running out of memory while they're
-    // built stops the tool with a message. (A desktop system that overcommits memory may instead
-    // close the app when it runs out.)
+    // Each point's attributes and output layer buffers are allocated fallibly, so running out of
+    // memory while they're built stops the tool with a message. (A desktop system that overcommits
+    // memory may instead close the app when it runs out.)
     let mut list = PointList::new(n);
     let int = |k: usize| Value::Int(i64::try_from(k).unwrap_or(i64::MAX));
     for f in feats() {
@@ -6326,7 +6354,6 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     // A walk a cancel stopped partway made only some of the points.
     crate::control::check()?;
     crate::control::finish();
-    // Freed first, so its room is there if the points move into a list of their own size.
     drop(segs);
     out.features = list.finish().map_err(|e| e.message(TOOL, n))?;
     let written = out.features.len();
@@ -17200,6 +17227,29 @@ mod tests {
         let err = buffer_with_limits(&m, &p, MAX_BUFFER_VERTICES, bytes - 1).unwrap_err();
         assert_eq!(rustgis_data::error::ErrorCode::from_message(&err), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
         assert!(err.contains("memory budget"));
+    }
+
+    /// Growing an unfinished output part reserves spare column slots; Buffer charges that unused
+    /// capacity against its budget before allocating it.
+    #[test]
+    fn buffer_storage_charges_unfinished_part_spare_capacity() {
+        let g = Geometry::Point(Coord::new(8.0, 46.0));
+        let fields = 64usize;
+        let schema = (0..fields).map(|k| Field::new(format!("f{k}"), FieldType::Integer)).collect();
+        let mut ds = Dataset::new("points", GeometryType::Point, schema);
+        let row: Vec<Value> = (0..fields).map(|k| Value::Int(k as i64)).collect();
+        ds.push(Some(g.clone()), row.clone());
+        ds.push(Some(g.clone()), row.clone());
+        let expected = Feature { id: 1, geometry: geodesic_buffer(&g, 5000.0), attrs: row };
+        let used_only = 2 * (std::mem::size_of::<Feature>() + rustgis_data::source::chunk_memory::feature_bytes(&expected));
+        // Row 2 grows the tail part from capacity 1 to 4, leaving 2 spare slots across all 64 columns.
+        let spare_slot = std::mem::size_of::<u64>() + std::mem::size_of::<Option<Geometry>>() + fields * std::mem::size_of::<Value>();
+        let m = Map(HashMap::from([("points".into(), ds)]));
+        let p = serde_json::json!({"input":"points", "distance":5});
+        let err = buffer_with_limits(&m, &p, MAX_BUFFER_VERTICES, used_only + 2 * spare_slot - 1).unwrap_err();
+        assert_eq!(rustgis_data::error::ErrorCode::from_message(&err), Some(rustgis_data::error::ErrorCode::MemoryBudgetExceeded));
+        let out = layer(buffer_with_limits(&m, &p, MAX_BUFFER_VERTICES, used_only + 2 * spare_slot).unwrap());
+        assert_eq!(out.features.len(), 2);
     }
 
     #[test]
