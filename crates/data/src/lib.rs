@@ -1918,11 +1918,32 @@ impl ReadPlaces {
                 }
                 count(&mut places, g);
             }
+            // A Cancel since the last look, as the threads look once more after they finish.
+            progress::check()?;
             return Ok(places);
+        }
+        // The rows up to the first with a place converted go first, in order on this thread, so
+        // the conversion meets first the place one thread meets first: its advisory missing-grid
+        // check looks only at the first place it converts, as `io::Placing::meet_first_place`
+        // says, and the notice would otherwise depend on which thread got there first.
+        let mut first = ReadPlaces::default();
+        let mut start = 0;
+        while start < n {
+            if start.is_multiple_of(256) {
+                progress::check()?;
+            }
+            start += 1;
+            if let Some(g) = features.geometry(start - 1) {
+                let (e, ok) = place(g);
+                first.record(e, ok);
+                if !e.is_empty() {
+                    break;
+                }
+            }
         }
         let piece = (n / threads.saturating_mul(8)).clamp(PLACES_PIECE_LEAST, PLACES_PIECE);
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
-        let next = AtomicUsize::new(0);
+        let next = AtomicUsize::new(start);
         let stopped = AtomicBool::new(false);
         let probe = progress::current();
         let work = || -> Result<ReadPlaces> {
@@ -1956,7 +1977,7 @@ impl ReadPlaces {
         });
         // A Cancel that came after the last piece was taken, which no thread may have seen.
         progress::check()?;
-        counted.into_iter().try_fold(ReadPlaces::default(), |mut all, r| {
+        counted.into_iter().try_fold(first, |mut all, r| {
             all.add(r?);
             Ok(all)
         })
@@ -2701,6 +2722,31 @@ mod tests {
         assert_eq!((threaded.placed, threaded.unplaced, threaded.beyond), (alone.placed, alone.unplaced, alone.beyond));
         assert_eq!((threaded.placed, threaded.unplaced), (19_793, 207));
         assert_eq!(threaded.all, alone.all);
+    }
+
+    /// A read's pass on several threads places first the first row with a place that converts,
+    /// before any other thread starts: a transformer's missing-grid notice looks only at the
+    /// first place it converts, so which place that is mustn't depend on the threads.
+    #[test]
+    fn a_threaded_read_places_its_first_placed_row_first() {
+        let mut ds = Dataset::new("points", GeometryType::Point, vec![]);
+        for i in 0..20_000u32 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![]);
+        }
+        // Rows before 300 have no place; the first placed, row 300, is the one to meet first.
+        let first = std::sync::Mutex::new(None);
+        let counted = ReadPlaces::on(&ds.features, 4, |g| {
+            let mut x = 0.0;
+            g.for_each_coord(|c| x = c.x);
+            if x < 300.0 {
+                return (Extent::EMPTY, false);
+            }
+            first.lock().unwrap().get_or_insert(x);
+            (Extent::new(x, 0.0, x, 0.0), true)
+        })
+        .unwrap();
+        assert_eq!(*first.lock().unwrap(), Some(300.0));
+        assert_eq!((counted.placed, counted.unplaced), (19_700, 300));
     }
 
     /// The box in longitude/latitude a pass over every place finds now, keeping nothing.

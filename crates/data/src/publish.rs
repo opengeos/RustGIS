@@ -426,7 +426,9 @@ pub fn shapefile(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Published
         &name,
         crs,
         ds.dbf_encoding.as_deref(),
-        true,
+        // Its report is thrown away, and should the layer take these rows, it finds their box
+        // in longitude/latitude when first asked, as for rows without one kept.
+        false,
     )?;
     // Compared as they are when the layer holds its coordinates in the system the file is read
     // back in (its own): written unconverted, they read back exactly. Otherwise both in
@@ -715,9 +717,9 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<&Dataset>) -> 
 }
 
 /// A bounded geometry key without retaining a second copy of source coordinates: its kind, how
-/// its parts nest and each coordinate's bits, hashed as they are. Two shapes that are equal
-/// (`==`, which tells 0 from -0 by neither) share a key unless a coordinate is 0 in one and -0 in
-/// the other, which then isn't taken for a match. Hash collisions and duplicate geometry keys are
+/// its parts nest and each coordinate's bits, hashed as they are. Two equal shapes (`==`, for
+/// which 0 and -0 are the same number) share a key unless a coordinate is 0 in one and -0 in the
+/// other, which then isn't taken for a match. Hash collisions and duplicate geometry keys are
 /// treated as ambiguous, never as a match.
 fn number_geometry_key(geometry: Option<&Geometry>) -> u64 {
     use std::hash::Hasher;
@@ -3568,8 +3570,6 @@ mod tests {
         );
     }
 
-    /// `same_shapes` compares a stale-header `.shp` against a clean rewrite without copying the
-    /// whole `.shp`, matching identical shapes and still catching a moved coordinate.
     /// A shape's key tells kinds and the nesting of parts apart, and 0 from -0, which a match
     /// then doesn't take for the same shape; equal shapes share it.
     #[test]
@@ -3590,6 +3590,8 @@ mod tests {
         assert_ne!(number_geometry_key(None), key(Geometry::MultiPoint(Vec::new())));
     }
 
+    /// `same_shapes` compares a stale-header `.shp` against a clean rewrite without copying the
+    /// whole `.shp`, matching identical shapes and still catching a moved coordinate.
     #[test]
     fn same_shapes_handles_stale_shp_header() {
         let dir = tempfile::tempdir().unwrap();
