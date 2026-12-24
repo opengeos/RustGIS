@@ -367,7 +367,9 @@ fn past_text_limit(path: &Path, options: &ReadOptions<'_>) -> Result<Option<Vec<
     let mut head = Vec::new();
     File::open(path)?.take(512).read_to_end(&mut head)?;
     let head = String::from_utf8_lossy(&head);
-    if crate::cityjson::is_cityjson_name(&file_name) || crate::topojson::looks_like_topojson(&head) {
+    // Only an object can be a FeatureCollection: another JSON value is read whole, so refused by size.
+    let object = head.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']).starts_with('{');
+    if !object || crate::cityjson::is_cityjson_name(&file_name) || crate::topojson::looks_like_topojson(&head) {
         return Err(DataError::Format(super::file_too_large(&file_name, len, max)));
     }
     Ok(Some(plain([super::geojson_file::read(path, stem(path, "layer"), options.split_collections)?])))

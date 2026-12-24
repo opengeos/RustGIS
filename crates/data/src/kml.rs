@@ -255,6 +255,15 @@ struct Reader {
     left_out: LeftOut,
     /// Links to other KML files, which aren't opened.
     network_links: usize,
+    /// About the bytes it keeps besides its rows, counted as they are added: the styles, the style
+    /// maps, the inline styles' descriptions and the extended data keys (each perhaps again among
+    /// a kind's string keys). A document read from its file keeps them within the budget with it.
+    held: usize,
+}
+
+/// About the bytes a string kept in a map or a list takes, with its entry.
+fn kept_bytes(text: &str) -> usize {
+    text.len().saturating_add(size_of::<String>()).saturating_add(16)
 }
 
 /// The names of the fields the document's schemas declare, in order (empty ones left out).
@@ -644,6 +653,7 @@ impl Reader {
             geometry_losses: GeometryLosses::default(),
             left_out: LeftOut::new(),
             network_links: 0,
+            held: 0,
         }
     }
 
@@ -653,7 +663,9 @@ impl Reader {
             let Some(id) = n.attribute("id") else { continue };
             match local(&n) {
                 "Style" => {
-                    self.styles.insert(id.to_string(), style_of(&n));
+                    if self.styles.insert(id.to_string(), style_of(&n)).is_none() {
+                        self.held = self.held.saturating_add(kept_bytes(id)).saturating_add(size_of::<Style>());
+                    }
                 }
                 "StyleMap" => {
                     let normal = n
@@ -661,12 +673,20 @@ impl Reader {
                         .filter(|p| p.is_element() && local(p) == "Pair")
                         .find(|p| child_text(p, "key").as_deref() == Some("normal"));
                     if let Some(url) = normal.and_then(|p| child_text(&p, "styleUrl")) {
-                        self.maps.insert(id.to_string(), url.trim_start_matches('#').to_string());
+                        let url = url.trim_start_matches('#');
+                        if self.maps.insert(id.to_string(), url.to_string()).is_none() {
+                            self.held = self.held.saturating_add(kept_bytes(id)).saturating_add(kept_bytes(url));
+                        }
                     } else if let Some(s) = normal.and_then(|p| child(&p, "Style")) {
                         // A key no document id can be (ids can't hold '#').
                         let key = format!("#{id}-normal");
-                        self.styles.insert(key.clone(), style_of(&s));
-                        self.maps.insert(id.to_string(), key);
+                        let added = kept_bytes(&key);
+                        if self.styles.insert(key.clone(), style_of(&s)).is_none() {
+                            self.held = self.held.saturating_add(added).saturating_add(size_of::<Style>());
+                        }
+                        if self.maps.insert(id.to_string(), key).is_none() {
+                            self.held = self.held.saturating_add(kept_bytes(id)).saturating_add(added);
+                        }
                     }
                 }
                 _ => {}
@@ -698,6 +718,7 @@ impl Reader {
             if self.keys.len() >= MAX_KEYS {
                 self.dropped_keys += 1;
             } else {
+                self.held = self.held.saturating_add(kept_bytes(name).saturating_mul(4));
                 self.keys.push(name.to_string());
             }
         }
@@ -711,10 +732,17 @@ impl Reader {
             // Equal styles share a key, found by their description (not a scan of every style).
             let sig = format!("{s:?}");
             let n = self.inline.len();
+            let added = kept_bytes(&sig).saturating_add(size_of::<usize>());
             let i = *self.inline.entry(sig).or_insert(n);
             // A key no document id can be (ids can't hold '#').
             let id = format!("#inline-{}", i + 1);
-            self.styles.insert(id.clone(), s);
+            if i == n {
+                self.held = self.held.saturating_add(added);
+            }
+            let id_bytes = kept_bytes(&id);
+            if self.styles.insert(id.clone(), s).is_none() {
+                self.held = self.held.saturating_add(id_bytes).saturating_add(size_of::<Style>());
+            }
             return Some(id);
         }
         let url = child_text(pm, "styleUrl")?;
@@ -817,6 +845,7 @@ impl Reader {
                             self.dropped_keys += 1;
                             continue;
                         }
+                        self.held = self.held.saturating_add(kept_bytes(&k).saturating_mul(4));
                         self.keys.push(k.clone());
                     }
                     if string {

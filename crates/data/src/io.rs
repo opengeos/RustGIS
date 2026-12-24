@@ -4709,6 +4709,8 @@ impl FeatureSink for CollectionScan {
 
 enum GeoJsonRow<'a> {
     Raw(&'a str),
+    /// A feature's text read again from its file ([`geojson_file`]).
+    Text(String),
     Parsed(Json),
 }
 
@@ -4787,16 +4789,18 @@ fn finish_geojson<'a>(
         crate::progress::check()?;
         let (row, staged_rows) = row?;
         let row_limit = left.checked_sub(staged_rows).ok_or_else(too_large)?;
-        let mut row = match row {
-            GeoJsonRow::Raw(raw) => {
-                let held = builder.held_bytes();
-                let workspace = json_decode_workspace_within(raw.as_bytes(), row_limit.saturating_sub(held));
-                if held.saturating_add(workspace) > row_limit {
-                    return Err(too_large());
-                }
-                serde_json::from_str(raw)
-                    .map_err(|e| DataError::Format(format!("GeoJSON: a feature could not be read a second time: {e}")))?
+        // Text is decoded only once the room the columns built so far leave is known to hold it.
+        let decode = |raw: &str| -> Result<Json> {
+            let held = builder.held_bytes();
+            let workspace = json_decode_workspace_within(raw.as_bytes(), row_limit.saturating_sub(held));
+            if held.saturating_add(workspace) > row_limit {
+                return Err(too_large());
             }
+            serde_json::from_str(raw).map_err(|e| DataError::Format(format!("GeoJSON: a feature could not be read a second time: {e}")))
+        };
+        let mut row = match row {
+            GeoJsonRow::Raw(raw) => decode(raw)?,
+            GeoJsonRow::Text(text) => decode(&text)?,
             GeoJsonRow::Parsed(row) => row,
         };
         let (decoded, geometry_workspace) = geojson_feature_workspace(&row);

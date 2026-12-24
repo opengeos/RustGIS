@@ -13884,7 +13884,11 @@ fn large_kml_and_kmz_files_add_as_they_do_read_whole() {
                     .map()
                     .layers
                     .iter()
-                    .map(|l| format!("{} {} {:?} {:?}", l.name, l.dataset.features.len(), l.dataset.fields, l.dataset.features))
+                    .map(|l| {
+                        let (n, fields, features, source) =
+                            (l.dataset.features.len(), &l.dataset.fields, &l.dataset.features, &l.dataset.source);
+                        format!("{} {n} {fields:?} {features:?} {source:?}", l.name)
+                    })
                     .collect();
                 let notices: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
                 (layers, notices)

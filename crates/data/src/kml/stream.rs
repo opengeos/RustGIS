@@ -4,8 +4,9 @@
 //! names) and the ground overlays; a second reads each placemark, counting what its layer's columns
 //! need (their types, the kinds of geometry, the styles drawn with) without keeping it; a third reads
 //! them again into the layers' columns. What is held is limited by the whole-read budget
-//! ([`crate::source::read_budget`]) instead of the file's size: the layers' columns, what the first
-//! pass collected, and the one placemark being read.
+//! ([`crate::source::read_budget`]) instead of the file's size, counted as it grows: the layers'
+//! columns, what the first pass collected (styles, style maps, schemas, folder names), what the
+//! second counted, a KMZ's pictures, and the one placemark being read.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -63,8 +64,9 @@ pub struct FileRead {
 }
 
 /// Reads the KML or KMZ at `path` from its file ([`FileRead`]), as [`super::read`] reads it whole,
-/// with what it holds limited by the whole-read budget. A KMZ's pictures are copied within the size
-/// every computer reads, as [`super::ground_overlays`] copies them.
+/// with what it holds limited by the whole-read budget. A KMZ's pictures are copied within what the
+/// layers leave of it, and within the size every computer reads, as [`super::ground_overlays`]
+/// copies them.
 pub fn read_file(path: &Path) -> Result<FileRead> {
     let file_name = path.to_string_lossy().into_owned();
     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer").to_string();
@@ -77,31 +79,32 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
     let mut namespaces = crate::xml::namespace_budget(usize::try_from(doc.size).unwrap_or(usize::MAX)).saturating_mul(3);
     let mut opts = Options { file_name: &file_name, budget, namespaces: &mut namespaces };
 
+    // What the read holds, counted as it grows, each element read refused past the budget.
+    let kept = std::cell::Cell::new(0usize);
+    let keep = |bytes: usize| {
+        if bytes > budget {
+            return Err(refusal());
+        }
+        kept.set(bytes);
+        Ok(())
+    };
+
     // What a placemark may name from anywhere in the document, and the ground overlays.
     let mut scan = Scan::default();
     let mut reader = Reader::new();
-    walk(&mut doc, opts.again(), Pass::Scan, &[], &|| 0, |found, node, _| {
+    walk(&mut doc, opts.again(), Pass::Scan, &[], &|| kept.get(), |found, node, _| {
         scan.collect(&mut reader, node);
         if let Found::FolderName(at) = found {
-            if scan.folders.len() <= at {
-                scan.folders.resize(at.saturating_add(1), String::new());
-            }
-            if let Some(name) = scan.folders.get_mut(at) {
-                *name = super::text_of(&node.first_element_child().unwrap_or(node));
-            }
+            scan.folder_name(at, super::text_of(&node.first_element_child().unwrap_or(node)));
         }
-        Ok(())
+        keep(scan.held.saturating_add(reader.held))
     })?;
-    let held = scan.bytes();
-    if held > budget {
-        return Err(refusal());
-    }
     let strings: HashSet<(&str, &str)> = scan.strings.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
 
     // Each placemark read and counted, not kept.
     let mut tally = Tally::default();
     doc.rewind()?;
-    walk(&mut doc, opts.again(), Pass::Tally, &scan.folders, &|| held, |found, node, folders| {
+    walk(&mut doc, opts.again(), Pass::Tally, &scan.folders, &|| kept.get(), |found, node, folders| {
         let Some(element) = node.first_element_child() else { return Ok(()) };
         match found {
             Found::Placemark => {
@@ -113,10 +116,11 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
             Found::NetworkLink if super::names_a_file(&element) => reader.network_links += 1,
             _ => {}
         }
-        Ok(())
+        keep(scan.held.saturating_add(reader.held).saturating_add(tally.held))
     })?;
     doc.finish()?;
     reader.add_declared(scan.fields.iter().map(String::as_str));
+    keep(scan.held.saturating_add(reader.held).saturating_add(tally.held))?;
 
     // The columns, each typed by its values in its layer, as the whole read types them.
     let has_ids = tally.has_ids;
@@ -137,16 +141,22 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
         })
         .collect();
 
-    // Each placemark read again into its layer's columns.
+    // Each placemark read again into its layer's columns, by a reader of its own (what the first
+    // counted isn't counted twice) that takes the first's styles, style maps, keys and inline
+    // styles, not copies, and gives them back.
     let mut builders: Vec<Option<ReadBuilder>> =
         (0..KINDS.len()).map(|k| present.contains(&k).then(|| ReadBuilder::new(&fields))).collect();
     let mut again = Reader::new();
-    (again.styles, again.maps, again.keys) = (reader.styles.clone(), reader.maps.clone(), reader.keys.clone());
+    lend(&mut reader, &mut again);
+    // What is held besides the columns.
+    let besides = |again: &Reader| scan.held.saturating_add(again.held).saturating_add(tally.held);
     let built = std::cell::Cell::new(ReadBuilder::empty_bytes().saturating_mul(KINDS.len()));
+    keep(besides(&again).saturating_add(built.get()))?;
     doc.rewind()?;
-    walk(&mut doc, opts.again(), Pass::Build, &scan.folders, &|| held.saturating_add(built.get()), |found, node, folders| {
+    walk(&mut doc, opts.again(), Pass::Build, &scan.folders, &|| kept.get(), |found, node, folders| {
         let (Found::Placemark, Some(element)) = (found, node.first_element_child()) else { return Ok(()) };
         again.placemark(&element, &strings, folders);
+        let held = besides(&again);
         for row in again.rows.drain(..) {
             let Some(k) = KINDS.iter().position(|(t, _)| *t == row.geometry.kind()) else { continue };
             let Some(types) = typed.get(k) else { continue };
@@ -158,9 +168,12 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
             builder.push_next(Some(row.geometry), attrs, left, refusal)?;
         }
         built.set(builders.iter().flatten().map(ReadBuilder::held_bytes).sum());
-        Ok(())
+        keep(held.saturating_add(built.get()))
     })?;
+    lend(&mut again, &mut reader);
     doc.version.check(&doc.file, &file_name)?;
+    // A KMZ's pictures, within what the layers leave of the budget.
+    let pictures = budget.saturating_sub(kept.get());
 
     let mut layers = Vec::new();
     for (i, &k) in present.iter().enumerate() {
@@ -190,8 +203,18 @@ pub fn read_file(path: &Path) -> Result<FileRead> {
         let styles = tally.used.get(k).into_iter().flatten().filter_map(|id| reader.styles.get(id).map(|s| (id.clone(), *s))).collect();
         layers.push(Layer { dataset, report, styles });
     }
-    let overlays = doc.pictures(scan.overlays, scan.all_overlays);
+    let overlays = doc.pictures(scan.overlays, scan.all_overlays, pictures)?;
     Ok(FileRead { layers, overlays })
+}
+
+/// Moves what the passes share (styles, style maps, extended data keys, inline styles, and the
+/// count of what they hold) from one reader to the other.
+fn lend(from: &mut Reader, to: &mut Reader) {
+    to.styles = std::mem::take(&mut from.styles);
+    to.maps = std::mem::take(&mut from.maps);
+    to.keys = std::mem::take(&mut from.keys);
+    to.inline = std::mem::take(&mut from.inline);
+    to.held = std::mem::take(&mut from.held);
 }
 
 impl Row {
@@ -246,32 +269,45 @@ struct Scan {
     /// The first ground overlays, each laid out or not (`None`), and how many there are.
     overlays: Vec<Option<GroundOverlay>>,
     all_overlays: usize,
+    /// About the bytes it holds, counted as it grows.
+    held: usize,
 }
 
 impl Scan {
     /// Collects what an element read alone holds: styles (into `reader`), schemas and overlays.
     fn collect(&mut self, reader: &mut Reader, root: Node) {
         reader.collect_styles(root);
-        self.strings.extend(super::schema_strings(root).into_iter().map(|(a, b)| (a.to_string(), b.to_string())));
-        self.fields.extend(super::schema_fields(root).map(str::to_string));
+        for (a, b) in super::schema_strings(root) {
+            if self.strings.insert((a.to_string(), b.to_string())) {
+                self.held = self.held.saturating_add(super::kept_bytes(a)).saturating_add(super::kept_bytes(b));
+            }
+        }
+        for field in super::schema_fields(root) {
+            self.held = self.held.saturating_add(super::kept_bytes(field));
+            self.fields.push(field.to_string());
+        }
         for g in root.descendants().filter(|n| n.is_element() && super::local(n) == "GroundOverlay") {
             self.all_overlays += 1;
             if self.overlays.len() < MAX_OVERLAYS {
-                self.overlays.push(super::overlay_of(&g));
+                let overlay = super::overlay_of(&g);
+                let text = overlay.as_ref().map_or(0, |o| o.name.len().saturating_add(o.href.len()));
+                self.held = self.held.saturating_add(size_of::<Option<GroundOverlay>>()).saturating_add(text);
+                self.overlays.push(overlay);
             }
         }
     }
 
-    /// About what it holds, besides the styles.
-    fn bytes(&self) -> usize {
-        let text = |s: &String| s.capacity().saturating_add(size_of::<String>());
-        let folders: usize = self.folders.iter().map(text).sum();
-        let strings: usize = self.strings.iter().map(|(a, b)| text(a).saturating_add(text(b)).saturating_add(16)).sum();
-        let fields: usize = self.fields.iter().map(text).sum();
-        folders
-            .saturating_add(strings)
-            .saturating_add(fields)
-            .saturating_add(self.overlays.len().saturating_mul(size_of::<Option<GroundOverlay>>() + 64))
+    /// Keeps the name of the folder opened `at`th.
+    fn folder_name(&mut self, at: usize, name: String) {
+        if self.folders.len() <= at {
+            let more = at.saturating_add(1).saturating_sub(self.folders.len());
+            self.held = self.held.saturating_add(more.saturating_mul(size_of::<String>()));
+            self.folders.resize(at.saturating_add(1), String::new());
+        }
+        if let Some(kept) = self.folders.get_mut(at) {
+            self.held = self.held.saturating_sub(kept.len()).saturating_add(name.len());
+            *kept = name;
+        }
     }
 }
 
@@ -289,6 +325,8 @@ struct Tally {
     /// The styles each kind's rows draw with, in the order first drawn.
     used: [Vec<String>; 3],
     seen: [HashSet<String>; 3],
+    /// About the bytes it holds, counted as it grows.
+    held: usize,
 }
 
 impl Tally {
@@ -305,17 +343,24 @@ impl Tally {
         for (key, text) in &row.data {
             match types.get_mut(key) {
                 Some(column) => column.add(text),
-                None => types.entry(key.clone()).or_default().add(text),
+                None => {
+                    self.held = self.held.saturating_add(super::kept_bytes(key)).saturating_add(size_of::<TextColumn>());
+                    types.entry(key.clone()).or_default().add(text);
+                }
             }
             if let Some(i) = FIXED.iter().position(|f| f.eq_ignore_ascii_case(key)) {
                 let repeats = super::repeats(row, i, key);
-                let all = self.repeat.entry(key.clone()).or_insert(true);
+                let all = self.repeat.entry(key.clone()).or_insert_with(|| {
+                    self.held = self.held.saturating_add(super::kept_bytes(key));
+                    true
+                });
                 *all &= repeats;
             }
         }
         if let Some(style) = &row.style
             && !seen.contains(style)
         {
+            self.held = self.held.saturating_add(super::kept_bytes(style).saturating_mul(2));
             seen.insert(style.clone());
             used.push(style.clone());
         }
@@ -377,14 +422,16 @@ impl Doc {
         Ok(())
     }
 
-    /// The ground overlays laid out, with a KMZ's pictures copied within the size every computer
-    /// reads ([`Overlays`]); another document names its pictures by `href` only.
-    fn pictures(&self, overlays: Vec<Option<GroundOverlay>>, all: usize) -> std::result::Result<Overlays, String> {
+    /// The ground overlays laid out, with a KMZ's pictures copied within `room` bytes and within
+    /// the size every computer reads ([`Overlays`]); another document names its pictures by `href`
+    /// only. Cancel is looked at between pictures.
+    fn pictures(&self, overlays: Vec<Option<GroundOverlay>>, all: usize, room: usize) -> Result<std::result::Result<Overlays, String>> {
         let mut out = Vec::new();
         let mut undrawn = all.saturating_sub(MAX_OVERLAYS);
         let mut over_budget = 0usize;
-        let mut left = usize::try_from(crate::io::BYTES_FLOOR).unwrap_or(usize::MAX);
+        let mut left = usize::try_from(crate::io::BYTES_FLOOR).unwrap_or(usize::MAX).min(room);
         for overlay in overlays {
+            crate::progress::check()?;
             let Some(overlay) = overlay else {
                 undrawn += 1;
                 continue;
@@ -402,12 +449,15 @@ impl Doc {
                     over_budget += 1;
                     continue;
                 }
-                Some(entry) => Some(crate::zip::inflate(&self.file, entry, &mut left)?),
+                Some(entry) => match crate::zip::inflate(&self.file, entry, &mut left) {
+                    Ok(picture) => Some(picture),
+                    Err(e) => return Ok(Err(e)),
+                },
                 None => None,
             };
             out.push((overlay, picture));
         }
-        Ok((out, undrawn, over_budget))
+        Ok(Ok((out, undrawn, over_budget)))
     }
 }
 
@@ -514,6 +564,12 @@ fn walk(
             Event::Empty(e) => (Some(e), true),
             Event::End(_) => (None, false),
             Event::DocType(_) => return Err(DataError::Format(format!("{file_name}: a document with a DTD isn't read"))),
+            // One inside an element read alone is parsed with it; one outside is checked here, as
+            // the whole read checks every one.
+            Event::GeneralRef(r) if capture.is_none() => {
+                check_reference(r, file_name)?;
+                continue;
+            }
             Event::Eof => break,
             _ => continue,
         };
@@ -625,6 +681,18 @@ fn walk(
     }
     crate::progress::step(tee.unstepped)?;
     Ok(())
+}
+
+/// Refuses a reference the whole read refuses: an entity not predefined (a document has no DTD to
+/// define one), or a character XML doesn't allow.
+fn check_reference(r: &quick_xml::events::BytesRef, file_name: &str) -> Result<()> {
+    let name: &str = r;
+    let known = if r.is_char_ref() {
+        matches!(r.resolve_char_ref(), Ok(Some(c)) if matches!(c, '\t' | '\n' | '\r' | ' '..='\u{D7FF}' | '\u{E000}'..='\u{FFFD}' | '\u{10000}'..))
+    } else {
+        matches!(name, "lt" | "gt" | "amp" | "apos" | "quot")
+    };
+    if known { Ok(()) } else { Err(DataError::Format(format!("{file_name}: an unknown or invalid reference &{name};"))) }
 }
 
 /// Whether an element has an `id` attribute.
@@ -976,6 +1044,17 @@ mod tests {
             );
         }
         assert!(from_file("string.kml", string.as_bytes()).is_ok());
+        // A reference outside the placemarks is refused as the whole read refuses it, or read as
+        // that one reads it.
+        let point = "<Placemark><Point><coordinates>1,2</coordinates></Point></Placemark>";
+        for (file_name, text) in
+            [("entity.kml", format!("<kml {NS}>&missing;{point}</kml>")), ("char.kml", format!("<kml {NS}>&#0;{point}</kml>"))]
+        {
+            assert!(super::super::read(file_name, text.as_bytes()).is_err(), "{file_name}");
+            let e = from_file(file_name, text.as_bytes()).err().unwrap().to_string();
+            assert!(e.contains("an unknown or invalid reference"), "{file_name}: {e}");
+        }
+        same("known.kml", format!("<kml {NS}><Document>&amp;&#65;&#x42;{point}</Document></kml>").as_bytes());
     }
 
     /// The rows are held to the whole-read budget: past it, the read is refused saying the budget.
@@ -989,6 +1068,26 @@ mod tests {
             crate::source::read_budget::with_bytes_for_test(64 << 10, || from_file("rows.kml", text.as_bytes())).err().unwrap().to_string();
         assert!(e.contains("the whole-read budget is 65536 bytes."), "{e}");
         same("rows.kml", text.as_bytes());
+        // So is what is kept besides them: styles, inline styles and folder names, each small. (Near
+        // the budget, the element read next may be what is refused, for the little it leaves.)
+        let point = "<Point><coordinates>1,1</coordinates></Point>";
+        let styles: String = (0..5000).map(|i| format!("<Style id=\"s{i}\"><LineStyle><width>{i}</width></LineStyle></Style>")).collect();
+        let inline: String =
+            (0..5000).map(|i| format!("<Placemark><Style><LineStyle><width>{i}</width></LineStyle></Style>{point}</Placemark>")).collect();
+        let folders: String = (0..5000).map(|i| format!("<Folder><name>folder {i}</name></Folder>")).collect();
+        for (file_name, inside) in [
+            ("styles.kml", format!("{styles}<Placemark>{point}</Placemark>")),
+            ("inline.kml", inline),
+            ("folders.kml", format!("{folders}<Placemark>{point}</Placemark>")),
+        ] {
+            let text = format!("<kml {NS}><Document>{inside}</Document></kml>");
+            let e = crate::source::read_budget::with_bytes_for_test(64 << 10, || from_file(file_name, text.as_bytes()))
+                .err()
+                .unwrap()
+                .to_string();
+            assert!(e.contains("the whole-read budget"), "{file_name}: {e}");
+            same(file_name, text.as_bytes());
+        }
     }
 
     /// Cancel is looked at between pieces of the document.

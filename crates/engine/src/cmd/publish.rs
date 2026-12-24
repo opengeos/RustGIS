@@ -58,9 +58,11 @@ fn record(l: &rustgis_map::Layer) -> Result<(&rustgis_data::sync::Synced, &str),
 /// Why a layer read whole from the file at `path` keeps no record of it, when the file (a
 /// Shapefile's `.dbf` too) is past what Publish to Source reads into memory
 /// ([`rustgis_data::io::max_bytes`]): the layer opened, read from its file a part at a time, but
-/// can't be compared with it or written back. `None` for a smaller one.
+/// can't be compared with it or written back. `None` for a smaller one, and for a path that isn't
+/// a local file of a kind a record is made for ([`local_file`]), which isn't looked at: a project
+/// from elsewhere names it, and looking at a network share can send the user's login to its host.
 pub(crate) fn past_publish_limit(path: &str) -> Option<String> {
-    if !rustgis_data::sync::is_syncable(path) {
+    if !local_file(path) {
         return None;
     }
     let max = rustgis_data::io::max_bytes();

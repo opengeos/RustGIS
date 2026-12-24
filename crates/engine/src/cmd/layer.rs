@@ -3928,7 +3928,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         if large_kml(path) {
             let read = match super::reads::take::<KmlRead>(s, &kml_key(path)) {
                 Some(read) => read,
-                None => read_kml_file(path),
+                None => read_kml_file(p, path),
             }?;
             return add_kml_read(s, p, read);
         }
@@ -3999,9 +3999,14 @@ fn layers_key(path: &str) -> String {
 }
 
 /// A KML or KMZ read from its file ([`rustgis_data::kml::read_file`]), with the full path it is
-/// read under.
+/// read under, and its ground overlays drawn ([`OverlaysDrawn`]) or, with a layer picked, left out.
 #[cfg(not(target_arch = "wasm32"))]
-type KmlRead = Result<(String, rustgis_data::kml::FileRead), String>;
+type KmlRead = Result<KmlFile, String>;
+
+/// A KML or KMZ read from its file: the full path, the layers, and the ground overlays drawn or,
+/// with a layer picked, left out.
+#[cfg(not(target_arch = "wasm32"))]
+type KmlFile = (String, Vec<rustgis_data::kml::Layer>, Result<OverlaysDrawn, Result<rustgis_data::kml::Overlays, String>>);
 
 /// The key Add Data's read of the KML or KMZ at `path` from its file is taken by.
 #[cfg(not(target_arch = "wasm32"))]
@@ -4019,30 +4024,41 @@ fn large_kml(path: &str) -> bool {
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() && rustgis_data::kml::reads_from_file(m.len()))
 }
 
-/// Reads a large KML or KMZ ([`large_kml`]): the desktop app runs this off the UI thread.
+/// Reads a large KML or KMZ ([`large_kml`]), and draws its ground overlays unless a layer is
+/// picked (`p`): the desktop app runs this off the UI thread.
 #[cfg(not(target_arch = "wasm32"))]
-fn read_kml_file(path: &str) -> KmlRead {
+fn read_kml_file(p: &Value, path: &str) -> KmlRead {
     let read = rustgis_data::kml::read_file(Path::new(path)).map_err(|e| e.to_string())?;
     let full = std::path::absolute(path).map(|p| p.display().to_string()).unwrap_or_else(|_| path.to_string());
-    Ok((full, read))
+    let picked = ps(p, "layer").is_some_and(|l| !l.trim().is_empty());
+    let overlays = match read.overlays {
+        Ok(found) if !picked => Ok(draw_overlays(&full, found, true)),
+        found => Err(found),
+    };
+    Ok((full, read.layers, overlays))
 }
 
 /// Adds the layers and ground overlays of a KML or KMZ read from its file, as [`add_layers`]
 /// adds those of one read whole.
 #[cfg(not(target_arch = "wasm32"))]
-fn add_kml_read(s: &mut Session, p: &Value, (full, read): (String, rustgis_data::kml::FileRead)) -> CmdResult {
-    let picked = ps(p, "layer").is_some_and(|l| !l.trim().is_empty());
-    let overlays = match read.overlays {
-        Ok(found) if !picked => overlays_drawn(s, &full, found, true),
-        found => {
+fn add_kml_read(s: &mut Session, p: &Value, (full, layers, overlays): KmlFile) -> CmdResult {
+    let overlays = match overlays {
+        Ok(drawn) => say_overlays(s, drawn),
+        Err(found) => {
             overlays_left_out(s, &full, found);
             Vec::new()
         }
     };
-    let reads = read
-        .layers
+    let reads = layers
         .into_iter()
-        .map(|l| rustgis_data::io::LayerRead { dataset: l.dataset, report: l.report, styles: l.styles, group: None })
+        .map(|l| {
+            let mut read = rustgis_data::io::LayerRead { dataset: l.dataset, report: l.report, styles: l.styles, group: None };
+            // Known by the file, as a layer read whole is.
+            for ds in std::iter::once(&mut read.dataset).chain(&mut read.report.split) {
+                ds.source = Some(full.clone());
+            }
+            read
+        })
         .collect();
     add_picked(s, p, &full, reads, false, overlays, None)
 }
@@ -5104,7 +5120,8 @@ pub(crate) fn add_data_ahead(p: &Value, preview: bool) -> Option<super::reads::R
     // except a KML or KMZ past the size every computer reads whole, read from its file here.
     if large_kml(&path) {
         let key = kml_key(&path);
-        return Some(ahead(NAME, key, move || read_kml_file(&path)));
+        let p = p.clone();
+        return Some(ahead(NAME, key, move || read_kml_file(&p, &path)));
     }
     if let Some(layer) = zip_member_layer(p, &path) {
         let (key, layer) = (zip_member_key(&path, layer), layer.to_string());
@@ -5538,9 +5555,27 @@ fn ground_overlays(s: &mut Session, file_name: &str, bytes: &[u8], local_file: b
 fn overlays_drawn(
     s: &mut Session,
     file_name: &str,
-    (found, undrawn, over_budget): rustgis_data::kml::Overlays,
+    overlays: rustgis_data::kml::Overlays,
     local_file: bool,
 ) -> Vec<(String, rustgis_data::raster::Raster)> {
+    let drawn = draw_overlays(file_name, overlays, local_file);
+    say_overlays(s, drawn)
+}
+
+/// Ground overlays drawn as rasters, and the notice of those that can't be, if any.
+type OverlaysDrawn = (Vec<(String, rustgis_data::raster::Raster)>, Option<String>);
+
+/// Says what [`draw_overlays`] couldn't draw, and gives the rasters.
+fn say_overlays(s: &mut Session, (out, note): OverlaysDrawn) -> Vec<(String, rustgis_data::raster::Raster)> {
+    if let Some(note) = note {
+        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, note.into());
+    }
+    out
+}
+
+/// Draws ground overlays (their pictures read, beside a local document too, and made rasters),
+/// with no session, so the desktop app can do it off the UI thread.
+fn draw_overlays(file_name: &str, (found, undrawn, over_budget): rustgis_data::kml::Overlays, local_file: bool) -> OverlaysDrawn {
     let mut out = Vec::new();
     let mut notes = Vec::new();
     let dir = local_file.then(|| Path::new(file_name).parent()).flatten().filter(|d| d.is_absolute());
@@ -5594,10 +5629,8 @@ fn overlays_drawn(
             rustgis_data::io::BYTES_FLOOR >> 20
         ));
     }
-    if !notes.is_empty() {
-        s.notify_loss(rustgis_data::loss::LossCode::DroppedFeature, format!("{file_name}: {}", notes.join("; ")).into());
-    }
-    out
+    let note = (!notes.is_empty()).then(|| format!("{file_name}: {}", notes.join("; ")));
+    (out, note)
 }
 
 /// Draws a layer in the styles its file declares (KML): unique values of its `style` field, each
