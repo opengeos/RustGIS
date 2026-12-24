@@ -198,7 +198,8 @@ impl<'a> Known<'a> {
 /// Whether `a` and `b` hold the same, to the bit, for every digest: the same fields (their names
 /// and types; aliases aren't hashed), system and system held in, and rows in the same order with
 /// the same values (numbers by their bits: 0 isn't -0, and each NaN is itself) and the same
-/// geometry (each coordinate by its bits, parts and rings nested alike). Their digests are then
+/// geometry (each coordinate by its bits, parts and rings nested alike) with the same heights and
+/// measures (each present on both or neither, every number by its bits). Their digests are then
 /// the same, without hashing either. Much cheaper than a digest: nothing converted or written.
 /// Stops at the first difference, and once the run is cancelled.
 #[cfg(not(target_arch = "wasm32"))]
@@ -225,6 +226,17 @@ pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::
         (Some(Geometry::Polygon(p)), Some(Geometry::Polygon(q))) => p.len() == q.len() && p.iter().zip(q).all(|(c, d)| parts(c, d)),
         _ => false,
     };
+    // Heights and measures, each present on both or neither, every number by its bits.
+    let numbers = |p: Option<&[f64]>, q: Option<&[f64]>| match (p, q) {
+        (None, None) => true,
+        (Some(p), Some(q)) => p.len() == q.len() && p.iter().zip(q).all(|(x, y)| x.to_bits() == y.to_bits()),
+        _ => false,
+    };
+    let zm = |p: Option<&crate::Zm>, q: Option<&crate::Zm>| match (p, q) {
+        (None, None) => true,
+        (Some(p), Some(q)) => numbers(p.z(), q.z()) && numbers(p.m(), q.m()),
+        _ => false,
+    };
     let value = |v: ValueRef<'_>, w: ValueRef<'_>| match (v, w) {
         (ValueRef::Float(x), ValueRef::Float(y)) => x.to_bits() == y.to_bits(),
         (v, w) => v == w,
@@ -233,6 +245,7 @@ pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::
     for (f, g) in a.features.rows().zip(b.features.rows()) {
         pace.row(f)?;
         if !geometry(f.geometry(), g.geometry())
+            || !zm(f.zm(), g.zm())
             || f.values().len() != g.values().len()
             || !f.values().zip(g.values()).all(|(v, w)| value(v, w))
         {
@@ -242,8 +255,8 @@ pub(crate) fn same_to_the_bit(a: &crate::Dataset, b: &crate::Dataset) -> crate::
     Ok(true)
 }
 
-/// Looks at Cancel once rows of about [`Pace::WORK`] places and values have gone by, so a step
-/// between looks takes about as long whatever the rows hold.
+/// Looks at Cancel once rows of about [`Pace::WORK`] places, heights and measures, and values have
+/// gone by, so a step between looks takes about as long whatever the rows hold.
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct Pace(usize);
@@ -258,7 +271,9 @@ impl Pace {
         if self.0 == 0 {
             crate::progress::check()?;
         }
-        let work = f.geometry().map_or(0, crate::Geometry::coord_count).saturating_add(f.values().len()).saturating_add(1);
+        let places = f.geometry().map_or(0, crate::Geometry::coord_count);
+        let zm = f.zm().map_or(0, crate::Zm::vertices);
+        let work = places.saturating_add(zm).saturating_add(f.values().len()).saturating_add(1);
         self.0 = self.0.saturating_add(work);
         if self.0 >= Self::WORK {
             self.0 = 0;
@@ -543,11 +558,14 @@ impl Pass<'_> {
         }
     }
 
-    /// About the bytes row `f`'s shape and the number of its values write to the digests, read
-    /// from neither its places nor its values: what a piece is planned by.
+    /// About the bytes row `f`'s shape, its heights and measures, and the number of its values
+    /// write to the digests, read from neither its places nor its values: what a piece is planned
+    /// by.
     fn shape_bytes(&self, f: crate::RowRef<'_>) -> usize {
         let shape = f.geometry().map_or(0, |g| g.coord_count().saturating_mul(48));
+        let zm = f.zm().map_or(0, |zm| zm.vertices().saturating_mul(32));
         shape
+            .saturating_add(zm)
             .saturating_add(f.values().len().saturating_mul(16))
             .saturating_add(64)
             .saturating_mul(usize::from(self.lonlat) + usize::from(self.native))
@@ -1401,11 +1419,39 @@ mod tests {
             assert!(!same_to_the_bit(&a, &other).unwrap(), "{why}");
             assert_eq!(known.of_same(&other), None, "{why}");
         }
+        // Heights and measures: the first point's, if any, each present or not.
+        let heights = |z: Option<f64>, m: Option<f64>| {
+            let mut ds = Dataset::new("a".to_string(), GeometryType::Point, vec![Field::new("n", FieldType::Double)]);
+            let point = Geometry::Point(Coord::new(0.0, 1.0));
+            let shape = match crate::Zm::new(z.map(|z| vec![z]), m.map(|m| vec![m])) {
+                Ok(zm) => crate::Shape::with_zm(point, zm).unwrap(),
+                Err(_) => crate::Shape::flat(point),
+            };
+            let flat = crate::Feature::new(2, Some(Geometry::Point(Coord::new(2.0, 1.0))), vec![Value::Float(f64::NAN)]);
+            ds.features = vec![crate::Feature::with_shape(1, Some(shape), vec![Value::Float(1.0)]), flat].into();
+            ds
+        };
+        let tall = heights(Some(5.0), Some(1.0));
+        assert!(same_to_the_bit(&tall, &heights(Some(5.0), Some(1.0))).unwrap());
+        assert!(same_to_the_bit(&heights(Some(f64::NAN), None), &heights(Some(f64::NAN), None)).unwrap());
+        let known = Known::of(&tall).unwrap();
+        for (other, why) in [
+            (heights(Some(6.0), Some(1.0)), "another height"),
+            (heights(Some(5.0), Some(2.0)), "another measure"),
+            (heights(Some(5.0), None), "no measures"),
+            (heights(None, Some(1.0)), "no heights"),
+            (heights(None, None), "neither"),
+        ] {
+            assert!(!same_to_the_bit(&tall, &other).unwrap(), "{why}");
+            assert_eq!(known.of_same(&other), None, "{why}");
+        }
+        assert!(!same_to_the_bit(&heights(Some(f64::NAN), None), &heights(Some(0.0), None)).unwrap(), "NaN for 0");
+        assert!(!same_to_the_bit(&heights(Some(-0.0), None), &heights(Some(0.0), None)).unwrap(), "-0 for 0");
     }
 
     /// A large layer's digests, written out in pieces on several threads, are those of its rows
-    /// written one by one: pieces of many rows, and a row of more places than a piece holds
-    /// (written straight to the digests).
+    /// written one by one: pieces of many rows, some with heights and measures, and a row of more
+    /// places than a piece holds (written straight to the digests).
     #[test]
     fn a_large_layers_digests_are_its_rows_one_by_one() {
         use crate::{Coord, Dataset, Feature, Field, FieldType, Geometry, GeometryType, Value};
@@ -1435,11 +1481,19 @@ mod tests {
                     2_000..2_010 => "x\"".repeat(PIECE_BYTES / 16),
                     _ => format!("row {i}"),
                 };
-                Feature::new(
-                    u64::from(i) + 1,
-                    Some(Geometry::Polygon(vec![vec![ring(places, f64::from(i))]])),
-                    vec![value, Value::Text(text)],
-                )
+                let shape = Geometry::Polygon(vec![vec![ring(places, f64::from(i))]]);
+                // Every third row has heights, and every ninth measures too, a NaN among them.
+                let vertices = shape.coord_count();
+                let z = (i % 3 == 0).then(|| (0..vertices).map(|k| if k == 1 { f64::NAN } else { f64::from(i) + k as f64 }).collect());
+                let m = (i % 9 == 0).then(|| vec![f64::from(i); vertices]);
+                match crate::Zm::new(z, m) {
+                    Ok(zm) => Feature::with_shape(
+                        u64::from(i) + 1,
+                        Some(crate::Shape::with_zm(shape, zm).unwrap()),
+                        vec![value, Value::Text(text)],
+                    ),
+                    Err(_) => Feature::new(u64::from(i) + 1, Some(shape), vec![value, Value::Text(text)]),
+                }
             })
             .collect::<Vec<_>>()
             .into();
