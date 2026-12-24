@@ -681,7 +681,7 @@ record), row groups of its largest group's size, its Parquet version and its met
 2.0: its geometry column keeps Parquet's `GEOMETRY` type with its coordinate system, each row
 group's statistics give its box and geometry types, and it has a bbox column only if it had one.
 A shape of one part keeps the type the file has such shapes in, `Polygon` or `MultiPolygon` for
-example; in a file with both, all take the more common one, and the publish says how many changed.
+example; in a file with both, all take the more common one, and the publish says how many had the other.
 The rows stay in the layer's order: unlike Export, a publish doesn't sort them in space. A
 pandas range index is updated for the rows written. A row group's declared sort order isn't kept,
 and the publish says so. When the

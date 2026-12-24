@@ -37,7 +37,7 @@ use std::path::Path;
 ///
 /// A shape of one part is written in the type the file has such shapes in, for one part (`Polygon`)
 /// or for several (`MultiPolygon`). A file with both has them all in the type most are in, and how
-/// many that changes is said.
+/// many of its shapes had the other is said.
 ///
 /// The file keeps its columns, their order and types, each column's codec (at that codec's
 /// default level: a file doesn't record the level it was written at), its largest row group's
@@ -188,9 +188,10 @@ pub fn geoparquet(ds: &Dataset, path: &Path, synced: &Synced) -> Result<Publishe
     if form.retyped > 0 {
         let n = form.retyped;
         notes.push(crate::loss::Note::plain(format!(
-            "{}: the file stored its shapes of one part in both the types for one and for several (Polygon and MultiPolygon, for example), and {n} {} now stored as the others are",
+            "{}: {n} of the file's shapes of one part {} stored in another type than the rest (Polygon and MultiPolygon, for example), and any still in the layer now {} the type of the rest",
             path.display(),
-            if n == 1 { "is" } else { "are" }
+            if n == 1 { "was" } else { "were" },
+            if n == 1 { "has" } else { "have" }
         )));
     }
     if form.sorted_by > 0 {
@@ -791,7 +792,7 @@ mod tests {
         assert_eq!(publish([0., 1., 2.].map(|x| holding(6, x)), "MultiPolygon").unwrap(), (0, vec![]));
         let (changed, said) = publish([square(0.), holding(6, 1.), square(2.)], "Polygon").unwrap();
         assert_eq!((changed, said.len()), (1, 1));
-        assert!(said[0].ends_with("and 1 is now stored as the others are"), "{said:?}");
+        assert!(said[0].contains("1 of the file's shapes of one part was stored in another type than the rest"), "{said:?}");
         let refused = publish([square(0.), holding(7, 1.), square(2.)], "Polygon").unwrap_err();
         assert!(refused.contains("1 of its rows hold a geometry collection"), "{refused}");
     }

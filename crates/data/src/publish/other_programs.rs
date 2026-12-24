@@ -117,6 +117,11 @@ fn gdal_reads(files: &[PathBuf]) -> Vec<Json> {
     files.iter().map(read).collect()
 }
 
+/// `path` for a SQL string.
+fn quoted(path: &Path) -> String {
+    path.display().to_string().replace('\'', "''")
+}
+
 /// Runs all of `sql` at once, as DuckDB takes longer to start than to do it.
 fn duckdb_runs(sql: &[String]) -> String {
     run(Command::new(duckdb::program().unwrap()).args(["-json", "-c", &format!("LOAD spatial; {}", sql.join("; "))]))
@@ -130,8 +135,8 @@ fn duckdb_writes(jobs: &[Job], version: &str) {
         format!(
             "COPY (SELECT * EXCLUDE shape, ({shape})::GEOMETRY('{system}') AS geometry FROM read_csv('{}', \
              types={{'digits': 'VARCHAR', 'whole': 'INTEGER', 'open': 'BOOLEAN'}})) TO '{}' (FORMAT parquet, GEOPARQUET_VERSION '{version}')",
-            csv.display(),
-            to.display()
+            quoted(csv),
+            quoted(to)
         )
     };
     duckdb_runs(&jobs.iter().map(write).collect::<Vec<_>>());
@@ -141,7 +146,7 @@ fn duckdb_writes(jobs: &[Job], version: &str) {
 /// says of its values, which a reader skips rows by.
 fn duckdb_reads(files: &[PathBuf]) -> Vec<Json> {
     let sql = |file: &PathBuf| {
-        let file = file.display();
+        let file = quoted(file);
         [
             format!("SELECT column_name, column_type FROM (DESCRIBE FROM '{file}')"),
             format!("FROM '{file}'"),

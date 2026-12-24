@@ -363,7 +363,7 @@ impl RowLosses {
 }
 
 /// Appends a row's `.dbf` record to `out`, counting in `losses` what it loses. A null, and a
-/// value its column can't hold, is left blank. `encoding` is the code page kept from an older file;
+/// value its column can't hold, is left blank, or `?` in a yes/no column. `encoding` is the code page kept from an older file;
 /// `None` writes UTF-8.
 pub(super) fn encode_dbf_record(
     out: &mut Vec<u8>,
