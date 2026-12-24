@@ -347,7 +347,7 @@ step without it, saying nothing.
 
 Projects and map files that keep what an Earth Engine layer shows (`earthEngine` on a tile layer or a
 raster read from a box, written by `ee.add`) require `earth-engine-source`, as do saved `ee.add` steps
-with an expression and `ee.renew` steps: an older reader would save the layer again without it, so an
+with an expression, `ee.composite` and `ee.renew` steps: an older reader would save the layer again without it, so an
 expired tile layer couldn't be renewed, nor a raster say where its cells came from.
 
 Projects with an ink on a legend, colorbar, table or chart (`color` on those elements) require

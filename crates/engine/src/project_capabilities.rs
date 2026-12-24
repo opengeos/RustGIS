@@ -1580,11 +1580,12 @@ fn command_masks_tiles(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `ee.add` with an expression, or `ee.renew` (#5550): an older reader has neither.
+/// A saved `ee.add` with an expression, `ee.composite` or `ee.renew` (#5550): an older reader has
+/// none of them.
 fn command_computes_in_earth_engine(id: &str, params: &Value) -> bool {
     match id {
         "ee.add" => params.get("expression").is_some_and(|e| !e.is_null()),
-        "ee.renew" => true,
+        "ee.composite" | "ee.renew" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_computes_in_earth_engine)),
         _ => false,
     }
@@ -6425,6 +6426,7 @@ mod tests {
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
             (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
             (&["earth-engine-source"], "ee.renew", json!({})),
+            (&["earth-engine-source"], "ee.composite", json!({"collection": "MODIS/061/MOD11A1"})),
             (&[], "map.setTiles", json!({"index": 0, "mask": null})),
             (&[], "map.setTiles", json!({"index": 0, "mask": " "})),
             (&["tile-mask"], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": "Countries"})),
