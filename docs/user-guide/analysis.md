@@ -56,8 +56,11 @@ Click a column header to sort by it (a second click reverses the order, a third 
 keeps to the selected rows and **Filter rows…** keeps rows where any value contains the text typed,
 ignoring letter case. While **Selected only** is on or **Filter rows…** has text, the toolbar says
 how many rows are shown (**3 of 24 rows shown**); if none are left, **No rows to show** appears under
-the column names. The toolbar opens Select By Attributes and zooms to, switches, clears or deletes
-the selection, adds or calculates a field, and calculates geometry attributes.
+the column names. The toolbar opens Select By Attributes and zooms to, switches or clears the
+selection, deletes the table's selected rows, adds or calculates a field, and calculates geometry
+attributes. Its Delete, and the ++delete++ key while the table is in use, delete only this table's
+rows: features selected in other layers are kept, no longer selected. **Delete** on the ribbon
+deletes those too.
 The first column, **Feature ID**, shows each feature's identifier, not its current row position
 after sorting or filtering. It is not a dataset field: do not use it as a geoprocessing field name.
 
@@ -782,6 +785,12 @@ polygons lie on the left of their rings, where reversing a ring takes its other 
 `point_x` and `point_y`: longitude and latitude, or x and y in the projected system the layer is
 held in (see above). A feature with a place that can't be given in longitude/latitude, or lies
 beyond the poles (a latitude past ±90°), isn't measured, and a notice counts them.
+A feature with nothing to measure gets empty values too, not 0, which a mean or a minimum would
+take for a measure, and the notice counts it (`dropped.calculation-result`): a feature with no
+geometry or an empty one, a polygon with no outer ring (or with a hole on an empty outer ring),
+and in a polygon or line layer a feature of another kind (a line in a polygon layer, say). In a
+point layer a feature of another kind gets its label point, and one that has none is counted the
+same way; a layer with no geometry type takes that branch, so every row of it is counted.
 A ring through both poles can wind beyond one whole surface and bound no single
 region, and a ring looping around a pole whose two sides are each within 1% of half the Earth, or
 that winds around it more than 16 times, has no side to take. Calculate Geometry Attributes refuses such input, with the numbers of affected rings

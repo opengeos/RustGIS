@@ -18845,6 +18845,25 @@ fn a_refused_edit_of_a_streamed_layer_says_why() {
     let _ = std::fs::remove_file(path);
 }
 
+/// Delete takes the features selected, whichever layer is active: a layer read in place that is
+/// active, with nothing selected in it, doesn't stop the delete of another's (#5405).
+#[test]
+fn a_streamed_active_layer_does_not_stop_a_delete_in_another() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = grid_fgb("active", 20);
+    let mut s = Session::new(Project::default());
+    let mut d = Dataset::new("other", GeometryType::Point, vec![]);
+    d.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![]);
+    let other = s.map_mut().add_dataset(d);
+    let r = s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let streamed = r["layer"].as_u64().unwrap() as u32;
+    s.active_layer = Some(streamed);
+    s.map_mut().layer_mut(other).unwrap().selection = vec![0];
+    assert_eq!(s.run("edit.delete", &Value::Null), Ok(json!({"deleted": 1})));
+    assert!(s.map().layer(other).unwrap().dataset.features.is_empty());
+    let _ = std::fs::remove_file(path);
+}
+
 #[test]
 fn large_sources_stream_a_view_at_a_time() {
     let path = grid_fgb("big", 150);
@@ -36929,6 +36948,36 @@ fn timed_events() -> Session {
     s
 }
 
+#[test]
+fn time_bind_field_parameter_type_is_checked() {
+    for bad in [json!(5), json!(true)] {
+        let mut s = timed_events();
+        assert_eq!(
+            s.run("time.bind", &json!({"field": bad})).unwrap_err(),
+            format!("[error.invalid-parameter] field must be text, not {bad}")
+        );
+    }
+    let mut s = timed_events();
+    assert!(s.run("time.bind", &json!({"field": Value::Null})).is_ok());
+}
+
+#[test]
+fn symbology_field_parameter_type_is_checked() {
+    for bad in [json!(5), json!(true)] {
+        let mut s = timed_events();
+        let refused = format!("[error.invalid-parameter] field must be text, not {bad}");
+        for kind in [json!("unique"), json!("single"), Value::Null] {
+            assert_eq!(s.run("layer.symbology", &json!({"layer": "Events", "type": kind, "field": bad})).unwrap_err(), refused, "{kind}");
+        }
+        assert_eq!(
+            s.run("layer.symbology", &json!({"layer": "Events", "type": "unique", "field": bad, "expression": "1"})).unwrap_err(),
+            refused
+        );
+    }
+    let mut s = timed_events();
+    assert!(s.run("layer.symbology", &json!({"layer": "Events", "type": "unique", "field": Value::Null})).is_ok());
+}
+
 fn shown(s: &Session) -> Vec<String> {
     let l = s.map().layer_by_name("Events").unwrap();
     let fi = l.dataset.field_index("name").unwrap();
@@ -38258,6 +38307,27 @@ fn data_interop_reads_the_whole_source() {
     }
     let error = s.run("data.convert", &json!({"layer": id, "format": "geojson"})).unwrap_err();
     assert!(error.contains("path"), "{error}");
+}
+
+/// A conversion to a file refuses a non-text `nameField` before it reads or writes anything, also
+/// for a streamed layer's chunked GeoJSON and CSV, which never name features.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn data_convert_to_a_file_refuses_a_non_text_name_field() {
+    let fixture = GpkgRegressionFixture::new("interop-name-field");
+    let mut s = Session::new(Project::default());
+    let id = s.run("layer.addData", &json!({"path": fixture.path(), "stream": true})).unwrap()["layer"].clone();
+    for format in ["geojson", "csv", "kml", "gpx", "wkt"] {
+        for bad in [json!(5), json!(true)] {
+            let path = fixture.dir.join(format!("{format}-{bad}.txt"));
+            let error = s.run("data.convert", &json!({"layer": id, "format": format, "path": path, "nameField": bad})).unwrap_err();
+            assert!(error.contains(&format!("[error.invalid-parameter] nameField must be text, not {bad}")), "{format}: {error}");
+            assert!(!path.exists(), "{format}: a refused conversion wrote {}", path.display());
+        }
+        let path = fixture.dir.join(format!("{format}-null.txt"));
+        s.run("data.convert", &json!({"layer": id, "format": format, "path": path, "nameField": Value::Null})).unwrap();
+        assert!(path.exists(), "{format}");
+    }
 }
 
 /// A streamed point layer converted to CSV in chunks says, as a whole conversion does, when its
@@ -44602,6 +44672,19 @@ fn mixed_mesh_session() -> Session {
         mesh_feature(json!({"type": "LineString", "coordinates": [[0.0, 0.02], [0.01, 0.02]]}), 5.0),
         mesh_feature(json!({"type": "MultiPoint", "coordinates": [[0.03, 0.02], [0.04, 0.02]]}), 20.0),
     ]))
+}
+
+#[test]
+fn export_3d_height_field_parameter_type_is_checked() {
+    for bad in [json!(5), json!(true)] {
+        let mut s = mixed_mesh_session();
+        assert_eq!(
+            crate::cmd::items::item_bytes(&mut s, "obj", &json!({"heightField": bad})).unwrap_err(),
+            format!("[error.invalid-parameter] heightField must be text, not {bad}")
+        );
+    }
+    let mut s = mixed_mesh_session();
+    assert!(crate::cmd::items::item_bytes(&mut s, "obj", &json!({"heightField": Value::Null})).is_ok());
 }
 
 #[test]
