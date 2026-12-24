@@ -296,7 +296,9 @@ mod desktop {
         }
 
         /// Puts `staged`, a whole download, at `path`, only where nothing is: the claims stay locked
-        /// from the look to the link, so a run reusing a file doesn't have it replaced under it. A file
+        /// from the look to the link, so a run reusing a file doesn't have it replaced under it. On a file
+        /// system without links the file is renamed in place instead, so another process writing the name
+        /// in the moment between the look and the rename is not guarded against. A file
         /// there is claimed as a reused one is, and `staged` removed.
         pub(super) fn publish(staged: &Path, path: &Path) -> Result<Published, String> {
             let mut held = held();
