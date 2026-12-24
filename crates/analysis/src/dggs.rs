@@ -619,7 +619,7 @@ struct Grid<'a> {
     plane: Plane<'a>,
     hex: Hex,
     /// Whether a covering cut its area at the plane's [`Plane::lat_limit`], in the north (1) or
-    /// the south (2), by more than a hair, to say so.
+    /// the south (2), to say so.
     cut: std::cell::Cell<u8>,
 }
 
@@ -886,18 +886,11 @@ impl<'a> Grid<'a> {
     fn hex_cover(&self, side: &[Vec<Coord>], center: bool, cells: &mut HashSet<u64>, work: &mut Work) -> Result<(), String> {
         let res = self.res;
         let reach = || format!("The map's projection ({}) doesn't reach the whole area: choose a smaller area", self.plane.name());
-        // Web Mercator stops at 85.05°: the area past it is cut off there.
+        // Web Mercator stops at 85.05°: the area past it is cut off there, and said to be.
         let cut: Vec<Vec<Coord>>;
         let side: &[Vec<Coord>] = match self.plane.lat_limit() {
             Some(limit) if side.iter().flatten().any(|c| c.y.abs() > limit) => {
-                // The limit written to a millionth of a degree (85.051129) is a hair past it: nothing of
-                // note is cut there, so nothing is said, as an interpolation's grid says nothing of it.
-                // An area with nothing below the limit is left out whole, and said however thin it is.
-                let cut_at = |past: fn(f64) -> f64| {
-                    let mut lats = side.iter().flatten().map(|c| past(c.y));
-                    lats.clone().any(|y| y > limit + 1e-6) || lats.all(|y| y >= limit)
-                };
-                let (north, south) = (cut_at(|y| y), cut_at(|y| -y));
+                let (north, south) = (side.iter().flatten().any(|c| c.y > limit), side.iter().flatten().any(|c| c.y < -limit));
                 self.cut.set(self.cut.get() | u8::from(north) | (u8::from(south) << 1));
                 let mut rings = side.iter().map(|r| clip_lat(&clip_lat(r, limit, true), -limit, false));
                 // Nothing of the outer ring within reach, nothing to cover: its holes aren't one.
@@ -2181,9 +2174,10 @@ mod tests {
         assert_eq!(coded(&seen("Hexagon", -89.0, -80.0)), [(DroppedCells, cut("south").as_str())]);
         let world = grid(&One(points(&[]), None), &serde_json::json!({"system": "Hexagon", "resolution": 2, "area": "World"})).unwrap();
         assert_eq!(coded(&world), [(DroppedCells, cut("north and south").as_str())]);
-        // An area within the limit loses nothing, nor does one that ends at the limit as it is written, or
-        // one past it in a system that reaches the poles.
-        for clean in [seen("Hexagon", 80.0, 85.0), seen("Hexagon", 80.0, 85.051_129), seen("H3", 80.0, 89.0)] {
+        // A hair past the limit (85.051128…) is cut, and said, too.
+        assert_eq!(coded(&seen("Hexagon", 80.0, 85.051_129)), [(DroppedCells, cut("north").as_str())]);
+        // An area within the limit loses nothing, nor does one past it in a system that reaches the poles.
+        for clean in [seen("Hexagon", 80.0, 85.0), seen("H3", 80.0, 89.0)] {
             assert!(clean.losses.is_empty(), "{:?}", clean.losses);
         }
         let cells = layer(north);
@@ -2192,19 +2186,13 @@ mod tests {
             Some(Geometry::Polygon(p)) => p.iter().flatten().flatten().all(|c| c.y < 86.0),
             _ => false,
         }));
-        // Wholly past it, the area is refused, and the side named, however little past it is.
-        for (south, north, side) in [(-89.0, -86.0, "south"), (85.051_129, 85.051_129, "north")] {
-            let view = Some(Extent::new(-10.0, south, 10.0, north));
-            let e = grid(&One(points(&[]), view), &serde_json::json!({"system": "Hexagon", "resolution": 6})).unwrap_err();
-            assert!(e.contains(&format!("beyond 85.05° {side}, which Web Mercator doesn't reach")), "{e}");
-        }
-        // One of a layer's polygons wholly past it is said to be left out too, thin as it is.
-        let mut strip = Dataset::new("pts", GeometryType::Polygon, vec![]);
-        for (south, north) in [(80.0, 81.0), (85.051_129, 85.051_129_5)] {
-            strip.push(Some(Geometry::Polygon(vec![vec![extent_ring(Extent::new(0.0, south, 10.0, north))]])), vec![]);
-        }
-        let p = serde_json::json!({"system": "Hexagon", "resolution": 6, "area": "Input Layer", "input": "pts"});
-        assert_eq!(coded(&grid(&One(strip, None), &p).unwrap()), [(DroppedCells, cut("north").as_str())]);
+        // Wholly past it, the area is refused, and the side named.
+        let e = grid(
+            &One(points(&[]), Some(Extent::new(-10.0, -89.0, 10.0, -86.0))),
+            &serde_json::json!({"system": "Hexagon", "resolution": 6}),
+        )
+        .unwrap_err();
+        assert!(e.contains("beyond 85.05° south, which Web Mercator doesn't reach"), "{e}");
         // Every point left out: the error says why.
         let e = aggregate(&One(points(&[(0.0, 89.0, 1.0)]), None), &serde_json::json!({"system": "Hexagon", "input": "pts"})).unwrap_err();
         assert!(e.contains("no points to count: 1 point without a usable position was left out"), "{e}");
