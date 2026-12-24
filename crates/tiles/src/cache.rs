@@ -4628,6 +4628,14 @@ mod native {
         resp.headers().get("retry-after").and_then(|v| v.to_str().ok())
     }
 
+    /// Whether `text` repeats one of `secrets`, or any active login's, also in the ways a server may
+    /// spell a value: with its `%XX` escapes (any case of hex digit) and its JSON string escapes read.
+    fn spells_a_secret(text: &str, secrets: &[String]) -> bool {
+        let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
+        let decoded = rustgis_data::address::percent_decode(text);
+        echoed(text) || echoed(&decoded) || echoed(&json_unescaped(text)) || echoed(&json_unescaped(&decoded))
+    }
+
     /// An answer with an error status (#509): its kept headers and the start of its body. One that
     /// repeats a secret the request carried (`secrets`, or any active login's) is dropped whole, not
     /// masked: a server that echoes a credential may echo it in a form no pattern matches. The body
@@ -4651,16 +4659,11 @@ mod native {
         let read = Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body);
         let whole = read.is_ok() && super::check_current().is_ok();
         let text = String::from_utf8_lossy(&body);
-        let echoed = |t: &str| crate::logins::scrub(t) != t || secrets.iter().any(|s| repeats(t, s));
         let answered = Failure::answered("", status, &headers, &body).sent_as(USER_AGENT);
-        // Each text is also read the ways a server may spell a value: with its `%XX` escapes (any case of hex
-        // digit) and its JSON string escapes read. The excerpt and its text are checked as they would be
-        // shown too: a page's character references (`&amp;`) are decoded for it, its markup flattened and its
-        // spaces collapsed, and the shown text, which drops `( )`, is read again.
-        let spelled = |t: &str| {
-            let decoded = rustgis_data::address::percent_decode(t);
-            echoed(t) || echoed(&decoded) || echoed(&json_unescaped(t)) || echoed(&json_unescaped(&decoded))
-        };
+        // The excerpt and its text are checked as they would be shown too: a page's character references
+        // (`&amp;`) are decoded for it, its markup flattened and its spaces collapsed, and the shown text,
+        // which drops `( )`, is read again.
+        let spelled = |t: &str| spells_a_secret(t, secrets);
         // A kept header as the diagnostics write it, `name: value`, so a secret that is that whole line counts too.
         let kept = crate::failure::KEPT_HEADERS.iter().filter_map(|k| answered.header(k).map(|v| format!("{k}: {v}")));
         if spelled(&text)
@@ -5110,7 +5113,9 @@ mod native {
                     let mut body = Vec::new();
                     // Cut short, it isn't JSON: the status alone is said.
                     let _ = Wanted(resp.body_mut().as_reader().take(crate::failure::MAX_BODY), None).read_to_end(&mut body);
-                    let message = crate::ee_maps::refusal_without(status, &body, &secrets);
+                    let text = String::from_utf8_lossy(&body);
+                    let repeats = spells_a_secret(&text, &secrets) || spells_a_secret(&text.replace('\\', ""), &secrets);
+                    let message = crate::ee_maps::refusal(status, if repeats { &[][..] } else { &body[..] });
                     let message = crate::failure::with_retry_after(message, status, retry_after_header(&resp));
                     return Err(Failure::without_answer("", message, Reason::Status(status)));
                 }

@@ -75,6 +75,25 @@ fn an_expression_is_read_off_the_window_thread() {
     assert!(said.starts_with(&format!("[error.invalid-parameter] {EXPRESSION}: EOF while parsing")), "{said}");
 }
 
+/// What was made under a sign-in replaced since isn't added.
+#[test]
+fn an_image_made_under_another_sign_in_isnt_added() {
+    let _turn = one_at_a_time();
+    let (base, _asked) = earth_engine("200 OK", r#"{"name":"projects/my-ee-project/maps/m-1"}"#);
+    ee_maps::set_test_api(Some(&base));
+    signed_in(None);
+    let mut s = Session::new(crate::Project::default());
+    let p = json!({"expression": graph()});
+    let context = super::super::super::reads::ReadContext { command: "ee.add", name: "Add Earth Engine Layer", native: true };
+    let ready = prepare_add(&mut s, &p, context).unwrap().work.expect("the map is made ahead").run_here().unwrap();
+    signed_in(None);
+    let added = super::super::super::reads::placing(&mut s, Some(ready), |s| s.run("ee.add", &p));
+    let _ = ee_auth::sign_out();
+    ee_maps::set_test_api(None);
+    assert_eq!(added.unwrap_err(), ee_maps::SIGN_IN_CHANGED);
+    assert!(s.map().tiles.is_empty());
+}
+
 /// Anything but an expression graph is refused with what to give, before any request.
 #[test]
 fn what_isn_t_an_expression_is_refused() {
@@ -86,6 +105,8 @@ fn what_isn_t_an_expression_is_refused() {
         assert_eq!(refused(junk.clone()), what, "{junk}");
     }
     assert!(refused(json!("image.median()")).starts_with(&format!("{what}: expected value")));
+    let long = refused(json!(" ".repeat(ee_maps::MAX_REQUEST + 1)));
+    assert!(long.contains("expression is 10000001 bytes of JSON, and Earth Engine takes at most 10000000"), "{long}");
     let legacy = json!({"type": "CompoundValue", "scope": [], "value": {}});
     for junk in [json!({}), legacy, json!({"result": "1", "values": {"0": {}}}), json!({"result": 0, "values": {"0": {}}}), json!("[]")] {
         assert_eq!(refused(junk.clone()), format!("{what}: the JSON has no \"values\" with the one its \"result\" names"), "{junk}");

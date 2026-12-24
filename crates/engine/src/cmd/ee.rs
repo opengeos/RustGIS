@@ -69,7 +69,7 @@ const BOX_BANDS: &str = "with bbox, bands names the bands to read, one or more (
 enum Given {
     Asset(String),
     /// JSON text, or the object itself.
-    Expression(Value),
+    Expression(std::sync::Arc<Value>),
 }
 
 impl Given {
@@ -77,12 +77,17 @@ impl Given {
     #[cfg(not(target_arch = "wasm32"))]
     fn image(self) -> Result<ee_maps::Image, String> {
         let invalid = |e: String| ErrorCode::InvalidParameter.message(format!("{EXPRESSION}: {e}"));
-        let graph = match self {
+        let given = match self {
             Given::Asset(id) => return Ok(ee_maps::Image::Asset(id)),
-            Given::Expression(Value::String(text)) => serde_json::from_str(&text).map_err(|e| invalid(e.to_string()))?,
-            Given::Expression(graph) => graph,
+            Given::Expression(given) => given,
         };
-        ee_maps::Image::from_expression(graph).map_err(invalid)
+        match &*given {
+            Value::String(text) => {
+                let graph = serde_json::from_str(text).map_err(|e| invalid(e.to_string()))?;
+                ee_maps::Image::from_expression(&graph).map_err(invalid)
+            }
+            graph => ee_maps::Image::from_expression(graph).map_err(invalid),
+        }
     }
 }
 
@@ -109,7 +114,12 @@ fn image_of(p: &Value) -> Result<Given, String> {
             return Err(invalid("asset and expression are two ways to say which image: give one of them"));
         }
         return match expression {
-            Value::String(_) | Value::Object(_) => Ok(Given::Expression(expression.clone())),
+            Value::String(text) if text.len() > ee_maps::MAX_REQUEST => Err(invalid(&format!(
+                "expression is {} bytes of JSON, and Earth Engine takes at most {} in a request: keep large geometries in an asset (and write the JSON without spaces between its parts)",
+                text.len(),
+                ee_maps::MAX_REQUEST
+            ))),
+            Value::String(_) | Value::Object(_) => Ok(Given::Expression(std::sync::Arc::new(expression.clone()))),
             _ => Err(invalid(EXPRESSION)),
         };
     }
@@ -256,26 +266,49 @@ struct BoxRead {
     unmarked: bool,
 }
 
-/// The work of `ee.add` for `r`, planned here (the box, which may be the view, and its requests)
-/// and run off the window's thread.
+/// What was made and the sign-in it was asked under ([`Asked::made`] looks at it again).
 #[cfg(not(target_arch = "wasm32"))]
-fn work(s: &Session, p: &Value, r: &Request) -> Result<Box<dyn FnOnce() -> Result<Made, String> + Send>, String> {
+struct Asked<T> {
+    sign_in: ee_auth::SignIn,
+    made: T,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<T> Asked<T> {
+    /// What was made, unless the user signed out or in again meanwhile.
+    fn made(self) -> Result<T, String> {
+        if self.sign_in.is_current() { Ok(self.made) } else { Err(ee_maps::SIGN_IN_CHANGED.into()) }
+    }
+}
+
+/// The work of `ee.add` for `r`, planned here (the box, which may be the view, its requests and the
+/// sign-in they are sent with) and run off the window's thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn work(s: &Session, p: &Value, r: &Request) -> Result<Box<dyn FnOnce() -> Result<Asked<Made>, String> + Send>, String> {
     use crate::render::rustgis_tiles::ee_pixels;
     let (image, look) = (r.image.clone(), r.look.clone());
+    let sign_in = ee_auth::SignIn::now();
     let Some(cell) = r.cell else {
-        return Ok(Box::new(move || ee_maps::create_map(&image.image()?, &look).map(Made::Map)));
+        return Ok(Box::new(move || {
+            let image = image.image()?;
+            let sign_in = sign_in.ok_or(ee_maps::NOT_SIGNED_IN)?;
+            let map = ee_maps::create_map(&sign_in, &image, &look)?;
+            Ok(Asked { sign_in, made: Made::Map(map) })
+        }));
     };
     let invalid = |e: String| ErrorCode::InvalidParameter.message(&e);
     let bbox = super::layer::window_box_of(s, p).map_err(invalid)?;
     let grid = ee_pixels::plan(bbox, cell, look.bands).map_err(invalid)?;
     let name = r.name.clone();
     Ok(Box::new(move || {
-        let (raster, requests) = ee_pixels::read_box(&image.image()?, &grid)?;
+        let image = image.image()?;
+        let sign_in = sign_in.ok_or(ee_maps::NOT_SIGNED_IN)?;
+        let (raster, requests) = ee_pixels::read_box(&sign_in, &image, &grid)?;
         let unmarked = raster.nodata.is_none();
         let tif = rustgis_data::raster::geotiff::write_all(&raster).map_err(|e| e.to_string())?;
         let layer = rustgis_map::RasterLayer::from_written(raster, format!("{name}.tif"), tif);
         let (columns, rows, cell) = (grid.columns, grid.rows, grid.cell);
-        Ok(Made::Raster(Box::new(BoxRead { layer, columns, rows, cell, requests, unmarked })))
+        Ok(Asked { sign_in, made: Made::Raster(Box::new(BoxRead { layer, columns, rows, cell, requests, unmarked })) })
     }))
 }
 
@@ -350,9 +383,9 @@ fn box_note(name: &str, (columns, rows, cell): (u32, u32, f64), requests: usize,
 /// line waits).
 #[cfg(not(target_arch = "wasm32"))]
 fn made(s: &mut Session, p: &Value, r: &Request) -> Result<Made, String> {
-    match super::reads::take::<Result<Made, String>>(s, "ee.add") {
-        Some(made) => made,
-        None => work(s, p, r)?(),
+    match super::reads::take::<Result<Asked<Made>, String>>(s, "ee.add") {
+        Some(asked) => asked?.made(),
+        None => work(s, p, r)?()?.made(),
     }
 }
 
@@ -764,7 +797,7 @@ mod tests {
             ee_maps::Look { bands: vec!["elevation".into()], range: Some((0.0, 4000.0)), palette: vec!["0000ff".into(), "f00".into()] };
         assert_eq!(
             serde_json::from_str::<Value>(body).unwrap(),
-            ee_maps::map_request(&ee_maps::Image::Asset("USGS/SRTMGL1_003".into()), &look)
+            serde_json::from_str::<Value>(&ee_maps::map_request(&ee_maps::Image::Asset("USGS/SRTMGL1_003".into()), &look)).unwrap()
         );
         let tile = s.map().tiles.last().unwrap();
         assert_eq!(tile.url, format!("{base}/v1/projects/my-ee-project/maps/m-1/tiles/{{z}}/{{x}}/{{y}}"));

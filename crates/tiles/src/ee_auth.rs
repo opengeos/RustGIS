@@ -261,6 +261,32 @@ pub fn signed_in() -> Option<Info> {
     session().as_ref().map(|s| s.info(now))
 }
 
+/// Which sign-in a request was asked under, to hold it to: another sign-in's token (even one for the
+/// same project) isn't sent for it. Its renewals are the same sign-in. No token in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignIn {
+    project: String,
+    /// [`Session::generation`].
+    generation: u64,
+}
+
+impl SignIn {
+    /// The sign-in kept now, if any.
+    pub fn now() -> Option<SignIn> {
+        session().as_ref().map(|s| SignIn { project: s.project.clone(), generation: s.generation })
+    }
+
+    /// The Cloud project its requests name.
+    pub fn project(&self) -> &str {
+        &self.project
+    }
+
+    /// Whether it is still the one kept: not signed out, ended or replaced since.
+    pub fn is_current(&self) -> bool {
+        session().as_ref().is_some_and(|s| s.generation == self.generation)
+    }
+}
+
 /// Whether the session kept was signed in with `client_id`.
 pub fn holds_client(client_id: &str) -> bool {
     session().as_ref().is_some_and(|s| s.client_id == client_id)
@@ -813,6 +839,17 @@ mod native {
     /// `project` after renewal.
     pub fn authorization_fresh_for(project: &str) -> Option<String> {
         authorization_fresh_for_using(project, |url, body| post_form_to("Google", url, body))
+    }
+
+    impl super::SignIn {
+        /// The `Authorization` header's value for a request asked under this sign-in, renewed first
+        /// when it is about to expire (`post` sends the token request); `None` when it has expired, was
+        /// signed out or was replaced.
+        pub(crate) fn authorization_fresh_using(&self, post: impl FnOnce(&str, &str) -> Result<Vec<u8>, String>) -> Option<String> {
+            // Looked at after too: replaced meanwhile, the token may be the new sign-in's.
+            let authorization = self.is_current().then(|| authorization_fresh_for_using(&self.project, post))??;
+            self.is_current().then_some(authorization)
+        }
     }
 
     fn renewing() -> &'static Mutex<()> {

@@ -124,7 +124,8 @@ fn a_box_is_read_as_a_raster_the_project_keeps() {
     let grid = ee_pixels::plan([10.0, 20.0, 10.3, 20.2], 0.1, vec!["elevation".into()]).unwrap();
     assert_eq!(
         serde_json::from_str::<Value>(body).unwrap(),
-        ee_pixels::pixels_request(&ee_maps::Image::Asset("USGS/SRTMGL1_003".into()), &grid, &grid.tiles[0])
+        serde_json::from_str::<Value>(&ee_pixels::pixels_request(&ee_maps::Image::Asset("USGS/SRTMGL1_003".into()), &grid, &grid.tiles[0]))
+            .unwrap()
     );
     let layer = s.map().layers.last().unwrap();
     assert_eq!(layer.name, "Relief");

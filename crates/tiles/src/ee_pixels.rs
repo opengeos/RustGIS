@@ -12,7 +12,7 @@
 //! request of narrower values is smaller than that. The requests and answers are built and read
 //! here; the requests themselves are desktop only.
 
-use serde_json::{Value, json};
+use serde_json::json;
 
 use crate::ee_maps::Image;
 
@@ -136,9 +136,9 @@ fn corner(grid: &BoxGrid, tile: &Tile) -> (f64, f64) {
 
 /// The request's body for `tile` of `grid`: `image`'s bands as a GeoTIFF, on the grid's cells in
 /// longitude/latitude. A computation goes with each request (an asset is in the address).
-pub fn pixels_request(image: &Image, grid: &BoxGrid, tile: &Tile) -> Value {
+pub fn pixels_request(image: &Image, grid: &BoxGrid, tile: &Tile) -> String {
     let (x, y) = corner(grid, tile);
-    let mut body = json!({
+    let body = json!({
         "fileFormat": "GEO_TIFF",
         "bandIds": grid.bands,
         "grid": {
@@ -147,10 +147,10 @@ pub fn pixels_request(image: &Image, grid: &BoxGrid, tile: &Tile) -> Value {
             "crsCode": "EPSG:4326",
         },
     });
-    if let Image::Expression(graph) = image {
-        body["expression"] = Value::clone(graph);
+    match image {
+        Image::Asset(_) => body.to_string(),
+        Image::Expression(graph) => crate::ee_maps::with_expression(graph, &body),
     }
-    body
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -161,6 +161,7 @@ mod native {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform, Raster, geotiff};
 
     use super::{BoxGrid, Image, Tile};
+    use crate::ee_auth::SignIn;
 
     /// The most bytes an answer may have: a request's most values, and room for the GeoTIFF's tags.
     const ANSWER_BYTES: usize = (super::MAX_BYTES + (1 << 20)) as usize;
@@ -172,25 +173,25 @@ mod native {
     /// for, so its own message says a computation timed out.
     const EXPRESSION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(360);
 
-    /// Reads `grid` of `image` in the session's project, one request after another, and puts it
+    /// Reads `grid` of `image` in the project of `sign_in`, one request after another, and puts it
     /// together in one raster whose bands take the names asked. Each answer is checked against
     /// its request (size, bands, placement, coordinate system) and dropped once placed; what
     /// reading the answers rounded or left out is kept on the whole. Refused with HTTP 401, the
     /// token is renewed once for the whole box. With the raster, the requests sent (a renewed one
     /// twice).
-    pub fn read_box(image: &Image, grid: &BoxGrid) -> Result<(Raster, usize), String> {
+    pub fn read_box(sign_in: &SignIn, image: &Image, grid: &BoxGrid) -> Result<(Raster, usize), String> {
         let wait = match image {
             Image::Asset(_) => ASSET_TIMEOUT,
             Image::Expression(_) => EXPRESSION_TIMEOUT,
         };
-        read_box_using(image, grid, &mut |url, project, auth, body| post_file(wait, url, project, auth, body), &mut |url, body| {
+        read_box_using(sign_in, image, grid, &mut |url, project, auth, body| post_file(wait, url, project, auth, body), &mut |url, body| {
             crate::arcgis_auth::post_form_to("Google", url, body)
         })
     }
 
     /// The status and body of a JSON POST to `url` for `project` with `authorization`, its answer
-    /// a file, waited for at most `wait`. A public asset's address names no project, so `X-Goog-User-Project` names the one
-    /// whose quota the request counts against.
+    /// a file, waited for at most `wait`. A public asset's address names no project, so
+    /// `X-Goog-User-Project` names the one whose quota the request counts against.
     fn post_file(wait: std::time::Duration, url: &str, project: &str, authorization: &str, body: &str) -> Result<(u16, Vec<u8>), String> {
         let resp = agent()
             .post(url)
@@ -224,10 +225,11 @@ mod native {
     }
 
     /// [`read_box`], its requests sent by `post` (Earth Engine's: address, project, authorization
-    /// and body) and `renew` (the token
-    /// endpoint's). Counts the requests as progress and looks at Cancel before each and after each
-    /// answer is placed; each blocking request itself has no check inside it.
+    /// and body) and `renew` (the token endpoint's). Counts the requests as progress and looks at
+    /// Cancel before each and after each answer is placed; each blocking request itself has no check
+    /// inside it.
     pub(crate) fn read_box_using(
+        sign_in: &SignIn,
         image: &Image,
         grid: &BoxGrid,
         post: &mut dyn FnMut(&str, &str, &str, &str) -> Result<(u16, Vec<u8>), String>,
@@ -235,8 +237,7 @@ mod native {
     ) -> Result<(Raster, usize), String> {
         let stop = |e: rustgis_data::DataError| e.to_string();
         rustgis_data::progress::check().map_err(stop)?;
-        let project = crate::ee_auth::signed_in().ok_or(crate::ee_maps::NOT_SIGNED_IN)?.project;
-        let url = super::pixels_url(image, &project);
+        let url = super::pixels_url(image, sign_in.project());
         let name = match image {
             Image::Asset(id) => id.rsplit('/').next().unwrap_or(id),
             Image::Expression(_) => "computed",
@@ -248,12 +249,12 @@ mod native {
         // The first answer's coordinate system, no-data, colours and type, and the bands put together.
         let mut whole: Option<((Crs, Option<f64>, ColorHint, String), Vec<Vec<f32>>)> = None;
         for tile in &grid.tiles {
-            let body = super::pixels_request(image, grid, tile).to_string();
+            let body = super::pixels_request(image, grid, tile);
             let send = &mut |url: &str, auth: &str, body: &str| {
                 sent += 1;
-                post(url, &project, auth, body)
+                post(url, sign_in.project(), auth, body)
             };
-            let answer = crate::ee_maps::post_renewing(&project, &url, &body, &mut renewed, send, renew)?;
+            let answer = crate::ee_maps::post_renewing(sign_in, &url, &body, &mut renewed, send, renew)?;
             let mut part = answered(&answer, name, grid, tile)?;
             drop(answer);
             if grid.tiles.len() == 1 {
