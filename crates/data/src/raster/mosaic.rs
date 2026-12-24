@@ -464,6 +464,7 @@ fn read_tiles(found: &[Tile], list: &Path, whole: Part, each: usize, threads: us
     let (probe, guard, capture) = (crate::progress::current(), crate::open_guard::current(), crate::provenance::active());
     // Each tile's own decoding may start threads: they share the count with the tile threads.
     let share = (crate::threads::max() / threads.max(1)).max(1);
+    let scratch = (crate::memory::thread_scratch() / threads.max(1)).max(1);
     let work_on_tiles = || {
         let _probe = crate::progress::install(probe.clone());
         crate::open_guard::with_guard(guard.clone(), || {
@@ -491,7 +492,7 @@ fn read_tiles(found: &[Tile], list: &Path, whole: Part, each: usize, threads: us
             }
         });
     };
-    let work = || crate::threads::within_share(share, work_on_tiles);
+    let work = || crate::threads::within_share(share, scratch, work_on_tiles);
     std::thread::scope(|scope| {
         let others: Vec<_> = (1..threads).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
         work();

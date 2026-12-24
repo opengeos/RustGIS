@@ -240,33 +240,86 @@ mod desktop {
         impl Claim {
             /// Claims `path` when it is a file there now; `None` when it isn't.
             pub(super) fn take(path: &Path) -> Option<Claim> {
-                let mut held = held();
-                if !path.is_file() {
-                    // A claim on a file since deleted is stale: what is made there next is its maker's.
-                    if let Some(map) = held.as_mut() {
-                        map.remove(&key(path));
-                    }
-                    return None;
-                }
-                let key = key(path);
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-                let hold = held
-                    .get_or_insert_with(HashMap::new)
-                    .entry(key.clone())
-                    .or_insert_with(|| Hold { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), ..Hold::default() });
-                hold.live += 1;
-                Some(Claim(Some((key, hold.id))))
+                take_locked(&mut held(), path)
             }
 
-            /// Kept: the run finished and its list may name the file.
+            /// Kept: the run finished and its list may name the file. The file is protected as it is
+            /// now, even when it is not the one claimed: it was deleted and made again meanwhile, and
+            /// the list names the path.
             pub(super) fn keep(mut self) {
-                if let Some((path, id)) = self.0.take() {
-                    let mut held = held();
-                    if let Some(hold) = held.as_mut().and_then(|map| map.get_mut(&path)).filter(|hold| hold.id == id) {
+                let Some((path, id)) = self.0.take() else { return };
+                let mut held = held();
+                let map = held.get_or_insert_with(HashMap::new);
+                match map.get_mut(&path) {
+                    Some(hold) if hold.id == id => {
                         hold.kept = true;
                         hold.live = hold.live.saturating_sub(1);
                     }
+                    // Another making's: its holders' count is theirs.
+                    Some(hold) => hold.kept = true,
+                    None if path.is_file() => {
+                        map.insert(path, Hold { id: next_id(), kept: true, ..Hold::default() });
+                    }
+                    None => {}
                 }
+            }
+        }
+
+        fn next_id() -> u64 {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        }
+
+        /// [`Claim::take`] with the claims already locked.
+        fn take_locked(held: &mut Option<HashMap<PathBuf, Hold>>, path: &Path) -> Option<Claim> {
+            if !path.is_file() {
+                // A claim on a file since deleted is stale: what is made there next is its maker's.
+                if let Some(map) = held.as_mut() {
+                    map.remove(&key(path));
+                }
+                return None;
+            }
+            let key = key(path);
+            let hold =
+                held.get_or_insert_with(HashMap::new).entry(key.clone()).or_insert_with(|| Hold { id: next_id(), ..Hold::default() });
+            hold.live += 1;
+            Some(Claim(Some((key, hold.id))))
+        }
+
+        /// What putting a downloaded file in its place came to.
+        pub(super) enum Published {
+            /// It is at its name now, made by this run.
+            Made,
+            /// A file was there already, made while this one was fetched: that one is used, claimed,
+            /// and this one is discarded.
+            Reused(Claim),
+        }
+
+        /// Puts `staged`, a whole download, at `path`, only where nothing is: the claims stay locked
+        /// from the look to the link, so a run reusing a file doesn't have it replaced under it. A file
+        /// there is claimed as a reused one is, and `staged` removed.
+        pub(super) fn publish(staged: &Path, path: &Path) -> Result<Published, String> {
+            let mut held = held();
+            let there = path.symlink_metadata().is_ok();
+            let linked = if there { Err(std::io::ErrorKind::AlreadyExists.into()) } else { std::fs::hard_link(staged, path) };
+            match linked {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(staged);
+                    return Ok(Published::Made);
+                }
+                // A file system without links: renamed, the look above having found nothing there.
+                Err(e) if !there && e.kind() != std::io::ErrorKind::AlreadyExists => {
+                    return std::fs::rename(staged, path).map(|()| Published::Made).map_err(|e| {
+                        let _ = std::fs::remove_file(staged);
+                        format!("{}: {e}", path.display())
+                    });
+                }
+                _ => {}
+            }
+            let _ = std::fs::remove_file(staged);
+            match take_locked(&mut held, path) {
+                Some(claim) => Ok(Published::Reused(claim)),
+                None => Err(format!("{} already exists and is not a regular file", path.display())),
             }
         }
 
@@ -481,7 +534,11 @@ mod desktop {
         let url = crate::service_logins::fetch_url(anonymous, &signed);
         let ceiling = asset_ceiling(item.origin_reach, &url);
         // Written through an owner-only temporary file, renamed into place when whole: a failure or a Cancel leaves none.
-        rustgis_data::io::write_atomic_private_with(&path, |out| {
+        // Fetched under a name of its own and put in place only where nothing is by then: a run that
+        // made the file meanwhile, and listed it, has it kept, not replaced under it.
+        static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let staged = folder.join(format!(".{}.{}.part", std::process::id(), STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+        rustgis_data::io::write_atomic_private_with(&staged, |out| {
             match cache::download_blocking_into(&url, MAX_FILE, FILE_WAIT, ceiling, out) {
                 // Kept, an empty file would count as downloaded on every later run.
                 Ok(0) => Err(Refused(format!("the server sent no bytes for its {key} asset"))),
@@ -494,7 +551,10 @@ mod desktop {
             }
         })
         .map_err(|e| fail(e.0))?;
-        Ok((path, None, cut, entry))
+        match claims::publish(&staged, &path).map_err(fail)? {
+            claims::Published::Made => Ok((path, None, cut, entry)),
+            claims::Published::Reused(claim) => Ok((path, Some(claim), cut, entry)),
+        }
     }
 
     /// Canonical origin (`scheme://host[:port]`) of `addr`'s path-only prefix (after unwrapping
@@ -1266,12 +1326,33 @@ mod desktop {
             // One file reached by two spellings of its folder is one claim.
             let spelled = dir.0.join("spelled.tif");
             std::fs::write(&spelled, "s").unwrap();
-            let other = dir.0.join(".").join("spelled.tif");
+            std::fs::create_dir_all(dir.0.join("sub")).unwrap();
+            let other = dir.0.join("sub").join("..").join("spelled.tif");
             let (one, two) = (claims::Claim::take(&spelled).unwrap(), claims::Claim::take(&other).unwrap());
             two.keep();
             drop(Made { files: vec![spelled.clone()], folders: Vec::new() });
             drop(one);
             assert!(spelled.exists(), "kept through the other spelling");
+            // A download put in place only where nothing is: one made there meanwhile is used, kept.
+            let (first, second) = (dir.0.join("first.part"), dir.0.join("second.part"));
+            let target = dir.0.join("fetched.tif");
+            std::fs::write(&first, "one").unwrap();
+            std::fs::write(&second, "two").unwrap();
+            assert!(matches!(claims::publish(&first, &target), Ok(claims::Published::Made)));
+            let Ok(claims::Published::Reused(reused)) = claims::publish(&second, &target) else { panic!("not reused") };
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), "one");
+            assert!(!first.exists() && !second.exists());
+            drop(reused);
+            // A run that kept a claim on a file deleted and made again protects the new one.
+            let renewed = dir.0.join("renewed.tif");
+            std::fs::write(&renewed, "1").unwrap();
+            let b = claims::Claim::take(&renewed).unwrap();
+            std::fs::remove_file(&renewed).unwrap();
+            assert!(claims::Claim::take(&renewed).is_none());
+            std::fs::write(&renewed, "2").unwrap();
+            b.keep();
+            drop(Made { files: vec![renewed.clone()], folders: Vec::new() });
+            assert!(renewed.exists(), "named by B's finished list");
             // One kept (its run finished) stays claimed.
             std::fs::write(&theirs, "b").unwrap();
             claims::Claim::take(&theirs).unwrap().keep();
