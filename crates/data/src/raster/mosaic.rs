@@ -1165,6 +1165,30 @@ mod tests {
         assert!(crate::open_guard::with_guard(Some(open), || read(&list, None)).is_ok());
     }
 
+    /// A tile's world file that links into a protected folder is refused, as the list would be, and
+    /// nothing of what it holds is said (#4795). A valid world file beside the refused one doesn't
+    /// hide it.
+    #[cfg(unix)]
+    #[test]
+    fn a_world_file_linked_into_a_protected_folder_is_refused_and_not_said() {
+        let dir = Dir::new("world-guarded");
+        dir.tile("a.tif", (0.0, 4.0), 4, 1.0, Crs::LonLat);
+        let secret = dir.0.join("secret");
+        std::fs::create_dir_all(&secret).unwrap();
+        std::fs::write(secret.join("w.txt"), "SECRETWORD is not a number\n").unwrap();
+        let tiles = dir.0.join("tiles");
+        std::os::unix::fs::symlink(secret.join("w.txt"), tiles.join("a.tfw")).unwrap();
+        std::fs::write(tiles.join("a.wld"), "1\n0\n0\n-1\n0.5\n3.5\n").unwrap();
+        let list = dir.list(&[("a", data("tiles/a.tif"))]);
+        let guard =
+            crate::open_guard::Guard::new(vec![std::fs::canonicalize(&secret).unwrap()], std::slice::from_ref(&list), "run it yourself");
+        let why = crate::open_guard::with_guard(Some(guard), || read(&list, None)).unwrap_err().to_string();
+        assert!(why.contains("RustGIS's own settings") && !why.contains("SECRETWORD"), "{why}");
+        // Not guarded: the same tile reads, the world file saying what it is.
+        let open = crate::open_guard::Guard::new(vec![dir.0.join("elsewhere")], std::slice::from_ref(&list), "run it yourself");
+        assert!(crate::open_guard::with_guard(Some(open), || read(&list, None)).is_ok());
+    }
+
     #[test]
     fn a_list_that_is_not_an_item_collection_is_refused() {
         let dir = Dir::new("not-a-list");

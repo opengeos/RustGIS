@@ -2727,12 +2727,16 @@ pub fn stored_sample_bits(path: &Path) -> Option<u16> {
 /// capture the sidecar revision is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn read_path_part(path: &Path, part: Part, max: usize, same_as: Option<&Raster>) -> Result<Option<PartRead>> {
+    // Not a GeoTIFF: nothing to read by part, and no world file looked for.
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "tif" | "tiff") {
+        return Ok(None);
+    }
+    if !std::fs::metadata(path)?.is_file() {
+        return Err(DataError::Format(format!("{} is not a regular file", path.display())));
+    }
     // A world file is compared with the file's whole grid as it is read: read whole.
     if world::beside(path).is_some() {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
-        if matches!(ext.as_str(), "tif" | "tiff") && !std::fs::metadata(path)?.is_file() {
-            return Err(DataError::Format(format!("{} is not a regular file", path.display())));
-        }
         return Ok(None);
     }
     read_path_part_by_tags(path, part, max, same_as)
