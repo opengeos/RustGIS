@@ -294,6 +294,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         {
             return Err(format!("{name}: {table} changed shape since it was loaded, so nothing was saved. Discard Edits loads it again"));
         }
+        let without_zm = super::saved_zm_note(&changes, &super::saved_target(&name, table));
         let rows = changes.insert_rows;
         let edits = rustgis_data::source::edits::Edits { updates: changes.updates, deletes: changes.deletes, inserts: changes.inserts };
         // In the system the layer holds its geometry in: the table's own, longitude/latitude for
@@ -388,6 +389,9 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 rustgis_data::loss::LossCode::DroppedValue,
                 format!("{name}: {table} has no column for {}, so it wasn't saved", saved.skipped_fields.join(", ")),
             ));
+        }
+        if let Some(note) = without_zm {
+            s.say(note);
         }
         if let Some(note) = rustgis_data::io::fine_dates_note(&fields, &fine_dates, &super::saved_target(&name, table)) {
             s.say(note);

@@ -272,7 +272,13 @@ impl<'de> serde::Deserialize<'de> for Feature {
         }
         let refused = |why: &dyn std::fmt::Display| D::Error::custom(format!("feature {id}: its z or m values can't be read: {why}"));
         let geometry = geometry.ok_or_else(|| refused(&"it has no geometry"))?;
-        let zm = Zm::new(z.map(|z| z.0), m.map(|m| m.0)).map_err(|e| refused(&e))?;
+        let (mut z, m) = (z.map(|z| z.0), m.map(|m| m.0));
+        // `Zm` keeps both in one list, the measures after the heights: room for them is asked
+        // for here, where running out is an error of the read and not the end of the program.
+        if let (Some(z), Some(m)) = (&mut z, &m) {
+            z.try_reserve_exact(m.len()).map_err(|_| D::Error::custom("not enough memory to store the geometry"))?;
+        }
+        let zm = Zm::new(z, m).map_err(|e| refused(&e))?;
         let shape = Shape::with_zm(geometry, zm).map_err(|e| refused(&e))?;
         Ok(Feature::with_shape(id, Some(shape), attrs))
     }

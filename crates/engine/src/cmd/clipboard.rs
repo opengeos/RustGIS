@@ -101,10 +101,15 @@ fn copy(s: &mut Session) -> CmdResult {
         (rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?, unplaced)
     };
     let renamed = rustgis_data::io::geojson_names_note(&data, "Copied text");
+    // The clipboard keeps the measures its text has no place for.
+    let without_zm = rustgis_data::zm_left_out_note([&data], "Copied text", rustgis_data::ZmHeld::Heights);
     let layer = l.name.clone();
     s.clipboard = Some(Clipboard { data });
     s.notify(format!("Copied {n} features from {layer}"), false);
     if let Some(note) = renamed {
+        s.say(note);
+    }
+    if let Some(note) = without_zm {
         s.say(note);
     }
     if let Some(note) = rustgis_data::unplaced_note("Copied text", &layer, unplaced) {

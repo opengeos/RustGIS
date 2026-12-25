@@ -295,9 +295,12 @@ impl Engine {
                 // (`share::coalesce_read_zm`).
                 let target = format!("{name} as GeoJSON");
                 let generic = rustgis_engine::data::zm_export_note([&ds], &target).filter(|_| read_zm);
-                for note in
-                    rustgis_engine::data::export_notes([(&ds, ds.lonlat_extent())], &target, rustgis_engine::data::raster::Crs::LonLat)
-                {
+                for note in rustgis_engine::data::export_notes_holding(
+                    [(&ds, ds.lonlat_extent())],
+                    &target,
+                    rustgis_engine::data::raster::Crs::LonLat,
+                    rustgis_engine::data::ZmHeld::Heights,
+                ) {
                     if generic.as_ref() != Some(&note) {
                         session.say(note);
                     }
@@ -317,10 +320,11 @@ impl Engine {
                 let (lonlat, unplaced) = found.dataset.in_lonlat_leaving_out()?;
                 let text = rustgis_engine::data::io::to_geojson(&lonlat).to_string();
                 let target = format!("{} as GeoJSON", found.name);
-                let mut notes = rustgis_engine::data::export_notes(
+                let mut notes = rustgis_engine::data::export_notes_holding(
                     [(&found.dataset, found.dataset.lonlat_extent())],
                     &target,
                     rustgis_engine::data::raster::Crs::LonLat,
+                    rustgis_engine::data::ZmHeld::Heights,
                 );
                 notes.extend(rustgis_engine::data::io::geojson_names_note(&found.dataset, &target));
                 let unplaced = rustgis_engine::data::unplaced_note(&target, &found.name, unplaced);
@@ -351,15 +355,29 @@ impl Engine {
                     }
                     None => None,
                 };
+                let at = ds.features.len();
+                let shape = r.shape().filter(|shape| shape.zm().is_some());
                 ds.push(g, r.values().map(|v| v.to_value()).collect());
+                // Converted vertex for vertex, so its heights and measures are the copy's too.
+                if let (Some(shape), Some(g)) = (shape, ds.features.geometry(at).cloned()) {
+                    let mut drops = rustgis_engine::data::ZmDrops::default();
+                    ds.features.set_shape(at, Some(shape.moved(g, &mut drops)), &mut drops);
+                }
             }
             let text = rustgis_engine::data::io::to_geojson(&ds).to_string();
             // The selected rows lack what the layer's do: said of the layer, whose system and body
             // the copy in longitude/latitude no longer holds, at the selected rows' places.
             let target = format!("{} as GeoJSON", ds.name);
-            for note in
-                rustgis_engine::data::export_notes([(&found.dataset, ds.extent())], &target, rustgis_engine::data::raster::Crs::LonLat)
-            {
+            // The measures GeoJSON leaves out are counted in the selected rows alone.
+            for note in rustgis_engine::data::export_notes_holding(
+                [(&found.dataset, ds.extent())],
+                &target,
+                rustgis_engine::data::raster::Crs::LonLat,
+                rustgis_engine::data::ZmHeld::Both,
+            ) {
+                session.say(note);
+            }
+            if let Some(note) = rustgis_engine::data::zm_left_out_note([&ds], &target, rustgis_engine::data::ZmHeld::Heights) {
                 session.say(note);
             }
             if let Some(note) = rustgis_engine::data::io::geojson_names_note(&ds, &target) {

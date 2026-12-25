@@ -273,6 +273,20 @@ pub(crate) fn saved_target(layer: &str, table: &str) -> String {
     if layer == table { layer.to_string() } else { format!("{layer}: {table}") }
 }
 
+/// What a save of `changes` to `target`'s table says of the heights and measures it left out: Save
+/// Edits writes places in x and y, to a table that holds no more (one that does is refused).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn saved_zm_note(changes: &rustgis_map::source::RowChanges, target: &str) -> Option<rustgis_data::loss::Note> {
+    let written = changes.updates.iter().map(|(f, _)| f).chain(&changes.inserts);
+    let n = written.filter(|f| f.as_row().zm().is_some()).count();
+    (n > 0).then(|| {
+        rustgis_data::loss::Note::loss(
+            rustgis_data::loss::LossCode::DroppedZm,
+            format!("{target}: {n} feature(s) had Z or M values (heights or measures), which weren't saved: the table holds x and y only"),
+        )
+    })
+}
+
 /// An opaque colour under `k`: absent `None`, null `Some(None)`, `"#RRGGBB"` `Some(Some(colour))`;
 /// anything else, a translucent `#RRGGBBAA` included, refused. Six hex digits exactly: `from_hex`
 /// alone would take a sign in a pair ("#+F0000").

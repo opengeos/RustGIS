@@ -337,6 +337,8 @@ impl DataError {
 mod engineering_tests;
 #[cfg(test)]
 mod unplaced_out_tests;
+#[cfg(test)]
+mod zm_out_tests;
 
 #[cfg(test)]
 mod ring_side_tests {
@@ -1484,6 +1486,61 @@ pub fn zm_export_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target:
     Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
 }
 
+/// Which of the heights (Z) and measures (M) of its vertices a written feature holds beside its
+/// places in x and y. A writer that doesn't say holds neither, so what it leaves out is told
+/// ([`zm_left_out_note`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ZmHeld {
+    #[default]
+    Neither,
+    /// GeoJSON's: a position's third number is a height, and nothing in it is a measure
+    /// (RFC 7946 §3.1.1).
+    Heights,
+    /// Both, so nothing is left out; or what is left out is counted elsewhere.
+    Both,
+}
+
+impl ZmHeld {
+    /// What a file of the extension or text format `format` holds as RustGIS writes it.
+    pub fn of(format: &str) -> ZmHeld {
+        if format.eq_ignore_ascii_case("geojson") { ZmHeld::Heights } else { ZmHeld::Neither }
+    }
+
+    /// Whether writing `zm` leaves out some of it.
+    fn leaves_out(self, zm: &Zm) -> bool {
+        match self {
+            ZmHeld::Neither => true,
+            ZmHeld::Heights => zm.m().is_some(),
+            ZmHeld::Both => false,
+        }
+    }
+}
+
+/// What writing `layers` to `target`, which holds `held` of their features' heights and measures,
+/// leaves out of it: one notice counting the features that lose some and naming their layers, or
+/// `None` when none does.
+pub fn zm_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    let (mut names, mut n) = (Vec::new(), 0usize);
+    for ds in layers {
+        let lost = ds.features.rows().filter(|row| row.zm().is_some_and(|zm| held.leaves_out(zm))).count();
+        if lost > 0 {
+            names.push(ds.name.as_str());
+            n = n.saturating_add(lost);
+        }
+    }
+    let whose = match names.as_slice() {
+        [] => return None,
+        [one] => (*one).to_string(),
+        many => layer_list(many),
+    };
+    let (what, holds) = match held {
+        ZmHeld::Heights => ("M values (measures)", "x, y and heights only"),
+        ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
+    };
+    let text = format!("{target}: {n} feature(s) of {whose} have {what}, which are left out: it holds {holds}");
+    Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
+}
+
 /// `3 layers (a, b, c)`: the count, and the first five names.
 fn layer_list(names: &[&str]) -> String {
     let shown = names.iter().take(5).copied().collect::<Vec<_>>().join(", ");
@@ -1505,8 +1562,10 @@ pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> 
 
 /// What an export of `layers` written in `crs` says its geometry lacks, one notice per kind. Each
 /// layer comes with its whole extent in longitude/latitude (for a layer read in place, its
-/// source's). `target` names what was written. The notices:
-/// - Z or M values dropped on import ([`zm_export_note`]).
+/// source's). `target` names what was written, which holds its features in x and y alone
+/// ([`export_notes_holding`] for one that holds more). The notices:
+/// - Z or M values dropped on import ([`zm_export_note`]), and those left out now
+///   ([`zm_left_out_note`]).
 /// - Positions only approximate, because their system had no shift to WGS 84
 ///   ([`raster::Crs::lacks_datum_shift`]). Nothing is said when they are written back in it.
 /// - Another body's longitude/latitude written as the Earth's, or its system written without the
@@ -1520,9 +1579,20 @@ pub fn export_notes<'a>(
     target: &str,
     crs: raster::Crs,
 ) -> loss::Notes {
+    export_notes_holding(layers, target, crs, ZmHeld::Neither)
+}
+
+/// [`export_notes`] for what holds `held` of its features' heights and measures.
+pub fn export_notes_holding<'a>(
+    layers: impl IntoIterator<Item = (&'a Dataset, rustgis_geom::Extent)>,
+    target: &str,
+    crs: raster::Crs,
+    held: ZmHeld,
+) -> loss::Notes {
     use loss::{LossCode, Note};
     let layers: Vec<_> = layers.into_iter().collect();
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
+    notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();
     match approximate.as_slice() {
