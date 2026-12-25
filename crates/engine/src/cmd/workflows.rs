@@ -146,7 +146,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"layer"?}"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
-            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out)"#),
+            .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out, or values that aren't finite numbers: NaN, infinity, or text that isn't a number)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
@@ -193,7 +193,8 @@ pub(crate) struct Input {
 impl Input {
     fn from_layer(l: &rustgis_map::Layer, missing: impl Fn() -> String) -> Result<Input, String> {
         let rl = l.raster.as_ref().ok_or_else(&missing)?;
-        let held = super::raster::pixels_of(Some(rl), &l.name, missing)?;
+        let held =
+            super::raster::pixels_of(Some(rl), &l.name, "planning the source read and keeping the displayed grid as a fallback", missing)?;
         let file = rl.path.clone().filter(|_| rl.tiled);
         Ok(Input { held, layer: l.id, layer_name: l.name.clone(), file, open_guard: rl.open_guard.clone() })
     }
@@ -931,7 +932,7 @@ fn installed(mut layer: rustgis_map::RasterLayer, dest: &std::path::Path) -> rus
     if layer.path.as_deref().map(std::path::Path::new) == Some(dest)
         && let (Some(revision), Some(data)) = (rustgis_data::raster::FileRevision::of(dest), layer.data.as_mut())
     {
-        std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
+        data.update("recording the installed file's revision", |raster| raster.set_embedded_source_revision(revision));
     }
     layer
 }
@@ -5600,13 +5601,20 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
     let kept = if has_query { l.query_rows(ds) } else { None };
     let mut hidden = 0usize;
     let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
+    let mut skipped = vec![0usize; fields.len()];
     for r in 0..total_rows {
         if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
             hidden += 1;
             continue;
         }
-        for (fi, col) in fields.iter().zip(&mut cols) {
-            col.push(ds.value(r, *fi).as_f64().filter(|v| v.is_finite()));
+        for ((fi, col), skipped) in fields.iter().zip(&mut cols).zip(&mut skipped) {
+            let v = ds.value(r, *fi);
+            let x = v.as_f64().filter(|v| v.is_finite());
+            // Counted by the rule of `table.statistics`' `skipped`: blank text is empty, as null is.
+            if x.is_none() && !v.is_null() && !super::table_stats::is_empty_text(v) {
+                *skipped += 1;
+            }
+            col.push(x);
         }
     }
     let kept_rows = total_rows.saturating_sub(hidden);
@@ -5640,6 +5648,24 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
     };
     let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
     let layer_name = l.name.clone();
+    // A field asked for twice is counted once.
+    let counted = fields.iter().zip(field_names.iter().zip(&skipped)).enumerate();
+    let affected: Vec<(&String, usize)> = counted
+        .filter(|(i, (f, (_, n)))| **n > 0 && !fields.iter().take(*i).any(|earlier| earlier == *f))
+        .map(|(_, (_, (name, n)))| (name, *n))
+        .collect();
+    if !affected.is_empty() {
+        use crate::notice_text::NoticeText;
+        let count = affected.iter().map(|(_, n)| n).sum::<usize>().to_string();
+        let names = NoticeText::list_capped(affected.iter().map(|(name, _)| format!("'{name}'").into()).collect());
+        s.notify_loss(
+            rustgis_data::loss::LossCode::DroppedValue,
+            NoticeText::format(
+                "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the exploration",
+                [("layer", layer_name.clone().into()), ("count", count.into()), ("fields", names)],
+            ),
+        );
+    }
     if let Some(error) = query_error {
         use crate::notice_text::NoticeText;
         let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
@@ -5959,8 +5985,11 @@ fn chain_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     };
     let primary = super::imagery::raster_name(map, p)?;
     push_named(&mut out, primary);
-    let primary_held_name =
-        map.layer_by_name(primary).and_then(|l| l.raster.as_ref()).and_then(|rl| rl.data.as_ref()).map(|r| r.name.as_str());
+    let primary_held_name = map
+        .layer_by_name(primary)
+        .and_then(|l| l.raster.as_ref())
+        .and_then(|rl| rl.preview_ok("finding the name of the source raster"))
+        .map(|r| r.name.as_str());
     let steps = p.get("steps").and_then(Value::as_array).ok_or("steps is required")?;
     if steps.is_empty() || steps.len() > 20 {
         return Err("give 1 to 20 steps".into());
