@@ -129,6 +129,29 @@ impl OffTheWindow {
     }
 }
 
+/// Who is selecting a background read for a scoped command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BackgroundCaller {
+    /// Policy checks membership before it admits a read, even when no worker will be needed.
+    Admission,
+    Assistant,
+    Mcp,
+}
+
+/// How a declaration opts into scoped read preparation. Commands are closed to it by default.
+#[derive(Clone, Copy)]
+pub(crate) enum ScopedRead {
+    None,
+    /// MCP selects the read on any target. The Assistant uses this route on native targets.
+    Native,
+    Identify,
+    Spectral,
+    Surface,
+    RasterUnits,
+    AmbiguousAreas,
+    Package,
+}
+
 /// Whether a script can run a command on a copy and replay the line on the live session.
 /// The copy can run a line whose results replay takes, or one that changes only state compared by
 /// value, such as a selection or definition query. Layer edits make their own rows on each run.
@@ -181,6 +204,7 @@ pub struct CommandSpec {
     /// whole when it fails, since a plugin may handle the error and go on.
     pub(crate) atomic: bool,
     pub(crate) off_the_window: OffTheWindow,
+    pub(crate) scoped_read: ScopedRead,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) on_a_copy: OnACopy,
 }
@@ -226,6 +250,7 @@ impl CommandSpec {
             transition: None,
             atomic: false,
             off_the_window: OffTheWindow::None,
+            scoped_read: ScopedRead::None,
             #[cfg(not(target_arch = "wasm32"))]
             on_a_copy: OnACopy::No,
         }
@@ -236,6 +261,12 @@ impl CommandSpec {
         self.off_the_window = OffTheWindow::TableEdit { name, handler, read: self.off_the_window.read() };
         self
     }
+    /// Opts into scoped read preparation with the command's worker-selection rule.
+    pub(crate) const fn scoped_read(mut self, rule: ScopedRead) -> Self {
+        self.scoped_read = rule;
+        self
+    }
+
     /// Declares the preparation, label and worker-start fallback for a read before the command.
     pub(crate) const fn read_ahead(mut self, name: &'static str, refuses_without_thread: bool, ahead: cmd::reads::Ahead) -> Self {
         #[cfg(target_arch = "wasm32")]

@@ -4579,3 +4579,49 @@ fn adding_tiles_after_a_map_rename_is_refused_only_with_a_mask() {
         assert_eq!(why, format!("line 2 ({id}): {refusal}"));
     }
 }
+
+/// A declaration can opt an additional command into scoped preparation only deliberately.
+#[test]
+fn scoped_background_read_declarations_match_existing_admission() {
+    let session = Session::new(crate::Project::default());
+    let mut declared: Vec<_> = crate::cmd::all()
+        .into_iter()
+        .filter(|command| session.starts_in_background(command.id, &Value::Null, crate::BackgroundCaller::Admission))
+        .map(|command| command.id)
+        .collect();
+    declared.sort_unstable();
+    assert_eq!(
+        declared,
+        [
+            "analysis.route",
+            "analysis.simulate",
+            "data.similar",
+            "edit.addBox",
+            "edit.addCircle",
+            "edit.addFeature",
+            "edit.addPoint",
+            "edit.calculateGeometry",
+            "edit.paste",
+            "edit.previewShapeConversion",
+            "edit.traverse",
+            "ee.add",
+            "ee.composite",
+            "ee.renew",
+            "identify",
+            "info.chart",
+            "info.fileLayers",
+            "labels.convert",
+            "labels.report",
+            "layer.pasteSymbology",
+            "layer.sizeBy",
+            "map.reloadTiles",
+            "map.repairTiles",
+            "raster.imageGrid",
+            "raster.scaled",
+            "raster.spectral",
+            "style.apply",
+            "table.statistics",
+            "topology.validate",
+        ]
+    );
+}
