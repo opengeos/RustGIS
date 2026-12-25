@@ -269,6 +269,11 @@ fn a_map_made_ahead_goes_only_to_the_layer_it_was_asked_for() {
 /// agents read says only that it is computed, not the asset IDs and places in the expression.
 #[test]
 fn listings_for_agents_leave_the_expression_out() {
+    use crate::render::rustgis_tiles::status;
+    // Other tests clear the process-wide fetch status.
+    if crate::tests::isolate_process_test("cmd::ee::tests::expressions::listings_for_agents_leave_the_expression_out") {
+        return;
+    }
     let made = r#"{"name":"projects/my-ee-project/maps/m-9"}"#;
     let (mut s, added, _) = run(&json!({"expression": graph()}), "200 OK", made);
     added.unwrap();
@@ -281,6 +286,22 @@ fn listings_for_agents_leave_the_expression_out() {
     let project = s.run("info.project", &json!({})).unwrap().to_string();
     assert!(!project.contains("private-asset"), "{project}");
     assert!(!project.contains("USGS/SRTMGL1_003") && project.contains(r#""earthEngine":{"image":"computed"}"#), "{project}");
+
+    s.map_mut().tiles[0].error = Some(ee_maps::EXPIRED.into());
+    let (restricted, _) = crate::cmd::tiles::list_without_archive_metadata(&s, true);
+    assert_eq!(restricted[0]["error"], ee_maps::EXPIRED);
+
+    s.map_mut().tiles[0].error = None;
+    let spec = crate::render::tile_spec(&s.map().tiles[0]);
+    for (reason, expected) in [
+        ("failed to fetch private-asset", "Earth Engine tile request failed"),
+        (ee_maps::MAP_GONE, ee_maps::MAP_GONE),
+        (ee_maps::TILE_REFUSED, ee_maps::TILE_REFUSED),
+    ] {
+        status::record_tiles_failed(&spec, reason, 2, 0);
+        let (restricted, _) = crate::cmd::tiles::list_without_archive_metadata(&s, true);
+        assert_eq!(restricted[0]["fetchError"], expected);
+    }
 }
 
 /// An approval for an Earth Engine request is bound to the active Earth Engine sign-in, and scoped renewal
@@ -307,7 +328,7 @@ fn earth_engine_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source()
     tile.earth_engine =
         Some(Arc::new(EarthEngineSource { asset: Some("projects/secret-proj/assets/private_dem".into()), ..Default::default() }));
     let mut s = Session::new(crate::Project::default());
-    s.map_mut().tiles = vec![tile];
+    s.map_mut().tiles = vec![tile.clone()];
 
     // An approval granted under one sign-in must not run after switching to another sign-in.
     signed_in(None);
@@ -337,6 +358,19 @@ fn earth_engine_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source()
         signed_in(None);
         assert_eq!(checked_account(&admitted).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
         assert_eq!(checked_account(&Value::Null).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
+
+        // A fresh approval with the same sign-in reaches the map endpoint.
+        let mut s = Session::new(crate::Project::default());
+        s.map_mut().tiles = vec![tile.clone()];
+        let (base, asked) = earth_engine("200 OK", r#"{"name":"projects/my-ee-project/maps/m-9"}"#);
+        ee_maps::set_test_api(Some(&base));
+        let Outcome::NeedsApproval(pending) = s.review(&scope(), &call) else {
+            panic!("expected fresh approval for {id}");
+        };
+        let result = s.run_permitted(scope(), pending.allow(), &call);
+        ee_maps::set_test_api(None);
+        result.unwrap();
+        assert!(asked.try_recv().unwrap().contains("/projects/my-ee-project/maps"));
     }
 
     // A scoped caller must not see a quoted saved asset ID in validation errors.

@@ -126,6 +126,16 @@ pub(crate) fn list_without_archive_metadata(s: &Session, redact: bool) -> (Value
     (list_inner(s, redact, false), skipped)
 }
 
+/// Fetch status wraps the reason in tile counts. Return only fixed recovery text,
+/// never the surrounding diagnostic, which can contain private image details.
+fn scoped_ee_error(message: &str) -> &'static str {
+    use rustgis_render::rustgis_tiles::ee_maps::{EXPIRED, MAP_GONE, NOT_SIGNED_IN, REFUSED, SIGN_IN_CHANGED, TILE_REFUSED};
+    [TILE_REFUSED, MAP_GONE, EXPIRED, NOT_SIGNED_IN, REFUSED, SIGN_IN_CHANGED]
+        .into_iter()
+        .find(|advice| message.contains(advice))
+        .unwrap_or("Earth Engine tile request failed")
+}
+
 fn list_inner(s: &Session, redact: bool, archive_metadata: bool) -> Value {
     let picked = s.selected_tile();
     let shown = |address: &str| {
@@ -190,8 +200,8 @@ fn list_inner(s: &Session, redact: bool, archive_metadata: bool) -> Value {
                     // Provider diagnostics can repeat asset IDs or coordinates from the recipe.
                     if !whole {
                         for key in ["error", "fetchError"] {
-                            if let Some(message) = o.get_mut(key).filter(|v| v.is_string()) {
-                                *message = json!("Earth Engine tile request failed");
+                            if let Some(message) = o.get(key).and_then(Value::as_str) {
+                                o[key] = json!(scoped_ee_error(message));
                             }
                         }
                     }

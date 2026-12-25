@@ -6098,7 +6098,7 @@ impl RustGisApp {
                 self.record_step(id, &replay, active);
             } else if id == "ee.renew" && self.ws.recording.is_some() {
                 if let Ok(answer) = &r
-                    && let Some(replay) = self.recorded_ee_renew_params(answer)
+                    && let Some(replay) = self.recorded_ee_renew_params(&params, answer)
                 {
                     self.record_step(id, &replay, active);
                 }
@@ -6121,10 +6121,17 @@ impl RustGisApp {
 
     /// Record the layer that actually received the map. Even an explicit index can be
     /// stale after a reorder while Earth Engine was making the map.
-    fn recorded_ee_renew_params(&mut self, answer: &Value) -> Option<Value> {
+    fn recorded_ee_renew_params(&mut self, params: &Value, answer: &Value) -> Option<Value> {
         let tiles = &self.session.map().tiles;
         let index = usize::try_from(answer.get("index")?.as_u64()?).ok()?;
         let tile = tiles.get(index)?;
+        // Keep a positional request positional, even when another layer has the same name.
+        if params
+            .get("index")
+            .is_some_and(|v| v.is_number() || v.as_str().is_some_and(|n| n.trim().parse::<f64>().is_ok_and(f64::is_finite)))
+        {
+            return Some(json!({"index": index}));
+        }
         if !tile.id.is_empty() && tiles.iter().filter(|t| t.id == tile.id).count() == 1 {
             return Some(json!({"id": tile.id}));
         }
@@ -12641,7 +12648,7 @@ mod record_tests {
         assert_eq!(layers, [Some(&json!(dem.1)), None]);
     }
 
-    /// Recording a renewal needs a unique catalog ID or a unique name.
+    /// Only a renewal without an explicit index needs a unique catalog ID or name.
     #[test]
     fn an_ee_renew_step_names_the_tile_it_renewed() {
         let mut app = RustGisApp::with_sample();
@@ -12665,12 +12672,17 @@ mod record_tests {
         app.ws.recording = Some(Vec::new());
 
         let first = json!({"index": 0});
-        assert_eq!(app.recorded_ee_renew_params(&first), Some(json!({"id": "cat-srtm"})));
+        assert_eq!(app.recorded_ee_renew_params(&Value::Null, &first), Some(json!({"id": "cat-srtm"})));
         app.session.map_mut().tiles[1].id = "cat-srtm".into();
-        assert_eq!(app.recorded_ee_renew_params(&first), Some(json!({"name": "SRTM"})));
-        assert_eq!(app.recorded_ee_renew_params(&json!({"index": 1})), None);
-        assert_eq!(app.recorded_ee_renew_params(&json!({"index": 1})), None);
-        assert_eq!(app.recorded_ee_renew_params(&json!({"index": 2})), None);
+        assert_eq!(app.recorded_ee_renew_params(&Value::Null, &first), Some(json!({"name": "SRTM"})));
+        let moved = json!({"index": 1});
+        assert_eq!(app.recorded_ee_renew_params(&first, &first), Some(first.clone()));
+        assert_eq!(app.recorded_ee_renew_params(&first, &moved), Some(moved.clone()));
+        // Repeating the same ambiguous renewal warns once. A different layer still warns.
+        for _ in 0..2 {
+            assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 1})), None);
+        }
+        assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 2})), None);
         assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Renewal wasn't recorded")).count(), 2);
     }
 

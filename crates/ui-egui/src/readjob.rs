@@ -1173,7 +1173,7 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
 
 /// An Earth Engine request records on landing, so it must not cross into a new recording.
 #[cfg(not(target_arch = "wasm32"))]
-pub fn earth_engine_pending(app: &RustGisApp) -> bool {
+pub(crate) fn earth_engine_pending(app: &RustGisApp) -> bool {
     let records_on_landing = |asked: &Asked| matches!(asked.command, "ee.add" | "ee.composite" | "ee.renew");
     app.reads.job.as_ref().is_some_and(|job| records_on_landing(&job.asked)) || app.reads.waiting.iter().any(records_on_landing)
 }
