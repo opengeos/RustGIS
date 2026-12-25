@@ -344,8 +344,10 @@ impl Engine {
             // it did when each geometry was converted on its own.
             // A geometry with a place that can't be given there is left out, and counted.
             let to = found.dataset.lonlat_conversion();
-            let mut unplaced = 0usize;
+            let (mut unplaced, mut measured) = (0usize, 0usize);
             for r in found.selection.iter().filter_map(|&i| found.dataset.features.row(i)) {
+                // Of the row in the layer: one left out without its geometry loses its measures too.
+                measured += rustgis_engine::data::ZmHeld::Heights.left_out([r]);
                 let g = match r.geometry() {
                     Some(g) => {
                         let to = to.as_ref().map_err(|e| format!("{}: {e}", found.name))?;
@@ -378,7 +380,7 @@ impl Engine {
             ) {
                 session.say(note);
             }
-            if let Some(note) = rustgis_engine::data::zm_left_out_note([&ds], &target, rustgis_engine::data::ZmHeld::Heights) {
+            if let Some(note) = rustgis_engine::data::zm_left_out_of(&ds.name, measured, &target, rustgis_engine::data::ZmHeld::Heights) {
                 session.say(note);
             }
             if let Some(note) = rustgis_engine::data::io::geojson_names_note(&ds, &target) {

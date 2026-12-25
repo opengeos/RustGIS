@@ -1567,8 +1567,9 @@ pub fn zm_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, targe
     zm_left_out_of(&whose, n, target, held)
 }
 
-/// [`zm_left_out_note`] for `n` features of `whose`, counted as they were written a chunk at a time.
-pub(crate) fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
+/// [`zm_left_out_note`] for `n` features of `whose`, counted ([`ZmHeld::left_out`]) as they
+/// were written.
+pub fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
     if n == 0 {
         return None;
     }

@@ -1042,7 +1042,7 @@ pub(crate) fn export_work(s: &Session, p: &Value) -> Result<Work, String> {
             }
             notes.extend(postgis::saved_dates_notes(&ds.fields, &done.saved, &super::saved_target(&layer.name, &shown)));
             notes.extend(rustgis_data::zm_export_note([ds.as_ref()], &shown));
-            notes.extend(rustgis_data::zm_left_out_note([ds.as_ref()], &shown, rustgis_data::ZmHeld::Neither));
+            notes.extend(rustgis_data::zm_left_out_of(&layer.name, done.zm_left_out, &shown, rustgis_data::ZmHeld::Neither));
             notes.extend(super::share::read_notes(&shown, &layer.name, &unreadable));
             let query_note = super::share::query_export_note(&shown, &layer.name, &query);
             let refused_notes: Notes = query_note.as_ref().map(|n| n.note()).into_iter().collect();
