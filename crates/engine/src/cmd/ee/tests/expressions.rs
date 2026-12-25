@@ -308,17 +308,10 @@ fn listings_for_agents_leave_the_expression_out() {
 /// failures hide saved asset IDs and Earth Engine error details just as scoped listings do.
 #[test]
 fn earth_engine_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source() {
-    use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
+    use crate::policy::{Call, Outcome};
     use rustgis_map::tiles::{TileKind, TileLayer};
 
-    struct Live;
-    impl Revocation for Live {
-        fn allows(&self, _: Effects) -> bool {
-            true
-        }
-    }
-    let scope = || Scope::assistant(1, Arc::new(Live));
-
+    let scope = assistant_scope;
     let _turn = one_at_a_time();
     let mut tile = TileLayer::new(
         "Private",

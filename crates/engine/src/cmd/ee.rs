@@ -618,7 +618,9 @@ fn add_made(s: &mut Session, r: &Request, made: Made) -> CmdResult {
     };
     let tiles =
         json!({"url": ee_maps::tiles_url(&map), "kind": "raster", "name": r.name, "overlay": true, "attribution": "Google Earth Engine"});
-    let mut added = s.run_part("map.addTiles", &tiles)?;
+    // The approved operation includes placing its result. Dispatching another command
+    // here would require a second approval for a URL that only exists after the request.
+    let mut added = super::tiles::add(s, &tiles)?;
     let layer = added["index"].as_u64().and_then(|i| s.map_mut().tiles.get_mut(i as usize));
     layer.ok_or("the layer added isn't on the map")?.earth_engine = Some(source);
     name_cut(s, r);
@@ -645,7 +647,8 @@ fn add_box(s: &mut Session, r: &Request, read: BoxRead) -> CmdResult {
     let BoxRead { layer, columns, rows, cell, requests, unmarked } = read;
     let mut added = super::raster::add_file_raster(s, &r.name, layer, None, None)?;
     if let Some((min, max)) = r.look.range {
-        s.run_part("raster.stretch", &json!({"type": "custom", "min": min, "max": max}))?;
+        // Apply the approved range to the new raster as part of this same operation.
+        super::raster::stretch(s, &json!({"layer": added["layer"], "type": "custom", "min": min, "max": max}))?;
     }
     name_cut(s, r);
     s.notify_text(box_note(&r.name, (columns, rows, cell), requests, unmarked), false);
@@ -1161,6 +1164,17 @@ mod tests {
         assert_eq!(result.unwrap_err(), "sign in to Earth Engine first (ee.signIn)");
         assert!(!reached, "the window's thread asked Earth Engine");
         assert!(s.map().tiles.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assistant_scope() -> crate::policy::Scope {
+        struct Live;
+        impl crate::policy::Revocation for Live {
+            fn allows(&self, _: crate::policy::Effects) -> bool {
+                true
+            }
+        }
+        crate::policy::Scope::assistant(1, Arc::new(Live))
     }
 
     /// Earth Engine refusing the token, with nothing to renew it: said, and no layer is added.
