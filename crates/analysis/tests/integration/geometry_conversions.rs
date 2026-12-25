@@ -434,7 +434,7 @@ fn drops(r: &ToolResult) -> Vec<String> {
 }
 
 /// Simplify keeps the height and measure of each vertex it keeps, those of a ring's closing vertex
-/// too, and of a ring left open its first's; with Preserve Topology the same.
+/// too, and of a ring left open its first's; with Preserve Topology that ring stays open.
 #[test]
 fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
     let c = Coord::new;
@@ -452,11 +452,11 @@ fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
     assert!(z[..4] == [1.0, 3.0, 4.0, 6.0] && z[4].is_nan() && z[5] == 9.0, "{z:?}");
 
     let mut polygons = layer(GeometryType::Polygon);
-    let square = vec![c(0.0, 0.0), c(1.0, 0.0), c(2.0, 0.0), c(2.0, 2.0), c(0.0, 2.0)];
+    let square = [c(0.0, 0.0), c(1.0, 0.0), c(2.0, 0.0), c(2.0, 2.0), c(0.0, 2.0)];
     let closed: Vec<Coord> = square.iter().chain(square.first()).copied().collect();
     tall(
         &mut polygons,
-        Geometry::Polygon(vec![vec![closed], vec![], vec![square]]),
+        Geometry::Polygon(vec![vec![closed], vec![], vec![square.iter().map(|p| c(p.x + 10.0, p.y)).collect()]]),
         &[1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 1.0, 2.0, 3.0, 4.0, 5.0],
         None,
     );
@@ -466,7 +466,8 @@ fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
         let ds = dataset(r);
         let z = heights(&ds).remove(0).unwrap();
         assert_eq!(z[..5], [1.0, 3.0, 4.0, 5.0, 9.0], "{preserve}");
-        assert_eq!(z[5..], [1.0, 3.0, 4.0, 5.0, 1.0], "{preserve}");
+        let open = [1.0, 3.0, 4.0, 5.0, 1.0];
+        assert_eq!(z[5..], open[..if preserve { 4 } else { 5 }], "{preserve}");
     }
 }
 

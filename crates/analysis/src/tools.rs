@@ -7532,7 +7532,10 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
         if let (Some(own), Geometry::Polygon(parts)) = (f.zm(), g) {
             let mut at = KeptVertices { kept: Vec::new(), start: 0 };
             for (ring, mask) in parts.iter().flatten().zip(shape.masks()) {
-                let kept: Vec<usize> = mask.iter().enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect();
+                // The vertex that closes an open ring in the plane is written only from the plane:
+                // among its own vertices the ring stays open ([`kept_vertices`]).
+                let written = if said.past_pole > 0 { mask.len() } else { ring.len() };
+                let kept: Vec<usize> = mask.iter().take(written).enumerate().filter(|(_, k)| **k).map(|(i, _)| i).collect();
                 at.run(ring.len(), &kept);
             }
             *zm = Some(crate::heights::picked(own, &at.kept, "Simplify")?);
