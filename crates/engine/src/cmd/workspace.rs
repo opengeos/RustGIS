@@ -1199,15 +1199,20 @@ fn by_name(from: &[rustgis_data::Field], to: &[rustgis_data::Field]) -> Vec<Opti
     from.iter().map(|f| to.iter().position(|t| t.name.eq_ignore_ascii_case(&f.name))).collect()
 }
 
-/// Whether rows `a` and `b` hold the same place and the same value in each of `a`'s fields, `map[i]`
+/// Whether rows `a` and `b` hold the same place, the same heights and measures, and the same value in each of `a`'s fields, `map[i]`
 /// being `a`'s field `i` in `b`. A field of `a` that `b` hasn't is passed over, or, when `strict`,
 /// the same only while Null.
 fn same_on(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>, map: &[Option<usize>], strict: bool) -> bool {
-    a.geometry() == b.geometry()
+    same_shape(a, b)
         && a.values().enumerate().all(|(i, v)| match map.get(i).copied().flatten() {
             Some(j) => b.value(j) == v,
             None => !strict || v == rustgis_data::Value::Null,
         })
+}
+
+/// Whether rows `a` and `b` hold the same place with the same heights and measures.
+fn same_shape(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>) -> bool {
+    a.geometry() == b.geometry() && a.zm() == b.zm()
 }
 
 /// Copies edits made to an offline area (in its offline map, if open) back to its source map by
@@ -1245,8 +1250,7 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// Each conflict's losing version is kept on the area ([`keep_conflicts`]), named by `package`, the
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
-    // The features whose heights and measures a shape from the area replaced: the area's copy
-    // is in x and y. Said however the sync ends: run by a plugin, one that fails on a later
+    // The features whose heights and measures a shape without any from the area replaced. Said however the sync ends: run by a plugin, one that fails on a later
     // layer keeps what it wrote to the layers before.
     let mut drops = rustgis_data::ZmDrops::default();
     let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
@@ -1364,7 +1368,9 @@ fn sync_area_counting(
                 None => base.get(&fid).is_some_and(|b| same_on(now, *b, &to_base, true)),
             };
             // Changed in the source since the last sync, in the fields it shares with the area: a
-            // field the last synced copy lacks (added on both sides since) counts as Null there.
+            // field the last synced copy lacks (added on both sides since) counts as Null there. Its
+            // heights and measures are asked for apart (`heights_changed_at_home`): the area's
+            // version doesn't always replace them.
             let changed_at_home = |x: rustgis_data::RowRef<'_>| {
                 base.get(&x.id()).is_some_and(|b| {
                     b.geometry() != x.geometry()
@@ -1375,6 +1381,7 @@ fn sync_area_counting(
                         })
                 })
             };
+            let heights_changed_at_home = |x: rustgis_data::RowRef<'_>| base.get(&x.id()).is_some_and(|b| b.zm() != x.zm());
             // The source's fields the area hasn't (added there since): a deletion offline loses their
             // values too.
             let source_only: Vec<usize> = (0..sl.dataset.fields.len()).filter(|j| !to_source.contains(&Some(*j))).collect();
@@ -1422,20 +1429,16 @@ fn sync_area_counting(
                 let keep = !had.contains(&x.id()) || now_ids.contains(&x.id());
                 // Deleted offline but changed in the source meanwhile, a value in a field only the
                 // source has included.
-                if !keep && (changed_at_home(x) || source_only.iter().any(|&j| x.value(j) != rustgis_data::Value::Null)) {
+                if !keep
+                    && (changed_at_home(x)
+                        || heights_changed_at_home(x)
+                        || source_only.iter().any(|&j| x.value(j) != rustgis_data::Value::Null))
+                {
                     conflicts.push(tag(&lname, x.id()));
                     // The map's feature lost: every value it held, and its shape.
                     let values =
                         home_fields.iter().zip(x.values()).filter(|(_, v)| !v.is_null()).map(|(f, v)| (f.name.clone(), v.to_value()));
-                    lost.push(conflict(
-                        package,
-                        sl_id,
-                        &lname,
-                        x.id(),
-                        ConflictKind::Deleted,
-                        values.collect(),
-                        Some(x.geometry().cloned()),
-                    ));
+                    lost.push(conflict(package, sl_id, &lname, x.id(), ConflictKind::Deleted, values.collect(), Some(x.shape())));
                 }
                 keep
             });
@@ -1460,7 +1463,15 @@ fn sync_area_counting(
                     let differs = row.and_then(|r| sl.dataset.features.row(r)).map(|x| !same_on(f, x, &to_source, false));
                     match (row, differs) {
                         (Some(r), Some(true)) if changed_offline => {
-                            if let Some(x) = sl.dataset.features.row(r).filter(|x| changed_at_home(*x)) {
+                            // Only a shape that differs is written, and not for heights the area
+                            // left as it was given them: those are the map's own, given to the
+                            // feature since.
+                            let writes_shape = sl.dataset.features.row(r).is_some_and(|x| {
+                                x.geometry() != f.geometry() || (x.zm() != f.zm() && base.get(&fid).is_none_or(|b| b.zm() != f.zm()))
+                            });
+                            let at_home =
+                                |x: &rustgis_data::RowRef<'_>| changed_at_home(*x) || (writes_shape && heights_changed_at_home(*x));
+                            if let Some(x) = sl.dataset.features.row(r).filter(at_home) {
                                 conflicts.push(tag(&lname, fid));
                                 // The map's values the area's version replaces, and its shape when that
                                 // changes too.
@@ -1471,13 +1482,11 @@ fn sync_area_counting(
                                     .filter(|(j, new)| x.value(*j) != *new)
                                     .filter_map(|(j, _)| sl.dataset.fields.get(j).map(|h| (h.name.clone(), x.value(j).to_value())))
                                     .collect();
-                                let shape = (x.geometry() != f.geometry()).then(|| x.geometry().cloned());
+                                let shape = writes_shape.then(|| x.shape());
                                 lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
                             }
-                            // Only a shape that differs is written: a feature whose values alone
-                            // changed in the area keeps its shape, heights and measures and all.
-                            if sl.dataset.features.geometry(r) != f.geometry() {
-                                sl.dataset.features.set_geometry(r, f.geometry().cloned(), drops);
+                            if writes_shape {
+                                sl.dataset.features.set_shape(r, f.shape(), drops);
                             }
                             for (i, j) in to_source.iter().enumerate() {
                                 if let Some(j) = *j {
@@ -1506,7 +1515,7 @@ fn sync_area_counting(
                                 })
                                 .map(|(_, (h, v))| (h.name.clone(), v.to_value()))
                                 .collect();
-                            let shape = was.is_none_or(|b| b.geometry() != f.geometry()).then(|| f.geometry().cloned());
+                            let shape = was.is_none_or(|b| !same_shape(*b, f)).then(|| f.shape());
                             lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Dropped, values, shape));
                         }
                         _ => {}
@@ -1525,7 +1534,7 @@ fn sync_area_counting(
                         }
                     }
                     at.insert(id, sl.dataset.features.len());
-                    sl.dataset.features.push_parts(id, f.geometry().cloned(), attrs);
+                    sl.dataset.features.push_row(rustgis_data::Feature::with_shape(id, f.shape(), attrs));
                     written.insert(id);
                     added += 1;
                 }
@@ -1587,8 +1596,8 @@ fn area_index(s: &Session, p: &Value) -> Result<usize, String> {
 }
 
 /// Conflict `c`, the `i`th of its area, as `offline.conflicts` lists it: its values as JSON, and
-/// the shape that lost as GeoJSON (null for none, or for one with a coordinate that isn't a number)
-/// when the shape lost.
+/// the shape that lost as GeoJSON with its heights (null for none, or for one with a coordinate that
+/// isn't a number) when the shape lost, its vertices' measures beside it as `m`.
 fn conflict_json(i: usize, c: &AreaConflict) -> Value {
     let values: serde_json::Map<String, Value> = c.values.iter().map(|(n, v)| (n.clone(), v.to_json())).collect();
     let mut out = json!({
@@ -1605,8 +1614,13 @@ fn conflict_json(i: usize, c: &AreaConflict) -> Value {
         && let Some(o) = out.as_object_mut()
     {
         // A shape with a coordinate that isn't a number has no GeoJSON: null, counted by the caller.
-        let shape = c.geometry.as_ref().filter(|g| g.is_finite()).map_or(Value::Null, rustgis_data::io::geometry_to_geojson);
+        let lost = c.lost_shape().ok().flatten().filter(|s| s.geometry().is_finite());
+        let shape = lost.as_ref().map_or(Value::Null, |s| rustgis_data::io::geometry_to_geojson_with(s.geometry(), s.zm()));
         o.insert("geometry".into(), shape);
+        // GeoJSON has no place for measures: a list beside it, `null` for a vertex without one.
+        if let Some(m) = &c.m {
+            o.insert("m".into(), json!(m));
+        }
     }
     out
 }
@@ -1621,8 +1635,14 @@ pub(crate) fn conflict(
     feature: u64,
     kind: ConflictKind,
     values: Vec<(String, rustgis_data::Value)>,
-    shape: Option<Option<rustgis_data::Geometry>>,
+    shape: Option<Option<rustgis_data::Shape>>,
 ) -> AreaConflict {
+    let lost = shape.is_some();
+    let (geometry, zm) = shape.flatten().map_or((None, None), |shape| {
+        let (geometry, zm) = shape.into_parts();
+        (Some(geometry), zm)
+    });
+    let (z, m) = rustgis_data::PerVertex::lists(zm.as_ref());
     AreaConflict {
         at: now(),
         package: package.to_string(),
@@ -1631,8 +1651,10 @@ pub(crate) fn conflict(
         feature,
         kind,
         values,
-        shape: shape.is_some(),
-        geometry: shape.flatten(),
+        shape: lost,
+        geometry,
+        z: z.map(rustgis_data::PerVertex::into_owned),
+        m: m.map(rustgis_data::PerVertex::into_owned),
     }
 }
 
