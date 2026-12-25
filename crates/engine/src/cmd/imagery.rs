@@ -65,7 +65,7 @@ pub fn commands() -> Vec<C> {
         C::new("raster.rasterize", "Polygons to Raster", "Analyze › Raster", rasterize).inputs(rasterize_inputs).roles(&[]).effects(crate::policy::Effects::NONE).null_path_in_memory()
             .raster("Polygons to Raster", rasterize_work)
             .params(
-            r#"{"layer": polygon layer name|id (its selected or all features; a later one over an earlier), "field"?: numeric field (its values) or text field (codes 1 to n in sorted order of its values, listed in a table named after the result with classes), "value"?: number every polygon gives when there is no field (default 1), "nodata"?: number of the cells under no polygon (default 0), "crs"?: EPSG code or "EPSG:n" of the output (default the projected system the layer holds its coordinates in, else the one it was read in; degrees for a layer in degrees with neither), "cellSize"?: number or [x, y] in the output's units (required without grid), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view"; default the polygons' bounds, "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "name"?: new layer (default "<layer> raster"), "path"?: GeoTIFF to write it to, "ran"?: (internal: a raster the app has worked out)}"#,
+            r#"{"layer": polygon layer name|id (its selected or all features, less those its definition query hides; a later one over an earlier), "field"?: numeric field (its values) or text field (codes 1 to n in sorted order of its values, listed in a table named after the result with classes), "value"?: number every polygon gives when there is no field (default 1), "nodata"?: number of the cells under no polygon (default 0), "crs"?: EPSG code or "EPSG:n" of the output (default the projected system the layer holds its coordinates in, else the one it was read in; degrees for a layer in degrees with neither), "cellSize"?: number or [x, y] in the output's units (required without grid), "origin"?: [x, y] a cell corner falls on (default [0, 0], so grids of the same cellSize line up), "extent"?: polygon layer (its selected or all features' bounds) | [west, south, east, north] in degrees | "view"; default the polygons' bounds, "grid"?: raster layer whose coordinate system, cells and extent are taken exactly (instead of crs, cellSize, origin and extent), "name"?: new layer (default "<layer> raster"), "path"?: GeoTIFF to write it to, "ran"?: (internal: a raster the app has worked out)}"#,
         ),
         // A fit is a measurement of the points, not a project change: no undo step.
         C::new("raster.gcpFit", "Control Point Fit", "Imagery › Alignment", gcp_fit).roles(&[]).effects(crate::policy::Effects::NONE).view().read_ahead("Control Point Fit", true, |s, p, _| gcp_fit_ahead(s, p).map(Into::into)).params(
@@ -1200,10 +1200,10 @@ fn report_resampled_classes(s: &mut Session, source: &Raster, out: &Raster, meth
 /// The largest whole number a raster's 32-bit float pixels hold exactly.
 const EXACT_WHOLE: f64 = 16_777_216.0;
 
-/// `raster.rasterize`: a polygon layer's selected (or all) features burned onto a grid given as
-/// `raster.project`'s is, each cell whose centre falls in a polygon taking its field's value, a
-/// text field's code or one `value` (see `rustgis_analysis::warp::rasterize`). A new layer, and
-/// for a text field a table of its codes.
+/// `raster.rasterize`: a polygon layer's selected (or all) features, less those its definition query
+/// hides, burned onto a grid given as `raster.project`'s is, each cell whose centre falls in a
+/// polygon taking its field's value, a text field's code or one `value` (see
+/// `rustgis_analysis::warp::rasterize`). A new layer, and for a text field a table of its codes.
 ///
 /// Made on another thread from the app, with progress and Cancel:
 /// its grid's sizing and the burn look at Cancel ([`rasterize_work`]).
@@ -1245,6 +1245,7 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
     let path = tif_path(p)?;
     let out_name = name(p, format!("{ln} raster"))?;
     let selection = l.selection.clone();
+    let query = l.definition_query.clone();
     // Burned from the system the layer holds its coordinates in (none of it converted when the
     // grid is in it too), by default onto a grid in it when it is a projected one: a geographic or
     // geocentric one (an ECEF layer) has no plane for a grid, so it takes the one the layer was read
@@ -1272,11 +1273,29 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
         let mut ds = Some(ds);
         let made = (|| -> Result<super::workflows::Made, String> {
             let ds = ds.take().ok_or("the work ran twice")?;
-            // The features burned: the selection, else all, in the layer's order (a later one wins).
+            // The features burned: the selection, else all, less those the layer's definition query
+            // hides, in the layer's order (a later one wins).
             let mut rows: Vec<usize> = if selection.is_empty() { (0..ds.features.len()).collect() } else { selection };
             rows.sort_unstable();
             rows.dedup();
-            let (mut no_value, mut no_polygon) = (0, 0);
+            // Matched a row at a time in the loop below, which looks at Cancel, with the matcher the
+            // tools' [`rustgis_map::Layer::resolve_rows`] uses. A query that can't be read isn't applied,
+            // as on the map and in the tools, and is said.
+            let query = match rustgis_data::rows::Query::compile(query.as_deref(), &ds) {
+                Ok(query) => Some(query),
+                Err(e) => {
+                    notes.push((
+                        rustgis_data::loss::Note::loss(
+                            rustgis_data::loss::LossCode::AssumedNoQuery,
+                            format!("1 layer with an unreadable definition query; reading without that query: {ln}: {e}"),
+                        ),
+                        false,
+                    ));
+                    None
+                }
+            };
+            let env = rustgis_data::query::Env::default();
+            let (mut no_value, mut no_polygon, mut hidden) = (0, 0, 0usize);
             let mut burns: Vec<(Vec<Vec<Vec<Coord>>>, rustgis_data::Value)> = Vec::new();
             for (k, row) in rows.into_iter().enumerate() {
                 // Each checked and copied: Cancel is looked at every few thousand.
@@ -1284,6 +1303,10 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                     rustgis_data::progress::check().map_err(|e| e.to_string())?;
                 }
                 let Some(feature) = ds.features.row(row) else { continue };
+                if query.as_ref().is_some_and(|q| !q.matches(&ds, row, &env)) {
+                    hidden += 1;
+                    continue;
+                }
                 let parts = match feature.geometry() {
                     Some(Geometry::Polygon(polys)) => rasterops::validated_polygon_parts(polys).ok(),
                     _ => None,
@@ -1297,6 +1320,9 @@ pub(crate) fn rasterize_work(s: &Session, p: &Value) -> Result<super::workflows:
                     None => rustgis_data::Value::Float(value),
                 };
                 burns.push((parts, v));
+            }
+            if hidden > 0 && burns.is_empty() && no_polygon == 0 {
+                return Err(format!("{ln}: its definition query hides every feature the tool would read"));
             }
             // A text or date field's values become codes 1 to n, in sorted order: text by its text, dates
             // and date-times by instant (one moment at two offsets is one class, labelled as first seen).
