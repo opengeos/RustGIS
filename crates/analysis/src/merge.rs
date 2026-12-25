@@ -102,7 +102,7 @@ pub(crate) fn run(inputs: &dyn Inputs, params: &Json) -> Result<ToolResult, Stri
 
 /// What Merge says when some of its inputs' sources say their polygons lie on the left of their
 /// rings and others don't: the merged layer can't say so, and reads those inputs' rings that loop
-/// around a pole as their smaller side. `None` where no such ring is merged.
+/// around a pole as their smaller side. `None` where that changes no ring merged.
 fn ring_side_loss(
     names: &[&str],
     layers: &[&Dataset],
@@ -114,18 +114,18 @@ fn ring_side_loss(
         // The rows Merge copies: the selected ones, or all where none is.
         let selection = inputs.selection(name);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
-        let mut looping = 0usize;
+        let mut changing = 0usize;
         for i in selection.iter().copied().chain(all) {
             let Some(Geometry::Polygon(polys)) = ds.features.geometry(i) else { continue };
-            for ring in polys.iter().flatten() {
+            for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
                 if pace.stop(ring.len().saturating_add(crate::control::PACE_WORK / 1024)) {
                     return Err(crate::control::Cancelled.into());
                 }
-                looping += usize::from(rustgis_geom::ring_pole_turns(ring) != 0);
+                changing += usize::from(rustgis_geom::loop_changes_side(ring, n > 0));
             }
         }
-        if looping > 0 {
-            rings += looping;
+        if changing > 0 {
+            rings += changing;
             left.push(*name);
         }
     }
@@ -237,6 +237,12 @@ mod tests {
         let inputs = MergeInputs::default();
         let scan = || ring_side_loss(&["caps"], &[&ds], &inputs, &mut crate::control::Pace::default());
         assert!(scan().unwrap().is_some_and(|l| l.text.contains("2000 ring(s)")));
+        // The same ring eastward has its smaller side on its left, so the merge changes nothing.
+        let mut eastward = Dataset::new("caps", GeometryType::Polygon, vec![]);
+        eastward.polygon_on_left = true;
+        eastward.push(Some(Geometry::Polygon(vec![vec![ring.iter().rev().copied().collect()]])), vec![]);
+        let unchanged = ring_side_loss(&["caps"], &[&eastward], &inputs, &mut crate::control::Pace::default());
+        assert!(unchanged.unwrap().is_none());
         let control = Control::new();
         control.cancel();
         let _installed = crate::control::install(Some(control));

@@ -90,9 +90,9 @@ fn pasting_the_copied_text_across_the_flag_says_the_rings_that_change_side() {
             }
             None => assert!(said.is_empty(), "{from}: {said:?}"),
         }
-        s.clipboard = None;
+        let other = text.as_str().unwrap().replacen('{', "{ ", 1);
         let mark = s.notice_mark();
-        s.run("edit.paste", &json!({"layer": target, "text": text})).unwrap();
+        s.run("edit.paste", &json!({"layer": target, "text": other})).unwrap();
         assert!(ring_side_notes(&s, mark).is_empty(), "{:?}", ring_side_notes(&s, mark));
     }
 }
@@ -150,6 +150,29 @@ fn pasting_across_the_flag_says_the_rings_that_change_side() {
             }
             None => assert!(said.is_empty(), "{from} {into}: {said:?}"),
         }
+    }
+}
+
+/// A pasted polygon with a place that has no longitude/latitude can't be checked: said, though not
+/// as a loss, where the sides disagree; one that can be checked, or sides that agree, say nothing.
+#[test]
+fn pasting_says_the_polygons_it_could_not_check() {
+    let utm = rustgis_data::raster::Crs::from_epsg(32631).unwrap();
+    for (into, east, said) in [(false, 1e9, true), (false, 452_000.0, false), (true, 1e9, false)] {
+        let ring: &[(f64, f64)] = &[(451_000.0, 5_411_000.0), (east, 5_411_000.0), (451_500.0, 5_412_000.0), (451_000.0, 5_411_000.0)];
+        let mut s = Session::new(Project::default());
+        let (mut copied, mut target) = (polygons("copied", &[ring], true), polygons("target", &[], into));
+        (copied.held_in, copied.crs) = (utm, Some(utm));
+        (target.held_in, target.crs) = (utm, Some(utm));
+        let id = s.map_mut().add_dataset(target);
+        s.clipboard = Some(crate::cmd::clipboard::Clipboard { data: copied });
+        let mark = s.notice_mark();
+        s.run("edit.paste", &json!({"layer": id})).unwrap();
+        assert!(ring_side_notes(&s, mark).is_empty());
+        let notes = s.notices_since(mark);
+        let unchecked: Vec<_> = notes.iter().filter(|n| n.text.contains("weren't checked")).collect();
+        assert_eq!(unchecked.len(), usize::from(said), "{into} {east}");
+        assert!(unchecked.iter().all(|n| n.loss().is_none() && n.text.contains("1 pasted polygon(s)")));
     }
 }
 
