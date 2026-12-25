@@ -2829,24 +2829,25 @@ fn rings(v: &Json) -> Option<Vec<Vec<Coord>>> {
 /// Parses a GeoJSON geometry object with its heights, as [`geometry_from_geojson`] does without
 /// them: the third number of a position is the height of its vertex (RFC 7946 §3.1.1). A geometry
 /// with one has a height for every vertex, NaN for one whose position gives none. A number past the
-/// third has no meaning in GeoJSON and is left out ([`geojson_extra_positions`]).
-pub fn shape_from_geojson(g: &Json) -> Option<Shape> {
-    with_geojson_heights(geometry_from_geojson(g)?, g)
+/// third has no meaning in GeoJSON and is left out ([`geojson_extra_positions`]). `Ok(None)` for one
+/// that can't be read, an error only when there is no memory for its heights.
+pub fn shape_from_geojson(g: &Json) -> Result<Option<Shape>> {
+    geometry_from_geojson(g).map(|geometry| with_geojson_heights(geometry, g)).transpose()
 }
 
-/// `geometry`, read of the geometry object `g`, with the heights `g` gives its vertices; `None`
-/// when there is no memory for them.
-fn with_geojson_heights(geometry: Geometry, g: &Json) -> Option<Shape> {
+/// `geometry`, read of the geometry object `g`, with the heights `g` gives its vertices.
+fn with_geojson_heights(geometry: Geometry, g: &Json) -> Result<Shape> {
     let mut raised = false;
     geojson_positions(g, &mut |p| raised |= position_height(p).is_some());
     if !raised {
-        return Some(Shape::flat(geometry));
+        return Ok(Shape::flat(geometry));
     }
     let mut z = Vec::new();
-    z.try_reserve_exact(geometry.coord_count()).ok()?;
+    z.try_reserve_exact(geometry.coord_count()).map_err(|_| geojson_workspace_error(None))?;
     geojson_positions(g, &mut |p| z.push(position_height(p).unwrap_or(f64::NAN)));
     // Every position read is a vertex, so there is a height for each: this can't fail.
-    Shape::with_zm(geometry, Zm::new(Some(z), None).ok()?).ok()
+    let zm = Zm::new(Some(z), None).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))?;
+    Shape::with_zm(geometry, zm).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))
 }
 
 /// Parses a GeoJSON geometry object in x and y alone. Collections must contain exactly one member, since
@@ -4431,7 +4432,7 @@ fn geojson_collection(row: &Json) -> Result<Option<(Shape, Vec<Shape>, [bool; 3]
             }
             return Ok(!members.is_empty());
         }
-        let Some(shape) = shape_from_geojson(g) else { return Ok(false) };
+        let Some(shape) = shape_from_geojson(g)? else { return Ok(false) };
         if let Some(slot) = crate::source::split::KINDS.iter().position(|kind| *kind == shape.geometry().kind())
             && let (Some(parts), Some(had_extra)) = (by_kind.get_mut(slot), extra.get_mut(slot))
         {
@@ -4479,12 +4480,13 @@ fn merge_shapes(members: Vec<Shape>) -> Result<Option<Shape>> {
     Shape::with_zm(merged, zm).map(Some).map_err(|e| DataError::Format(format!("GeoJSON: {e}")))
 }
 
-/// A feature's geometry with its heights: `Ok(None)` for none, `Err` for one that can't be read.
-pub(crate) fn geojson_shape(f: &Json) -> std::result::Result<Option<Shape>, ()> {
-    match f.get("geometry").filter(|g| !g.is_null()) {
+/// A feature's geometry with its heights: `Ok(None)` for none, `Err(())` for one that can't be read.
+/// The outer error is for no memory, which says nothing of the geometry.
+pub(crate) fn geojson_shape(f: &Json) -> Result<std::result::Result<Option<Shape>, ()>> {
+    Ok(match f.get("geometry").filter(|g| !g.is_null()) {
         None => Ok(None),
-        Some(g) => shape_from_geojson(g).map(Some).ok_or(()),
-    }
+        Some(g) => shape_from_geojson(g)?.map(Some).ok_or(()),
+    })
 }
 
 /// A feature's geometry in x and y alone: `Ok(None)` for none, `Err` for one that can't be read.
@@ -4668,7 +4670,7 @@ impl CollectionSummary {
             self.schema.see_checked(key, value, check, paste_budget)?;
         }
         check(self.schema.bytes().saturating_add(geometry_workspace))?;
-        let geometry = match geojson_shape(feature) {
+        let geometry = match geojson_shape(feature)? {
             Ok(geom) => Some(geom),
             Err(()) => {
                 let collection = feature.pointer("/geometry/type").and_then(Json::as_str) == Some("GeometryCollection");
@@ -4947,7 +4949,7 @@ fn finish_geojson<'a>(
         if builder.held_bytes().saturating_add(geometry_workspace) > conversion {
             return Err(too_large());
         }
-        let (geom, others, row_extra) = match geojson_shape(&row) {
+        let (geom, others, row_extra) = match geojson_shape(&row)? {
             Ok(geom) => {
                 let had_extra = geom.is_some() && geojson_has_extra(&row);
                 let by_kind =
@@ -14326,7 +14328,7 @@ mod tests {
             g = Json::Object(wrap);
         }
         assert_eq!((geojson_zm_positions(&g), geojson_extra_positions(&g)), (1, 0));
-        assert_eq!(shape_from_geojson(&g).unwrap().zm().and_then(Zm::z), Some(&[3.0][..]));
+        assert_eq!(shape_from_geojson(&g).unwrap().unwrap().zm().and_then(Zm::z), Some(&[3.0][..]));
         assert!(geometry_from_geojson(&g).is_some());
         // Its drop recurses as deep (serde_json's own), which this test isn't about.
         std::mem::forget(g);

@@ -463,7 +463,7 @@ impl GeoJsonSource {
             } else {
                 0
             };
-            match self.feature_geometry(&json, &req, || true) {
+            match self.feature_geometry(&json, &req, || true)? {
                 Ok(Some(geometry)) => {
                     let live = decoder.saturating_add(geometry.heap_bytes(&block));
                     let attrs = geojson_attrs(&mut json, &self.info.fields, |bytes| rows.check_workspace(live.saturating_add(bytes)))?;
@@ -670,7 +670,7 @@ impl GeoJsonSource {
         let Some(mut json) = self.places.get(i as usize).and_then(|place| read_place(f, pos, buf, place)) else {
             return Ok(SampleFeature::Unreadable);
         };
-        let geometry = match self.feature_geometry(&json, req, wanted) {
+        let geometry = match self.feature_geometry(&json, req, wanted)? {
             Ok(Some(geometry)) => geometry,
             Ok(None) => return Ok(SampleFeature::Excluded),
             Err(()) => return Ok(SampleFeature::Unreadable),
@@ -685,8 +685,8 @@ impl GeoJsonSource {
         json: &Json,
         req: &Request,
         wanted: impl FnOnce() -> bool,
-    ) -> std::result::Result<Option<Option<crate::Shape>>, ()> {
-        let shape = geojson_shape(json)?;
+    ) -> Result<std::result::Result<Option<Option<crate::Shape>>, ()>> {
+        let Ok(shape) = geojson_shape(json)? else { return Ok(Err(())) };
         let geometry = shape.as_ref().map(crate::Shape::geometry);
         // Kept as the file holds it, in its own system; its own box answers a request given in
         // that system ([`Request::own`]), else its box in longitude/latitude. One without
@@ -705,7 +705,7 @@ impl GeoJsonSource {
                 placed.is_none_or(|e| !e.intersects(&r))
             }
         };
-        Ok((!outside && wanted()).then_some(shape))
+        Ok(Ok((!outside && wanted()).then_some(shape)))
     }
 }
 

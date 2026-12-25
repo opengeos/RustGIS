@@ -138,6 +138,8 @@ struct Topology {
     arcs_heights_unread: Vec<usize>,
     /// By arc, the positions read without the numbers past their height ([`has_more_numbers`]).
     arcs_more_numbers: Vec<usize>,
+    /// Whether any arc has one of those ([`Topology::arc_loses`]).
+    arcs_lose: bool,
     transform: Option<([f64; 2], [f64; 2])>,
     /// Coordinates still allowed to be rebuilt, across all objects. A geometry is checked whole
     /// and counted ([`Topology::need`]) before any arc is copied, so only geometries kept use it,
@@ -222,6 +224,29 @@ impl Topology {
             }
         }
         out
+    }
+
+    /// The joints of the lines in nested lists of arc ids, at most three lists deep, whose two arcs
+    /// give different heights: [`Topology::line`] keeps the first arc's.
+    fn joints_differing(&self, ids: &Json, depth: usize) -> usize {
+        let Some(items) = ids.as_array().filter(|_| depth < 3) else { return 0 };
+        if items.iter().any(Json::is_array) {
+            return items.iter().fold(0usize, |n, i| n.saturating_add(self.joints_differing(i, depth + 1)));
+        }
+        let (mut differing, mut end) = (0usize, None::<f64>);
+        for (arc, rev) in items.iter().filter_map(|id| self.arc(id)) {
+            let [Some(first), Some(last)] = (if rev { [arc.last(), arc.first()] } else { [arc.first(), arc.last()] }) else { continue };
+            let joint = match end {
+                Some(z) if !z.is_nan() => {
+                    differing = differing.saturating_add(usize::from(!first[2].is_nan() && first[2] != z));
+                    z
+                }
+                _ => first[2],
+            };
+            // An arc of one position is the joint alone.
+            end = Some(if arc.len() > 1 { last[2] } else { joint });
+        }
+        differing
     }
 
     /// Lines (or rings) from lists of arc ids, checked by [`Self::rings_len`] first.
@@ -333,36 +358,38 @@ fn arcs_used(g: &Json, depth: usize, used: &mut std::collections::BTreeSet<usize
 }
 
 /// Marks in `lost`, by kind of geometry ([`KINDS`]), those of `g` (a collection's members each by its
-/// own) that lose a height that isn't a number, or a number past it, in a point or an arc they draw
-/// through. `arcs` is whether any arc of the file has one.
-fn kinds_losing(topo: &Topology, g: &Json, arcs: bool, depth: usize, lost: &mut [bool; 3]) {
+/// own) that lose a height that isn't a number, a number past it, or one of two heights at a joint, in
+/// a point or an arc they draw through. Returns how many joints lose one.
+fn kinds_losing(topo: &Topology, g: &Json, depth: usize, lost: &mut [bool; 3]) -> usize {
     let kind = match g.get("type").and_then(Json::as_str) {
-        Some("GeometryCollection") => {
-            if depth < 4 {
-                for m in g.get("geometries").and_then(Json::as_array).into_iter().flatten() {
-                    kinds_losing(topo, m, arcs, depth + 1, lost);
-                }
-            }
-            return;
+        Some("GeometryCollection") if depth < 4 => {
+            let members = g.get("geometries").and_then(Json::as_array).into_iter().flatten();
+            return members.fold(0usize, |n, m| n.saturating_add(kinds_losing(topo, m, depth + 1, lost)));
         }
         Some("Point" | "MultiPoint") => crate::GeometryType::Point,
         Some("LineString" | "MultiLineString") => crate::GeometryType::Polyline,
         Some("Polygon" | "MultiPolygon") => crate::GeometryType::Polygon,
-        _ => return,
+        _ => return 0,
     };
-    let Some(lost) = KINDS.iter().position(|k| *k == kind).and_then(|slot| lost.get_mut(slot)) else { return };
-    if *lost {
-        return;
+    let joints = match g.get("arcs") {
+        Some(arcs) if kind != crate::GeometryType::Point => topo.joints_differing(arcs, 0),
+        _ => 0,
+    };
+    if let Some(lost) = KINDS.iter().position(|k| *k == kind).and_then(|slot| lost.get_mut(slot))
+        && !*lost
+    {
+        *lost = if kind == crate::GeometryType::Point {
+            points_where(g, 0, |p| height_unread(p) || has_more_numbers(p)) > 0
+        } else {
+            joints > 0
+                || topo.arcs_lose && {
+                    let mut used = std::collections::BTreeSet::new();
+                    arcs_used(g, 0, &mut used);
+                    used.iter().any(|i| topo.arc_loses(*i))
+                }
+        };
     }
-    *lost = if kind == crate::GeometryType::Point {
-        points_where(g, 0, |p| height_unread(p) || has_more_numbers(p)) > 0
-    } else {
-        arcs && {
-            let mut used = std::collections::BTreeSet::new();
-            arcs_used(g, 0, &mut used);
-            used.iter().any(|i| topo.arc_loses(*i))
-        }
-    };
+    joints
 }
 
 /// Properties on nested geometries don't belong to the enclosing feature's property object.
@@ -470,7 +497,8 @@ fn read_with(file_name: &str, text: &str, budget: usize, split_collections: bool
         arcs_more_numbers.push(kept(has_more_numbers));
         arcs.push(pts);
     }
-    let mut topo = Topology { arcs, arcs_lost, arcs_heights_unread, arcs_more_numbers, transform, budget };
+    let mut topo = Topology { arcs, arcs_lost, arcs_heights_unread, arcs_more_numbers, arcs_lose: false, transform, budget };
+    topo.arcs_lose = (0..topo.arcs.len()).any(|i| topo.arc_loses(i));
     let objects = v.get("objects").and_then(Json::as_object).ok_or_else(|| DataError::Format(format!("{file_name}: no objects")))?;
     let mut out = read_objects(&mut topo, objects, stem, budget, split_collections)?;
     if objects.len() > MAX_OBJECTS
@@ -552,7 +580,7 @@ fn read_object(
     let (mut bad, mut cut, mut properties_left_out) = (0usize, 0usize, 0usize);
     let (mut point_heights, mut point_numbers) = (0usize, 0usize);
     // The kinds of geometry that lost some, so a layer split from the others isn't said to lack any.
-    let (mut lost_kinds, arcs_lose) = ([false; 3], (0..topo.arcs.len()).any(|i| topo.arc_loses(i)));
+    let (mut lost_kinds, mut joints) = ([false; 3], 0usize);
     let mut used = std::collections::BTreeSet::new();
     let (mut has_multi, mut cut_after_multi) = (false, false);
     let features: Vec<Json> = members
@@ -569,7 +597,7 @@ fn read_object(
                         arcs_used(g, 0, &mut used);
                         point_heights = point_heights.saturating_add(points_where(g, 0, height_unread));
                         point_numbers = point_numbers.saturating_add(points_where(g, 0, has_more_numbers));
-                        kinds_losing(topo, g, arcs_lose, 0, &mut lost_kinds);
+                        joints = joints.saturating_add(kinds_losing(topo, g, 0, &mut lost_kinds));
                         geometry
                     }
                     Err(Unreadable) => {
@@ -661,8 +689,16 @@ fn read_object(
         ));
     }
     let numbers = used.iter().filter_map(|i| topo.arcs_more_numbers.get(*i)).fold(point_numbers, |n, more| n.saturating_add(*more));
+    // A layer not split holds every kind, whichever it is said to be of.
+    let whole = rep.split.is_empty();
     for layer in std::iter::once(&mut ds).chain(&mut rep.split) {
-        layer.zm_dropped |= KINDS.iter().zip(lost_kinds).any(|(kind, lost)| lost && *kind == layer.geometry_type);
+        layer.zm_dropped |= KINDS.iter().zip(lost_kinds).any(|(kind, lost)| lost && (whole || *kind == layer.geometry_type));
+    }
+    if joints > 0 {
+        rep.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedZm,
+            format!("{} where two arcs meet at different heights: the first arc's was kept", counted(joints, "place", "places")),
+        ));
     }
     if numbers > 0 {
         rep.messages.push(crate::loss::Note::loss(
@@ -1080,6 +1116,44 @@ mod tests {
         let (ds, rep) = read("z.topojson", text).unwrap().remove(0);
         assert_eq!(rep.skipped, 0);
         assert!(ds.zm_dropped && rep.messages.iter().any(|m| m.starts_with("1 position had more numbers")), "{:?}", rep.messages);
+    }
+
+    #[test]
+    fn a_joint_of_two_heights_is_said() {
+        let layer = |types: &str, arcs: &str| {
+            let text =
+                format!(r#"{{"type":"Topology","objects":{{"o":{{"type":"GeometryCollection","geometries":[{types}]}}}},"arcs":{arcs}}}"#);
+            let (ds, rep) = read("j.topojson", &text).unwrap().remove(0);
+            let said: Vec<String> = rep.messages.iter().map(|m| m.text.clone()).collect();
+            let coded = rep.messages.iter().all(|m| m.loss == Some(crate::loss::LossCode::DroppedZm));
+            assert!(coded && ds.zm_dropped != said.is_empty(), "{said:?}");
+            said
+        };
+        let note = |n: &str| vec![format!("{n} where two arcs meet at different heights: the first arc's was kept")];
+        let line = r#"{"type":"LineString","arcs":[0,1]}"#;
+        assert_eq!(layer(line, "[[[0,0,1],[1,1,2]],[[1,1,5],[2,2,3]]]"), note("1 place"));
+        // Reversed, arc 1 starts where it ends as read.
+        assert_eq!(layer(r#"{"type":"LineString","arcs":[0,-2]}"#, "[[[0,0,1],[1,1,2]],[[2,2,3],[1,1,5]]]"), note("1 place"));
+        // Each geometry drawn through the joint loses its own.
+        let polygon = r#"{"type":"Polygon","arcs":[[0,1]]}"#;
+        assert_eq!(layer(&format!("{line},{line}"), "[[[0,0,1],[1,1,2]],[[1,1,5],[2,2,3]]]"), note("2 places"));
+        assert_eq!(layer(polygon, "[[[0,0,1],[1,1,2],[1,0,2]],[[1,0,4],[0,0,1]]]"), note("1 place"));
+        // An arc of one position between them is the joint alone.
+        assert_eq!(layer(r#"{"type":"LineString","arcs":[0,2,1]}"#, "[[[0,0,1],[1,1,2]],[[1,1,5],[2,2,3]],[[1,1]]]"), note("1 place"));
+        // The same height, or one arc without any, loses nothing; nor does an arc drawn alone.
+        for arcs in ["[[[0,0,1],[1,1,2]],[[1,1,2],[2,2,3]]]", "[[[0,0,1],[1,1]],[[1,1,5],[2,2,3]]]", "[[[0,0],[1,1,2]],[[1,1],[2,2]]]"] {
+            assert!(layer(line, arcs).is_empty(), "{arcs}");
+        }
+        assert!(layer(r#"{"type":"LineString","arcs":[1]}"#, "[[[0,0,1],[1,1,2]],[[1,1,5],[2,2,3]]]").is_empty());
+    }
+
+    #[test]
+    fn a_layer_of_several_kinds_is_marked_for_any_that_loses_numbers() {
+        // Not split, so the layer is of lines and holds the point too.
+        let text = r#"{"type":"Topology","objects":{"o":{"type":"GeometryCollection","geometries":[
+{"type":"LineString","arcs":[0]},{"type":"LineString","arcs":[0]},{"type":"Point","coordinates":[1,2,3,4]}]}},"arcs":[[[0,0,1],[1,1,2]]]}"#;
+        let (ds, rep) = read("z.topojson", text).unwrap().remove(0);
+        assert!(rep.split.is_empty() && ds.zm_dropped, "{:?} {:?}", ds.geometry_type, rep.messages);
     }
 
     #[test]

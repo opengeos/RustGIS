@@ -563,11 +563,11 @@ fn notify_loss(s: &mut Session, (key, code): CellLoss, name: &str, field: String
 /// The `geometry` parameter as a shape, with the heights its positions give: [`geometry_param`]
 /// otherwise.
 pub(crate) fn shape_param(p: &Json) -> Result<Shape, String> {
-    if let Some(shape) = p.get("geometry").and_then(rustgis_data::io::shape_from_geojson) {
+    let shape = p.get("geometry").map(rustgis_data::io::shape_from_geojson).transpose();
+    if let Some(shape) = shape.map_err(|_| "not enough memory for the geometry's heights")?.flatten() {
         return Ok(shape);
     }
-    geometry_param(p)?;
-    Err("not enough memory for the geometry's heights".into())
+    geometry_param(p).map(Shape::flat)
 }
 
 /// The `geometry` parameter as a geometry in x and y. A GeometryCollection of more or fewer than one member
