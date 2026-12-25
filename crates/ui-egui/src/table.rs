@@ -350,6 +350,9 @@ struct RowOrder {
     /// Selection participates only in the selected-only view.
     selection: Option<Vec<usize>>,
     indices: Vec<usize>,
+    /// What to say of a sort on the frame that failed, leaving `indices` as they came: the next
+    /// frame says it, and the headers then show no sort ([`RowOrder::failure`]).
+    failed: Option<String>,
     /// The order `indices` are in: `sort`, or until a sort running off the frame lands, the order
     /// shown before it (empty for the rows as they come). `None` when they are in no order the
     /// headers can say: kept from before an edit changed the values they were sorted by, or from
@@ -393,8 +396,9 @@ enum SortStopped {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// What [`crate::work_off_frame`] says of a thread refused. The rows aren't sorted on the frame
-/// instead, which would hold the window for as long as the thread was to take.
+/// A thread refused ends the sort as a failure, with what [`crate::work_off_frame`] says of it: the
+/// rows aren't sorted on the frame instead, which would hold the window as long as the thread was
+/// to take.
 impl From<String> for SortStopped {
     fn from(said: String) -> Self {
         Self::Failed(said)
@@ -406,9 +410,18 @@ impl From<String> for SortStopped {
 /// No Cancel reaches the window's thread, so it runs to the end; what it gives back says why it
 /// didn't (a sort thread that stopped unexpectedly), the rows then left as they came.
 fn sort_on_frame(ds: &Dataset, rows: &mut [usize], sort: &[(usize, bool)]) -> Result<(), String> {
+    sort_by_columns(rows, sort, |r, c| ds.value(r, c)).map_err(|e| e.to_string())
+}
+
+/// [`value::sort_rows`](rustgis_engine::data::value::sort_rows) by the columns and directions of
+/// `sort`, `value(row, column)` reading a cell.
+fn sort_by_columns<'a>(
+    rows: &mut [usize],
+    sort: &[(usize, bool)],
+    value: impl Fn(usize, usize) -> ValueRef<'a>,
+) -> rustgis_engine::data::Result<()> {
     let descending: Vec<bool> = sort.iter().map(|&(_, asc)| !asc).collect();
-    rustgis_engine::data::value::sort_rows(rows, &descending, |k, r| sort.get(k).map_or(ValueRef::Null, |&(c, _)| ds.value(r, c)))
-        .map_err(|e| e.to_string())
+    rustgis_engine::data::value::sort_rows(rows, &descending, |k, r| sort.get(k).map_or(ValueRef::Null, |&(c, _)| value(r, c)))
 }
 
 /// Starts sorting `rows` of `ds` by `sort` on a thread of its own; the rows are shared with the
@@ -420,12 +433,8 @@ fn sort_off_frame(ds: &Dataset, mut rows: Vec<usize>, sort: Vec<(usize, bool)>) 
     let (slot, stop, features) = (job.slot.clone(), job.stop.clone(), ds.features.clone());
     crate::work_off_frame("rustgis-table-sort", &job.slot, move || {
         let _stop = rustgis_engine::data::progress::also_stop_when(stop);
-        let descending: Vec<bool> = sort.iter().map(|&(_, asc)| !asc).collect();
-        let sorted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            rustgis_engine::data::value::sort_rows(&mut rows, &descending, |k, r| {
-                sort.get(k).map_or(ValueRef::Null, |&(c, _)| features.value(r, c))
-            })
-        }));
+        let sorted =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| sort_by_columns(&mut rows, &sort, |r, c| features.value(r, c))));
         let landed = match sorted {
             Ok(Ok(())) => Ok(rows),
             Ok(Err(rustgis_engine::data::DataError::Cancelled)) => Err(SortStopped::Cancelled),
@@ -482,6 +491,7 @@ impl RowOrder {
             }
             #[cfg(not(target_arch = "wasm32"))]
             let (mut sorted, mut pending) = (Some(Vec::new()), None);
+            let mut failed = None;
             #[cfg(not(target_arch = "wasm32"))]
             let off_frame = !sort.is_empty() && indices.len() > SORT_ON_FRAME;
             #[cfg(target_arch = "wasm32")]
@@ -506,21 +516,14 @@ impl RowOrder {
                     }
                 }
             } else if !sort.is_empty() {
-                let done = sort_on_frame(ds, &mut indices, sort);
-                #[cfg(not(target_arch = "wasm32"))]
-                match done {
+                match sort_on_frame(ds, &mut indices, sort) {
+                    #[cfg(not(target_arch = "wasm32"))]
                     Ok(()) => sorted = Some(sort.to_vec()),
-                    // The rows as they came: the next frame lands the failure as one off the frame
-                    // would, with its notice, and the headers say so.
-                    Err(said) => {
-                        let job = SortJob { slot: crate::Slot::default(), stop: std::sync::Arc::default() };
-                        *job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(SortStopped::Failed(said)));
-                        pending = Some(job);
-                    }
+                    #[cfg(target_arch = "wasm32")]
+                    Ok(()) => {}
+                    // The rows as they came, until the next frame says so ([`Self::failed`]).
+                    Err(said) => failed = Some(said),
                 }
-                // The browser sorts on its one thread, where nothing can stop it partway.
-                #[cfg(target_arch = "wasm32")]
-                let _ = done;
             }
             *cache = Some(Self {
                 source,
@@ -529,6 +532,7 @@ impl RowOrder {
                 folded,
                 selection: selection.map(<[usize]>::to_vec),
                 indices,
+                failed,
                 #[cfg(not(target_arch = "wasm32"))]
                 sorted,
                 #[cfg(not(target_arch = "wasm32"))]
@@ -580,6 +584,15 @@ impl RowOrder {
                 *cache = None;
             }
         }
+    }
+
+    /// Says a sort on the frame that failed, if one did: the rows are as they came, so the headers,
+    /// `sort`, show no sort.
+    fn failure(cache: &mut Option<Self>, sort: &mut Vec<(usize, bool)>) -> Option<String> {
+        let said = cache.as_mut()?.failed.take()?;
+        sort.clear();
+        *cache = None;
+        Some(said)
     }
 
     /// Whether a sort runs off the frame: started and not yet finished.
@@ -1592,6 +1605,9 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             });
         });
     }
+    if let Some(said) = RowOrder::failure(&mut app.table.row_order, &mut app.table.sort) {
+        app.session.notify(said, true);
+    }
     // A sort off the frame that landed shows from this frame; one still running wakes the window
     // to look again.
     #[cfg(not(target_arch = "wasm32"))]
@@ -1606,6 +1622,21 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             // Nor is a sort Cancel put back this frame, before the column was hidden.
             if let Some(view) = app.table.views.get(&key) {
                 app.table.sort.retain(|&(c, _)| !view.is_hidden(&ds.fields, c));
+            }
+            // Not while a gesture on the rows shown is under way, so it acts on the rows it began
+            // on: a press, a drag or a release this frame, the wait for a double-click's second
+            // click, a key pressed, or a cell being edited. The window looks again meanwhile.
+            let delay = ui.ctx().options(|o| o.input_options.max_double_click_delay);
+            let gesture = ui.input(|i| {
+                i.pointer.any_pressed()
+                    || i.pointer.any_down()
+                    || i.pointer.any_released()
+                    || f64::from(i.pointer.time_since_last_click()) < delay
+                    || !i.keys_down.is_empty()
+                    || i.events.iter().any(|e| matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)))
+            });
+            if gesture || app.table.editing.is_some() {
+                return None;
             }
             RowOrder::land(&mut app.table.row_order, ds, &mut app.table.sort)
         });
@@ -2328,6 +2359,10 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // Last, so a cell being typed in is kept before the menu's rows act.
     if let Some(at) = menu_row {
         rowmenu::show(app, key, at);
+    }
+    // A sort on the frame that failed is said on the next one, at once.
+    if app.table.row_order.as_ref().is_some_and(|order| order.failed.is_some()) {
+        ui.ctx().request_repaint();
     }
 }
 

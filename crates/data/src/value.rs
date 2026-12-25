@@ -826,10 +826,10 @@ pub fn sort_rows<'a>(rows: &mut [usize], descending: &[bool], value: impl Fn(usi
 }
 
 /// [`sort_rows`]'s order where its workspace doesn't fit in the memory a job plans for
-/// ([`memory::planned`](crate::memory::planned)): the rows compared in pairs on this thread, each
-/// value read and folded at each comparison, slower but holding about 12 bytes a row (the rows as
-/// they came, put back if cancelled, and a merge buffer of half of them). Looks at Cancel every
-/// 65,536 comparisons.
+/// ([`memory::planned`](crate::memory::planned)): the rows compared in pairs on this thread by
+/// [`cmp_values`], each value read at each comparison, slower but holding about 12 bytes a row
+/// (the rows as they came, put back if cancelled, and a merge buffer of half of them). Looks at
+/// Cancel every 65,536 comparisons.
 fn sort_rows_lean<'a>(rows: &mut [usize], descending: &[bool], value: &impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<()> {
     let from = rows.to_vec();
     let compared = std::cell::Cell::new(0_u32);
@@ -849,7 +849,7 @@ fn sort_rows_lean<'a>(rows: &mut [usize], descending: &[bool], value: &impl Fn(u
         }
         descending.iter().enumerate().fold(std::cmp::Ordering::Equal, |o, (c, &down)| {
             o.then_with(|| {
-                let o = SortKey::new(value(c, a)).cmp(&SortKey::new(value(c, b)));
+                let o = cmp_values(value(c, a), value(c, b));
                 if down { o.reverse() } else { o }
             })
         })

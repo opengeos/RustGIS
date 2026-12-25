@@ -5035,7 +5035,7 @@ impl RustGisApp {
     }
 
     /// Whether any work a command started runs on in the background: what [`background_busy`]
-    /// shows but a sort of the table's rows, a tool run or a raster made in the background. The
+    /// shows, except a sort of the table's rows, a tool run or a raster made in the background. The
     /// desktop's run marker keeps the command that started it until then, as that work is what
     /// most often runs out of memory.
     ///

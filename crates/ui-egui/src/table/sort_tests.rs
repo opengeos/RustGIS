@@ -124,3 +124,97 @@ fn shift_click_on_a_header_selects_no_text() {
     let selected = h.ctx.with_plugin(|s: &mut egui::text_selection::LabelSelectionState| s.has_selection());
     assert_eq!(selected, Some(false), "no header text is highlighted");
 }
+
+/// A table of more rows than a frame sorts, docked under the map, its values in no order. Row 0
+/// holds the greatest, so sorted up it goes last.
+#[cfg(not(target_arch = "wasm32"))]
+fn long_table() -> (Table, u32) {
+    let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+    let n = super::SORT_ON_FRAME + 1;
+    let mut ds = Dataset::new("Long", GeometryType::Point, vec![Field::new("Code", FieldType::Text)]);
+    for i in 0..n {
+        // A scramble of the rows, every value its own.
+        ds.push(None, vec![V::Text(format!("k{:07}", n - 1 - (i * 7919) % n))]);
+    }
+    let id = app.session.map_mut().add_dataset(ds);
+    app.session.table_layer = Some(id);
+    let mut h = Harness::builder().with_size(vec2(1400.0, 1000.0)).with_step_dt(1.0 / 60.0).build_ui_state(
+        |ui, app: &mut RustGisApp| {
+            app.logic(&ui.ctx().clone());
+            super::show(app, ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    (h, id)
+}
+
+/// Clicks the header to sort, the job held unfinished, then waits out the click's double-click
+/// window. Gives back the rows sorted, to finish the job with.
+#[cfg(not(target_arch = "wasm32"))]
+fn sort_held(h: &mut Table, id: u32) -> Vec<usize> {
+    h.get_by_label("Code").click();
+    h.step();
+    h.step();
+    let order = h.state_mut().table.row_order.as_mut().expect("the rows are sorted");
+    let job = order.pending.as_mut().expect("the sort runs off the frame");
+    job.slot = crate::Slot::default();
+    h.run_steps(30);
+    let ds = h.state().session.map().layer(id).map(|l| l.dataset.clone()).expect("the layer");
+    let mut rows: Vec<usize> = (0..ds.features.len()).collect();
+    super::sort_on_frame(&ds, &mut rows, &[(0, true)]).unwrap();
+    rows
+}
+
+/// Finishes the held sort with `rows`, without a frame.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish(h: &mut Table, rows: Vec<usize>) {
+    let order = h.state_mut().table.row_order.as_mut().expect("the rows are sorted");
+    let job = order.pending.as_ref().expect("still held");
+    *job.slot.lock().unwrap() = Some(Ok(rows));
+}
+
+/// Presses and releases the primary button at `at`, where the pointer is, a frame each.
+#[cfg(not(target_arch = "wasm32"))]
+fn click_at(h: &mut Table, at: egui::Pos2) {
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+}
+
+/// The features selected in layer `id`.
+#[cfg(not(target_arch = "wasm32"))]
+fn selected(h: &Table, id: u32) -> Vec<usize> {
+    h.state().session.map().layer(id).map(|l| l.selection.clone()).unwrap_or_default()
+}
+
+/// A sort that finishes just before a press, or between the two clicks of a double-click, doesn't
+/// land under it: the feature clicked on the rows shown is the one selected, and the sort lands
+/// after.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_sort_landing_doesnt_move_the_row_under_a_click() {
+    for double in [false, true] {
+        let (mut h, id) = long_table();
+        // Row 0 shows first until the sort lands, which puts another row there.
+        let at = h.get_by_label(&format!("k{:07}", super::SORT_ON_FRAME)).rect().center();
+        let rows = sort_held(&mut h, id);
+        assert_ne!(rows.first(), Some(&0));
+        h.hover_at(at);
+        h.step();
+        if double {
+            click_at(&mut h, at);
+            finish(&mut h, rows.clone());
+            click_at(&mut h, at);
+        } else {
+            finish(&mut h, rows.clone());
+            click_at(&mut h, at);
+        }
+        assert_eq!(selected(&h, id), [0], "double-click {double}: the row under the click");
+        h.state_mut().table.editing = None;
+        h.run_steps(40);
+        let first = h.state().table.row_order.as_ref().and_then(|order| order.indices.first().copied());
+        assert_eq!(first, rows.first().copied(), "double-click {double}: the sort landed after");
+    }
+}

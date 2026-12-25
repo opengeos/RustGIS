@@ -920,7 +920,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
     command_work_busy(app)
 }
 
-/// [`background_busy`] but for a sort of the table's rows, which no command started.
+/// [`background_busy`] without the attribute table's sort, which no command started.
 pub(crate) fn command_work_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
