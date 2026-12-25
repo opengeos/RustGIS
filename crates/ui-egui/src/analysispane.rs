@@ -711,7 +711,7 @@ fn georef_load_saved(app: &mut RustGisApp) {
     let w = &mut app.workflow;
     w.georef = rows;
     w.georef_selected = None;
-    w.georef_owner = owner;
+    georef_set_owner(w, owner);
     w.georef_table_crs = Some(crs);
     w.transform = label.into();
 }
@@ -1209,6 +1209,15 @@ pub(crate) fn georef_click_mark(app: &mut RustGisApp, hit: Option<(usize, bool)>
     true
 }
 
+/// The one place the table's layer changes (#5794): a selection belongs to the layer the table was typed for, so another layer, or
+/// none, ends it. The same one keeps it, and so does a table that had none (its rows are the same when one is chosen).
+fn georef_set_owner(w: &mut Workflow, owner: Option<(u64, u64)>) {
+    if w.georef_owner.is_some() && w.georef_owner != owner {
+        w.georef_selected = None;
+    }
+    w.georef_owner = owner;
+}
+
 /// A row taken out moves the selection of a later one up with it and ends the selection of its own.
 fn georef_selected_after_removal(w: &mut Workflow, removed: Option<usize>) {
     match (removed, w.georef_selected) {
@@ -1312,18 +1321,14 @@ fn georef_layer_picked(app: &mut RustGisApp, picked: &str) {
         Some(key) => {
             forget_georef_answer(&mut app.workflow);
             app.workflow.layer = picked.to_string();
-            if app.workflow.georef_owner != Some(key) {
-                app.workflow.georef_selected = None;
-            }
-            app.workflow.georef_owner = Some(key);
+            georef_set_owner(&mut app.workflow, Some(key));
             georef_claim(app);
         }
         None => {
             if !has_typed_points(&app.workflow) {
                 forget_georef_answer(&mut app.workflow);
                 app.workflow.layer = picked.to_string();
-                app.workflow.georef_owner = None;
-                app.workflow.georef_selected = None;
+                georef_set_owner(&mut app.workflow, None);
             }
         }
     }
@@ -1373,7 +1378,7 @@ fn georef_claim(app: &mut RustGisApp) {
         if w.georef_owner.is_some_and(|key| raster_of(map, key).is_none()) {
             forget_georef_answer(w);
         }
-        w.georef_owner = None;
+        georef_set_owner(w, None);
         w.georef_selected = None;
         return;
     }
@@ -1401,13 +1406,11 @@ fn georef_claim(app: &mut RustGisApp) {
             }
             None => {
                 forget_georef_answer(w);
-                w.georef_owner = map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id()));
-                w.georef_selected = None;
+                georef_set_owner(w, map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id())));
             }
         },
         None => {
-            w.georef_owner = map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id()));
-            w.georef_selected = None;
+            georef_set_owner(w, map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id())));
         }
     }
 }
@@ -1432,10 +1435,9 @@ fn show_georeference(app: &mut RustGisApp, key: (u64, u64)) -> Result<(), String
     let owner_changed = w.georef_owner != Some(key);
     if owner_changed {
         w.georef.clear();
-        w.georef_selected = None;
         w.georef_crs_replace = None;
     }
-    w.georef_owner = Some(key);
+    georef_set_owner(w, Some(key));
     if owner_changed || w.section != "georeference" || w.layer != name {
         forget_georef_answer(w);
     }
@@ -3109,6 +3111,10 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                 projected,
                 &emphasis,
             );
+            if app.workflow.georef_hover_row != hovered {
+                // The map reads it later in this frame; one more frame shows the row there and clears the old one.
+                ui.ctx().request_repaint();
+            }
             app.workflow.georef_hover_row = hovered;
             if residuals.is_some() || compared {
                 let note = crate::i18n::fmt("Residuals in map units are in {crs}", &[("crs", &georef_entry_crs(app).label())]);
@@ -5765,6 +5771,34 @@ mod tests {
         app.workflow.layer = "scan B".into();
         georef_claim(&mut app);
         assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// #5794: a table with no raster still has its map marks: a claim that finds no owner keeps their selection.
+    #[test]
+    fn the_selection_stays_while_the_table_has_no_owner() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.georef.push((true, ["".into(), "".into(), "3".into(), "4".into()]));
+        app.workflow.layer.clear();
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_owner, None);
+        app.workflow.georef_selected = Some(0);
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, Some(0));
+    }
+
+    /// #5794: the rows of a table with no layer are the same rows when a raster arrives: the selection stays.
+    #[test]
+    fn the_selection_stays_when_a_table_without_a_layer_gets_one() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.georef.push((true, ["".into(), "".into(), "3".into(), "4".into()]));
+        app.workflow.layer.clear();
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        let (a, _) = two_rasters(&mut app);
+        app.workflow.layer = app.session.map().layer(a).unwrap().name.clone();
+        georef_claim(&mut app);
+        assert!(app.workflow.georef_owner.is_some());
+        assert_eq!(app.workflow.georef_selected, Some(0));
     }
 
     /// #5794: the rows emphasised are the hovered row, the row of the hovered mark and the selected one; none outside the

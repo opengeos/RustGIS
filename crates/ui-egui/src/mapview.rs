@@ -4640,6 +4640,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         if matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl {
             let hit = crate::analysispane::georef_mark_at(app, p, |c| lonlat_to_screen(app, rect, c));
             if crate::analysispane::georef_click_mark(app, hit) {
+                // The table drew before this click: one more frame shows the selected row.
+                ui.ctx().request_repaint();
                 return;
             }
         }
