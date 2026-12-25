@@ -382,26 +382,33 @@ mod desktop {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let next = AtomicUsize::new(0);
         let slots: Mutex<Vec<Option<Fetched>>> = Mutex::new(items.iter().map(|_| None).collect());
-        let (probe, guard) = (rustgis_data::progress::current(), rustgis_data::open_guard::current());
-        let work = || {
-            let _probe = rustgis_data::progress::install(probe.clone());
-            rustgis_data::open_guard::with_guard(guard.clone(), || {
-                while rustgis_data::progress::check().is_ok() {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(given) = items.get(i) else { break };
-                    let got = one_waiting(given, asset, folder, anonymous, login);
-                    if let Some(slot) = slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
-                        *slot = Some(got);
-                    }
-                    if rustgis_data::progress::step(1).is_err() {
-                        break;
-                    }
+        let probe = rustgis_data::progress::current();
+        let guard = rustgis_data::open_guard::current();
+        let still = cache::current_still();
+        let capture = rustgis_data::diagnostics::Capture::current();
+        let run_items = || {
+            while rustgis_data::progress::check().is_ok() {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some(given) = items.get(i) else { break };
+                let got = one_waiting(given, asset, folder, anonymous, login);
+                if let Some(slot) = slots.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get_mut(i) {
+                    *slot = Some(got);
                 }
+                if rustgis_data::progress::step(1).is_err() {
+                    break;
+                }
+            }
+        };
+        let worker = || {
+            let _probe = rustgis_data::progress::install(probe.clone());
+            let _diagnostic_scope = capture.enter();
+            cache::with_optional_still(still.clone(), || {
+                rustgis_data::open_guard::with_guard(guard.clone(), run_items);
             });
         };
         std::thread::scope(|scope| {
-            let others: Vec<_> = (1..connections).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, work).ok()).collect();
-            work();
+            let others: Vec<_> = (1..connections).filter_map(|_| std::thread::Builder::new().spawn_scoped(scope, worker).ok()).collect();
+            run_items();
             for h in others {
                 if let Err(p) = h.join() {
                     std::panic::resume_unwind(p);
@@ -412,17 +419,25 @@ mod desktop {
     }
 
     /// [`one`], and once more after the wait a server asked for (a 429 or 503 saying how long), when it
-    /// is short: several connections at once are likelier to meet one. The wait looks at Cancel.
+    /// is short: several connections at once are likelier to meet one. The wait looks at Cancel and
+    /// request liveness.
     fn one_waiting(given: &Value, asset: Option<&str>, folder: &Path, anonymous: bool, login: Option<&Carried>) -> Fetched {
         let got = one(given, asset, folder, anonymous, login);
         let Err((_, why)) = &got else { return got };
         let Some(wait) = crate::render::rustgis_tiles::cache::retry_after(why).filter(|w| *w <= MOST_WAIT) else { return got };
         let until = web_time::Instant::now() + wait;
-        while web_time::Instant::now() < until {
-            if rustgis_data::progress::check().is_err() {
+        loop {
+            let now = web_time::Instant::now();
+            if now >= until {
+                break;
+            }
+            if rustgis_data::progress::check().is_err() || cache::check_still(&cache::current_still()).is_err() {
                 return got;
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(until.saturating_duration_since(now).min(Duration::from_millis(100)));
+        }
+        if rustgis_data::progress::check().is_err() || cache::check_still(&cache::current_still()).is_err() {
+            return got;
         }
         one(given, asset, folder, anonymous, login)
     }
@@ -446,8 +461,8 @@ mod desktop {
         std::fs::create_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
         let (mut files, mut failed, mut entries) = (Vec::new(), Vec::new(), Vec::new());
         let (mut codes, mut bare) = (Vec::new(), Vec::new());
-        let (mut reused, mut shortened, mut collection_omitted) = (0usize, 0usize, 0usize);
-        let mut kept: Vec<claims::Claim> = Vec::new();
+        let (mut shortened, mut collection_omitted) = (0usize, 0usize);
+        let mut kept: Vec<(PathBuf, claims::Claim)> = Vec::new();
         // The items go over several connections at once, a file each; what each gave is taken in the
         // order of the items, as one connection would have taken it, so the answer and the list are the
         // same whatever the count. Every result is taken before Cancel is looked at, so the files the
@@ -458,13 +473,16 @@ mod desktop {
             match got {
                 Ok((path, had, cut, entry)) => {
                     let saved = path.display().to_string();
+                    // Record ownership before deduplicating: when two ticked items name one address,
+                    // a later item can publish first (`had = None`) while an earlier one gets a
+                    // reuse claim (`had = Some`).
+                    if had.is_none() && !made.files.contains(&path) {
+                        made.files.push(path.clone());
+                    }
                     // Two ticked items may name one address: one file, counted once.
                     if !files.contains(&saved) {
                         if let Some(claim) = had {
-                            reused += 1;
-                            kept.push(claim);
-                        } else {
-                            made.files.push(path);
+                            kept.push((path, claim));
                         }
                         files.push(saved);
                         collection_omitted += usize::from(entry.collection_omitted);
@@ -483,6 +501,9 @@ mod desktop {
                 }
             }
         }
+        // Any claim taken by an earlier duplicate item on a file this run itself published is
+        // dropped before Cancel cleanup and reuse counting.
+        kept.retain(|(path, _)| !made.files.contains(path));
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         if files.is_empty() {
             // One cause for every item (the server can't be reached) leads, once (#4972).
@@ -492,13 +513,14 @@ mod desktop {
                 None => format!("nothing was downloaded: {}", named(&failed)),
             });
         }
-        let downloaded = files.len() - reused;
+        let downloaded = made.files.len().min(files.len());
+        let reused = files.len().saturating_sub(downloaded);
         // Written while the run can still take its files away: a list that can't be saved fails it.
         let listed = list.map(|name| write_list(folder, name, &files, entries, initial)).transpose()?;
         // Finished: what it made stays, and what it reused stays claimed.
         made.files.clear();
         made.folders.clear();
-        kept.into_iter().for_each(claims::Claim::keep);
+        kept.into_iter().for_each(|(_, claim)| claim.keep());
         let mut notes = Notes::new();
         if reused > 0 {
             notes.push(Note::plain(format!(
@@ -1096,7 +1118,7 @@ mod desktop {
             let s = Session::new(crate::Project::default());
             let work = download_work(&s, &json!({"items": items, "folder": folder})).unwrap();
             // One connection, as the single-threaded server and the order these tests rely on need.
-            TEST_CONNECTIONS.with(|c| c.set(Some(1)));
+            let _connections = with_test_connections(1);
             let installed = rustgis_data::progress::install(Some(stop));
             let done = work();
             drop(installed);
@@ -1186,11 +1208,24 @@ mod desktop {
             Server { base: format!("http://{addr}"), addr, done }
         }
 
+        /// Restores [`TEST_CONNECTIONS`] on drop so one test cannot leak its override to another.
+        struct ResetConnections(Option<usize>);
+
+        impl Drop for ResetConnections {
+            fn drop(&mut self) {
+                TEST_CONNECTIONS.with(|c| c.set(self.0));
+            }
+        }
+
+        fn with_test_connections(n: usize) -> ResetConnections {
+            ResetConnections(TEST_CONNECTIONS.with(|c| c.replace(Some(n))))
+        }
+
         /// Downloads `ids` from `server` into `folder` on `connections` connections.
         fn download_on(server: &Server, ids: &[&str], folder: &Path, connections: usize) -> Result<Wrote, String> {
             let items: Vec<Value> = ids.iter().map(|id| json!({"url": format!("{}/{id}.json", server.base)})).collect();
             let s = Session::new(crate::Project::default());
-            TEST_CONNECTIONS.with(|c| c.set(Some(connections)));
+            let _connections = with_test_connections(connections);
             download_work(&s, &json!({"items": items, "folder": folder, "list": "m.json"})).unwrap()()
         }
 
@@ -1260,6 +1295,242 @@ mod desktop {
             assert_eq!(done.err().as_deref(), Some("cancelled"));
             assert!(left(&folder).is_empty(), "{:?}", left(&folder));
             let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// Spawned download workers inherit the calling thread's request context (`still`): both
+        /// scope marks (such as `held_still`, restricting requests to the internet) and revocation.
+        #[test]
+        fn workers_inherit_request_context_marks_and_liveness() {
+            let ids = ["c0", "c1", "c2", "c3"];
+            let seen = Arc::new(Seen::default());
+            let server = serve_many(&ids, seen.clone());
+            let folder = std::env::temp_dir().join(format!("rustgis-stac-par-still-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&folder);
+            // A revoked context stops every worker before it contacts the server.
+            let revoked = cache::with_still(Arc::new(|| false), || download_on(&server, &ids, &folder, 4));
+            assert!(revoked.is_err(), "revoked context must fail all items");
+            assert_eq!(seen.most.load(Ordering::SeqCst), 0, "revoked context must not download on any worker");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            // A held context (`held_still`) blocks loopback on every worker, not just the caller.
+            let held =
+                cache::with_still(rustgis_data::source::remote::held_still(Arc::new(|| true)), || download_on(&server, &ids, &folder, 4));
+            assert!(held.is_err(), "held context must refuse loopback on every worker");
+            assert_eq!(seen.most.load(Ordering::SeqCst), 0, "held context must not reach loopback on any worker");
+            assert!(left(&folder).is_empty(), "{:?}", left(&folder));
+            let _ = std::fs::remove_dir_all(&folder);
+        }
+
+        /// When two ticked items name the same asset and the later item publishes first, the file
+        /// still counts as downloaded (not reused) and is removed if the run is cancelled.
+        #[test]
+        fn duplicate_address_items_in_parallel_count_as_downloaded_and_clean_up_on_cancel() {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let second_published = Arc::new(AtomicBool::new(false));
+            let first_sent = Arc::new(AtomicBool::new(false));
+            let hold_started = Arc::new(AtomicBool::new(false));
+            let hold_release = Arc::new(AtomicBool::new(false));
+            let (pub_srv, first_srv, hold_s, hold_r) =
+                (second_published.clone(), first_sent.clone(), hold_started.clone(), hold_release.clone());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (pub_srv, first_srv, hold_s, hold_r) = (pub_srv.clone(), first_srv.clone(), hold_s.clone(), hold_r.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            if path == "/first.json" {
+                                // Wait until the second item has finished fetching `same.tif`, then
+                                // pause briefly so it publishes before `first.json` resolves.
+                                let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for second item to fetch same.tif
+                                while !pub_srv.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(5)); // test-wait: polls until second item fetched same.tif
+                                }
+                                std::thread::sleep(Duration::from_millis(50)); // test-wait: lets second item publish before first checks claims
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "same", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./same.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                                first_srv.store(true, Ordering::SeqCst);
+                            } else if path == "/second.json" {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "same", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./same.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if path == "/same.tif" {
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                let _ = s.write_all(&[9u8; 1024]);
+                                let _ = s.flush();
+                                pub_srv.store(true, Ordering::SeqCst);
+                            } else if path == "/hold.json" {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": "hold", "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": "./hold.tif", "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if path == "/hold.tif" {
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 1024\r\nConnection: close\r\n\r\n");
+                                let _ = s.write_all(&[7u8; 512]);
+                                let _ = s.flush();
+                                hold_s.store(true, Ordering::SeqCst);
+                                let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for test to cancel and release
+                                while !hold_r.load(Ordering::SeqCst) && std::time::Instant::now() < until {
+                                    std::thread::sleep(Duration::from_millis(10)); // test-wait: polls for test release
+                                }
+                                let _ = s.write_all(&[7u8; 512]);
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-dup-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // 1) Normal completion: item 1 publishes first, item 0 reuses it, yet answer matches serial.
+            let done_dir = base.join("done");
+            let wrote = download_on(&server, &["first", "second"], &done_dir, 4).unwrap();
+            assert_eq!(wrote.answer["downloaded"], 1, "{}", wrote.answer);
+            assert_eq!(wrote.answer["reused"], 0, "{}", wrote.answer);
+            assert_eq!(wrote.answer["files"].as_array().unwrap().len(), 1);
+            assert!(!wrote.notes.texts().any(|t| t.contains("already been downloaded")));
+
+            // 2) Cancel after both duplicate items finished: the published file is cleaned up.
+            second_published.store(false, Ordering::SeqCst);
+            first_sent.store(false, Ordering::SeqCst);
+            hold_started.store(false, Ordering::SeqCst);
+            hold_release.store(false, Ordering::SeqCst);
+            let cancel_dir = base.join("cancel");
+            let stop = Arc::new(Stop::default());
+            let (flag, fs, hs, hr) = (stop.clone(), first_sent.clone(), hold_started.clone(), hold_release.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for both duplicates and hold to start
+                    while !(fs.load(Ordering::SeqCst) && hs.load(Ordering::SeqCst)) && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10)); // test-wait: polls until duplicate items finished and hold started
+                    }
+                    std::thread::sleep(Duration::from_millis(50)); // test-wait: lets first item finish claiming before cancel
+                    flag.0.store(true, Ordering::Relaxed);
+                    hr.store(true, Ordering::SeqCst);
+                })
+                .unwrap();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let res = download_on(&server, &["first", "second", "hold"], &cancel_dir, 4);
+            drop(installed);
+            let _ = helper.join();
+            assert_eq!(res.err().as_deref(), Some("cancelled"));
+            assert!(left(&cancel_dir).is_empty(), "{:?}", left(&cancel_dir));
+            let _ = std::fs::remove_dir_all(&base);
+        }
+
+        /// A 429 with a short `Retry-After` is waited for once and retried; a wait past
+        /// `MOST_WAIT` fails at once without a second request; Cancel stops the wait promptly.
+        #[test]
+        fn retry_after_waits_once_skips_long_waits_and_honors_cancel() {
+            use std::sync::atomic::AtomicUsize;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let done = Arc::new(AtomicBool::new(false));
+            let stopped = done.clone();
+            let short_hits = Arc::new(AtomicUsize::new(0));
+            let long_hits = Arc::new(AtomicUsize::new(0));
+            let cancel_hits = Arc::new(AtomicUsize::new(0));
+            let (sh, lh, ch) = (short_hits.clone(), long_hits.clone(), cancel_hits.clone());
+            std::thread::Builder::new()
+                .spawn(move || {
+                    for stream in listener.incoming() {
+                        let Ok(mut s) = stream else { continue };
+                        if stopped.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let (sh, lh, ch) = (sh.clone(), lh.clone(), ch.clone());
+                        let _ = std::thread::Builder::new().spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            let read = s.read(&mut buf).unwrap_or(0);
+                            let req = String::from_utf8_lossy(&buf[..read]).to_string();
+                            let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                            let id = path.trim_start_matches('/').split('.').next().unwrap_or_default().to_string();
+                            if path.ends_with(".json") {
+                                let item = json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "geometry": null,
+                                    "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
+                                    "assets": {"data": {"href": format!("./{id}.tif"), "type": "image/tiff"}}});
+                                let body = item.to_string();
+                                let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                            } else if id == "short" {
+                                if sh.fetch_add(1, Ordering::SeqCst) == 0 {
+                                    let _ = write!(
+                                        s,
+                                        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                    );
+                                } else {
+                                    let _ = write!(s, "HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n");
+                                    let _ = s.write_all(&[5u8; 64]);
+                                }
+                            } else if id == "long" {
+                                lh.fetch_add(1, Ordering::SeqCst);
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            } else if id == "waitcancel" {
+                                ch.fetch_add(1, Ordering::SeqCst);
+                                let _ = write!(
+                                    s,
+                                    "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 20\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                                );
+                            }
+                        });
+                    }
+                })
+                .unwrap();
+            let server = Server { base: format!("http://{addr}"), addr, done };
+            let base = std::env::temp_dir().join(format!("rustgis-stac-par-retry-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // 1) Short 429 wait (1 s): retried once and succeeds.
+            let ok = download_on(&server, &["short"], &base.join("short"), 1).unwrap();
+            assert_eq!(short_hits.load(Ordering::SeqCst), 2);
+            assert_eq!(ok.answer["downloaded"], 1);
+
+            // 2) Wait longer than MOST_WAIT (60 s > 30 s): fails immediately with no retry.
+            let started = std::time::Instant::now();
+            let err = download_on(&server, &["long"], &base.join("long"), 1);
+            assert!(err.is_err());
+            assert_eq!(long_hits.load(Ordering::SeqCst), 1);
+            assert!(started.elapsed() < Duration::from_secs(5), "long wait should not sleep: {:?}", started.elapsed());
+
+            // 3) Cancel during a 20 s wait stops promptly without retrying.
+            let stop = Arc::new(Stop::default());
+            let (flag, hits) = (stop.clone(), cancel_hits.clone());
+            let helper = std::thread::Builder::new()
+                .spawn(move || {
+                    let until = std::time::Instant::now() + PATIENCE; // test-wait: waits for first 429 request
+                    while hits.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < until {
+                        std::thread::sleep(Duration::from_millis(10)); // test-wait: polls until 429 sent
+                    }
+                    std::thread::sleep(Duration::from_millis(50)); // test-wait: lets worker enter wait loop
+                    flag.0.store(true, Ordering::Relaxed);
+                })
+                .unwrap();
+            let started = std::time::Instant::now();
+            let installed = rustgis_data::progress::install(Some(stop));
+            let res = download_on(&server, &["waitcancel"], &base.join("cancel"), 1);
+            drop(installed);
+            let _ = helper.join();
+            assert_eq!(res.err().as_deref(), Some("cancelled"));
+            assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+            assert!(started.elapsed() < Duration::from_secs(5), "cancel during wait took {:?}", started.elapsed());
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         /// A cancel during the last file ends the run as cancelled and keeps nothing (a regression check: the
