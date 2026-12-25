@@ -157,6 +157,7 @@ fn run_with_room(
     // Each row goes into the output layer as it is copied, each part of the layer packed as it
     // fills (as a reader's are), so the rows are never held whole.
     let mut list = rustgis_data::Features::default();
+    let mut zm_dropped = 0usize;
     for item in found {
         // The copies can take a while for many large features: a cancel still stops them.
         crate::control::check()?;
@@ -169,6 +170,7 @@ fn run_with_room(
         attrs.resize(width, Value::Null);
         attrs.push(Value::Text(item.problem));
         attrs.push(Value::Text(item.detail));
+        zm_dropped += usize::from(item.non_finite && f.zm().is_some());
         let shape = if item.non_finite { None } else { f.try_shape().map_err(no_memory)? };
         // The input's id, so a row leads back to its feature.
         if let Err(e) = list.try_push_shape(f.id(), shape, attrs) {
@@ -178,7 +180,8 @@ fn run_with_room(
     }
     out.features = list;
 
-    let (mut messages, losses) = notices(&tally, &problem_field);
+    let (mut messages, mut losses) = notices(&tally, &problem_field);
+    losses.extend(crate::heights::dropped(TOOL, zm_dropped, "a geometry with non-finite coordinates is left out"));
     messages.extend(notes);
     flagged.shrink_to_fit();
     // Which rows a partial check read, so a later look keeps what it didn't cover of an earlier

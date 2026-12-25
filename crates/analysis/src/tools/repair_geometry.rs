@@ -237,7 +237,8 @@ fn run_with_room(
     // Each row goes into the output layer as it is copied, each part of the layer packed as it
     // fills (as a reader's are), so the rows are never held whole.
     let mut list = rustgis_data::Features::default();
-    let mut zm_dropped = 0usize;
+    // Of features repaired, and of those written without geometry.
+    let (mut zm_repaired, mut zm_removed) = (0usize, 0usize);
     for item in items {
         // The copies can take a while for many large features: a cancel still stops them.
         crate::control::check()?;
@@ -252,10 +253,13 @@ fn run_with_room(
         let shape = match item.geometry {
             // As stored, its heights and measures too.
             Written::Same => f.try_shape().map_err(no_memory)?,
-            Written::Without => None,
+            Written::Without => {
+                zm_removed += usize::from(f.zm().is_some());
+                None
+            }
             // Rebuilt in x and y.
             Written::Repaired(g) => {
-                zm_dropped += usize::from(f.zm().is_some());
+                zm_repaired += usize::from(f.zm().is_some());
                 Some(rustgis_data::Shape::flat(g))
             }
         };
@@ -273,7 +277,12 @@ fn run_with_room(
     let mut messages = notices(&tally, &field, rule, &units);
     messages.extend(notes);
     let mut losses = losses(&tally);
-    losses.extend(crate::heights::dropped(TOOL, zm_dropped, "a repaired geometry is rebuilt in x and y"));
+    let why = match (zm_repaired, zm_removed) {
+        (_, 0) => "a repaired geometry is rebuilt in x and y",
+        (0, _) => "a geometry that couldn't be repaired is left out",
+        _ => "a repaired geometry is rebuilt in x and y, and one that couldn't be repaired is left out",
+    };
+    losses.extend(crate::heights::dropped(TOOL, zm_repaired.saturating_add(zm_removed), why));
     Ok(ToolResult { findings: None, output: Output::Layer(out), messages, losses })
 }
 

@@ -103,7 +103,7 @@ impl CrsBlock {
     }
 
     /// Whether the two give the same vertical system: both unknown, or known by one code (`EPSG:5703`)
-    /// however each file's program wrote it out, or by one definition.
+    /// however each file's program wrote it out, or, when one gives no code, by one definition.
     pub fn same_system(&self, other: &Self) -> bool {
         let (Vertical::System(a), Vertical::System(b)) = (&self.0.vertical, &other.0.vertical) else {
             return self.is_unknown() && other.is_unknown();
@@ -116,8 +116,16 @@ impl CrsBlock {
         };
         match (id(a), id(b)) {
             (Some(a), Some(b)) => a == b,
-            // `$schema` names the version of PROJJSON it is written in, for a document of its own.
-            _ => a.iter().filter(|(k, _)| *k != "$schema").eq(b.iter().filter(|(k, _)| *k != "$schema")),
+            // `$schema` names the version of PROJJSON it is written in, for a document of its own,
+            // and a code one of them gives is of the same definition.
+            _ => {
+                let definition = |map: &serde_json::Map<String, serde_json::Value>| {
+                    let mut map = map.clone();
+                    map.retain(|k, _| k != "$schema" && k != "id");
+                    map
+                };
+                definition(a) == definition(b)
+            }
         }
     }
 
@@ -255,6 +263,8 @@ mod tests {
         let undated = block(&|map| drop((map.remove("id"), map.remove("$schema"))));
         let renamed = block(&|map| drop((map.remove("id"), other_name(map))));
         assert!(uncoded.same_system(&undated) && !uncoded.same_system(&renamed));
+        // One with its code and one without.
+        assert!(own.same_system(&uncoded) && uncoded.same_system(&own) && !own.same_system(&renamed));
         let depth = terrio_crs::SpatialRef::from_epsg(5715).and_then(|s| s.to_projjson()).unwrap();
         assert!(!own.same_system(&CrsBlock::vertical(&depth).unwrap()));
         assert!(CrsBlock::unknown().same_system(&CrsBlock::unknown()));

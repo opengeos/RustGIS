@@ -165,4 +165,24 @@ fn merged_heights_are_in_the_vertical_system_the_layers_agree_on() {
     for (a, b) in [(&one, &other), (&one, &unknown), (&one, &None), (&None, &one)] {
         assert_eq!(merge(a, b), (unknown.clone(), lost.clone()), "{a:?} {b:?}");
     }
+    // B's one feature with heights isn't among those selected, so the result's are all A's.
+    let tall = |name: &str, block: &Option<CrsBlock>, z: Option<f64>| {
+        let mut ds = Dataset::new(name, GeometryType::Point, vec![]);
+        let height = Zm::new(z.map(|z| vec![z]), Some(vec![1.0])).unwrap();
+        ds.push_next_shape(Shape::with_zm(point(1.0).unwrap(), height).ok(), vec![]);
+        ds.crs_block.clone_from(block);
+        ds
+    };
+    let mut b = tall("B", &other, Some(9.0));
+    b.push_next_shape(None, vec![]);
+    let mut layers = Layers { data: HashMap::from([("A".into(), tall("A", &one, Some(5.0))), ("B".into(), b)]), ..Default::default() };
+    layers.selected.insert("B".into(), vec![1]);
+    let block_of = |layers: &Layers, tool: &str, p: serde_json::Value| {
+        let r = rustgis_analysis::run(tool, layers, &p).unwrap();
+        assert!(r.losses.iter().all(|l| l.code != LossCode::DroppedVerticalCrs), "{:?}", r.losses);
+        let Output::Layer(ds) = r.output else { panic!("expected a layer") };
+        assert!(ds.features.any_zm());
+        ds.crs_block
+    };
+    assert_eq!(block_of(&layers, "merge", json!({"inputs": ["A", "B"]})), one);
 }

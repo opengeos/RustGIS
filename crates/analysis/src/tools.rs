@@ -5825,8 +5825,7 @@ impl PointList {
         let shape = match shape {
             Ok(Some(shape)) => Ok(shape),
             Ok(None) => {
-                self.stopped = Some(Stopped::Misplaced);
-                return ControlFlow::Break(());
+                return self.misplaced();
             }
             Err(e) => Err(e),
         };
@@ -5844,6 +5843,12 @@ impl PointList {
                 ControlFlow::Break(())
             }
         }
+    }
+
+    /// Stops it, for a vertex whose height or measure isn't there to give its point.
+    fn misplaced(&mut self) -> ControlFlow<()> {
+        self.stopped.get_or_insert(Stopped::Misplaced);
+        ControlFlow::Break(())
     }
 
     /// Whether it has stopped taking points.
@@ -5909,7 +5914,17 @@ fn feature_vertices_to_points(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, 
         closed_apart = closed_apart.saturating_add(starts.as_ref().map_or(0, |s| s.closed_apart));
         g.for_each_vertex(|v, c| {
             let (part, index) = if multipoint { (v.index, 0) } else { (v.part, v.index) };
-            let own = zm.zip(starts.as_mut()).and_then(|(zm, starts)| crate::heights::at_vertex(zm, starts.place(v)?));
+            let own = match zm.zip(starts.as_mut()) {
+                None => None,
+                Some((zm, starts)) => {
+                    let own = starts.place(v).and_then(|at| crate::heights::at_vertex(zm, at));
+                    if own.is_none() {
+                        let _ = list.misplaced();
+                        return;
+                    }
+                    own
+                }
+            };
             let _ = list.push((c, own), f.values(), kept, [fid.clone(), int(part), int(v.ring), int(index)]);
         });
     }
@@ -6151,7 +6166,7 @@ const MIN_SEGMENT: f64 = 1e-3;
 /// kept, is passed over, its neighbors joined: so is the second end of a line split at the
 /// antimeridian, the same place as the first.
 fn segments(line: &[Vec<Coord>], ring: bool) -> impl Iterator<Item = Segment> + '_ {
-    // (A line of over four billion vertices would take 64 GB; past them, none has a height.)
+    // (A line of over four billion vertices would take 64 GB; past them, one with heights is an error.)
     let place = |i: usize| u32::try_from(i).unwrap_or(u32::MAX);
     let mut verts = line.iter().flatten().copied().enumerate().map(move |(i, c)| (place(i), c)).filter(|(_, c)| c.is_finite());
     let first = verts.next();
@@ -6160,9 +6175,10 @@ fn segments(line: &[Vec<Coord>], ring: bool) -> impl Iterator<Item = Segment> + 
         .scan(first, |kept, (at, b)| {
             let (from, a) = (*kept)?;
             let (len, azi_a, azi_b) = inverse(a, b);
-            // False for NaN; a vertex passed over leaves the next segment starting at `a`.
+            // False for NaN; a vertex passed over leaves the next segment starting at `a`, with its
+            // heights, or those of the last vertex at that same place.
             let long_enough = len >= MIN_SEGMENT;
-            *kept = Some((at, if long_enough { b } else { a }));
+            *kept = Some((if long_enough || len <= 0.0 { at } else { from }, if long_enough { b } else { a }));
             Some(long_enough.then_some(Segment { a, b, len, azi_a, azi_b, ends: [from, at] }))
         })
         .flatten()
@@ -6462,6 +6478,9 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
                 let c = if own_plane { c } else { Coord::new(rustgis_geom::fold_lon(c.x), c.y.clamp(-90.0, 90.0)) };
                 let ends = ends.map(|i| usize::try_from(i).unwrap_or(usize::MAX).saturating_add(start));
                 let own = zm.and_then(|zm| crate::heights::between(zm, ends, share, &mut between));
+                if own.is_none() && zm.is_some() {
+                    return list.misplaced();
+                }
                 list.push((c, own), f.values(), kept, [fid.clone(), Value::Float(along / unit), Value::Float(angle)])
             });
         });

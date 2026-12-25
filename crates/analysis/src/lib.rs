@@ -1028,9 +1028,9 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
 }
 
 /// A tool's result, the heights in it recorded in the vertical system those it read are in
-/// ([`Dataset::crs_block`]). When the layers it read don't say one and the same, its heights are
-/// recorded as in an unknown one, and a `dropped.vertical-crs` loss says so when any of them was
-/// known: a height is never converted.
+/// ([`Dataset::crs_block`]). When the layers whose heights it read don't say one and the same, its
+/// heights are recorded as in an unknown one, and a `dropped.vertical-crs` loss says so when any of
+/// them was known: a height is never converted. A layer without heights in the rows read has no say.
 fn with_vertical_system(
     result: Result<ToolResult, String>,
     spec: &ToolSpec,
@@ -1039,38 +1039,44 @@ fn with_vertical_system(
 ) -> Result<ToolResult, String> {
     use rustgis_data::crs_block::CrsBlock;
     let mut r = result?;
-    let read: Vec<&Dataset> = inputs.contributing(spec, p).into_iter().filter_map(|read| read.ds).collect();
+    let contributing = inputs.contributing(spec, p);
     // Most layers record none: then there is nothing to look for in their rows.
-    if read.iter().all(|ds| ds.crs_block.is_none()) {
+    if contributing.iter().filter_map(|read| read.ds).all(|ds| ds.crs_block.is_none()) {
         return Ok(r);
     }
-    let has_z = |ds: &Dataset| ds.features.rows().any(|row| row.zm().is_some_and(|zm| zm.z().is_some()));
-    let mut blocks = read.iter().filter(|ds| ds.crs_block.is_some() || has_z(ds)).map(|ds| ds.crs_block.as_ref());
-    let first = blocks.next().flatten();
-    let same = blocks.all(|block| match (block, first) {
+    let mut read: Vec<Option<&CrsBlock>> = Vec::new();
+    for layer in &contributing {
+        if let Some(ds) = layer.ds
+            && inputs.read_heights(layer)?
+        {
+            read.push(ds.crs_block.as_ref());
+        }
+    }
+    let Some(first) = read.first().copied() else { return Ok(r) };
+    let same = read.iter().all(|block| match (block, first) {
         (Some(block), Some(first)) => block.same_system(first),
         (block, first) => block.is_none() && first.is_none(),
     });
     let block = if same { first.cloned() } else { Some(CrsBlock::unknown()) };
+    let made: Vec<&mut Dataset> = match &mut r.output {
+        Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
+        Output::Layers(layers) => layers
+            .iter_mut()
+            .filter_map(|layer| match layer {
+                OutputLayer::Vector(ds) => Some(ds),
+                OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
+            })
+            .collect(),
+        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+    };
     let mut recorded = false;
-    let mut record = |ds: &mut Dataset| {
-        if has_z(ds) {
+    for ds in made {
+        if any_height(ds, None)? {
             ds.crs_block.clone_from(&block);
             recorded = true;
         }
-    };
-    match &mut r.output {
-        Output::Layer(ds) | Output::Update { dataset: ds, .. } => record(ds),
-        Output::Layers(layers) => {
-            for layer in layers {
-                if let OutputLayer::Vector(ds) = layer {
-                    record(ds);
-                }
-            }
-        }
-        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => {}
     }
-    if recorded && !same && read.iter().any(|ds| ds.crs_block.as_ref().is_some_and(|block| !block.is_unknown())) {
+    if recorded && !same && read.iter().flatten().any(|block| !block.is_unknown()) {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedVerticalCrs,
             text: format!(
@@ -1080,6 +1086,22 @@ fn with_vertical_system(
         });
     }
     Ok(r)
+}
+
+/// Whether any of `rows` of `ds` (`None` for all) has heights, up to the first that does. Checks
+/// Cancel every 4096 rows.
+fn any_height(ds: &Dataset, rows: Option<&[usize]>) -> Result<bool, String> {
+    let has = |row: usize| ds.features.zm(row).is_some_and(|zm| zm.z().is_some());
+    let n = rows.map_or(ds.features.len(), <[usize]>::len);
+    for i in 0..n {
+        if i > 0 && i % 4096 == 0 {
+            control::check()?;
+        }
+        if rows.map_or(Some(i), |rows| rows.get(i).copied()).is_some_and(has) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A tool's inputs with the polygons that loop around a pole read as the areas they enclose
@@ -1204,6 +1226,17 @@ impl<'a> LoopsRead<'a> {
             }
         }
         reads
+    }
+
+    /// Whether the rows read of `layer` have heights. Of a layer read a piece at a time, whether its
+    /// pieces had heights or measures, all that is known of them once read.
+    fn read_heights(&self, layer: &Contributing<'_>) -> Result<bool, String> {
+        if let SourceKey::Layer(name) = &layer.key
+            && let Some((_, count)) = self.pieced_zm.borrow().iter().find(|(k, _)| k == name)
+        {
+            return Ok(*count > 0);
+        }
+        layer.ds.map_or(Ok(false), |ds| any_height(ds, layer.rows.as_deref()))
     }
 
     /// How many of the features the run of `spec` with `p` read have heights or measures: of each

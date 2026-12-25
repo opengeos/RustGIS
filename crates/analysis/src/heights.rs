@@ -34,7 +34,7 @@ impl Heights {
             }
             Heights::KeepsIfAllHave => "Keeps heights (Z) and measures (M) when every input has them; otherwise drops them, with a notice.",
             Heights::KeepsIfJoinedHave => {
-                "Keeps heights (Z) and measures (M) where every line joined has them; otherwise drops those of the lines joined, with a notice."
+                "Keeps heights (Z) and measures (M) where every line joined has them; otherwise drops those of the lines joined, with a notice. Where the ends joined have different ones, keeps the first line's, with a notice."
             }
             Heights::Interpolates => "Interpolates heights (Z) and measures (M) along the edges of its input, with a notice.",
             Heights::Drops => "Works in x and y: drops heights (Z) and measures (M), with a notice.",
@@ -195,7 +195,8 @@ pub(crate) fn between(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Between) -> 
     let mut value = |values: Option<&[f64]>| -> Option<Option<Vec<f64>>> {
         let Some(values) = values else { return Some(None) };
         let (a, b) = (*values.get(ends[0])?, *values.get(ends[1])?);
-        Some(Some(vec![if t <= 0.0 || a.to_bits() == b.to_bits() {
+        let same = a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        Some(Some(vec![if t <= 0.0 || same {
             a
         } else if t >= 1.0 {
             b
@@ -248,6 +249,11 @@ mod tests {
         // No such vertex.
         assert_eq!(between(&zm, [4, 5], 0.5, &mut said), None);
         assert_eq!(at_vertex(&zm, 5), None);
+        // Between two without a height there is none to lose, however each writes that it has none.
+        let none = Zm::new(Some(vec![f64::NAN, -f64::NAN]), None).unwrap();
+        let mut said = Between::default();
+        assert!(between(&none, [0, 1], 0.5, &mut said).unwrap().z().unwrap()[0].is_nan());
+        assert_eq!(said, Between::default());
     }
 
     #[test]

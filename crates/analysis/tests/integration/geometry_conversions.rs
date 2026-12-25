@@ -336,6 +336,13 @@ fn points_along_a_line_have_the_height_between_its_vertices() {
         matches!(&said[..], [(LossCode::ApproximatedZm, text)] if text.contains("point(s) have no Z") && !text.contains("interpolated")),
         "{said:?}"
     );
+    // A vertex a tenth of a millimetre or so from the one before is passed over, and so is its
+    // height: the point there has that of the vertex kept.
+    let mut near = layer(GeometryType::Polyline);
+    tall(&mut near, Geometry::Line(vec![at(&[0., 1e-9, 1.])]), &[10., 20., 10.], None);
+    let r = rustgis_analysis::run("pointsAlongLines", &near, &params).unwrap();
+    assert!(zm_losses(&r).is_empty(), "{:?}", r.losses);
+    assert!(heights(&dataset(r)).iter().all(|z| z.as_deref() == Some(&[10.][..])));
     // The same line in x and y alone says nothing.
     let mut flat = layer(GeometryType::Polyline);
     flat.ds.push_next(Some(Geometry::Line(vec![at(&[0., 1., 2., 3.])])), vec![]);

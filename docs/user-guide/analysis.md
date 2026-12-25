@@ -649,7 +649,8 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 
 No tool makes up a height, and one the data doesn't give is never written as 0. A result's heights
 are recorded in the vertical system of the layer they came from. Heights are not converted: when
-Merge is given layers in different ones, the result's vertical system is unknown, with a notice.
+a tool such as Merge reads heights in different ones, the result's vertical system is unknown, with
+a notice.
 
 **Raster to PMTiles** (`rasterToPmtiles`) writes Web Mercator PNG tiles using the raster's current
 bands, colors, mask and resampling. Set the minimum and maximum zoom from 0 to 16 and choose a
