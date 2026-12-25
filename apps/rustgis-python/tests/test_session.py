@@ -596,7 +596,7 @@ def test_geojson_export_keeps_duplicate_columns_and_warns_once(tmp_path):
     assert (props["v"], props["v_1"]) == (3, 4)
 
 
-def test_geojson_export_reports_lost_heights_without_repeating_opening_notes(tmp_path):
+def test_geojson_export_keeps_heights_or_reports_them_without_repeating_opening_notes(tmp_path):
     for stream in (False, True):
         session = rustgis.Session()
         path = tmp_path / "heights.geojson"
@@ -606,9 +606,10 @@ def test_geojson_export_reports_lost_heights_without_repeating_opening_notes(tmp
         layer = session.add_data(path, stream=stream)
         opening = [text for text, _ in session.notices()]
         exported = layer.to_geojson()
-        assert exported["features"][0]["geometry"]["coordinates"] == [1, 2]
         notes = [text for text, _ in session.notices()]
-        assert any("as GeoJSON" in text and "lacks the Z or M" in text for text in notes)
+        # Read whole, a file's heights are kept; read in place, they are dropped, and said.
+        assert exported["features"][0]["geometry"]["coordinates"] == ([1, 2] if stream else [1, 2, 3])
+        assert any("as GeoJSON" in text and "lacks the Z or M" in text for text in notes) == stream
         assert not set(opening).intersection(notes), "opening reader notes must not be replayed"
         clean = session.add_geojson(POINTS, name="clean")
         session.notices()

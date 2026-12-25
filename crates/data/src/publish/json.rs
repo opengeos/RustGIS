@@ -28,7 +28,6 @@ pub fn geojson_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synce
 
 /// [`geojson`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
-    super::refuse_heights(ds, path)?;
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -546,7 +545,7 @@ fn build_feature(
             return Err(format!("field name '{}' occurs more than once", field.name));
         }
     }
-    let mut feature = json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(crate::io::geometry_to_geojson)});
+    let mut feature = json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(|g| crate::io::geometry_to_geojson_with(g, f.zm()))});
     if let Some(id) = template.and_then(|f| f.get("id")) {
         feature["id"] = id.clone();
     }
@@ -755,8 +754,7 @@ fn document(ds: &Dataset, original: &Json) -> Result<Json> {
                 return Err(fmt_err(format!("field name '{}' occurs more than once", field.name)));
             }
         }
-        let mut feature =
-            json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(crate::io::geometry_to_geojson)});
+        let mut feature = json!({"type": "Feature", "properties": properties, "geometry": f.geometry().map(|g| crate::io::geometry_to_geojson_with(g, f.zm()))});
         if let Some(id) = originals.get(i).and_then(|f| f.get("id")) {
             feature["id"] = id.clone();
         }
@@ -1331,8 +1329,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), unreadable);
     }
 
-    /// A layer given heights isn't published in x and y alone: refused with their count, whatever
-    /// the format, before its file is looked at.
+    /// A layer with heights isn't published in x and y alone: refused with their count, to each
+    /// format written so, before its file is looked at.
     #[test]
     fn a_layer_with_heights_is_refused() {
         use crate::{Shape, Zm, ZmDrops};
@@ -1340,11 +1338,27 @@ mod tests {
         let g = ds.features.geometry(0).unwrap().clone();
         let zm = Zm::new(Some(vec![5.0; g.coord_count()]), None).unwrap();
         ds.features.set_shape(0, Some(Shape::with_zm(g, zm).unwrap()), &mut ZmDrops::default());
-        for publish in [geojson, super::super::shapefile, super::super::geoparquet] {
+        for publish in [super::super::shapefile, super::super::geoparquet] {
             let error = publish(&ds, &path, &sync).err().unwrap().to_string();
             assert!(error.contains("1 feature(s) of the layer have Z or M values"), "{error}");
         }
         assert_eq!(std::fs::read_to_string(&path).unwrap(), SOURCE);
+    }
+
+    /// Heights go back to the file with an edit: those of the features left alone, and new ones.
+    #[test]
+    fn heights_are_published() {
+        use crate::{Shape, Zm, ZmDrops};
+        let text = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"owner":"Smith"},"geometry":{"type":"Point","coordinates":[1,2,30]}},{"type":"Feature","properties":{"owner":"Jones"},"geometry":{"type":"LineString","coordinates":[[3,4,0],[5,6]]}}]}"#;
+        let (_dir, path, mut ds, sync) = loaded(text);
+        let line = ds.features.geometry(1).unwrap().clone();
+        let zm = Zm::new(Some(vec![7.5, f64::NAN]), None).unwrap();
+        ds.features.set_shape(1, Some(Shape::with_zm(line, zm).unwrap()), &mut ZmDrops::default());
+        geojson(&ds, &path, &sync).unwrap();
+        let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let expected: Json = serde_json::from_str(&text.replace("[3,4,0]", "[3.0,4.0,7.5]")).unwrap();
+        assert_eq!(written["features"][0], expected["features"][0]);
+        assert_eq!(written["features"][1]["geometry"]["coordinates"], json!([[3.0, 4.0, 7.5], [5.0, 6.0]]));
     }
 
     #[test]
