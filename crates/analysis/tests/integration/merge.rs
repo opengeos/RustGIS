@@ -165,6 +165,10 @@ fn merged_heights_are_in_the_vertical_system_the_layers_agree_on() {
     for (a, b) in [(&one, &other), (&one, &unknown), (&one, &None), (&None, &one)] {
         assert_eq!(merge(a, b), (unknown.clone(), lost.clone()), "{a:?} {b:?}");
     }
+    // Two systems this version can't use (from a newer one) may differ: neither is taken for both.
+    let newer = |name: &str| Some(serde_json::from_value::<CrsBlock>(json!({"vertical": {"type": "Newer", "name": name}})).unwrap());
+    assert_eq!(merge(&newer("a"), &newer("a")), (newer("a"), vec![]));
+    assert_eq!(merge(&newer("a"), &newer("b")), (unknown.clone(), lost.clone()));
     // B's one feature with heights isn't among those selected, so the result's are all A's.
     let tall = |name: &str, block: &Option<CrsBlock>, z: Option<f64>| {
         let mut ds = Dataset::new(name, GeometryType::Point, vec![]);

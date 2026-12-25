@@ -11,7 +11,8 @@ use std::ops::Range;
 pub enum Heights {
     /// It writes its input's features, or their vertices, as they are.
     Keeps,
-    /// It writes some of its input's features as they are and makes others anew in x and y.
+    /// It writes some of its input's features as they are, and others anew in x and y or without
+    /// their geometry.
     KeepsUnchanged,
     /// Every one of its inputs having them, it keeps them; otherwise it drops them.
     KeepsIfAllHave,
@@ -52,13 +53,12 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         | "polygonToLine"
         | "splitLineAtVertices"
         | "featureVerticesToPoints"
-        | "checkGeometry"
         | "near"
         | "spatialJoin"
         | "countPoints"
         | "zonalStats"
         | "getisOrdGiStar" => Heights::Keeps,
-        "repairGeometry" => Heights::KeepsUnchanged,
+        "checkGeometry" | "repairGeometry" => Heights::KeepsUnchanged,
         "merge" => Heights::KeepsIfAllHave,
         "unsplitLine" => Heights::KeepsIfJoinedHave,
         "pointsAlongLines" => Heights::Interpolates,

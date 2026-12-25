@@ -102,11 +102,12 @@ impl CrsBlock {
         !matches!(self.0.vertical, Vertical::System(_))
     }
 
-    /// Whether the two give the same vertical system: both unknown, or known by one code (`EPSG:5703`)
+    /// Whether the two give the same vertical system: both unknown, one this version can't use saved
+    /// alike in both, or known by one code (`EPSG:5703`)
     /// however each file's program wrote it out, or, when one gives no code, by one definition.
     pub fn same_system(&self, other: &Self) -> bool {
         let (Vertical::System(a), Vertical::System(b)) = (&self.0.vertical, &other.0.vertical) else {
-            return self.is_unknown() && other.is_unknown();
+            return self == other;
         };
         let id = |map: &serde_json::Map<String, serde_json::Value>| {
             let id = map.get("id")?;
@@ -269,6 +270,11 @@ mod tests {
         assert!(!own.same_system(&CrsBlock::vertical(&depth).unwrap()));
         assert!(CrsBlock::unknown().same_system(&CrsBlock::unknown()));
         assert!(!own.same_system(&CrsBlock::unknown()) && !CrsBlock::unknown().same_system(&own));
+        // Two this version can't use may be two systems, and neither is just unknown.
+        let newer =
+            |name: &str| serde_json::from_value::<CrsBlock>(serde_json::json!({"vertical": {"type": "Newer", "name": name}})).unwrap();
+        assert!(newer("a").same_system(&newer("a")) && !newer("a").same_system(&newer("b")));
+        assert!(!newer("a").same_system(&CrsBlock::unknown()) && !newer("a").same_system(&own));
     }
 
     #[test]

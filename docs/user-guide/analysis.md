@@ -634,14 +634,14 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 (`gp.tools` gives it as `heights`):
 
 - *Keeps them*: Export Features, Join Field, Calculate Geometry Attributes, Near, Spatial Join (the
-  target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot Analysis, Check Geometry,
+  target's), Summarize Within (the polygons'), Zonal Statistics, Hot Spot Analysis,
   Polygon To Line, Split Line At Vertices, Feature Vertices To Points and Unsplit Line. A line
   Unsplit Line makes has heights when every line in it had them; where two ends that meet have
   different ones, it keeps the first line's, with a notice.
 - *Keeps them where every input has them*: Merge. When a layer merged has none, those of the others
   are dropped, with a notice.
-- *Keeps those of the features it leaves unchanged*: Repair Geometry. A repaired feature has none,
-  with a notice.
+- *Keeps those of the features it leaves unchanged*: Repair Geometry and Check Geometry. A repaired
+  feature has none, nor has one written without its geometry, with a notice.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - *Drops them*, with a notice: every other tool that makes features from its input's, such as

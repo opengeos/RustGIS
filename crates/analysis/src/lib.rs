@@ -1076,7 +1076,8 @@ fn with_vertical_system(
             recorded = true;
         }
     }
-    if recorded && !same && read.iter().flatten().any(|block| !block.is_unknown()) {
+    // (One this version can't use is lost too: the layer it came from keeps it.)
+    if recorded && !same && read.iter().flatten().any(|block| **block != CrsBlock::unknown()) {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedVerticalCrs,
             text: format!(
@@ -1147,7 +1148,7 @@ struct Contributing<'d> {
     /// As the inputs hold it.
     ds: Option<&'d Dataset>,
     /// The rows the tool reads, in any order and maybe twice; `None` for all.
-    rows: Option<Vec<usize>>,
+    rows: Option<std::borrow::Cow<'d, [usize]>>,
 }
 
 impl<'a> LoopsRead<'a> {
@@ -1192,15 +1193,15 @@ impl<'a> LoopsRead<'a> {
     fn contributing(&self, spec: &ToolSpec, p: &Value) -> Vec<Contributing<'a>> {
         let mut reads: Vec<Contributing<'a>> = Vec::new();
         let ignored_selection = spec.id == "checkGeometry" && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
-        let mut push = |key: SourceKey, ds: Option<&'a Dataset>, selected: &[usize], all_rows: bool| {
-            let these = if selected.is_empty() || all_rows { None } else { Some(selected.to_vec()) };
+        let mut push = |key: SourceKey, ds: Option<&'a Dataset>, selected: &'a [usize], all_rows: bool| {
+            let these = (!selected.is_empty() && !all_rows).then_some(selected);
             match reads.iter_mut().find(|read| read.key == key) {
                 Some(read) => match (read.rows.as_mut(), these) {
-                    (Some(rows), Some(these)) => rows.extend(these),
+                    (Some(rows), Some(these)) => rows.to_mut().extend_from_slice(these),
                     (Some(_), None) => read.rows = None,
                     (None, _) => {}
                 },
-                None => reads.push(Contributing { key, ds, rows: these }),
+                None => reads.push(Contributing { key, ds, rows: these.map(Into::into) }),
             }
         };
         let rows_of = |name: &str| if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
@@ -1277,7 +1278,8 @@ impl<'a> LoopsRead<'a> {
                             has(row);
                         }
                     }
-                    Some(mut rows) => {
+                    Some(rows) => {
+                        let mut rows = rows.into_owned();
                         rows.sort_unstable();
                         rows.dedup();
                         for row in rows {
