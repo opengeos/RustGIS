@@ -603,8 +603,8 @@ pub(crate) fn say_dropped_heights(s: &mut Session, given: Option<&Json>) {
     }
 }
 
-/// Says how many positions of `given` had a number past the height, which GeoJSON gives no meaning
-/// and the edit left out.
+/// Says how many positions of `given` had a number past the height, which GeoJSON gives no meaning,
+/// or a height that isn't a number, and the edit left out.
 pub(crate) fn say_extra_numbers(s: &mut Session, given: Option<&Json>) {
     let n = given.map_or(0, rustgis_data::io::geojson_extra_positions);
     if n > 0 {
@@ -613,8 +613,7 @@ pub(crate) fn say_extra_numbers(s: &mut Session, given: Option<&Json>) {
 }
 
 /// What an edit says of the numbers past the height in a geometry it was given.
-const DROPPED_EXTRA: &str =
-    "{n} vertex(es) of the geometry given had more numbers than x, y and a height, which were dropped: GeoJSON doesn't say what they are";
+const DROPPED_EXTRA: &str = "{n} vertex(es) of the geometry given had more numbers than x, y and a height, or a height that isn't a number, which were dropped: GeoJSON doesn't say what they are";
 
 /// What `what` (an edit, by its name) says of the features whose Z or M values (heights or
 /// measures) it dropped: it gave them a shape that isn't their own vertices moved (#726). The

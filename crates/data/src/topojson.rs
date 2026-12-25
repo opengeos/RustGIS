@@ -19,6 +19,7 @@
 
 use serde_json::{Map, Value as Json, json};
 
+use crate::source::split::KINDS;
 use crate::{DataError, Dataset, ReadReport, Result};
 
 /// The most coordinates rebuilt from arcs.
@@ -145,6 +146,11 @@ struct Topology {
 }
 
 impl Topology {
+    /// Whether arc `i` is read without a height or a number its positions give.
+    fn arc_loses(&self, i: usize) -> bool {
+        [&self.arcs_heights_unread, &self.arcs_more_numbers].iter().any(|n| n.get(i).is_some_and(|n| *n > 0))
+    }
+
     /// The arc an id names (`~i` is arc `i` reversed) and whether reversed; `None` when it isn't
     /// an arc that was read.
     fn arc(&self, id: &Json) -> Option<(&[Pos], bool)> {
@@ -324,6 +330,39 @@ fn arcs_used(g: &Json, depth: usize, used: &mut std::collections::BTreeSet<usize
             arcs_used(m, depth + 1, used);
         }
     }
+}
+
+/// Marks in `lost`, by kind of geometry ([`KINDS`]), those of `g` (a collection's members each by its
+/// own) that lose a height that isn't a number, or a number past it, in a point or an arc they draw
+/// through. `arcs` is whether any arc of the file has one.
+fn kinds_losing(topo: &Topology, g: &Json, arcs: bool, depth: usize, lost: &mut [bool; 3]) {
+    let kind = match g.get("type").and_then(Json::as_str) {
+        Some("GeometryCollection") => {
+            if depth < 4 {
+                for m in g.get("geometries").and_then(Json::as_array).into_iter().flatten() {
+                    kinds_losing(topo, m, arcs, depth + 1, lost);
+                }
+            }
+            return;
+        }
+        Some("Point" | "MultiPoint") => crate::GeometryType::Point,
+        Some("LineString" | "MultiLineString") => crate::GeometryType::Polyline,
+        Some("Polygon" | "MultiPolygon") => crate::GeometryType::Polygon,
+        _ => return,
+    };
+    let Some(lost) = KINDS.iter().position(|k| *k == kind).and_then(|slot| lost.get_mut(slot)) else { return };
+    if *lost {
+        return;
+    }
+    *lost = if kind == crate::GeometryType::Point {
+        points_where(g, 0, |p| height_unread(p) || has_more_numbers(p)) > 0
+    } else {
+        arcs && {
+            let mut used = std::collections::BTreeSet::new();
+            arcs_used(g, 0, &mut used);
+            used.iter().any(|i| topo.arc_loses(*i))
+        }
+    };
 }
 
 /// Properties on nested geometries don't belong to the enclosing feature's property object.
@@ -512,6 +551,8 @@ fn read_object(
     // drawn through by those rebuilt.
     let (mut bad, mut cut, mut properties_left_out) = (0usize, 0usize, 0usize);
     let (mut point_heights, mut point_numbers) = (0usize, 0usize);
+    // The kinds of geometry that lost some, so a layer split from the others isn't said to lack any.
+    let (mut lost_kinds, arcs_lose) = ([false; 3], (0..topo.arcs.len()).any(|i| topo.arc_loses(i)));
     let mut used = std::collections::BTreeSet::new();
     let (mut has_multi, mut cut_after_multi) = (false, false);
     let features: Vec<Json> = members
@@ -528,6 +569,7 @@ fn read_object(
                         arcs_used(g, 0, &mut used);
                         point_heights = point_heights.saturating_add(points_where(g, 0, height_unread));
                         point_numbers = point_numbers.saturating_add(points_where(g, 0, has_more_numbers));
+                        kinds_losing(topo, g, arcs_lose, 0, &mut lost_kinds);
                         geometry
                     }
                     Err(Unreadable) => {
@@ -613,14 +655,16 @@ fn read_object(
     }
     let heights = used.iter().filter_map(|i| topo.arcs_heights_unread.get(*i)).fold(point_heights, |n, h| n.saturating_add(*h));
     if heights > 0 {
-        rep.messages
-            .push(format!("{} with a third member that isn't a number read without a height", counted(heights, "position", "positions")));
+        rep.messages.push(crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedZm,
+            format!("{} with a third member that isn't a number read without a height", counted(heights, "position", "positions")),
+        ));
     }
     let numbers = used.iter().filter_map(|i| topo.arcs_more_numbers.get(*i)).fold(point_numbers, |n, more| n.saturating_add(*more));
+    for layer in std::iter::once(&mut ds).chain(&mut rep.split) {
+        layer.zm_dropped |= KINDS.iter().zip(lost_kinds).any(|(kind, lost)| lost && *kind == layer.geometry_type);
+    }
     if numbers > 0 {
-        for layer in std::iter::once(&mut ds).chain(&mut rep.split) {
-            layer.zm_dropped = true;
-        }
         rep.messages.push(crate::loss::Note::loss(
             crate::loss::LossCode::DroppedZm,
             format!(
@@ -790,6 +834,30 @@ mod tests {
         let null = r#"{"type":"Topology","objects":{"o":{"type":"Point","coordinates":[1,2,null]}},"arcs":[]}"#;
         let (z, lost, said) = heights(null);
         assert!(z == [None] && !lost && said.is_empty(), "{z:?} {said:?}");
+    }
+
+    /// A collection split by type marks only the layers of the kinds that lost a number or height.
+    #[test]
+    fn a_split_marks_only_the_kinds_that_lost_heights() {
+        let text = |point: &str, line: &str| {
+            format!(
+                r#"{{"type":"Topology","objects":{{"o":{{"type":"GeometryCollection","geometries":[{{"type":"GeometryCollection","geometries":[
+{{"type":"Point","coordinates":[1,2,{point}]}},{{"type":"LineString","arcs":[0]}},{{"type":"Polygon","arcs":[[1]]}}]}}]}}}},
+"arcs":[[[0,0,1],[1,1,{line}]],[[0,0],[1,0],[1,1],[0,0]]]}}"#
+            )
+        };
+        use GeometryType::{Point, Polyline};
+        for (point, line, expected) in
+            [("3,4", "2", vec![Point]), ("3", "2,7", vec![Polyline]), ("\"a\"", "\"b\"", vec![Point, Polyline]), ("3", "2", vec![])]
+        {
+            let (ds, rep) = read_for_import("s.topojson", &text(point, line)).unwrap().remove(0);
+            assert_eq!(rep.split.len(), 2, "{rep:?}");
+            let mut lost: Vec<_> = std::iter::once(&ds).chain(&rep.split).filter(|d| d.zm_dropped).map(|d| d.geometry_type).collect();
+            lost.sort_by_key(|kind| KINDS.iter().position(|k| k == kind));
+            assert_eq!(lost, expected, "{point} {line}");
+            let coded = rep.messages.iter().filter(|m| m.loss == Some(crate::loss::LossCode::DroppedZm)).count();
+            assert_eq!(coded, usize::from(!expected.is_empty()), "{point} {line}: {:?}", rep.messages);
+        }
     }
 
     #[test]

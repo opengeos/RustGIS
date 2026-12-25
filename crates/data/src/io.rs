@@ -2837,15 +2837,14 @@ pub fn shape_from_geojson(g: &Json) -> Option<Shape> {
 /// `geometry`, read of the geometry object `g`, with the heights `g` gives its vertices; `None`
 /// when there is no memory for them.
 fn with_geojson_heights(geometry: Geometry, g: &Json) -> Option<Shape> {
-    let height = |p: &[Json]| p.get(2).filter(|z| z.is_number()).and_then(Json::as_f64).filter(|z| z.is_finite());
     let mut raised = false;
-    geojson_positions(g, &mut |p| raised |= height(p).is_some());
+    geojson_positions(g, &mut |p| raised |= position_height(p).is_some());
     if !raised {
         return Some(Shape::flat(geometry));
     }
     let mut z = Vec::new();
     z.try_reserve_exact(geometry.coord_count()).ok()?;
-    geojson_positions(g, &mut |p| z.push(height(p).unwrap_or(f64::NAN)));
+    geojson_positions(g, &mut |p| z.push(position_height(p).unwrap_or(f64::NAN)));
     // Every position read is a vertex, so there is a height for each: this can't fail.
     Shape::with_zm(geometry, Zm::new(Some(z), None).ok()?).ok()
 }
@@ -4354,7 +4353,13 @@ fn geojson_feature_workspace(feature: &Json) -> (usize, usize) {
     (decoded, geometry)
 }
 
-/// Whether a feature's geometry has a number past the third in any position, which reading drops.
+/// The height a GeoJSON position gives its vertex.
+fn position_height(p: &[Json]) -> Option<f64> {
+    p.get(2).filter(|z| z.is_number()).and_then(Json::as_f64).filter(|z| z.is_finite())
+}
+
+/// Whether a feature's geometry has a number past the third in any position, or a height that isn't
+/// a number, which reading drops.
 pub(crate) fn geojson_has_extra(f: &Json) -> bool {
     f.get("geometry").is_some_and(|g| geojson_extra_positions(g) > 0)
 }
@@ -4362,19 +4367,21 @@ pub(crate) fn geojson_has_extra(f: &Json) -> bool {
 /// How many positions of a GeoJSON geometry object have a number beyond their first two values: a
 /// height or measure, which [`geometry_from_geojson`] drops (a `null` there isn't one).
 pub fn geojson_zm_positions(g: &Json) -> usize {
-    positions_with_a_number_past(g, 2)
+    positions_where(g, |p| p.iter().skip(2).any(Json::is_number))
 }
 
-/// How many positions of a GeoJSON geometry object have a number beyond their first three values,
-/// which [`shape_from_geojson`] drops: GeoJSON gives it no meaning, though some programs write a
-/// measure there.
+/// How many positions of a GeoJSON geometry object have what [`shape_from_geojson`] drops: a number
+/// beyond their first three values, to which GeoJSON gives no meaning, though some programs write a
+/// measure there; or a third value that isn't a number (`"10"`), so no height. A `null` there is no
+/// height, written on purpose.
 pub fn geojson_extra_positions(g: &Json) -> usize {
-    positions_with_a_number_past(g, 3)
+    let unread = |p: &[Json]| p.get(2).is_some_and(|z| !z.is_null()) && position_height(p).is_none();
+    positions_where(g, |p| unread(p) || p.iter().skip(3).any(Json::is_number))
 }
 
-fn positions_with_a_number_past(g: &Json, kept: usize) -> usize {
+fn positions_where(g: &Json, test: impl Fn(&[Json]) -> bool) -> usize {
     let mut n = 0usize;
-    geojson_positions(g, &mut |p| n += usize::from(p.iter().skip(kept).any(Json::is_number)));
+    geojson_positions(g, &mut |p| n += usize::from(test(p)));
     n
 }
 
@@ -5046,11 +5053,14 @@ pub(crate) fn extra_numbers_dropped(features: usize) -> crate::loss::Note {
     crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, extra_numbers_note(features))
 }
 
-/// What a read of GeoJSON says of the `features` with a number past the height in a position: the
-/// format has no place for a measure, so there is no telling what the number is.
+/// What a read of GeoJSON says of the `features` with a number past the height in a position, or
+/// with a height that isn't a number: the format has no place for a measure, so there is no telling
+/// what the number is.
 fn extra_numbers_note(features: usize) -> String {
     let what = if features == 1 { "1 feature had".to_string() } else { format!("{features} features had") };
-    format!("{what} a position with more numbers than x, y and a height, which were dropped: GeoJSON doesn't say what they are")
+    format!(
+        "{what} a position with more numbers than x, y and a height, or a height that isn't a number, which were dropped: GeoJSON doesn't say what they are"
+    )
 }
 
 /// Reads a GeoJSON document already parsed: a FeatureCollection, Feature or bare geometry. Only a
@@ -14288,6 +14298,14 @@ mod tests {
         let (ds, rep) = read_geojson(&file("", measured), "road").unwrap();
         assert_eq!(z(&ds, 0), Some(vec![1.0, 2.0]));
         assert!(ds.zm_dropped && rep.messages.says(&extra_numbers_note(1)), "{:?}", rep.messages);
+        // So is a third value that isn't a number; a null is no height.
+        for (third, lost) in [(r#""10""#, true), ("true", true), ("[3]", true), ("null", false)] {
+            let line = format!(r#"{{"type":"LineString","coordinates":[[0,0,5],[1,1,{third}]]}}"#);
+            let (ds, rep) = read_geojson(&file("", &line), "road").unwrap();
+            let heights = z(&ds, 0).unwrap();
+            assert!(heights[0] == 5.0 && heights[1].is_nan(), "{third}: {heights:?}");
+            assert_eq!((ds.zm_dropped, rep.messages.says(&extra_numbers_note(1))), (lost, lost), "{third}: {:?}", rep.messages);
+        }
     }
 
     /// Heights are counted as [`geometry_from_geojson`] reads the geometry: by its type's positions,

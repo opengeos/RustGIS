@@ -28,6 +28,7 @@ pub fn geojson_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Synce
 
 /// [`geojson`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
+    super::refuse_heights(ds, path, crate::ZmHeld::Heights)?;
     let _lock = source_lock(path)?;
     let unchanged = || -> Result<()> {
         refuse_link(path, path)?;
@@ -1359,6 +1360,26 @@ mod tests {
         let expected: Json = serde_json::from_str(text).unwrap();
         assert_eq!(written["features"][0], expected["features"][0]);
         assert_eq!(written["features"][1]["geometry"]["coordinates"], json!([[3, 4, 7.5], [5, 6]]));
+    }
+
+    /// GeoJSON has no place for a measure: a layer given one is refused, its file left as it is. A
+    /// list of measures with no value in it leaves nothing out.
+    #[test]
+    fn measures_are_refused() {
+        use crate::{Shape, Zm, ZmDrops};
+        for (m, refused) in [(4.0, true), (f64::NAN, false)] {
+            let (_dir, path, mut ds, sync) = loaded(SOURCE);
+            let g = ds.features.geometry(0).unwrap().clone();
+            let n = g.coord_count();
+            let zm = Zm::new(Some(vec![5.0; n]), Some(vec![m; n])).unwrap();
+            ds.features.set_shape(0, Some(Shape::with_zm(g, zm).unwrap()), &mut ZmDrops::default());
+            let done = geojson(&ds, &path, &sync);
+            let same = std::fs::read_to_string(&path).unwrap() == SOURCE;
+            assert_eq!((done.is_err(), same), (refused, refused), "{m}");
+            if let Err(e) = done {
+                assert!(e.to_string().contains("1 feature(s) of the layer have M values (measures)"), "{e}");
+            }
+        }
     }
 
     #[test]

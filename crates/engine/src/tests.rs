@@ -24679,7 +24679,7 @@ fn dropped_z_values_are_said_on_import_and_export() {
             let lost = |n: &&crate::Notice| (n.text.contains("Z or M") || n.text.contains(what)) && !n.text.contains("are left out");
             let notes: Vec<_> = s.notices_since(mark).iter().filter(lost).map(|n| &n.text).collect();
             let loss = if stream {
-                "wells: 1 feature had a position with more numbers than x, y and a height, which were dropped: GeoJSON doesn't say what they are"
+                "wells: 1 feature had a position with more numbers than x, y and a height, or a height that isn't a number, which were dropped: GeoJSON doesn't say what they are"
             } else {
                 "its geometry lacks the Z or M values that were dropped when wells was read"
             };
