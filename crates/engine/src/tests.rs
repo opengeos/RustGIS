@@ -33760,6 +33760,25 @@ fn add_editing_and_project_references(s: &mut Session) {
 }
 
 #[test]
+fn removal_distinguishes_literal_list_names_from_step_references() {
+    for (inputs, literal) in [(json!("%1;Countries"), true), (json!(["%1", "Countries"]), false), (json!("%1"), false)] {
+        let mut s = world();
+        s.run("layer.rename", &json!({"layer":"Lakes","name":"%1"})).unwrap();
+        s.run(
+            "model.new",
+            &json!({"name":"Merged","steps":[
+                {"tool":"buffer","params":{"input":"Cities","distance":10}},
+                {"tool":"merge","params":{"inputs":inputs}}
+            ]}),
+        )
+        .unwrap();
+        let mark = s.notice_mark();
+        s.run("layer.remove", &json!({"layer":"%1"})).unwrap();
+        assert_eq!(s.notices_since(mark).iter().any(|n| n.text.contains("1 model input")), literal, "{inputs}");
+    }
+}
+
+#[test]
 fn removal_counts_array_inputs_in_saved_steps() {
     let mut s = world();
     s.run(
@@ -33839,6 +33858,7 @@ fn removal_reports_kept_layer_references_once() {
     s.run("layer.remove", &json!({"layer":"Rivers"})).unwrap();
     assert!(s.notices_since(mark).is_empty());
 
+    // Undo restored the raster first. The renamed vector survives its removal.
     s.run("layer.rename", &json!({"layer":"Lakes","name":"dem"})).unwrap();
     let raster = s.map().layer_by_name("dem").unwrap();
     assert!(raster.is_raster());

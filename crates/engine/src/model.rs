@@ -383,8 +383,8 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
 }
 
 /// Count each explicit input node. Steps share one input per distinct layer name.
-/// Steps can run even when too large to convert. Read just their layer ports, sharing
-/// repeated names as in step conversion, without building or laying out a graph.
+/// Read the saved steps directly: they can run even when too large to convert,
+/// and the runner accepts array inputs that graph conversion skips.
 pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
     if let Some(graph) = &model.graph {
         return graph
@@ -402,24 +402,29 @@ pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: imp
             let Some((_, many)) = port_kind(param.kind) else { continue };
             let Some(value) = step.params.get(param.name) else { continue };
             let mut count = |name: &str| {
-                if step_reference(name).is_none() && matches(name) {
+                if matches(name) {
                     inputs.insert(name.to_ascii_lowercase());
                 }
             };
-            if many {
-                // Saved steps accept both arrays and semicolon-separated names.
-                if let Ok(names) = rustgis_analysis::layer_list(value) {
-                    names.into_iter().for_each(count);
+            // wire substitutes whole strings before the tool splits a list. Each
+            // array element is a separate string, but "%1;Countries" is literal.
+            match value {
+                Value::String(text) if step_reference(text).is_none() => port_parts(text, many).for_each(count),
+                Value::Array(values) if many => {
+                    for text in values.iter().filter_map(Value::as_str) {
+                        if step_reference(text).is_none() {
+                            count(text.trim());
+                        }
+                    }
                 }
-            } else if let Some(name) = value.as_str() {
-                count(name.trim());
+                _ => {}
             }
         }
     }
     inputs.len()
 }
 
-fn step_reference(part: &str) -> Option<usize> {
+pub(crate) fn step_reference(part: &str) -> Option<usize> {
     part.strip_prefix('%').and_then(|n| n.parse().ok())
 }
 
