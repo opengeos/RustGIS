@@ -1756,7 +1756,7 @@ pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) 
                 let tables = if kind == "geodataService" { s.project.tables.as_slice() } else { &[] };
                 let layers = m.layers.iter().filter(shared).map(|l| (&l.dataset, l.extent()));
                 rustgis_data::export_notes_holding(
-                    layers.chain(tables.iter().map(|t| (&t.dataset, t.dataset.extent()))),
+                    layers.chain(tables.iter().map(|t| (&t.dataset, t.dataset.lonlat_extent()))),
                     target,
                     rustgis_data::raster::Crs::LonLat,
                     held,

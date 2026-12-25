@@ -159,3 +159,52 @@ fn a_geodata_service_counts_the_measures_of_its_tables() {
     assert_eq!(said, [format!("{path}: {expected}")]);
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A trigger in the table that turns a saved line round: its heights are not put on the wrong
+/// vertices, nor said to have stayed in the layer, but said lost; another line's stay.
+#[test]
+fn heights_are_never_put_on_vertices_a_trigger_changed() {
+    let dir = dir("trigger");
+    let path = dir.join("t.gpkg");
+    let mut ds = Dataset::new("t", GeometryType::Polyline, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    let line = |x: f64, back: bool| {
+        let mut part = vec![Coord::new(x, 1.0), Coord::new(x + 1.0, 2.0)];
+        if back {
+            part.reverse();
+        }
+        Geometry::Line(vec![part])
+    };
+    for (x, back) in [(0.0, false), (5.0, false), (0.0, true)] {
+        ds.push(Some(line(x, back)), vec![rustgis_data::Value::Text("a".into())]);
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let geom: String = conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
+    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+    conn.execute_batch(&format!(
+        r#"CREATE TRIGGER turn AFTER UPDATE OF name ON t WHEN NEW.name = 'turn' BEGIN
+            UPDATE t SET "{geom}" = (SELECT "{geom}" FROM t WHERE "{key}" = 3) WHERE "{key}" = NEW."{key}";
+        END;"#
+    ))
+    .unwrap();
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    for row in 0..2 {
+        let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+        let raised = Shape::with_zm(features.geometry(row).unwrap().clone(), Zm::new(Some(vec![10.0, 20.0]), None).unwrap()).unwrap();
+        features.set_shape(row, Some(raised), &mut ZmDrops::default());
+    }
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "turn"})).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": 1, "field": "name", "value": "b"})).unwrap();
+    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("1 feature(s) had Z or M values") && said[0].contains("stay in the project's layer"), "{said:?}");
+    assert!(said[1].contains("1 feature(s) lost the Z or M values"), "{said:?}");
+    let features = &s.map().layer(id).unwrap().dataset.features;
+    assert_eq!(features.geometry(0), Some(&line(0.0, true)));
+    assert!(features.zm(0).is_none());
+    assert_eq!(features.zm(1).and_then(Zm::z), Some(&[10.0, 20.0][..]));
+    let _ = std::fs::remove_dir_all(dir);
+}

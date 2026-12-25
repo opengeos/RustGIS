@@ -23,6 +23,31 @@ enum At<'a> {
     Part(&'a Part, usize),
 }
 
+/// Whether two geometries have the same vertices in the same order and parts, each within the
+/// rounding of a conversion into another system and back (under a centimetre).
+fn same_places(a: &Geometry, b: &Geometry) -> bool {
+    if a == b {
+        return true;
+    }
+    let parts = |g: &Geometry| -> Vec<Vec<usize>> {
+        match g {
+            Geometry::Point(_) => vec![vec![1]],
+            Geometry::MultiPoint(points) => vec![vec![points.len()]],
+            Geometry::Line(lines) => vec![lines.iter().map(Vec::len).collect()],
+            Geometry::Polygon(polygons) => polygons.iter().map(|rings| rings.iter().map(Vec::len).collect()).collect(),
+        }
+    };
+    if a.kind() != b.kind() || parts(a) != parts(b) {
+        return false;
+    }
+    let near = |a: f64, b: f64| (a - b).abs() <= 5e-8 + 1e-9 * a.abs();
+    let mut at = Vec::new();
+    a.for_each_coord(|c| at.push(c));
+    let (mut at, mut same) = (at.into_iter(), true);
+    b.for_each_coord(|b| same &= at.next().is_some_and(|a| near(a.x, b.x) && near(a.y, b.y)));
+    same && at.next().is_none()
+}
+
 impl Feature {
     /// A standalone row of id `id`, `geometry` and the values `attrs` in field order: a row a
     /// tool builds for its output, before [`Features::push_row`] stores it.
@@ -51,16 +76,30 @@ impl Feature {
 
     /// Gives the feature the heights `row` has and the feature lacks, and the same of measures: for
     /// a row read back from a table that holds none, beside the layer's own, which the table's lack
-    /// of them doesn't change. Only when the two geometries have the same vertices in each part.
-    pub fn take_missing_zm(&mut self, row: RowRef<'_>) {
-        let Some(had) = Shape::kept(self.geometry.as_ref(), row.zm()) else { return };
+    /// of them doesn't change. Only when each vertex is where `row` has it, to the rounding of a
+    /// conversion into the table's system and back: a trigger can have moved them or put them in
+    /// another order. Whether a value of `row`'s was left out, for the caller to say.
+    #[must_use]
+    pub fn take_missing_zm(&mut self, row: RowRef<'_>) -> bool {
+        let Some(had) = row.zm() else { return false };
         let own = self.zm();
-        let z = own.and_then(Zm::z).or(had.z()).map(<[f64]>::to_vec);
-        let m = own.and_then(Zm::m).or(had.m()).map(<[f64]>::to_vec);
-        let Some(geometry) = self.geometry.clone() else { return };
-        if let Ok(shape) = Zm::new(z, m).and_then(|zm| Shape::with_zm(geometry, zm)) {
+        let (own_z, own_m) = (own.and_then(Zm::z), own.and_then(Zm::m));
+        let missing = |own: Option<&[f64]>, had: Option<&[f64]>| own.is_none() && had.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+        if !missing(own_z, had.z()) && !missing(own_m, had.m()) {
+            return false;
+        }
+        let shape = match (&self.geometry, row.geometry()) {
+            (Some(geometry), Some(before)) if same_places(geometry, before) => {
+                let list = |own: Option<&[f64]>, had: Option<&[f64]>| own.or(had).map(<[f64]>::to_vec);
+                Zm::new(list(own_z, had.z()), list(own_m, had.m())).and_then(|zm| Shape::with_zm(geometry.clone(), zm)).ok()
+            }
+            _ => None,
+        };
+        let lost = shape.is_none();
+        if let Some(shape) = shape {
             self.set_shape(Some(shape));
         }
+        lost
     }
 
     /// Borrows a standalone feature as a row, for callers reading a source batch.
