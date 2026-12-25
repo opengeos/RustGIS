@@ -33760,6 +33760,21 @@ fn add_editing_and_project_references(s: &mut Session) {
 }
 
 #[test]
+fn removal_counts_array_inputs_in_saved_steps() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Merged", "steps":[
+            {"tool":"merge","params":{"inputs":["Countries"," Cities ","countries"]}}
+        ]}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer":["Countries","Cities"]})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("2 model inputs")));
+}
+
+#[test]
 fn removal_counts_literal_step_inputs_once_per_model() {
     let mut s = world();
     s.run("layer.rename", &json!({"layer":"Lakes", "name":"%1"})).unwrap();
@@ -33775,7 +33790,7 @@ fn removal_counts_literal_step_inputs_once_per_model() {
     let mark = s.notice_mark();
     s.run("layer.remove", &json!({"layer":["%1","Countries","Cities"]})).unwrap();
     let messages: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
-    assert_eq!(messages, ["Removed 'Cities' from this map. The following still use the old layer names — 1 model input."]);
+    assert_eq!(messages, ["These settings still refer to removed layers ('Cities') — 1 model input."]);
 }
 
 #[test]
@@ -33811,7 +33826,7 @@ fn removal_reports_kept_layer_references_once() {
     assert_eq!(
         notices[0].text,
         concat!(
-            "Removed 'Cities', 'Countries', 'dem' from this map. The following still use the old layer names — ",
+            "These settings still refer to removed layers ('Cities', 'Countries', 'dem') — ",
             "1 relationship, 1 topology rule, 1 elevation surface, 1 report, 1 model input, 1 workspace image."
         )
     );

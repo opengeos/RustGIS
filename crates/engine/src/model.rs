@@ -382,7 +382,7 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
     value.split(move |c| many && c == ';').map(str::trim).filter(move |part| !many || !part.is_empty())
 }
 
-/// Count matching input nodes, including the ones a steps-only model would create.
+/// Count each explicit input node. Steps share one input per distinct layer name.
 /// Steps can run even when too large to convert. Read just their layer ports, sharing
 /// repeated names as in step conversion, without building or laying out a graph.
 pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
@@ -400,11 +400,19 @@ pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: imp
         let Some(tool) = rustgis_analysis::resolve_published(&step.tool) else { continue };
         for param in tool.spec().params {
             let Some((_, many)) = port_kind(param.kind) else { continue };
-            let Some(value) = step.params.get(param.name).and_then(Value::as_str) else { continue };
-            for name in port_parts(value, many) {
+            let Some(value) = step.params.get(param.name) else { continue };
+            let mut count = |name: &str| {
                 if step_reference(name).is_none() && matches(name) {
                     inputs.insert(name.to_ascii_lowercase());
                 }
+            };
+            if many {
+                // Saved steps accept both arrays and semicolon-separated names.
+                if let Ok(names) = rustgis_analysis::layer_list(value) {
+                    names.into_iter().for_each(count);
+                }
+            } else if let Some(name) = value.as_str() {
+                count(name.trim());
             }
         }
     }

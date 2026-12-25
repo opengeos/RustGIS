@@ -14256,7 +14256,7 @@ fn settings_before_removal(s: &Session, ids: &[u32]) -> Option<NoticeText> {
     );
     let layers = NoticeText::list_capped(named.into_iter().map(|n| format!("'{n}'").into()).collect());
     Some(NoticeText::format(
-        "Removed {layers} from this map. The following still use the old layer names — {settings}.",
+        "These settings still refer to removed layers ({layers}) — {settings}.",
         [("layers", layers), ("settings", settings)],
     ))
 }
