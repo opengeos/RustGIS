@@ -10,6 +10,15 @@ For written, step-by-step versions of the same workflows, see
 
 [Watch the full playlist](https://www.youtube.com/playlist?list=PLBQuwPke8dNI){ .md-button .md-button--primary }
 
+## Short tutorials
+
+Looking for one specific task? [RustGIS Tutorials](https://tutorials.rustgis.app) has short videos
+of about a minute each, from first steps to symbology, labels and tables. Each one has its own
+page listing the steps. They are published on the
+[TerraPipe](https://www.youtube.com/@TerraPipe) channel.
+
+[Browse the short tutorials](https://tutorials.rustgis.app){ .md-button }
+
 ## RustGIS: A Fast, Free GIS That Runs on Your Desktop and in Your Browser
 
 <div class="video-embed">
