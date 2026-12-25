@@ -4136,7 +4136,9 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.last_interaction = time;
         }
         // The view moves under the pointer: no mark is hovered (#5794).
-        let _ = crate::analysispane::georef_set_hover(app, None);
+        if crate::analysispane::georef_set_hover(app, None) {
+            ui.ctx().request_repaint();
+        }
         cancel_changed_selection(app, rect);
         return;
     }
