@@ -14265,7 +14265,7 @@ mod tests {
         }
         // Written out again, the same positions.
         let (ds, _) = read_geojson(&file("", ring), "face").unwrap();
-        let back = geometry_to_geojson_with(ds.features.geometry(0).unwrap(), ds.features.get(0).unwrap().zm());
+        let back = geometry_to_geojson_with(ds.features.geometry(0).unwrap(), ds.features.zm(0));
         assert_eq!(back["coordinates"][0][3], json!([4.0, 4.0, 10.0]));
         assert_eq!(back["coordinates"][0][0], json!([0.0, 0.0, 0.0]));
         // Parts and holes in order, a missing height none, not 0.
@@ -14376,7 +14376,7 @@ mod tests {
         };
         let (ds, rep) = read_geojson(&doc("[1,2,9]"), "track").unwrap();
         assert!(!ds.zm_dropped && !said(&rep));
-        assert!(ds.features.get(0).unwrap().zm().is_some());
+        assert!(ds.features.zm(0).is_some());
         let (ds, rep) = read_geojson(&doc("[1,2,9,4]"), "track").unwrap();
         assert!(ds.zm_dropped && rep.messages.says(&extra_numbers_note(1)), "{:?}", rep.messages);
         let (ds, rep) = read_geojson(&doc("[1,2]"), "track").unwrap();
@@ -14395,7 +14395,7 @@ mod tests {
         // A stray `geometries` on another type isn't read, so its numbers don't count.
         let stray = r#"{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2],"geometries":[{"type":"Point","coordinates":[1,2,3,4]}]}}"#;
         let (ds, _) = read_geojson(stray, "pt").unwrap();
-        assert!(!ds.zm_dropped && ds.features.get(0).unwrap().zm().is_none());
+        assert!(!ds.zm_dropped && ds.features.zm(0).is_none());
         // A rejected collection loses the whole feature, not just its heights.
         let mixed = r#"{"type":"Feature","properties":{},"geometry":{"type":"GeometryCollection","geometries":[{"type":"LineString","coordinates":[[1,2],[3,4]]},{"type":"Point","coordinates":[5,6,7,8]}]}}"#;
         let (ds, rep) = read_geojson(mixed, "mixed").unwrap();
