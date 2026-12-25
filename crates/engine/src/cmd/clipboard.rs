@@ -97,7 +97,9 @@ fn text_mark(text: &str) -> u64 {
 
 /// Whether polygons pasted as `text` lie on the left of their rings: as the source of the copied
 /// features says when it is the text the last Copy gave, which a keyboard paste sends. Other GeoJSON
-/// declares no side, so it is read as the layer it goes in reads its own (`on_left`).
+/// declares no side, so it is read as the layer it goes in reads its own (`on_left`). For Paste's
+/// notice only: what a paste makes comes from its text alone, as a replay in another session has only
+/// that, so a layer Paste Special makes from text says nothing of the side.
 pub(super) fn text_on_left(s: &Session, text: &str, on_left: bool) -> bool {
     s.copied_text.filter(|(mark, _)| *mark == text_mark(text)).map_or(on_left, |(_, copied)| copied)
 }
@@ -121,6 +123,9 @@ fn copied_text(data: &Dataset) -> Result<(String, usize, usize), String> {
     Ok((rustgis_data::io::to_geojson_text(&lonlat).map_err(|e| e.to_string())?, unplaced, changing))
 }
 
+/// Runs on the UI thread, without a look at Cancel: the text it returns goes on the system clipboard
+/// as the keys are pressed. It copies, converts and writes the selected features, and goes over
+/// their rings once more where the layer says its polygons lie on the left of them.
 fn copy(s: &mut Session) -> CmdResult {
     let id = source(s).ok_or_else(|| rustgis_data::error::ErrorCode::NothingSelected.message(super::NOTHING_SELECTED))?;
     let l = s.map().layer(id).ok_or("no such layer")?;
@@ -270,6 +275,9 @@ fn held_source(s: &Session, p: &Value) -> Result<(u32, Dataset, rustgis_data::lo
     Ok((id, src, said, unplaced))
 }
 
+/// Adds its rows on the UI thread, without a look at Cancel, as one edit of the layer. Only the
+/// surface heights are read ahead of it. Where the copied features and the layer disagree on the
+/// side of a ring, it converts each pasted polygon to longitude/latitude once, to count its rings.
 fn paste(s: &mut Session, p: &Value) -> CmdResult {
     let (id, pasted, prepared, points) = match super::surface::prepared_paste(s, p)? {
         Some((id, pasted, samples)) => (id, pasted, Some(samples), Vec::new()),

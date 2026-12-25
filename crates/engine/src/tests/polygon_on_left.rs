@@ -25,7 +25,8 @@ const CAP: &[(f64, f64)] = &[(0.0, 80.0), (-90.0, 80.0), (180.0, 80.0), (90.0, 8
 const EASTWARD: &[(f64, f64)] = &[(0.0, 80.0), (90.0, 80.0), (180.0, 80.0), (-90.0, 80.0), (0.0, 80.0)];
 const SQUARE: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)];
 
-/// Make Layer From Selected Features and Paste Special keep the flag (#1354).
+/// Make Layer From Selected Features and Paste Special keep the flag (#1354). A layer made from
+/// Copy's text says nothing of the side, as Copy said, whatever session the text is pasted in.
 #[test]
 fn a_copy_of_the_selection_keeps_the_side_on_the_left() {
     for left in [true, false] {
@@ -34,9 +35,11 @@ fn a_copy_of_the_selection_keeps_the_side_on_the_left() {
         s.run("select.all", &json!({"layer": "caps"})).unwrap();
         s.run("select.layerFromSelection", &json!({"layer": "caps"})).unwrap();
         assert_eq!(s.map().layer_by_name("caps selection").unwrap().dataset.polygon_on_left, left);
-        s.run("edit.copy", &Value::Null).unwrap();
+        let text = s.run("edit.copy", &Value::Null).unwrap()["text"].clone();
         s.run("edit.pasteSpecial", &json!({"name": "new"})).unwrap();
         assert_eq!(s.map().layer_by_name("new").unwrap().dataset.polygon_on_left, left);
+        s.run("edit.pasteSpecial", &json!({"name": "from text", "text": text})).unwrap();
+        assert!(!s.map().layer_by_name("from text").unwrap().dataset.polygon_on_left);
     }
 }
 

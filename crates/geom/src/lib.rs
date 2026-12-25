@@ -646,7 +646,8 @@ pub fn pole_loop(ring: &[Coord], side: LoopSide) -> PoleLoop {
 /// lies on the left of its rings (a `hole` is then on its own right) than where nothing says which
 /// ([`LoopSide::Smaller`]): what losing or gaining that statement changes.
 pub fn loop_changes_side(ring: &[Coord], hole: bool) -> bool {
-    pole_loop(ring, if hole { LoopSide::Right } else { LoopSide::Left }) != pole_loop(ring, LoopSide::Smaller)
+    let left = pole_loop(ring, if hole { LoopSide::Right } else { LoopSide::Left });
+    left != PoleLoop::NotALoop && left != pole_loop(ring, LoopSide::Smaller)
 }
 
 /// [`pole_loop`] on a surface of `r2` times 4π, its integral ∮ sin(latitude) dλ given by
