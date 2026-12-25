@@ -382,6 +382,39 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
     value.split(move |c| many && c == ';').map(str::trim).filter(move |part| !many || !part.is_empty())
 }
 
+/// Count matching input nodes, including the ones a steps-only model would create.
+/// Steps can run even when too large to convert. Read just their layer ports, sharing
+/// repeated names as in step conversion, without building or laying out a graph.
+pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
+    if let Some(graph) = &model.graph {
+        return graph
+            .nodes
+            .iter()
+            .filter(|node| node.kind == ModelNodeKind::Input)
+            .filter_map(|node| node.layer.as_deref())
+            .filter(|name| matches(name))
+            .count();
+    }
+    let mut inputs = HashSet::new();
+    for step in &model.steps {
+        let Some(tool) = rustgis_analysis::resolve_published(&step.tool) else { continue };
+        for param in tool.spec().params {
+            let Some((_, many)) = port_kind(param.kind) else { continue };
+            let Some(value) = step.params.get(param.name).and_then(Value::as_str) else { continue };
+            for name in port_parts(value, many) {
+                if step_reference(name).is_none() && matches(name) {
+                    inputs.insert(name.to_ascii_lowercase());
+                }
+            }
+        }
+    }
+    inputs.len()
+}
+
+fn step_reference(part: &str) -> Option<usize> {
+    part.strip_prefix('%').and_then(|n| n.parse().ok())
+}
+
 /// A graph from steps run in order (`%n` for step n's output): an input node for each layer
 /// the steps read, a tool node per step, laid out. Only [`checked_steps_to_graph`] calls it, which
 /// refuses steps past the graph's limits first.
@@ -398,7 +431,7 @@ pub(crate) fn steps_to_graph(steps: &[ModelStep]) -> ModelGraph {
         for port in input_ports(&node) {
             let Some(v) = params.get(port.id).and_then(Value::as_str).map(str::to_string) else { continue };
             for part in port_parts(&v, port.many) {
-                let from = match part.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()) {
+                let from = match step_reference(part) {
                     Some(n) if (1..=i).contains(&n) => format!("t{n}"),
                     Some(_) => continue,
                     None => {
@@ -445,7 +478,7 @@ pub fn checked_steps_to_graph(steps: &[ModelStep]) -> Result<ModelGraph, String>
         for port in input_ports(&node) {
             let Some(value) = step.params.get(port.id).and_then(Value::as_str) else { continue };
             for part in port_parts(value, port.many) {
-                match part.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()) {
+                match step_reference(part) {
                     Some(n) if !(1..=index).contains(&n) => {
                         return Err(format!(
                             "model step {} uses %{n}, which is not an earlier step. The original steps have not been changed.",

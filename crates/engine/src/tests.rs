@@ -33760,6 +33760,44 @@ fn add_editing_and_project_references(s: &mut Session) {
 }
 
 #[test]
+fn removal_counts_literal_step_inputs_once_per_model() {
+    let mut s = world();
+    s.run("layer.rename", &json!({"layer":"Lakes", "name":"%1"})).unwrap();
+    s.run(
+        "model.new",
+        &json!({"name":"Buffers", "steps":[
+            {"tool":"buffer","params":{"input":"Cities","distance":10,"output":"Countries"}},
+            {"tool":"buffer","params":{"input":"%1","distance":20}},
+            {"tool":"buffer","params":{"input":"cities","distance":30}}
+        ]}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer":["%1","Countries","Cities"]})).unwrap();
+    let messages: Vec<_> = s.notices_since(mark).iter().map(|n| n.text.as_str()).collect();
+    assert_eq!(messages, ["Removed 'Cities' from this map. The following still use the old layer names — 1 model input."]);
+}
+
+#[test]
+fn removal_ignores_a_layer_field_on_a_model_output() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Copy","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"},
+                {"id":"o","kind":"output","x":240,"y":0,"name":"Copy","layer":"Countries"}
+            ],
+            "edges":[{"from":"i","fromPort":"out","to":"o","toPort":"in"}]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer":"Countries"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+}
+
+#[test]
 fn removal_reports_kept_layer_references_once() {
     let mut s = world();
     s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();

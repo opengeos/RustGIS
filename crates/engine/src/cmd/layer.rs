@@ -12,6 +12,7 @@ use rustgis_map::{
 use serde_json::{Value, json};
 
 use super::{b, f, field_param, need_feature_layer, need_feature_layer_or_table, need_layer, ps, uint};
+use crate::notice_text::NoticeText;
 use crate::{CmdResult, CommandSpec as C, OnACopy, Session};
 
 /// The most characters a layer's name has (`layer.rename`, once trimmed): a longer one is refused,
@@ -14173,7 +14174,7 @@ pub(crate) fn drop_layers(s: &mut Session, ids: &[u32]) {
 }
 
 /// What follows the removal of the layers called `names` from the active map.
-fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks, settings: Option<crate::notice_text::NoticeText>) {
+fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks, settings: Option<NoticeText>) {
     terrain_follows_removal(s, names);
     square_labels_follow_removal(s, names);
     layouts_follow_removal(s, names);
@@ -14188,10 +14189,10 @@ fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMask
     }
 }
 
+/// Run before removing layers so the first match before and after removal can be compared.
 /// Count each setting once even if both ends of a relationship or a rule were removed.
 /// Project items can also find a layer on another map, so say only what changed here.
-fn settings_before_removal(s: &Session, ids: &[u32]) -> Option<crate::notice_text::NoticeText> {
-    use crate::notice_text::NoticeText;
+fn settings_before_removal(s: &Session, ids: &[u32]) -> Option<NoticeText> {
     use rustgis_map::design::{Elevation, TopologyRule};
     use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -14234,15 +14235,7 @@ fn settings_before_removal(s: &Session, ids: &[u32]) -> Option<crate::notice_tex
         .count();
     let surface = matches!(&editing.settings.elevation, Elevation::Surface(n) if reads(n, true));
     let reports = s.project.reports.iter().filter(|r| reads(&r.layer, false)).count();
-    let inputs = s
-        .project
-        .models
-        .iter()
-        .filter_map(|m| m.graph.as_ref())
-        .flat_map(|g| &g.nodes)
-        .filter_map(|node| node.layer.as_deref())
-        .filter(|name| reads(name, false))
-        .count();
+    let inputs: usize = s.project.models.iter().map(|model| crate::model::count_layer_inputs(model, |name| reads(name, false))).sum();
     let images = s.project.workspaces.iter().flat_map(|w| &w.images).filter(|name| reads(name, true)).count();
     if named.is_empty() {
         return None;
