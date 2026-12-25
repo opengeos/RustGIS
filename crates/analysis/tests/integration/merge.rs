@@ -181,6 +181,8 @@ fn merged_heights_are_in_the_vertical_system_the_layers_agree_on() {
     b.push_next_shape(None, vec![]);
     let mut layers = Layers { data: HashMap::from([("A".into(), tall("A", &one, Some(5.0))), ("B".into(), b)]), ..Default::default() };
     layers.selected.insert("B".into(), vec![1]);
+    // Nor has C one, whose only vertex lacks its height.
+    layers.data.insert("C".into(), tall("C", &other, Some(f64::NAN)));
     let block_of = |layers: &Layers, tool: &str, p: serde_json::Value| {
         let r = rustgis_analysis::run(tool, layers, &p).unwrap();
         assert!(r.losses.iter().all(|l| l.code != LossCode::DroppedVerticalCrs), "{:?}", r.losses);
@@ -189,4 +191,21 @@ fn merged_heights_are_in_the_vertical_system_the_layers_agree_on() {
         ds.crs_block
     };
     assert_eq!(block_of(&layers, "merge", json!({"inputs": ["A", "B"]})), one);
+    assert_eq!(block_of(&layers, "merge", json!({"inputs": ["C", "A"]})), one);
+    // The same one whatever the layers' order: "One" without a code is the same as with either.
+    let coded = |code: u32| {
+        let mut block = serde_json::to_value(system("One")).unwrap();
+        block["vertical"]["id"] = json!({"authority": "EPSG", "code": code});
+        Some(serde_json::from_value::<CrsBlock>(block).unwrap())
+    };
+    let three =
+        [("X", &one), ("Y", &coded(5703)), ("Z", &coded(5773))].map(|(name, block)| (name.to_string(), tall(name, block, Some(1.0))));
+    let layers = Layers { data: HashMap::from(three), ..Default::default() };
+    for order in [["X", "Y", "Z"], ["Y", "X", "Z"], ["Y", "Z", "X"]] {
+        let r = rustgis_analysis::run("merge", &layers, &json!({"inputs": order})).unwrap();
+        assert_eq!(r.losses.iter().map(|l| l.code).collect::<Vec<_>>(), lost, "{order:?}");
+        let Output::Layer(ds) = r.output else { panic!("expected a layer") };
+        assert_eq!(ds.crs_block, unknown, "{order:?}");
+    }
+    assert_eq!(block_of(&layers, "merge", json!({"inputs": ["X", "Y"]})), one);
 }

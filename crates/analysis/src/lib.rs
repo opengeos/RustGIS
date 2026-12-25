@@ -1048,14 +1048,19 @@ fn with_vertical_system(
     for layer in &contributing {
         if let Some(ds) = layer.ds
             && inputs.read_heights(layer)?
+            && !read.contains(&ds.crs_block.as_ref())
         {
             read.push(ds.crs_block.as_ref());
         }
     }
+    // Each with every other, so the layers' order doesn't matter: a definition without a code can be
+    // the same as two others that aren't the same as each other.
     let Some(first) = read.first().copied() else { return Ok(r) };
-    let same = read.iter().all(|block| match (block, first) {
-        (Some(block), Some(first)) => block.same_system(first),
-        (block, first) => block.is_none() && first.is_none(),
+    let same = read.iter().enumerate().all(|(i, a)| {
+        read.iter().skip(i + 1).all(|b| match (a, b) {
+            (Some(a), Some(b)) => a.same_system(b),
+            (a, b) => a.is_none() && b.is_none(),
+        })
     });
     let block = if same { first.cloned() } else { Some(CrsBlock::unknown()) };
     let made: Vec<&mut Dataset> = match &mut r.output {
@@ -1089,10 +1094,10 @@ fn with_vertical_system(
     Ok(r)
 }
 
-/// Whether any of `rows` of `ds` (`None` for all) has heights, up to the first that does. Checks
-/// Cancel every 4096 rows.
+/// Whether any of `rows` of `ds` (`None` for all) has a height at a vertex, not only the lack of one
+/// (NaN), up to the first that does. Checks Cancel every 4096 rows.
 fn any_height(ds: &Dataset, rows: Option<&[usize]>) -> Result<bool, String> {
-    let has = |row: usize| ds.features.zm(row).is_some_and(|zm| zm.z().is_some());
+    let has = |row: usize| ds.features.zm(row).and_then(|zm| zm.z()).is_some_and(|z| z.iter().any(|z| !z.is_nan()));
     let n = rows.map_or(ds.features.len(), <[usize]>::len);
     for i in 0..n {
         if i > 0 && i % 4096 == 0 {
