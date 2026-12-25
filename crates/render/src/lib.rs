@@ -11099,8 +11099,9 @@ fn draw_frame_attempt(
             // them, as they were before they could be (`GPU_ALONE`), so the same scenes stay on
             // the GPU.
             if runs.count > 4 {
-                // The GPU and CPU passes report as one attempt. A linked projection retry
-                // discards both passes' reports together.
+                // The CPU pass draws every layer again, so it alone reports: what the GPU pass
+                // was still waiting for may have landed since.
+                *reports = FrameReports::default();
                 return draw_frame_attempt(
                     map,
                     view,
@@ -19195,6 +19196,22 @@ mod tests {
             matches!(render_backend(&mut five, &view, Backend::Gpu), Some(RenderOutput::Cpu(_))),
             "5 blends falls back to the cpu frame"
         );
+        // The CPU pass is the frame, so nothing the GPU pass reported is said of it.
+        let mut reports = FrameReports { shadow_notices: vec!["from the GPU pass".into()], shadows_pending: true, turns_pending: true };
+        let frame = draw_frame_attempt(
+            &mut five,
+            &view,
+            true,
+            Backend::Gpu,
+            Labels::Own,
+            false,
+            &mut None,
+            &Env::default(),
+            &mut LinkedProjectionReuse::Fresh,
+            &mut reports,
+        );
+        assert!(matches!(frame, Some(RenderOutput::Cpu(_))));
+        assert!(reports.shadow_notices.is_empty() && !reports.shadows_pending && !reports.turns_pending);
     }
 
     #[test]
