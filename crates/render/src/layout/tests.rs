@@ -3682,7 +3682,7 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
         )
     });
     assert!(attempt.frame.is_some());
-    assert_eq!(attempt.shadow_notices, [said[0].text.clone()]);
+    assert_eq!(attempt.reports.shadow_notices, [said[0].text.clone()]);
     assert!(ambient.notices.iter().all(|n| n.loss != Some(rustgis_data::loss::LossCode::DroppedReliefLight)));
 
     // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
