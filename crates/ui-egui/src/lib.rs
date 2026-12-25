@@ -6127,7 +6127,7 @@ impl RustGisApp {
         if n > 1 {
             self.session.notify(
                 crate::i18n::fmt(
-                    "Recording skipped {n} Earth Engine renewals because the layers had no unique ID or name.",
+                    "Recording skipped {n} Earth Engine renewals because the requested layers could not be identified uniquely.",
                     &[("n", &n.to_string())],
                 ),
                 false,
@@ -6148,17 +6148,21 @@ impl RustGisApp {
         {
             return Some(json!({"index": index}));
         }
-        if !tile.id.is_empty() && tiles.iter().filter(|t| t.id == tile.id).count() == 1 {
+        // Follow the engine's name-before-ID precedence. Only an implicit selection may
+        // switch between ID and name: a saved task can run in a different project.
+        let by_name = params.get("name").is_some_and(Value::is_string);
+        let by_id = !by_name && params.get("id").is_some_and(Value::is_string);
+        if !by_name && !tile.id.is_empty() && tiles.iter().filter(|t| t.id == tile.id).count() == 1 {
             return Some(json!({"id": tile.id}));
         }
         let name = &tile.name;
-        if !name.is_empty() && name.trim() == name && tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() == 1 {
+        if !by_id && !name.is_empty() && name.trim() == name && tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() == 1 {
             return Some(json!({"name": name}));
         }
         self.ws.recording_skipped_renewals = self.ws.recording_skipped_renewals.saturating_add(1);
         if self.ws.recording_skipped_renewals == 1 {
             self.session.notify(
-                tl!("Renewal wasn't recorded because the layer has no unique ID or name. Give it a unique name and renew it again."),
+                tl!("Renewal wasn't recorded because the layer could not be identified uniquely. Renew it by a unique name or index."),
                 false,
             );
         }
@@ -12692,19 +12696,26 @@ mod record_tests {
 
         let first = json!({"index": 0});
         assert_eq!(app.recorded_ee_renew_params(&Value::Null, &first), Some(json!({"id": "cat-srtm"})));
+        let named = json!({"name": "SRTM"});
+        let catalog = json!({"id": "cat-srtm"});
+        assert_eq!(app.recorded_ee_renew_params(&named, &first), Some(named.clone()));
+        assert_eq!(app.recorded_ee_renew_params(&json!({"name": "srtm", "id": "other"}), &first), Some(named));
+        assert_eq!(app.recorded_ee_renew_params(&catalog, &first), Some(catalog.clone()));
         app.session.map_mut().tiles[1].id = "cat-srtm".into();
         assert_eq!(app.recorded_ee_renew_params(&Value::Null, &first), Some(json!({"name": "SRTM"})));
         let moved = json!({"index": 1});
         assert_eq!(app.recorded_ee_renew_params(&first, &first), Some(first.clone()));
         assert_eq!(app.recorded_ee_renew_params(&first, &moved), Some(moved.clone()));
-        // One warning across both layers, but all three skipped steps count.
+        // A requested ID that became ambiguous while the request ran must not turn into a name.
+        assert_eq!(app.recorded_ee_renew_params(&catalog, &first), None);
+        // One warning across all layers, but all four skipped steps count.
         for _ in 0..2 {
             assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 1})), None);
         }
         assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 2})), None);
         assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Renewal wasn't recorded")).count(), 1);
         app.run_by_user("ui.taskRecord", Value::Null).unwrap();
-        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("skipped 3 Earth Engine renewals")).count(), 1);
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("skipped 4 Earth Engine renewals")).count(), 1);
         assert_eq!(app.ws.recording_skipped_renewals, 0);
     }
 
