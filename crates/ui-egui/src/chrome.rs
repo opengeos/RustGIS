@@ -731,6 +731,7 @@ fn readouts(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     {
         source_open_status(app, ui, t);
         overview_status(app, ui, t);
+        table_sort_status(app, ui, t);
     }
     // Data cubes' summaries plugin commands left to read off the frame (#3183), with callbacks in
     // the browser (#3883).
@@ -924,6 +925,7 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
         || crate::readjob::showing(app)
         || sources_opening(app)
         || overviews_opening(app).next().is_some()
+        || crate::table::sorting(app)
     {
         return true;
     }
@@ -956,6 +958,7 @@ pub(crate) fn background_status(app: &mut RustGisApp, ui: &mut Ui) {
     {
         source_open_status(app, ui, &t);
         overview_status(app, ui, &t);
+        table_sort_status(app, ui, &t);
     }
     summaries_status(app, ui, &t);
     geolibre_run_status(app, ui, &t);
@@ -1035,6 +1038,24 @@ fn overview_status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
         for overview in overviews_opening(app) {
             overview.cancel_overview();
         }
+    }
+}
+
+/// The attribute table's rows being sorted off the frame, with Cancel, which leaves them in the
+/// order shown. A sort has no count to show.
+#[cfg(not(target_arch = "wasm32"))]
+fn table_sort_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
+    if !crate::table::sorting(app) {
+        return;
+    }
+    let size = StripSize::of(app);
+    sep(ui, t);
+    ui.spinner();
+    let mut cancel = size.cancel_first(ui, true);
+    ui.label(egui::RichText::new(tl!("Sorting the table…")).size(size.text).color(t.text_dim));
+    cancel |= size.cancel_last(ui, true);
+    if cancel {
+        crate::table::cancel_sort(app);
     }
 }
 
