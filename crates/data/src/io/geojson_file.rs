@@ -61,6 +61,16 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
     crate::progress::begin(usize::try_from(len).unwrap_or(usize::MAX));
     let summary = CollectionSummary { collections, ..Default::default() };
     let mut scan = CollectionScan { limit, summary, ..CollectionScan::default() };
+    // A CityJSON model named .json, which is read whole: refused by its size, as before, with the
+    // way to open it. Told by its type, or by its head when the budget refuses it first.
+    let city = || {
+        let refused = super::file_too_large(&path.to_string_lossy(), len, super::max_bytes());
+        DataError::Format(format!("{refused} It is a CityJSON model: renamed .city.json, it opens as one, within the same limit."))
+    };
+    let mut head = [0u8; 4096];
+    let read = std::io::Read::read(&mut file, &mut head)?;
+    std::io::Seek::rewind(&mut file)?;
+    let city_head = head.get(..read).is_some_and(|h| h.windows(10).any(|w| w == b"\"CityJSON\""));
     let (rest, members) = {
         let cursor = Cursor::default();
         let input = Capped { inner: BufReader::with_capacity(BUFFER, &mut file), cursor: cursor.clone(), paced: 0 };
@@ -69,7 +79,9 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
         let read = Top { scan: &mut scan, failure: &mut failure, cursor: cursor.clone() }.deserialize(&mut de);
         let read = read.and_then(|rest| de.end().map(|()| rest));
         match (read, failure) {
+            (_, Some(error)) if city_head && is_budget_refusal(&error) => return Err(city()),
             (_, Some(error)) => return Err(error),
+            (Err(_), None) if cursor.past.get() && city_head => return Err(city()),
             (Err(_), None) if cursor.past.get() => return Err(one_too_large(name)),
             (Err(_), None) if crate::progress::check().is_err() => return Err(DataError::Cancelled),
             (Err(e), None) => return Err(DataError::Format(format!("GeoJSON: {e}"))),
@@ -78,13 +90,7 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
     };
     match rest.get("type").and_then(Json::as_str) {
         Some("FeatureCollection") => {}
-        // A CityJSON model named .json, which is read whole: refused by its size, as before.
-        Some("CityJSON") => {
-            let refused = super::file_too_large(&path.to_string_lossy(), len, super::max_bytes());
-            return Err(DataError::Format(format!(
-                "{refused} It is a CityJSON model: renamed .city.json, it opens as one, within the same limit."
-            )));
-        }
+        Some("CityJSON") => return Err(city()),
         // Read whole as one value, which the file's size limit keeps within memory.
         Some(kind) => {
             return Err(DataError::Format(format!(
@@ -215,13 +221,15 @@ impl<'de> Visitor<'de> for Top<'_> {
             let key_bytes = allocation_block(key.capacity());
             if key == "features" {
                 self.scan.restart();
-                if let Err(error) = self.scan.root_workspace(root_bytes) {
+                // The members before, with the root's own storage, held while the features are read.
+                let root = root_bytes.saturating_add(super::json_map_blocks(rest.len()));
+                if let Err(error) = self.scan.root_workspace(root) {
                     return Err(self.fail(error));
                 }
                 // A value that isn't an array is decoded as it is read, within the room left: text
                 // taking as much again as it is read ([`Features::visit_map`] gives an object's
                 // members theirs, and an array's elements are each given theirs).
-                let room = self.scan.limit.saturating_sub(self.scan.held().saturating_add(root_bytes).saturating_add(key_bytes));
+                let room = self.scan.limit.saturating_sub(self.scan.held().saturating_add(root).saturating_add(key_bytes));
                 self.cursor.allow((room / 2).max(16));
                 let seed = Features { scan: &mut *self.scan, failure: &mut *self.failure, cursor: self.cursor.clone(), room };
                 match map.next_value_seed(seed)? {
@@ -255,7 +263,8 @@ impl<'de> Visitor<'de> for Top<'_> {
                 }
                 continue;
             }
-            self.cursor.allow(self.scan.limit.saturating_sub(self.scan.held().saturating_add(key_bytes)));
+            // Half the room: the parser's buffer grows by doubling while the value is read.
+            self.cursor.allow(self.scan.limit.saturating_sub(self.scan.held().saturating_add(key_bytes)) / 2);
             let raw = map.next_value::<Box<RawValue>>()?;
             self.cursor.clear();
             let text = allocation_block(raw.get().len());
@@ -321,7 +330,8 @@ impl<'de> Visitor<'de> for Features<'_> {
         let mut count = 0u64;
         let mut paced_to = self.cursor.read.get();
         loop {
-            self.cursor.allow(self.scan.limit.saturating_sub(self.scan.held()));
+            // Half the room: the parser's buffer grows by doubling while the feature is read.
+            self.cursor.allow(self.scan.limit.saturating_sub(self.scan.held()) / 2);
             let Some(raw) = seq.next_element::<Box<RawValue>>()? else { break };
             self.cursor.clear();
             // A bare number ends where the byte after it shows, which the parser has read too.
@@ -564,6 +574,12 @@ mod tests {
             // A CityJSON model says how to open it as one.
             assert_eq!(refused.contains("renamed .city.json"), name == "model.json", "{name}: {refused}");
         }
+        // One whose members pass the budget before its type is seen says so too.
+        let big = path.with_file_name("big-model.json");
+        let objects = "x".repeat(256 << 10);
+        std::fs::write(&big, format!(r#"{{"type":"CityJSON","CityObjects":{{"a":"{objects}"}},"vertices":[]}}"#)).unwrap();
+        let refused = read_limited(&big, false, 64 << 10).unwrap_err().to_string();
+        assert!(refused.ends_with("renamed .city.json, it opens as one, within the same limit."), "{refused}");
     }
 
     /// What can't be read a feature at a time is refused, and says why: a document that isn't a
@@ -633,6 +649,24 @@ mod tests {
         assert!(refused.contains("the whole-read budget is 65536 bytes."), "{refused}");
     }
 
+    /// The root's members before `"features"`, with the map holding them, stay counted while the
+    /// features are read: at the least budget the members fit in, no room is left for features.
+    #[test]
+    fn root_members_before_the_features_stay_counted() {
+        let members: String = (0..5000).map(|i| format!(r#""k{i}":0,"#)).collect();
+        let text = |features: &str| format!(r#"{{"type":"FeatureCollection",{members}"features":[{features}]}}"#);
+        let (_empty_dir, empty) = file(&text(""));
+        let (mut lo, mut hi) = (1usize, 64 << 20);
+        while hi - lo > 64 {
+            let mid = lo + (hi - lo) / 2;
+            if read_limited(&empty, false, mid).is_ok() { hi = mid } else { lo = mid }
+        }
+        let points = vec![POINT; 200].join(",");
+        let (_dir, path) = file(&text(&points));
+        assert!(read_limited(&path, false, hi + 1024).is_err());
+        assert!(read_limited(&path, false, 64 << 20).is_ok());
+    }
+
     /// Repeated non-array `features` members release the replaced value's charge, and Cancel
     /// stops a read while consuming trailing white space.
     #[test]
@@ -644,12 +678,11 @@ mod tests {
         let (ds, _) = read_limited(&path, false, 160 << 10).unwrap();
         assert_eq!(ds.features.len(), 1);
 
-        let after = format!(r#"{{"type":"FeatureCollection","features":[{POINT}]}}{}"#, "\n".repeat(256 << 10));
-        let (_dir, path) = file(&after);
-        // Cancel fires after the single feature is processed, during trailing white space.
-        let probe = crate::progress::tests::Counted::cancelling_after(4);
-        let _installed = crate::progress::install(Some(probe));
-        let e = read_limited(&path, false, 128 << 10).err();
-        assert!(matches!(e, Some(DataError::Cancelled)), "{e:?}");
+        // Text read with no value's stop set (white space after the root) looks at Cancel as it goes.
+        let blank = vec![b'\n'; 4 * CANCEL_PACE];
+        let mut input = Capped { inner: std::io::Cursor::new(blank), cursor: Cursor::default(), paced: 0 };
+        let _stopped = crate::progress::also_stop_when(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let read = std::io::Read::read_to_end(&mut input, &mut Vec::new());
+        assert!(read.is_err_and(|e| e.to_string() == "cancelled"));
     }
 }
