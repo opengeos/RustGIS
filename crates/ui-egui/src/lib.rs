@@ -5306,6 +5306,7 @@ impl RustGisApp {
         self.ws.task_step = 0;
         // A recording's steps name the old project's layers: it ends here, and says so.
         if let Some(steps) = self.ws.recording.take() {
+            self.report_skipped_renewals();
             let n = steps.len().to_string();
             let text =
                 crate::i18n::fmt("Recording stopped: another project opened, and its {n} steps were for the previous one.", &[("n", &n)]);
@@ -6119,6 +6120,21 @@ impl RustGisApp {
         r
     }
 
+    /// The first skip was reported immediately so the user could rename the layer and retry.
+    /// Count further skips only when the recording really ends, including on project replacement.
+    fn report_skipped_renewals(&mut self) {
+        let n = std::mem::take(&mut self.ws.recording_skipped_renewals);
+        if n > 1 {
+            self.session.notify(
+                crate::i18n::fmt(
+                    "Recording skipped {n} Earth Engine renewals because the layers had no unique ID or name.",
+                    &[("n", &n.to_string())],
+                ),
+                false,
+            );
+        }
+    }
+
     /// Record the layer that actually received the map. Even an explicit index can be
     /// stale after a reorder while Earth Engine was making the map.
     fn recorded_ee_renew_params(&mut self, params: &Value, answer: &Value) -> Option<Value> {
@@ -6139,7 +6155,8 @@ impl RustGisApp {
         if !name.is_empty() && name.trim() == name && tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() == 1 {
             return Some(json!({"name": name}));
         }
-        if self.ws.recording_skipped_renewals.insert(tile.instance_id()) {
+        self.ws.recording_skipped_renewals = self.ws.recording_skipped_renewals.saturating_add(1);
+        if self.ws.recording_skipped_renewals == 1 {
             self.session.notify(
                 tl!("Renewal wasn't recorded because the layer has no unique ID or name. Give it a unique name and renew it again."),
                 false,
@@ -8227,7 +8244,7 @@ impl RustGisApp {
                         self.ws.recording_full = false;
                         self.ws.recording_undo_said = false;
                         self.ws.recording_shared_said.clear();
-                        self.ws.recording_skipped_renewals.clear();
+                        self.ws.recording_skipped_renewals = 0;
                         self.ws.recording_key_said = false;
                         self.ws.recording_paste_said = false;
                         self.ws.recording_feature_paste_said = false;
@@ -8235,6 +8252,7 @@ impl RustGisApp {
                         return Ok(json!({"recording": true, "steps": 0}));
                     }
                     Some(steps) if steps.is_empty() => {
+                        self.report_skipped_renewals();
                         self.session.notify(tl!("Nothing was recorded, so no task was made."), false);
                         return Ok(json!({"recording": false, "steps": 0}));
                     }
@@ -8250,6 +8268,7 @@ impl RustGisApp {
                                 return Err(e);
                             }
                         };
+                        self.report_skipped_renewals();
                         if let Some(task) = r.get("task").and_then(Value::as_str) {
                             self.ws.task = task.to_string();
                             self.ws.task_step = 0;
@@ -12678,12 +12697,15 @@ mod record_tests {
         let moved = json!({"index": 1});
         assert_eq!(app.recorded_ee_renew_params(&first, &first), Some(first.clone()));
         assert_eq!(app.recorded_ee_renew_params(&first, &moved), Some(moved.clone()));
-        // Repeating the same ambiguous renewal warns once. A different layer still warns.
+        // One warning across both layers, but all three skipped steps count.
         for _ in 0..2 {
             assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 1})), None);
         }
         assert_eq!(app.recorded_ee_renew_params(&Value::Null, &json!({"index": 2})), None);
-        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Renewal wasn't recorded")).count(), 2);
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Renewal wasn't recorded")).count(), 1);
+        app.run_by_user("ui.taskRecord", Value::Null).unwrap();
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("skipped 3 Earth Engine renewals")).count(), 1);
+        assert_eq!(app.ws.recording_skipped_renewals, 0);
     }
 
     /// A data cube's trend or summary records the active layer only when nothing else names its

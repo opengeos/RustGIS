@@ -287,17 +287,23 @@ fn listings_for_agents_leave_the_expression_out() {
     assert!(!project.contains("private-asset"), "{project}");
     assert!(!project.contains("USGS/SRTMGL1_003") && project.contains(r#""earthEngine":{"image":"computed"}"#), "{project}");
 
-    s.map_mut().tiles[0].error = Some(ee_maps::EXPIRED.into());
-    let (restricted, _) = crate::cmd::tiles::list_without_archive_metadata(&s, true);
-    assert_eq!(restricted[0]["error"], ee_maps::EXPIRED);
-
     s.map_mut().tiles[0].error = None;
     let spec = crate::render::tile_spec(&s.map().tiles[0]);
     for (reason, expected) in [
         ("failed to fetch private-asset", "Earth Engine tile request failed"),
         (ee_maps::MAP_GONE, ee_maps::MAP_GONE),
         (ee_maps::TILE_REFUSED, ee_maps::TILE_REFUSED),
+        (ee_maps::EXPIRED, ee_maps::EXPIRED),
+        (ee_maps::NOT_SIGNED_IN, ee_maps::NOT_SIGNED_IN),
+        (ee_maps::REFUSED, ee_maps::REFUSED),
+        (ee_maps::SIGN_IN_CHANGED, ee_maps::SIGN_IN_CHANGED),
     ] {
+        s.map_mut().tiles[0].error = Some(reason.into());
+        let (restricted, _) = crate::cmd::tiles::list_without_archive_metadata(&s, true);
+        assert_eq!(restricted[0]["error"], expected);
+
+        // A layer with a blocking error doesn't draw or report a fetch failure.
+        s.map_mut().tiles[0].error = None;
         status::record_tiles_failed(&spec, reason, 2, 0);
         let (restricted, _) = crate::cmd::tiles::list_without_archive_metadata(&s, true);
         assert_eq!(restricted[0]["fetchError"], expected);
