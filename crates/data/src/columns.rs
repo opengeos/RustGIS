@@ -3754,7 +3754,7 @@ mod tests {
 
     impl ReadBuilder {
         /// Whether pushing the row into a copy of this builder within `left` is refused.
-        fn clone_cost_refused(&self, id: u64, geometry: Option<Geometry>, attrs: Vec<Value>, left: usize) -> bool {
+        fn clone_cost_refused(&self, id: u64, geometry: Option<Shape>, attrs: Vec<Value>, left: usize) -> bool {
             let mut copy = ReadBuilder {
                 table: self.table.clone(),
                 held: self.held,
