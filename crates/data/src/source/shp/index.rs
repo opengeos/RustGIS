@@ -3,7 +3,7 @@
 use super::{BUFFER, Place, bad, be_i32, le_i32, record_box};
 use crate::Result;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -52,10 +52,16 @@ impl DiskIndex {
         // stopped before the layer is added (#2446).
         crate::progress::check()?;
         let canonical = path.canonicalize()?;
-        let signature = format!("shp-index-v7:{canonical:?}:{:?}", stamp(path)?);
+        // The `.shx` gives the records' order: one rewritten, even alone, is another index (v8, the
+        // first to follow it).
+        let signed = || -> Result<String> {
+            let shx = crate::sidecar::Sidecars::shapefile(path).existing("shx").map(stamp).transpose()?;
+            Ok(format!("shp-index-v8:{canonical:?}:{:?}:{shx:?}", stamp(path)?))
+        };
+        let signature = signed()?;
         let mut dir = cache::index_dir();
         let budget = cache::index_budget();
-        let key = format!("{:016x}-{:016x}", fnv1a(format!("shp-index-v7:{canonical:?}").as_bytes()), fnv1a(signature.as_bytes()));
+        let key = format!("{:016x}-{:016x}", fnv1a(format!("shp-index-v8:{canonical:?}").as_bytes()), fnv1a(signature.as_bytes()));
         let pinned = cache::pin_index(&dir, &key, budget).or_else(|_| {
             dir = cache::index_fallback_dir();
             cache::pin_index(&dir, &key, budget)
@@ -127,8 +133,8 @@ impl DiskIndex {
             })?
         };
         // Do not retain an index built while the original file was being replaced/edited.
-        if signature != format!("shp-index-v7:{canonical:?}:{:?}", stamp(path)?) {
-            return Err(bad("the .shp changed while its spatial index was being built"));
+        if signature != signed()? {
+            return Err(bad("the .shp or its .shx changed while its spatial index was being built"));
         }
         let bounds_json = serde_json::to_string(&all_bounds).map_err(|e| bad(e.to_string()))?;
         tx.execute("INSERT INTO metadata VALUES(?1,?2,?3,?4,?5,?6)", params![signature, count, note, covered, bounds_json, unboxed])
@@ -628,17 +634,102 @@ fn box_from_points(shp: &mut Option<super::Cursor>, buf: &mut Vec<u8>, path: &Pa
     Ok(usable(b).then_some(b))
 }
 
+/// The records of the `.shp` at `path`, numbered as the `.dbf`'s rows they go with: in the order its
+/// `.shx` lists them when it has one that can be followed, as a whole read and other programs take
+/// them, so a record the `.shx` no longer lists (left behind when an editor wrote a grown shape at
+/// the end of the file) isn't one, and one it lists out of file order is still paired with its row;
+/// without a `.shx`, in file order. A `.shx` that can't be followed is said, and file order taken.
 fn scan(path: &Path, len: u64, visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>) -> Result<(u32, String)> {
-    scan_from(BufReader::with_capacity(BUFFER, crate::provenance::open(path)?), len, visit)
+    let (order, capacity, unusable) = match shx_order(path)? {
+        Shx::None => (None, BUFFER, String::new()),
+        Shx::Unusable(note) => (None, BUFFER, note),
+        // Each place listed before the end of the one before it moves the read back, refilling the
+        // buffer: a smaller one where many do, so the bytes read stay near the file's.
+        Shx::Follow { order, back: 0 } => (Some(order), BUFFER, String::new()),
+        Shx::Follow { order, back } => {
+            let capacity = usize::try_from(len / back.saturating_mul(2)).unwrap_or(BUFFER).clamp(4096, BUFFER);
+            (Some(order), capacity, String::new())
+        }
+    };
+    let (count, note) = scan_from(BufReader::with_capacity(capacity, crate::provenance::open(path)?), len, order, visit)?;
+    Ok((count, [unusable, note].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join("; ")))
 }
 
-/// [`scan`] of a reader `len` bytes long. A file that ends before then (cut, or changed since its
-/// length was taken) keeps the records read before it, with a note saying from which record the
-/// rest are left out; any other error reading it is an error, so no index is built (nor kept) on
-/// what was read before it.
-fn scan_from<R: Read + std::io::Seek>(
+/// The `.shx`'s record places, read as a scan follows them, and how many are left.
+struct Order<R> {
+    shx: BufReader<R>,
+    left: u32,
+}
+
+/// What a `.shx` beside a `.shp` gives a scan to follow.
+enum Shx {
+    /// None there.
+    None,
+    /// One that can't be followed, and the note that says so.
+    Unusable(String),
+    /// Its places, and how many of them lie before the end of the record listed before.
+    Follow { order: Order<std::fs::File>, back: u64 },
+}
+
+/// The `.shx` beside the `.shp` at `path`, checked as a whole read reads one (its file code, and a
+/// length its file holds) and gone through once, for how often it moves back.
+fn shx_order(path: &Path) -> Result<Shx> {
+    let Some(at) = crate::sidecar::Sidecars::shapefile(path).existing("shx").map(Path::to_path_buf) else { return Ok(Shx::None) };
+    let unusable = |why: String| {
+        Ok(Shx::Unusable(format!("the .shx {why}, so shapes are paired with the .dbf's rows in the order the .shp holds them")))
+    };
+    let size = match std::fs::metadata(&at) {
+        Ok(m) => m.len(),
+        Err(e) => return unusable(format!("can't be read ({e})")),
+    };
+    let mut shx = match crate::provenance::open(&at) {
+        Ok(f) => BufReader::with_capacity(64 << 10, f),
+        Err(e) => return unusable(format!("can't be read ({e})")),
+    };
+    let mut header = [0u8; 100];
+    if shx.read_exact(&mut header).is_err() || be_i32(&header, 0) != Some(9994) {
+        return unusable("isn't one".into());
+    }
+    let Some(bytes) = be_i32(&header, 24).and_then(|w| u64::try_from(w).ok()).map(|w| w * 2).filter(|b| (100..=size).contains(b)) else {
+        return unusable(format!("gives a length its {size} bytes don't hold"));
+    };
+    let Ok(left) = u32::try_from((bytes - 100) / 8) else { return unusable("lists more records than a .shp holds".into()) };
+    let (mut end, mut back, mut entry) = (0u64, 0u64, [0u8; 8]);
+    for i in 0..left {
+        if i.is_multiple_of(1 << 16) {
+            crate::progress::check()?;
+        }
+        if shx.read_exact(&mut entry).is_err() {
+            return unusable("is cut short".into());
+        }
+        let (at, content) = (place_of(&entry, 0), place_of(&entry, 4));
+        back += u64::from(at < end);
+        end = at.saturating_add(8).saturating_add(content);
+    }
+    shx.seek(std::io::SeekFrom::Start(100))?;
+    Ok(Shx::Follow { order: Order { shx, left }, back })
+}
+
+/// A `.shx` entry's word at `at` (a record's offset, or its content's length), in bytes; one below
+/// 0, which no record has, past any file.
+fn place_of(entry: &[u8; 8], at: usize) -> u64 {
+    be_i32(entry, at).and_then(|w| u64::try_from(w).ok()).map_or(u64::MAX, |w| w * 2)
+}
+
+/// Where a record the `.shx` lists can't be read (its place before the records or past the file's
+/// end, or its length past the end): a record that's skipped when read ([`super::MAX_RECORD`]),
+/// framing nothing, as a whole read skips it.
+const UNREADABLE: Place = Place { offset: 0, len: u32::MAX };
+
+/// [`scan`] of a reader `len` bytes long, following `order` when given. A file that ends before
+/// then (cut, or changed since its length was taken) keeps the records read before it, with a note
+/// saying from which record the rest are left out (in file order; a `.shx` record whose place the
+/// file doesn't hold is one that can't be read, as each is to a whole read); any other error
+/// reading it is an error, so no index is built (nor kept) on what was read before it.
+fn scan_from<R: Read + std::io::Seek, S: Read>(
     mut f: BufReader<R>,
     len: u64,
+    mut order: Option<Order<S>>,
     mut visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>,
 ) -> Result<(u32, String)> {
     f.seek_relative(100)?;
@@ -650,10 +741,38 @@ fn scan_from<R: Read + std::io::Seek>(
     let mut head = [0u8; 60];
     let mut starts: Vec<u8> = Vec::new();
     let mut note = String::new();
-    while pos + 8 <= len {
+    loop {
         // Cancel is looked at every so many records, on every path (an index built, a scan read).
         if count.is_multiple_of(4096) {
             crate::progress::check()?;
+        }
+        // The next record's place: the `.shx`'s next, else the end of the one before.
+        let at = match order.as_mut() {
+            None if pos + 8 <= len => pos,
+            None => break,
+            Some(o) if o.left == 0 => break,
+            Some(o) => {
+                o.left -= 1;
+                let mut entry = [0u8; 8];
+                if let Err(e) = o.shx.read_exact(&mut entry) {
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                        return Err(e.into());
+                    }
+                    note = format!("the .shx couldn't be read from record {}; the rest are left out", count + 1);
+                    break;
+                }
+                place_of(&entry, 0)
+            }
+        };
+        if at < 100 || at.saturating_add(8) > len {
+            visit(count, UNREADABLE, record_box(&[], 0))?;
+            count += 1;
+            continue;
+        }
+        if at != pos {
+            // Within the buffer when the `.shx` only skips a record no longer listed.
+            f.seek_relative(at as i64 - pos as i64)?;
+            pos = at;
         }
         let want = (len - pos).min(head.len() as u64) as usize;
         // The file ending early (cut, or changed since its length was taken) leaves out the rest,
@@ -673,6 +792,13 @@ fn scan_from<R: Read + std::io::Seek>(
         let bytes = u64::try_from(be_i32(&head, 4).unwrap_or(-1)).unwrap_or(u64::MAX).saturating_mul(2);
         let content = pos + 8;
         if bytes < 4 || content.saturating_add(bytes) > len {
+            // Followed by the `.shx`, the next record is found by it.
+            if order.is_some() {
+                pos += want as u64;
+                visit(count, UNREADABLE, record_box(&[], 0))?;
+                count += 1;
+                continue;
+            }
             note = format!("the .shp ends partway through record {}; the rest are left out", count + 1);
             break;
         }
@@ -991,11 +1117,11 @@ mod tests {
         let len = bytes.len() as u64;
         // Failing from the third record on (records of 28 bytes from 100).
         let reader = BufReader::with_capacity(64, Failing(Cursor::new(bytes.clone()), 160));
-        let got = scan_from(reader, len, |_, _, _| Ok(()));
+        let got = scan_from(reader, len, None::<Order<&[u8]>>, |_, _, _| Ok(()));
         assert!(matches!(got, Err(crate::DataError::Io(_))), "{got:?}");
         // The same bytes, read whole: every record.
         let reader = BufReader::with_capacity(64, Failing(Cursor::new(bytes), u64::MAX));
-        assert_eq!(scan_from(reader, len, |_, _, _| Ok(())).unwrap(), (5, String::new()));
+        assert_eq!(scan_from(reader, len, None::<Order<&[u8]>>, |_, _, _| Ok(())).unwrap(), (5, String::new()));
     }
 
     /// Canceled while the records are scanned, an index build stops the open: no scan in its

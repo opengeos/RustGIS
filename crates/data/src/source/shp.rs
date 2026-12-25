@@ -1,4 +1,4 @@
-//! Shapefiles read in place: a large `.shp` with its `.dbf`, `.prj` and `.cpg`, a view at a time.
+//! Shapefiles read in place: a large `.shp` with its `.shx`, `.dbf`, `.prj` and `.cpg`, a view at a time.
 //!
 //! Opening builds or reuses a disk-backed R-tree and record directory. Queries use a bounded
 //! SQLite page cache, then read matching shapes and `.dbf` rows by their offsets.
@@ -73,9 +73,11 @@ pub struct ShpSource {
     /// trust: [`BOXES_UNKNOWN`] until a whole read has looked, then [`BOXES_HOLD`] or
     /// [`BOXES_DONT`].
     boxes: AtomicU8,
-    /// The `.shp`'s and the `.dbf`'s versions as opened
+    /// The `.shx` read with it, which orders the records, when there is one.
+    shx: Option<PathBuf>,
+    /// The `.shp`'s, the `.dbf`'s and the `.shx`'s versions as opened
     /// ([`FeatureSource::same_as_opened`]).
-    stamps: [Option<Stamp>; 2],
+    stamps: [Option<Stamp>; 3],
     /// The guard it was opened under, checked again at each read ([`crate::open_guard::Kept`]).
     guard: crate::open_guard::Kept,
 }
@@ -155,7 +157,8 @@ impl ShpSource {
             return Err(bad(format!("{} is missing", dbf.display())));
         }
         // Taken before anything is read, so a file written while it opens is seen as changed.
-        let stamps = [Stamp::of(path), Stamp::of(&dbf)];
+        let shx = files.existing("shx").map(Path::to_path_buf);
+        let stamps = [Stamp::of(path), Stamp::of(&dbf), shx.as_deref().and_then(Stamp::of)];
         let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
         // An encoding given for the `.dbf` replaces its `.cpg`, which is then not read.
@@ -170,7 +173,7 @@ impl ShpSource {
         notes.extend(files.duplicates_read_note(|ext| match ext {
             "cpg" => override_name.is_none(),
             "prj" => crs.is_none(),
-            "shx" => false, // The in-place reader builds its index from the .shp.
+            "shx" => true,
             _ => true,
         }));
         let encoding = match override_name {
@@ -299,7 +302,7 @@ impl ShpSource {
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
         let guard = crate::open_guard::Kept::now();
-        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, index, table, encoding, reproject, boxes, stamps, guard })
+        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, shx, index, table, encoding, reproject, boxes, stamps, guard })
     }
 }
 
@@ -710,14 +713,15 @@ impl FeatureSource for ShpSource {
         self.index.unboxed == 0 && self.boxes.load(Relaxed) == BOXES_HOLD
     }
     /// Both files opened as a read opens them, so one gone gives a read's error, then their
-    /// versions ([`Stamp`]) compared with those at opening.
+    /// versions ([`Stamp`]) compared with those at opening, the `.shx`'s too.
     fn same_as_opened(&self) -> Result<bool> {
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
-        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf)];
-        Ok(self.stamps.iter().all(Option::is_some) && now == self.stamps)
+        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf), self.shx.as_deref().and_then(Stamp::of)];
+        let [shp, dbf, _] = &self.stamps;
+        Ok(shp.is_some() && dbf.is_some() && now == self.stamps)
     }
     /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
     /// Counts scanned records and checks Cancel before filtering them.

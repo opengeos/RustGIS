@@ -432,12 +432,16 @@ fn shapefile_overview_index_shortcut_does_not_include_null_shapes() {
         ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![]);
         write_shapefile(&ds, &p);
         let mut bytes = std::fs::read(&p).unwrap();
+        // A null shape, listed in the `.shx` too, which orders the records.
+        let mut entries = shx_entries(&p);
+        entries.push((bytes.len() as i32 / 2, 2));
         bytes.extend_from_slice(&2i32.to_be_bytes());
         bytes.extend_from_slice(&2i32.to_be_bytes());
         bytes.extend_from_slice(&0i32.to_le_bytes());
         let words = bytes.len() as i32 / 2;
         bytes[24..28].copy_from_slice(&words.to_be_bytes());
         std::fs::write(&p, bytes).unwrap();
+        set_shx(&p, &entries);
         let src = open_path(&p, None).unwrap();
         assert_eq!(src.read(&Request::all()).unwrap().features.len(), 2);
         let view = src.read(&Request { extent: Some(Extent::new(-10.0, -10.0, 10.0, 10.0)), limit: 100, own: None }).unwrap();
@@ -1164,5 +1168,225 @@ fn streamed_shapefile_reports_header_length_mismatch() {
         let want =
             format!("the .shp header says the file is 100 bytes, but it holds {actual_len}; the shapes were read to the end of the file");
         assert!(src.info().notes.iter().any(|n| n == &want), "{:?}", src.info().notes);
+    });
+}
+
+/// Ten squares, `n` from 0 to 9, the last drawn with nine points instead of five, so a record
+/// given its shape grows.
+fn squares(path: &Path) {
+    let mut ds = Dataset::new("sq", GeometryType::Polygon, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..10 {
+        let x = f64::from(i) * 2.0;
+        let mut ring = vec![Coord::new(x, 0.0), Coord::new(x, 1.0), Coord::new(x + 1.0, 1.0), Coord::new(x + 1.0, 0.0)];
+        if i == 9 {
+            ring = vec![
+                Coord::new(x, 0.0),
+                Coord::new(x - 0.5, 0.5),
+                Coord::new(x, 1.0),
+                Coord::new(x + 0.5, 1.5),
+                Coord::new(x + 1.0, 1.0),
+                Coord::new(x + 1.5, 0.5),
+                Coord::new(x + 1.0, 0.0),
+                Coord::new(x + 0.5, -0.5),
+            ];
+        }
+        ring.push(ring[0]);
+        ds.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![Value::Int(i64::from(i))]);
+    }
+    write_shapefile(&ds, path);
+}
+
+/// The `.shx`'s entries (offset and content length, in 16-bit words).
+fn shx_entries(path: &Path) -> Vec<(i32, i32)> {
+    let shx = std::fs::read(path.with_extension("shx")).unwrap();
+    shx[100..].chunks(8).map(|e| (i32::from_be_bytes(e[..4].try_into().unwrap()), i32::from_be_bytes(e[4..].try_into().unwrap()))).collect()
+}
+
+/// The `.shx` written again with `entries`, its header's length theirs, and its time a second on
+/// (a write in the same tick of the file system's clock, at the same size, keeps its stamp).
+fn set_shx(path: &Path, entries: &[(i32, i32)]) {
+    let at = path.with_extension("shx");
+    let was = std::fs::metadata(&at).unwrap().modified().unwrap();
+    let mut shx = std::fs::read(&at).unwrap()[..100].to_vec();
+    shx[24..28].copy_from_slice(&((100 + 8 * entries.len() as i32) / 2).to_be_bytes());
+    for (at, len) in entries {
+        shx.extend(at.to_be_bytes());
+        shx.extend(len.to_be_bytes());
+    }
+    std::fs::write(&at, shx).unwrap();
+    std::fs::File::options().write(true).open(&at).unwrap().set_modified(was + std::time::Duration::from_secs(1)).unwrap();
+}
+
+/// Row `row` given the shape of row `from`, written at the end of the `.shp` with the `.shx`
+/// pointed at it and its old record left where it was, as an editor writes a shape that grew.
+fn grow(path: &Path, row: usize, from: usize) {
+    let mut entries = shx_entries(path);
+    let mut shp = std::fs::read(path).unwrap();
+    let (at, len) = entries[from];
+    let content = shp[at as usize * 2 + 8..(at + 4 + len) as usize * 2].to_vec();
+    entries[row] = ((shp.len() / 2) as i32, len);
+    shp.extend((row as i32 + 1).to_be_bytes());
+    shp.extend(len.to_be_bytes());
+    shp.extend(content);
+    let words = (shp.len() / 2) as i32;
+    shp[24..28].copy_from_slice(&words.to_be_bytes());
+    std::fs::write(path, shp).unwrap();
+    set_shx(path, &entries);
+}
+
+/// Each row's attributes and shape, in order.
+fn rows(ds: &Dataset) -> Vec<(Vec<Value>, Option<Geometry>)> {
+    ds.features.iter().map(|f| (f.attrs.clone(), f.geometry.clone())).collect()
+}
+
+/// The rows of the Shapefile at `path` read in place, after checking a read whole gives the same.
+fn in_place_as_whole(path: &Path) -> Vec<(Vec<Value>, Option<Geometry>)> {
+    let (whole, _) = crate::io::read_shapefile_in(path, "sq", None).unwrap();
+    let (streamed, _) = crate::source::materialize(&ShpSource::open_path(path, "sq").unwrap()).unwrap();
+    assert_eq!(rows(&streamed), rows(&whole), "{}", path.display());
+    rows(&streamed)
+}
+
+/// Read in place, a Shapefile's shapes are paired with its `.dbf`'s rows by its `.shx`, as a read
+/// whole pairs them: a record that grew and was written at the end goes with its row, the old one
+/// left behind is no row's, and a `.shx` in another order than the file's is followed (#5830).
+#[test]
+fn a_streamed_shapefile_pairs_its_rows_with_shapes_by_its_shx() {
+    let tmp = tempfile::tempdir().unwrap();
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let path = tmp.path().join("sq.shp");
+        squares(&path);
+        let clean = in_place_as_whole(&path);
+        assert_eq!(clean.len(), 10);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.is_empty(), "{:?}", s.info().notes);
+
+        grow(&path, 3, 9);
+        let grown = in_place_as_whole(&path);
+        assert_eq!(grown.len(), 10, "the old record isn't a row");
+        assert_eq!(grown[3], (vec![Value::Int(3)], clean[9].1.clone()));
+        assert_eq!(grown[4], clean[4]);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.is_empty(), "the record left behind isn't a loss: {:?}", s.info().notes);
+
+        // Saved indexes follow the `.shx` they were built by: one written again, the `.shp` as it
+        // was, is read in its new order.
+        let mut entries = shx_entries(&path);
+        entries.swap(0, 1);
+        set_shx(&path, &entries);
+        assert!(!s.same_as_opened().unwrap(), "the .shx was written again");
+        let swapped = in_place_as_whole(&path);
+        assert_eq!(swapped[0], (vec![Value::Int(0)], clean[1].1.clone()));
+        assert_eq!(swapped[1], (vec![Value::Int(1)], clean[0].1.clone()));
+    });
+}
+
+/// A `.shx` is hostile input: a place before the records, past the end, below 0 or repeated, and a
+/// record running past the end, each read as a read whole reads it, and fewer entries than rows
+/// too. One that can't be followed is said, and the file read in its own order.
+#[test]
+fn a_streamed_shapefile_reads_a_damaged_shx_as_a_whole_read_does() {
+    let tmp = tempfile::tempdir().unwrap();
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let path = tmp.path().join("sq.shp");
+        squares(&path);
+        let clean = in_place_as_whole(&path);
+        let good = shx_entries(&path);
+        let words = (std::fs::metadata(&path).unwrap().len() / 2) as i32;
+        let mut bad = good.clone();
+        bad[2].0 = words + 100;
+        bad[3].0 = i32::MIN;
+        bad[4] = bad[5];
+        // 8 bytes before the end: a record header there, of the last point's bytes, runs past it.
+        bad[6].0 = words - 4;
+        set_shx(&path, &bad);
+        let damaged = in_place_as_whole(&path);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.iter().any(|n| n.contains("3 shape(s) have no usable bounding box")), "{:?}", s.info().notes);
+        assert_eq!(damaged.len(), 7);
+        assert_eq!(damaged[2], (vec![Value::Int(4)], clean[5].1.clone()), "row 4 read from row 5's place");
+
+        // A place in the file's header: no record, skipped and said. (A read whole takes the header
+        // for a record of no shape, as the `shapefile` crate reads it.)
+        let mut zero = good.clone();
+        zero[1].0 = 0;
+        set_shx(&path, &zero);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.iter().any(|n| n.contains("1 shape(s) have no usable bounding box")), "{:?}", s.info().notes);
+        let mut skipped = clean.clone();
+        skipped.remove(1);
+        assert_eq!(rows(&crate::source::materialize(&s).unwrap().0), skipped);
+
+        set_shx(&path, &good[..8]);
+        assert_eq!(in_place_as_whole(&path), clean[..8]);
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.iter().any(|n| n.contains("the .shp holds 8 shapes and the .dbf 10 rows")), "{:?}", s.info().notes);
+
+        // Not a `.shx` at all: a read whole refuses it, one in place says so and reads in file order.
+        set_shx(&path, &good);
+        let mut shx = std::fs::read(path.with_extension("shx")).unwrap();
+        shx[..4].copy_from_slice(&[0; 4]);
+        std::fs::write(path.with_extension("shx"), shx).unwrap();
+        let s = ShpSource::open_path(&path, "sq").unwrap();
+        assert!(s.info().notes.iter().any(|n| n.contains("the .shx isn't one, so shapes are paired")), "{:?}", s.info().notes);
+        assert_eq!(rows(&crate::source::materialize(&s).unwrap().0), clean);
+    });
+}
+
+/// Shapefiles GDAL wrote, one with a shape that grew written at the end of its `.shp` (as it leaves
+/// it with `AUTO_REPACK=NO`) and one whose `.shx` then lists the records in another order, read
+/// alike in place, whole and by GDAL (#5830).
+#[test]
+fn shapefiles_gdal_grew_or_reordered_read_alike_in_place_whole_and_by_gdal() {
+    if !crate::source::gdal::test_runs().unwrap() {
+        return;
+    }
+    use std::process::Command;
+    let gdal = |name: &str| Command::new(crate::source::gdal::program(name).unwrap());
+    let run = |c: &mut Command| {
+        let out = c.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    cache::with_index_dir(tmp.path().join("cache"), || {
+        let ours = tmp.path().join("ours.shp");
+        squares(&ours);
+        let path = tmp.path().join("sq.shp");
+        run(gdal("ogr2ogr").args(["-f", "ESRI Shapefile"]).arg(&path).arg(&ours));
+        run(gdal("ogrinfo")
+            .args(["-q", "-oo", "AUTO_REPACK=NO", "-dialect", "sqlite", "-sql"])
+            .arg("UPDATE sq SET geometry = (SELECT geometry FROM sq WHERE n = 9) WHERE n = 3")
+            .arg(&path));
+        let mut entries = shx_entries(&path);
+        assert!(entries[3].0 > entries[9].0, "GDAL wrote the grown shape at the end: {entries:?}");
+        // Each row's `n` and its shape's point count, in the order GDAL gives them.
+        let by_gdal = || -> Vec<(i64, usize)> {
+            let csv = run(gdal("ogr2ogr").args(["-f", "CSV", "-lco", "GEOMETRY=AS_WKT", "/vsistdout/"]).arg(&path));
+            csv.lines()
+                .skip(1)
+                .map(|l| {
+                    let (wkt, n) = l.rsplit_once(',').unwrap();
+                    (n.trim().parse().unwrap(), wkt.matches(',').count() + 1)
+                })
+                .collect()
+        };
+        let ours = |rows: Vec<(Vec<Value>, Option<Geometry>)>| -> Vec<(i64, usize)> {
+            rows.into_iter()
+                .map(|(attrs, g)| {
+                    let Some(Value::Int(n)) = attrs.first() else { panic!("{attrs:?}") };
+                    let Some(Geometry::Polygon(rings)) = g else { panic!("{g:?}") };
+                    (*n, rings.iter().flatten().map(Vec::len).sum())
+                })
+                .collect()
+        };
+        let grown = by_gdal();
+        assert_eq!(grown.get(3), Some(&(3, 9)), "{grown:?}");
+        assert_eq!(ours(in_place_as_whole(&path)), grown);
+        entries.swap(0, 3);
+        set_shx(&path, &entries);
+        let reordered = by_gdal();
+        assert_eq!(reordered.first(), Some(&(0, 9)), "{reordered:?}");
+        assert_eq!(ours(in_place_as_whole(&path)), reordered);
     });
 }
