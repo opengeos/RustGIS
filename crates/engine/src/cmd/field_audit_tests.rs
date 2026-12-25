@@ -1086,6 +1086,64 @@ fn heights_come_back(whole: bool, own_system: bool) {
     assert_eq!(again.offline_areas[0].conflicts, home.project.offline_areas[0].conflicts, "{case}");
 }
 
+/// Sync compares heights as Bring Back does: one corrected in the offline map alone comes back, a
+/// feature edited there in its values alone keeps the place and height the map has, and a
+/// feature deleted on one side whose height changed on the other is a conflict that keeps it.
+#[test]
+fn a_sync_compares_heights_and_keeps_those_that_lost() {
+    let temp = Temp::new("heights-sync");
+    let mut home = home(&temp);
+    let source = home.map().name.clone();
+    let hc = layer(&home, "Cities");
+    let ids: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    for id in &ids {
+        raise(&mut home, hc, *id, 10.0, Some(1.5));
+    }
+    home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+    home.run("offline.open", &json!({"name": "Day"})).unwrap();
+    let given: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    let (corrected, gone_offline, gone_at_home, valued) = (given[0], given[1], given[2], given[3]);
+    let name = text_field(&home, hc);
+    let delete = |s: &mut Session, id: u64| s.map_mut().layer_mut(hc).unwrap().dataset.features.retain_rows(|x| x.id() != id);
+    raise(&mut home, hc, corrected, 0.0, Some(1.5));
+    delete(&mut home, gone_offline);
+    raise(&mut home, hc, gone_at_home, 5.0, None);
+    // A value alone, of a feature moved and raised on the map meanwhile: it stays where it went.
+    let row = home.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == valued).unwrap();
+    home.run("edit.setValue", &json!({"layer": hc, "row": row, "field": name, "value": "Crew"})).unwrap();
+    home.run("map.activate", &json!({"name": source})).unwrap();
+    raise(&mut home, hc, gone_offline, 20.0, Some(1.5));
+    delete(&mut home, gone_at_home);
+    move_point(&mut home, hc, valued, [1.0, 2.0]);
+    raise(&mut home, hc, valued, 30.0, None);
+    let mark = home.notice_mark();
+    let done = home.run("offline.sync", &json!({"name": "Day"})).unwrap();
+    assert_eq!(
+        done,
+        json!({"updated": 2, "added": 0, "deleted": 1, "skipped": 1, "conflicts": 1, "renumbered": 0}),
+        "{:?}",
+        home.notices_since(mark)
+    );
+    assert!(!home.notices_since(mark).iter().any(|n| n.text.contains("Z or M")), "{:?}", home.notices_since(mark));
+    assert_eq!(height(&home, corrected), (Some(0.0), Some(1.5)));
+    assert_eq!((value_of(&home, hc, valued, &name).as_deref(), height(&home, valued)), (Some("Crew"), (Some(30.0), None)));
+    let features = &home.map().layer(hc).unwrap().dataset.features;
+    let place = features.rows().find(|f| f.id() == valued).and_then(|f| f.geometry().cloned());
+    assert_eq!(place, Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(1.0, 2.0))));
+    let listed = home.run("offline.conflicts", &json!({"name": "Day"})).unwrap();
+    let mut lost: Vec<_> = listed["conflicts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["feature"].as_u64().unwrap(), c["kind"].clone(), c["geometry"]["coordinates"][2].clone(), c["m"].clone()))
+        .collect();
+    lost.sort_by_key(|c| c.0);
+    let mut expected =
+        vec![(gone_offline, json!("deleted"), json!(20.0), json!([1.5])), (gone_at_home, json!("dropped"), json!(5.0), Value::Null)];
+    expected.sort_by_key(|c| c.0);
+    assert_eq!(lost, expected);
+}
+
 /// A shape redrawn in x and y in the field takes the place of one with a height: the height that
 /// went is counted, and kept with the version that lost when home had changed it.
 #[test]
@@ -1132,6 +1190,15 @@ fn a_kept_conflicts_heights_require_the_capability_and_are_checked() {
     assert_eq!(Project::from_json(&text).unwrap().offline_areas[0].conflicts, project.offline_areas[0].conflicts);
     let e = Project::from_json(&text.replace(r#""m":[null]"#, r#""m":[null,4.0]"#)).unwrap_err();
     assert!(e.contains("feature 5") && e.contains("z or m"), "{e}");
+    // As a project was saved with them: a line whose vertices share a place, one without a height.
+    let fixture = Project::from_json(include_str!("../../../../schema/fixtures/field_conflict_heights.rgis")).unwrap();
+    let shape = fixture.offline_areas[0].conflicts[0].lost_shape().unwrap().unwrap();
+    let z = shape.zm().and_then(|zm| zm.z()).unwrap();
+    assert!(z[0] == 0.0 && z[1] == -12.5 && z[2].is_nan(), "{z:?}");
+    assert_eq!(shape.zm().and_then(|zm| zm.m()), Some(&[0.0, 12.5, 40.0][..]));
+    let again = serde_json::to_value(&fixture).unwrap();
+    assert!(again["requires"].as_array().unwrap().contains(&json!("feature-heights")));
+    assert_eq!(Project::from_json(&again.to_string()).unwrap().offline_areas[0].conflicts, fixture.offline_areas[0].conflicts);
 }
 
 /// Two packages of one area. A adds a field and fills it in for a city; B, given the city before

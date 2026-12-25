@@ -1250,8 +1250,9 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// Each conflict's losing version is kept on the area ([`keep_conflicts`]), named by `package`, the
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
-    // The features whose heights and measures a shape without any from the area replaced. Said however the sync ends: run by a plugin, one that fails on a later
-    // layer keeps what it wrote to the layers before.
+    // The features that lost their heights and measures to a shape from the area without any. Said
+    // however the sync ends: run by a plugin, one that fails on a later layer keeps what it wrote to
+    // the layers before.
     let mut drops = rustgis_data::ZmDrops::default();
     let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
     let done = sync_area_counting(s, ai, edited, package, &mut drops);
@@ -1369,19 +1370,18 @@ fn sync_area_counting(
             };
             // Changed in the source since the last sync, in the fields it shares with the area: a
             // field the last synced copy lacks (added on both sides since) counts as Null there. Its
-            // heights and measures are asked for apart (`heights_changed_at_home`): the area's
-            // version doesn't always replace them.
-            let changed_at_home = |x: rustgis_data::RowRef<'_>| {
+            // shape, heights and measures included, is asked for apart: the area's version doesn't
+            // always replace it.
+            let values_changed_at_home = |x: rustgis_data::RowRef<'_>| {
                 base.get(&x.id()).is_some_and(|b| {
-                    b.geometry() != x.geometry()
-                        || to_source.iter().enumerate().any(|(i, j)| {
-                            j.is_some_and(|j| {
-                                to_base.get(i).copied().flatten().map_or(rustgis_data::ValueRef::Null, |k| b.value(k)) != x.value(j)
-                            })
+                    to_source.iter().enumerate().any(|(i, j)| {
+                        j.is_some_and(|j| {
+                            to_base.get(i).copied().flatten().map_or(rustgis_data::ValueRef::Null, |k| b.value(k)) != x.value(j)
                         })
+                    })
                 })
             };
-            let heights_changed_at_home = |x: rustgis_data::RowRef<'_>| base.get(&x.id()).is_some_and(|b| b.zm() != x.zm());
+            let shape_changed_at_home = |x: rustgis_data::RowRef<'_>| base.get(&x.id()).is_some_and(|b| !same_shape(*b, x));
             // The source's fields the area hasn't (added there since): a deletion offline loses their
             // values too.
             let source_only: Vec<usize> = (0..sl.dataset.fields.len()).filter(|j| !to_source.contains(&Some(*j))).collect();
@@ -1430,8 +1430,8 @@ fn sync_area_counting(
                 // Deleted offline but changed in the source meanwhile, a value in a field only the
                 // source has included.
                 if !keep
-                    && (changed_at_home(x)
-                        || heights_changed_at_home(x)
+                    && (values_changed_at_home(x)
+                        || shape_changed_at_home(x)
                         || source_only.iter().any(|&j| x.value(j) != rustgis_data::Value::Null))
                 {
                     conflicts.push(tag(&lname, x.id()));
@@ -1463,19 +1463,17 @@ fn sync_area_counting(
                     let differs = row.and_then(|r| sl.dataset.features.row(r)).map(|x| !same_on(f, x, &to_source, false));
                     match (row, differs) {
                         (Some(r), Some(true)) if changed_offline => {
-                            // Only a shape that differs is written, and not for heights the area
-                            // left as it was given them: those are the map's own, given to the
-                            // feature since.
-                            let writes_shape = sl.dataset.features.row(r).is_some_and(|x| {
-                                x.geometry() != f.geometry() || (x.zm() != f.zm() && base.get(&fid).is_none_or(|b| b.zm() != f.zm()))
-                            });
+                            // Only a shape that differs is written, and not one the area left as it
+                            // was given it: where the feature is, and its heights, are then the
+                            // map's own, changed there since.
+                            let writes_shape = base.get(&fid).is_none_or(|b| !same_shape(*b, f))
+                                && sl.dataset.features.row(r).is_some_and(|x| !same_shape(x, f));
                             let at_home =
-                                |x: &rustgis_data::RowRef<'_>| changed_at_home(*x) || (writes_shape && heights_changed_at_home(*x));
+                                |x: &rustgis_data::RowRef<'_>| values_changed_at_home(*x) || (writes_shape && shape_changed_at_home(*x));
                             if let Some(x) = sl.dataset.features.row(r).filter(at_home) {
-                                conflicts.push(tag(&lname, fid));
                                 // The map's values the area's version replaces, and its shape when that
                                 // changes too.
-                                let values = to_source
+                                let values: Vec<_> = to_source
                                     .iter()
                                     .enumerate()
                                     .filter_map(|(i, j)| j.map(|j| (j, f.value(i))))
@@ -1483,7 +1481,11 @@ fn sync_area_counting(
                                     .filter_map(|(j, _)| sl.dataset.fields.get(j).map(|h| (h.name.clone(), x.value(j).to_value())))
                                     .collect();
                                 let shape = writes_shape.then(|| x.shape());
-                                lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
+                                // Changed alike in both, nothing of the map's was replaced.
+                                if !values.is_empty() || shape.is_some() {
+                                    conflicts.push(tag(&lname, fid));
+                                    lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
+                                }
                             }
                             if writes_shape {
                                 sl.dataset.features.set_shape(r, f.shape(), drops);

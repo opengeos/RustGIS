@@ -795,7 +795,8 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
 /// It runs on the window's thread, as Bring Back does: one pass over each changed layer of the
 /// source and of the package's map, the rest as large as the changes.
 pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, changes: &Changes) -> Result<serde_json::Value, String> {
-    // The features whose heights and measures a shape without any from the field replaced. Said however it ends, as what was written before a failure may be kept.
+    // The features that lost their heights and measures to a shape from the field without any. Said
+    // however it ends, as what was written before a failure may be kept.
     let mut drops = rustgis_data::ZmDrops::default();
     let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
     let done = apply_counting(s, ai, edited, changes, &mut drops);
@@ -1099,11 +1100,12 @@ fn unplaced_touched(own: &rustgis_data::Dataset, lonlat: &rustgis_data::Dataset,
 }
 
 /// `shape` converted by `to`, each vertex keeping its height and measure; `None` when one of its
-/// places can't be.
+/// places can't be, or its heights couldn't stay with it (a conversion only moves vertices, so none
+/// can lose its own).
 fn converted(to: &rustgis_data::raster::Reprojection, shape: Shape) -> Option<Shape> {
-    // A conversion only moves vertices, so none of them can lose its height.
     let moved = |g: Geometry| rustgis_data::Dataset::converted_to_lonlat(to, &g).map(std::borrow::Cow::into_owned).ok_or(());
-    shape.moved_by(moved, &mut rustgis_data::ZmDrops::default()).ok()
+    let mut drops = rustgis_data::ZmDrops::default();
+    shape.moved_by(moved, &mut drops).ok().filter(|_| drops.rows() == 0)
 }
 
 /// `lc` with the shapes it gives put in longitude/latitude from `crs`, the system it gives them in,
