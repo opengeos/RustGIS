@@ -421,3 +421,136 @@ fn every_tool_says_what_it_does_with_heights() {
         assert_ne!(tool.heights().is_some(), NO_FEATURES.contains(&tool.id), "{}: say in heights.rs what it does with heights", tool.id);
     }
 }
+
+/// Runs `tool` over the layer `input` with `params` beside it.
+fn run_with(tool: &str, l: &Layer, mut params: serde_json::Value) -> ToolResult {
+    params["input"] = json!("input");
+    rustgis_analysis::run(tool, l, &params).unwrap()
+}
+
+/// What a run says of Z and M values.
+fn drops(r: &ToolResult) -> Vec<String> {
+    zm_losses(r).into_iter().map(|(_, text)| text).collect()
+}
+
+/// Simplify keeps the height and measure of each vertex it keeps, those of a ring's closing vertex
+/// too, and of a ring left open its first's; with Preserve Topology the same.
+#[test]
+fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
+    let c = Coord::new;
+    let mut lines = layer(GeometryType::Polyline);
+    let bent = vec![c(0.0, 0.0), c(1.0, 0.0), c(2.0, 0.0), c(2.0, 1.0)];
+    // A part of one vertex is left out, and its height with it.
+    let parts = Geometry::Line(vec![bent.clone(), vec![c(9.0, 9.0)], bent]);
+    tall(&mut lines, parts, &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, f64::NAN, 9.0], Some(&[0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]));
+    let r = run_with("simplify", &lines, json!({"tolerance": 1}));
+    assert!(drops(&r).is_empty(), "{:?}", r.losses);
+    let ds = dataset(r);
+    let zm = ds.features.zm(0).unwrap();
+    assert_eq!(zm.m(), Some(&[0.0, 2.0, 3.0, 5.0, 7.0, 8.0][..]));
+    let z = zm.z().unwrap();
+    assert!(z[..4] == [1.0, 3.0, 4.0, 6.0] && z[4].is_nan() && z[5] == 9.0, "{z:?}");
+
+    let mut polygons = layer(GeometryType::Polygon);
+    let square = vec![c(0.0, 0.0), c(1.0, 0.0), c(2.0, 0.0), c(2.0, 2.0), c(0.0, 2.0)];
+    let closed: Vec<Coord> = square.iter().chain(square.first()).copied().collect();
+    tall(
+        &mut polygons,
+        Geometry::Polygon(vec![vec![closed], vec![], vec![square]]),
+        &[1.0, 2.0, 3.0, 4.0, 5.0, 9.0, 1.0, 2.0, 3.0, 4.0, 5.0],
+        None,
+    );
+    for preserve in [false, true] {
+        let r = run_with("simplify", &polygons, json!({"tolerance": 1, "preserveTopology": preserve}));
+        assert!(drops(&r).is_empty(), "{preserve}: {:?}", r.losses);
+        let ds = dataset(r);
+        let z = heights(&ds).remove(0).unwrap();
+        assert_eq!(z[..5], [1.0, 3.0, 4.0, 5.0, 9.0], "{preserve}");
+        assert_eq!(z[5..], [1.0, 3.0, 4.0, 5.0, 1.0], "{preserve}");
+    }
+}
+
+/// A hull's vertices are its feature's, with their heights; the hull of several features has them
+/// when every one does, else they are said dropped.
+#[test]
+fn a_hull_has_the_heights_of_the_vertices_it_is_made_of() {
+    let c = Coord::new;
+    let z_at = |c: Coord| 10.0 * c.x.round() + c.y.round();
+    let check = |ds: &Dataset| {
+        for row in ds.features.rows() {
+            let mut want = Vec::new();
+            row.geometry().unwrap().for_each_coord(|c| want.push(z_at(c)));
+            assert_eq!(row.zm().and_then(Zm::z), Some(want.as_slice()));
+        }
+    };
+    let mut l = layer(GeometryType::Point);
+    // A square with a point inside; two points on one line with a third; points in one place.
+    for points in [
+        vec![c(0.0, 0.0), c(1.0, 1.0), c(2.0, 0.0), c(2.0, 2.0), c(0.0, 2.0)],
+        vec![c(5.0, 0.0), c(6.0, 0.0), c(8.0, 0.0)],
+        vec![c(3.0, 4.0), c(3.0, 4.0)],
+    ] {
+        let z: Vec<f64> = points.iter().map(|&c| z_at(c)).collect();
+        tall(&mut l, Geometry::MultiPoint(points), &z, None);
+    }
+    let r = run_with("convexHull", &l, json!({"group": "None"}));
+    assert!(drops(&r).is_empty(), "{:?}", r.losses);
+    let ds = dataset(r);
+    assert_eq!(ds.features.len(), 3);
+    check(&ds);
+    let r = run_with("convexHull", &l, json!({"group": "All"}));
+    assert!(drops(&r).is_empty(), "{:?}", r.losses);
+    let ds = dataset(r);
+    assert_eq!(ds.features.len(), 1);
+    check(&ds);
+    // One more without a height: the hull of all has none.
+    l.ds.push_next(Some(Geometry::MultiPoint(vec![c(1.0, 1.0)])), vec![Value::Null]);
+    let r = run_with("convexHull", &l, json!({"group": "All"}));
+    let said = drops(&r);
+    assert!(said.len() == 1 && said[0].starts_with("Minimum Bounding Geometry: 3 feature(s) had Z or M values"), "{said:?}");
+    assert_eq!(heights(&dataset(r)), [None]);
+}
+
+/// Clip and Erase keep the heights of a feature they leave whole, its ring wound the other way or
+/// not, and say how many they cut.
+#[test]
+fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
+    struct Two(Dataset, Dataset);
+    impl Inputs for Two {
+        fn dataset(&self, name: &str) -> Option<&Dataset> {
+            match name {
+                "input" => Some(&self.0),
+                "mask" => Some(&self.1),
+                _ => None,
+            }
+        }
+        fn selection(&self, _: &str) -> &[usize] {
+            &[]
+        }
+    }
+    let square = |x: f64, y: f64, d: f64| {
+        let c = Coord::new;
+        vec![c(x, y), c(x + d, y), c(x + d, y + d), c(x, y + d), c(x, y)]
+    };
+    let mut l = layer(GeometryType::Polygon);
+    let z = [1.0, 2.0, 3.0, 4.0, 1.5];
+    // Inside the mask, the second clockwise; across its edge; and outside it.
+    tall(&mut l, Geometry::Polygon(vec![vec![square(1.0, 1.0, 1.0)]]), &z, None);
+    let clockwise: Vec<Coord> = square(3.0, 3.0, 1.0).into_iter().rev().collect();
+    tall(&mut l, Geometry::Polygon(vec![vec![clockwise]]), &z, None);
+    tall(&mut l, Geometry::Polygon(vec![vec![square(9.5, 1.0, 1.0)]]), &z, None);
+    tall(&mut l, Geometry::Polygon(vec![vec![square(20.0, 1.0, 1.0)]]), &z, None);
+    let mut mask = Dataset::new("mask", GeometryType::Polygon, Vec::new());
+    mask.push_next(Some(Geometry::Polygon(vec![vec![square(0.0, 0.0, 10.0)]])), Vec::new());
+    let inputs = Two(l.ds, mask);
+    let r = rustgis_analysis::run("clip", &inputs, &json!({"input": "input", "clip": "mask"})).unwrap();
+    let said = drops(&r);
+    assert!(said.len() == 1 && said[0].starts_with("Clip: 1 feature(s) had Z or M values"), "{said:?}");
+    let ds = dataset(r);
+    let turned: Vec<f64> = z.iter().rev().copied().collect();
+    assert_eq!(heights(&ds), [Some(z.to_vec()), Some(turned), None]);
+    let r = rustgis_analysis::run("erase", &inputs, &json!({"input": "input", "erase": "mask"})).unwrap();
+    let said = drops(&r);
+    assert!(said.len() == 1 && said[0].starts_with("Erase: 1 feature(s) had Z or M values"), "{said:?}");
+    assert_eq!(heights(&dataset(r)), [None, Some(z.to_vec())]);
+}
