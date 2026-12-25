@@ -49,6 +49,7 @@ pub fn commands() -> Vec<C> {
         .effects(Effects::NONE.with(Effect::Reserved))
         .view(),
         C::new("ee.status", "Earth Engine Sign-In Status", "Command Search", |_s, _p| Ok(status())).roles(&[]).effects(Effects::NONE).view(),
+        // Commands that use request_account must also be listed in Session::earth_engine_sign_in.
         C::new("ee.add", "Add Earth Engine Layer", "Command Search", add)
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))

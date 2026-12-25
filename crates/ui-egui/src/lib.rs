@@ -8196,8 +8196,8 @@ impl RustGisApp {
             // "Recorded Task"). Says whether it is recording and how many steps it has.
             "ui.taskRecord" => {
                 #[cfg(not(target_arch = "wasm32"))]
-                if self.ws.recording.is_none() && crate::readjob::renewal_pending(self) {
-                    return Err(tl!("Wait for the Earth Engine renewal to finish before starting a recording.").into());
+                if self.ws.recording.is_none() && crate::readjob::earth_engine_pending(self) {
+                    return Err(tl!("Wait for the Earth Engine request to finish before starting a recording.").into());
                 }
                 if self.ws.recording.is_some() {
                     #[cfg(not(target_arch = "wasm32"))]

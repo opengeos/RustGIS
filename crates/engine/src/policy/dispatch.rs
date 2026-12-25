@@ -541,6 +541,7 @@ impl Session {
     pub(crate) fn policy_user(&self) -> bool {
         self.policy.scopes.last().is_none_or(|s| matches!(s.kind, Kind::User))
     }
+
     /// The input state admitted for this Earth Engine request, including a signed-out session.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn earth_engine_sign_in(&self) -> Option<&Value> {
