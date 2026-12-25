@@ -535,7 +535,7 @@ fn write_chunks_as(
             }
             // Before the places are converted: a feature without one in `crs` loses its heights with it.
             zm_left_out = zm_left_out.saturating_add(zm_held.left_out(chunk.iter().map(Feature::as_row)));
-            heights = heights || (layer.crs_block.is_some() && chunk.iter().map(Feature::as_row).any(crate::has_height));
+            heights = heights || (zm_held != crate::ZmHeld::Neither && chunk.iter().map(Feature::as_row).any(crate::has_height));
             if let Some(t) = &t {
                 // The source already counts progress. Leave out a geometry that can't be placed.
                 let (lost, placed) = project_each_leaving_out(&mut chunk, t, false)?;

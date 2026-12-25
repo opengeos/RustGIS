@@ -1599,23 +1599,77 @@ pub(crate) fn has_height(row: RowRef<'_>) -> bool {
     row.zm().and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan()))
 }
 
+/// What a system EPSG has says of the heights in it.
+enum HeightsIn {
+    /// They are in the vertical system of a compound system (`EPSG:7415`).
+    System(crs_block::CrsBlock),
+    /// They are above the ellipsoid of a geographic 3D system (`EPSG:4979`), given by its code.
+    Ellipsoid(u32),
+}
+
+impl HeightsIn {
+    /// `None` for a system in x and y alone, or without an EPSG code.
+    fn of_epsg(code: u32) -> Option<Self> {
+        crs_block::CrsBlock::of_epsg(code).map(HeightsIn::System).or_else(|| {
+            terrio_crs::SpatialRef::from_epsg(code).is_ok_and(|system| system.has_height()).then_some(HeightsIn::Ellipsoid(code))
+        })
+    }
+
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (HeightsIn::System(a), HeightsIn::System(b)) => a.same_system(b),
+            (HeightsIn::Ellipsoid(a), HeightsIn::Ellipsoid(b)) => a == b,
+            _ => false,
+        }
+    }
+
+    /// `'NAVD88 height'`, or `heights above the ellipsoid of EPSG:4979`.
+    fn label(&self) -> String {
+        match self {
+            HeightsIn::System(block) => match block.name() {
+                Some(name) => format!("'{}'", raster::wkt::clip(name)),
+                None => "one this version can't read".into(),
+            },
+            HeightsIn::Ellipsoid(code) => format!("heights above the ellipsoid of EPSG:{code}"),
+        }
+    }
+}
+
 /// What writing `n` features of `layer` with heights to `target`, in `crs`, says of their vertical
-/// system: no format is written with one ([`Dataset::crs_block`]), unless `crs` is the compound
-/// system that has it. `None` without heights written, and when the layer doesn't know its own.
-pub(crate) fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
-    let block = layer.crs_block.as_ref().filter(|_| n > 0 && held != ZmHeld::Neither)?;
-    let name = block.name()?;
-    if crs_block::CrsBlock::of_epsg(u32::from(crs.epsg())).as_ref() == Some(block) {
+/// system. No height is converted and no format is written with a vertical system of its own, so
+/// what the layer knows of it ([`Dataset::crs_block`], or its system's code) is lost unless `crs`
+/// gives the same; and where `crs` gives another, or the layer doesn't know its own, the heights
+/// written aren't in the one the file names. `None` without heights written, and where neither says
+/// anything of them.
+pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 || held == ZmHeld::Neither {
         return None;
     }
-    Some(loss::Note::loss(
-        loss::LossCode::DroppedVerticalCrs,
-        format!(
-            "{target}: the vertical system of the heights of {} ('{}') isn't written: the file doesn't say what they are in",
+    let own = match &layer.crs_block {
+        Some(block) if *block == crs_block::CrsBlock::unknown() => None,
+        Some(block) => Some(HeightsIn::System(block.clone())),
+        None => HeightsIn::of_epsg(u32::from(layer.crs.unwrap_or(layer.held_in).epsg())),
+    };
+    let named = HeightsIn::of_epsg(u32::from(crs.epsg()));
+    let text = match (own, named) {
+        (None, None) => return None,
+        (Some(own), Some(named)) if own.same(&named) => return None,
+        // GeoJSON's heights are above the ellipsoid of WGS 84 (RFC 7946 §4), which is what this code is.
+        (Some(HeightsIn::Ellipsoid(4979)), None) if held == ZmHeld::Heights => return None,
+        (Some(own), None) => format!(
+            "{target}: the vertical system of the heights of {} ({}) isn't written: the file doesn't say what they are in",
             layer.name,
-            raster::wkt::clip(name)
+            own.label()
         ),
-    ))
+        (own, Some(named)) => format!(
+            "{target}: the heights of {} are written as they are, not converted: their vertical system is {}, and the one of EPSG:{}, which it is written in, is {}",
+            layer.name,
+            own.map_or_else(|| "not known".into(), |own| own.label()),
+            crs.epsg(),
+            named.label()
+        ),
+    };
+    Some(loss::Note::loss(loss::LossCode::DroppedVerticalCrs, text))
 }
 
 /// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
@@ -1717,7 +1771,7 @@ pub fn export_notes_holding<'a>(
     notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
     notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     notes.extend(layers.iter().filter_map(|(ds, _)| {
-        let with = usize::from(ds.crs_block.is_some() && ds.features.rows().any(has_height));
+        let with = usize::from(held != ZmHeld::Neither && ds.features.rows().any(has_height));
         vertical_left_out_of(ds, with, target, crs, held)
     }));
     let approximate: Vec<&Dataset> =

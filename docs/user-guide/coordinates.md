@@ -207,7 +207,8 @@ These are known limits. Where RustGIS can tell one applies, it says so:
   vertical system its file gives them in: in a GeoPackage's, FlatGeobuf's or GeoParquet's system, or
   by a compound EPSG code. Heights without
   one are recorded as in an unknown one. It is only recorded: heights are never converted, and
-  exports don't write it yet, which they say. A vertical system EPSG doesn't have can't be recorded, and other
+  exports don't write it yet, which they say, as they do when the system exported to names another
+  one. A vertical system EPSG doesn't have can't be recorded, and other
   readers don't keep theirs: a Shapefile or raster `.prj`, a GDAL `.aux.xml`, a raster GeoPackage, a File
   Geodatabase, PDF, LAS or LAZ WKT record, or a Zarr store. Each says so
   ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), on another body than the
