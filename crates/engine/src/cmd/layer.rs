@@ -14197,11 +14197,22 @@ fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMask
 
 /// Run before removing layers so the first match before and after removal can be compared.
 /// Count each setting once even if both ends of a relationship or a rule were removed.
-/// Project items can also find a layer on another map, so say only what changed here.
+/// A report can still find the name on another map, so the notice describes retained names only.
 fn settings_before_removal(s: &Session, ids: &[u32], rename: Option<(u32, &str)>) -> Option<NoticeText> {
     use rustgis_map::design::{Elevation, TopologyRule};
     use std::collections::{BTreeSet, HashMap, HashSet};
 
+    // Batch cleanup runs per file. Skip the layer index when nothing can refer to it.
+    let editing = &s.map().editing;
+    if editing.relationships.is_empty()
+        && editing.topology.is_empty()
+        && !matches!(editing.settings.elevation, Elevation::Surface(_))
+        && s.project.reports.is_empty()
+        && s.project.models.is_empty()
+        && s.project.workspaces.is_empty()
+    {
+        return None;
+    }
     let removed: HashSet<_> = ids.iter().copied().collect();
     // Both the elevation surface and workspace images take the first match and need
     // it to be a raster. A vector taking its place cannot supply the pixels.
@@ -14231,7 +14242,6 @@ fn settings_before_removal(s: &Session, ids: &[u32], rename: Option<(u32, &str)>
             false
         }
     };
-    let editing = &s.map().editing;
     // Visit both names even when the first matched, to include both in the notice.
     let relations = editing.relationships.iter().filter(|r| affects(&r.origin, false) | affects(&r.destination, false)).count();
     let rules = editing

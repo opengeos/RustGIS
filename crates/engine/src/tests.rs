@@ -33813,6 +33813,46 @@ fn removal_counts_literal_step_inputs_once_per_model() {
 }
 
 #[test]
+fn removal_counts_trimmed_graph_inputs_and_ignores_overridden_params() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Connected","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":" Countries "},
+                {"id":"m","kind":"tool","x":240,"y":0,"tool":"merge","params":{"inputs":["Cities"]}}
+            ],
+            "edges":[{"from":"i","fromPort":"out","to":"m","toPort":"inputs"}]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer":"Cities"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.remove", &json!({"layer":"Countries"})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 model input")));
+}
+
+#[test]
+fn removal_counts_literal_graph_ports_without_connections() {
+    for inputs in [json!([" Countries ", "%1"]), json!("Countries;%1")] {
+        let mut s = world();
+        s.run("layer.rename", &json!({"layer":"Lakes","name":"%1"})).unwrap();
+        s.run(
+            "model.new",
+            &json!({"name":"Direct","graph":{
+                "nodes":[{"id":"m","kind":"tool","x":0,"y":0,"tool":"merge","params":{"inputs":inputs}}],
+                "edges":[]
+            }}),
+        )
+        .unwrap();
+        let mark = s.notice_mark();
+        s.run("layer.remove", &json!({"layer":["Countries","%1"]})).unwrap();
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("2 model inputs")), "{inputs}");
+    }
+}
+
+#[test]
 fn removal_ignores_a_layer_field_on_a_model_output() {
     let mut s = world();
     s.run(

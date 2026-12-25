@@ -169,6 +169,10 @@ fn check_output_name(who: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn wired_ports(g: &ModelGraph) -> HashSet<(&str, &str)> {
+    g.edges.iter().map(|e| (e.to.as_str(), e.to_port.as_str())).collect()
+}
+
 /// The problems that keep a graph from running; empty when it can run.
 pub fn validate(s: &Session, g: &ModelGraph) -> Vec<Problem> {
     let mut out = Vec::new();
@@ -188,7 +192,7 @@ pub fn validate(s: &Session, g: &ModelGraph) -> Vec<Problem> {
     // Looked up by id rather than scanned: a graph may have thousands of nodes.
     let by_id: HashMap<&str, &ModelNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let node = |id: &str| by_id.get(id).copied();
-    let wired_ports: HashSet<(&str, &str)> = g.edges.iter().map(|e| (e.to.as_str(), e.to_port.as_str())).collect();
+    let wired_ports = wired_ports(g);
     let mut into: HashMap<(&str, &str), usize> = HashMap::new();
     for e in &g.edges {
         let (Some(from), Some(to)) = (node(&e.from), node(&e.to)) else {
@@ -382,18 +386,45 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
     value.split(move |c| many && c == ';').map(str::trim).filter(move |part| !many || !part.is_empty())
 }
 
-/// Count each explicit input node. Steps share one input per distinct layer name.
-/// Read the saved steps directly: they can run even when too large to convert,
-/// and the runner accepts array inputs that graph conversion skips.
+/// Each input node and each literal layer on an unwired tool port is a separate
+/// reference. A connection replaces the whole saved parameter when the graph runs.
+fn count_graph_layer_inputs(graph: &ModelGraph, mut matches: impl FnMut(&str) -> bool) -> usize {
+    let wired = wired_ports(graph);
+    let mut count = 0;
+    for node in &graph.nodes {
+        match node.kind {
+            ModelNodeKind::Input => {
+                if let Some(name) = node.layer.as_deref() {
+                    count += usize::from(matches(name.trim()));
+                }
+            }
+            ModelNodeKind::Tool => {
+                for port in input_ports(node) {
+                    if wired.contains(&(node.id.as_str(), port.id)) {
+                        continue;
+                    }
+                    let Some(value) = node.params.get(port.id) else { continue };
+                    // Graph parameters go straight to the tool, without step substitution.
+                    if port.many {
+                        if let Ok(names) = rustgis_analysis::layer_list(value) {
+                            count += names.into_iter().filter(|name| matches(name)).count();
+                        }
+                    } else if let Some(name) = value.as_str() {
+                        count += usize::from(matches(name.trim()));
+                    }
+                }
+            }
+            ModelNodeKind::Output => {}
+        }
+    }
+    count
+}
+
+/// Steps share one input per distinct layer name. Read them directly: they can
+/// run even when too large to convert, and graph conversion skips array inputs.
 pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: impl FnMut(&str) -> bool) -> usize {
     if let Some(graph) = &model.graph {
-        return graph
-            .nodes
-            .iter()
-            .filter(|node| node.kind == ModelNodeKind::Input)
-            .filter_map(|node| node.layer.as_deref())
-            .filter(|name| matches(name))
-            .count();
+        return count_graph_layer_inputs(graph, matches);
     }
     let mut inputs = HashSet::new();
     for step in &model.steps {
@@ -402,7 +433,7 @@ pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: imp
             let Some((_, many)) = port_kind(param.kind) else { continue };
             let Some(value) = step.params.get(param.name) else { continue };
             let mut count = |name: &str| {
-                if matches(name) {
+                if !name.is_empty() && matches(name) {
                     inputs.insert(name.to_ascii_lowercase());
                 }
             };
