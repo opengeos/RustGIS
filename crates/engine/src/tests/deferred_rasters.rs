@@ -157,7 +157,7 @@ fn a_window_shows_the_project_before_its_rasters_land() {
     let rl = raster(&s);
     assert!(rl.data.is_none() && rl.is_reading() && rl.loading() && rl.overview_reading());
     assert!(rl.overview_progress().is_some(), "the status row offers Cancel");
-    let pending = crate::cmd::raster::pixels_of(Some(rl), "test fixture", String::new).unwrap_err();
+    let pending = crate::cmd::raster::pixels_of(Some(rl), "dem", "test fixture", String::new).unwrap_err();
     assert!(pending.contains(crate::cmd::raster::OVERVIEW_PENDING), "{pending}");
     release.send(()).unwrap();
     frames_until_landed(&mut s);

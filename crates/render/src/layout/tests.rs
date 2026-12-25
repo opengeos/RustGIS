@@ -11378,7 +11378,7 @@ fn a_range_draws_a_line_between_its_two_ends_per_row() {
     let mut bars = Canvas::new(200, 100).unwrap();
     chart(&mut bars, Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), &data, &ChartLook::default(), INK, 1.0, false);
     assert!(!bars.pixmap().pixel(5, 9).is_some_and(|p| p.red() > 0xC0 && p.blue() < 0x50));
-    let unpaired = rustgis_map::layout::ChartData { ends: Vec::new(), ..preview_ok("test fixture").cloned() };
+    let unpaired = rustgis_map::layout::ChartData { ends: Vec::new(), ..data.clone() };
     assert!(RangeRows::new(Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), 0.0, &unpaired, &look, (10.0, 1.0), false).is_none());
     assert_eq!(chart_crowded(&data, &look, 50.0, 30.0), None);
     // Drawn but under a point, or not drawn at all: its placeholder is said apart.
@@ -11386,7 +11386,7 @@ fn a_range_draws_a_line_between_its_two_ends_per_row() {
     assert_eq!(chart_crowded(&data, &look, 2.0, 30.0), Some(Crowded::RangeRoom));
     // Read as bars, with no second values, a range's look draws the bars, in its own colour, not a
     // placeholder, and is said as bars when crowded, not let go.
-    let read_as_bars = rustgis_map::layout::ChartData { ends: Vec::new(), ..preview_ok("test fixture").cloned() };
+    let read_as_bars = rustgis_map::layout::ChartData { ends: Vec::new(), ..data.clone() };
     let mut c = Canvas::new(200, 100).unwrap();
     chart(&mut c, Rect::from_xywh(0.0, 0.0, 200.0, 100.0).unwrap(), &read_as_bars, &look, INK, 1.0, false);
     let bar = c.pixmap().pixel(100, 9).map(|p| (p.red(), p.green(), p.blue(), p.alpha()));
