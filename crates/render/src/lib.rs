@@ -8256,14 +8256,11 @@ fn draw_frame_attempt(
                 let (values, total) = d.values_at(ds_ptr, row, fields)?;
                 Some((x, y, values, total))
             };
-            // Draws the layer's diagrams on `on`, a feature at a time.
+            // Draws the layer's diagrams on `on`, a feature at a time, leaving out those painted
+            // over in full by the ones after them (`diagrams::draw_all`).
             let draw_diagrams = |on: &mut Canvas| {
                 let Some((d, ..)) = diagram.as_ref() else { return };
-                for row in 0..geoms.len() {
-                    if let Some((x, y, values, total)) = chart_at(row) {
-                        diagrams::draw(on, x, y, d, &values, total, if direct { opacity } else { 1.0 }, ctx.ppp, display.paused);
-                    }
-                }
+                diagrams::draw_all(on, geoms.len(), d, if direct { opacity } else { 1.0 }, ctx.ppp, display.paused, &chart_at);
             };
             // False for a layer drawn elsewhere: nothing goes into the picture for it.
             let upright_layer = upright.contains(&lid);
