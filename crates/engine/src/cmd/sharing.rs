@@ -1752,8 +1752,11 @@ pub(crate) fn note_export(s: &mut Session, kind: &str, p: &Value, target: &str) 
                 // The collections of a service are GeoJSON, with their heights; a web map draws its
                 // features in x and y, and holds no more of them.
                 let held = if kind == "webMap" { rustgis_data::ZmHeld::Neither } else { rustgis_data::ZmHeld::Heights };
+                // A service holds the project's tables too.
+                let tables = if kind == "geodataService" { s.project.tables.as_slice() } else { &[] };
+                let layers = m.layers.iter().filter(shared).map(|l| (&l.dataset, l.extent()));
                 rustgis_data::export_notes_holding(
-                    m.layers.iter().filter(shared).map(|l| (&l.dataset, l.extent())),
+                    layers.chain(tables.iter().map(|t| (&t.dataset, t.dataset.extent()))),
                     target,
                     rustgis_data::raster::Crs::LonLat,
                     held,

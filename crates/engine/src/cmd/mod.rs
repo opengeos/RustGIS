@@ -282,7 +282,7 @@ pub(crate) fn saved_zm_note(changes: &rustgis_map::source::RowChanges, target: &
     (n > 0).then(|| {
         rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedZm,
-            format!("{target}: {n} feature(s) had Z or M values (heights or measures), which weren't saved: the table holds x and y only"),
+            format!("{target}: {n} feature(s) had Z or M values (heights or measures), which weren't saved and stay in the project's layer: the table holds x and y only"),
         )
     })
 }

@@ -343,8 +343,11 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             }
             for i in 0..l.dataset.features.len() {
                 let Some(local) = l.dataset.features.row(i) else { continue };
-                let Some(row) = stored.remove(&local.id()) else { continue };
+                let Some(mut row) = stored.remove(&local.id()) else { continue };
                 geometry_changed |= row.as_row().geometry() != local.geometry();
+                // Heights and measures the table doesn't hold stay in the layer, as values it has
+                // no column for do.
+                row.take_missing_zm(local);
                 if let Ok(old) = l.dataset.features.replace_row(i, row) {
                     let (_, _, mut values) = old.into_parts();
                     for &field in &saved_rows.unstored_fields {

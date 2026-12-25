@@ -86,7 +86,7 @@ fn copied_text_has_the_heights_and_says_the_measures_it_leaves_out() {
 
 /// A row of a GeoPackage table in x and y given heights: the edit is one to save although its
 /// places are as they were, the save says the table doesn't hold them, writes no row, and leaves
-/// nothing to save. A row in x and y saves with nothing said.
+/// nothing to save, and the layer keeps them. A row in x and y saves with nothing said.
 #[test]
 fn saving_edits_to_a_table_in_x_and_y_counts_the_heights_it_leaves_out() {
     let dir = dir("save");
@@ -112,7 +112,43 @@ fn saving_edits_to_a_table_in_x_and_y_counts_the_heights_it_leaves_out() {
     let (saved, said) = run(&mut s, "gpkg.saveEdits", &p);
     // The table's row is as it was: only the height differed, and that isn't written.
     assert_eq!((&saved["updated"], &saved["unchanged"]), (&json!(0), &json!(1)));
-    assert_eq!(said, ["T: t: 1 feature(s) had Z or M values (heights or measures), which weren't saved: the table holds x and y only"]);
+    assert_eq!(
+        said,
+        [
+            "T: t: 1 feature(s) had Z or M values (heights or measures), which weren't saved and stay in the project's layer: the table holds x and y only"
+        ]
+    );
     assert_eq!(s.run("gpkg.pendingEdits", &p).unwrap()["updates"], 0);
+    let height = |s: &Session| s.map().layer(id).unwrap().dataset.features.zm(0).and_then(Zm::z).map(<[f64]>::to_vec);
+    assert_eq!(height(&s), Some(vec![12.0]));
+    // Saved with another value of its row, which is written and read back.
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "c"})).unwrap();
+    let (saved, _) = run(&mut s, "gpkg.saveEdits", &p);
+    assert_eq!((&saved["updated"], height(&s)), (&json!(1), Some(vec![12.0])));
+    assert_eq!(s.run("gpkg.pendingEdits", &p).unwrap()["updates"], 0);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A geodata service holds the project's standalone tables, so it says the measures it leaves out
+/// of theirs, once with its layers'.
+#[test]
+fn a_geodata_service_counts_the_measures_of_its_tables() {
+    let dir = dir("service");
+    let mut s = session();
+    let dataset = s.map().layers[0].dataset.clone();
+    let share = |s: &mut Session, name: &str| {
+        let path = dir.join(name).to_string_lossy().into_owned();
+        let (_, said) = run(s, "share.geodataService", &json!({"path": path}));
+        (path, said)
+    };
+    let (path, said) = share(&mut s, "layer.zip");
+    assert_eq!(said, [format!("{path}: {HEIGHTS}")]);
+    let mut table = dataset;
+    table.name = "Shafts".into();
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    let (path, said) = share(&mut s, "table.zip");
+    let expected =
+        "2 feature(s) of 2 layers (Boreholes, Shafts) have M values (measures), which are left out: it holds x, y and heights only";
+    assert_eq!(said, [format!("{path}: {expected}")]);
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -49,6 +49,20 @@ impl Feature {
         (self.geometry, self.zm) = Shape::into_feature(shape);
     }
 
+    /// Gives the feature the heights `row` has and the feature lacks, and the same of measures: for
+    /// a row read back from a table that holds none, beside the layer's own, which the table's lack
+    /// of them doesn't change. Only when the two geometries have the same vertices in each part.
+    pub fn take_missing_zm(&mut self, row: RowRef<'_>) {
+        let Some(had) = Shape::kept(self.geometry.as_ref(), row.zm()) else { return };
+        let own = self.zm();
+        let z = own.and_then(Zm::z).or(had.z()).map(<[f64]>::to_vec);
+        let m = own.and_then(Zm::m).or(had.m()).map(<[f64]>::to_vec);
+        let Some(geometry) = self.geometry.clone() else { return };
+        if let Ok(shape) = Zm::new(z, m).and_then(|zm| Shape::with_zm(geometry, zm)) {
+            self.set_shape(Some(shape));
+        }
+    }
+
     /// Borrows a standalone feature as a row, for callers reading a source batch.
     pub fn as_row(&self) -> RowRef<'_> {
         RowRef { at: At::Row(self) }
