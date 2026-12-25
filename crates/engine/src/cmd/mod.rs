@@ -276,14 +276,6 @@ pub(crate) fn saved_target(layer: &str, table: &str) -> String {
     if layer == table { layer.to_string() } else { format!("{layer}: {table}") }
 }
 
-/// The rows of `changes` with heights or measures, which a save to a PostGIS table leaves out: it
-/// writes places in x and y, to a table that holds no more (one that does is refused).
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn unsaved_zm(changes: &rustgis_map::source::RowChanges) -> usize {
-    let written = changes.updates.iter().map(|(f, _)| f).chain(&changes.inserts);
-    rustgis_data::ZmHeld::Neither.left_out(written.map(|f| f.as_row()))
-}
-
 /// What a save to `target`'s table says of the `n` features whose heights or measures it left out,
 /// as the table holds none, or only its `z` or its `m`.
 #[cfg(not(target_arch = "wasm32"))]
