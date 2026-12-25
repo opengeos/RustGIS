@@ -924,7 +924,7 @@ fn shape_kind(shape: &shapefile::Shape) -> &'static str {
 }
 
 /// A vertex to compare: its place, its height and its measure, NaN for one it doesn't have.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug)]
 struct Vertex {
     x: f64,
     y: f64,
@@ -3619,8 +3619,8 @@ mod tests {
                 r.iter_shapes().map(|s| shape_parts(&s.unwrap()).1).collect()
             };
             let (was, now) = (shapes(&before), shapes(&std::fs::read(&path).unwrap()));
-            assert_eq!(was[0], now[0], "{code}");
-            assert_ne!(was[1], now[1], "{code}");
+            assert!(same_coords(&was[0], &now[0], 0.0), "{code}");
+            assert!(!same_coords(&was[1], &now[1], 0.0), "{code}");
         }
     }
 
