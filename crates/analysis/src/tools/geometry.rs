@@ -553,7 +553,7 @@ struct Edge<'a> {
 /// The heights and measures of the lines Unsplit Line makes, and what it couldn't keep of them.
 #[derive(Default)]
 struct Joined {
-    /// Lines that had some, joined to one without.
+    /// Parts of lines that had some, joined to one without.
     dropped: usize,
     /// Ends joined whose heights or measures differ: the vertex there has the first line's.
     differ: usize,
@@ -607,7 +607,14 @@ impl Joined {
                 self.differ
             ),
         });
-        heights::dropped("Unsplit Line", self.dropped, "they were joined to lines without them").into_iter().chain(differ).collect()
+        let dropped = (self.dropped > 0).then(|| rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedZm,
+            text: format!(
+                "Unsplit Line: {} line part(s) had Z or M values (heights or measures), which were dropped: they were joined to lines without them",
+                self.dropped
+            ),
+        });
+        dropped.into_iter().chain(differ).collect()
     }
 }
 

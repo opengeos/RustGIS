@@ -5778,6 +5778,8 @@ enum Stopped {
     /// A point came past the count it was allocated for: the count was wrong, and the points
     /// can't be all there.
     Uncounted,
+    /// A point was given other than one height or one measure.
+    Misplaced,
 }
 
 impl Stopped {
@@ -5788,6 +5790,7 @@ impl Stopped {
             Stopped::Uncounted => {
                 format!("{tool}: made more than the {n} points it counted, so stopped rather than leave some out (please report this)")
             }
+            Stopped::Misplaced => crate::heights::misplaced(tool),
         }
     }
 }
@@ -5798,7 +5801,8 @@ impl PointList {
     }
 
     /// Adds a point at `c`, with its height and measure `zm` when it has any, with its feature's
-    /// `own` attributes (padded to `kept`), then `extra`, numbered from 1. Breaks, for good, once the memory has run out or a point comes past `cap`.
+    /// `own` attributes (padded to `kept`), then `extra`, numbered from 1. Breaks, for good, once
+    /// the memory has run out, a point comes past `cap` or `zm` isn't one vertex's.
     fn push<'a, const N: usize>(
         &mut self,
         (c, zm): (Coord, Option<Zm>),
@@ -5814,10 +5818,17 @@ impl PointList {
             return ControlFlow::Break(());
         }
         let point = Geometry::Point(c);
-        // (A point has one vertex, as has what's given for it.)
         let shape = match zm {
-            Some(zm) => Shape::try_with_zm(point.clone(), zm).map(|shape| shape.unwrap_or(Shape::flat(point))),
-            None => Ok(Shape::flat(point)),
+            Some(zm) => Shape::try_with_zm(point, zm),
+            None => Ok(Some(Shape::flat(point))),
+        };
+        let shape = match shape {
+            Ok(Some(shape)) => Ok(shape),
+            Ok(None) => {
+                self.stopped = Some(Stopped::Misplaced);
+                return ControlFlow::Break(());
+            }
+            Err(e) => Err(e),
         };
         match shape.and_then(|shape| Ok((shape, point_row(own, kept, extra)?))) {
             Ok((shape, attrs)) => {
@@ -6465,21 +6476,7 @@ fn points_along_lines(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
     out.features = list.finish().map_err(|e| e.message(TOOL, n))?;
     let written = out.features.len();
     let mut r = result(out, format!("{TOOL}: {written} points"))?;
-    if between.interpolated > 0 {
-        r.losses.push(rustgis_data::loss::LossMessage {
-            code: rustgis_data::loss::LossCode::ApproximatedZm,
-            text: format!(
-                "{TOOL}: {} point(s) between two vertices have a Z or M value (height or measure) interpolated between theirs",
-                between.interpolated
-            ),
-        });
-    }
-    if between.missing > 0 {
-        r.messages.push(format!(
-            "{TOOL}: {} point(s) have no Z or M value (height or measure), as a vertex beside them has none",
-            between.missing
-        ));
-    }
+    r.losses.extend(between.loss(TOOL));
     if missing > 0 {
         r.losses.push(rustgis_data::loss::LossMessage {
             code: rustgis_data::loss::LossCode::DroppedGeometry,
@@ -16956,6 +16953,12 @@ mod tests {
         assert!(list.stopped());
         let e = list.finish().unwrap_err().message("Tool", 1);
         assert_eq!(e, "Tool: made more than the 1 points it counted, so stopped rather than leave some out (please report this)");
+        // Two heights for a point's one vertex: stopped, never written without them.
+        let mut list = PointList::new(1);
+        let two = Zm::new(Some(vec![1.0, 2.0]), None).unwrap();
+        assert!(list.push((c, Some(two)), [], 0, [Value::Int(1)]).is_break());
+        let e = list.finish().unwrap_err().message("Tool", 1);
+        assert!(e.starts_with("Tool: heights or measures didn't match their vertices"), "{e}");
         // Counted 100, made 10: the layer gets the 10, no room for 100.
         let mut list = PointList::new(100);
         for k in 0..10 {

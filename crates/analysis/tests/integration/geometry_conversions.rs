@@ -281,7 +281,7 @@ fn unsplit_joins_heights_in_the_line_order_and_says_what_it_drops() {
     line(&mut l, &[&[5., 6.]], "same");
     let r = run("unsplitLine", &l);
     let said = zm_losses(&r);
-    assert!(matches!(&said[..], [(LossCode::DroppedZm, text)] if text.starts_with("Unsplit Line: 3 feature(s)")), "{said:?}");
+    assert!(matches!(&said[..], [(LossCode::DroppedZm, text)] if text.starts_with("Unsplit Line: 3 line part(s)")), "{said:?}");
     assert_eq!(heights(&dataset(r)), [None]);
 }
 
@@ -318,14 +318,23 @@ fn points_along_a_line_have_the_height_between_its_vertices() {
     let said = zm_losses(&r);
     // Those halfway along the first edge and the second, and the one a little short of the second's
     // end: a degree of latitude is longer the farther from the equator.
-    assert!(matches!(&said[..], [(LossCode::ApproximatedZm, text)] if text.starts_with("Points Along Lines: 3 point(s)")), "{said:?}");
-    assert!(r.messages.iter().any(|m| m.contains("2 point(s) have no Z or M value")), "{:?}", r.messages);
+    let both = |text: &str| text.starts_with("Points Along Lines: 3 point(s)") && text.contains("; 2 point(s) have no Z or M value");
+    assert!(matches!(&said[..], [(LossCode::ApproximatedZm, text)] if both(text)), "{said:?}");
     let got: Vec<f64> = heights(&dataset(r)).into_iter().map(|z| z.unwrap()[0]).collect();
     assert_eq!(got.len(), 7, "{got:?}");
     // At a vertex its own height, where two meet the one the line leaves with.
     for (got, want) in got.iter().zip([0., 50., 200., 250., 300., f64::NAN, f64::NAN]) {
         assert!((got - want).abs() < 0.1 || (got.is_nan() && want.is_nan()), "{got} {want}");
     }
+    // Between a vertex with a height and one without, nothing is worked out: only the points left
+    // without one are said.
+    let mut part = layer(GeometryType::Polyline);
+    tall(&mut part, Geometry::Line(vec![at(&[0., 1.])]), &[5., f64::NAN], None);
+    let said = zm_losses(&rustgis_analysis::run("pointsAlongLines", &part, &params).unwrap());
+    assert!(
+        matches!(&said[..], [(LossCode::ApproximatedZm, text)] if text.contains("point(s) have no Z") && !text.contains("interpolated")),
+        "{said:?}"
+    );
     // The same line in x and y alone says nothing.
     let mut flat = layer(GeometryType::Polyline);
     flat.ds.push_next(Some(Geometry::Line(vec![at(&[0., 1., 2., 3.])])), vec![]);

@@ -141,7 +141,7 @@ fn with_values(geometry: Geometry, zm: Zm, tool: &str) -> Result<Shape, String> 
 }
 
 /// What a tool says rather than write heights with the wrong vertices.
-fn misplaced(tool: &str) -> String {
+pub(crate) fn misplaced(tool: &str) -> String {
     format!("{tool}: heights or measures didn't match their vertices, so stopped rather than write wrong ones (please report this)")
 }
 
@@ -157,6 +157,22 @@ pub(crate) struct Between {
     pub interpolated: usize,
     /// Places left without one that their feature has elsewhere: an end of their edge has none.
     pub missing: usize,
+}
+
+impl Between {
+    /// What a tool says of the points it placed between vertices, both counts in one notice;
+    /// `None` when each has its line's own height and measure.
+    pub(crate) fn loss(&self, tool: &str) -> Option<LossMessage> {
+        let worked_out = "point(s) between two vertices have a Z or M value (height or measure) interpolated between theirs";
+        let none = "point(s) have no Z or M value (height or measure), as a vertex beside them has none";
+        let text = match (self.interpolated, self.missing) {
+            (0, 0) => return None,
+            (n, 0) => format!("{tool}: {n} {worked_out}"),
+            (0, n) => format!("{tool}: {n} {none}"),
+            (n, without) => format!("{tool}: {n} {worked_out}; {without} {none}"),
+        };
+        Some(LossMessage { code: LossCode::ApproximatedZm, text })
+    }
 }
 
 /// The height and measure `t` of the way (0 to 1) from the first to the second of two vertices of
