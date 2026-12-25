@@ -1,5 +1,7 @@
 use rustgis_analysis::{Inputs, Output};
-use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value};
+use rustgis_data::crs_block::CrsBlock;
+use rustgis_data::loss::LossCode;
+use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, Zm};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -122,4 +124,45 @@ fn rejects_bad_lists_tables_and_mixed_geometry_types() {
     }
     layers.data.get_mut("A").unwrap().push_next(Some(Geometry::Line(vec![vec![Coord::new(0.0, 0.0)]])), vec![]);
     assert!(rustgis_analysis::run("merge", &layers, &json!({"inputs":"A"})).is_err());
+}
+
+/// Heights merged are in the vertical system the layers agree on. When they don't, or one's isn't
+/// known, they are as they were and the result's system is unknown, which is said when it loses a
+/// known one. A layer without heights has no say.
+#[test]
+fn merged_heights_are_in_the_vertical_system_the_layers_agree_on() {
+    let system = |name: &str| {
+        CrsBlock::vertical(
+            &json!({"type": "VerticalCRS", "name": name,
+                "datum": {"type": "VerticalReferenceFrame", "name": name},
+                "coordinate_system": {"subtype": "vertical", "axis": [
+                    {"name": "Height", "abbreviation": "H", "direction": "up", "unit": "metre"}]}})
+            .to_string(),
+        )
+        .unwrap()
+    };
+    let (one, other, unknown) = (Some(system("One")), Some(system("Other")), Some(CrsBlock::unknown()));
+    let merge = |a: &Option<CrsBlock>, b: &Option<CrsBlock>| {
+        let layer = |name: &str, block: &Option<CrsBlock>| {
+            let mut ds = Dataset::new(name, GeometryType::Point, vec![]);
+            let height = Zm::new(Some(vec![5.0]), None).unwrap();
+            ds.push_next_shape(Shape::with_zm(point(1.0).unwrap(), height).ok(), vec![]);
+            ds.crs_block.clone_from(block);
+            (name.to_string(), ds)
+        };
+        let layers = Layers { data: HashMap::from([layer("A", a), layer("B", b)]), ..Default::default() };
+        let r = rustgis_analysis::run("merge", &layers, &json!({"inputs": ["A", "B"]})).unwrap();
+        let said: Vec<_> = r.losses.iter().map(|l| l.code).collect();
+        let Output::Layer(ds) = r.output else { panic!("expected a layer") };
+        assert!(ds.features.rows().all(|row| row.zm().and_then(Zm::z) == Some(&[5.0][..])));
+        (ds.crs_block, said)
+    };
+    let lost = vec![LossCode::DroppedVerticalCrs];
+    assert_eq!(merge(&one, &one), (one.clone(), vec![]));
+    assert_eq!(merge(&None, &None), (None, vec![]));
+    assert_eq!(merge(&unknown, &unknown), (unknown.clone(), vec![]));
+    assert_eq!(merge(&None, &unknown), (unknown.clone(), vec![]));
+    for (a, b) in [(&one, &other), (&one, &unknown), (&one, &None), (&None, &one)] {
+        assert_eq!(merge(a, b), (unknown.clone(), lost.clone()), "{a:?} {b:?}");
+    }
 }

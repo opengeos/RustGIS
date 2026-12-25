@@ -15,6 +15,9 @@ pub enum Heights {
     KeepsUnchanged,
     /// Every one of its inputs having them, it keeps them; otherwise it drops them.
     KeepsIfAllHave,
+    /// It joins its input's features: with them where all those joined had them, otherwise it
+    /// drops them.
+    KeepsIfJoinedHave,
     /// It writes places along its input's edges.
     Interpolates,
     /// It works in x and y.
@@ -30,6 +33,9 @@ impl Heights {
                 "Keeps the heights (Z) and measures (M) of the features it leaves unchanged; drops those of the others, with a notice."
             }
             Heights::KeepsIfAllHave => "Keeps heights (Z) and measures (M) when every input has them; otherwise drops them, with a notice.",
+            Heights::KeepsIfJoinedHave => {
+                "Keeps heights (Z) and measures (M) where every line joined has them; otherwise drops those of the lines joined, with a notice."
+            }
             Heights::Interpolates => "Interpolates heights (Z) and measures (M) along the edges of its input, with a notice.",
             Heights::Drops => "Works in x and y: drops heights (Z) and measures (M), with a notice.",
         }
@@ -45,7 +51,6 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         | "calculateGeometry"
         | "polygonToLine"
         | "splitLineAtVertices"
-        | "unsplitLine"
         | "featureVerticesToPoints"
         | "checkGeometry"
         | "near"
@@ -55,6 +60,7 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         | "getisOrdGiStar" => Heights::Keeps,
         "repairGeometry" => Heights::KeepsUnchanged,
         "merge" => Heights::KeepsIfAllHave,
+        "unsplitLine" => Heights::KeepsIfJoinedHave,
         "pointsAlongLines" => Heights::Interpolates,
         "featureEnvelopeToPolygon"
         | "buffer"
@@ -125,9 +131,13 @@ impl Taken {
     }
 
     /// `geometry`, whose vertices those taken are, with them.
-    pub(crate) fn shape(self, geometry: Geometry, tool: &str) -> Result<Shape, String> {
+    pub(crate) fn shape(mut self, geometry: Geometry, tool: &str) -> Result<Shape, String> {
         if self.z.is_none() && self.m.is_none() {
             return Ok(Shape::flat(geometry));
+        }
+        // `Zm::new` puts the measures after the heights, in the heights' own list.
+        if let (Some(z), Some(m)) = (&mut self.z, &self.m) {
+            z.try_reserve_exact(m.len()).map_err(|e| format!("{tool}: not enough memory for heights and measures: {e}"))?;
         }
         with_values(geometry, Zm::new(self.z, self.m).map_err(|e| format!("{tool}: {e}"))?, tool)
     }
@@ -155,7 +165,8 @@ pub(crate) fn at_vertex(zm: &Zm, vertex: usize) -> Option<Zm> {
 pub(crate) struct Between {
     /// Places given a height or measure worked out between two that differ.
     pub interpolated: usize,
-    /// Places left without one that their feature has elsewhere: an end of their edge has none.
+    /// Places left without one between a vertex that has it and one that doesn't. (At a vertex
+    /// without one, or between two, there was none to lose.)
     pub missing: usize,
 }
 

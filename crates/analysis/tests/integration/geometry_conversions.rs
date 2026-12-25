@@ -1,5 +1,6 @@
 //! Public tool dispatch covers multipart boundaries, selections and endpoint graph semantics.
 use rustgis_analysis::{Inputs, Output, ToolResult};
+use rustgis_data::crs_block::CrsBlock;
 use rustgis_data::loss::LossCode;
 use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, Zm};
 use serde_json::json;
@@ -341,6 +342,46 @@ fn points_along_a_line_have_the_height_between_its_vertices() {
     let r = rustgis_analysis::run("pointsAlongLines", &flat, &params).unwrap();
     assert!(zm_losses(&r).is_empty(), "{:?}", r.losses);
     assert!(dataset(r).features.rows().all(|row| row.zm().is_none()));
+}
+
+/// The heights a tool keeps or works out are in the vertical system its input's are in; a result in
+/// x and y has none to record it of.
+#[test]
+fn a_result_with_heights_records_their_vertical_system() {
+    let mut l = layer(GeometryType::Polyline);
+    let at = |lats: &[f64]| lats.iter().map(|y| Coord::new(10., *y)).collect::<Vec<_>>();
+    tall(&mut l, Geometry::Line(vec![at(&[0., 1., 2.])]), &[1., 2., 3.], None);
+    for block in [None, Some(CrsBlock::unknown()), Some(CrsBlock::vertical(NAVD88).unwrap())] {
+        l.ds.crs_block.clone_from(&block);
+        for (tool, params) in [
+            ("splitLineAtVertices", json!({})),
+            ("unsplitLine", json!({})),
+            ("featureVerticesToPoints", json!({})),
+            ("checkGeometry", json!({})),
+            ("pointsAlongLines", json!({"distance": 50_000, "units": "Meters"})),
+        ] {
+            let r = run_with(tool, &l, params);
+            assert!(r.losses.iter().all(|l| l.code == LossCode::ApproximatedZm), "{tool}: {:?}", r.losses);
+            let ds = dataset(r);
+            assert_eq!(ds.features.any_zm(), !ds.features.is_empty(), "{tool}");
+            assert!(ds.features.is_empty() || ds.crs_block == block, "{tool}: {:?}", ds.crs_block);
+        }
+        let flat = dataset(run_with("buffer", &l, json!({"distance": 1})));
+        assert!(!flat.features.any_zm() && flat.crs_block.is_none());
+    }
+}
+
+/// A PROJJSON vertical system, as a project records one.
+const NAVD88: &str = r#"{"type": "VerticalCRS", "name": "NAVD88 height",
+    "datum": {"type": "VerticalReferenceFrame", "name": "North American Vertical Datum 1988"},
+    "coordinate_system": {"subtype": "vertical", "axis": [
+        {"name": "Gravity-related height", "abbreviation": "H", "direction": "up", "unit": "metre"}]},
+    "id": {"authority": "EPSG", "code": 5703}}"#;
+
+/// Runs `tool` over the layer `input` with `params` beside it.
+fn run_with(tool: &str, l: &Layer, mut params: serde_json::Value) -> ToolResult {
+    params["input"] = json!("input");
+    rustgis_analysis::run(tool, l, &params).unwrap()
 }
 
 /// Every built-in tool that writes features made of its input's says what it does with heights;

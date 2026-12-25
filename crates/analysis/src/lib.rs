@@ -915,7 +915,7 @@ pub fn run(id: &str, inputs: &dyn Inputs, params: &Value) -> Result<ToolResult, 
                 Some((_, runner)) => runner(spec, inputs, &p),
                 None => (spec.run)(inputs, &p),
             };
-            with_zm_note(with_pole_loop_notes(result, spec, inputs, &p), spec, &read, &p)
+            with_vertical_system(with_zm_note(with_pole_loop_notes(result, spec, inputs, &p), spec, &read, &p), spec, &read, &p)
         })
     }))
     .unwrap_or_else(|payload| {
@@ -1027,6 +1027,61 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     Ok(r)
 }
 
+/// A tool's result, the heights in it recorded in the vertical system those it read are in
+/// ([`Dataset::crs_block`]). When the layers it read don't say one and the same, its heights are
+/// recorded as in an unknown one, and a `dropped.vertical-crs` loss says so when any of them was
+/// known: a height is never converted.
+fn with_vertical_system(
+    result: Result<ToolResult, String>,
+    spec: &ToolSpec,
+    inputs: &LoopsRead<'_>,
+    p: &Value,
+) -> Result<ToolResult, String> {
+    use rustgis_data::crs_block::CrsBlock;
+    let mut r = result?;
+    let read: Vec<&Dataset> = inputs.contributing(spec, p).into_iter().filter_map(|read| read.ds).collect();
+    // Most layers record none: then there is nothing to look for in their rows.
+    if read.iter().all(|ds| ds.crs_block.is_none()) {
+        return Ok(r);
+    }
+    let has_z = |ds: &Dataset| ds.features.rows().any(|row| row.zm().is_some_and(|zm| zm.z().is_some()));
+    let mut blocks = read.iter().filter(|ds| ds.crs_block.is_some() || has_z(ds)).map(|ds| ds.crs_block.as_ref());
+    let first = blocks.next().flatten();
+    let same = blocks.all(|block| match (block, first) {
+        (Some(block), Some(first)) => block.same_system(first),
+        (block, first) => block.is_none() && first.is_none(),
+    });
+    let block = if same { first.cloned() } else { Some(CrsBlock::unknown()) };
+    let mut recorded = false;
+    let mut record = |ds: &mut Dataset| {
+        if has_z(ds) {
+            ds.crs_block.clone_from(&block);
+            recorded = true;
+        }
+    };
+    match &mut r.output {
+        Output::Layer(ds) | Output::Update { dataset: ds, .. } => record(ds),
+        Output::Layers(layers) => {
+            for layer in layers {
+                if let OutputLayer::Vector(ds) = layer {
+                    record(ds);
+                }
+            }
+        }
+        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => {}
+    }
+    if recorded && !same && read.iter().any(|ds| ds.crs_block.as_ref().is_some_and(|block| !block.is_unknown())) {
+        r.losses.push(rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedVerticalCrs,
+            text: format!(
+                "{}: the layers it read have heights in different vertical systems, or in one not known: the result's are as they were in each, and its vertical system is recorded as unknown",
+                spec.name
+            ),
+        });
+    }
+    Ok(r)
+}
+
 /// A tool's inputs with the polygons that loop around a pole read as the areas they enclose
 /// ([`pole_loops`], #1354), for the tools that read areas in the analysis plane
 /// ([`READ_AREAS_IN_THE_PLANE`]): each layer the tool names that has such a polygon is given as a
@@ -1054,6 +1109,23 @@ struct ZmRows {
     had: u64,
     /// Those the tool was given without them, as the areas their rings around a pole enclose.
     lost_as_areas: u64,
+}
+
+/// What a [`Contributing`] layer or table is named by.
+#[derive(PartialEq, Eq)]
+enum SourceKey {
+    /// By name, in ASCII lowercase.
+    Layer(String),
+    Table(u32),
+}
+
+/// A layer or table whose geometry reaches a tool's output ([`LoopsRead::contributing`]).
+struct Contributing<'d> {
+    key: SourceKey,
+    /// As the inputs hold it.
+    ds: Option<&'d Dataset>,
+    /// The rows the tool reads, in any order and maybe twice; `None` for all.
+    rows: Option<Vec<usize>>,
 }
 
 impl<'a> LoopsRead<'a> {
@@ -1090,70 +1162,59 @@ impl<'a> LoopsRead<'a> {
         })
     }
 
-    /// How many of the features the run of `spec` with `p` read have heights or measures: of each
-    /// layer or table whose geometry reaches the output ([`contributes_geometry`]), the rows it
-    /// reads ([`Inputs::selection`], [`Inputs::table_selection`], [`Inputs::query_rows`] when
-    /// Check Geometry ignores the selection, or every row when that is empty or
-    /// [`reads_all_rows`]), as the inputs hold them, and those of the pieces of a layer read a
-    /// piece at a time. Checks Cancel every 4096 rows so large inputs don't hold the window.
-    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> Result<ZmRows, String> {
-        #[derive(PartialEq, Eq)]
-        enum SourceKey {
-            Layer(String),
-            Table(u32),
-        }
-        // Each contributing layer or table once, merging row scopes when one input is named by two
-        // parameters (`None` for all rows).
-        let mut reads: Vec<(SourceKey, Option<&Dataset>, Option<Vec<usize>>)> = Vec::new();
-        let pieced = self.pieced_zm.borrow();
+    /// Each layer or table whose geometry reaches the output of the run of `spec` with `p`
+    /// ([`contributes_geometry`]), once, with the rows it reads ([`Inputs::selection`],
+    /// [`Inputs::table_selection`], [`Inputs::query_rows`] when Check Geometry ignores the
+    /// selection, or every row when that is empty or [`reads_all_rows`]): those of both when two
+    /// parameters name it.
+    fn contributing(&self, spec: &ToolSpec, p: &Value) -> Vec<Contributing<'a>> {
+        let mut reads: Vec<Contributing<'a>> = Vec::new();
         let ignored_selection = spec.id == "checkGeometry" && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
-        fn push_source<'d>(
-            reads: &mut Vec<(SourceKey, Option<&'d Dataset>, Option<Vec<usize>>)>,
-            key: SourceKey,
-            ds: Option<&'d Dataset>,
-            selected: &[usize],
-            all_rows: bool,
-        ) {
+        let mut push = |key: SourceKey, ds: Option<&'a Dataset>, selected: &[usize], all_rows: bool| {
             let these = if selected.is_empty() || all_rows { None } else { Some(selected.to_vec()) };
-            match reads.iter_mut().find(|(k, ..)| *k == key) {
-                Some((_, _, rows)) => match (rows.as_mut(), these) {
+            match reads.iter_mut().find(|read| read.key == key) {
+                Some(read) => match (read.rows.as_mut(), these) {
                     (Some(rows), Some(these)) => rows.extend(these),
-                    (Some(_), None) => *rows = None,
+                    (Some(_), None) => read.rows = None,
                     (None, _) => {}
                 },
-                None => reads.push((key, ds, these)),
+                None => reads.push(Contributing { key, ds, rows: these }),
             }
-        }
-        let push_layer = |reads: &mut Vec<_>, name: &str, all_rows: bool| {
-            let key = SourceKey::Layer(name.to_ascii_lowercase());
-            let ds = self.inner.dataset(name);
-            let selected = if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
-            push_source(reads, key, ds, selected, all_rows);
         };
+        let rows_of = |name: &str| if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
         for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name, p)) {
             let Some(val) = p.get(param.name) else { continue };
             let all_rows = reads_all_rows(spec.id, param.name);
             match param.kind {
                 ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer => {
                     if let Some(name) = val.as_str() {
-                        push_layer(&mut reads, name, all_rows);
+                        push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name), all_rows);
                     } else if let Some(id) = val.as_u64().and_then(|id| u32::try_from(id).ok()) {
-                        push_source(&mut reads, SourceKey::Table(id), self.inner.table(id), self.inner.table_selection(id), all_rows);
+                        push(SourceKey::Table(id), self.inner.table(id), self.inner.table_selection(id), all_rows);
                     }
                 }
                 ParamKind::VectorLayers => {
                     if let Ok(names) = layer_list(val) {
                         for name in names {
-                            push_layer(&mut reads, name, all_rows);
+                            push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name), all_rows);
                         }
                     }
                 }
                 _ => {}
             }
         }
+        reads
+    }
+
+    /// How many of the features the run of `spec` with `p` read have heights or measures: of each
+    /// layer or table whose geometry reaches the output ([`LoopsRead::contributing`]), as the
+    /// inputs hold them, and those of the pieces of a layer read a piece at a time. Checks Cancel
+    /// every 4096 rows so large inputs don't hold the window.
+    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> Result<ZmRows, String> {
+        let pieced = self.pieced_zm.borrow();
         let (mut n, mut lost_as_areas) = (0u64, 0u64);
         let mut seen_rows = 0usize;
-        for (key, ds, rows) in reads {
+        for Contributing { key, ds, rows } in self.contributing(spec, p) {
             // The copy the tool was given, where some polygons were read as other areas.
             let given = match &key {
                 SourceKey::Layer(layer) => self.read.iter().find(|(k, _)| k == layer).map(|(_, copy)| copy),
@@ -1543,7 +1604,12 @@ pub fn run_resolved(
                     Some(runner) => runner(tool.spec, inputs, &params),
                     None => (tool.spec.run)(inputs, &params),
                 };
-                with_zm_note(with_pole_loop_notes(result, tool.spec, inputs, &params), tool.spec, &read, &params)
+                with_vertical_system(
+                    with_zm_note(with_pole_loop_notes(result, tool.spec, inputs, &params), tool.spec, &read, &params),
+                    tool.spec,
+                    &read,
+                    &params,
+                )
             })
         }))
         .unwrap_or_else(|payload| {
