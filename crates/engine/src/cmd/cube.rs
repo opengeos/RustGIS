@@ -636,6 +636,7 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         // The first layer's grid, which the others are put on.
         let mut first: Option<Arc<Raster>> = None;
         let mut grids = false;
+        let mut sources = Vec::with_capacity(list.len());
         for (k, v) in list.iter().enumerate() {
             let id = s.layer_id(&json!({ "layer": v }))?;
             let l = s.map().layer(id).ok_or("no such layer")?;
@@ -674,7 +675,13 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
                     rustgis_data::time::format(date, "YYYY-MM-DD")
                 ));
             }
+            sources.push((id, l.name.as_str()));
             items.push((date, r, band));
+        }
+        if let Some(message) =
+            super::raster::overview_inputs(sources.into_iter().zip(&items).map(|((id, name), (_, raster, _))| (id, name, raster.as_ref())))
+        {
+            s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, message);
         }
         let mut stack = Stack::new(items, common_label(&label));
         stack.grid = first.filter(|_| grids);
@@ -737,7 +744,11 @@ pub fn cube_from(s: &mut Session, p: &Value, needs: Needs) -> Result<Box<dyn Tim
         }
         items.push((date, r.clone(), b));
     }
-    Ok(Box::new(Stack::new(items, l.name.clone())))
+    let stack = Stack::new(items, l.name.clone());
+    if let Some(message) = super::raster::overview_inputs([((), l.name.as_str(), r.as_ref())]) {
+        s.notify_loss(rustgis_data::loss::LossCode::ApproximatedOverview, message);
+    }
+    Ok(Box::new(stack))
 }
 
 /// A stack's layer's date when no `dates` are given: the one in its name, or else in its file's

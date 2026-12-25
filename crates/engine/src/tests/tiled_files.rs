@@ -2794,3 +2794,44 @@ fn streamed_tile_writes_keep_their_io_cause() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+#[test]
+fn raster_commands_report_the_used_preview() {
+    use rustgis_data::loss::LossCode;
+
+    let d = dir("command-overview");
+    let path = checkerboard(&d);
+    let mut outcomes = Vec::new();
+    for tiled in [false, true] {
+        let mut s = Session::new(Project::default());
+        let add = |s: &mut Session| s.run("layer.addData", &json!({"path": path})).unwrap();
+        if tiled {
+            let _held = HeldWhole::at(1_000_000);
+            add(&mut s);
+        } else {
+            add(&mut s);
+        }
+        assert_eq!(raster(&s, "checks").tiled, tiled);
+        s.run("imagery.workspace", &json!({"kind": "ortho", "name": "Scene", "images": ["checks"]})).unwrap();
+        let expected = "1 raster input used at reduced resolution: checks (512 × 512 overview of 1024 × 1024)";
+        for (id, params) in [
+            ("imagery.mesh", json!({"layer": "checks", "step": 32})),
+            ("imagery.mesh", json!({"layer": "checks", "step": 32, "path": d.join("mesh.obj")})),
+            ("imagery.mosaic", json!({"name": "Scene"})),
+            ("cube.reduce", json!({"layer": "checks", "dates": [2020, 2021, 2022], "stat": "mean"})),
+            ("cube.reduce", json!({"layers": ["checks", "checks"], "dates": [2020, 2021], "stat": "mean"})),
+        ] {
+            let mark = s.notice_mark();
+            s.run(id, &params).unwrap();
+            let got = s
+                .notices_since(mark)
+                .iter()
+                .filter(|n| n.loss() == Some(LossCode::ApproximatedOverview))
+                .map(|n| n.text.clone())
+                .collect::<Vec<_>>();
+            outcomes.push((id, tiled, got, if tiled { vec![expected.to_string()] } else { vec![] }));
+        }
+    }
+    let failures: Vec<_> = outcomes.into_iter().filter(|(_, _, got, expected)| got != expected).collect();
+    assert!(failures.is_empty(), "{failures:#?}");
+}
