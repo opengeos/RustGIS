@@ -1503,7 +1503,15 @@ pub enum ZmHeld {
 impl ZmHeld {
     /// What a file of the extension or text format `format` holds as RustGIS writes it.
     pub fn of(format: &str) -> ZmHeld {
-        if format.eq_ignore_ascii_case("geojson") { ZmHeld::Heights } else { ZmHeld::Neither }
+        match format.to_ascii_lowercase().as_str() {
+            "geojson" | "json" => ZmHeld::Heights,
+            _ => ZmHeld::Neither,
+        }
+    }
+
+    /// How many of `rows` have heights or measures that writing them leaves out.
+    pub(crate) fn left_out<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.leaves_out(zm))).count()
     }
 
     /// Whether writing `zm` leaves out some of it.
@@ -1522,7 +1530,7 @@ impl ZmHeld {
 pub fn zm_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target: &str, held: ZmHeld) -> Option<loss::Note> {
     let (mut names, mut n) = (Vec::new(), 0usize);
     for ds in layers {
-        let lost = ds.features.rows().filter(|row| row.zm().is_some_and(|zm| held.leaves_out(zm))).count();
+        let lost = held.left_out(ds.features.rows());
         if lost > 0 {
             names.push(ds.name.as_str());
             n = n.saturating_add(lost);
@@ -1533,6 +1541,14 @@ pub fn zm_left_out_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, targe
         [one] => (*one).to_string(),
         many => layer_list(many),
     };
+    zm_left_out_of(&whose, n, target, held)
+}
+
+/// [`zm_left_out_note`] for `n` features of `whose`, counted as they were written a chunk at a time.
+pub(crate) fn zm_left_out_of(whose: &str, n: usize, target: &str, held: ZmHeld) -> Option<loss::Note> {
+    if n == 0 {
+        return None;
+    }
     let (what, holds) = match held {
         ZmHeld::Heights => ("M values (measures)", "x, y and heights only"),
         ZmHeld::Neither | ZmHeld::Both => ("Z or M values (heights or measures)", "x and y only"),
