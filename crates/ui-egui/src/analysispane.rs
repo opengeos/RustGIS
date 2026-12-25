@@ -124,6 +124,11 @@ pub struct Workflow {
     /// The row whose two points the Georeference pick is giving again (#5493): its two clicks (the image, then the map)
     /// rewrite that row instead of adding one, and then the pick ends. `None` is the pick that adds rows.
     georef_edit: Option<usize>,
+    /// The row the user selected by clicking one of its marks (#5794).
+    georef_selected: Option<usize>,
+    /// The row the pointer is over in the table, and the row of the mark it is over on the map, as of the last frame (#5794).
+    georef_hover_row: Option<usize>,
+    georef_hover_mark: Option<usize>,
     /// What the latest Check Fit or Compare All was asked of (layer, transformation, points): its
     /// residuals and CRS note show beside the points while the table still holds them.
     georef_fit: Option<(String, String, GeorefRows)>,
@@ -598,7 +603,7 @@ fn georef_fitted(app: &RustGisApp) -> bool {
 /// The table's rows as marks on the map while the Georeference section shows (#5324).
 pub(crate) fn georef_marks(app: &RustGisApp) -> Vec<crate::georefmarks::Mark> {
     // Not while Pick and Apply refuse the table's system for this map: its places would land where no point is.
-    if app.ui.right != Some(crate::RightPane::Workflows) || app.workflow.section != "georeference" || georef_entry_error(app).is_some() {
+    if !georef_shows_marks(app) {
         return Vec::new();
     }
     // Without the scan's pixels only the image points are left out: the map points and residual lines still show.
@@ -705,6 +710,7 @@ fn georef_load_saved(app: &mut RustGisApp) {
     let owner = georef_active_raster(app).map(|l| (app.session.map().instance_id(), l.instance_id()));
     let w = &mut app.workflow;
     w.georef = rows;
+    w.georef_selected = None;
     w.georef_owner = owner;
     w.georef_table_crs = Some(crs);
     w.transform = label.into();
@@ -1191,6 +1197,53 @@ fn forget_georef_answer(w: &mut Workflow) {
     }
 }
 
+/// A click on a mark of the table's rows (`hit`, from [`georef_mark_at`]) selects its row (#5794) and returns `true`. While a
+/// pick still waits for its clicks the click is the pick's instead and places a point (the map takes the pick's click first;
+/// this keeps the rule in one place). A click on the empty map (no `hit`) keeps the selection.
+pub(crate) fn georef_click_mark(app: &mut RustGisApp, hit: Option<(usize, bool)>) -> bool {
+    if app.workflow.pick.as_ref().is_some_and(|p| p.points.len() < p.needed) {
+        return false;
+    }
+    let Some((row, _)) = hit else { return false };
+    app.workflow.georef_selected = Some(row);
+    true
+}
+
+/// A row taken out moves the selection of a later one up with it and ends the selection of its own.
+fn georef_selected_after_removal(w: &mut Workflow, removed: Option<usize>) {
+    match (removed, w.georef_selected) {
+        (Some(r), Some(s)) if r == s => w.georef_selected = None,
+        (Some(r), Some(s)) if r < s => w.georef_selected = Some(s - 1),
+        _ => {}
+    }
+}
+
+/// The mark under the pointer (`hit`, from [`georef_mark_at`]; none when the pointer is off the marks or the map): its row is
+/// the one the table shows hovered.
+pub(crate) fn georef_set_hover(app: &mut RustGisApp, hit: Option<(usize, bool)>) {
+    app.workflow.georef_hover_mark = hit.map(|(row, _)| row);
+}
+
+/// Whether the section shows the table's marks on the map (#5324).
+fn georef_shows_marks(app: &RustGisApp) -> bool {
+    app.ui.right == Some(crate::RightPane::Workflows) && app.workflow.section == "georeference" && georef_entry_error(app).is_none()
+}
+
+/// The rows whose marks and table row are emphasised (#5794): the row under the pointer in the table, the row of the mark
+/// under it on the map and the selected one, in order and once each. None while the marks aren't shown, and no row that
+/// isn't in the table.
+pub(crate) fn georef_emphasis(app: &RustGisApp) -> Vec<usize> {
+    if !georef_shows_marks(app) {
+        return Vec::new();
+    }
+    let w = &app.workflow;
+    let mut rows: Vec<usize> =
+        [w.georef_hover_row, w.georef_hover_mark, w.georef_selected].into_iter().flatten().filter(|r| *r < w.georef.len()).collect();
+    rows.sort_unstable();
+    rows.dedup();
+    rows
+}
+
 /// Ends the edit of a row, with the pick that was giving it its points: only an edit ends it, a pick that adds rows stays.
 fn georef_end_edit(w: &mut Workflow) {
     if w.georef_edit.take().is_some() {
@@ -1207,9 +1260,11 @@ fn georef_edit_after_removal(w: &mut Workflow, removed: Option<usize>) {
     }
 }
 
-/// Ends the edit of a row (and its pick) from outside the pane: Esc and the tools are taken by the shortcuts before it draws.
+/// Ends the edit of a row (and its pick) and the selection of one (#5794) from outside the pane: Esc and the tools are taken by
+/// the shortcuts before it draws.
 pub(crate) fn georef_cancel_edit(w: &mut Workflow) {
     georef_end_edit(w);
+    w.georef_selected = None;
 }
 
 /// The scan a mark's drag was started on: its map, its layer and whether it is fitted, as the marks are placed by that. The
@@ -1291,6 +1346,7 @@ fn forget_other_projects_points(app: &mut RustGisApp) {
         forget_georef_answer(w);
         (w.result, w.error) = (result, error);
         (w.georef, w.georef_owner, w.georef_gone, w.georef_table_crs, w.georef_crs_replace) = (Vec::new(), None, None, None, None);
+        w.georef_selected = None;
         // The layer the section showed is the closed project's too: a same-named raster of the new one isn't chosen by it.
         w.layer.clear();
     }
@@ -1313,6 +1369,7 @@ fn georef_claim(app: &mut RustGisApp) {
             forget_georef_answer(w);
         }
         w.georef_owner = None;
+        w.georef_selected = None;
         return;
     }
     match w.georef_owner {
@@ -1368,6 +1425,7 @@ fn show_georeference(app: &mut RustGisApp, key: (u64, u64)) -> Result<(), String
     let owner_changed = w.georef_owner != Some(key);
     if owner_changed {
         w.georef.clear();
+        w.georef_selected = None;
         w.georef_crs_replace = None;
     }
     w.georef_owner = Some(key);
@@ -1508,8 +1566,9 @@ fn georef_table(
     residuals: Option<&[Value]>,
     heads: &[String; 4],
     projected: bool,
-) -> (Option<usize>, Option<usize>) {
-    let (mut remove, mut edit) = (None, None);
+    emphasis: &[usize],
+) -> (Option<usize>, Option<usize>, Option<usize>) {
+    let (mut remove, mut edit, mut hovered) = (None, None, None);
     if rows.is_empty() {
         ui.label(egui::RichText::new(tl!("No control points yet.")).small().weak());
     } else {
@@ -1559,6 +1618,8 @@ fn georef_table(
                 body.rows(height, rows.len(), |mut row| {
                     let i = row.index();
                     let Some((on, cells)) = rows.get_mut(i) else { return };
+                    // The row of a hovered or selected mark shows as selected: its marks have their ring (#5794).
+                    row.set_selected(emphasis.contains(&i));
                     row.col(|ui| {
                         // The point's number is beside its box, as the errors name it ("Point 3: ...").
                         let n = (i + 1).to_string();
@@ -1611,6 +1672,9 @@ fn georef_table(
                             remove = Some(i);
                         }
                     });
+                    if row.response().contains_pointer() {
+                        hovered = Some(i);
+                    }
                 });
             });
     }
@@ -1618,7 +1682,7 @@ fn georef_table(
     if let Some(i) = remove {
         rows.remove(i);
     }
-    (edit, remove)
+    (edit, remove, hovered)
 }
 
 /// The `transform` a choice sends for `points` control points: none for shift and scale, and for
@@ -3028,13 +3092,23 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
             let heads = georef_heads(georef_entry_crs(app));
             let residuals = app.workflow.result.as_ref().filter(|_| fitted).and_then(|r| r["residuals"].as_array());
             let projected = !crate::georefcrs::is_degrees(georef_entry_crs(app));
-            let (edit, removed) =
-                georef_table(ui, &mut app.workflow.georef, app.workflow.georef_edit, residuals.map(Vec::as_slice), &heads, projected);
+            let emphasis = georef_emphasis(app);
+            let (edit, removed, hovered) = georef_table(
+                ui,
+                &mut app.workflow.georef,
+                app.workflow.georef_edit,
+                residuals.map(Vec::as_slice),
+                &heads,
+                projected,
+                &emphasis,
+            );
+            app.workflow.georef_hover_row = hovered;
             if residuals.is_some() || compared {
                 let note = crate::i18n::fmt("Residuals in map units are in {crs}", &[("crs", &georef_entry_crs(app).label())]);
                 ui.label(egui::RichText::new(note).small().weak());
             }
             georef_edit_after_removal(&mut app.workflow, removed);
+            georef_selected_after_removal(&mut app.workflow, removed);
             if let Some(row) = edit {
                 georef_toggle_edit(&mut app.workflow, row);
             }
@@ -5541,6 +5615,152 @@ mod tests {
         let marks = georef_marks(&app);
         assert_eq!(marks[0].map, Some(image), "row 1's map point is where row 2's image point is");
         assert_eq!(georef_mark_at(&app, to_screen(image).unwrap(), to_screen), Some((1, false)));
+    }
+
+    /// Two typed rows on the 2 × 2 scan, and a screen where a degree is 100 pixels: the places of row 1's marks and row 2's.
+    fn two_rows_on_screen(app: &mut RustGisApp) -> (fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>, [egui::Pos2; 4]) {
+        fn to_screen(c: rustgis_engine::geom::Coord) -> Option<egui::Pos2> {
+            Some(egui::pos2(c.x as f32 * 100.0, c.y as f32 * 100.0))
+        }
+        let (a, _) = two_rasters(app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        type_points(app);
+        app.workflow.georef[0].1 = ["0.5".into(), "0.5".into(), "3".into(), "4".into()];
+        app.workflow.georef.push((true, ["1.5".into(), "1.5".into(), "7".into(), "8".into()]));
+        let marks = georef_marks(app);
+        let at = |m: Option<rustgis_engine::geom::Coord>| to_screen(m.expect("drawn")).unwrap();
+        let places = [at(marks[0].image), at(marks[0].map), at(marks[1].image), at(marks[1].map)];
+        (to_screen, places)
+    }
+
+    /// A click at `at`: the mark under it, as the map finds it, and what the click does with it.
+    fn click_mark(app: &mut RustGisApp, at: egui::Pos2, to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>) -> bool {
+        let hit = georef_mark_at(app, at, to_screen);
+        georef_click_mark(app, hit)
+    }
+
+    /// The pointer at `at` (`None`: off the map).
+    fn hover_mark(app: &mut RustGisApp, at: Option<egui::Pos2>, to_screen: impl Fn(rustgis_engine::geom::Coord) -> Option<egui::Pos2>) {
+        let hit = at.and_then(|at| georef_mark_at(app, at, to_screen));
+        georef_set_hover(app, hit);
+    }
+
+    /// #5794: a click on a mark selects its row; a click on the empty map leaves the selection; another mark takes it.
+    #[test]
+    fn a_click_on_a_mark_selects_its_row_and_only_another_mark_changes_it() {
+        let mut app = RustGisApp::with_sample();
+        let (to_screen, [image1, map1, image2, _]) = two_rows_on_screen(&mut app);
+        assert_eq!(app.workflow.georef_selected, None);
+        assert!(!click_mark(&mut app, egui::pos2(-500.0, -500.0), to_screen), "the empty map is not a mark");
+        assert_eq!(app.workflow.georef_selected, None);
+        assert!(click_mark(&mut app, image2 + egui::vec2(3.0, 0.0), to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(1));
+        assert!(!click_mark(&mut app, egui::pos2(-500.0, -500.0), to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(1), "a click on nothing keeps the selection");
+        // The map mark of a row selects the row as its image mark does.
+        assert!(click_mark(&mut app, map1, to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(0));
+        assert!(click_mark(&mut app, image1, to_screen));
+        assert_eq!(app.workflow.georef_selected, Some(0));
+    }
+
+    /// #5794: while a pick (Pick on Map, or a row's Edit) waits for its clicks the click is the pick's: nothing is selected.
+    #[test]
+    fn a_click_that_a_pick_waits_for_selects_nothing() {
+        let mut app = RustGisApp::with_sample();
+        let (to_screen, [image1, ..]) = two_rows_on_screen(&mut app);
+        georef_toggle_edit(&mut app.workflow, 1);
+        assert!(!click_mark(&mut app, image1, to_screen), "the edit's click places the point");
+        assert_eq!(app.workflow.georef_selected, None);
+        georef_end_edit(&mut app.workflow);
+        app.workflow.pick = Some(Pick { purpose: GCP_PURPOSE, needed: 2, points: Vec::new() });
+        assert!(!click_mark(&mut app, image1, to_screen), "Pick on Map's click adds a row");
+        assert_eq!(app.workflow.georef_selected, None);
+        app.workflow.pick = None;
+        assert!(click_mark(&mut app, image1, to_screen));
+    }
+
+    /// #5794: the selection follows its row when an earlier one is removed, goes with its own row, and Esc ends it.
+    #[test]
+    fn the_selection_follows_its_row_and_ends_with_it_or_with_esc() {
+        let mut app = RustGisApp::with_sample();
+        let (_to_screen, _) = two_rows_on_screen(&mut app);
+        app.workflow.georef.push((true, ["1".into(), "1".into(), "5".into(), "6".into()]));
+        app.workflow.georef.push((true, ["1".into(), "1".into(), "6".into(), "7".into()]));
+        let w = &mut app.workflow;
+        w.georef_selected = Some(2);
+        w.georef.remove(0);
+        georef_selected_after_removal(w, Some(0));
+        assert_eq!(w.georef_selected, Some(1), "an earlier row's removal moves it up");
+        w.georef.remove(2);
+        georef_selected_after_removal(w, Some(2));
+        assert_eq!(w.georef_selected, Some(1), "a later row's removal changes nothing");
+        w.georef.remove(1);
+        georef_selected_after_removal(w, Some(1));
+        assert_eq!(w.georef_selected, None, "its own row's removal ends it");
+        w.georef_selected = Some(0);
+        georef_cancel_edit(w);
+        assert_eq!(w.georef_selected, None, "Esc ends it");
+    }
+
+    /// #5794: Esc is the shortcut of the Explore tool, and any tool chosen ends the selection as it ends a row's Edit.
+    #[test]
+    fn choosing_a_tool_ends_the_selection() {
+        let mut app = RustGisApp::with_sample();
+        let _ = two_rows_on_screen(&mut app);
+        app.workflow.georef_selected = Some(1);
+        app.run("tool.set", json!({"tool": "select"})).unwrap();
+        assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// #5794: a selection ends with the table it belongs to: an emptied table, another project.
+    #[test]
+    fn the_selection_ends_with_its_table() {
+        let mut app = RustGisApp::with_sample();
+        let _ = two_rows_on_screen(&mut app);
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(1);
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, Some(1), "a claim over the same table keeps it");
+        app.workflow.georef.clear();
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, None, "an emptied table");
+        type_points(&mut app);
+        app.workflow.georef_selected = Some(0);
+        app.run("project.new", json!({"name": "Fresh"})).unwrap();
+        georef_claim(&mut app);
+        assert_eq!(app.workflow.georef_selected, None, "another project");
+    }
+
+    /// #5794: the rows emphasised are the hovered row, the row of the hovered mark and the selected one; none outside the
+    /// section, where no mark is drawn, and never a row that is not there.
+    #[test]
+    fn emphasis_is_the_hovered_row_and_mark_and_the_selected_row_while_the_marks_show() {
+        let mut app = RustGisApp::with_sample();
+        let (to_screen, [image1, _, _, map2]) = two_rows_on_screen(&mut app);
+        assert!(georef_emphasis(&app).is_empty());
+        app.workflow.georef_hover_row = Some(1);
+        assert_eq!(georef_emphasis(&app), [1], "a hovered row");
+        app.workflow.georef_hover_row = None;
+        hover_mark(&mut app, Some(image1), to_screen);
+        assert_eq!(georef_emphasis(&app), [0], "a hovered mark");
+        hover_mark(&mut app, Some(map2), to_screen);
+        assert_eq!(georef_emphasis(&app), [1]);
+        hover_mark(&mut app, Some(egui::pos2(-500.0, -500.0)), to_screen);
+        assert!(georef_emphasis(&app).is_empty(), "the pointer left the mark");
+        app.workflow.georef_selected = Some(0);
+        app.workflow.georef_hover_row = Some(1);
+        assert_eq!(georef_emphasis(&app), [0, 1]);
+        app.workflow.georef_selected = Some(9);
+        app.workflow.georef_hover_row = Some(9);
+        assert!(georef_emphasis(&app).is_empty(), "no row, no emphasis");
+        app.workflow.georef_selected = Some(0);
+        app.ui.right = None;
+        assert!(georef_emphasis(&app).is_empty(), "the marks don't show");
+        // And a pointer that is on no map clears the mark hover (the map isn't under it).
+        app.ui.right = Some(crate::RightPane::Workflows);
+        hover_mark(&mut app, None, to_screen);
+        assert_eq!(app.workflow.georef_hover_mark, None);
     }
 
     /// #5625: a new project (or an opened one) has not the map the points were typed for: the table goes with it, where a

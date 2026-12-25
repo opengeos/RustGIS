@@ -2932,7 +2932,11 @@ commands described here aren't on the tab or part of the extension, and run whet
   mark of a row can be dragged (Esc drops the drag) to move that point: letting go writes the column and row of
   the file's pixel under it, and Apply fits again. The blue square, the row's place on the map, is dragged the same
   way and writes its x and y. A row's **Edit** button takes its two points again with two clicks on the map (the
-  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. A fit saved
+  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. Hovering a
+  row of the table rings its two marks and thickens its residual line, and hovering a mark highlights its row; a click
+  on a mark selects its row, which stays emphasised until another mark is clicked, Esc is pressed or another tool is
+  chosen, the row is removed or the table is emptied, replaced or changes layer or project (a click on the empty map
+  keeps it). While a pick or a row's Edit waits for its clicks, a click places the point and selects nothing. A fit saved
   before RustGIS kept the file's own size can be picked and drawn only on a square scan; the pane says why
   when it draws no image points, and **Load Fit's Points** (shown while nothing is typed in the table) puts the
   points it was fitted with back in it, with their system and transformation, so Apply makes the fit anew. Apply
