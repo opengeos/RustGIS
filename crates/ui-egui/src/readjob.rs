@@ -3000,8 +3000,6 @@ mod tests {
             ("profile.create", "Profile pane owns the chart job. Inline by ID (#5705)"),
             ("profile.crossSection", "Profile pane owns the chart job. Inline by ID (#5705)"),
             ("script.run", "Script pane prepares a copy. Inline by ID (#5705)"),
-            ("share.analyzeGeoLens", "Runs inline by ID (#5705)"),
-            ("share.publishGeoLens", "Runs inline by ID (#5705)"),
         ];
 
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
