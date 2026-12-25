@@ -1402,10 +1402,12 @@ fn georef_claim(app: &mut RustGisApp) {
             None => {
                 forget_georef_answer(w);
                 w.georef_owner = map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id()));
+                w.georef_selected = None;
             }
         },
         None => {
             w.georef_owner = map.layer_by_name(&w.layer).filter(|l| l.is_raster()).map(|l| (map.instance_id(), l.instance_id()));
+            w.georef_selected = None;
         }
     }
 }
@@ -5747,6 +5749,21 @@ mod tests {
         georef_claim(&mut app);
         app.workflow.georef_selected = Some(0);
         georef_layer_picked(&mut app, "scan B");
+        assert_eq!(app.workflow.georef_selected, None);
+    }
+
+    /// #5794: the layer a blank row was typed for removed, the pane takes another raster: the selection does not follow.
+    #[test]
+    fn the_selection_ends_when_the_pane_takes_another_layer_for_a_blank_row() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        app.workflow.georef.push((true, Default::default()));
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        app.session.map_mut().remove_layers(&[a]);
+        app.workflow.layer = "scan B".into();
+        georef_claim(&mut app);
         assert_eq!(app.workflow.georef_selected, None);
     }
 
