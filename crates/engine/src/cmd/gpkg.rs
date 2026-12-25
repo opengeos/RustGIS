@@ -349,10 +349,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 // A row a trigger removed leaves the layer with it, its heights and measures too:
                 // said here, unlike the rows the save itself deletes, which were asked for.
                 removed_zm = rustgis_data::ZmHeld::Neither.left_out(
-                    l.dataset
-                        .features
-                        .rows()
-                        .filter(|r| saved_rows.removed.binary_search(&r.id()).is_ok() && !deleted.contains(&r.id())),
+                    l.dataset.features.rows().filter(|r| saved_rows.removed.binary_search(&r.id()).is_ok() && !deleted.contains(&r.id())),
                 );
                 l.dataset.features.retain_rows(|f| saved_rows.removed.binary_search(&f.id()).is_err());
                 if l.dataset.features.len() != before {
