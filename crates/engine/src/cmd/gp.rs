@@ -10050,8 +10050,10 @@ mod batch_tests {
         // A loss of measures has its code, so it is said as one loss notice for the batch.
         let notice = s.notices_since(mark).iter().find(|n| n.text.contains("more numbers")).unwrap();
         assert_eq!(notice.loss(), Some(rustgis_data::loss::LossCode::DroppedZm));
-        assert!(notice.text.starts_with("gp.batch: 4 loss report(s) (4 inputs ("), "{}", notice.text);
-        assert!(!notice.text.contains("(×"), "{}", notice.text);
+        // Beside it, that Buffer's results don't have the heights read.
+        assert!(notice.text.starts_with("gp.batch: 8 loss report(s) (Buffer: 1 feature(s) it read had Z or M values"), "{}", notice.text);
+        assert!(notice.text.contains("(×4); 4 inputs ("), "{}", notice.text);
+        assert_eq!(notice.text.matches("(×").count(), 1, "{}", notice.text);
         assert!(notice.text.contains("file_1.geojson"));
         assert!(notice.text.contains("file_2.geojson"));
         assert!(notice.text.contains("file_3.geojson"));
@@ -10069,7 +10071,7 @@ mod batch_tests {
         let mark = s.notice_mark();
         s.run("gp.batch", &json!({"tool": "buffer", "inputs": [&files[0], &files[0]], "params": {"distance": 5}})).unwrap();
         let twice = s.notices_since(mark).iter().find(|n| n.text.contains("more numbers")).unwrap().text.clone();
-        assert!(twice.starts_with("gp.batch: 2 loss report(s) (1 input ("), "{twice}");
+        assert!(twice.starts_with("gp.batch: 4 loss report(s) (Buffer: "), "{twice}");
 
         let _ = std::fs::remove_dir_all(root);
     }

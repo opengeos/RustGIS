@@ -4354,15 +4354,8 @@ fn geojson_feature_workspace(feature: &Json) -> (usize, usize) {
     (decoded, geometry)
 }
 
-/// Whether a feature's geometry has a number past the second in any position (a height), a
-/// GeometryCollection of one member included: what a reader in x and y alone drops.
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn geojson_has_z(f: &Json) -> bool {
-    f.get("geometry").is_some_and(|g| geojson_zm_positions(g) > 0)
-}
-
 /// Whether a feature's geometry has a number past the third in any position, which reading drops.
-fn geojson_has_extra(f: &Json) -> bool {
+pub(crate) fn geojson_has_extra(f: &Json) -> bool {
     f.get("geometry").is_some_and(|g| geojson_extra_positions(g) > 0)
 }
 
@@ -4480,7 +4473,7 @@ fn merge_shapes(members: Vec<Shape>) -> Result<Option<Shape>> {
 }
 
 /// A feature's geometry with its heights: `Ok(None)` for none, `Err` for one that can't be read.
-fn geojson_shape(f: &Json) -> std::result::Result<Option<Shape>, ()> {
+pub(crate) fn geojson_shape(f: &Json) -> std::result::Result<Option<Shape>, ()> {
     match f.get("geometry").filter(|g| !g.is_null()) {
         None => Ok(None),
         Some(g) => shape_from_geojson(g).map(Some).ok_or(()),
@@ -5043,9 +5036,14 @@ fn settle_geojson(
     // Last, as a source read in place notes it.
     if extra > 0 {
         ds.zm_dropped = true;
-        report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, extra_numbers_note(extra)));
+        report.messages.push(extra_numbers_dropped(extra));
     }
     Ok((ds, report))
+}
+
+/// [`extra_numbers_note`] as the `dropped.zm` loss it is.
+pub(crate) fn extra_numbers_dropped(features: usize) -> crate::loss::Note {
+    crate::loss::Note::loss(crate::loss::LossCode::DroppedZm, extra_numbers_note(features))
 }
 
 /// What a read of GeoJSON says of the `features` with a number past the height in a position: the
@@ -12798,9 +12796,9 @@ mod tests {
     }
 
     #[test]
-    fn geojson_split_marks_only_geometry_types_with_heights() {
+    fn geojson_split_marks_only_geometry_types_with_dropped_numbers() {
         let mixed = r#"{"type":"GeometryCollection","geometries":[
-            {"type":"Point","coordinates":[1,2,3]},
+            {"type":"Point","coordinates":[1,2,3,4]},
             {"type":"Polygon","coordinates":[[[4,4],[5,4],[5,5],[4,4]]]}]}"#;
         let (ds, report) = read_geojson_for_import(mixed, "sites").unwrap();
         assert_eq!(report.split.len(), 1);
@@ -12810,7 +12808,7 @@ mod tests {
         let loss = crate::loss::LossCode::DroppedZm;
         let notices: Vec<_> = report.messages.iter().filter(|m| m.loss == Some(loss)).collect();
         assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].as_str(), crate::zm_note(Some(1)));
+        assert_eq!(notices[0].as_str(), extra_numbers_note(1));
     }
 
     /// A whole-valued Double is read as Integer only when the header declares no decimals for it;
@@ -14279,9 +14277,11 @@ mod tests {
         // A collection split by type: merged members keep theirs, one without has none.
         let mixed = r#"{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,2,3]},{"type":"LineString","coordinates":[[0,0],[1,1]]},{"type":"Point","coordinates":[5,6]}]}"#;
         let (ds, rep) = read_geojson_for_import(&file("", mixed), "mixed").unwrap();
-        let points = z(&ds, 0).unwrap();
-        assert!(points.len() == 2 && points[0] == 3.0 && points[1].is_nan(), "{points:?}");
-        assert!(rep.split.len() == 1 && z(&rep.split[0], 0).is_none(), "{rep:?}");
+        let [split] = rep.split.as_slice() else { panic!("{rep:?}") };
+        let (points, lines) = if ds.geometry_type == GeometryType::Point { (&ds, split) } else { (split, &ds) };
+        let heights = z(points, 0).unwrap();
+        assert!(heights.len() == 2 && heights[0] == 3.0 && heights[1].is_nan(), "{heights:?}");
+        assert!(z(lines, 0).is_none(), "{rep:?}");
         assert!(!said(&rep) && !ds.zm_dropped);
         // Numbers past the third are said dropped; the height is kept.
         let measured = r#"{"type":"LineString","coordinates":[[0,0,1,7],[1,1,2,8]]}"#;

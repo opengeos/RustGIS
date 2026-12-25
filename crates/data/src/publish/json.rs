@@ -1292,7 +1292,7 @@ mod tests {
         for text in [
             SOURCE.replace("\"type\":\"FeatureCollection\"", "\"type\":\"FeatureCollection\",\"custom\":42"),
             SOURCE.replace("\"type\":\"Point\"", "\"type\":\"Point\",\"bbox\":[1,2,1,2]"),
-            SOURCE.replace("[1,2]", "[1,2,3]"),
+            SOURCE.replace("[1,2]", "[1,2,3,4]"),
             SOURCE.replace("\"features\":[", "\"bbox\":[0,0,9,9],\"features\":["),
             SOURCE.replace("[1,2]", "[1.00,2]"),
             SOURCE.replace("\"owner\":\"Smith\"", "\"owner\":\"Lost\",\"owner\":\"Smith\""),
@@ -1356,9 +1356,9 @@ mod tests {
         ds.features.set_shape(1, Some(Shape::with_zm(line, zm).unwrap()), &mut ZmDrops::default());
         geojson(&ds, &path, &sync).unwrap();
         let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let expected: Json = serde_json::from_str(&text.replace("[3,4,0]", "[3.0,4.0,7.5]")).unwrap();
+        let expected: Json = serde_json::from_str(text).unwrap();
         assert_eq!(written["features"][0], expected["features"][0]);
-        assert_eq!(written["features"][1]["geometry"]["coordinates"], json!([[3.0, 4.0, 7.5], [5.0, 6.0]]));
+        assert_eq!(written["features"][1]["geometry"]["coordinates"], json!([[3, 4, 7.5], [5, 6]]));
     }
 
     #[test]

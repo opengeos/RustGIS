@@ -987,10 +987,10 @@ takes the first name no field has: `x`, then `easting`, then `x_1`, `x_2` and so
 `northing`, then `y_1` and so on. A notice says which system it is, since a CSV file can't; give
 the same system when adding the file back.
 
-GeoJSON and TopoJSON read whole keep the heights of their vertices: the third number of a position
+GeoJSON and TopoJSON keep the heights of their vertices: the third number of a position
 is its height, 0 is a height, and a vertex without one has none. A number past the third has no
-meaning there, so it is dropped, with a notice. A GeoJSON file read in place, and every other
-format, is read in x and y only. When such a source has Z or M values (heights or measures), adding
+meaning there, so it is dropped, with a notice. Every other format is read in x and y only. When
+such a source has Z or M values (heights or measures), adding
 it says they were dropped, and exporting or converting the layer (or exporting a standalone table that
 holds geometry), or sharing it as a web map, web layer or OGC API Features, says what's written
 lacks them. A project keeps the heights and measures its features have, and GeoJSON written
