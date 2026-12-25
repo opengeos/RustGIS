@@ -2570,6 +2570,50 @@ mod tests {
     }
 
     #[test]
+    fn whole_run_by_id_lands_model_with_one_undo_step() {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name": "Buffer cities", "steps": [{"tool": "buffer", "params": {"input": "Cities", "distance": 100}}]}),
+        )
+        .unwrap();
+        let layers = app.session.map().layers.len();
+        let depth = app.session.undo_depth();
+        app.reads_off_frame = true;
+
+        app.run("model.run", json!({"name": "Buffer cities"})).unwrap();
+        assert_eq!(app.session.map().layers.len(), layers, "the model added its output before landing");
+        assert_eq!(app.session.undo_depth(), depth);
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layers.len(), layers + 1);
+        let output = app.session.map().layers.last().unwrap();
+        assert_eq!(output.geometry_type(), rustgis_engine::data::GeometryType::Polygon);
+        assert!(!output.dataset.features.is_empty());
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert_eq!(app.session.map().layers.len(), layers);
+    }
+
+    #[test]
+    fn whole_run_by_id_lands_service_key_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-key.json");
+        std::fs::write(&path, "invalid JSON").unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let mark = app.session.notice_mark();
+
+        let started = app.run("ee.signIn", json!({"project": "read-job-test", "serviceAccountKey": path}));
+        assert!(started.is_ok(), "the service key was read on the window thread: {started:?}");
+        landed(&mut app, 60);
+        let failures: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].command(), Some("ee.signIn"));
+        assert!(failures[0].text.contains("not-a-key.json") && failures[0].text.ends_with("it isn't JSON"), "{failures:?}");
+        assert_eq!(app.session.undo_depth(), 0);
+    }
+
+    #[test]
     fn desktop_background_load_all_reads_on_a_thread() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
@@ -2992,9 +3036,7 @@ mod tests {
         // These commands have no direct desktop route. An ID call can still hold the window
         // (#5705), even if a pane or dialog has a worker for the same command.
         const EXCEPTIONS: &[(&str, &str)] = &[
-            ("ee.signIn", "Sign-in flow owns its worker. Direct calls can run inline (#5705)"),
-            ("model.run", "Model pane prepares a copy. Inline by ID (#5705)"),
-            ("script.run", "Script pane prepares a copy. Inline by ID (#5705)"),
+            ("script.run", "The copy refuses some direct scripts with file steps before table writes (#5705)"),
             ("share.analyzeGeoLens", "Runs inline by ID (#5705)"),
             ("share.publishGeoLens", "Runs inline by ID (#5705)"),
         ];
@@ -3046,6 +3088,7 @@ mod tests {
             let params = match id {
                 "analysis.lineOfSight" => json!({"layer": dem_id, "from": [0.5, 0.5], "to": [1.5, 1.5]}),
                 "data.convert" => json!({"path": "sites.geojson", "format": "geojson"}),
+                "ee.signIn" => json!({"project": "read-job-test", "serviceAccountKey": "missing.json"}),
                 "info.fileLayers" => json!({"path": "layers.lpk"}),
                 "layer.addDatabase" => json!({"database": "layers.duckdb"}),
                 "layer.addDataBytes" => json!({"fileName": "grid.asc"}),
