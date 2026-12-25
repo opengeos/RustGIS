@@ -206,28 +206,36 @@ pub(crate) fn draw_all(
     // Below full opacity no fill is opaque, so nothing can be covered.
     let opaque = (255.0 * opacity).round() >= 255.0;
     let mut cover = if labelled || on.is_recording() || !opaque { None } else { Cover::new(on) };
-    // Rows whose charts are painted over, a bit each; and the bar charts painted over in part, row
-    // by row (last first while the pass runs), with their bars that are. A bar chart whose entry
-    // can't be had is drawn whole, which draws the same.
-    let mut hidden: Vec<u64> = Vec::new();
+    // The rows with a chart to draw, a bit each: those with a chart in view that the charts after
+    // it don't paint over (none without the first pass: every row is asked then). And the bar
+    // charts painted over in part, row by row (last first while the pass runs), with their bars
+    // that are. A bar chart whose entry can't be had is drawn whole, which draws the same.
+    let mut drawn: Vec<u64> = Vec::new();
     let mut parts: Vec<(usize, u16)> = Vec::new();
     let mut values = Vec::new();
+    let mut passed = false;
     if let Some(cover) = &mut cover
-        && hidden.try_reserve_exact(rows.div_ceil(64)).is_ok()
+        && drawn.try_reserve_exact(rows.div_ceil(64)).is_ok()
     {
-        hidden.resize(rows.div_ceil(64), 0);
+        passed = true;
+        drawn.resize(rows.div_ceil(64), 0);
         for row in (0..rows).rev() {
             if row % crate::cancel::EVERY == 0 && crate::cancel::requested() {
                 return;
             }
             let Some((x, y, total)) = chart_at(row, &mut values) else { continue };
-            let Some(chart) = Chart::of(x, y, d, &values, total, opacity, ppp) else { continue };
-            let (all, part) = cover.covered(&chart, &values, total);
-            if all {
-                if let Some(w) = hidden.get_mut(row / 64) {
+            let mark = |drawn: &mut Vec<u64>| {
+                if let Some(w) = drawn.get_mut(row / 64) {
                     *w |= 1 << (row % 64);
                 }
-            } else {
+            };
+            let Some(chart) = Chart::of(x, y, d, &values, total, opacity, ppp) else {
+                mark(&mut drawn);
+                continue;
+            };
+            let (all, part) = cover.covered(&chart, &values, total);
+            if !all {
+                mark(&mut drawn);
                 if part != 0 && parts.try_reserve(1).is_ok() {
                     parts.push((row, part));
                 }
@@ -238,7 +246,7 @@ pub(crate) fn draw_all(
     parts.reverse();
     #[cfg(test)]
     BARS_LEFT_OUT.set(parts.iter().map(|p| p.1.count_ones() as usize).sum());
-    draw_each(on, rows, d, opacity, ppp, paused, chart_at, &hidden, &parts);
+    draw_each(on, rows, d, opacity, ppp, paused, chart_at, passed.then_some(&drawn[..]), &parts);
 }
 
 #[cfg(test)]
@@ -247,8 +255,9 @@ thread_local! {
     static BARS_LEFT_OUT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Draws the charts of rows `0..rows` but those marked in `hidden` (a bit a row; none past it),
-/// each without the bars `parts` (by row, first row first) marks for its row.
+/// Draws the charts of rows `0..rows`, or with `drawn` only those it marks (a bit a row), each
+/// without the bars `parts` (by row, first row first) marks for its row. A word of `drawn` with
+/// no row marked is passed over whole: a view showing a few of a layer's charts asks for no other.
 fn draw_each(
     on: &mut Canvas,
     rows: usize,
@@ -257,30 +266,36 @@ fn draw_each(
     ppp: f32,
     paused: bool,
     chart_at: &impl Fn(usize, &mut Vec<(f64, Rgba)>) -> Option<(f32, f32, f64)>,
-    hidden: &[u64],
+    drawn: Option<&[u64]>,
     parts: &[(usize, u16)],
 ) {
     let mut values = Vec::new();
-    for row in 0..rows {
-        if row % crate::cancel::EVERY == 0 && row > 0 && crate::cancel::requested() {
+    let mut one = |on: &mut Canvas, row: usize| {
+        if let Some((x, y, total)) = chart_at(row, &mut values) {
+            let skip = parts.binary_search_by_key(&row, |p| p.0).map_or(0, |i| parts.get(i).map_or(0, |p| p.1));
+            draw(on, x, y, d, &values, total, opacity, ppp, paused, skip);
+        }
+    };
+    let Some(drawn) = drawn else {
+        for row in 0..rows {
+            if row % crate::cancel::EVERY == 0 && row > 0 && crate::cancel::requested() {
+                return;
+            }
+            one(on, row);
+        }
+        return;
+    };
+    for (i, &word) in drawn.iter().enumerate() {
+        if i > 0 && (i * 64) % crate::cancel::EVERY == 0 && crate::cancel::requested() {
             return;
         }
-        if hidden.get(row / 64).is_some_and(|w| w & (1 << (row % 64)) != 0) {
-            continue;
-        }
-        if let Some((x, y, total)) = chart_at(row, &mut values) {
-            draw(
-                on,
-                x,
-                y,
-                d,
-                &values,
-                total,
-                opacity,
-                ppp,
-                paused,
-                parts.binary_search_by_key(&row, |p| p.0).map_or(0, |i| parts.get(i).map_or(0, |p| p.1)),
-            );
+        let mut bits = word;
+        while bits != 0 {
+            let row = i * 64 + bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if row < rows {
+                one(on, row);
+            }
         }
     }
 }
@@ -347,6 +362,10 @@ struct Cover {
 /// enough for tiny-skia's anti-aliasing (a quarter-pixel grid) and for an arc's Bézier curves
 /// (within a thousandth of the radius of a circle at any size drawn) to leave it in full.
 const COVER_MARGIN: f32 = 0.75;
+/// How far from an edge between two slices of a pie a pixel's centre lies for both their fills
+/// to cover it in full: half a pixel's diagonal, and a quarter pixel more for tiny-skia's
+/// sub-pixel steps.
+const SEAM_CLEAR: f32 = 1.0;
 
 impl Cover {
     /// For `on`'s pixels; `None` when the bits can't be had.
@@ -470,11 +489,12 @@ impl Cover {
     }
 
     /// Marks the pixels wholly inside the disc at (`x`, `y`) of radius `r` (on the bits' pixels),
-    /// by [`COVER_MARGIN`], and as far from each line through its centre along `spokes`.
+    /// by [`COVER_MARGIN`], and farther than [`SEAM_CLEAR`] from each edge between slices: a ray from
+    /// its centre along one of `spokes`, where two slices' anti-aliased edges meet.
     fn add_disc(&mut self, x: f32, y: f32, r: f32, spokes: &[(f32, f32)]) {
         // A pixel's corner lies within half a diagonal of its centre.
         let inner = r - COVER_MARGIN;
-        let clear = COVER_MARGIN + std::f32::consts::FRAC_1_SQRT_2;
+        let clear = SEAM_CLEAR;
         if inner <= 1.0 {
             return;
         }
@@ -490,18 +510,30 @@ impl Cover {
             // Pixel centres from x - half + 0.5 to x + half - 0.5.
             let (from, to) = (x - half + 0.5, x + half - 0.5);
             cut.clear();
-            let mut whole = false;
             for &(cx, cy) in spokes {
-                // A centre (u, dy) from the disc's lies `|u·cy - dy·cx|` from the line.
-                if cy.abs() < 1e-6 {
-                    whole |= (dy * cx).abs() <= clear;
+                // A centre (u, dy) from the disc's lies `|u·cy - dy·cx|` from the ray's line, and
+                // `u·cx + dy·cy` along it: within `clear` of the ray, it is within `clear` of
+                // the line and no more than `clear` behind the centre.
+                let (mut lo, mut hi) = if cy.abs() < 1e-6 {
+                    if (dy * cx).abs() > clear {
+                        continue;
+                    }
+                    (f32::NEG_INFINITY, f32::INFINITY)
+                } else {
+                    let (a, b) = ((dy * cx - clear) / cy, (dy * cx + clear) / cy);
+                    (a.min(b), a.max(b))
+                };
+                let behind = -clear - dy * cy;
+                if cx > 1e-6 {
+                    lo = lo.max(behind / cx);
+                } else if cx < -1e-6 {
+                    hi = hi.min(behind / cx);
+                } else if behind > 0.0 {
                     continue;
                 }
-                let (a, b) = ((dy * cx - clear) / cy, (dy * cx + clear) / cy);
-                cut.push((x + a.min(b), x + a.max(b)));
-            }
-            if whole {
-                continue;
+                if lo <= hi {
+                    cut.push((x + lo, x + hi));
+                }
             }
             cut.sort_by(|a, b| a.0.total_cmp(&b.0));
             // The centres in `from..=to` outside every cut.
@@ -1054,7 +1086,7 @@ mod tests {
         });
         culled.end_bands();
         whole.begin_bands();
-        draw_each(&mut whole, rows, d, opacity, 1.25, false, chart_at, &[], &[]);
+        draw_each(&mut whole, rows, d, opacity, 1.25, false, chart_at, None, &[]);
         whole.end_bands();
         // Each chart is asked for once a pass: with no first pass, none was left out. With the
         // bars left out of charts drawn in part.
@@ -1113,6 +1145,21 @@ mod tests {
                 assert!(culled == whole, "{kind:?} of size {size} drew differently");
             }
         }
+    }
+
+    #[test]
+    fn a_sparse_layer_asks_again_only_for_its_charts() {
+        // A view showing 50 of a layer's 100,000 rows: the drawing pass asks for those 50 alone.
+        let rows = 100_000;
+        let crowd = crowd(300.0, 200.0, |_| vec![(2.0, CATEGORY_COLORS[0]), (3.0, CATEGORY_COLORS[1])]);
+        let asked = std::cell::Cell::new(0);
+        let sparse = |i: usize, out: &mut Vec<(f64, Rgba)>| {
+            asked.set(asked.get() + 1);
+            if i % 2000 == 7 { crowd(i, out) } else { None }
+        };
+        let mut on = Canvas::new(300, 200).unwrap();
+        draw_all(&mut on, rows, &settings(DiagramKind::Pie), 1.0, 1.25, false, &sparse);
+        assert_eq!(asked.get(), rows + 50, "rows asked for");
     }
 
     #[test]
