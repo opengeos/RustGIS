@@ -45,6 +45,9 @@ pub struct Editable {
 #[derive(Debug)]
 pub struct SavedRows {
     pub changes: Saved,
+    /// Rows the table gained and lost in the transaction, those a trigger wrote included.
+    pub rows_added: u64,
+    pub rows_removed: u64,
     /// Requested snapshots, followed by final snapshots of trigger-affected resident keys.
     /// Attributes follow supplied fields; absent columns retain submitted values when available.
     pub features: Vec<Feature>,
@@ -576,8 +579,13 @@ impl EditTable {
         .map_err(err)?;
         let revision = self.revision(&tx)?;
         tx.commit().map_err(err)?;
+        let rows_added = feature_writes.added.load(Ordering::Relaxed);
+        // A conflict-REPLACE delete fires no delete trigger: those are the evicted.
+        let rows_removed = feature_writes.deleted.load(Ordering::Relaxed).saturating_add(evicted.len() as u64);
         Ok(Ok(SavedRows {
             changes: saved,
+            rows_added,
+            rows_removed,
             features,
             removed,
             replaced,
@@ -789,6 +797,8 @@ impl EditTable {
 
 struct FeatureWrites {
     count: AtomicU64,
+    added: AtomicU64,
+    deleted: AtomicU64,
     allowed: AtomicBool,
     residents: Mutex<HashMap<i64, bool>>,
     inserted: Mutex<Vec<i64>>,
@@ -838,6 +848,8 @@ fn count_utc(counts: &mut [usize], fine: &mut [usize], i: usize, attr: &Value, t
 fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: HashMap<i64, bool>) -> Result<Arc<FeatureWrites>> {
     let state = Arc::new(FeatureWrites {
         count: AtomicU64::new(0),
+        added: AtomicU64::new(0),
+        deleted: AtomicU64::new(0),
         allowed: AtomicBool::new(true),
         residents: Mutex::new(residents),
         inserted: Mutex::new(Vec::new()),
@@ -852,6 +864,11 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
         observed.count.fetch_add(1, Ordering::Relaxed);
         let old = ctx.get::<Option<i64>>(0)?;
         let new = ctx.get::<Option<i64>>(1)?;
+        match (old, new) {
+            (None, Some(_)) => observed.added.fetch_add(1, Ordering::Relaxed),
+            (Some(_), None) => observed.deleted.fetch_add(1, Ordering::Relaxed),
+            _ => 0,
+        };
         let mut residents = observed
             .residents
             .lock()

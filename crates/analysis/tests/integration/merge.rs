@@ -207,5 +207,8 @@ fn merged_heights_are_in_the_vertical_system_the_layers_agree_on() {
         let Output::Layer(ds) = r.output else { panic!("expected a layer") };
         assert_eq!(ds.crs_block, unknown, "{order:?}");
     }
-    assert_eq!(block_of(&layers, "merge", json!({"inputs": ["X", "Y"]})), one);
+    // With its code, whichever of the two gives it.
+    for order in [["X", "Y"], ["Y", "X"]] {
+        assert_eq!(block_of(&layers, "merge", json!({"inputs": order})), coded(5703), "{order:?}");
+    }
 }

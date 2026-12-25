@@ -964,14 +964,13 @@ fn with_pole_loop_notes(result: Result<ToolResult, String>, spec: &ToolSpec, inp
 /// (Z or M) and the features it made have none, and it said nothing of them itself (#726): most
 /// tools work in x and y and build their output from them, so whatever a tool does, heights given
 /// to it are kept or said to be dropped. A tool that keeps them for some of its features, or
-/// that says `dropped.zm` or `approximated.zm` itself, is left to its own account. A result
+/// that says `dropped.zm` or `approximated.zm` itself, is left to its own account, but for the
+/// polygons it was given without them, read as the area their rings around a pole enclose. A result
 /// without features that have a geometry (a table, a selection, a raster, a file) drops nothing.
 fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &LoopsRead<'_>, p: &Value) -> Result<ToolResult, String> {
     use rustgis_data::loss::{LossCode, LossMessage};
     let mut r = result?;
-    if r.losses.iter().any(|l| matches!(l.code, LossCode::DroppedZm | LossCode::ApproximatedZm)) {
-        return Ok(r);
-    }
+    let said = r.losses.iter().any(|l| matches!(l.code, LossCode::DroppedZm | LossCode::ApproximatedZm));
     let made: Vec<&Dataset> = match &r.output {
         Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
         Output::Layers(layers) => layers
@@ -990,6 +989,25 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     if n == 0 {
         return Ok(r);
     }
+    let as_areas = (lost_as_areas > 0).then(|| LossMessage {
+        code: LossCode::DroppedZm,
+        text: format!(
+            "{}: {lost_as_areas} feature(s) had Z or M values (heights or measures), which were dropped: their rings go around a pole and were read as the area they enclose",
+            spec.name
+        ),
+    });
+    if said {
+        // In the notice the tool gave of its own: one for each code. None of these are counted
+        // there, as the tool was given them without heights.
+        match r.losses.iter_mut().find(|l| l.code == LossCode::DroppedZm) {
+            Some(own) if lost_as_areas > 0 => own.text.push_str(&format!(
+                "; {lost_as_areas} other feature(s) lost theirs because their rings go around a pole and were read as the area they enclose"
+            )),
+            Some(_) => {}
+            None => r.losses.extend(as_areas),
+        }
+        return Ok(r);
+    }
     let mut shaped = false;
     let mut seen_rows = 0usize;
     for ds in &made {
@@ -1000,15 +1018,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
             seen_rows += 1;
             if row.zm().is_some() {
                 // Kept by the tool: but not those of polygons it was given as other areas.
-                if lost_as_areas > 0 {
-                    r.losses.push(LossMessage {
-                        code: LossCode::DroppedZm,
-                        text: format!(
-                            "{}: {lost_as_areas} feature(s) had Z or M values (heights or measures), which were dropped: their rings go around a pole and were read as the area they enclose",
-                            spec.name
-                        ),
-                    });
-                }
+                r.losses.extend(as_areas);
                 return Ok(r);
             }
             shaped |= row.geometry().is_some();
@@ -1062,7 +1072,9 @@ fn with_vertical_system(
             (a, b) => a.is_none() && b.is_none(),
         })
     });
-    let block = if same { first.cloned() } else { Some(CrsBlock::unknown()) };
+    // With its code where any gives it.
+    let known = read.iter().flatten().find(|block| block.has_code()).copied().or(first);
+    let block = if same { known.cloned() } else { Some(CrsBlock::unknown()) };
     let made: Vec<&mut Dataset> = match &mut r.output {
         Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
         Output::Layers(layers) => layers
@@ -1095,15 +1107,27 @@ fn with_vertical_system(
 }
 
 /// Whether any of `rows` of `ds` (`None` for all) has a height at a vertex, not only the lack of one
-/// (NaN), up to the first that does. Checks Cancel every 4096 rows.
+/// (NaN), up to the first that does. Checks Cancel every 4096 rows, and every 65,536 vertices of a row.
 fn any_height(ds: &Dataset, rows: Option<&[usize]>) -> Result<bool, String> {
-    let has = |row: usize| ds.features.zm(row).and_then(|zm| zm.z()).is_some_and(|z| z.iter().any(|z| !z.is_nan()));
+    let has = |row: usize| -> Result<bool, String> {
+        for (i, z) in ds.features.zm(row).and_then(|zm| zm.z()).unwrap_or_default().chunks(1 << 16).enumerate() {
+            if i > 0 {
+                control::check()?;
+            }
+            if z.iter().any(|z| !z.is_nan()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     let n = rows.map_or(ds.features.len(), <[usize]>::len);
     for i in 0..n {
         if i > 0 && i % 4096 == 0 {
             control::check()?;
         }
-        if rows.map_or(Some(i), |rows| rows.get(i).copied()).is_some_and(has) {
+        if let Some(row) = rows.map_or(Some(i), |rows| rows.get(i).copied())
+            && has(row)?
+        {
             return Ok(true);
         }
     }
@@ -1129,10 +1153,11 @@ struct LoopsRead<'a> {
     pieced_loops: std::cell::RefCell<Vec<(String, (usize, usize))>>,
     /// The features with heights or measures in the pieces of each layer read a piece at a time
     /// ([`with_zm_note`]). By layer name, in ASCII lowercase.
-    pieced_zm: std::cell::RefCell<Vec<(String, u64)>>,
+    pieced_zm: std::cell::RefCell<Vec<(String, ZmRows)>>,
 }
 
 /// The features a run read that have heights or measures ([`LoopsRead::zm_rows`]).
+#[derive(Clone, Copy, Default)]
 struct ZmRows {
     had: u64,
     /// Those the tool was given without them, as the areas their rings around a pole enclose.
@@ -1240,7 +1265,7 @@ impl<'a> LoopsRead<'a> {
         if let SourceKey::Layer(name) = &layer.key
             && let Some((_, count)) = self.pieced_zm.borrow().iter().find(|(k, _)| k == name)
         {
-            return Ok(*count > 0);
+            return Ok(count.had > 0);
         }
         layer.ds.map_or(Ok(false), |ds| any_height(ds, layer.rows.as_deref()))
     }
@@ -1264,7 +1289,8 @@ impl<'a> LoopsRead<'a> {
                 SourceKey::Table(_) => None,
             };
             let with = if let Some(count) = with {
-                count
+                lost_as_areas = lost_as_areas.saturating_add(count.lost_as_areas);
+                count.had
             } else if let Some(ds) = ds {
                 let mut count = 0u64;
                 let mut has = |row: usize| {
@@ -1333,19 +1359,24 @@ impl Inputs for LoopsRead<'_> {
         self.inner.query_rows(layer)
     }
     fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
-        let mut zm = 0u64;
+        let mut zm = ZmRows::default();
         let mut seen_rows = 0usize;
-        let count_piece = |piece: &Dataset, zm: &mut u64, seen_rows: &mut usize| -> Result<(), String> {
-            for row in piece.features.rows() {
+        // Of a piece as it is, and `given`, the copy the tool is given where some polygons were read
+        // as other areas.
+        let count_piece = |piece: &Dataset, given: Option<&Dataset>, zm: &mut ZmRows, seen_rows: &mut usize| -> Result<(), String> {
+            for (i, row) in piece.features.rows().enumerate() {
                 if *seen_rows > 0 && *seen_rows % 4096 == 0 {
                     control::check()?;
                 }
                 *seen_rows += 1;
-                *zm = zm.saturating_add(u64::from(row.zm().is_some()));
+                if row.zm().is_some() {
+                    zm.had = zm.had.saturating_add(1);
+                    zm.lost_as_areas = zm.lost_as_areas.saturating_add(u64::from(given.is_some_and(|copy| copy.features.zm(i).is_none())));
+                }
             }
             Ok(())
         };
-        let record_zm = |zm: u64| {
+        let record_zm = |zm: ZmRows| {
             let key = layer.to_ascii_lowercase();
             let mut counts = self.pieced_zm.borrow_mut();
             counts.retain(|(k, _)| *k != key);
@@ -1354,7 +1385,7 @@ impl Inputs for LoopsRead<'_> {
         // A tool whose loops aren't read: the pieces as they are.
         if !self.active {
             let done = self.inner.pieces(layer, &mut |piece| {
-                count_piece(piece, &mut zm, &mut seen_rows)?;
+                count_piece(piece, None, &mut zm, &mut seen_rows)?;
                 visit(piece)
             });
             if done.is_some() {
@@ -1364,8 +1395,8 @@ impl Inputs for LoopsRead<'_> {
         }
         let (mut rings, mut features) = (0, 0);
         let done = self.inner.pieces(layer, &mut |piece| {
-            count_piece(piece, &mut zm, &mut seen_rows)?;
             let read = if piece.geometry_type == rustgis_data::GeometryType::Polygon { pole_loops::read_layer(piece)? } else { None };
+            count_piece(piece, read.as_ref(), &mut zm, &mut seen_rows)?;
             let piece = read.as_ref().unwrap_or(piece);
             let (r, f) = rustgis_data::pole_loop_count((0..piece.features.len()).filter_map(|i| piece.features.geometry(i)));
             (rings, features) = (rings + r, features + f);

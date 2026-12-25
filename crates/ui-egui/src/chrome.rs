@@ -1181,6 +1181,8 @@ pub fn shortcuts(app: &mut RustGisApp, ctx: &egui::Context) {
     if behind_a_dialog(app, ctx) {
         return;
     }
+    // Before any key is read: what is typed for a table cell about to show is that cell's.
+    crate::table::hold_typing(app, ctx, false);
     let typing = typing(app, ctx);
     // A text field focused, not any widget (a button reached with Tab): it has an undo of its own.
     let text_field = ctx.text_edit_focused();
@@ -1469,6 +1471,9 @@ fn plain_undo(b: &crate::keymap::Binding) -> bool {
 pub(crate) fn window_shortcuts(app: &mut RustGisApp, ctx: &egui::Context, pane: Pane) {
     if behind_a_dialog(app, ctx) {
         return;
+    }
+    if pane == Pane::Table {
+        crate::table::hold_typing(app, ctx, true);
     }
     let (typing, text_field) = (typing(app, ctx), ctx.text_edit_focused());
     // No cell, box or menu has the keys: the window's own keys act on what it shows.

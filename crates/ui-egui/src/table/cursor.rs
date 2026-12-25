@@ -6,7 +6,7 @@ use std::sync::Weak;
 use egui::{Context, Key, Rangef, Stroke, StrokeKind, Ui};
 use rustgis_engine::data::{Dataset, ValueRef};
 
-use super::{CellEdit, ViewKey, tag};
+use super::{CellEdit, ViewKey, stranded_text, tag};
 use crate::RustGisApp;
 use crate::inuse::Pane;
 use crate::theme::Tokens;
@@ -117,23 +117,24 @@ impl Shown<'_> {
     /// cell does, and Enter on the current one. What the editor open before it holds is kept first,
     /// in `commits` (once: it may have been kept on losing the focus, or left by `cancel`). False,
     /// with nothing changed, for a column whose name finds another field, where its value would be
-    /// written.
+    /// written. Text typed for a box replaced before it was drawn is added to `replaced`.
     pub fn open_editor(
         &self,
         (row, fid, field): (usize, u64, usize),
         editing: &mut Option<CellEdit>,
         commits: &mut Vec<(u64, usize, String, String)>,
         cancel: Option<(u64, usize)>,
+        replaced: &mut String,
     ) -> bool {
         let fields = &self.ds.fields;
         if fields.get(field).is_some_and(|f| self.ds.field_index(&f.name) != Some(field)) {
             return false;
         }
-        if let Some(e) = editing.take()
-            && !commits.iter().any(|q| q.0 == e.fid && q.1 == e.col)
-            && cancel != Some((e.fid, e.col))
-        {
-            commits.push((e.fid, e.col, e.text, e.was));
+        if let Some(e) = editing.take() {
+            replaced.push_str(&stranded_text(&e.typed));
+            if !commits.iter().any(|q| q.0 == e.fid && q.1 == e.col) && cancel != Some((e.fid, e.col)) {
+                commits.push((e.fid, e.col, e.text, e.was));
+            }
         }
         let text = edit_text(self.ds.value(row, field));
         *editing = Some(CellEdit::new(self.view, fid, field, text, fields, self.table_instance));
@@ -274,18 +275,18 @@ mod tests {
         assert_eq!(edit_text(ValueRef::Float(42.0)), "42");
         assert_eq!(edit_text(ValueRef::Int(7)), "7");
 
-        assert!(shown.open_editor((0, fid, 0), &mut editing, &mut commits, None));
+        assert!(shown.open_editor((0, fid, 0), &mut editing, &mut commits, None, &mut String::new()));
         let float_edit = editing.take().unwrap();
         assert_eq!(float_edit.text, "12.3456789123");
         assert_eq!(float_edit.was, "12.3456789123");
         assert_eq!(Value::parse("112.3456789123", FieldType::Double), Value::Float(112.345_678_912_3));
 
-        assert!(shown.open_editor((0, fid, 1), &mut editing, &mut commits, None));
+        assert!(shown.open_editor((0, fid, 1), &mut editing, &mut commits, None, &mut String::new()));
         let null_edit = editing.take().unwrap();
         assert_eq!(null_edit.text, "");
         assert_eq!(null_edit.was, "");
 
-        assert!(shown.open_editor((0, fid, 2), &mut editing, &mut commits, None));
+        assert!(shown.open_editor((0, fid, 2), &mut editing, &mut commits, None, &mut String::new()));
         let text_edit = editing.take().unwrap();
         assert_eq!(text_edit.text, "Alpha");
     }

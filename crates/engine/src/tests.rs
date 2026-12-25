@@ -15219,7 +15219,7 @@ fn saving_kept_conflicts_counts_numbers_written_as_null_and_refuses_bad_shapes()
         let done = s.run("project.saveAs", &json!({"path": path}));
         (done, s.notices_since(mark).iter().map(|n| n.text.clone()).collect::<Vec<_>>())
     };
-    let point = |x: f64| Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(x, 1.0)));
+    let point = |x: f64| Some(rustgis_data::Shape::flat(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(x, 1.0))));
     s.project.offline_areas[0].conflicts = vec![kept(vec![("population".into(), rustgis_data::Value::Int(10))], point(1.0)).into()];
     let (done, notices) = said(&mut s);
     assert!(done.is_ok() && notices.iter().all(|n| !n.contains("written as null")), "{notices:?}");
@@ -56492,4 +56492,97 @@ fn the_geostatistical_wizard_reads_the_rows_the_layer_shows() {
             .any(|n| n.loss == Some(rustgis_data::loss::LossCode::AssumedNoQuery) && n.text.contains("unreadable definition query")),
         "{notices:?}"
     );
+}
+
+/// A layer read in place from a table Save Edits wrote counts the rows the table now has (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_recounts_a_streamed_layer_of_the_same_table() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "sites", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    let count = |s: &Session, name: &str| s.map().layer_by_name(name).unwrap().feature_count();
+    assert_eq!(count(&s, "streamed"), Some(3));
+    let edited = s.map().layer_by_name("edited").unwrap().id;
+    s.map_mut().layer_mut(edited).unwrap().selection = vec![0];
+    s.active_layer = Some(edited);
+    s.run("edit.delete", &json!({})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(count(&s, "streamed"), Some(2));
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().source.as_ref().unwrap().saved_count, Some(2));
+    // A reload afterwards has nothing missing to report.
+    let mark = s.notice_mark();
+    s.run("layer.reloadData", &json!({"layer": "streamed"})).unwrap();
+    assert!(!s.notices_since(mark).iter().any(|n| n.text.contains("before reloading")), "{:?}", s.notices_since(mark));
+    assert_eq!(count(&s, "streamed"), Some(2));
+    // An added row counts too.
+    s.run("edit.addFeature", &json!({"layer": "edited", "geometry": {"type": "Point", "coordinates": [4.0, 1.0]}})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(count(&s, "streamed"), Some(3));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// A layer naming no table reads the file's first: a save to another one leaves its count, and a
+/// view that samples it counts what the save left (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_leaves_the_count_of_a_streamed_layer_of_another_table() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-two-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("first", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    let second = rustgis_data::io::GpkgTable { mode: rustgis_data::io::GpkgMode::AddTable, name: Some("second".into()) };
+    rustgis_data::source::gpkg::write_table_in(&ds, &path, rustgis_data::raster::Crs::LonLat, &second).unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    let streamed = s.map().layer_by_name("streamed").unwrap().id;
+    s.map_mut().layer_mut(streamed).unwrap().source.as_mut().unwrap().table = None;
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "second", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    let edited = s.map().layer_by_name("edited").unwrap().id;
+    s.map_mut().layer_mut(edited).unwrap().selection = vec![0];
+    s.active_layer = Some(edited);
+    s.run("edit.delete", &json!({})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().feature_count(), Some(3));
+    let _ = std::fs::remove_file(&path);
+}
+
+/// The count follows what the save did to the table, a row its trigger deleted included (#5796).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn save_edits_counts_the_rows_a_trigger_removed() {
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = std::env::temp_dir().join(format!("rustgis-5796-trigger-{}.gpkg", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut ds = Dataset::new("sites", GeometryType::Point, Vec::new());
+    for x in [1.0, 2.0, 3.0] {
+        ds.push(Some(Geometry::Point(Coord::new(x, 1.0))), Vec::new());
+    }
+    rustgis_data::source::gpkg::write(&ds, &path).unwrap();
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TRIGGER capped AFTER INSERT ON sites BEGIN DELETE FROM sites WHERE fid = 1; END;")
+        .unwrap();
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "streamed"})).unwrap();
+    s.run("gpkg.addLayer", &json!({"path": path.display().to_string(), "table": "sites", "name": "edited"})).unwrap();
+    s.map_mut().editing.settings.enabled = true;
+    s.run("edit.addFeature", &json!({"layer": "edited", "geometry": {"type": "Point", "coordinates": [4.0, 1.0]}})).unwrap();
+    s.run("gpkg.saveEdits", &json!({"layer": "edited"})).unwrap();
+    assert_eq!(s.map().layer_by_name("streamed").unwrap().feature_count(), Some(3));
+    let _ = std::fs::remove_file(&path);
 }

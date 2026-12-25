@@ -1740,6 +1740,8 @@ pub struct UiState {
     pub(crate) recorded_url_requests: std::collections::HashMap<u64, u64>,
     /// Inherited recording owner (`Option<u64>`) while draining a queued `UrlRequest` in `logic()`.
     pub(crate) starting_recording_gen: Option<Option<u64>>,
+    /// The recording the layer read now landing was asked in (`readjob`): its step goes to no other.
+    pub(crate) landing_read_recording: Option<Option<u64>>,
     /// Recording owner (`Option<u64>`) of the tracked `window_reads`/`table_reads` entry currently
     /// landing via `add_download`, checked by `record_step` (#5114).
     pub(crate) landing_download_recording: Option<Option<u64>>,
@@ -2052,6 +2054,7 @@ impl Default for UiState {
             recorded_downloads: std::collections::HashMap::new(),
             recorded_url_requests: std::collections::HashMap::new(),
             starting_recording_gen: None,
+            landing_read_recording: None,
             landing_download_recording: None,
             reads_opened: 0,
             window_reads: Vec::new(),
@@ -6387,8 +6390,10 @@ impl RustGisApp {
     }
 
     /// Active recording generation (`ws.recording_gen`), or `None` when not recording.
-    fn current_recording_gen(&self) -> Option<u64> {
-        self.ws.recording.is_some().then_some(self.ws.recording_gen)
+    /// `None` too while a read asked for outside this recording lands: its step isn't the recording's.
+    pub(crate) fn current_recording_gen(&self) -> Option<u64> {
+        let active = self.ws.recording.is_some().then_some(self.ws.recording_gen);
+        active.filter(|_| self.ui.landing_read_recording.is_none_or(|asked_in| asked_in == active))
     }
 
     /// Whether `id` with `params` will append a step to an active task recording when it succeeds.
@@ -6475,7 +6480,7 @@ impl RustGisApp {
     /// made. Keep the skip rules aligned with `records_command` (desktop Stop Recording guard).
     /// `active` is the active layer's name from [`Self::layer_acted_on`], read before it ran.
     fn record_step(&mut self, id: &str, params: &Value, active: Option<(String, bool)>) {
-        if self.ws.recording.is_none() {
+        if self.current_recording_gen().is_none() {
             return;
         }
         // A tool run in the background is applied by `gp.finish`, whose run id means nothing to a
@@ -8260,7 +8265,7 @@ impl RustGisApp {
                         .or_else(|| crate::readjob::recorded_running_name(self))
                         .or_else(|| self.recorded_window_read_name());
                     #[cfg(target_arch = "wasm32")]
-                    let running = self.recorded_window_read_name();
+                    let running = self.recorded_window_read_name().or_else(|| surfaceui::recorded_running_name(self));
                     if let Some(tool) = running {
                         return Err(crate::i18n::fmt(
                             "{tool} is still running: wait for it, or cancel it, before stopping recording.",
@@ -8962,9 +8967,8 @@ impl RustGisApp {
             "ui.addZarr" => {
                 self.dialogs.open("zarr", &self.session)?;
                 if let Some(a) = p.get("address").and_then(Value::as_str) {
-                    self.ui.zarr.address = a.to_string();
-                    self.ui.zarr.title = None;
-                    zarrui::connect(self);
+                    // The dialog opened above says why too.
+                    zarrui::connect(self, a.to_string()).inspect_err(|e| self.ui.zarr.error = Some(e.clone()))?;
                 }
             }
             // Edit › Dynamic Text: the text tool, the text it places starting with one of the map's
@@ -9110,6 +9114,7 @@ impl RustGisApp {
                 self.dialogs.open(which, &self.session)?;
                 // Rename Map / Rename Layout remember which one (`target`, by name; default the
                 // one in view), so renaming another from the Browser leaves the view alone.
+                // Rename finds it again by its live instance: names repeat from project to project.
                 if matches!(which, "renameMap" | "renameLayout") {
                     let target = p.get("target").and_then(Value::as_str);
                     let pr = &self.session.project;
@@ -9118,15 +9123,15 @@ impl RustGisApp {
                             Some(n) => pr.maps.iter().find(|m| m.name.eq_ignore_ascii_case(n)),
                             None => pr.maps.get(pr.active_map),
                         }
-                        .map(|m| m.name.clone())
+                        .map(|m| (m.name.clone(), m.instance_id()))
                     } else {
                         match target {
                             Some(n) => pr.layouts.iter().find(|l| l.name.eq_ignore_ascii_case(n)),
                             None => self.session.active_layout.and_then(|i| pr.layouts.get(i)),
                         }
-                        .map(|l| l.name.clone())
+                        .map(|l| (l.name.clone(), l.instance_id()))
                     };
-                    let Some(name) = found else {
+                    let Some((name, instance)) = found else {
                         self.dialogs.open = None;
                         // With no target, only Rename Layout can miss: no layout is open.
                         return Err(match target {
@@ -9134,6 +9139,7 @@ impl RustGisApp {
                             None => tl!("open a layout first").to_string(),
                         });
                     };
+                    self.dialogs.renamed_instance = Some(instance);
                     self.dialogs.a = name.clone();
                     self.dialogs.text = name;
                 }

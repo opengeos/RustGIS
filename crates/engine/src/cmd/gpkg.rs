@@ -176,11 +176,12 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
 }
 
 /// Makes every layer read in place from `table` of the GeoPackage at `path` (or from that file
-/// with no table named) read it again, in every map: its rows were written, or (with `reopen`)
-/// the table was made anew, so its fields and system are read again too. Returns how many read
+/// with no table named) read it again, in every map: its rows were written (`rows` inserted and
+/// deleted, which its count follows), or (with no `rows`) the table was made anew, so its fields
+/// and system are read again too. Returns how many read
 /// it again, and the layers that couldn't reopen it with why (each also keeps its error).
 /// Replacement notes are reported immediately, including for callers without a frame loop.
-pub(crate) fn reset_sources(s: &mut Session, path: &std::path::Path, table: &str, reopen: bool) -> (usize, Vec<String>) {
+pub(crate) fn reset_sources(s: &mut Session, path: &std::path::Path, table: &str, rows: Option<(u64, u64)>) -> (usize, Vec<String>) {
     let (mut n, mut failed) = (0, Vec::new());
     let mut notes = Vec::new();
     let canonical = std::fs::canonicalize(path).ok();
@@ -208,10 +209,14 @@ pub(crate) fn reset_sources(s: &mut Session, path: &std::path::Path, table: &str
                 && source.table.as_deref().is_none_or(|t| t.eq_ignore_ascii_case(table))
                 && source.path.as_deref().is_some_and(same_file)
             {
-                if !reopen {
+                if let Some((inserted, deleted)) = rows {
                     // Its rows were written: what reading them said may no longer hold.
                     source.forget_read_notes();
                     source.reset();
+                    // One naming no table reads the file's first, which may be another one.
+                    if source.info().is_some_and(|i| i.name.eq_ignore_ascii_case(table)) {
+                        source.count_written(inserted, deleted);
+                    }
                     n += 1;
                 } else {
                     let reopened = l.refresh_replaced_source();
@@ -323,6 +328,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let not_utf8 = saved_rows.not_utf8;
         let unread_dates = saved_rows.unread_dates;
         let part_kept = saved_rows.part_kept;
+        let rows_written = (saved_rows.rows_added, saved_rows.rows_removed);
         let mut stored: std::collections::HashMap<_, _> = saved_rows.features.into_iter().map(|f| (f.as_row().id(), f)).collect();
         let versions = saved.versions.iter().copied().collect();
         let mut moved_zm = 0usize;
@@ -398,7 +404,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         }
         s.saved_over.retain(rustgis_map::source::Versions::held_elsewhere);
         s.saved_over.push(edit.versions);
-        reset_sources(s, path, table, false);
+        reset_sources(s, path, table, Some(rows_written));
         let written = s.notice_mark();
         s.notify(
             format!(

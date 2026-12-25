@@ -690,7 +690,9 @@ or KMZ file whose placemarks carry a time (`TimeStamp`, `TimeSpan`), address, ph
 link, author or `Metadata`, whose `gx:Track`s carry times (`when`), angles or data of their own, or
 that links to other KML files (`NetworkLink`), which aren't read; or a GeoRSS feed (RSS or Atom)
 whose items carry elements other than the title, link, description, date, id, category and place
-RustGIS reads, such as an earthquake's depth in `georss:elev`, an author or an enclosure.
+RustGIS reads, such as an earthquake's depth in `georss:elev`, an author or an enclosure, or a second
+value for one of those (a `content` beside a `summary`), a category's `label`, or addresses inside the
+text that is read.
 
 **What to do:** Keep the source file. Export the details you need to another format before importing, or read them with a tool that keeps them.
 
