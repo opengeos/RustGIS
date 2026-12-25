@@ -126,6 +126,13 @@ fn saving_edits_to_a_table_in_x_and_y_counts_the_heights_it_leaves_out() {
     let (saved, _) = run(&mut s, "gpkg.saveEdits", &p);
     assert_eq!((&saved["updated"], height(&s)), (&json!(1), Some(vec![12.0])));
     assert_eq!(s.run("gpkg.pendingEdits", &p).unwrap()["updates"], 0);
+    // A height given as missing at its only vertex is none, so none is said left out.
+    let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+    let missing = Shape::with_zm(features.geometry(1).unwrap().clone(), Zm::new(Some(vec![f64::NAN]), None).unwrap()).unwrap();
+    features.set_shape(1, Some(missing), &mut ZmDrops::default());
+    s.run("edit.setValue", &json!({"layer": "T", "row": 1, "field": "name", "value": "d"})).unwrap();
+    let (saved, said) = run(&mut s, "gpkg.saveEdits", &p);
+    assert_eq!((saved["updated"].as_u64(), said.as_slice()), (Some(1), &[][..]));
     let _ = std::fs::remove_dir_all(dir);
 }
 

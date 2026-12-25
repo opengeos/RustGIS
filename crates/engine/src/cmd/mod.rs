@@ -278,7 +278,7 @@ pub(crate) fn saved_target(layer: &str, table: &str) -> String {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn saved_zm_note(changes: &rustgis_map::source::RowChanges, target: &str) -> Option<rustgis_data::loss::Note> {
     let written = changes.updates.iter().map(|(f, _)| f).chain(&changes.inserts);
-    let n = written.filter(|f| f.as_row().zm().is_some()).count();
+    let n = rustgis_data::ZmHeld::Neither.left_out(written.map(|f| f.as_row()));
     (n > 0).then(|| {
         rustgis_data::loss::Note::loss(
             rustgis_data::loss::LossCode::DroppedZm,

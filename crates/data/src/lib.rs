@@ -1509,8 +1509,9 @@ impl ZmHeld {
         }
     }
 
-    /// How many of `rows` have heights or measures that writing them leaves out.
-    pub(crate) fn left_out<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+    /// How many of `rows` have a height or measure that writing them leaves out, a missing one
+    /// (NaN) not counted.
+    pub fn left_out<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
         rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.leaves_out(zm))).count()
     }
 

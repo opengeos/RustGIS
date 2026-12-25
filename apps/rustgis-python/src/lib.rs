@@ -356,7 +356,7 @@ impl Engine {
                     None => None,
                 };
                 let at = ds.features.len();
-                let shape = r.shape().filter(|shape| shape.zm().is_some());
+                let shape = r.zm().and_then(|_| r.shape());
                 ds.push(g, r.values().map(|v| v.to_value()).collect());
                 // Converted vertex for vertex, so its heights and measures are the copy's too, and
                 // `drops` counts nothing: they are dropped only for another number of vertices.
