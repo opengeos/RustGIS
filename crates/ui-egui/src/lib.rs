@@ -12543,7 +12543,7 @@ const DEFAULTS_TO_ACTIVE_LAYER: &[&str] = &[
 #[cfg(test)]
 mod record_tests {
     use super::{DEFAULTS_TO_ACTIVE_LAYER, RustGisApp};
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     /// A step never keeps a handle to what this session read or worked out (`ran`): replayed
     /// later, the handle finds nothing. Every registered command that takes one either drops it
