@@ -23,6 +23,7 @@ pub mod dggs;
 pub mod findings;
 pub mod geodesic;
 pub mod georef;
+pub mod heights;
 mod join;
 mod knn;
 pub mod kriging;
@@ -404,6 +405,13 @@ impl ToolSpec {
     /// Distances in metres are measured flat there, in the system's unit (#2032 C2e-3).
     pub fn works_in_own_system(&self) -> bool {
         OWN_SYSTEM_TOOLS.contains(&self.id) && TOOLS.iter().any(|t| std::ptr::eq(t, self))
+    }
+
+    /// What the tool does with the heights (Z) and measures (M) of the features it reads: `None`
+    /// for one that writes no features made of them, and for an external tool, which says itself
+    /// what it does.
+    pub fn heights(&self) -> Option<heights::Heights> {
+        heights::of_tool(self.id).filter(|_| TOOLS.iter().any(|t| std::ptr::eq(t, self)))
     }
 
     /// Whether the tool, though it works in its first input's own system, always measures lengths
@@ -978,7 +986,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     if made.is_empty() {
         return Ok(r);
     }
-    let n = inputs.zm_rows(spec, p)?;
+    let ZmRows { had: n, lost_as_areas } = inputs.zm_rows(spec, p)?;
     if n == 0 {
         return Ok(r);
     }
@@ -991,6 +999,16 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
             }
             seen_rows += 1;
             if row.zm().is_some() {
+                // Kept by the tool: but not those of polygons it was given as other areas.
+                if lost_as_areas > 0 {
+                    r.losses.push(LossMessage {
+                        code: LossCode::DroppedZm,
+                        text: format!(
+                            "{}: {lost_as_areas} feature(s) had Z or M values (heights or measures), which were dropped: their rings go around a pole and were read as the area they enclose",
+                            spec.name
+                        ),
+                    });
+                }
                 return Ok(r);
             }
             shaped |= row.geometry().is_some();
@@ -1029,6 +1047,13 @@ struct LoopsRead<'a> {
     /// The features with heights or measures in the pieces of each layer read a piece at a time
     /// ([`with_zm_note`]). By layer name, in ASCII lowercase.
     pieced_zm: std::cell::RefCell<Vec<(String, u64)>>,
+}
+
+/// The features a run read that have heights or measures ([`LoopsRead::zm_rows`]).
+struct ZmRows {
+    had: u64,
+    /// Those the tool was given without them, as the areas their rings around a pole enclose.
+    lost_as_areas: u64,
 }
 
 impl<'a> LoopsRead<'a> {
@@ -1071,7 +1096,7 @@ impl<'a> LoopsRead<'a> {
     /// Check Geometry ignores the selection, or every row when that is empty or
     /// [`reads_all_rows`]), as the inputs hold them, and those of the pieces of a layer read a
     /// piece at a time. Checks Cancel every 4096 rows so large inputs don't hold the window.
-    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> Result<u64, String> {
+    fn zm_rows(&self, spec: &ToolSpec, p: &Value) -> Result<ZmRows, String> {
         #[derive(PartialEq, Eq)]
         enum SourceKey {
             Layer(String),
@@ -1126,9 +1151,14 @@ impl<'a> LoopsRead<'a> {
                 _ => {}
             }
         }
-        let mut n = 0u64;
+        let (mut n, mut lost_as_areas) = (0u64, 0u64);
         let mut seen_rows = 0usize;
         for (key, ds, rows) in reads {
+            // The copy the tool was given, where some polygons were read as other areas.
+            let given = match &key {
+                SourceKey::Layer(layer) => self.read.iter().find(|(k, _)| k == layer).map(|(_, copy)| copy),
+                SourceKey::Table(_) => None,
+            };
             let with = match &key {
                 SourceKey::Layer(layer) => pieced.iter().find(|(k, _)| k == layer).map(|(_, count)| *count),
                 SourceKey::Table(_) => None,
@@ -1137,14 +1167,20 @@ impl<'a> LoopsRead<'a> {
                 count
             } else if let Some(ds) = ds {
                 let mut count = 0u64;
+                let mut has = |row: usize| {
+                    if ds.features.zm(row).is_some() {
+                        count = count.saturating_add(1);
+                        lost_as_areas = lost_as_areas.saturating_add(u64::from(given.is_some_and(|copy| copy.features.zm(row).is_none())));
+                    }
+                };
                 match rows {
                     None => {
-                        for row in ds.features.rows() {
+                        for row in 0..ds.features.len() {
                             if seen_rows > 0 && seen_rows % 4096 == 0 {
                                 control::check()?;
                             }
                             seen_rows += 1;
-                            count = count.saturating_add(u64::from(row.zm().is_some()));
+                            has(row);
                         }
                     }
                     Some(mut rows) => {
@@ -1155,7 +1191,7 @@ impl<'a> LoopsRead<'a> {
                                 control::check()?;
                             }
                             seen_rows += 1;
-                            count = count.saturating_add(u64::from(ds.features.zm(row).is_some()));
+                            has(row);
                         }
                     }
                 }
@@ -1165,7 +1201,7 @@ impl<'a> LoopsRead<'a> {
             };
             n = n.saturating_add(with);
         }
-        Ok(n)
+        Ok(ZmRows { had: n, lost_as_areas })
     }
 }
 
