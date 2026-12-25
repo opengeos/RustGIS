@@ -795,24 +795,29 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
 /// It runs on the window's thread, as Bring Back does: one pass over each changed layer of the
 /// source and of the package's map, the rest as large as the changes.
 pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, changes: &Changes) -> Result<serde_json::Value, String> {
-    // The features that lost their heights and measures to a shape from the field without any. Said
-    // however it ends, as what was written before a failure may be kept.
+    // The features that lost their heights and measures to a shape from the field without any, and
+    // the versions that lost. Said and kept however it ends, as what was written before a failure
+    // may be kept.
     let mut drops = rustgis_data::ZmDrops::default();
+    let mut lost = Vec::new();
     let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
-    let done = apply_counting(s, ai, edited, changes, &mut drops);
+    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost);
+    super::workspace::keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
     done
 }
 
-/// [`apply`], counting into `drops` the features whose heights and measures it dropped.
+/// [`apply`], counting into `drops` the features whose heights and measures it dropped, and adding
+/// to `kept` the versions that lost.
 fn apply_counting(
     s: &mut Session,
     ai: usize,
     edited: &rustgis_map::Map,
     changes: &Changes,
     drops: &mut rustgis_data::ZmDrops,
+    kept: &mut Vec<crate::project::AreaConflict>,
 ) -> Result<serde_json::Value, String> {
     let area = s.project.offline_areas.get(ai).ok_or("no such area")?;
     let (area_name, source) = (area.name.clone(), area.map.clone());
@@ -892,6 +897,7 @@ fn apply_counting(
             continue;
         };
         let name = sl.name.clone();
+        let kept_before = kept.len();
         let error = |e: String| super::workspace::sync_error(&ol.name, e);
         // The list's shapes are in its layer's system ([`LayerChanges::crs`]). While the home layer
         // and the package's are held in it too, the changes go in as they are held, converting
@@ -977,7 +983,7 @@ fn apply_counting(
                 // The field's edits lost: the values and shape it changed.
                 let values = g.values.iter().map(|(field, _)| (field.clone(), field_value(p, field))).collect();
                 let shape = g.geometry.as_ref().map(|_| theirs.features.row(p).and_then(RowRef::shape));
-                done.lost.push(lost(ConflictKind::Dropped, g.id, values, shape)?);
+                kept.push(lost(ConflictKind::Dropped, g.id, values, shape)?);
                 continue;
             };
             let (mut changed, mut values, mut shape) = (false, Vec::new(), None);
@@ -1011,7 +1017,7 @@ fn apply_counting(
             }
             if !values.is_empty() || shape.is_some() {
                 done.conflicts.push(tag(&name, g.id));
-                done.lost.push(lost(ConflictKind::Replaced, g.id, values, shape)?);
+                kept.push(lost(ConflictKind::Replaced, g.id, values, shape)?);
             }
         }
         // A deletion goes in while the feature is as it was given; one changed at home stays.
@@ -1038,7 +1044,7 @@ fn apply_counting(
                 gone.insert(g.id);
             } else {
                 done.kept.push(tag(&name, g.id));
-                done.lost.push(lost(ConflictKind::Kept, g.id, Vec::new(), None)?);
+                kept.push(lost(ConflictKind::Kept, g.id, Vec::new(), None)?);
             }
         }
         if !gone.is_empty() {
@@ -1067,13 +1073,16 @@ fn apply_counting(
         }
         if let Some(own) = held {
             let merged = std::mem::replace(&mut sl.dataset, own);
-            sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(error)?;
+            sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(|e| {
+                // The layer is as it was, so nothing in it lost.
+                kept.truncate(kept_before);
+                error(e)
+            })?;
         }
         sl.selection.clear();
         sl.touch_geometry();
     }
     super::workspace::renew_area(s, ai, si, offline_map, next_generation)?;
-    super::workspace::keep_conflicts(s, ai, std::mem::take(&mut done.lost));
     done.say(s, &area_name, &source);
     Ok(json!({
         "updated": done.updated,
@@ -1255,8 +1264,6 @@ struct Applied {
     dropped: Vec<String>,
     /// Layers changed in the field that the source map no longer has.
     gone: Vec<String>,
-    /// The versions that lost, of the conflicts, kept and dropped features above, kept on the area.
-    lost: Vec<crate::project::AreaConflict>,
 }
 
 impl Applied {

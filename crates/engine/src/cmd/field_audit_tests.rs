@@ -1176,6 +1176,53 @@ fn a_sync_keeps_no_shape_the_map_left_alone() {
     assert!(!kept[0].shape && kept[0].lost_shape().unwrap().is_none());
 }
 
+/// A sync that fails on a later layer, run where nothing undoes it (by a plugin), keeps the versions
+/// that lost in the layers it wrote before. And one that finds the map's values already the area's
+/// leaves the place the map gave the feature, and counts no update.
+#[test]
+fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
+    let temp = Temp::new("heights-sync-failed");
+    let mut home = home(&temp);
+    let source = home.map().name.clone();
+    let hc = layer(&home, "Cities");
+    let name = text_field(&home, hc);
+    home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+    home.run("offline.open", &json!({"name": "Day"})).unwrap();
+    let given: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    let (raised, valued) = (given[0], given[1]);
+    let crew = |s: &mut Session| {
+        let row = s.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == valued).unwrap();
+        s.run("edit.setValue", &json!({"layer": hc, "row": row, "field": name, "value": "Crew"})).unwrap();
+    };
+    crew(&mut home);
+    let mut edited = home.map().clone();
+    home.run("map.activate", &json!({"name": source})).unwrap();
+    crew(&mut home);
+    move_point(&mut home, hc, valued, [1.0, 2.0]);
+    raise(&mut home, hc, valued, 30.0, None);
+    let done = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap();
+    assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(0), Some(0)), "{done}");
+    assert_eq!(height(&home, valued), (Some(30.0), None));
+
+    // The heights differ on both sides, and another layer, after it, has a field the map hasn't.
+    let cities = edited.layers.iter().position(|l| l.id == hc).unwrap();
+    edited.layers.swap(0, cities);
+    let r = edited.layers[0].dataset.features.iter().position(|f| f.id == raised).unwrap();
+    let place = edited.layers[0].dataset.features.geometry(r).unwrap().clone();
+    let zm = rustgis_data::Zm::new(Some(vec![20.0]), None).unwrap();
+    let shape = rustgis_data::Shape::with_zm(place, zm).unwrap();
+    edited.layers[0].dataset.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
+    let other = edited.layers.iter_mut().skip(1).find(|l| !l.is_raster()).unwrap();
+    other.dataset.ensure_field("only here", rustgis_data::FieldType::Text);
+    raise(&mut home, hc, raised, 30.0, None);
+    let e = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap_err();
+    assert!(e.contains("only here"), "{e}");
+    assert_eq!(height(&home, raised), (Some(20.0), None));
+    let kept = &home.project.offline_areas[0].conflicts;
+    let z: Vec<_> = kept.iter().map(|c| (c.feature, c.lost_shape().unwrap().unwrap().zm().unwrap().z().unwrap().to_vec())).collect();
+    assert_eq!(z, [(raised, vec![30.0])]);
+}
+
 /// A shape redrawn in x and y in the field takes the place of one with a height: the height that
 /// went is counted, and kept with the version that lost when home had changed it.
 #[test]

@@ -1250,25 +1250,29 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// Each conflict's losing version is kept on the area ([`keep_conflicts`]), named by `package`, the
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
-    // The features that lost their heights and measures to a shape from the area without any. Said
-    // however the sync ends: run by a plugin, one that fails on a later layer keeps what it wrote to
-    // the layers before.
+    // The features that lost their heights and measures to a shape from the area without any, and
+    // the versions that lost. Said and kept however the sync ends: run by a plugin, one that fails
+    // on a later layer keeps what it wrote to the layers before.
     let mut drops = rustgis_data::ZmDrops::default();
+    let mut lost = Vec::new();
     let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
-    let done = sync_area_counting(s, ai, edited, package, &mut drops);
+    let done = sync_area_counting(s, ai, edited, package, &mut drops, &mut lost);
+    keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
     done
 }
 
-/// [`sync_area`], counting into `drops` the features whose heights and measures it dropped.
+/// [`sync_area`], counting into `drops` the features whose heights and measures it dropped, and
+/// adding to `lost` the versions it replaced or left out.
 fn sync_area_counting(
     s: &mut Session,
     ai: usize,
     edited: &rustgis_map::Map,
     package: &str,
     drops: &mut rustgis_data::ZmDrops,
+    lost: &mut Vec<AreaConflict>,
 ) -> CmdResult {
     let area = s.project.offline_areas.get(ai).cloned().ok_or("no such area")?;
     let offline_map = offline_map_index(&s.project, &area);
@@ -1290,8 +1294,6 @@ fn sync_area_counting(
     // deletion) replaced, and features changed offline whose edits a deletion in the source
     // dropped, as "layer #id".
     let (mut conflicts, mut dropped) = (Vec::new(), Vec::new());
-    // The versions that lost, kept on the area.
-    let mut lost = Vec::new();
     let tag = |layer: &str, id: u64| format!("{layer} #{id}");
     if let Some(src) = s.project.maps.get_mut(si) {
         for ol in &edited.layers {
@@ -1299,6 +1301,7 @@ fn sync_area_counting(
             // Layers removed from either side since the download are left alone.
             let Some(sl) = src.layers.iter_mut().find(|l| l.id == ol.id && !l.is_raster()) else { continue };
             let (lname, sl_id) = (sl.name.clone(), sl.id);
+            let lost_before = lost.len();
             // Compared and merged in longitude/latitude, as a package returns its features, whatever
             // system the source, its last synced copy or the package hold them in; the source is
             // written back in its own, its unchanged places as stored (`results_from_lonlat`).
@@ -1491,13 +1494,21 @@ fn sync_area_counting(
                             if writes_shape {
                                 sl.dataset.features.set_shape(r, f.shape(), drops);
                             }
+                            let mut wrote = writes_shape;
                             for (i, j) in to_source.iter().enumerate() {
-                                if let Some(j) = *j {
+                                if let Some(j) = *j
+                                    && sl.dataset.features.row(r).is_some_and(|x| x.value(j) != f.value(i))
+                                {
                                     sl.dataset.features.set_value(r, j, f.value(i).to_value());
+                                    wrote = true;
                                 }
                             }
-                            written.insert(fid);
-                            updated += 1;
+                            // Its values may already be the area's, and only its place on the map
+                            // another.
+                            if wrote {
+                                written.insert(fid);
+                                updated += 1;
+                            }
                         }
                         // Changed offline but deleted from the source meanwhile: left deleted, and
                         // reported.
@@ -1546,14 +1557,17 @@ fn sync_area_counting(
                 // Its own coordinates back while the merge is converted (and kept, should that fail):
                 // the features it left as they were stay as stored, only those it wrote are converted.
                 let merged = std::mem::replace(&mut sl.dataset, own);
-                sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(|e| sync_error(&ol.name, e))?;
+                sl.dataset = sl.dataset.merged_from_lonlat(merged, &written).map_err(|e| {
+                    // The layer is as it was, so nothing in it lost.
+                    lost.truncate(lost_before);
+                    sync_error(&ol.name, e)
+                })?;
             }
             sl.selection.clear();
             sl.touch_geometry();
         }
     }
     renew_area(s, ai, si, offline_map, next_generation)?;
-    keep_conflicts(s, ai, lost);
     // Never silent: say which features lost an edit, so they can be checked (Undo puts the
     // source's versions back, and Data › Offline › Conflicts shows the versions that lost).
     let listed = |ids: &[String]| {
