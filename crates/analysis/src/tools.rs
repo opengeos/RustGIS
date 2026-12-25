@@ -4027,7 +4027,8 @@ fn erase_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRe
         if let Some(Some((rest, overlaid))) = rest {
             rounded += usize::from(overlaid);
             let zm = heights.of(f, &rest, "Erase")?;
-            out.push_next_shape(crate::heights::shape(rest, zm, "Erase")?, f.values().map(|v| v.to_value()).collect());
+            out.try_push_next_shape(crate::heights::shape(rest, zm, "Erase")?, f.values().map(|v| v.to_value()).collect())
+                .map_err(|e| crate::heights::no_memory("Erase", &e))?;
         }
         Ok(())
     })?;

@@ -577,9 +577,9 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
     for (tool, by, pieced) in [("clip", "clip", false), ("clip", "clip", true), ("erase", "erase", false)] {
         let inputs = Two(polar.ds.clone(), mask.clone(), pieced);
         let said = drops(&rustgis_analysis::run(tool, &inputs, &json!({"input": "input", by: "mask"})).unwrap());
-        assert_eq!(said.len(), 2, "{tool} {pieced}: {said:?}");
-        assert!(said.iter().all(|t| t.contains(": 1 feature(s) had Z or M values")), "{tool} {pieced}: {said:?}");
-        assert!(said[1].contains("go around a pole"), "{tool} {pieced}: {said:?}");
+        assert_eq!(said.len(), 1, "{tool} {pieced}: {said:?}");
+        assert!(said[0].contains(": 1 feature(s) had Z or M values"), "{tool} {pieced}: {said:?}");
+        assert!(said[0].contains("; 1 other feature(s) lost theirs because their rings go around a pole"), "{tool} {pieced}: {said:?}");
     }
     let inputs = Two(l.ds, mask, false);
     let r = rustgis_analysis::run("clip", &inputs, &json!({"input": "input", "clip": "mask"})).unwrap();

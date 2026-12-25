@@ -997,7 +997,15 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
         ),
     });
     if said {
-        r.losses.extend(as_areas);
+        // In the notice the tool gave of its own: one for each code. None of these are counted
+        // there, as the tool was given them without heights.
+        match r.losses.iter_mut().find(|l| l.code == LossCode::DroppedZm) {
+            Some(own) if lost_as_areas > 0 => own.text.push_str(&format!(
+                "; {lost_as_areas} other feature(s) lost theirs because their rings go around a pole and were read as the area they enclose"
+            )),
+            Some(_) => {}
+            None => r.losses.extend(as_areas),
+        }
         return Ok(r);
     }
     let mut shaped = false;
