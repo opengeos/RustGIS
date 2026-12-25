@@ -993,7 +993,8 @@ holds geometry), or sharing it as a web map, web layer or OGC API Features, says
 lacks them. A project whose features do have heights or measures keeps them, and GeoJSON written
 from it (an export, copied text, a web layer, OGC API Features, a tool or plugin given its
 features) has each vertex's height as the third number of its position; a vertex without one has
-two. GeoJSON has no place for measures, and the other formats are written in x and y: the export
+two (GDAL, and programs that read through it, take such a vertex in a line or polygon with other
+heights as at 0). GeoJSON has no place for measures, and the other formats are written in x and y: the export
 says how many features had values it left out.
 Shapefile, GeoPackage, GeoParquet, FlatGeobuf, PostGIS, SQL Server, File Geodatabase, GeoJSON, KML
 (altitudes other than 0), GML and CSV WKT columns are checked; sources read through GDAL or DuckDB

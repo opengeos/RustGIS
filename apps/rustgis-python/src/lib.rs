@@ -358,7 +358,8 @@ impl Engine {
                 let at = ds.features.len();
                 let shape = r.shape().filter(|shape| shape.zm().is_some());
                 ds.push(g, r.values().map(|v| v.to_value()).collect());
-                // Converted vertex for vertex, so its heights and measures are the copy's too.
+                // Converted vertex for vertex, so its heights and measures are the copy's too, and
+                // `drops` counts nothing: they are dropped only for another number of vertices.
                 if let (Some(shape), Some(g)) = (shape, ds.features.geometry(at).cloned()) {
                     let mut drops = rustgis_engine::data::ZmDrops::default();
                     ds.features.set_shape(at, Some(shape.moved(g, &mut drops)), &mut drops);

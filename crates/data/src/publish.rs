@@ -71,7 +71,11 @@ fn refused(path: &Path, why: impl std::fmt::Display) -> DataError {
 /// Refuses a layer whose features have heights or measures (#726): a publish reads its file and
 /// writes it in x and y, so the file would lack them without the comparisons seeing it.
 fn refuse_heights(ds: &Dataset, path: &Path) -> Result<()> {
-    let n = ds.features.rows().filter(|row| row.zm().is_some()).count();
+    let (mut n, mut pace) = (0usize, crate::sync::Pace::default());
+    for row in ds.features.rows() {
+        pace.row(row)?;
+        n += usize::from(row.zm().is_some());
+    }
     if n == 0 {
         return Ok(());
     }
@@ -271,8 +275,8 @@ pub fn shapefile_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Syn
 
 /// [`shapefile`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
-    refuse_heights(ds, path)?;
     let _lock = source_lock(path)?;
+    refuse_heights(ds, path)?;
     // Its parts, found once: each is read from and written back to the name it has.
     let files = Sidecars::shapefile(path);
     if let Some(other) = files.other_shp() {

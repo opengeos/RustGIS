@@ -125,10 +125,12 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
         crate::zm_left_out_note([&mixed, &heights, &flat], "out", ZmHeld::Neither).unwrap().text,
         "out: 3 feature(s) of 2 layers (wells, spots) have Z or M values (heights or measures), which are left out: it holds x and y only"
     );
-    // GeoJSON holds the heights: only measures are left out.
-    let said = notes(&[&mixed, &heights], "geojson");
-    assert_eq!(said.len(), 1, "{said:?}");
-    assert_eq!(said[0].text, "out: 1 feature(s) of wells have M values (measures), which are left out: it holds x, y and heights only");
-    assert!(notes(&[&heights, &flat], "geojson").is_empty());
+    // GeoJSON holds the heights, under either extension: only measures are left out.
+    for format in ["geojson", "json", "JSON"] {
+        let said = notes(&[&mixed, &heights], format);
+        assert_eq!(said.len(), 1, "{format}: {said:?}");
+        assert_eq!(said[0].text, "out: 1 feature(s) of wells have M values (measures), which are left out: it holds x, y and heights only");
+        assert!(notes(&[&heights, &flat], format).is_empty());
+    }
     assert!(crate::zm_left_out_note([&mixed], "out", ZmHeld::Both).is_none());
 }

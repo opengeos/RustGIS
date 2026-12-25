@@ -36,13 +36,14 @@ fn an_export_keeps_heights_in_geojson_and_counts_what_a_format_leaves_out() {
     let dir = dir("files");
     let mut s = session();
     s.active_layer = Some(s.map().layers[0].id);
-    for ext in ["geojson", "gpkg", "shp", "fgb", "parquet", "kml", "gpx"] {
+    for ext in ["geojson", "json", "gpkg", "shp", "fgb", "parquet", "kml", "gpx"] {
         let path = dir.join(format!("out.{ext}")).to_string_lossy().into_owned();
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path}));
-        let expected = if ext == "geojson" { HEIGHTS } else { NEITHER };
+        let expected = if matches!(ext, "geojson" | "json") { HEIGHTS } else { NEITHER };
         assert_eq!(said, [format!("{path}: {expected}")], "{ext}");
         // The same through the text conversion, to a file and as text.
         if matches!(ext, "geojson" | "kml" | "gpx") {
+            let path = dir.join(format!("converted.{ext}")).to_string_lossy().into_owned();
             let (_, said) = run(&mut s, "data.convert", &json!({"format": ext, "path": path}));
             assert_eq!(said, [format!("{path}: {expected}")], "{ext}");
             let (_, said) = run(&mut s, "data.convert", &json!({"format": ext}));
@@ -56,10 +57,12 @@ fn an_export_keeps_heights_in_geojson_and_counts_what_a_format_leaves_out() {
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path}));
         assert_eq!(said, [format!("{path}: {}", if ext == "geojson" { HEIGHTS } else { NEITHER })], "{ext} with a query");
     }
-    let written: Value = serde_json::from_slice(&std::fs::read(dir.join("out.geojson")).unwrap()).unwrap();
-    let at = |row: usize| written["features"][row]["geometry"]["coordinates"].clone();
-    assert_eq!(at(0), json!([[175.0, -41.0, 0.0], [175.0, -41.0, -12.5], [175.0, -41.0, -40.0]]));
-    assert_eq!(at(1), json!([[175.0, -41.0], [175.1, -41.0]]));
+    for name in ["out.geojson", "out.json", "converted.geojson", "queried.geojson"] {
+        let written: Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
+        let at = |row: usize| written["features"][row]["geometry"]["coordinates"].clone();
+        assert_eq!(at(0), json!([[175.0, -41.0, 0.0], [175.0, -41.0, -12.5], [175.0, -41.0, -40.0]]), "{name}");
+        assert_eq!(at(1), json!([[175.0, -41.0], [175.1, -41.0]]), "{name}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
