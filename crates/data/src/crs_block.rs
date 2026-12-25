@@ -91,7 +91,9 @@ impl CrsBlock {
             return Err(too_long());
         }
         let value: serde_json::Value = serde_json::from_str(projjson).map_err(|e| format!("not PROJJSON: {e}"))?;
-        let serde_json::Value::Object(map) = value else { return Err("not a PROJJSON object".into()) };
+        let serde_json::Value::Object(mut map) = value else { return Err("not a PROJJSON object".into()) };
+        // Of a document of its own: here it is part of a project, as it is part of a compound system.
+        map.remove("$schema");
         check(&map, projjson)?;
         Ok(Self::of(Vertical::System(map), false))
     }
