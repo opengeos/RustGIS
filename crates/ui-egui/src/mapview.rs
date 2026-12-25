@@ -4135,6 +4135,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.camera_moved = true;
             app.map.last_interaction = time;
         }
+        // The view moves under the pointer: no mark is hovered (#5794).
+        crate::analysispane::georef_set_hover(app, None);
         cancel_changed_selection(app, rect);
         return;
     }
@@ -9110,6 +9112,18 @@ mod tests {
         h.event(egui::Event::PointerMoved(nothing));
         h.step();
         assert_eq!(emphasis(&h), [1], "another mark takes it");
+        // A right-button drag turns or pans the map: the hover ring of the mark it started on goes (the selection stays).
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0, 1]);
+        let secondary = egui::PointerButton::Secondary;
+        h.event(egui::Event::PointerButton { pos: first, button: secondary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(30., -10.)));
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(60., -20.)));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "no hover ring while the map is dragged");
     }
 
     /// #5493: an image mark of the Georeference table, grabbed and let go on another place of the scan, moves its row to
