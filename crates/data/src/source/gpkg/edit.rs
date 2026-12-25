@@ -50,6 +50,9 @@ pub struct SavedRows {
     pub features: Vec<Feature>,
     /// Affected known resident keys absent after triggers, in unsigned key order.
     pub removed: Vec<u64>,
+    /// Known resident keys hit by an INSERT trigger (replaced via DELETE+INSERT or INSERT OR REPLACE)
+    /// and still present after triggers, in unsigned key order.
+    pub replaced: Vec<u64>,
     /// Supplied field positions that have no stored column.
     pub unstored_fields: Vec<usize>,
     pub revision: String,
@@ -471,12 +474,21 @@ impl EditTable {
         let mut removed: Vec<u64> = affected.iter().filter(|k| !rows.contains_key(*k)).chain(&evicted).map(|k| k.cast_unsigned()).collect();
         removed.sort_unstable();
         removed.dedup();
+        let mut replaced: Vec<u64> = feature_writes
+            .replaced()?
+            .into_iter()
+            .filter(|k| rows.contains_key(k))
+            .map(|k| k.cast_unsigned())
+            .collect();
+        replaced.sort_unstable();
+        replaced.dedup();
         saved.deleted = edits.deletes.iter().filter(|(k, _)| !rows.contains_key(&k.cast_signed())).count();
         let mut features = Vec::with_capacity(keys.len());
         let mut part_kept = 0usize;
         let originals = edits
             .updates
             .iter()
+            .filter(|(f, _)| rows.contains_key(&f.id.cast_signed()))
             .map(|(f, _)| (Some(f), f.id.cast_signed()))
             .chain(edits.inserts.iter().zip(&saved.inserted).map(|(f, (_, k))| (Some(f), k.cast_signed())))
             .chain(edits.deletes.iter().filter(|(k, _)| rows.contains_key(&k.cast_signed())).map(|(k, _)| (None, k.cast_signed())))
@@ -568,6 +580,7 @@ impl EditTable {
             changes: saved,
             features,
             removed,
+            replaced,
             unstored_fields,
             revision,
             utc_dates,
@@ -778,6 +791,7 @@ struct FeatureWrites {
     count: AtomicU64,
     allowed: AtomicBool,
     residents: Mutex<HashMap<i64, bool>>,
+    inserted: Mutex<Vec<i64>>,
 }
 
 impl FeatureWrites {
@@ -785,6 +799,14 @@ impl FeatureWrites {
         let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
         let mut keys: Vec<i64> = residents.iter().filter_map(|(&k, &changed)| changed.then_some(k)).collect();
         keys.sort_unstable();
+        Ok(keys)
+    }
+
+    /// Residents hit by an INSERT trigger (e.g. replaced via DELETE+INSERT or INSERT OR REPLACE).
+    fn replaced(&self) -> Result<Vec<i64>> {
+        let mut keys = self.inserted.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?.clone();
+        keys.sort_unstable();
+        keys.dedup();
         Ok(keys)
     }
 
@@ -814,7 +836,12 @@ fn count_utc(counts: &mut [usize], fine: &mut [usize], i: usize, attr: &Value, t
 }
 
 fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: HashMap<i64, bool>) -> Result<Arc<FeatureWrites>> {
-    let state = Arc::new(FeatureWrites { count: AtomicU64::new(0), allowed: AtomicBool::new(true), residents: Mutex::new(residents) });
+    let state = Arc::new(FeatureWrites {
+        count: AtomicU64::new(0),
+        allowed: AtomicBool::new(true),
+        residents: Mutex::new(residents),
+        inserted: Mutex::new(Vec::new()),
+    });
     let observed = state.clone();
     conn.create_scalar_function("rustgis_feature_write", 2, FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS, move |ctx| {
         if !observed.allowed.load(Ordering::Relaxed) {
@@ -833,6 +860,16 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
             if let Some(changed) = residents.get_mut(&key) {
                 *changed = true;
             }
+        }
+        if old.is_none()
+            && let Some(key) = new
+            && residents.contains_key(&key)
+        {
+            observed
+                .inserted
+                .lock()
+                .map_err(|_| rusqlite::Error::UserFunctionError(Box::new(std::io::Error::other("GeoPackage write observer poisoned"))))?
+                .push(key);
         }
         Ok(0_i64)
     })

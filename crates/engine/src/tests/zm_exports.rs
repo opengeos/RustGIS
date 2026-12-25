@@ -3,7 +3,7 @@
 
 use rustgis_data::loss::LossCode;
 use rustgis_data::{Coord, Dataset, Geometry, GeometryType, Shape, Zm, ZmDrops};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 
 use crate::{Project, Session};
 
@@ -206,5 +206,119 @@ fn heights_are_never_put_on_vertices_a_trigger_changed() {
     assert_eq!(features.geometry(0), Some(&line(0.0, true)));
     assert!(features.zm(0).is_none());
     assert_eq!(features.zm(1).and_then(Zm::z), Some(&[10.0, 20.0][..]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A trigger that removes a row the save didn't touch: its heights leave the layer with it,
+/// and the save says so, rather than the row vanishing without a word (#5788).
+#[test]
+fn a_trigger_removing_a_row_says_the_heights_it_takes_with_it() {
+    let dir = dir("trigger-remove");
+    let path = dir.join("t.gpkg");
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    for i in 0..3 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![rustgis_data::Value::Text("a".into())]);
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+    conn.execute_batch(&format!(
+        r#"CREATE TRIGGER drop_second AFTER UPDATE OF name ON t WHEN NEW.name = 'drop' BEGIN
+            DELETE FROM t WHERE "{key}" = 2;
+        END;"#
+    ))
+    .unwrap();
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    // Row 1 (id 2) carries a height; row 0 is the one edited, row 2 has none.
+    let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+    let raised = Shape::with_zm(features.geometry(1).unwrap().clone(), Zm::new(Some(vec![12.0]), None).unwrap()).unwrap();
+    features.set_shape(1, Some(raised), &mut ZmDrops::default());
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "drop"})).unwrap();
+    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("1 feature(s) had Z or M values") && said[0].contains("stay in the project's layer"), "{said:?}");
+    assert!(said[1].contains("1 feature(s) lost the Z or M values") && said[1].contains("a trigger removed them"), "{said:?}");
+    let features = &s.map().layer(id).unwrap().dataset.features;
+    assert_eq!(features.len(), 2, "the trigger's row is gone from the layer");
+    assert!(features.zm(1).is_none(), "the row after the removed one keeps no height it never had");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A trigger that replaces another row under the same key at the same place: the new row
+/// receives none of the old row's heights, and the save reports the loss (#5788).
+#[test]
+fn a_trigger_replacing_a_row_under_the_same_key_drops_its_heights() {
+    let dir = dir("trigger-replace");
+    let path = dir.join("t.gpkg");
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    for i in 0..2 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![rustgis_data::Value::Text("a".into())]);
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+    let geom_col: String =
+        conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
+    conn.execute_batch(&format!(
+        r#"CREATE TRIGGER replace_second AFTER UPDATE OF name ON t WHEN NEW.name = 'replace' BEGIN
+            INSERT OR REPLACE INTO t ("{key}", "{geom_col}", name)
+            SELECT "{key}", "{geom_col}", 'rebuilt' FROM t WHERE "{key}" = 2;
+        END;"#
+    ))
+    .unwrap();
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    // Row 1 (id 2) carries a height; row 0 is the one edited.
+    let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+    let raised = Shape::with_zm(features.geometry(1).unwrap().clone(), Zm::new(Some(vec![15.0]), None).unwrap()).unwrap();
+    features.set_shape(1, Some(raised), &mut ZmDrops::default());
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "replace"})).unwrap();
+    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    assert!(said.iter().any(|m| m.contains("1 feature(s) lost the Z or M values") && m.contains("a trigger replaced them")), "{said:?}");
+    let features = &s.map().layer(id).unwrap().dataset.features;
+    assert_eq!(features.len(), 2);
+    assert!(features.zm(1).is_none(), "a row replaced under the same key keeps none of the old row's height");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Deleting a row with heights ourselves must not be counted as a trigger removing it (#5788).
+#[test]
+fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
+    let dir = dir("trigger-remove-plus-delete");
+    let path = dir.join("t.gpkg");
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    for i in 0..3 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![rustgis_data::Value::Text("a".into())]);
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+    conn.execute_batch(&format!(
+        r#"CREATE TRIGGER drop_third AFTER UPDATE OF name ON t WHEN NEW.name = 'drop' BEGIN
+            DELETE FROM t WHERE "{key}" = 3;
+        END;"#
+    ))
+    .unwrap();
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    // Rows 1 (id 2, deleted by user) and 2 (id 3, removed by trigger) both carry heights.
+    let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+    for r in [1usize, 2usize] {
+        let raised = Shape::with_zm(features.geometry(r).unwrap().clone(), Zm::new(Some(vec![12.0]), None).unwrap()).unwrap();
+        features.set_shape(r, Some(raised), &mut ZmDrops::default());
+    }
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "drop"})).unwrap();
+    s.run("select.rows", &json!({"layer": "T", "rows": [1]})).unwrap();
+    s.run("edit.delete", &json!({"layer": "T"})).unwrap();
+    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    assert!(said.iter().any(|m| m.contains("1 feature(s) lost the Z or M values") && m.contains("a trigger removed them")), "{said:?}");
+    assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 1);
     let _ = std::fs::remove_dir_all(dir);
 }
