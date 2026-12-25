@@ -254,7 +254,6 @@ fn linked_projection_is_rebuilt_when_geometry_changes_during_a_draw() {
                         // jobs may have finished by the time the new source is drawn.
                         SHADOWS_TO_COME.set(true);
                         TURNS_TO_COME.set(true);
-                        SHADOW_NOTICES.with_borrow_mut(|notes| notes.push("abandoned shadow notice".into()));
                         note_held_id(held);
                         fonts::PENDING_CJK_HIT.set(true);
                         self.phase.store(2, Relaxed);
