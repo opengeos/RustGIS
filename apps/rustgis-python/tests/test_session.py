@@ -608,7 +608,7 @@ def test_geojson_export_reports_lost_heights_without_repeating_opening_notes(tmp
         exported = layer.to_geojson()
         assert exported["features"][0]["geometry"]["coordinates"] == [1, 2]
         notes = [text for text, _ in session.notices()]
-        assert any("as GeoJSON" in text and "no Z or M" in text for text in notes)
+        assert any("as GeoJSON" in text and "lacks the Z or M" in text for text in notes)
         assert not set(opening).intersection(notes), "opening reader notes must not be replayed"
         clean = session.add_geojson(POINTS, name="clean")
         session.notices()

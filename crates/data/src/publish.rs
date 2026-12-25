@@ -74,7 +74,7 @@ fn refuse_heights(ds: &Dataset, path: &Path) -> Result<()> {
     let (mut n, mut pace) = (0usize, crate::sync::Pace::default());
     for row in ds.features.rows() {
         pace.row(row)?;
-        n += usize::from(row.zm().is_some());
+        n += usize::from(row.zm().is_some_and(|zm| crate::ZmHeld::Neither.leaves_out(zm)));
     }
     if n == 0 {
         return Ok(());

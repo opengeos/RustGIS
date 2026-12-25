@@ -134,3 +134,37 @@ fn an_export_counts_the_heights_and_measures_it_leaves_out() {
     }
     assert!(crate::zm_left_out_note([&mixed], "out", ZmHeld::Both).is_none());
 }
+
+/// A vertex's lack of a value is nothing left out; a height some of a feature's vertices lack is
+/// said of GeoJSON, whole or a chunk at a time, as some programs read 0 there.
+#[test]
+fn a_missing_value_is_no_loss_and_heights_in_part_are_said() {
+    let line = || Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 1.0)]]);
+    let zm = |z: [f64; 2], m: Option<[f64; 2]>| Zm::new(Some(z.to_vec()), m.map(|m| m.to_vec())).unwrap();
+    let nan = f64::NAN;
+    let of = |zm: Zm| {
+        let mut ds = Dataset::new("t", GeometryType::Polyline, vec![]);
+        ds.push(Some(line()), vec![]);
+        ds.features.set_shape(0, Some(Shape::with_zm(line(), zm).unwrap()), &mut ZmDrops::default());
+        ds
+    };
+    let texts = |ds: &Dataset, held: ZmHeld| {
+        crate::export_notes_holding([(ds, ds.extent())], "out", Crs::LonLat, held)
+            .into_vec()
+            .into_iter()
+            .map(|n| (n.loss, n.text))
+            .collect::<Vec<_>>()
+    };
+    let empty = of(zm([nan, nan], Some([nan, nan])));
+    assert!(texts(&empty, ZmHeld::Neither).is_empty() && texts(&empty, ZmHeld::Heights).is_empty());
+    // 0 is a value.
+    let zero = of(zm([0.0, 0.0], Some([nan, 0.0])));
+    assert_eq!(texts(&zero, ZmHeld::Neither).len(), 1);
+    let said = texts(&zero, ZmHeld::Heights);
+    assert!(said.len() == 1 && said[0].1.contains("M values (measures)"), "{said:?}");
+    let part = of(zm([0.0, nan], None));
+    let said = texts(&part, ZmHeld::Heights);
+    let expected = "1 feature(s) of t have heights at some of their vertices only: the others are written without one, which some programs, such as GDAL, read as 0";
+    assert_eq!(said, [(None, format!("out: {expected}"))]);
+    assert_eq!(texts(&part, ZmHeld::Neither).len(), 1);
+}

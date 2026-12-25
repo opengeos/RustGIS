@@ -1480,8 +1480,8 @@ pub fn zm_export_note<'a>(layers: impl IntoIterator<Item = &'a Dataset>, target:
     let names: Vec<&str> = layers.into_iter().filter(|ds| ds.zm_dropped).map(|ds| ds.name.as_str()).collect();
     let text = match names.as_slice() {
         [] => return None,
-        [one] => format!("{target}: its geometry has no Z or M values, which were dropped when {one} was read"),
-        _ => format!("{target}: its geometry has no Z or M values for {}, which were dropped when they were read", layer_list(&names)),
+        [one] => format!("{target}: its geometry lacks the Z or M values that were dropped when {one} was read"),
+        _ => format!("{target}: its geometry lacks the Z or M values of {} that were dropped when they were read", layer_list(&names)),
     };
     Some(loss::Note::loss(loss::LossCode::DroppedZm, text))
 }
@@ -1514,14 +1514,36 @@ impl ZmHeld {
         rows.into_iter().filter(|row| row.zm().is_some_and(|zm| self.leaves_out(zm))).count()
     }
 
-    /// Whether writing `zm` leaves out some of it.
-    fn leaves_out(self, zm: &Zm) -> bool {
+    /// Whether writing `zm` leaves out some of it: a value, not the lack of one (NaN).
+    pub(crate) fn leaves_out(self, zm: &Zm) -> bool {
+        let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
         match self {
-            ZmHeld::Neither => true,
-            ZmHeld::Heights => zm.m().is_some(),
+            ZmHeld::Neither => any(zm.z()) || any(zm.m()),
+            ZmHeld::Heights => any(zm.m()),
             ZmHeld::Both => false,
         }
     }
+
+    /// How many of `rows` are written with a height at some of their vertices and none at others,
+    /// which GeoJSON gives as positions of three numbers and of two.
+    pub(crate) fn heights_in_part<'a>(self, rows: impl IntoIterator<Item = RowRef<'a>>) -> usize {
+        if self != ZmHeld::Heights {
+            return 0;
+        }
+        let in_part = |z: &[f64]| z.iter().any(|v| v.is_nan()) && z.iter().any(|v| !v.is_nan());
+        rows.into_iter().filter(|row| row.zm().and_then(Zm::z).is_some_and(in_part)).count()
+    }
+}
+
+/// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
+/// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
+/// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
+pub(crate) fn heights_in_part_of(whose: &str, n: usize, target: &str) -> Option<loss::Note> {
+    (n > 0).then(|| {
+        loss::Note::plain(format!(
+            "{target}: {n} feature(s) of {whose} have heights at some of their vertices only: the others are written without one, which some programs, such as GDAL, read as 0"
+        ))
+    })
 }
 
 /// What writing `layers` to `target`, which holds `held` of their features' heights and measures,
@@ -1581,7 +1603,7 @@ pub fn unplaced_note(target: &str, layer: &str, n: usize) -> Option<loss::Note> 
 /// source's). `target` names what was written, which holds its features in x and y alone
 /// ([`export_notes_holding`] for one that holds more). The notices:
 /// - Z or M values dropped on import ([`zm_export_note`]), and those left out now
-///   ([`zm_left_out_note`]).
+///   ([`zm_left_out_note`]); and heights written for some of a feature's vertices only.
 /// - Positions only approximate, because their system had no shift to WGS 84
 ///   ([`raster::Crs::lacks_datum_shift`]). Nothing is said when they are written back in it.
 /// - Another body's longitude/latitude written as the Earth's, or its system written without the
@@ -1609,6 +1631,7 @@ pub fn export_notes_holding<'a>(
     let layers: Vec<_> = layers.into_iter().collect();
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
     notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
+    notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();
     match approximate.as_slice() {

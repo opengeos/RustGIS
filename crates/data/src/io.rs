@@ -14281,7 +14281,7 @@ mod tests {
             crate::zm_export_note([&ds, &flat, &other], "site.zip"),
             Some(crate::loss::Note::loss(
                 crate::loss::LossCode::DroppedZm,
-                "site.zip: its geometry has no Z or M values for 2 layers (pts, wells), which were dropped when they were read"
+                "site.zip: its geometry lacks the Z or M values of 2 layers (pts, wells) that were dropped when they were read"
             ))
         );
         assert_eq!(crate::zm_export_note([&flat], "roads.zip"), None);

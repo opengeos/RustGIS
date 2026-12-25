@@ -51,11 +51,13 @@ fn an_export_keeps_heights_in_geojson_and_counts_what_a_format_leaves_out() {
         }
     }
     // With a definition query the features are written a chunk at a time, those it keeps counted.
-    s.map_mut().layers[0].definition_query = Some("name <> 'none'".into());
+    // It leaves out the line with heights alone, which isn't counted.
+    s.map_mut().layers[0].definition_query = Some("name <> 'heights only'".into());
+    let neither = NEITHER.replacen('2', "1", 1);
     for ext in ["geojson", "gpkg", "fgb", "parquet", "kml", "gpx"] {
         let path = dir.join(format!("queried.{ext}")).to_string_lossy().into_owned();
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path}));
-        assert_eq!(said, [format!("{path}: {}", if ext == "geojson" { HEIGHTS } else { NEITHER })], "{ext} with a query");
+        assert_eq!(said, [format!("{path}: {}", if ext == "geojson" { HEIGHTS } else { &neither })], "{ext} with a query");
     }
     for name in ["out.geojson", "out.json", "converted.geojson", "queried.geojson"] {
         let written: Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
