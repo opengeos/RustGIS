@@ -33794,6 +33794,31 @@ fn removal_counts_array_inputs_in_saved_steps() {
 }
 
 #[test]
+fn removal_counts_only_effective_join_field_aliases_in_steps() {
+    let mut s = world();
+    s.run("layer.rename", &json!({"layer":"Lakes","name":"%1"})).unwrap();
+    s.run(
+        "model.new",
+        &json!({"name":"Joined","steps":[
+            {"tool":"joinField","params":{
+                "target":" ", "input":"Cities", "target_layer":"Rivers", "targetField":"name",
+                "joinTable":null, "join":"", "source":"Countries", "join_table":"Rivers"
+            }},
+            {"tool":"joinField","params":{
+                "input":"%1", "target_layer":"Rivers", "targetField":"name",
+                "joinTable":"%1", "source":"Rivers"
+            }}
+        ]}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.remove", &json!({"layer":["Rivers","%1"]})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.remove", &json!({"layer":["Cities","Countries"]})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("2 model inputs")));
+}
+
+#[test]
 fn removal_counts_literal_step_inputs_once_per_model() {
     let mut s = world();
     s.run("layer.rename", &json!({"layer":"Lakes", "name":"%1"})).unwrap();

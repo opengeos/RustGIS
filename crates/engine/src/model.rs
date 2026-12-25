@@ -169,7 +169,7 @@ fn check_output_name(who: &str, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn wired_ports(g: &ModelGraph) -> HashSet<(&str, &str)> {
+fn wired_port_pairs(g: &ModelGraph) -> HashSet<(&str, &str)> {
     g.edges.iter().map(|e| (e.to.as_str(), e.to_port.as_str())).collect()
 }
 
@@ -192,7 +192,7 @@ pub fn validate(s: &Session, g: &ModelGraph) -> Vec<Problem> {
     // Looked up by id rather than scanned: a graph may have thousands of nodes.
     let by_id: HashMap<&str, &ModelNode> = g.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
     let node = |id: &str| by_id.get(id).copied();
-    let wired_ports = wired_ports(g);
+    let wired_ports = wired_port_pairs(g);
     let mut into: HashMap<(&str, &str), usize> = HashMap::new();
     for e in &g.edges {
         let (Some(from), Some(to)) = (node(&e.from), node(&e.to)) else {
@@ -389,7 +389,7 @@ fn port_parts(value: &str, many: bool) -> impl Iterator<Item = &str> {
 /// Each input node and each literal layer on an unwired tool port is a separate
 /// reference. A connection replaces the whole saved parameter when the graph runs.
 fn count_graph_layer_inputs(graph: &ModelGraph, mut matches: impl FnMut(&str) -> bool) -> usize {
-    let wired = wired_ports(graph);
+    let wired = wired_port_pairs(graph);
     let mut count = 0;
     for node in &graph.nodes {
         match node.kind {
@@ -431,7 +431,11 @@ pub(crate) fn count_layer_inputs(model: &crate::project::Model, mut matches: imp
         let Some(tool) = rustgis_analysis::resolve_published(&step.tool) else { continue };
         for param in tool.spec().params {
             let Some((_, many)) = port_kind(param.kind) else { continue };
-            let Some(value) = step.params.get(param.name) else { continue };
+            // Join Field takes the first nonblank key, even when it names a step
+            // output or a table id. Later aliases cannot supply a layer then.
+            let aliases = rustgis_analysis::param_aliases(tool.spec(), param.name);
+            let keys = if aliases.is_empty() { std::slice::from_ref(&param.name) } else { aliases };
+            let Some(value) = keys.iter().filter_map(|key| step.params.get(*key)).find(|v| is_set(Some(v))) else { continue };
             let mut count = |name: &str| {
                 if !name.is_empty() && matches(name) {
                     inputs.insert(name.to_ascii_lowercase());
