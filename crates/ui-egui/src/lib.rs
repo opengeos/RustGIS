@@ -5367,12 +5367,21 @@ impl RustGisApp {
         }
     }
 
-    /// Says that the open field package's rows couldn't be kept (`offline.keepRows` was refused,
-    /// for `why`), and what that means for its return, and lets go of the rows it held for them.
+    /// Asks once per project opening. A failed or cancelled attempt leaves the rows for retry.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_field_rows_once(&mut self) {
+        if !self.reads_off_frame || !self.session.field_rows_waiting() || self.reads.field_rows_requested == Some(self.session.opened) {
+            return;
+        }
+        if let Err(why) = readjob::run(self, "offline.keepRows", json!({})) {
+            self.keep_refused(&why);
+        }
+    }
+
+    /// Explains the return consequences when the automatic keep is refused.
     #[cfg(not(target_arch = "wasm32"))]
     fn keep_refused(&mut self, why: &str) {
         let name = self.session.project.name.clone();
-        self.session.forget_field_rows();
         let text = i18n::fmt(
             "The rows field package '{name}' gave couldn't be kept on this device ({why}): Send Field Package sends its whole map, which Bring Back refuses if its offline area has been brought back or synced since the package was made",
             &[("name", &name), ("why", why)],
@@ -5991,13 +6000,8 @@ impl RustGisApp {
         // A field package from home opened: the rows it gave are kept on a thread of their own,
         // with progress and Cancel, rather than as it opens.
         #[cfg(not(target_arch = "wasm32"))]
-        if r.is_ok()
-            && id == "project.open"
-            && self.reads_off_frame
-            && self.session.field_rows_waiting()
-            && let Err(e) = readjob::run(self, "offline.keepRows", json!({}))
-        {
-            self.keep_refused(&e);
+        if r.is_ok() && id == "project.open" {
+            self.keep_field_rows_once();
         }
         // A project replacing this one hasn't been saved in the browser yet (opening a file
         // names it again, including when deferred through the save prompt).
@@ -10727,15 +10731,9 @@ impl RustGisApp {
         // picker's listing that was cancelled or failed: said here, as no command lands for them.
         #[cfg(not(target_arch = "wasm32"))]
         self.session.say_packages_left_behind();
-        // A field package opened by a way other than `run` (a script on the file bridge) has its
-        // rows kept as one opened here does: the read takes them, so this starts it once.
+        // Also offer a keep for a package opened outside window dispatch, such as by a script.
         #[cfg(not(target_arch = "wasm32"))]
-        if self.reads_off_frame
-            && self.session.field_rows_waiting()
-            && let Err(e) = readjob::run(self, "offline.keepRows", json!({}))
-        {
-            self.keep_refused(&e);
-        }
+        self.keep_field_rows_once();
         let _diagnostics = self.session.diagnostics.enter();
         // What this thread draws (an image, a print, a page, a preview, an agent's snapshot)
         // never waits for cast shadows still being worked out: it says they were (Never hold the

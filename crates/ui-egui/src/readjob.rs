@@ -22,6 +22,8 @@ use crate::theme::Tokens;
 #[derive(Default)]
 pub struct Reads {
     job: Option<ReadJob>,
+    /// The project opening already offered a field-row keep, even if that attempt was interrupted.
+    pub(crate) field_rows_requested: Option<u64>,
     /// The commands waiting for the read before, in order.
     waiting: VecDeque<Asked>,
     /// Scoped cancellations deliver their callbacks on the next landing pass, after the UI
@@ -335,6 +337,9 @@ fn run_presented(
     #[cfg(test)]
     if let Some(answer) = app.probed_background_start(command) {
         return answer;
+    }
+    if command == "offline.keepRows" {
+        app.reads.field_rows_requested = Some(app.session.opened);
     }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
@@ -717,9 +722,9 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if asked.replaces.is_some_and(|then| then != revision(app)) {
         return Err(Gone::Edited);
     }
-    // A project's import makes a map of its own, and an open replaces them all: neither needs the
-    // map open when it was asked to stay active.
-    if !matches!(asked.command, "project.importQgis" | "project.open") && app.session.map().instance_id() != asked.map {
+    // An import makes a map, an open replaces them, and keeping field-package rows is project-wide.
+    if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows") && app.session.map().instance_id() != asked.map
+    {
         return Err(Gone::Map);
     }
     if let Some((i, original)) = &asked.archive
@@ -2372,14 +2377,133 @@ mod tests {
         assert_eq!(crate::diagnosticlog::fix(&app.session, code, &failed), None);
     }
 
-    #[test]
-    fn desktop_background_keep_rows_starts_a_read() {
+    // Keep the real package's baseline files and the unpacked project inside a private directory.
+    fn with_field_rows(case: &str, check: impl FnOnce(&mut RustGisApp, &std::path::Path)) {
+        const TEST_ROOT: &str = "RUSTGIS_TEST_KEEP_FIELD_ROWS";
+        let Some(root) = std::env::var_os(TEST_ROOT) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("readjob::tests::{case}")])
+                .env(TEST_ROOT, dir.path())
+                .env(rustgis_engine::data::dirs::APP_DATA_ENV, dir.path())
+                .env("RUSTGIS_LANGUAGE", "en")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        let root = std::path::Path::new(&root);
+        let package = root.join("Survey.rgisfield");
+        let mut home = rustgis_engine::Session::new(rustgis_engine::Project::new("Home"));
+        home.path = Some(root.join("Home.rgis"));
+        home.run("layer.template", &json!({"template": "points", "name": "Sites"})).unwrap();
+        home.run("edit.enable", &json!({"on": true})).unwrap();
+        home.run("edit.addFeature", &json!({"layer": "Sites", "geometry": {"type": "Point", "coordinates": [10, 5]}})).unwrap();
+        home.run("offline.package", &json!({"path": package, "name": "Survey", "extent": [9, 4, 11, 6]})).unwrap();
+
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        // Open through the engine so the test controls when the automatic keep would be asked.
+        app.session.statistics_need_read_ahead(true);
+        app.session.run("project.open", &json!({"path": package})).unwrap();
+        assert!(app.session.field_rows_waiting());
+        assert_eq!(app.session.map().layers[0].dataset.features.len(), 1);
         app.reads_off_frame = true;
-        let answer = app.run_by_user("offline.keepRows", Value::Null).unwrap();
-        assert_eq!(answer["started"], "Keep Field Package Rows");
-        assert_eq!(app.reads.job.as_ref().unwrap().asked.command, "offline.keepRows");
-        landed(&mut app, 60);
+        check(&mut app, root);
+    }
+
+    fn field_rows_completion(app: &mut RustGisApp) -> crate::Slot<Landed> {
+        let job = app.reads.job.as_mut().unwrap();
+        assert_eq!(job.asked.command, "offline.keepRows");
+        let reply = crate::Slot::default();
+        job.asked.then = Some(Completion::Arrived(reply.clone()));
+        reply
+    }
+
+    fn field_rows_kept(app: &mut RustGisApp, reply: crate::Slot<Landed>) {
+        landed(app, 60);
+        let Some(Landed::Ran(Ok(answer))) = reply.lock().unwrap().take() else { panic!("the keep did not land successfully") };
+        assert_eq!(answer["kept"], true);
+        assert!(!app.session.field_rows_waiting());
+    }
+
+    #[test]
+    fn desktop_field_rows_start_from_command_search() {
+        with_field_rows("desktop_field_rows_start_from_command_search", |app, _| {
+            let answer = app.run_by_user("offline.keepRows", Value::Null).unwrap();
+            assert_eq!(answer["started"], "Keep Field Package Rows");
+            let reply = field_rows_completion(app);
+            field_rows_kept(app, reply);
+        });
+    }
+
+    #[test]
+    fn desktop_field_rows_land_after_map_switch() {
+        with_field_rows("desktop_field_rows_land_after_map_switch", |app, _| {
+            run(app, "offline.keepRows", json!({})).unwrap();
+            let reply = field_rows_completion(app);
+            app.run("map.new", json!({"name": "Other"})).unwrap();
+            field_rows_kept(app, reply);
+        });
+    }
+
+    #[test]
+    fn desktop_field_rows_are_available_after_cancel() {
+        with_field_rows("desktop_field_rows_are_available_after_cancel", |app, _| {
+            run(app, "offline.keepRows", json!({})).unwrap();
+            app.reads.job.as_ref().unwrap().control.cancel();
+            landed(app, 60);
+            assert!(app.session.field_rows_waiting(), "Cancel dropped the original rows");
+            run(app, "offline.keepRows", json!({})).unwrap();
+            let reply = field_rows_completion(app);
+            field_rows_kept(app, reply);
+        });
+    }
+
+    #[test]
+    fn desktop_field_rows_are_available_after_write_failure() {
+        with_field_rows("desktop_field_rows_are_available_after_write_failure", |app, root| {
+            let blocked = root.join("field bases");
+            std::fs::write(&blocked, b"cannot create a directory here").unwrap();
+            run(app, "offline.keepRows", json!({})).unwrap();
+            let reply = field_rows_completion(app);
+            landed(app, 60);
+            assert!(matches!(reply.lock().unwrap().take(), Some(Landed::Ran(Err(_)))));
+            assert!(app.session.field_rows_waiting(), "a failed keep dropped the original rows");
+            std::fs::remove_file(blocked).unwrap();
+            run(app, "offline.keepRows", json!({})).unwrap();
+            let reply = field_rows_completion(app);
+            field_rows_kept(app, reply);
+        });
+    }
+
+    #[test]
+    fn desktop_field_rows_are_available_after_spawn_refusal() {
+        with_field_rows("desktop_field_rows_are_available_after_spawn_refusal", |app, _| {
+            app.reads.fail_spawn = true;
+            assert!(run(app, "offline.keepRows", json!({})).unwrap_err().contains("background worker could not start"));
+            assert!(app.session.field_rows_waiting(), "a refused worker dropped the original rows");
+            app.reads.fail_spawn = false;
+            run(app, "offline.keepRows", json!({})).unwrap();
+            let reply = field_rows_completion(app);
+            field_rows_kept(app, reply);
+        });
+    }
+
+    #[test]
+    fn desktop_field_rows_automatic_keep_offers_one_attempt() {
+        with_field_rows("desktop_field_rows_automatic_keep_offers_one_attempt", |app, _| {
+            app.reads.fail_spawn = true;
+            app.keep_field_rows_once();
+            assert!(app.session.field_rows_waiting(), "automatic refusal dropped the original rows");
+            app.reads.fail_spawn = false;
+            app.keep_field_rows_once();
+            assert!(!busy(app), "the automatic keep retried after a refusal");
+            let answer = app.run_by_user("offline.keepRows", Value::Null).unwrap();
+            assert_eq!(answer["started"], "Keep Field Package Rows");
+            let reply = field_rows_completion(app);
+            field_rows_kept(app, reply);
+        });
     }
 
     #[test]
@@ -2799,30 +2923,30 @@ mod tests {
         use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType};
         use rustgis_engine::map::{Layer, design::Elevation, source::SourceLayer};
 
-        // These commands have no direct desktop route. Keep the reason with each exception so
-        // adding a declaration or fixing a route requires an explicit update.
+        // These commands have no direct desktop route. An ID call can still hold the window
+        // (#5705), even if a pane or dialog has a worker for the same command.
         const EXCEPTIONS: &[(&str, &str)] = &[
-            ("data.convert", "Format conversion starts work in the Workflows pane"),
-            ("ee.signIn", "Earth Engine sign-in starts from its sign-in flow"),
-            ("layer.addData", "The picker starts the read and dispatch holds requests during project open"),
-            ("layer.reloadData", "The layer controls and file watcher start reloads"),
-            ("layout.export", "The layout export controls start the write"),
-            ("map.exportOrbit", "The Export Orbit dialog starts the write"),
-            ("model.run", "The model pane starts work on a copy"),
-            ("profile.alongLine", "The profile pane owns the request and its chart"),
-            ("profile.alongSelected", "The profile pane owns the request and its chart"),
-            ("profile.autoComplete", "The profile pane owns the request and its chart"),
-            ("profile.create", "The profile pane owns the request and its chart"),
-            ("profile.crossSection", "The profile pane owns the request and its chart"),
-            ("raster.gcpFit", "The Georeference pane owns the fit request"),
-            ("raster.georeference", "The Georeference pane owns the warp request"),
-            ("report.export", "The report export controls start the write"),
-            ("script.run", "The script pane starts work on a copy"),
-            ("share.analyzeGeoLens", "Share analysis starts in the sharing workflow"),
-            ("share.exportLayer", "The Export Layer dialog starts the write"),
-            ("share.exportMap", "The Export Map dialog starts the write"),
-            ("share.exportRaster", "The Export Raster dialog starts the write"),
-            ("share.publishGeoLens", "Publishing starts in the sharing workflow"),
+            ("data.convert", "Writes inline by ID (#5705). Workflows has a worker"),
+            ("ee.signIn", "Sign-in flow owns its worker. Direct calls can run inline (#5705)"),
+            ("layer.addData", "Picker queues reads. Direct reads can run inline (#5705)"),
+            ("layer.reloadData", "Layer controls and watcher queue reloads. Inline by ID (#5705)"),
+            ("layout.export", "Writes inline by ID (#5705). layout export has a worker"),
+            ("map.exportOrbit", "Writes inline by ID (#5705). Export Orbit has a worker"),
+            ("model.run", "Model pane prepares a copy. Inline by ID (#5705)"),
+            ("profile.alongLine", "Profile pane owns the chart job. Inline by ID (#5705)"),
+            ("profile.alongSelected", "Profile pane owns the chart job. Inline by ID (#5705)"),
+            ("profile.autoComplete", "Profile pane owns the chart job. Inline by ID (#5705)"),
+            ("profile.create", "Profile pane owns the chart job. Inline by ID (#5705)"),
+            ("profile.crossSection", "Profile pane owns the chart job. Inline by ID (#5705)"),
+            ("raster.gcpFit", "Georeference pane queues the fit. Inline by ID (#5705)"),
+            ("raster.georeference", "Georeference pane queues the warp. Inline by ID (#5705)"),
+            ("report.export", "Writes inline by ID (#5705). report export has a worker"),
+            ("script.run", "Script pane prepares a copy. Inline by ID (#5705)"),
+            ("share.analyzeGeoLens", "Runs inline by ID (#5705)"),
+            ("share.exportLayer", "Writes inline by ID (#5705). Export Layer has a worker"),
+            ("share.exportMap", "Writes inline by ID (#5705). Export Map has a worker"),
+            ("share.exportRaster", "Writes inline by ID (#5705). Export Raster has a worker"),
+            ("share.publishGeoLens", "Runs inline by ID (#5705)"),
         ];
 
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
