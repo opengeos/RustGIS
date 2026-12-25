@@ -1480,8 +1480,9 @@ fn sync_area_counting(
                                     .filter(|(j, new)| x.value(*j) != *new)
                                     .filter_map(|(j, _)| sl.dataset.fields.get(j).map(|h| (h.name.clone(), x.value(j).to_value())))
                                     .collect();
-                                let shape = writes_shape.then(|| x.shape());
-                                // Changed alike in both, nothing of the map's was replaced.
+                                // One the map left as it was synced isn't lost: the area moved it.
+                                let shape = (writes_shape && shape_changed_at_home(x)).then(|| x.shape());
+                                // Changed alike in both, no change made on the map was replaced.
                                 if !values.is_empty() || shape.is_some() {
                                     conflicts.push(tag(&lname, fid));
                                     lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));

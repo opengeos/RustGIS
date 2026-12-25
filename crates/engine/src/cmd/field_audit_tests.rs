@@ -1144,6 +1144,38 @@ fn a_sync_compares_heights_and_keeps_those_that_lost() {
     assert_eq!(lost, expected);
 }
 
+/// The shape Sync replaces is kept as lost only where the map changed it since the last sync: not
+/// where only the area did, whether the values were changed alike on the map or otherwise.
+#[test]
+fn a_sync_keeps_no_shape_the_map_left_alone() {
+    let temp = Temp::new("heights-sync-alike");
+    let mut home = home(&temp);
+    let source = home.map().name.clone();
+    let hc = layer(&home, "Cities");
+    let name = text_field(&home, hc);
+    home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
+    home.run("offline.open", &json!({"name": "Day"})).unwrap();
+    let given: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
+    let (alike, otherwise) = (given[0], given[1]);
+    let set = |s: &mut Session, id: u64, value: &str| {
+        let row = s.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == id).unwrap();
+        s.run("edit.setValue", &json!({"layer": hc, "row": row, "field": name, "value": value})).unwrap();
+    };
+    for id in [alike, otherwise] {
+        set(&mut home, id, "Crew");
+        raise(&mut home, hc, id, 7.0, None);
+    }
+    home.run("map.activate", &json!({"name": source})).unwrap();
+    set(&mut home, alike, "Crew");
+    set(&mut home, otherwise, "Office");
+    let done = home.run("offline.sync", &json!({"name": "Day"})).unwrap();
+    assert_eq!((done["updated"].as_u64(), done["conflicts"].as_u64()), (Some(2), Some(1)), "{done}");
+    assert_eq!((height(&home, alike), height(&home, otherwise)), ((Some(7.0), None), (Some(7.0), None)));
+    let kept = &home.project.offline_areas.iter().find(|a| a.name == "Day").unwrap().conflicts;
+    assert_eq!(kept.iter().map(|c| c.feature).collect::<Vec<_>>(), [otherwise]);
+    assert!(!kept[0].shape && kept[0].lost_shape().unwrap().is_none());
+}
+
 /// A shape redrawn in x and y in the field takes the place of one with a height: the height that
 /// went is counted, and kept with the version that lost when home had changed it.
 #[test]

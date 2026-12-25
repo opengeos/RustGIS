@@ -1023,7 +1023,10 @@ fn apply_counting(
         }
         for g in &lc.deleted {
             let Some(row) = at.get(&g.id).and_then(|r| sl.dataset.features.row(*r)) else { continue };
-            let same_place = g.shape()?.is_none_or(|was| row.shape() == was);
+            let same_place = g.shape()?.is_none_or(|was| match was {
+                Some(was) => row.geometry() == Some(was.geometry()) && row.zm() == was.zm(),
+                None => row.geometry().is_none(),
+            });
             let same_values =
                 g.values.iter().all(|(field, was)| home_fields.get(&field.to_ascii_lowercase()).is_none_or(|j| row.value(*j) == was));
             // A field the package didn't give (added at home since, or by another phone's return)
