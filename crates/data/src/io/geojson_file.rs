@@ -62,26 +62,23 @@ fn read_within(path: &Path, name: &str, budget: GeoJsonBudget, collections: bool
     let summary = CollectionSummary { collections, ..Default::default() };
     let mut scan = CollectionScan { limit, summary, ..CollectionScan::default() };
     // A CityJSON model named .json, which is read whole: refused by its size, as before, with the
-    // way to open it. Told by its type, or by its head when the budget refuses it first.
+    // way to open it. Told by its root "type" member, even when a later member passes the budget.
     let city = || {
         let refused = super::file_too_large(&path.to_string_lossy(), len, super::max_bytes());
         DataError::Format(format!("{refused} It is a CityJSON model: renamed .city.json, it opens as one, within the same limit."))
     };
-    let mut head = [0u8; 4096];
-    let read = std::io::Read::read(&mut file, &mut head)?;
-    std::io::Seek::rewind(&mut file)?;
-    let city_head = head.get(..read).is_some_and(|h| h.windows(10).any(|w| w == b"\"CityJSON\""));
+    let mut city_json = false;
     let (rest, members) = {
         let cursor = Cursor::default();
         let input = Capped { inner: BufReader::with_capacity(BUFFER, &mut file), cursor: cursor.clone(), paced: 0 };
         let mut de = serde_json::Deserializer::from_reader(input);
         let mut failure = None;
-        let read = Top { scan: &mut scan, failure: &mut failure, cursor: cursor.clone() }.deserialize(&mut de);
+        let read = Top { scan: &mut scan, failure: &mut failure, cursor: cursor.clone(), city_json: &mut city_json }.deserialize(&mut de);
         let read = read.and_then(|rest| de.end().map(|()| rest));
         match (read, failure) {
-            (_, Some(error)) if city_head && is_budget_refusal(&error) => return Err(city()),
+            (_, Some(error)) if city_json && is_budget_refusal(&error) => return Err(city()),
             (_, Some(error)) => return Err(error),
-            (Err(_), None) if cursor.past.get() && city_head => return Err(city()),
+            (Err(_), None) if cursor.past.get() && city_json => return Err(city()),
             (Err(_), None) if cursor.past.get() => return Err(one_too_large(name)),
             (Err(_), None) if crate::progress::check().is_err() => return Err(DataError::Cancelled),
             (Err(e), None) => return Err(DataError::Format(format!("GeoJSON: {e}"))),
@@ -124,18 +121,22 @@ fn one_too_large(name: &str) -> DataError {
 #[derive(Clone, Default)]
 struct Cursor {
     read: Rc<Cell<u64>>,
-    stop: Rc<Cell<Option<u64>>>,
+    budget: Rc<Cell<Option<u64>>>,
+    in_value: Rc<Cell<bool>>,
     past: Rc<Cell<bool>>,
 }
 
 impl Cursor {
-    /// Lets the next value read take at most `room` bytes of text.
+    /// Lets the next value read take at most `room` bytes of text, not counting unbuffered
+    /// leading white space and separators skipped before the value starts.
     fn allow(&self, room: usize) {
-        self.stop.set(Some(self.read.get().saturating_add(room as u64)));
+        self.budget.set(Some(room as u64));
+        self.in_value.set(false);
     }
 
     fn clear(&self) {
-        self.stop.set(None);
+        self.budget.set(None);
+        self.in_value.set(false);
     }
 }
 
@@ -152,25 +153,49 @@ struct Capped<R> {
 
 impl<R: Read> Read for Capped<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         let read = self.cursor.read.get();
-        let buf = match self.cursor.stop.get() {
-            Some(stop) if read >= stop => {
+        let budget = self.cursor.budget.get();
+        let in_value = self.cursor.in_value.get();
+        let slice = match budget {
+            Some(0) if in_value => {
                 self.cursor.past.set(true);
                 return Err(std::io::Error::other("a GeoJSON value past the memory left for the read"));
             }
-            Some(stop) => {
-                let room = usize::try_from(stop - read).unwrap_or(usize::MAX).min(buf.len());
+            Some(left) if in_value => {
+                let room = usize::try_from(left).unwrap_or(usize::MAX).min(buf.len());
                 buf.get_mut(..room).unwrap_or_default()
             }
+            // Before the value starts, inspect one byte at a time so unbuffered JSON white space
+            // and separators skipped by serde_json don't spend the value's room.
+            Some(_) => buf.get_mut(..1).unwrap_or_default(),
             None => buf,
         };
-        let n = self.inner.read(buf)?;
+        let n = self.inner.read(slice)?;
         self.cursor.read.set(read.saturating_add(n as u64));
         self.paced = self.paced.saturating_add(n);
         if self.paced >= CANCEL_PACE {
             self.paced = 0;
             if crate::progress::check().is_err() {
                 return Err(std::io::Error::other("cancelled"));
+            }
+        }
+        if n > 0
+            && let Some(left) = budget
+        {
+            if in_value {
+                self.cursor.budget.set(Some(left.saturating_sub(n as u64)));
+            } else if let Some(&byte) = slice.first()
+                && !matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | b',' | b':' | b']' | b'}')
+            {
+                self.cursor.in_value.set(true);
+                if left == 0 {
+                    self.cursor.past.set(true);
+                    return Err(std::io::Error::other("a GeoJSON value past the memory left for the read"));
+                }
+                self.cursor.budget.set(Some(left - 1));
             }
         }
         Ok(n)
@@ -183,6 +208,7 @@ struct Top<'a> {
     scan: &'a mut CollectionScan,
     failure: &'a mut Option<DataError>,
     cursor: Cursor,
+    city_json: &'a mut bool,
 }
 
 impl<'de> DeserializeSeed<'de> for Top<'_> {
@@ -229,7 +255,8 @@ impl<'de> Visitor<'de> for Top<'_> {
                 // A value that isn't an array is decoded as it is read, within the room left: text
                 // taking as much again as it is read ([`Features::visit_map`] gives an object's
                 // members theirs, and an array's elements are each given theirs).
-                let room = self.scan.limit.saturating_sub(self.scan.held().saturating_add(root).saturating_add(key_bytes));
+                // `self.scan.held()` already includes `root` via `root_workspace(root)` above.
+                let room = self.scan.limit.saturating_sub(self.scan.held().saturating_add(key_bytes));
                 self.cursor.allow((room / 2).max(16));
                 let seed = Features { scan: &mut *self.scan, failure: &mut *self.failure, cursor: self.cursor.clone(), room };
                 match map.next_value_seed(seed)? {
@@ -278,7 +305,12 @@ impl<'de> Visitor<'de> for Top<'_> {
             let value: Json = serde_json::from_str(raw.get()).map_err(serde::de::Error::custom)?;
             drop(raw);
             let value_bytes = super::geojson_decoded_bytes(&value);
+            let is_type = key == "type";
+            let is_city = is_type && value.as_str() == Some("CityJSON");
             let replaced = rest.insert(key, value);
+            if is_type {
+                *self.city_json = is_city;
+            }
             root_bytes = root_bytes
                 .saturating_sub(replaced.as_ref().map_or(0, |v| super::geojson_decoded_bytes(v).saturating_add(key_bytes)))
                 .saturating_add(key_bytes)
@@ -580,6 +612,12 @@ mod tests {
         std::fs::write(&big, format!(r#"{{"type":"CityJSON","CityObjects":{{"a":"{objects}"}},"vertices":[]}}"#)).unwrap();
         let refused = read_limited(&big, false, 64 << 10).unwrap_err().to_string();
         assert!(refused.ends_with("renamed .city.json, it opens as one, within the same limit."), "{refused}");
+        // A FeatureCollection mentioning "CityJSON" in another member keeps the GeoJSON refusal.
+        let fc = path.with_file_name("mentions-city.geojson");
+        std::fs::write(&fc, format!(r#"{{"type":"FeatureCollection","source":"CityJSON","note":"{objects}","features":[]}}"#)).unwrap();
+        let refused = read_limited(&fc, false, 64 << 10).unwrap_err().to_string();
+        assert!(refused.contains("exceed"), "{refused}");
+        assert!(!refused.contains("renamed .city.json"), "{refused}");
     }
 
     /// What can't be read a feature at a time is refused, and says why: a document that isn't a
@@ -635,6 +673,11 @@ mod tests {
         let (_dir, path) = file(&before);
         let (ds, _) = super::super::with_max_bytes(64, || super::super::read_import(super::super::ReadInput::path(&path))).unwrap();
         assert_eq!(ds.features.len(), 1);
+        // Unbuffered separator white space before a feature or root value isn't charged against the half-room allowance.
+        let gap = " ".repeat(96 << 10);
+        let spaced = format!(r#"{{"type":"FeatureCollection","note":{gap}"ok","features":[{gap}{POINT}]}}"#);
+        let (_dir, path) = file(&spaced);
+        assert_eq!(read_limited(&path, false, 128 << 10).unwrap(), super::super::read_geojson(&spaced, "sites").unwrap());
     }
 
     /// The whole-read budget's refusal says how to change it.

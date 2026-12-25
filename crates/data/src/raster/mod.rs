@@ -3476,7 +3476,8 @@ pub fn from_image_within(name: &str, bytes: &[u8], bbox: [f64; 4], rotation: f64
     let max = max_bytes.map_or(128 << 20, |m| (128 << 20).min(m as u64));
     limits.max_alloc = Some(max);
     // Within a budget, an eighth of it for a PNG decoder's own allocations, the rest for the pixels.
-    let share = max_bytes.map(|_| max / 8);
+    // Other formats (such as JPEG) keep the full allowance.
+    let share = max_bytes.filter(|_| reader.format() == Some(image::ImageFormat::Png)).map(|_| max / 8);
     let max_bytes = max_bytes.map(|m| m.saturating_sub(usize::try_from(share.unwrap_or(0)).unwrap_or(usize::MAX)));
     let fail = |e: image::ImageError| DataError::Format(format!("{name}: {e}"));
     let over_budget = |e: &image::ImageError| {
@@ -4117,6 +4118,12 @@ pub(crate) mod tests {
         assert_eq!(profile(None), Some(4 << 20), "kept with the whole allowance");
         assert_eq!(profile(Some(1 << 20)), None, "past the decoder's share: not kept");
         let drawn = from_image_within("o", &png, [0.0, 0.0, 1.0, 1.0], 0.0, Some(2 << 20)).unwrap();
+        assert!(drawn.is_some_and(|r| (r.width, r.height) == (64, 64)));
+        // A JPEG keeps the full budget rather than losing the PNG decoder's share.
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg).write_image(&[255; 64 * 64 * 3], 64, 64, image::ExtendedColorType::Rgb8).unwrap();
+        let exact = 64 * 64 * 20;
+        let drawn = from_image_within("o.jpg", &jpeg, [0.0, 0.0, 1.0, 1.0], 0.0, Some(exact)).unwrap();
         assert!(drawn.is_some_and(|r| (r.width, r.height) == (64, 64)));
     }
 

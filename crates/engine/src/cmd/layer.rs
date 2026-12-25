@@ -3938,7 +3938,7 @@ pub(crate) fn add_data_file(s: &mut Session, p: &Value) -> CmdResult {
         #[cfg(not(target_arch = "wasm32"))]
         if large_kml(path) {
             if s.statistics_window_thread == Some(std::thread::current().id()) {
-                return Err(format!("{path}: it changed while it was read; add it again"));
+                return Err(format!("{path}: too large to read on the window thread; add it again"));
             }
             return add_kml_read(s, p, read_kml_file(p, path)?);
         }
@@ -16057,7 +16057,7 @@ mod tests {
             assert!(e.ends_with("it changed while it was read; add it again"), "{e}");
             s.statistics_need_read_ahead(true);
             let e = s.run("layer.addData", &p).unwrap_err();
-            assert!(e.ends_with("it changed while it was read; add it again"), "{e}");
+            assert!(e.ends_with("too large to read on the window thread; add it again"), "{e}");
             s.statistics_need_read_ahead(false);
             s.run("layer.addData", &p).unwrap();
             assert_eq!(s.map().layers.len(), 2);

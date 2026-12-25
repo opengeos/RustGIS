@@ -38,8 +38,18 @@ const ELEMENT_WORK: usize = 8;
 /// budget, and one short of it is refused by the whole read, saying to open the document itself.
 pub fn reads_from_file(path: &Path) -> bool {
     let above = TEST_ABOVE.with(std::cell::Cell::get).unwrap_or(crate::io::BYTES_FLOOR);
-    // Looked at through the guarded open the read itself makes: a path the grant refuses is
-    // the read's to refuse, saying why.
+    // Checked against the open guard before touching the path; a path the grant refuses is
+    // the read's to refuse, saying why. Stat before opening so a FIFO doesn't block here.
+    if crate::open_guard::check(path).is_err() {
+        return false;
+    }
+    let Ok(meta) = std::fs::metadata(path) else { return false };
+    if !meta.is_file() {
+        return false;
+    }
+    if meta.len() > above {
+        return true;
+    }
     let Ok(mut file) = crate::provenance::open(path) else { return false };
     let Ok(meta) = file.metadata() else { return false };
     if !meta.is_file() {
@@ -847,6 +857,7 @@ fn walk(
             if frame.folder.is_some() && pass != Pass::Scan {
                 folders.pop();
             }
+            ended = frames.is_empty();
         } else {
             frames.push(frame);
         }
@@ -1386,12 +1397,16 @@ mod tests {
     /// A second root element is refused, as the whole read refuses it, not read for its placemarks.
     #[test]
     fn a_second_root_element_is_refused() {
-        let text = format!(
-            "<kml {NS}><Document/></kml><kml {NS}><Document><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"
-        );
-        assert!(super::super::read("two.kml", text.as_bytes()).is_err());
-        let e = from_file("two.kml", text.as_bytes()).err().unwrap().to_string();
-        assert!(e.ends_with("the document has a second root element"), "{e}");
+        for text in [
+            format!(
+                "<kml {NS}><Document/></kml><kml {NS}><Document><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"
+            ),
+            format!("<kml {NS}/><kml {NS}><Document><Placemark><Point><coordinates>1,2</coordinates></Point></Placemark></Document></kml>"),
+        ] {
+            assert!(super::super::read("two.kml", text.as_bytes()).is_err(), "{text}");
+            let e = from_file("two.kml", text.as_bytes()).err().unwrap().to_string();
+            assert!(e.ends_with("the document has a second root element"), "{text}: {e}");
+        }
     }
 
     /// Cancel is looked at between pieces of the document.
