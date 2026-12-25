@@ -441,12 +441,6 @@ fn every_tool_says_what_it_does_with_heights() {
     }
 }
 
-/// Runs `tool` over the layer `input` with `params` beside it.
-fn run_with(tool: &str, l: &Layer, mut params: serde_json::Value) -> ToolResult {
-    params["input"] = json!("input");
-    rustgis_analysis::run(tool, l, &params).unwrap()
-}
-
 /// What a run says of Z and M values.
 fn drops(r: &ToolResult) -> Vec<String> {
     zm_losses(r).into_iter().map(|(_, text)| text).collect()
