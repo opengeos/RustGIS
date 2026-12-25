@@ -6812,6 +6812,7 @@ fn add_source_prepared(
             if let Some(l) = s.map_mut().layer_mut(id) {
                 // Kept with the layer, as a materialized read keeps it (see Dataset::zm_dropped).
                 l.dataset.zm_dropped = info.zm_dropped;
+                l.dataset.crs_block = info.crs_block.clone();
                 if let Some(r) = style.clone() {
                     l.renderer = r;
                 }
@@ -11387,6 +11388,7 @@ fn add_remote(s: &mut Session, p: &Value, url: &str, src: Box<dyn rustgis_data::
     let id = s.map_mut().add_streamed(unique.clone(), layer);
     if let Some(l) = s.map_mut().layer_mut(id) {
         l.dataset.zm_dropped = info.zm_dropped;
+        l.dataset.crs_block = info.crs_block.clone();
     }
     s.active_layer = Some(id);
     let count = info.count.map(|c| c.to_string()).unwrap_or_else(|| "many".into());

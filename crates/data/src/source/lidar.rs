@@ -77,6 +77,7 @@ impl LidarSource {
             indexed: false,
             notes,
             zm_dropped: false,
+            crs_block: None,
         };
         Ok(LidarSource { info, features: features.into_vec(), skipped: report.skipped, crs, places })
     }

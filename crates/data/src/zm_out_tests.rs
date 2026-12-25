@@ -174,3 +174,63 @@ fn a_missing_value_is_no_loss_and_heights_in_part_are_said() {
     assert_eq!(texts(&part, ZmHeld::Neither).len(), 1);
     assert!(texts(&part, ZmHeld::HeightsOrNan).is_empty(), "NaN is read as no height");
 }
+
+/// Heights read without their vertical system are marked as in an unknown one, unless the layer's own
+/// code says it: a compound one's vertical part, or the ellipsoid of a geographic 3D one (#726).
+#[test]
+fn heights_read_record_their_vertical_system_or_that_it_is_unknown() {
+    use crate::crs_block::CrsBlock;
+    let position = |crs: &str, at: &str| {
+        let text = format!(
+            r#"{{"type":"FeatureCollection",{crs}"features":[{{"type":"Feature","properties":{{}},"geometry":{{"type":"Point","coordinates":{at}}}}}]}}"#
+        );
+        crate::io::read_geojson(&text, "t").unwrap().0
+    };
+    let named = |code: u32| format!(r#""crs":{{"type":"name","properties":{{"name":"urn:ogc:def:crs:EPSG::{code}"}}}},"#);
+    assert_eq!(position("", "[1,2,3]").crs_block, Some(CrsBlock::unknown()));
+    assert_eq!(position("", "[1,2,0]").crs_block, Some(CrsBlock::unknown()), "0 is a height");
+    assert_eq!(position("", "[1,2]").crs_block, None);
+    assert_eq!(position(&named(28992), "[155000,463000,3]").crs_block, Some(CrsBlock::unknown()));
+    let nap = position(&named(7415), "[155000,463000,3]").crs_block;
+    assert_eq!((nap.is_some(), nap), (true, CrsBlock::of_epsg(5709)));
+    let mut ds = position("", "[1,2,3]");
+    ds.crs = Some(Crs::Epsg(4979));
+    ds.record_vertical(None);
+    assert_eq!(ds.crs_block, None, "its own code gives them");
+}
+
+/// An export of heights in a known vertical system says the file isn't written with it (#726); not
+/// one without heights, of heights in an unknown system, in x and y only (which says the heights
+/// are left out), or in the compound system that has it.
+#[test]
+fn an_export_says_the_vertical_system_it_leaves_out() {
+    use crate::crs_block::CrsBlock;
+    let point = || Geometry::Point(c(1.0, 2.0));
+    let of = |z: Option<f64>, block: Option<CrsBlock>| {
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
+        ds.push(Some(point()), vec![]);
+        if let Some(z) = z {
+            let shape = Shape::with_zm(point(), Zm::new(Some(vec![z]), None).unwrap()).unwrap();
+            ds.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+        }
+        ds.crs_block = block;
+        ds
+    };
+    let nap = CrsBlock::of_epsg(5709);
+    assert!(nap.is_some());
+    let rd_nap = Crs::from_epsg(7415).unwrap();
+    for (ds, crs, held, said) in [
+        (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::Both, 1),
+        (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::Heights, 1),
+        (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::Neither, 0),
+        (of(Some(0.0), nap.clone()), rd_nap, ZmHeld::Both, 0),
+        (of(Some(0.0), Some(CrsBlock::unknown())), Crs::LonLat, ZmHeld::Both, 0),
+        (of(Some(f64::NAN), nap.clone()), Crs::LonLat, ZmHeld::Both, 0),
+        (of(None, nap), Crs::LonLat, ZmHeld::Both, 0),
+    ] {
+        let notes = crate::export_notes_holding([(&ds, ds.extent())], "out", crs, held);
+        let lost: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).collect();
+        assert_eq!(lost.len(), said, "{held:?} {crs:?}: {notes:?}");
+        assert!(lost.iter().all(|n| n.text.contains("'NAP height'")), "{lost:?}");
+    }
+}

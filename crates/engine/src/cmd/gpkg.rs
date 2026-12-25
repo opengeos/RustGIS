@@ -125,6 +125,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         let read = editable.versions.iter().copied().collect();
         let versions = versions_of(editable.features.iter().map(rustgis_data::Feature::as_row), &Default::default(), &read);
         ds.features = editable.features.into();
+        ds.record_vertical(info.crs_block.clone());
         for note in &info.notes {
             s.say(note.clone().prefixed(&name));
         }
@@ -509,6 +510,7 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
     ds.source = Some(edit.path.clone());
     ds.zm_dropped = info.zm_dropped;
     ds.features = editable.features.into();
+    ds.record_vertical(info.crs_block.clone());
     let read = editable.versions.iter().copied().collect();
     let (geometry_type, z, m) = src.declaration();
     let baseline = rustgis_map::source::GpkgEdit {

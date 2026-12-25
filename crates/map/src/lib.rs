@@ -10440,6 +10440,7 @@ mod tests {
             indexed: true,
             notes: Default::default(),
             zm_dropped: false,
+            crs_block: None,
         };
         let src: Box<dyn FeatureSource> = Box::new(RemoteExtent(info, remote::file(url)));
         let layer = Layer::new_streamed(1, source::SourceLayer::from_path(url, None, src));

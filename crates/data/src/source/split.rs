@@ -449,6 +449,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             };
             Failing { info, one_read, reads: AtomicUsize::new(0), by_type: AtomicUsize::new(0), mode: FailureMode::DriverError }
         }

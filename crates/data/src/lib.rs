@@ -1401,6 +1401,23 @@ impl Dataset {
     pub fn saves_zm(&self) -> bool {
         !self.windowed && self.features.any_zm()
     }
+
+    /// Records the vertical system of heights just read ([`Dataset::crs_block`]), once the features
+    /// and their system are set: `given` by the file's definition, else the vertical part of a
+    /// compound code (`EPSG:7415`), else unknown when any vertex has a height. A geographic 3D code
+    /// (`EPSG:4979`) says of itself that its heights are above the ellipsoid, so nothing is recorded.
+    pub fn record_vertical(&mut self, given: Option<crs_block::CrsBlock>) {
+        self.crs_block = given.or_else(|| {
+            if !self.features.rows().any(has_height) {
+                return None;
+            }
+            let code = u32::from(self.crs.unwrap_or(self.held_in).epsg());
+            match crs_block::CrsBlock::of_epsg(code) {
+                None if terrio_crs::SpatialRef::from_epsg(code).is_ok_and(|sr| sr.has_height()) => None,
+                block => Some(block.unwrap_or_else(crs_block::CrsBlock::unknown)),
+            }
+        });
+    }
 }
 
 impl Serialize for Dataset {
@@ -1577,6 +1594,30 @@ impl ZmHeld {
     }
 }
 
+/// Whether the row has a height at any vertex, 0 included: one of NaN is the lack of one.
+pub(crate) fn has_height(row: RowRef<'_>) -> bool {
+    row.zm().and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan()))
+}
+
+/// What writing `n` features of `layer` with heights to `target`, in `crs`, says of their vertical
+/// system: no format is written with one ([`Dataset::crs_block`]), unless `crs` is the compound
+/// system that has it. `None` without heights written, and when the layer doesn't know its own.
+pub(crate) fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
+    let block = layer.crs_block.as_ref().filter(|_| n > 0 && held != ZmHeld::Neither)?;
+    let name = block.name()?;
+    if crs_block::CrsBlock::of_epsg(u32::from(crs.epsg())).as_ref() == Some(block) {
+        return None;
+    }
+    Some(loss::Note::loss(
+        loss::LossCode::DroppedVerticalCrs,
+        format!(
+            "{target}: the vertical system of the heights of {} ('{}') isn't written: the file doesn't say what they are in",
+            layer.name,
+            raster::wkt::clip(name)
+        ),
+    ))
+}
+
 /// What writing `n` features of `whose` to GeoJSON `target` with a height at some of their vertices
 /// only says ([`ZmHeld::heights_in_part`]): the file is right, so it is no loss, but a program that
 /// gives a geometry one number of dimensions (GDAL) reads a height of 0 where there is none.
@@ -1675,6 +1716,10 @@ pub fn export_notes_holding<'a>(
     let mut notes: loss::Notes = zm_export_note(layers.iter().map(|(ds, _)| *ds), target).into_iter().collect();
     notes.extend(zm_left_out_note(layers.iter().map(|(ds, _)| *ds), target, held));
     notes.extend(layers.iter().filter_map(|(ds, _)| heights_in_part_of(&ds.name, held.heights_in_part(ds.features.rows()), target)));
+    notes.extend(layers.iter().filter_map(|(ds, _)| {
+        let with = usize::from(ds.crs_block.is_some() && ds.features.rows().any(has_height));
+        vertical_left_out_of(ds, with, target, crs, held)
+    }));
     let approximate: Vec<&Dataset> =
         layers.iter().map(|(ds, _)| *ds).filter(|ds| ds.crs.is_some_and(|c| c != crs && c.lacks_datum_shift())).collect();
     match approximate.as_slice() {

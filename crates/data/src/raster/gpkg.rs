@@ -311,6 +311,13 @@ pub(crate) fn read_conn_limited(conn: &Connection, table: Option<&str>, max_samp
     let srs_row = read_srs_row(conn, tms.srs_id);
     let reproject = crate::source::gpkg_reproject(tms.srs_id, srs_row, &mut notes)?;
     let crs = reproject.crs();
+    // A raster has nowhere to record the vertical system of its values.
+    notes.extend(
+        reproject
+            .vertical()
+            .and_then(|v| v.name().map(crate::raster::wkt::vertical_dropped))
+            .map(|n| n.prefixed(&format!("its coordinate system (srs_id {})", tms.srs_id))),
+    );
     let crs_assumed = notes.iter().any(|n| n.loss == Some(LossCode::AssumedCrs));
 
     // OGC 17-066r1 and GDAL store the outer cell edges in gpkg_tile_matrix_set for both
