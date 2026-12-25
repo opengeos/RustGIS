@@ -943,6 +943,9 @@ fn a_displaced_shape_with_no_place_in_longitude_latitude_refuses_the_return() {
     let err = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap_err();
     assert!(err.contains(&format!("feature {moved}: the version a conflict would keep")), "{err}");
     assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "a refused return changes nothing");
+    // Nor does one run where nothing undoes it (by a plugin): home's shape isn't replaced unkept.
+    crate::cmd::field::bring_back(&mut home, &json!({"path": path.display().to_string()})).unwrap_err();
+    assert_eq!(serde_json::to_value(&home.project).unwrap(), before, "nor a refused one that isn't undone");
     // Placed at home: it comes back, the conflict kept, with no such refusal, and saves.
     set_home(&mut home, Coord::new(c.x - 10.0, c.y));
     let done = home.run("offline.bringBack", &json!({"path": path.display().to_string()})).unwrap();
@@ -1177,7 +1180,7 @@ fn a_sync_keeps_no_shape_the_map_left_alone() {
 }
 
 /// A sync that fails on a later layer, run where nothing undoes it (by a plugin), keeps the versions
-/// that lost in the layers it wrote before. And one that finds the map's values already the area's
+/// that lost in the layers it wrote before, once however often it is tried. And one that finds the map's values already the area's
 /// leaves the place the map gave the feature, and counts no update.
 #[test]
 fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
@@ -1189,7 +1192,7 @@ fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
     home.run("offline.download", &json!({"name": "Day", "extent": AREA})).unwrap();
     home.run("offline.open", &json!({"name": "Day"})).unwrap();
     let given: Vec<u64> = home.map().layer(hc).unwrap().dataset.features.iter().map(|f| f.id).collect();
-    let (raised, valued) = (given[0], given[1]);
+    let (raised, valued, gone) = (given[0], given[1], given[2]);
     let crew = |s: &mut Session| {
         let row = s.map().layer(hc).unwrap().dataset.features.iter().position(|f| f.id == valued).unwrap();
         s.run("edit.setValue", &json!({"layer": hc, "row": row, "field": name, "value": "Crew"})).unwrap();
@@ -1207,20 +1210,25 @@ fn a_failed_sync_keeps_what_lost_and_one_that_writes_nothing_counts_nothing() {
     // The heights differ on both sides, and another layer, after it, has a field the map hasn't.
     let cities = edited.layers.iter().position(|l| l.id == hc).unwrap();
     edited.layers.swap(0, cities);
-    let r = edited.layers[0].dataset.features.iter().position(|f| f.id == raised).unwrap();
-    let place = edited.layers[0].dataset.features.geometry(r).unwrap().clone();
-    let zm = rustgis_data::Zm::new(Some(vec![20.0]), None).unwrap();
-    let shape = rustgis_data::Shape::with_zm(place, zm).unwrap();
-    edited.layers[0].dataset.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
+    for id in [raised, gone] {
+        let r = edited.layers[0].dataset.features.iter().position(|f| f.id == id).unwrap();
+        let place = edited.layers[0].dataset.features.geometry(r).unwrap().clone();
+        let zm = rustgis_data::Zm::new(Some(vec![20.0]), None).unwrap();
+        let shape = rustgis_data::Shape::with_zm(place, zm).unwrap();
+        edited.layers[0].dataset.features.set_shape(r, Some(shape), &mut rustgis_data::ZmDrops::default());
+    }
     let other = edited.layers.iter_mut().skip(1).find(|l| !l.is_raster()).unwrap();
     other.dataset.ensure_field("only here", rustgis_data::FieldType::Text);
     raise(&mut home, hc, raised, 30.0, None);
-    let e = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap_err();
-    assert!(e.contains("only here"), "{e}");
+    home.map_mut().layer_mut(hc).unwrap().dataset.features.retain_rows(|x| x.id() != gone);
+    for _ in 0..2 {
+        let e = crate::cmd::workspace::sync_area(&mut home, 0, &edited, "").unwrap_err();
+        assert!(e.contains("only here"), "{e}");
+    }
     assert_eq!(height(&home, raised), (Some(20.0), None));
     let kept = &home.project.offline_areas[0].conflicts;
     let z: Vec<_> = kept.iter().map(|c| (c.feature, c.lost_shape().unwrap().unwrap().zm().unwrap().z().unwrap().to_vec())).collect();
-    assert_eq!(z, [(raised, vec![30.0])]);
+    assert_eq!(z, [(raised, vec![30.0]), (gone, vec![20.0])]);
 }
 
 /// A shape redrawn in x and y in the field takes the place of one with a height: the height that

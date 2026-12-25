@@ -800,9 +800,9 @@ pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, chang
     // may be kept.
     let mut drops = rustgis_data::ZmDrops::default();
     let mut lost = Vec::new();
-    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
     let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost);
-    super::workspace::keep_conflicts(s, ai, lost);
+    super::workspace::keep_conflicts(s, ai, synced, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
@@ -942,7 +942,7 @@ fn apply_counting(
             let Some(to) = &to_lonlat else { return Ok(shape) };
             let unplaced = || {
                 error(format!(
-                    "feature {id}: the version a conflict would keep has a place in {} that can't be given in longitude/latitude, where conflicts are kept, so nothing was changed",
+                    "feature {id}: the version a conflict would keep has a place in {} that can't be given in longitude/latitude, where conflicts are kept, so the changes weren't brought back",
                     listed.label()
                 ))
             };
@@ -968,9 +968,8 @@ fn apply_counting(
         let field_value =
             |row: usize, field: &str| theirs.field_index(field).map_or(ValueRef::Null, |i| theirs.features.value(row, i)).to_value();
         let mut written = HashSet::new();
-        let lost = |kind, id, values, shape| -> Result<_, String> {
-            Ok(super::workspace::conflict(&changes.package, lc.layer, &name, id, kind, values, kept_shape(id, shape)?))
-        };
+        // `shape` as [`kept_shape`] gives it.
+        let lost = |kind, id, values, shape| super::workspace::conflict(&changes.package, lc.layer, &name, id, kind, values, shape);
         for g in &lc.edited {
             // An edit naming a feature the package's map hasn't has no values to bring back or keep.
             let Some(&p) = at_field.get(&g.id) else {
@@ -983,10 +982,23 @@ fn apply_counting(
                 // The field's edits lost: the values and shape it changed.
                 let values = g.values.iter().map(|(field, _)| (field.clone(), field_value(p, field))).collect();
                 let shape = g.geometry.as_ref().map(|_| theirs.features.row(p).and_then(RowRef::shape));
-                kept.push(lost(ConflictKind::Dropped, g.id, values, shape)?);
+                kept.push(lost(ConflictKind::Dropped, g.id, values, kept_shape(g.id, shape)?));
                 continue;
             };
             let (mut changed, mut values, mut shape) = (false, Vec::new(), None);
+            // Home's shape is made ready to keep before anything of the feature is written, as one
+            // that can't be kept refuses the return, and a plugin's isn't undone.
+            let mut moved = None;
+            if let Some(was) = g.shape()? {
+                let new = theirs.features.row(p).and_then(RowRef::shape);
+                let now = sl.dataset.features.row(r).and_then(RowRef::shape);
+                if now != new {
+                    if now != was {
+                        shape = kept_shape(g.id, Some(now))?;
+                    }
+                    moved = Some(new);
+                }
+            }
             for (field, was) in &g.values {
                 let Some(j) = sl.dataset.field_index(field) else { continue };
                 let new = field_value(p, field);
@@ -1000,16 +1012,9 @@ fn apply_counting(
                     changed = true;
                 }
             }
-            if let Some(was) = g.shape()? {
-                let new = theirs.features.row(p).and_then(RowRef::shape);
-                let now = sl.dataset.features.row(r).and_then(RowRef::shape);
-                if now != new {
-                    if now != was {
-                        shape = Some(now);
-                    }
-                    sl.dataset.features.set_shape(r, new, drops);
-                    changed = true;
-                }
+            if let Some(new) = moved {
+                sl.dataset.features.set_shape(r, new, drops);
+                changed = true;
             }
             if changed {
                 done.updated += 1;
@@ -1017,7 +1022,7 @@ fn apply_counting(
             }
             if !values.is_empty() || shape.is_some() {
                 done.conflicts.push(tag(&name, g.id));
-                kept.push(lost(ConflictKind::Replaced, g.id, values, shape)?);
+                kept.push(lost(ConflictKind::Replaced, g.id, values, shape));
             }
         }
         // A deletion goes in while the feature is as it was given; one changed at home stays.
@@ -1044,7 +1049,7 @@ fn apply_counting(
                 gone.insert(g.id);
             } else {
                 done.kept.push(tag(&name, g.id));
-                kept.push(lost(ConflictKind::Kept, g.id, Vec::new(), None)?);
+                kept.push(lost(ConflictKind::Kept, g.id, Vec::new(), None));
             }
         }
         if !gone.is_empty() {

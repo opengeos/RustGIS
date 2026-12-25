@@ -1255,9 +1255,9 @@ pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, p
     // on a later layer keeps what it wrote to the layers before.
     let mut drops = rustgis_data::ZmDrops::default();
     let mut lost = Vec::new();
-    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
     let done = sync_area_counting(s, ai, edited, package, &mut drops, &mut lost);
-    keep_conflicts(s, ai, lost);
+    keep_conflicts(s, ai, synced, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
@@ -1677,12 +1677,30 @@ pub(crate) fn conflict(
 
 /// Keeps `found`, the versions a sync or a Bring Back of offline area `ai` replaced or left out,
 /// on the area after those kept before, so they can be looked at after the notice has gone (the
-/// command's Undo takes them away again, with its changes).
-pub(crate) fn keep_conflicts(s: &mut Session, ai: usize, found: Vec<AreaConflict>) {
-    if !found.is_empty()
-        && let Some(a) = s.project.offline_areas.get_mut(ai)
-    {
-        a.conflicts.extend(found.into_iter().map(std::sync::Arc::new));
+/// command's Undo takes them away again, with its changes). `synced` is the area's sync time as
+/// they were looked for: a version kept since then was found by a try that failed, so the same one
+/// found again isn't kept twice.
+pub(crate) fn keep_conflicts(s: &mut Session, ai: usize, synced: f64, found: Vec<AreaConflict>) {
+    if found.is_empty() {
+        return;
+    }
+    let Some(a) = s.project.offline_areas.get_mut(ai) else { return };
+    let mut tried: std::collections::HashMap<(u32, u64), Vec<std::sync::Arc<AreaConflict>>> = std::collections::HashMap::new();
+    for c in a.conflicts.iter().filter(|c| c.at >= synced) {
+        tried.entry((c.layer, c.feature)).or_default().push(c.clone());
+    }
+    for mut c in found {
+        let at = c.at;
+        let again = tried.get(&(c.layer, c.feature)).is_some_and(|before| {
+            before.iter().any(|b| {
+                c.at = b.at;
+                **b == c
+            })
+        });
+        if !again {
+            c.at = at;
+            a.conflicts.push(std::sync::Arc::new(c));
+        }
     }
 }
 
