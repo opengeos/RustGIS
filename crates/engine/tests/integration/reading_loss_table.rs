@@ -173,11 +173,29 @@ const SOURCES: &[(&str, (&str, &str), &[&str])] = &[
 
 /// The values a case of a row that keeps something must read back.
 const KEPT: &[(&str, fn() -> rustgis_engine::data::Dataset)] = &[
+    ("Shapefile: a point height", || shapefile_row(&[(1.0, 2.0)], Some(&[3.0]), None)),
+    ("Shapefile: a point measure", || shapefile_row(&[(1.0, 2.0)], None, Some(&[7.0]))),
+    ("Shapefile: line heights without measures", || shapefile_row(&[(1.0, 2.0), (3.0, 4.0)], Some(&[5.0, 9.0]), None)),
+    ("Shapefile: line heights and measures", || shapefile_row(&[(1.0, 2.0), (3.0, 4.0)], Some(&[5.0, 9.0]), Some(&[7.0, 11.0]))),
     ("GeoPackage: a height", raised),
     ("GeoPackage: a row without geometry", || rows(true)),
     ("GeoParquet: a height", raised),
     ("GeoParquet: a row without geometry", || rows(true)),
 ];
+
+/// The one row of a Shapefile case: a point, or a line of two, its heights and measures, and its `ID`.
+fn shapefile_row(at: &[(f64, f64)], z: Option<&[f64]>, m: Option<&[f64]>) -> rustgis_engine::data::Dataset {
+    use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Shape, Value, Zm, ZmDrops};
+    let (kind, geometry) = match at {
+        [(x, y)] => (GeometryType::Point, Geometry::Point(Coord::new(*x, *y))),
+        _ => (GeometryType::Polyline, Geometry::Line(vec![at.iter().map(|(x, y)| Coord::new(*x, *y)).collect()])),
+    };
+    let mut ds = Dataset::new("a", kind, vec![Field::new("ID", FieldType::Integer)]);
+    ds.push(Some(geometry.clone()), vec![Value::Int(1)]);
+    let zm = Zm::new(z.map(<[f64]>::to_vec), m.map(<[f64]>::to_vec)).unwrap();
+    ds.features.set_shape(0, Some(Shape::with_zm(geometry, zm).unwrap()), &mut ZmDrops::default());
+    ds
+}
 
 /// A file's code without its test modules written in it (`#[cfg(test)] mod … {` to the `}` that
 /// closes it).

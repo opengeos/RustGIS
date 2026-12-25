@@ -1393,8 +1393,7 @@ pub(super) fn read_keeping(
         let (native, report) =
             rustgis_engine::data::io::read_path(&path).map_err(|e| std::io::Error::other(format!("native Shapefile fixture: {e}")))?;
         check_shapefile_xy(&native, content.get(32).copied())?;
-        let zm = matches!(content.get(32), Some(11 | 13 | 21));
-        if native.zm_dropped != zm || report.messages.iter().any(|m| m.contains("Z or M")) != zm {
+        if native.zm_dropped || report.messages.iter().any(|m| m.contains("Z or M")) {
             return Err(std::io::Error::other(format!("native Shapefile fixture has the wrong loss report: {report:?}")));
         }
         if report.skipped != 0 {

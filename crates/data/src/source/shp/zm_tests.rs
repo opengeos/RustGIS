@@ -188,12 +188,25 @@ fn a_record_without_the_heights_its_type_says_is_counted() {
     let path = dir.path().join("t.shp");
     let rows: Rows = (0..2).map(|i| (Geometry::Point(c(f64::from(i), 1.0)), zm(Some(&[5.0]), None))).collect();
     crate::io::write_path(&layer(GeometryType::Point, &rows), &path).unwrap();
-    // The first record's length, in the `.shp` and the `.shx`, says it holds x and y alone.
-    for (file, at) in [("shp", 104), ("shx", 104)] {
-        let file = path.with_extension(file);
+    // The first record cut to its type, x and y, in the `.shp` (its length, and the file's) and in the
+    // `.shx` (its length, and the second record's place).
+    let edit = |ext: &str, change: &dyn Fn(&mut Vec<u8>)| {
+        let file = path.with_extension(ext);
         let mut bytes = std::fs::read(&file).unwrap();
-        bytes[at..at + 4].copy_from_slice(&10i32.to_be_bytes());
+        change(&mut bytes);
         std::fs::write(file, bytes).unwrap();
-    }
+    };
+    let words = |bytes: &mut Vec<u8>, at: usize, n: usize| bytes[at..at + 4].copy_from_slice(&i32::try_from(n).unwrap().to_be_bytes());
+    edit("shp", &|bytes| {
+        let cut = 2 * i32::from_be_bytes(bytes[104..108].try_into().unwrap()) as usize;
+        bytes.drain(128..108 + cut);
+        words(bytes, 104, 10);
+        let len = bytes.len() / 2;
+        words(bytes, 24, len);
+    });
+    edit("shx", &|bytes| {
+        words(bytes, 104, 10);
+        words(bytes, 108, 128 / 2);
+    });
     assert_eq!(read(&path), (rows[1..].to_vec(), 1));
 }
