@@ -554,7 +554,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         let raster = layer.raster.as_mut().unwrap();
         raster.in_place = true;
         raster.path = Some(out("tile.tif"));
-        let r = raster.data.as_ref().unwrap();
+        let r = raster.preview_ok("test fixture").unwrap();
         let at = r.crs.transformer().unwrap().to_lonlat(r.transform.to_world(0.5, 0.5)).unwrap();
         read(&point, "identify", &json!({"lon": at.x, "lat": at.y, "mode": "visible"}));
         read(&point, "raster.spectral", &json!({"layer":id,"points":[[at.x,at.y],[at.x,at.y]]}));
@@ -972,6 +972,11 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
             "ee.add",
             "its read ahead makes up to four sequential HTTP requests (token renewal, map POST, and one 401 retry), or with bbox one getPixels or computePixels request per part of the box, with Cancel checks (rustgis_data::progress::check) between them, while each blocking request itself has no check inside it and is bounded by its timeout (30 s for a map, 2 minutes for a part of a box, 6 for a computed one); the sweep's cases would each need a signed-in session and a mock Earth Engine, which its shared fixtures don't hold (cmd::ee, ee_maps and ee_pixels tests cover it, including Cancel between requests)",
         ),
+        ("ee.composite", "its read ahead is ee.add's, with the same requests, Cancel checks and timeouts (cmd::ee tests cover it)"),
+        (
+            "ee.renew",
+            "its read ahead makes the map request ee.add does, with the same Cancel checks and timeout, and would need the same signed-in session and mock (cmd::ee and ee_maps tests cover it)",
+        ),
         (
             "ee.signIn",
             "only with serviceAccountKey does it read ahead: one key file of at most 64 KiB and one token request to Google, which has no Cancel check inside it and is bounded by its timeout; the sweep's cases would need a service account's key and a mock token endpoint, which its shared fixtures don't hold (cmd::ee and ee_auth tests cover it)",
@@ -1055,8 +1060,12 @@ impl Kind {
 pub(super) fn contents(project: &Project) -> Contents {
     // Kept as they are and compared as bits (see `Pixels`), not as a JSON number each: the sweep
     // takes these several times at each check, and a raster's numbers were most of its time.
-    let pixels: Vec<_> =
-        project.maps.iter().flat_map(|m| &m.layers).map(|l| l.raster.as_ref().and_then(|r| r.data.clone()).map(Pixels)).collect();
+    let pixels: Vec<_> = project
+        .maps
+        .iter()
+        .flat_map(|m| &m.layers)
+        .map(|l| l.raster.as_ref().and_then(|r| r.preview_ok("test fixture").cloned()).map(Pixels))
+        .collect();
     let windows: Vec<_> =
         project.maps.iter().flat_map(|m| &m.layers).map(|l| l.dataset.windowed.then(|| json!(&l.dataset.features))).collect();
     let mut saved = serde_json::to_value(project).unwrap();
@@ -1150,7 +1159,7 @@ fn session(fixture: &Session) -> Session {
             && let (Some(path), Some(data)) = (&raster.path, &mut raster.data)
             && let Some(revision) = rustgis_data::raster::FileRevision::of(std::path::Path::new(path))
         {
-            std::sync::Arc::make_mut(data).set_embedded_source_revision(revision);
+            data.update("pairing the test overview with its source", |raster| raster.set_embedded_source_revision(revision));
         }
     }
     s.active_layout = fixture.active_layout;

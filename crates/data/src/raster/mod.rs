@@ -47,6 +47,7 @@ pub mod world;
 pub mod zarr;
 
 use std::path::Path;
+use std::sync::Arc;
 
 pub use cogwrite::{ExportOptions, ExportSummary, PixelType};
 pub use crs::{Crs, Transformer};
@@ -1121,6 +1122,56 @@ impl ColorHint {
             ColorHint::GrayAlpha if bands >= 2 => Some((1, 0..1)),
             _ => None,
         }
+    }
+}
+
+/// The cells a layer holds, at either source resolution or a reduced resolution.
+/// Cloning shares the original allocation in both cases.
+#[derive(Clone, Debug)]
+pub struct LayerPixels(PixelResolution);
+
+#[derive(Clone, Debug)]
+enum PixelResolution {
+    Whole(Arc<Raster>),
+    Preview(RasterPreview),
+}
+
+/// Reduced-resolution pixels held in place of the original raster.
+#[derive(Clone, Debug)]
+struct RasterPreview(Arc<Raster>);
+
+impl LayerPixels {
+    /// Stores the reader's raster at its reported resolution without copying cells.
+    pub fn new(raster: Arc<Raster>) -> Self {
+        if raster.overview.is_some() { Self(PixelResolution::Preview(RasterPreview(raster))) } else { Self(PixelResolution::Whole(raster)) }
+    }
+
+    /// Returns the pixels only if they were read at source resolution.
+    pub fn whole(&self) -> Option<&Arc<Raster>> {
+        match &self.0 {
+            PixelResolution::Whole(raster) => Some(raster),
+            PixelResolution::Preview(_) => None,
+        }
+    }
+
+    /// Returns the resident pixels when the caller can use a reduced-resolution preview.
+    pub fn preview_ok(&self, _reason: &'static str) -> &Arc<Raster> {
+        match &self.0 {
+            PixelResolution::Whole(raster) | PixelResolution::Preview(RasterPreview(raster)) => raster,
+        }
+    }
+
+    /// Updates metadata on either resolution, preserving sharing until the edit needs a copy.
+    pub fn update<T>(&mut self, _reason: &'static str, update: impl FnOnce(&mut Raster) -> T) -> T {
+        let raster = match &mut self.0 {
+            PixelResolution::Whole(raster) | PixelResolution::Preview(RasterPreview(raster)) => raster,
+        };
+        let was_preview = raster.overview.is_some();
+        let result = update(Arc::make_mut(raster));
+        if raster.overview.is_some() != was_preview {
+            *self = Self::new(raster.clone());
+        }
+        result
     }
 }
 
@@ -3161,8 +3212,9 @@ pub(crate) fn unreferenced(w: u32, h: u32) -> GeoTransform {
     }
 }
 
-/// Applying or undoing a quarter turn swaps the two axes.
-fn oriented_size(orientation: Orientation, w: u32, h: u32) -> (u32, u32) {
+/// The size `w` × `h` pixels are once turned as `orientation` says (applying or undoing a quarter
+/// turn swaps the two axes).
+pub fn oriented_size(orientation: Orientation, w: u32, h: u32) -> (u32, u32) {
     match orientation {
         Orientation::Rotate90 | Orientation::Rotate270 | Orientation::Rotate90FlipH | Orientation::Rotate270FlipH => (h, w),
         _ => (w, h),
@@ -3271,15 +3323,17 @@ fn deinterleave<T: Copy + Into<f32>>(raw: &[T], w: u32, h: u32, ch: usize, k: u3
     Ok(bands)
 }
 
-struct Picture<D> {
-    decoder: D,
-    jpeg_orientation: Option<Orientation>,
+/// What [`picture_decoder`] read of a picture's headers, and the decoder to read its pixels with.
+pub struct Picture<D> {
+    pub decoder: D,
+    /// A JPEG's EXIF orientation ([`oriented_size`] gives its upright size); `None` for another format.
+    pub jpeg_orientation: Option<Orientation>,
     exif: Option<Vec<u8>>,
 }
 
-/// Scans and ground overlays both orient a JPEG before placing it in a box.
+/// Scans, ground overlays and drawn pictures all orient a JPEG.
 /// Read the headers from the bounded decoder, regardless of the file name.
-fn picture_decoder<'a, R: std::io::BufRead + std::io::Seek + 'a>(
+pub fn picture_decoder<'a, R: std::io::BufRead + std::io::Seek + 'a>(
     reader: image::ImageReader<R>,
     limits: image::Limits,
 ) -> image::ImageResult<Picture<impl image::ImageDecoder + 'a>> {

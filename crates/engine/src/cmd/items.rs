@@ -263,7 +263,7 @@ pub fn commands() -> Vec<C> {
         .params(r#"{"path": "*.rgispkg"}"#),
         C::new("map.package", "Package Map", "Publish › Package", |s, p| save_item(s, "map.package", if b(p, "mobile").unwrap_or(false) { "mobilePackage" } else { "mapPackage" }, p)).inputs(map_package_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
-        .params(r#"{"path": "*.rgismpk", "mobile"?: bool (simplify geometry and drop hidden layers, for phones and tablets), "tolerance"?: degrees}"#),
+        .params(r#"{"path": "*.rgismpk", "mobile"?: bool (simplify geometry for phones and tablets, keeping hidden inputs to terrain, labels and masks), "tolerance"?: degrees}"#),
         C::new("gp.package", "Package Results", "Publish › Package", |s, p| save_item(s, "gp.package", "gpPackage", p)).inputs(gp_package_inputs).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
         .view()
         .params(r#"{"path": "*.rgisgpk"}"#),
@@ -1229,21 +1229,70 @@ pub(crate) fn safe(name: &str) -> String {
     if s.trim().is_empty() { "project".into() } else { s }
 }
 
+/// Hidden drawing inputs stay hidden in a mobile map. Look up sources on the original
+/// stack, before filtering can change which layer a name selects.
+fn drawing_inputs(m: &Map) -> std::collections::HashSet<u32> {
+    use rustgis_map::view::{BlockShape, TerrainSource};
+
+    let mut ids = std::collections::HashSet::new();
+    if let Some(t) = &m.view.terrain {
+        if let TerrainSource::Layer(name) = &t.source {
+            ids.extend(m.layer_by_name(name).map(|l| l.id));
+        }
+        if let Some(water) = &t.water {
+            ids.extend(m.layer_by_name(&water.layer).map(|l| l.id));
+        }
+        if let Some(block) = &t.block {
+            // Walls, their top band, the cut and the bed require unambiguous names.
+            // Keep ties together so filtering cannot make an ambiguous source take effect.
+            let cut = match &block.shape {
+                BlockShape::Polygon { layer, .. } => Some(layer),
+                _ => None,
+            };
+            let top = block.walls_top.as_ref().map(|t| &t.layer);
+            let bed = block.water.as_ref().and_then(|w| w.bed.as_ref());
+            // The surface takes the first water layer, but the walls need a unique one.
+            let water = block.water.as_ref().and(t.water.as_ref()).map(|w| &w.layer);
+            for name in [block.walls_layer.as_ref(), top, cut, bed, water].into_iter().flatten() {
+                ids.extend(m.layers.iter().filter(|l| l.name.eq_ignore_ascii_case(name)).map(|l| l.id));
+            }
+        }
+    }
+    for l in m.layers.iter().filter(|l| l.visible && l.labels.enabled) {
+        // A package can be viewed at any scale.
+        for class in l.labels.in_order().filter(|c| c.visible) {
+            if class.placement == rustgis_map::LabelPlacement::Perpendicular
+                && let Some(to) = &class.square_to
+            {
+                ids.extend(m.layer_by_name(&to.layer).map(|l| l.id));
+            }
+            if let Some(guide) = &class.guide {
+                ids.extend(m.layer_by_name(&guide.layer).map(|l| l.id));
+            }
+        }
+    }
+    // Retain the masks of the kept layers and tiles, including masks on their tones.
+    let kept = || m.layers.iter().filter(|l| l.visible || ids.contains(&l.id));
+    let names = kept().flat_map(Layer::mask_names).chain(m.tiles.iter().flat_map(rustgis_map::tiles::TileLayer::mask_names));
+    let mut masks = m.masks_named(names);
+    for l in kept() {
+        if let Some(mask) = &l.raster_mask
+            && let Some(source) = rustgis_render::value_mask_layer(m, l.id, &mask.raster)
+        {
+            masks.insert(source.id);
+        }
+    }
+    ids.extend(masks);
+    ids
+}
+
 /// Fold group visibility and keep exactly the layers a mobile package includes. The source
 /// used for construction notices must use this same rule before geometry is simplified.
 fn mobile_map(mut m: Map) -> Map {
     // Groups folded into their layers: a hidden group's layers are dropped with the others.
     m.bake_groups();
-    // A hidden DEM still gives the terrain its heights (it can stay hidden): it is kept.
-    let dem = match &m.view.terrain {
-        Some(rustgis_map::view::Terrain { source: rustgis_map::view::TerrainSource::Layer(n), .. }) => Some(n.clone()),
-        _ => None,
-    };
-    let shown = |l: &rustgis_map::Layer| l.visible || (l.is_raster() && dem.as_deref().is_some_and(|d| l.name.eq_ignore_ascii_case(d)));
-    // And a hidden layer still masks what is kept, or its tone (#5200).
-    let names = m.layers.iter().filter(|l| shown(l)).flat_map(rustgis_map::Layer::mask_names);
-    let masks = m.masks_named(names.chain(m.tiles.iter().flat_map(rustgis_map::tiles::TileLayer::mask_names)));
-    let kept = |l: &rustgis_map::Layer| shown(l) || masks.contains(&l.id);
+    let inputs = drawing_inputs(&m);
+    let kept = |l: &Layer| l.visible || inputs.contains(&l.id);
     let hidden: Vec<u32> = m.layers.iter().filter(|l| !kept(l)).map(|l| l.id).collect();
     m.release_tiles(&hidden);
     m.layers.retain(|l| kept(l));
@@ -1554,17 +1603,29 @@ fn run_task(s: &mut Session, p: &Value) -> CmdResult {
         return Err("a task is already running (a step can't run tasks, even through a script or notebook)".into());
     }
     s.task_running = true;
+    let mut ignored = Vec::new();
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let name = task_ref(s, p)?.name.clone();
         if s.item_trusted("task", &name) {
-            run_task_steps(s, p)
+            run_task_steps(s, p, &mut ignored)
         } else {
-            s.narrowed(crate::policy::Narrow::Item { kind: "task", name }, |s| run_task_steps(s, p))?
+            s.narrowed(crate::policy::Narrow::Item { kind: "task", name }, |s| run_task_steps(s, p, &mut ignored))?
         }
     }))
     .unwrap_or_else(|payload| Err(crate::bug("The task", payload.as_ref())));
     s.task_running = false;
-    result
+    // A failed task rolls back its notices with its changes, so the error carries the summary.
+    let said = crate::model::ignored_summary(&ignored);
+    if said.is_empty() {
+        return result;
+    }
+    match result {
+        Ok(value) => {
+            s.warn(said);
+            Ok(value)
+        }
+        Err(error) => Err(format!("{error}; {said}")),
+    }
 }
 
 /// Executes the selected task steps inside the caller's transaction and re-entry guard,
@@ -1573,7 +1634,7 @@ fn run_task(s: &mut Session, p: &Value) -> CmdResult {
 /// by [`prepare_task`] and lands in step order when the task and query are unchanged; SQL steps
 /// after a file-writing barrier run inline because they depend on the written file, and untrusted
 /// tasks refuse `layer.addSql` with `OperationNotPermitted` before running DuckDB (#4846).
-fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
+fn run_task_steps(s: &mut Session, p: &Value, ignored: &mut Vec<String>) -> CmdResult {
     let (t, steps) = selected_task_steps(s, p)?;
     #[cfg(not(target_arch = "wasm32"))]
     let (had_prepared, mut prepared_sql) = match super::reads::take::<PreparedTaskSql>(s, TASK_AHEAD) {
@@ -1631,8 +1692,11 @@ fn run_task_steps(s: &mut Session, p: &Value) -> CmdResult {
         };
         // A step that panics fails the task instead of the app (the whole task is one undo step).
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let invoke = |s: &mut Session| {
+            let mut invoke = |s: &mut Session| {
                 let op = s.authorize(&st.command, &st.params)?;
+                if let Some(warning) = crate::command_ignored_params(&spec, &st.params) {
+                    ignored.push(warning);
+                }
                 s.invoke(op, crate::policy::Txn::Shared)
             };
             #[cfg(not(target_arch = "wasm32"))]

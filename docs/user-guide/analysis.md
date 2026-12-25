@@ -204,6 +204,16 @@ reads month first; use `%-d/%-m/%Y` for day first.
 **Include two-digit years** reveals this window for its presets. Month names and other
 language-dependent formats aren't supported.
 
+Dates in Taiwan's ROC calendar, written as seven digits (YYYMMDD), use `"format":"roc"`, the
+dialog's **YYYMMDD (ROC calendar)**. The year is the Gregorian year minus 1911, so `1091123` is
+2020-11-23 and `0900611` is 2001-06-11. Only seven digits are read: `691125`, `109/11/23`, year
+`000` and a day that doesn't exist, such as `1140229`, don't match. A column of whole numbers has
+no Convert to Date: with editing on, add a text field, fill it in Calculate Field and convert that
+field. Plain `to_string(d)` works only when every number already has seven digits; if years before
+100 lost their leading zeros (such as `900611`), pad positive values below 1000000 with
+`if(d > 0 AND d < 1000000, right('0000000' || to_string(d), 7), to_string(d))` so shorter ROC dates
+are padded to seven digits without cutting longer numbers.
+
 Spreadsheet day numbers use `"format":"excel1900"` or `"format":"excel1904"`. The 1900
 system's day 1 is 1900-01-01; day 60 is invalid (1900-02-29 never existed); day 61 is
 1900-03-01. The 1904 system's day 0 is 1904-01-01. Fractions are time of day, so use
@@ -2271,9 +2281,11 @@ click them on the map:
 Data Engineering uses every resident row, independently of the layer's selection and map filters.
 Exploratory Analysis follows the layer's definition query (independently of selection), leaving
 out hidden rows with a notice and reporting `rows`, `definitionQuery` and `hiddenByQuery`; an
-unreadable definition query is ignored with a notice. Embeddings also compares and standardizes
-numeric values over every resident row; the selection supplies its reference when `row` is
-omitted or null.
+unreadable definition query is ignored with a notice. Values that aren't finite numbers (NaN,
+infinity or other text) are left out and counted in a notice
+([`dropped.value`](loss-codes.md#dropped.value)); empty values are skipped. Embeddings also
+compares and standardizes numeric values over every resident row; the selection supplies its
+reference when `row` is omitted or null.
 An explicit `row` must be a zero-based whole number in the layer. `count` must be a whole number
 from 1 to 1000; omitting it or passing null uses 10. Invalid values are refused without changing
 selection.
