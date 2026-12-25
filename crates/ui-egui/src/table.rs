@@ -403,10 +403,12 @@ impl From<String> for SortStopped {
 
 /// Sorts `rows` of `ds` by the columns and directions of `sort`, on this thread. A column is
 /// compared only where those before it tie, and rows that tie on every one keep the table's order.
-fn sort_on_frame(ds: &Dataset, rows: &mut [usize], sort: &[(usize, bool)]) {
+/// No Cancel reaches the window's thread, so it runs to the end; what it gives back says why it
+/// didn't (a sort thread that stopped unexpectedly), the rows then left as they came.
+fn sort_on_frame(ds: &Dataset, rows: &mut [usize], sort: &[(usize, bool)]) -> Result<(), String> {
     let descending: Vec<bool> = sort.iter().map(|&(_, asc)| !asc).collect();
-    // No Cancel reaches the window's thread, so it runs to the end.
-    let _ = rustgis_engine::data::value::sort_rows(rows, &descending, |k, r| sort.get(k).map_or(ValueRef::Null, |&(c, _)| ds.value(r, c)));
+    rustgis_engine::data::value::sort_rows(rows, &descending, |k, r| sort.get(k).map_or(ValueRef::Null, |&(c, _)| ds.value(r, c)))
+        .map_err(|e| e.to_string())
 }
 
 /// Starts sorting `rows` of `ds` by `sort` on a thread of its own; the rows are shared with the
@@ -504,11 +506,21 @@ impl RowOrder {
                     }
                 }
             } else if !sort.is_empty() {
-                sort_on_frame(ds, &mut indices, sort);
+                let done = sort_on_frame(ds, &mut indices, sort);
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                    sorted = Some(sort.to_vec());
+                match done {
+                    Ok(()) => sorted = Some(sort.to_vec()),
+                    // The rows as they came: the next frame lands the failure as one off the frame
+                    // would, with its notice, and the headers say so.
+                    Err(said) => {
+                        let job = SortJob { slot: crate::Slot::default(), stop: std::sync::Arc::default() };
+                        *job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Err(SortStopped::Failed(said)));
+                        pending = Some(job);
+                    }
                 }
+                // The browser sorts on its one thread, where nothing can stop it partway.
+                #[cfg(target_arch = "wasm32")]
+                let _ = done;
             }
             *cache = Some(Self {
                 source,
@@ -1591,12 +1603,17 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
             {
                 order.sorted = None;
             }
+            // Nor is a sort Cancel put back this frame, before the column was hidden.
+            if let Some(view) = app.table.views.get(&key) {
+                app.table.sort.retain(|&(c, _)| !view.is_hidden(&ds.fields, c));
+            }
             RowOrder::land(&mut app.table.row_order, ds, &mut app.table.sort)
         });
         if let Some(said) = failed {
             app.session.notify(said, true);
         }
-        if sorting(app) {
+        // Not `sorting`: a job that finished since `land` looked has yet to be shown.
+        if app.table.row_order.as_ref().is_some_and(|order| order.pending.is_some()) {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         }
     }
@@ -2782,7 +2799,7 @@ mod tests {
         }
         let sorted = |sort: &[(usize, bool)]| {
             let mut rows: Vec<usize> = (0..n).collect();
-            sort_on_frame(&ds, &mut rows, sort);
+            sort_on_frame(&ds, &mut rows, sort).unwrap();
             rows
         };
         let mut cache = None;
