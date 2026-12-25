@@ -36,7 +36,7 @@ A polygon ring was left out. Rings that could not be read, or that have no area,
 
 A layer's source said its polygons lie on the left of their rings, and the file written doesn't keep that. A ring that goes around a pole without being cut at 180 degrees is read back as its smaller side, which may not be the side meant.
 
-**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole.
+**Where you see it:** exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole; Merge where only some of its inputs say so; Copy, whose GeoJSON text doesn't say it; and Paste of features copied in this session into a layer that doesn't say what their source does (pasting GeoJSON text from elsewhere says nothing, as the text declares no side). Each counts only the rings that would be read as another side.
 
 **What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it.
 
@@ -108,7 +108,7 @@ A GeoTIFF drawn as a tile layer leaves out its band names, class names, waveleng
 
 A value could not be kept and was read or written as empty (null). Examples are spreadsheet error cells, text in a date or yes/no column, and a result that is not a number.
 
-**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out.
+**Where you see it:** reading a spreadsheet, Parquet, PostGIS or table-based source; reading DTED or GRIB rasters; Calculate Field; opening a project or importing a layout file whose halos or legend level styles can't be read; opening a project whose geoprocessing environment or measured graticules hold a value that can't be used; Change Detection (`raster.change`): with `"method": "ratio"` or `"percent"`, cells where the first raster is 0; with any method, a result past the range of 32-bit floats; Exploratory Analysis (`data.explore`): NaN, infinite and other non-number values it left out; Data Engineering (`data.profile`): the same values, left out of a numeric field's min, max and mean.
 
 **What to do:** Correct the value in the source, or, on export, use a destination field that can hold it.
 
@@ -869,6 +869,22 @@ A map frame shaped by a layer's polygons was cut to a thinned outline of them. T
 **Where you see it:** drawing or exporting the layout (`layout.export`) of a map frame shaped by a layer's polygons. Adding the frame, or changing its shape or map (`layout.addFrame`, `layout.update`), says only which rings the layer's outline left out or merged: detail lost to that outline, and holes a buffer closed, are said once the layout is drawn. The notice names the frame, the layer and what was left out.
 
 **What to do:** Shape the frame by fewer or larger polygons, with a filter, or by a layer of simpler polygons; for detail lost to the whole layer's outline, leave out with a filter the polygons the frame's map can't place or that cross its edge; for a closed hole, draw the frame at a larger scale.
+
+### `changed.series-frame` { #changed.series-frame }
+
+A map series page left its frame showing what it showed before, because its feature has no geometry, or none the frame's map can place (all of it past an orthographic or polar map's horizon, or places that can't be converted).
+
+**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), and exporting every page of a series, which says once how many pages kept their frame, and which, and opening a QGIS project with an atlas whose first feature has no geometry, or none the map can place.
+
+**What to do:** Give the page's feature a geometry, or show the frame's map in a projection that shows where the feature is.
+
+### `approximated.series-fit` { #approximated.series-fit }
+
+A map series page was fitted to the box round its feature rather than to the feature as the map draws it, so the frame shows more room round it than its margin: on a map in another coordinate system, the feature has more than 20,000 places, which a page step doesn't convert one by one, or places the map can't convert.
+
+**Where you see it:** stepping a map series to a page (`layout.series`, `layout.seriesPage`, `layout.seriesRefresh`), exporting every page of a series (said once, with a count and the pages), and opening a QGIS project with an atlas whose first feature is one of these.
+
+**What to do:** Show the frame's map in the index layer's own coordinate system, or simplify the index layer's features.
 
 ### `changed.grid-type-step` { #changed.grid-type-step }
 

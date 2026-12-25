@@ -5,11 +5,11 @@
 use std::collections::HashMap;
 
 use rustgis_analysis::{network, rasterops};
-use rustgis_data::error::ErrorCode;
+use rustgis_data::error::{ErrorCode, Fail};
 #[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
-use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr, ValueRef};
 use rustgis_geom::{Coord, Extent};
 use serde_json::{Value, json};
 
@@ -140,12 +140,13 @@ pub fn commands() -> Vec<C> {
                 .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
                 .collect();
             let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
+            say_profile_left_out(s, id, profile_left_out(feature_ds(s, p)?));
             // The features profiled are the part of a layer read in place that was read for the view.
             super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
             Ok(answer)
         }).roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer"?}"#),
+        .params(r#"{"layer"?} → a notice when a numeric field's min, max and mean leave out values that aren't finite numbers: NaN, infinity, or text that isn't a number"#),
         C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out, or values that aren't finite numbers: NaN, infinity, or text that isn't a number)"#),
@@ -159,6 +160,39 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"layer"?, "format": "geojson"|"csv"|"kml"|"gpx"|"wkt", "path"?: file (the text is returned without one), "nameField"?: field}"#),
     ]
+}
+
+/// A value a numeric field's statistics leave out, by the rule of `table.statistics`' `skipped`:
+/// NaN, infinity or text that isn't a number. Blank text is empty, as null is.
+fn left_out(v: ValueRef<'_>) -> bool {
+    v.as_f64().is_none() && !v.is_null() && !super::table_stats::is_empty_text(v)
+}
+
+/// The numeric fields whose `min`, `max` and `mean` in `data.profile` leave values out, with how
+/// many each does. Other fields are profiled as they are, so nothing of theirs is lost.
+fn profile_left_out(ds: &Dataset) -> Vec<(String, usize)> {
+    let numeric = ds.fields.iter().enumerate().filter(|(_, f)| f.ty.is_numeric());
+    numeric
+        .map(|(fi, f)| (f.name.clone(), (0..ds.features.len()).filter(|r| left_out(ds.value(*r, fi))).count()))
+        .filter(|(_, n)| *n > 0)
+        .collect()
+}
+
+fn say_profile_left_out(s: &mut Session, id: u32, affected: Vec<(String, usize)>) {
+    if affected.is_empty() {
+        return;
+    }
+    let Some(layer) = s.map().layer(id).map(|l| l.name.clone()) else { return };
+    use crate::notice_text::NoticeText;
+    let count = affected.iter().map(|(_, n)| n).sum::<usize>().to_string();
+    let names = NoticeText::list_capped(affected.iter().map(|(name, _)| format!("'{name}'").into()).collect());
+    s.notify_loss(
+        rustgis_data::loss::LossCode::DroppedValue,
+        NoticeText::format(
+            "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the min, max and mean",
+            [("layer", layer.into()), ("count", count.into()), ("fields", names)],
+        ),
+    );
 }
 
 fn feature_ds<'a>(s: &'a Session, p: &Value) -> Result<&'a Dataset, String> {
@@ -2427,7 +2461,7 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
 fn wire(v: &mut Value, outputs: &[String], step: usize, depth: usize) -> Result<(), String> {
     match v {
         Value::String(t) => {
-            if let Some(n) = t.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()) {
+            if let Some(n) = crate::model::step_reference(t) {
                 let out = outputs.get(n.wrapping_sub(1)).filter(|o| !o.is_empty());
                 *v = json!(out.ok_or_else(|| format!("step {} uses %{n}, but step {n} made no output layer", step + 1))?);
             }
@@ -2574,8 +2608,9 @@ pub fn script_commands(script: &str) -> Result<Vec<(usize, String, Value)>, Stri
 /// uses it, does name its line and is marked like any other stop.
 pub fn script_error_at(script: &str, error: &str) -> Option<(usize, Option<usize>)> {
     // Coded primary summaries keep the script wrapper at the start of technical context.
-    let error = if ErrorCode::from_message(error).is_some() {
-        let body = error.split_once("] ")?.1;
+    let failure = Fail::from_legacy(error);
+    let error = if failure.code().is_some() {
+        let body = failure.body();
         if body.starts_with("line ") { body } else { body.split_once("\n\n")?.1 }
     } else {
         error
@@ -4473,16 +4508,18 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
 
 /// What an IDW surface reads of the session, and the work that makes it.
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let ds = feature_ds(s, p)?;
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no such layer")?;
+    if layer.is_raster() {
+        return Err("this works on feature layers".into());
+    }
+    let ds = &layer.dataset;
     let field = ps(p, "field").ok_or("field is required")?;
     // Read once, not kept by name: the field named exactly, else the only one so named ignoring
     // case (an ambiguous name is refused).
     let fi =
         super::edit::field_in(&ds.fields, field)?.ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
     let name = out_name(p, format!("{}_{field}_idw", ds.name))?;
-    // Features without a place or a number are left out, and said (by kind, with a count).
-    let (mut no_point, mut no_value) = (0usize, 0usize);
-    let mut pts: Vec<(Coord, f64)> = Vec::with_capacity(ds.features.len());
     // The run's system: the layer's own projected one it holds its coordinates in, as the
     // interpolation tools take it (`rustgis_analysis::works_in`), its places taken as they are; else
     // longitude/latitude, each place given there (one that can't be has no place). There a point
@@ -4490,27 +4527,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     // centroid) is the one it has in longitude/latitude. A shape with a place that can't be
     // converted gives its label point in its own system, converted, as long as that converts.
     let work = Some(ds.coord_crs()).filter(|c| rustgis_analysis::works_in(*c)).unwrap_or(Crs::LonLat);
-    let to = if work == Crs::LonLat { Some(ds.lonlat_conversion()?) } else { None };
-    let place = |g: &Geometry| match (&to, g) {
-        (None, g) => g.label_point(),
-        (Some(to), Geometry::Point(c)) => to.point(*c),
-        (Some(to), g) => match Dataset::converted_to_lonlat(to, g) {
-            Some(g) => g.label_point(),
-            None => g.label_point().and_then(|c| to.point(c)),
-        },
-    };
-    for (r, ft) in ds.features.rows().enumerate() {
-        let Some(c) = ft.geometry().and_then(place).filter(|c| c.is_finite()) else {
-            no_point += 1;
-            continue;
-        };
-        let Some(v) = ds.value(r, fi).as_f64().filter(|v| v.is_finite()) else {
-            no_value += 1;
-            continue;
-        };
-        pts.push((c, v));
-    }
-    let (layer_name, field_name) = (ds.name.clone(), field.to_string());
+    let (layer_name, field_name) = (layer.name.clone(), field.to_string());
     // The system: the one given, else the environment's, else the projected one the layer holds its
     // coordinates in, else the one it was read in, else degrees.
     let env = &s.project.gp_env;
@@ -4573,8 +4590,71 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         None => (12, None),
     };
+    // Share the layer's row storage with the worker so definition-query filtering and point
+    // collection run off the UI thread with Cancel checks (#5693).
+    let dataset = ds.clone();
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
+    let selection = layer.selection.clone();
+    let definition_query = layer.definition_query.clone();
     Ok(Box::new(move || {
-        // Off the window's thread: the points, and the grid they set, in the system.
+        // Off the window's thread: filter rows, collect points, and make the grid in the system.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let to = if work == Crs::LonLat { Some(dataset.lonlat_conversion()?) } else { None };
+        let place = |g: &Geometry| match (&to, g) {
+            (None, g) => g.label_point(),
+            (Some(to), Geometry::Point(c)) => to.point(*c),
+            (Some(to), g) => match Dataset::converted_to_lonlat(to, g) {
+                Some(g) => g.label_point(),
+                None => g.label_point().and_then(|c| to.point(c)),
+            },
+        };
+        // The rows the tools read: the selection, else every row, cut by the definition query (#5693).
+        let (query, query_error) = match rustgis_data::rows::Query::compile(definition_query.as_deref(), &dataset) {
+            Ok(query) if query.is_filtered() => (Some(query), None),
+            Ok(_) => (None, None),
+            Err(error) => (None, Some(error)),
+        };
+        let query_notice = query_error.and_then(|error| {
+            use crate::notice_text::NoticeText;
+            let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
+            NoticeText::unreadable_queries(1, vec![detail])
+        });
+        // Features without a place or a number are left out, and said (by kind, with a count).
+        let (mut no_point, mut no_value) = (0usize, 0usize);
+        let total = dataset.features.len();
+        let mut pts: Vec<(Coord, f64)> = Vec::new();
+        let mut kept_any = false;
+        let query_env = rustgis_data::query::Env::default();
+        let candidates: Box<dyn Iterator<Item = usize>> =
+            if selection.is_empty() { Box::new(0..total) } else { Box::new(selection.into_iter()) };
+        for (i, r) in candidates.enumerate() {
+            if i.is_multiple_of(4096) {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            if let Some(q) = &query
+                && r < total
+                && !q.matches(&dataset, r, &query_env)
+            {
+                continue;
+            }
+            kept_any = true;
+            let Some(ft) = dataset.features.row(r) else {
+                continue;
+            };
+            let Some(c) = ft.geometry().and_then(place).filter(|c| c.is_finite()) else {
+                no_point += 1;
+                continue;
+            };
+            let Some(v) = dataset.value(r, fi).as_f64().filter(|v| v.is_finite()) else {
+                no_value += 1;
+                continue;
+            };
+            pts.push((c, v));
+        }
+        drop((dataset, retained));
+        if query.is_some() && !kept_any && total > 0 {
+            return Err(format!("{layer_name}: its definition query hides every feature the tool would read"));
+        }
         let (pts, beyond_note) = rustgis_analysis::points_from(work, crs, pts)?;
         let e = match env_extent {
             Some(e) if crs == Crs::LonLat => e,
@@ -4623,7 +4703,8 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
         r.lost.extend(cut.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
         let m = made(r, None)?;
-        if no_point == 0
+        if query_notice.is_none()
+            && no_point == 0
             && no_value == 0
             && beyond_note.is_none()
             && crs_note.is_none()
@@ -4634,6 +4715,9 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
+            if let Some(notice) = query_notice {
+                s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
             let mut why = Vec::new();
             if no_point > 0 {
                 why.push(format!("{no_point} with no geometry or no usable point"));
@@ -5613,8 +5697,7 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         for ((fi, col), skipped) in fields.iter().zip(&mut cols).zip(&mut skipped) {
             let v = ds.value(r, *fi);
             let x = v.as_f64().filter(|v| v.is_finite());
-            // Counted by the rule of `table.statistics`' `skipped`: blank text is empty, as null is.
-            if x.is_none() && !v.is_null() && !super::table_stats::is_empty_text(v) {
+            if left_out(v) {
                 *skipped += 1;
             }
             col.push(x);
