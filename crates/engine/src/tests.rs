@@ -44659,14 +44659,15 @@ fn polygons_a_definition_query_hides_are_not_burned() {
         crate::cmd::layer::add_dataset(&mut s, ds);
         s
     };
-    // The answer, the raster's place and pixels, and the notices, burned from `field`.
+    // The answer, the raster's place and pixels, and the notices with their codes and what is
+    // translated of them, burned from `field`.
     let burn = |s: &mut Session, field: &str| {
         let mark = s.notice_mark();
         let v = s.run("raster.rasterize", &json!({"layer": "plots", "field": field, "cellSize": 1}))?;
         let r = out_raster(s, &v);
         let pixels: Vec<_> =
             (0..r.height as i64).flat_map(|y| (0..r.width as i64).map(move |x| (x, y))).map(|(x, y)| r.value(0, x, y)).collect();
-        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss())).collect();
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.clone(), n.loss(), n.translated(|key, _| key.into()))).collect();
         Ok::<_, String>((v, (r.width, r.height, r.transform, pixels), said))
     };
     let narrowed = |query: &str, selection: &[usize], field: &str| {
@@ -44705,13 +44706,22 @@ fn polygons_a_definition_query_hides_are_not_burned() {
     l.definition_query = Some("soil = 'unmapped'".into());
     let e = burn(&mut s, "depth").unwrap_err();
     assert!(e.contains("plots has no polygons with a value to burn"), "{e}");
-    // A query that can't be read isn't applied, as on the map, and that is said with its code.
+    // A query that can't be read isn't applied, as on the map, and that is said with its code, in
+    // the words other commands use, which are translated.
     let (_, raster, said) = narrowed("no_such_field = 1", &[], "depth").unwrap();
     assert_eq!(raster, of(&all, "depth").1);
     assert!(
-        matches!(&said[..], [(text, Some(LossCode::AssumedNoQuery))] if text.contains("unreadable definition query") && text.contains("plots: ")),
+        matches!(&said[..], [(text, Some(LossCode::AssumedNoQuery), Some(key))]
+            if text.starts_with("1 layer with an unreadable definition query; reading without that query: plots: ")
+                && key == "{count} layer with an unreadable definition query; reading without that query: {layers}"),
         "{said:?}"
     );
+    // A run that then fails says it with its error.
+    let mut s = plots(&[(0.0, "clay", 5.5)]);
+    let id = s.map().layer_by_name("plots").unwrap().id;
+    s.map_mut().layer_mut(id).unwrap().definition_query = Some("no_such_field = 1".into());
+    let e = s.run("raster.rasterize", &json!({"layer": "plots", "cellSize": 1, "extent": [50, 50, 60, 60]})).unwrap_err();
+    assert!(e.contains("no cell centre") && e.contains("reading without that query: plots: "), "{e}");
 }
 
 /// Georeferencing, projecting and rasterizing need a plugin's `files` only when given a `path`: a
