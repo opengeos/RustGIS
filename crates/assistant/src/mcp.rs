@@ -183,13 +183,8 @@ impl ArchiveBatch {
                     return None;
                 }
                 let command = args.get("command").and_then(Value::as_str)?.trim();
-                use rustgis_engine::BackgroundCaller;
-                if !s.starts_in_background(command, &Value::Null, BackgroundCaller::Admission) {
-                    return None;
-                }
-                // Classify with the decoded parameters, as ordinary command dispatch does.
-                let params = rustgis_engine::params_envelope(args.get("params")).ok()?;
-                if !s.starts_in_background(command, &params, BackgroundCaller::Mcp) {
+                let params = args.get("params").unwrap_or(&Value::Null);
+                if !s.starts_in_background(command, params, rustgis_engine::BackgroundCaller::Mcp) {
                     return None;
                 }
                 Some((id.clone(), ToolCall { id: request.clone(), name: name.into(), args }))

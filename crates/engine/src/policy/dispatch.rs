@@ -136,17 +136,29 @@ impl Session {
         }
         self.capture_read(command, params)
     }
-    /// Whether a scoped caller selects the command's background read with these parameters.
-    /// Admission checks the declaration alone and still reviews the call and its permit.
+    /// Whether the caller selects the command's background read with these parameters.
+    /// MCP may supply its parameters as JSON object text.
     pub fn starts_in_background(&self, id: &str, params: &Value, caller: crate::BackgroundCaller) -> bool {
+        self.starts_in_background_on(id, params, caller, cfg!(not(target_arch = "wasm32")))
+    }
+
+    pub(crate) fn starts_in_background_on(&self, id: &str, params: &Value, caller: crate::BackgroundCaller, native: bool) -> bool {
         use crate::{BackgroundCaller, ScopedRead, cmd};
 
-        let Some(command) = cmd::spec(id) else { return false };
-        let native = cfg!(not(target_arch = "wasm32"));
+        let Some(command) = cmd::spec(id).filter(|command| command.declares_scoped_read()) else { return false };
+        let decoded;
+        let params = match (caller, params) {
+            (BackgroundCaller::Mcp, Value::Null | Value::String(_)) => {
+                let Ok(value) = crate::params_envelope(Some(params)) else { return false };
+                decoded = value;
+                &decoded
+            }
+            (BackgroundCaller::Assistant, _) | (BackgroundCaller::Mcp, Value::Object(_)) => params,
+            (BackgroundCaller::Mcp, _) => return false,
+        };
         let assistant = caller == BackgroundCaller::Assistant;
         match command.scoped_read {
             ScopedRead::None => false,
-            _ if caller == BackgroundCaller::Admission => true,
             ScopedRead::Native => !assistant || native,
             ScopedRead::Identify => {
                 !assistant
@@ -157,12 +169,12 @@ impl Session {
             ScopedRead::Surface => cmd::surface::reads_in_place(self, id, params),
             ScopedRead::RasterUnits => (!assistant || native) && cmd::raster::reads_units(self, params),
             ScopedRead::AmbiguousAreas => native && cmd::design::measures_ambiguous_areas(self, id, params),
-            ScopedRead::Package => cmd::layer::lists_package_ahead(params),
+            ScopedRead::Package => native && cmd::layer::lists_package_ahead(params),
         }
     }
 
-    /// Admits one standalone archive, column-statistics or size-by-field command before dispatch, retaining its original
-    /// scope and one-use approval through the worker and landing. Composite/handler capture
+    /// Admits a scoped read before dispatch, retaining its original scope and one-use approval
+    /// through the worker and landing. Composite/handler capture
     /// remains forbidden, including when an approval cursor is already active.
     pub fn start_scoped_archive_read(
         &mut self,
@@ -173,11 +185,11 @@ impl Session {
         if self.depth > 0 || !self.policy.nodes.is_empty() || self.policy.cursor.is_some() || !self.policy.scopes.is_empty() {
             return Err("background reads can only start before handler dispatch".into());
         }
-        const SCOPED_READ_REQUIRED: &str = "only standalone identify, spectral, surface-elevation edits, archive, column-statistics, layer-chart, similarity, topology, shape-conversion, image-grid, raster-units, size-by-field, routing, simulation, label-conversion, label-report, style-apply, paste-symbology, calculate-geometry, Earth Engine or package-listing commands can prepare a scoped read";
+        const SCOPED_READ_REQUIRED: &str = "only a command that declares a scoped read can prepare one";
         let CallKind::Command { id, params } = &call.kind else {
             return Err(SCOPED_READ_REQUIRED.into());
         };
-        if !self.starts_in_background(id, params, crate::BackgroundCaller::Admission) {
+        if !crate::cmd::spec(id).is_some_and(CommandSpec::declares_scoped_read) {
             return Err(SCOPED_READ_REQUIRED.into());
         }
         let capture = |s: &mut Session| s.capture_read(id, params);
