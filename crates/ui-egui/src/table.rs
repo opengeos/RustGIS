@@ -587,11 +587,14 @@ impl RowOrder {
     }
 
     /// Says a sort on the frame that failed, if one did: the rows are as they came, so the headers,
-    /// `sort`, show no sort.
+    /// `sort`, show no sort, unless another has been asked for since, which replaces it.
     fn failure(cache: &mut Option<Self>, sort: &mut Vec<(usize, bool)>) -> Option<String> {
-        let said = cache.as_mut()?.failed.take()?;
-        sort.clear();
-        *cache = None;
+        let order = cache.as_mut()?;
+        let said = order.failed.take()?;
+        if order.sort == *sort {
+            sort.clear();
+            *cache = None;
+        }
         Some(said)
     }
 
@@ -1643,10 +1646,6 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
         if let Some(said) = failed {
             app.session.notify(said, true);
         }
-        // Not `sorting`: a job that finished since `land` looked has yet to be shown.
-        if app.table.row_order.as_ref().is_some_and(|order| order.pending.is_some()) {
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-        }
     }
     // The grid borrows the data source (the toolbar's commands may have changed it) until
     // the frame's commands are resolved to what they need, below.
@@ -2360,9 +2359,17 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     if let Some(at) = menu_row {
         rowmenu::show(app, key, at);
     }
-    // A sort on the frame that failed is said on the next one, at once.
-    if app.table.row_order.as_ref().is_some_and(|order| order.failed.is_some()) {
-        ui.ctx().request_repaint();
+    // A sort on the frame that failed is said on the next one, at once; one running off it (started
+    // this frame or before, or finished and waiting for a gesture to end) is looked at again.
+    // Not `sorting`: a job finished since `land` looked has yet to be shown.
+    if let Some(order) = app.table.row_order.as_ref() {
+        if order.failed.is_some() {
+            ui.ctx().request_repaint();
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if order.pending.is_some() {
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
     }
 }
 

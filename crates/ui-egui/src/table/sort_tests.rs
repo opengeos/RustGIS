@@ -218,3 +218,36 @@ fn a_sort_landing_doesnt_move_the_row_under_a_click() {
         assert_eq!(first, rows.first().copied(), "double-click {double}: the sort landed after");
     }
 }
+
+/// A sort whose thread can't start is said without another input: the frame that started it,
+/// and each after it until it is said, wakes the window to look again (#5758).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_sort_whose_thread_is_refused_is_said_without_another_input() {
+    let (mut h, _) = long_table();
+    let mark = h.state().session.notice_mark();
+    h.get_by_label("Code").click();
+    for _ in 0..4 {
+        h.step();
+        if h.state().table.row_order.as_ref().is_some_and(|order| order.pending.is_some()) {
+            break;
+        }
+    }
+    // What a refused thread leaves (`work_off_frame` fills the job's slot before the frame ends).
+    let order = h.state_mut().table.row_order.as_mut().expect("the rows are sorted");
+    let job = order.pending.as_mut().expect("the sort runs off the frame");
+    job.slot = crate::Slot::default();
+    *job.slot.lock().unwrap() = Some(Err(super::SortStopped::Failed("worker start refused for test".into())));
+    let said = |h: &Table| h.state().session.notices_since(mark).iter().any(|n| n.text.contains("refused for test"));
+    for frame in 0..60 {
+        h.step();
+        // The causes of the frame before this one, which woke it.
+        let woken = h.ctx.repaint_causes().iter().any(|cause| cause.file.ends_with("table.rs"));
+        assert!(woken, "frame {frame}: the table woke the window");
+        if said(&h) {
+            break;
+        }
+    }
+    assert!(said(&h), "the refusal is said");
+    assert!(h.state().table.sort.is_empty(), "the headers show no sort");
+}
