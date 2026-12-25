@@ -1219,9 +1219,10 @@ fn georef_selected_after_removal(w: &mut Workflow, removed: Option<usize>) {
 }
 
 /// The mark under the pointer (`hit`, from [`georef_mark_at`]; none when the pointer is off the marks or the map): its row is
-/// the one the table shows hovered.
-pub(crate) fn georef_set_hover(app: &mut RustGisApp, hit: Option<(usize, bool)>) {
-    app.workflow.georef_hover_mark = hit.map(|(row, _)| row);
+/// the one the table shows hovered. True when that changed.
+pub(crate) fn georef_set_hover(app: &mut RustGisApp, hit: Option<(usize, bool)>) -> bool {
+    let row = hit.map(|(row, _)| row);
+    std::mem::replace(&mut app.workflow.georef_hover_mark, row) != row
 }
 
 /// Whether the section shows the table's marks on the map (#5324).
@@ -1311,6 +1312,9 @@ fn georef_layer_picked(app: &mut RustGisApp, picked: &str) {
         Some(key) => {
             forget_georef_answer(&mut app.workflow);
             app.workflow.layer = picked.to_string();
+            if app.workflow.georef_owner != Some(key) {
+                app.workflow.georef_selected = None;
+            }
             app.workflow.georef_owner = Some(key);
             georef_claim(app);
         }
@@ -1319,6 +1323,7 @@ fn georef_layer_picked(app: &mut RustGisApp, picked: &str) {
                 forget_georef_answer(&mut app.workflow);
                 app.workflow.layer = picked.to_string();
                 app.workflow.georef_owner = None;
+                app.workflow.georef_selected = None;
             }
         }
     }
@@ -5730,6 +5735,19 @@ mod tests {
         app.run("project.new", json!({"name": "Fresh"})).unwrap();
         georef_claim(&mut app);
         assert_eq!(app.workflow.georef_selected, None, "another project");
+    }
+
+    /// #5794: a selection belongs to the layer the table was typed for: choosing another raster over a blank row ends it.
+    #[test]
+    fn choosing_another_layer_ends_the_selection_over_a_blank_row() {
+        let mut app = RustGisApp::with_sample();
+        let (a, _) = two_rasters(&mut app);
+        app.run_ui("ui.georeference", &json!({"layer": a})).unwrap();
+        app.workflow.georef.push((true, Default::default()));
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        georef_layer_picked(&mut app, "scan B");
+        assert_eq!(app.workflow.georef_selected, None);
     }
 
     /// #5794: the rows emphasised are the hovered row, the row of the hovered mark and the selected one; none outside the

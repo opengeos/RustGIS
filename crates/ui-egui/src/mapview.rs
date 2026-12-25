@@ -4136,7 +4136,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.last_interaction = time;
         }
         // The view moves under the pointer: no mark is hovered (#5794).
-        crate::analysispane::georef_set_hover(app, None);
+        let _ = crate::analysispane::georef_set_hover(app, None);
         cancel_changed_selection(app, rect);
         return;
     }
@@ -4152,7 +4152,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     // The mark under the pointer is the row the Georeference table shows hovered (#5794); none while anything is dragged.
     let over = if app.map.drag.is_none() { resp.hover_pos() } else { None };
     let hit = over.and_then(|at| crate::analysispane::georef_mark_at(app, at, |c| lonlat_to_screen(app, rect, c)));
-    crate::analysispane::georef_set_hover(app, hit);
+    if crate::analysispane::georef_set_hover(app, hit) {
+        // The table drew before the map this frame: one more frame shows the row.
+        ui.ctx().request_repaint();
+    }
     if selection_tool(tool) && !middle && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
         selection_interact(app, ui, resp, rect);
         return;
