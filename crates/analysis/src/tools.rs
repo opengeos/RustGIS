@@ -14232,7 +14232,11 @@ mod tests {
                 })
                 .flatten()
                 .collect();
-            assert!(!polys.is_empty(), "{tool}: the square lies in the side meant");
+            // What these three give lies in the square, which is all in the side meant; the others
+            // reach past it, where the cap doesn't.
+            let lat = if ["clip", "intersect", "split"].contains(&tool) { 5.0 } else { 45.0 };
+            let meant = polys.iter().any(|rings| rustgis_data::geometry::polygon_contains(rings, Coord::new(5.0, lat)));
+            assert!(meant, "{tool}: the side its layer says");
             assert!(polys.iter().flatten().all(|r| rustgis_geom::ring_pole_turns(r) == 0), "{tool}");
         }
     }
