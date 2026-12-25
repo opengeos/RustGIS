@@ -14158,6 +14158,7 @@ fn references_follow_layer(s: &mut Session, old: &str, new: &str) {
 /// Removes the layers `ids` from the active map, and legends that left them out forget them, as
 /// `layer.remove` does. Paths that delete several layers at once go through here.
 pub(crate) fn drop_layers(s: &mut Session, ids: &[u32]) {
+    let settings = settings_before_removal(s, ids);
     let m = s.map_mut();
     let names: Vec<String> = m.layers.iter().filter(|l| ids.contains(&l.id)).map(|l| l.name.clone()).collect();
     let removed_masks = masks_before_removal(m, ids);
@@ -14168,20 +14169,103 @@ pub(crate) fn drop_layers(s: &mut Session, ids: &[u32]) {
     for old in outgoing_rasters {
         s.settle_replaced_raster(old, "removed before it landed");
     }
-    follow_removal(s, &names, &removed_masks);
+    follow_removal(s, &names, &removed_masks, settings);
 }
 
 /// What follows the removal of the layers called `names` from the active map.
-fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks) {
+fn follow_removal(s: &mut Session, names: &[String], removed_masks: &RemovedMasks, settings: Option<crate::notice_text::NoticeText>) {
     terrain_follows_removal(s, names);
     square_labels_follow_removal(s, names);
     layouts_follow_removal(s, names);
     pages_follow_removal(s, names);
+    if let Some(notice) = settings {
+        s.notify_text(notice, false);
+    }
     masks_follow_removal(s, names, removed_masks);
     // A legend that left it out forgets it.
     for n in names {
         legends_follow_layer(s, n, None);
     }
+}
+
+/// Count each setting once even if both ends of a relationship or a rule were removed.
+/// Project items can also find a layer on another map, so say only what changed here.
+fn settings_before_removal(s: &Session, ids: &[u32]) -> Option<crate::notice_text::NoticeText> {
+    use crate::notice_text::NoticeText;
+    use rustgis_map::design::{Elevation, TopologyRule};
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
+    let removed: HashSet<_> = ids.iter().copied().collect();
+    // Both the elevation surface and workspace images take the first match and need
+    // it to be a raster. A vector taking its place cannot supply the pixels.
+    let mut sources = HashMap::new();
+    for l in &s.map().layers {
+        let (_, next) = sources.entry(l.name.to_ascii_lowercase()).or_insert((l, None));
+        if next.is_none() && !removed.contains(&l.id) {
+            *next = Some(l);
+        }
+    }
+    let mut named = BTreeSet::new();
+    let mut reads = |name: &str, raster: bool| {
+        let key = name.to_ascii_lowercase();
+        if let Some(&(l, next)) = sources.get(&key)
+            && (!raster || l.is_raster())
+            && next.is_none_or(|layer| raster && !layer.is_raster())
+        {
+            named.insert(l.name.as_str());
+            true
+        } else {
+            false
+        }
+    };
+    let editing = &s.map().editing;
+    // Visit both names even when the first matched, to include both in the notice.
+    let relations = editing.relationships.iter().filter(|r| reads(&r.origin, false) | reads(&r.destination, false)).count();
+    let rules = editing
+        .topology
+        .iter()
+        .filter(|rule| {
+            let layer = reads(rule.layer(), false);
+            if let TopologyRule::MustBeCoveredBy { by, .. } = rule {
+                return reads(by, false) || layer;
+            }
+            layer
+        })
+        .count();
+    let surface = matches!(&editing.settings.elevation, Elevation::Surface(n) if reads(n, true));
+    let reports = s.project.reports.iter().filter(|r| reads(&r.layer, false)).count();
+    let inputs = s
+        .project
+        .models
+        .iter()
+        .filter_map(|m| m.graph.as_ref())
+        .flat_map(|g| &g.nodes)
+        .filter_map(|node| node.layer.as_deref())
+        .filter(|name| reads(name, false))
+        .count();
+    let images = s.project.workspaces.iter().flat_map(|w| &w.images).filter(|name| reads(name, true)).count();
+    if named.is_empty() {
+        return None;
+    }
+    let counts = [
+        (relations, "{count} relationship", "{count} relationships"),
+        (rules, "{count} topology rule", "{count} topology rules"),
+        (usize::from(surface), "{count} elevation surface", "{count} elevation surfaces"),
+        (reports, "{count} report", "{count} reports"),
+        (inputs, "{count} model input", "{count} model inputs"),
+        (images, "{count} workspace image", "{count} workspace images"),
+    ];
+    let settings = NoticeText::list(
+        counts
+            .into_iter()
+            .filter(|(n, _, _)| *n > 0)
+            .map(|(n, one, many)| NoticeText::format(if n == 1 { one } else { many }, [("count", n.to_string().into())])),
+    );
+    let layers = NoticeText::list_capped(named.into_iter().map(|n| format!("'{n}'").into()).collect());
+    Some(NoticeText::format(
+        "Removed {layers} from this map. The following still use the old layer names — {settings}.",
+        [("layers", layers), ("settings", settings)],
+    ))
 }
 
 /// Surviving layers whose resolved polygon or raster mask source is in the removed set.
@@ -14619,6 +14703,7 @@ fn terrain_follows_removal(s: &mut Session, names: &[String]) {
 
 fn remove(s: &mut Session, p: &Value) -> CmdResult {
     let ids = layer_ids(s, p)?;
+    let settings = settings_before_removal(s, &ids);
     let m = s.map_mut();
     // The layer that takes the place of the topmost one removed becomes the active layer.
     let at = ids.iter().filter_map(|id| m.layer_index(*id)).min().ok_or("no such layer")?;
@@ -14633,7 +14718,7 @@ fn remove(s: &mut Session, p: &Value) -> CmdResult {
         s.settle_replaced_raster(old, "removed before it landed");
     }
     s.set_layer_selection(next.into_iter().collect(), next);
-    follow_removal(s, &names, &removed_masks);
+    follow_removal(s, &names, &removed_masks, settings);
     Ok(Value::Null)
 }
 
