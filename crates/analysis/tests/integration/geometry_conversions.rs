@@ -316,9 +316,10 @@ fn points_along_a_line_have_the_height_between_its_vertices() {
     let params = json!({"input": "input", "distance": length / 2., "units": "Meters"});
     let r = rustgis_analysis::run("pointsAlongLines", &l, &params).unwrap();
     let said = zm_losses(&r);
-    // Those halfway along the first edge and the second.
-    assert!(matches!(&said[..], [(LossCode::ApproximatedZm, text)] if text.starts_with("Points Along Lines: 2 point(s)")), "{said:?}");
-    assert!(r.messages.iter().any(|m| m.contains("1 point(s) have no Z or M value")), "{:?}", r.messages);
+    // Those halfway along the first edge and the second, and the one a little short of the second's
+    // end: a degree of latitude is longer the farther from the equator.
+    assert!(matches!(&said[..], [(LossCode::ApproximatedZm, text)] if text.starts_with("Points Along Lines: 3 point(s)")), "{said:?}");
+    assert!(r.messages.iter().any(|m| m.contains("2 point(s) have no Z or M value")), "{:?}", r.messages);
     let got: Vec<f64> = heights(&dataset(r)).into_iter().map(|z| z.unwrap()[0]).collect();
     assert_eq!(got.len(), 7, "{got:?}");
     // At a vertex its own height, where two meet the one the line leaves with.
