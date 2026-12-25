@@ -5300,7 +5300,8 @@ fn first_at(places: &[geo::Coord<f64>], each: impl FnOnce(&mut dyn FnMut(geo::Co
 
 /// Minimum Bounding Geometry. Cancel is looked at per feature, before its points are gathered and
 /// its hull made; gathering one feature's points, and making its hull, are steps without a look,
-/// as is, with `group` All, the one hull of the features' hull points.
+/// as are, with `group` All, the one hull of the features' hull points and looking up its corners'
+/// heights among them.
 fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
     const TOOL: &str = "Minimum Bounding Geometry";
     let ds = input(inp, p, "input")?;
@@ -5451,6 +5452,10 @@ fn convex_hull(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
             match shape(geo::MultiPoint::new(pts.iter().map(|&c| geo::Point(c)).collect()).convex_hull(), &mut flat) {
                 Some((g, places)) => {
                     let at = if z || m { first_at(&places, |visit| pts.iter().for_each(|&c| visit(c))) } else { None };
+                    if (z || m) && at.is_none() {
+                        // (Each corner is one of the points; if not, what is lost is said.)
+                        lost = hulled;
+                    }
                     let zm = at.map(|at| taken.picked(&at, TOOL)).transpose()?;
                     out.push_next_shape(crate::heights::shape(g, zm, TOOL)?, vec![Value::Int(i64::try_from(hulled).unwrap_or(i64::MAX))]);
                 }
@@ -7242,6 +7247,9 @@ struct SimplifiedRow {
     geometry: Geometry,
     /// The heights and measures of the vertices it keeps.
     zm: Option<rustgis_data::Zm>,
+    /// Which of its vertices those are, held for Preserve Topology alone, for a feature with either:
+    /// `None` for all.
+    kept: Option<Vec<usize>>,
     said: SimplifyNotes,
 }
 
@@ -7302,6 +7310,7 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             Ok(largest_geometry_bytes(ds, &input_rows)?.saturating_mul(8))
         }
     })?;
+    let preserve = p.get("preserveTopology").and_then(Json::as_bool).unwrap_or(false);
     let mut simplified = crate::parallel::try_map_on(
         &input_rows,
         threads,
@@ -7314,16 +7323,16 @@ fn simplify_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<Too
             let Some(f) = ds.features.row(r) else { return Ok::<_, String>(None) };
             let Some(g) = f.geometry() else { return Ok(None) };
             let (geometry, said, kept) = simplify_keeping(g, tol, f.zm().is_some());
-            let zm = f.zm().map(|zm| kept.map_or_else(|| Ok(zm.clone()), |at| crate::heights::picked(zm, &at, "Simplify"))).transpose()?;
-            Ok(Some(SimplifiedRow { count: g.coord_count(), geometry, zm, said }))
+            let picked = |zm: &Zm| kept.as_ref().map_or_else(|| Ok(zm.clone()), |at| crate::heights::picked(zm, at, "Simplify"));
+            let zm = f.zm().map(picked).transpose()?;
+            Ok(Some(SimplifiedRow { count: g.coord_count(), geometry, zm, kept: kept.filter(|_| preserve), said }))
         },
     )?;
-    let preserve = p.get("preserveTopology").and_then(Json::as_bool).unwrap_or(false);
     let apart = if preserve { keep_features_apart(ds, &input_rows, &mut simplified)? } else { Apart::default() };
     for (r, made) in input_rows.into_iter().zip(simplified) {
         let Some(f) = ds.features.row(r) else { continue };
         // A feature without geometry has nothing to simplify: left out, and counted.
-        let Some(SimplifiedRow { count, geometry, zm, said }) = made else {
+        let Some(SimplifiedRow { count, geometry, zm, said, .. }) = made else {
             without += 1;
             continue;
         };
@@ -7423,14 +7432,18 @@ fn keep_features_apart(ds: &Dataset, rows: &[usize], made: &mut [Option<Simplifi
             crate::control::check()?;
         }
         let shape = match (ds.features.geometry(r), m) {
-            (Some(g @ Geometry::Polygon(_)), Some(SimplifiedRow { geometry: s @ Geometry::Polygon(_), said, .. })) => {
+            (Some(g @ Geometry::Polygon(_)), Some(SimplifiedRow { geometry: s @ Geometry::Polygon(_), kept, said, .. })) => {
                 let Some(before) = to_multipolygon(g) else {
                     shapes.push(None);
                     continue;
                 };
-                // Left exactly as it was (a coordinate the plane can't hold): all its vertices kept.
-                let matched = if said.broken > 0 {
+                // Left exactly as it was (a coordinate the plane can't hold): all its vertices kept. One
+                // with heights gives which it keeps, as two at one place may have different ones.
+                let has_zm = ds.features.zm(r).is_some();
+                let matched = if said.broken > 0 || (has_zm && kept.is_none()) {
                     Some(Shape::whole(&before).map_err(halted)?)
+                } else if let (Some(at), Geometry::Polygon(parts)) = (kept, g) {
+                    Shape::kept(&before, parts.iter().flatten().map(Vec::len), at).map_err(halted)?
                 } else {
                     match to_multipolygon(s) {
                         Some(a) => Shape::new(&before, &a).map_err(halted)?,
@@ -14309,11 +14322,21 @@ mod tests {
         let piece = |y: f64| poly_layer("pts", &[(10.05, y, 10.2, y + 0.02)], &[0]);
         let (piece_a, piece_b) = (piece(44.95), piece(45.0));
         let schema = Dataset::new("pts", GeometryType::Polygon, vec![Field::new("id", FieldType::Integer)]);
+        let point_pieces = PiecedMap {
+            schema: Dataset::new("pts", GeometryType::Point, vec![Field::new("v", FieldType::Integer)]),
+            pieces: [0, 2].map(|row| layer(&[row]).0.remove("pts").unwrap()).into(),
+            mask: tall_mask.clone(),
+        };
         let pieced_map = PiecedMap { schema, pieces: vec![piece_a, piece_b], mask: tall_mask };
         let clipped_pieced = crate::run("clip", &pieced_map, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
         let said = zm_losses(&clipped_pieced);
         assert_eq!(said.len(), 1, "{said:?}");
         assert!(said[0].starts_with("Clip: 2 feature(s) it read had Z or M values"), "{said:?}");
+        // A point is kept whole, in whichever piece it is read, and its height with it.
+        let clipped_points = crate::run("clip", &point_pieces, &serde_json::json!({"input": "pts", "clip": "mask"})).unwrap();
+        assert!(zm_losses(&clipped_points).is_empty(), "{:?}", clipped_points.losses);
+        let Output::Layer(out) = &clipped_points.output else { panic!("a layer") };
+        assert_eq!(out.features.rows().filter(|row| row.zm().is_some()).count(), 2);
 
         // Generate Tessellation (a5Grid): input is only read in "Input Layer" mode, not "World".
         let grid_world =

@@ -482,6 +482,16 @@ fn simplify_keeps_the_height_of_each_vertex_it_keeps() {
         let open = [1.0, 3.0, 4.0, 5.0, 1.0];
         assert_eq!(z[5..], open[..if preserve { 4 } else { 5 }], "{preserve}");
     }
+    // Two vertices at one place: the height is the one kept's, with Preserve Topology too.
+    let mut upright = layer(GeometryType::Polygon);
+    let ring = vec![c(0.0, 0.0), c(2.0, 0.0), c(2.0, 0.0), c(2.0, 2.0), c(0.0, 2.0), c(0.0, 0.0)];
+    tall(&mut upright, Geometry::Polygon(vec![vec![ring]]), &[10.0, 20.0, 30.0, 40.0, 50.0, 60.0], None);
+    let [plain, preserved] = [false, true].map(|preserve| {
+        let r = run_with("simplify", &upright, json!({"tolerance": 1, "preserveTopology": preserve}));
+        heights(&dataset(r))
+    });
+    assert_eq!(plain, [Some(vec![10.0, 30.0, 40.0, 50.0, 60.0])]);
+    assert_eq!(preserved, plain);
 }
 
 /// A hull's vertices are its feature's, with their heights; the hull of several features has them
@@ -526,10 +536,11 @@ fn a_hull_has_the_heights_of_the_vertices_it_is_made_of() {
 }
 
 /// Clip and Erase keep the heights of a feature they leave whole, its ring wound the other way or
-/// not, and say how many they cut.
+/// not, and say how many they cut, and how many they were given as the area around a pole, read whole
+/// or a piece at a time.
 #[test]
 fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
-    struct Two(Dataset, Dataset);
+    struct Two(Dataset, Dataset, bool);
     impl Inputs for Two {
         fn dataset(&self, name: &str) -> Option<&Dataset> {
             match name {
@@ -540,6 +551,9 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
         }
         fn selection(&self, _: &str) -> &[usize] {
             &[]
+        }
+        fn pieces(&self, name: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+            (self.2 && name == "input").then(|| visit(&self.0))
         }
     }
     let square = |x: f64, y: f64, d: f64| {
@@ -556,7 +570,18 @@ fn clip_and_erase_keep_the_heights_of_the_features_they_leave_whole() {
     tall(&mut l, Geometry::Polygon(vec![vec![square(20.0, 1.0, 1.0)]]), &z, None);
     let mut mask = Dataset::new("mask", GeometryType::Polygon, Vec::new());
     mask.push_next(Some(Geometry::Polygon(vec![vec![square(0.0, 0.0, 10.0)]])), Vec::new());
-    let inputs = Two(l.ds, mask);
+    // A parallel written all the way round, read as the cap it encloses.
+    let parallel = [-150.0, -50.0, 50.0, 150.0, -150.0].map(|x| Coord::new(x, 80.0)).to_vec();
+    let mut polar = Layer { ds: l.ds.clone(), selected: vec![] };
+    tall(&mut polar, Geometry::Polygon(vec![vec![parallel]]), &z, None);
+    for (tool, by, pieced) in [("clip", "clip", false), ("clip", "clip", true), ("erase", "erase", false)] {
+        let inputs = Two(polar.ds.clone(), mask.clone(), pieced);
+        let said = drops(&rustgis_analysis::run(tool, &inputs, &json!({"input": "input", by: "mask"})).unwrap());
+        assert_eq!(said.len(), 2, "{tool} {pieced}: {said:?}");
+        assert!(said.iter().all(|t| t.contains(": 1 feature(s) had Z or M values")), "{tool} {pieced}: {said:?}");
+        assert!(said[1].contains("go around a pole"), "{tool} {pieced}: {said:?}");
+    }
+    let inputs = Two(l.ds, mask, false);
     let r = rustgis_analysis::run("clip", &inputs, &json!({"input": "input", "clip": "mask"})).unwrap();
     let said = drops(&r);
     assert!(said.len() == 1 && said[0].starts_with("Clip: 1 feature(s) had Z or M values"), "{said:?}");
