@@ -1008,7 +1008,7 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
             include_bytes!("../../testdata/reading-losses/shp-line-zm.shx"),
         ),
     ] {
-        let mut c = case(name, "a.shp", clean, lossy, Imported("Z or M"));
+        let mut c = case(name, "a.shp", clean, lossy, Expect::Kept);
         for (beside, index) in c.beside.iter_mut().zip([clean_index, lossy_index]) {
             beside.extend([
                 ("a.shx", index.to_vec()),

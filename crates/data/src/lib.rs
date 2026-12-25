@@ -1914,7 +1914,7 @@ impl ZmHeld {
             // A GeoParquet as written by default, 1.1 ([`source::parquet::ParquetLayout::zm_held`]).
             "parquet" | "geoparquet" => ZmHeld::HeightsOrNan,
             "geojson" | "json" => ZmHeld::Heights,
-            "gpkg" | "fgb" => ZmHeld::Both,
+            "gpkg" | "fgb" | "shp" | "zip" => ZmHeld::Both,
             _ => ZmHeld::Neither,
         }
     }

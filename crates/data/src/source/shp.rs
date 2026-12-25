@@ -22,7 +22,7 @@ pub use cache::use_temporary_index_dir;
 pub use cache::{Emptied, empty_index_cache};
 
 use super::{Batch, FeatureSource, Reproject, Request, SourceInfo, clamp_limit};
-use crate::{DataError, Feature, Field, FieldType, Geometry, GeometryType, Result, Value};
+use crate::{DataError, Feature, Field, FieldType, Geometry, GeometryType, Result, Shape, Value};
 use rustgis_geom::{Coord, Extent};
 
 fn bad(msg: impl std::fmt::Display) -> DataError {
@@ -335,7 +335,7 @@ impl ShpSource {
         let (names, not_utf8) = read_names(&dbf, table.columns.len(), &encoding)?;
         notes.extend(crate::dbf::not_utf8_names_note(&not_utf8, encoding.name()));
         let fields = table.columns.iter().zip(names).map(|(c, n)| Field::new(n, c.out)).collect();
-        let mut info = SourceInfo {
+        let info = SourceInfo {
             name: name.to_string(),
             format: "Shapefile",
             geometry_type,
@@ -350,10 +350,6 @@ impl ShpSource {
             zm_dropped: false,
             crs_block: None,
         };
-        // PointZ … MultiPointM: the header's type says every shape carries Z or M values.
-        if matches!(shape_type, 11 | 13 | 15 | 18 | 21 | 23 | 25 | 28) {
-            info.drop_zm(Some(index.count));
-        }
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
         let guard = crate::open_guard::Kept::now();
@@ -524,7 +520,16 @@ impl ShpSource {
                 boxed_off += u64::from(no_number == Some(true));
                 return Ok(());
             }
-            let geometry = geometry.map(|p| p.geometry);
+            // Its places are kept in the file's order, so each vertex keeps its height and measure.
+            if check_workspace.is_some()
+                && let Some(p) = &geometry
+            {
+                shape(super::memory::geometry_bytes(&p.geometry).saturating_add(values_workspace(&buf)))?;
+            }
+            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf)).transpose() else {
+                skipped += 1;
+                return Ok(());
+            };
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
                 if dbf.read_at(at, &mut row).is_err() {
@@ -553,7 +558,7 @@ impl ShpSource {
             } else {
                 0
             };
-            visit(Feature::new(u64::from(i) + 1, geometry, attrs), reader_bytes)
+            visit(Feature::with_shape(u64::from(i) + 1, geometry, attrs), reader_bytes)
         };
         let (matched, complete) = match numbered {
             Some(numbers) => self.index.visit_numbered(numbers, &mut each)?,
@@ -695,7 +700,11 @@ impl FeatureSource for ShpSource {
                 boxed_off += u64::from(no_number == Some(true));
                 return Ok(());
             }
-            let geometry = geometry.map(|p| p.geometry);
+            // Its places are kept in the file's order, so each vertex keeps its height and measure.
+            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf)).transpose() else {
+                skipped += 1;
+                return Ok(());
+            };
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
                 if dbf.read_at(at, &mut row).is_err() {
@@ -717,7 +726,7 @@ impl FeatureSource for ShpSource {
                 }
                 vec![Value::Null; self.table.columns.len()]
             };
-            let f = Feature::new(u64::from(i) + 1, geometry, attrs);
+            let f = Feature::with_shape(u64::from(i) + 1, geometry, attrs);
             // A late read is one by area, which gives no feature without geometry.
             if late {
                 sample.keep(f)
@@ -1081,9 +1090,70 @@ fn f32_up(v: f64) -> f32 {
 const MAX_PARTS: usize = 1 << 24;
 
 /// A record's shape: `Ok(None)` for a null shape, `Err` for one that doesn't parse or isn't
-/// supported (a multipatch). Z and M values are dropped (opening notes it, from the header).
+/// supported (a multipatch). Its heights and measures are [`with_values`]'s.
 fn parse_shape(c: &[u8]) -> std::result::Result<Option<Geometry>, ()> {
     parse_shape_checked(c, None).map_err(|_| ())?
+}
+
+/// Where a record holds the heights and measures of its shape's `n` vertices, in their order.
+struct ValuesAt {
+    n: usize,
+    z: Option<usize>,
+    m: Option<usize>,
+}
+
+/// Where record `c`, whose shape [`parse_shape`] reads, holds its vertices' heights and measures:
+/// `None` for a type of x and y alone, `Err` for a record too short for the heights its type says
+/// it has. Measures are optional, except a point's of a type without heights.
+fn values_at(c: &[u8]) -> std::result::Result<Option<ValuesAt>, ()> {
+    let count = |at| le_i32(c, at).and_then(|n| usize::try_from(n).ok()).filter(|&n| n <= MAX_PARTS).ok_or(());
+    let room = |at: usize| (at + 8 <= c.len()).then_some(at);
+    let kind = le_i32(c, 0);
+    let tall = matches!(kind, Some(11 | 13 | 15 | 18));
+    // The end of the x and y, the vertices they are of, and how many of those come before the first part.
+    let (at, points, before) = match kind {
+        Some(11) => return Ok(Some(ValuesAt { n: 1, z: Some(room(20).ok_or(())?), m: room(28) })),
+        Some(21) => return Ok(Some(ValuesAt { n: 1, z: None, m: Some(room(20).ok_or(())?) })),
+        Some(18 | 28) => {
+            let points = count(36)?;
+            (40 + points * 16, points, 0)
+        }
+        Some(13 | 15 | 23 | 25) => {
+            let (parts, points) = (count(36)?, count(40)?);
+            let before = if parts == 0 { points } else { count(44)? };
+            (44 + parts * 4 + points * 16, points, before)
+        }
+        _ => return Ok(None),
+    };
+    // Each list comes after its range.
+    let list = |at: usize| (at + 16 + points * 8 <= c.len()).then_some(at + 16 + before * 8);
+    let n = points.checked_sub(before).ok_or(())?;
+    if !tall {
+        return Ok(Some(ValuesAt { n, z: None, m: list(at) }));
+    }
+    Ok(Some(ValuesAt { n, z: Some(list(at).ok_or(())?), m: list(at + 16 + points * 8) }))
+}
+
+/// `geometry`, which [`parse_shape`] read from record `c`, with the heights and measures `c` gives its
+/// vertices ([`crate::io::shapefile_zm`]). `Err` for a record too short for them, or no memory.
+fn with_values(geometry: Geometry, c: &[u8]) -> std::result::Result<Shape, ()> {
+    let Some(ValuesAt { n, z, m }) = values_at(c)? else { return Ok(Shape::flat(geometry)) };
+    let value = |list: Option<usize>, i: usize| list.and_then(|at| le_f64(c, at + i * 8)).unwrap_or(f64::NAN);
+    match crate::io::shapefile_zm(n, || (0..n).map(|i| (value(z, i), value(m, i)))).map_err(|_| ())? {
+        Some(zm) => Shape::with_zm(geometry, zm).map_err(|_| ()),
+        None => Ok(Shape::flat(geometry)),
+    }
+}
+
+/// The most [`with_values`] allocates for record `c`: a list each of heights and measures, and with
+/// both, the one the two are joined in.
+fn values_workspace(c: &[u8]) -> usize {
+    use crate::memory::allocation_block as block;
+    let Ok(Some(ValuesAt { n, z, m })) = values_at(c) else { return 0 };
+    let list = block(n.saturating_mul(8));
+    let lists = if z.is_some() && m.is_some() { list.saturating_mul(4) } else { list };
+    // The entry a shape with them is kept in.
+    lists.saturating_add(block(128))
 }
 
 /// The outer error stops a budgeted read. A malformed shape still follows the
@@ -1427,6 +1497,9 @@ fn shp_reproject(prj: Option<&str>, notes: &mut crate::loss::Notes) -> Result<Re
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod zm_tests;
 
 #[cfg(test)]
 pub(super) fn with_test_cache<T>(root: PathBuf, run: impl FnOnce() -> T) -> T {

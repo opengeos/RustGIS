@@ -559,7 +559,7 @@ fn gdal_reads_and_writes_the_heights_and_measures_of_our_exports() {
         assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap()
     };
-    for ext in ["gpkg", "fgb"] {
+    for ext in ["gpkg", "fgb", "shp"] {
         for file in export(&ds, ext, Crs::LonLat, dir.path()) {
             let path = file.display().to_string();
             let text = ogr2ogr(&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"]);
@@ -567,7 +567,7 @@ fn gdal_reads_and_writes_the_heights_and_measures_of_our_exports() {
             // A FlatGeobuf file has one shape of coordinate, so what a row lacks is missing there, not 0.
             let flat = if ext == "fgb" { "LINESTRING ZM ((5 1 nan nan,6 2 nan nan))" } else { "LINESTRING ((5 1,6 2))" };
             assert!(text.contains(flat), "{path}: {text}");
-            for back in ["gpkg", "fgb"] {
+            for back in ["gpkg", "fgb", "shp"] {
                 let theirs = file.with_extension(format!("theirs.{back}"));
                 let _ = std::fs::remove_file(&theirs);
                 // GDAL is told which shape of coordinate a FlatGeobuf file has.
