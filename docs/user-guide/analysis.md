@@ -3569,7 +3569,8 @@ four bands, so Mosaic Rasters refuses it beside three-band tiles, saying how man
 has: clip the others the same way, or mosaic first and clip the result.
 
 For `raster.process` polygon clipping, `selectedOnly: true` requires a selection,
-`selectedOnly: false` uses every polygon, and omitting it uses the selection when present.
+`selectedOnly: false` uses every polygon, and omitting it uses the selection when present. A
+polygon the layer's definition query hides is never used.
 The Process section of the Workflows pane (Analyze › Raster › Process) initially checks Selected
 only when the chosen layer has a selection, and sends the choice explicitly. Clipping and Zonal
 Statistics share polygon transformation rules so a failed hole cannot silently enlarge the sampled
