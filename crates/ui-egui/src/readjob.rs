@@ -22,8 +22,6 @@ use crate::theme::Tokens;
 #[derive(Default)]
 pub struct Reads {
     job: Option<ReadJob>,
-    /// The project opening already offered a field-row keep, even if that attempt was interrupted.
-    pub(crate) field_rows_requested: Option<u64>,
     /// The commands waiting for the read before, in order.
     waiting: VecDeque<Asked>,
     /// Scoped cancellations deliver their callbacks on the next landing pass, after the UI
@@ -337,9 +335,6 @@ fn run_presented(
     #[cfg(test)]
     if let Some(answer) = app.probed_background_start(command) {
         return answer;
-    }
-    if command == "offline.keepRows" {
-        app.reads.field_rows_requested = Some(app.session.opened);
     }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
@@ -802,7 +797,11 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
     if let Err(e) = spawned {
         if rustgis_engine::cmd::reads::refuses_without_thread(asked.command) {
             let why = crate::i18n::fmt("The background worker could not start ({error}). Retry the command.", &[("error", &e.to_string())]);
-            app.session.notify(why.clone(), true);
+            if asked.command == "offline.keepRows" {
+                app.keep_refused(&why);
+            } else {
+                app.session.notify(why.clone(), true);
+            }
             not_run_asked(app, &asked, why.clone());
             return Err(why);
         }
@@ -2443,65 +2442,6 @@ mod tests {
             run(app, "offline.keepRows", json!({})).unwrap();
             let reply = field_rows_completion(app);
             app.run("map.new", json!({"name": "Other"})).unwrap();
-            field_rows_kept(app, reply);
-        });
-    }
-
-    #[test]
-    fn desktop_field_rows_are_available_after_cancel() {
-        with_field_rows("desktop_field_rows_are_available_after_cancel", |app, _| {
-            run(app, "offline.keepRows", json!({})).unwrap();
-            app.reads.job.as_ref().unwrap().control.cancel();
-            landed(app, 60);
-            assert!(app.session.field_rows_waiting(), "Cancel dropped the original rows");
-            run(app, "offline.keepRows", json!({})).unwrap();
-            let reply = field_rows_completion(app);
-            field_rows_kept(app, reply);
-        });
-    }
-
-    #[test]
-    fn desktop_field_rows_are_available_after_write_failure() {
-        with_field_rows("desktop_field_rows_are_available_after_write_failure", |app, root| {
-            let blocked = root.join("field bases");
-            std::fs::write(&blocked, b"cannot create a directory here").unwrap();
-            run(app, "offline.keepRows", json!({})).unwrap();
-            let reply = field_rows_completion(app);
-            landed(app, 60);
-            assert!(matches!(reply.lock().unwrap().take(), Some(Landed::Ran(Err(_)))));
-            assert!(app.session.field_rows_waiting(), "a failed keep dropped the original rows");
-            std::fs::remove_file(blocked).unwrap();
-            run(app, "offline.keepRows", json!({})).unwrap();
-            let reply = field_rows_completion(app);
-            field_rows_kept(app, reply);
-        });
-    }
-
-    #[test]
-    fn desktop_field_rows_are_available_after_spawn_refusal() {
-        with_field_rows("desktop_field_rows_are_available_after_spawn_refusal", |app, _| {
-            app.reads.fail_spawn = true;
-            assert!(run(app, "offline.keepRows", json!({})).unwrap_err().contains("background worker could not start"));
-            assert!(app.session.field_rows_waiting(), "a refused worker dropped the original rows");
-            app.reads.fail_spawn = false;
-            run(app, "offline.keepRows", json!({})).unwrap();
-            let reply = field_rows_completion(app);
-            field_rows_kept(app, reply);
-        });
-    }
-
-    #[test]
-    fn desktop_field_rows_automatic_keep_offers_one_attempt() {
-        with_field_rows("desktop_field_rows_automatic_keep_offers_one_attempt", |app, _| {
-            app.reads.fail_spawn = true;
-            app.keep_field_rows_once();
-            assert!(app.session.field_rows_waiting(), "automatic refusal dropped the original rows");
-            app.reads.fail_spawn = false;
-            app.keep_field_rows_once();
-            assert!(!busy(app), "the automatic keep retried after a refusal");
-            let answer = app.run_by_user("offline.keepRows", Value::Null).unwrap();
-            assert_eq!(answer["started"], "Keep Field Package Rows");
-            let reply = field_rows_completion(app);
             field_rows_kept(app, reply);
         });
     }

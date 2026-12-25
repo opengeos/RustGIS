@@ -387,42 +387,46 @@ pub(crate) fn given_entry(package: &str) -> Result<Vec<u8>, String> {
 /// why the rows couldn't be kept.
 type Kept = Result<Vec<(String, bool)>, String>;
 
-/// The snapshot a worker tried to keep, and what the attempt made.
-type KeptAhead = (Option<std::sync::Arc<GivenRows>>, Kept);
+/// What [`keep_ahead`] made, for `offline.keepRows` to take: whether there were rows to keep, and
+/// what keeping them made.
+type KeptAhead = (bool, Kept);
 
 /// The key `offline.keepRows`'s read is taken under.
 const KEEP_KEY: &str = "offline.keepRows";
 
-/// Shares the package's original rows with the worker. The project holds on to them
-/// until this exact snapshot is kept, so cancellation and failure leave it available to retry.
+/// Keeping the rows the open field package gave, on a thread of its own: see [`keep_base`]. The
+/// read takes them out of the project, so whatever ends it (done, failed, cancelled, or the read
+/// left), they are let go with it, and an edit made meanwhile copies its layer only while the
+/// read runs. With none waiting (kept already) it does nothing.
 pub(crate) fn keep_ahead(s: &mut Session) -> Option<super::reads::ReadWork> {
-    let given = s.project.given.clone();
+    let given = s.project.given.take();
     Some(super::reads::ahead("Keep Field Package Rows", KEEP_KEY.into(), move || -> KeptAhead {
-        let done = match given.as_deref() {
-            Some(given) => keep_base(given),
-            None => rustgis_data::progress::check().map(|()| Vec::new()).map_err(|e| e.to_string()),
-        };
-        (given, done)
+        match given {
+            Some(given) => (true, keep_base(&given)),
+            None => (false, rustgis_data::progress::check().map(|()| Vec::new()).map_err(|e| e.to_string())),
+        }
     }))
 }
 
 /// `offline.keepRows`: keeps on this device the rows the open field package gave
-/// ([`keep_base`]), so Send Field Package can tell what changed. The window keeps them on
-/// a worker with progress and Cancel. An interrupted keep can be retried in the same project.
-/// Until the rows are kept, Send Field Package can fall back to the entire map.
+/// ([`keep_base`]), so Send Field Package can tell what changed. Opening the package asks for it;
+/// in the app it runs on a thread of its own, with progress and Cancel. Cancelled or failed, the
+/// rows aren't kept, the next opening of the package keeps them, and meanwhile Send Field Package
+/// sends the whole map and says so. `kept` says whether there were rows to keep and they are on
+/// this device: not when the package has gone back already.
 pub(crate) fn keep_rows(s: &mut Session, _p: &serde_json::Value) -> crate::CmdResult {
     let ahead = super::reads::take::<KeptAhead>(s, KEEP_KEY);
     #[cfg(not(target_arch = "wasm32"))]
     if ahead.is_none() && s.project.given.is_some() && s.statistics_window_thread == Some(std::thread::current().id()) {
         return Err("keeping a field package's rows needs the background read queue".into());
     }
-    let (given, done) = match ahead {
+    // A read's answer: its rows were taken out of the project when it started. Kept here, they are
+    // taken out of the project, and let go once kept, however that ends. Only the path that keeps
+    // them takes them, so rows another opening left waiting are never dropped unkept.
+    let (had, done) = match ahead {
         Some(done) => done,
-        None => match s.project.given.clone() {
-            Some(given) => {
-                let done = keep_base(&given);
-                (Some(given), done)
-            }
+        None => match s.project.given.take() {
+            Some(given) => (true, keep_base(&given)),
             None => return Ok(json!({"kept": false})),
         },
     };
@@ -436,12 +440,7 @@ pub(crate) fn keep_rows(s: &mut Session, _p: &serde_json::Value) -> crate::CmdRe
         }
     })?;
     // A package gone back already keeps nothing, though its rows were waiting.
-    let kept = given.is_some() && notes.iter().all(|(text, _)| text != ALREADY_SENT);
-    if let (Some(requested), Some(waiting)) = (&given, &s.project.given)
-        && std::sync::Arc::ptr_eq(requested, waiting)
-    {
-        s.project.given = None;
-    }
+    let kept = had && notes.iter().all(|(text, _)| text != ALREADY_SENT);
     for (text, error) in notes {
         s.notify(text, error);
     }

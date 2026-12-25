@@ -1716,7 +1716,8 @@ fn a_layer_removed_in_the_field_is_said_on_sending() {
 }
 
 /// Keeping a package's rows, cancelled at each of its checks in turn: no folder is left behind,
-/// half written or complete. The project retains the original rows for retry until a keep lands.
+/// half written or complete, and the next try keeps them whole. Whatever ends it, the project no
+/// longer holds the rows for it, so an edit afterwards leaves no second copy held.
 #[test]
 fn keeping_the_rows_cancelled_at_each_check_leaves_no_folder() {
     let temp = Temp::new("keep-cancel");
@@ -1738,15 +1739,13 @@ fn keeping_the_rows_cancelled_at_each_check_leaves_no_folder() {
         assert!(read.reads());
         let control = rustgis_analysis::control::Control::cancelled_at_look(n);
         let result = read.run(&control).and_then(|done| crate::cmd::reads::read_land(&mut s, done));
+        assert!(held.upgrade().is_none() && !s.field_rows_waiting(), "{n}: the rows are still held for keeping");
         match result {
             Err(e) => {
-                assert!(held.upgrade().is_some() && s.field_rows_waiting(), "{n}: the rows were dropped on Cancel");
                 assert!(e.contains("cancelled"), "{n}: {e}");
                 assert_eq!(left(), 0, "{n}: a folder was left behind");
             }
-            Ok(answer) => {
-                assert_eq!(answer["kept"], true);
-                assert!(held.upgrade().is_none() && !s.field_rows_waiting(), "{n}: the kept rows were retained");
+            Ok(_) => {
                 assert!(root.join(&package_id).join("layers.json").is_file());
                 assert_eq!(left(), 1);
                 return;
