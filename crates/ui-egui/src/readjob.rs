@@ -797,11 +797,7 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
     if let Err(e) = spawned {
         if rustgis_engine::cmd::reads::refuses_without_thread(asked.command) {
             let why = crate::i18n::fmt("The background worker could not start ({error}). Retry the command.", &[("error", &e.to_string())]);
-            if asked.command == "offline.keepRows" {
-                app.keep_refused(&why);
-            } else {
-                app.session.notify(why.clone(), true);
-            }
+            app.session.notify(why.clone(), true);
             not_run_asked(app, &asked, why.clone());
             return Err(why);
         }
@@ -2424,6 +2420,19 @@ mod tests {
         let Some(Landed::Ran(Ok(answer))) = reply.lock().unwrap().take() else { panic!("the keep did not land successfully") };
         assert_eq!(answer["kept"], true);
         assert!(!app.session.field_rows_waiting());
+    }
+
+    #[test]
+    fn desktop_field_rows_keep_when_worker_cannot_start() {
+        with_field_rows("desktop_field_rows_keep_when_worker_cannot_start", |app, _| {
+            app.reads.fail_spawn = true;
+            let mark = app.session.notice_mark();
+            let answer = app.run_by_user("offline.keepRows", Value::Null).expect("a refused worker should still keep the rows inline");
+            assert_eq!(answer["kept"], true);
+            assert!(!app.session.field_rows_waiting());
+            let notes = app.session.notices_since(mark);
+            assert!(!notes.iter().any(|notice| notice.error), "{notes:?}");
+        });
     }
 
     #[test]

@@ -5996,8 +5996,6 @@ impl RustGisApp {
             && self.reads_off_frame
             && self.session.field_rows_waiting()
             && let Err(e) = readjob::run(self, "offline.keepRows", json!({}))
-            // A refused worker already reported the keep failure after taking the rows.
-            && self.session.field_rows_waiting()
         {
             self.keep_refused(&e);
         }
@@ -10735,8 +10733,6 @@ impl RustGisApp {
         if self.reads_off_frame
             && self.session.field_rows_waiting()
             && let Err(e) = readjob::run(self, "offline.keepRows", json!({}))
-            // A refused worker already reported the keep failure after taking the rows.
-            && self.session.field_rows_waiting()
         {
             self.keep_refused(&e);
         }
