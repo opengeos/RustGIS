@@ -194,6 +194,15 @@ fn renewing_needs_one_earth_engine_layer_and_checks_what_it_keeps() {
         assert!(refused(vec![picked.clone()], named.clone()).contains("index is a whole number"), "{named}");
     }
     let two = || vec![layer("A", Some(&good)), layer("B", Some(&good))];
+    let mut shared = two();
+    shared[0].name = "b".into();
+    for tile in &mut shared {
+        tile.id = "shared".into();
+    }
+    for selector in [json!({"name": "B"}), json!({"id": "shared"})] {
+        assert!(refused(shared.clone(), selector).contains("several tile layers match"));
+    }
+    assert_eq!(refused(shared, json!({"index": 1})), "sign in to Earth Engine first (ee.signIn)");
     assert_eq!(refused(two(), json!({})), "the map has several Earth Engine tile layers: give the name or index of one");
     assert_eq!(refused(two(), json!({"name": "B"})), "sign in to Earth Engine first (ee.signIn)");
     assert!(refused(vec![layer("A", Some("{}"))], json!({})).starts_with(&format!("[error.invalid-parameter] {EXPRESSION}")));
@@ -266,15 +275,18 @@ fn listings_for_agents_leave_the_expression_out() {
     s.map_mut().tiles[0].error = Some("failed to fetch private-asset".into());
     let mine = s.run("map.tiles", &json!({})).unwrap().to_string();
     assert!(mine.contains("USGS/SRTMGL1_003") && mine.contains("private-asset"), "{mine}");
+    let (restricted, _) = crate::cmd::tiles::list_without_archive_metadata(&s, true);
+    assert_eq!(restricted[0]["error"], "Earth Engine tile request failed");
+    assert!(!restricted.to_string().contains("private-asset"));
     let project = s.run("info.project", &json!({})).unwrap().to_string();
     assert!(!project.contains("private-asset"), "{project}");
     assert!(!project.contains("USGS/SRTMGL1_003") && project.contains(r#""earthEngine":{"image":"computed"}"#), "{project}");
 }
 
-/// An approval for `ee.renew` is bound to the active Earth Engine sign-in, and scoped renewal
+/// An approval for an Earth Engine request is bound to the active Earth Engine sign-in, and scoped renewal
 /// failures hide saved asset IDs and Earth Engine error details just as scoped listings do.
 #[test]
-fn renewal_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source() {
+fn earth_engine_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source() {
     use crate::policy::{Call, Effects, Outcome, Revocation, Scope};
     use rustgis_map::tiles::{TileKind, TileLayer};
 
@@ -299,19 +311,33 @@ fn renewal_approval_binds_the_sign_in_and_scoped_errors_hide_saved_source() {
 
     // An approval granted under one sign-in must not run after switching to another sign-in.
     signed_in(None);
-    let call = Call::command("ee.renew", json!({"name": "Private"})).with_request("req-1");
-    let permit = match s.review(&scope(), &call) {
-        Outcome::NeedsApproval(pending) => pending.allow(),
-        Outcome::Allowed => panic!("expected approval for scoped ee.renew, got Allowed"),
-        Outcome::Refused(why) => panic!("expected approval for scoped ee.renew, got Refused({why})"),
-    };
-    let admitted = sign_in_identity(ee_auth::SignIn::now().as_ref());
-    signed_in(None);
-    // Also exercise the narrower race after dispatch has already compared the plans.
-    assert_eq!(checked_account(&admitted).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
-    assert_eq!(checked_account(&Value::Null).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
-    let err = s.run_permitted(scope(), permit, &call).unwrap_err();
-    assert!(err.message().contains("changed"), "switching sign-in must invalidate renewal permit: {}", err.message());
+    // Even when called directly, the shared add/composite preparation must fail closed
+    // without an admitted identity. No worker should get the current account by default.
+    let p = json!({"asset": "USGS/SRTMGL1_003"});
+    let r = request(&p).unwrap();
+    let refusal = s.with_scope(scope(), |s| work(s, &p, &r).err()).unwrap();
+    assert_eq!(refusal.as_deref(), Some(ee_maps::SIGN_IN_CHANGED));
+
+    for (id, params) in [
+        ("ee.add", json!({"asset": "USGS/SRTMGL1_003"})),
+        ("ee.composite", json!({"collection": "COPERNICUS/S2", "start": "2024-06-01", "end": "2024-07-01"})),
+        ("ee.renew", json!({"name": "Private"})),
+    ] {
+        let call = Call::command(id, params).with_request("req-1");
+        let Outcome::NeedsApproval(pending) = s.review(&scope(), &call) else {
+            panic!("expected approval for scoped {id}");
+        };
+        let permit = pending.allow();
+        let admitted = sign_in_identity(ee_auth::SignIn::now().as_ref());
+        let _ = ee_auth::sign_out();
+        // Also exercise the narrower race after dispatch has already compared the plans.
+        assert_eq!(checked_account(&admitted).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
+        let err = s.run_permitted(scope(), permit, &call).unwrap_err();
+        assert!(err.message().contains("changed"), "signing out must invalidate {id} permit: {}", err.message());
+        signed_in(None);
+        assert_eq!(checked_account(&admitted).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
+        assert_eq!(checked_account(&Value::Null).unwrap_err(), ee_maps::SIGN_IN_CHANGED);
+    }
 
     // A scoped caller must not see a quoted saved asset ID in validation errors.
     s.map_mut().tiles[0].earth_engine =

@@ -31,6 +31,8 @@ pub struct WorkspaceState {
     pub recording_undo_said: bool,
     /// Layer names the recording said two layers share.
     pub recording_shared_said: Vec<String>,
+    /// Tile instances already reported as ambiguous in this recording.
+    pub recording_skipped_renewals: std::collections::HashSet<u64>,
     /// The recording said a step keeps a `key` parameter.
     pub recording_key_said: bool,
     /// The recording said that a paste of copied layers or a symbology isn't recorded.

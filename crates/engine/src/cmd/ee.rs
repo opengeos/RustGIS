@@ -52,6 +52,7 @@ pub fn commands() -> Vec<C> {
         C::new("ee.add", "Add Earth Engine Layer", "Command Search", add)
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
+            .inputs(add_inputs)
             .read_ahead("Add Earth Engine Layer", true, prepare_add)
             .params(
             r##"{"asset"?: "an Earth Engine image's asset ID, such as USGS/SRTMGL1_003 or projects/…/assets/… (this or expression)", "expression"?: "in place of asset, an image computed by Earth Engine: the JSON that image.serialize() gives in Earth Engine's Python library (text, or the object itself; the whole request is at most 10 MB), such as a cloud-masked median of a collection or an NDVI", "bands"?: [band] | [red, green, blue] (band names; absent: as Earth Engine draws the image; with bbox, required: the bands read, one or more), "min"?: number, "max"?: number (the values drawn from the palette's first colour, or black, to its last, or full colour: both or neither; with bbox, the raster's stretch), "palette"?: [colour] (hex colours such as "0000ff" or "#0000ff", for one band; not with bbox), "bbox"?: [west, south, east, north] in degrees | "view" (a box of the image read as a raster layer instead, with Earth Engine's getPixels, or computePixels for an expression, on a longitude/latitude grid of whole cells from the box's west and north edges; a box past one request's 32,768 cells a side or 48 MiB, counted at 8 bytes a value, is read in several requests, one after another, and put together; at most 64 million values, all bands together; when Earth Engine's answer gives no no-data value, cells it masks may come as 0, as the notice says), "cellSize"?: number (with bbox, required: the cells' size in degrees, such as 0.00025, about 28 m), "name"?: text (the asset ID's last part, or "Earth Engine image" for an expression)} → a tile layer of the image drawn by Earth Engine for the project signed in with ee.signIn; every tile is a request to Earth Engine, counted against that project's quota. A computation may take far more of it than an asset; Earth Engine's error is given when it can't compute one or takes too long. The project saves the layer's address and what it shows (the asset or expression, asset IDs and coordinates written in it included, with the bands, values and palette), never the sign-in; Earth Engine keeps the map for a limited time: after that, its tiles say the map has expired, and ee.renew makes it again (without a sign-in for its project, they say they are refused). With bbox, a raster layer whose cells the project keeps, with the asset or expression, bands, box and cell size they came from (never the sign-in), each request counted against the project's quota. Desktop app, command line and Python; not in the browser, which has no ee.signIn"##,
@@ -59,6 +60,7 @@ pub fn commands() -> Vec<C> {
         C::new("ee.composite", "Add Earth Engine Composite", "Command Search", add_composite)
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
+            .inputs(add_inputs)
             .read_ahead("Add Earth Engine Composite", true, prepare_composite)
             .params(
             r#"{"collection": "an Earth Engine image collection's ID, such as COPERNICUS/S2_SR_HARMONIZED", "start": "YYYY-MM-DD, the first day", "end": "YYYY-MM-DD, the day after the last one taken, as in Earth Engine", "area"?: [west, south, east, north] in degrees | "view" (only images reaching into it are taken; absent: the bbox, else images from anywhere), "method"?: "median" | "mean" | "min" | "max" | "mosaic" (how the images become one, cell by cell; median), "maxCloud"?: number (only images with at most this percentage of clouds; Sentinel-2 and Landsat 4 to 9 Collection 2), "maskClouds"?: boolean (leave out cells marked as cloud, cloud shadow or cirrus in each image: Sentinel-2 surface reflectance and Landsat 4 to 9 Collection 2), "index"?: [first, second] (draw the normalized difference of two bands of the one image made, (first − second) / (first + second), such as ["B8", "B4"] for a Sentinel-2 NDVI; its band is nd, and Earth Engine leaves out cells where either is negative), "bands"?: [band] | [red, green, blue], "min"?: number, "max"?: number, "palette"?: [colour], "bbox"?: [west, south, east, north] | "view", "cellSize"?: number, "name"?: text (these seven as in ee.add)} → a layer of the image Earth Engine makes of the collection's images in those dates, as ee.add adds an expression's: tiles, or with bbox and cellSize a raster of the box. For any other computation, write it with Earth Engine's Python library and give ee.add its expression. Every request is counted against the quota of the project signed in with ee.signIn. Desktop app, command line and Python; not in the browser, which has no ee.signIn"#,
@@ -69,7 +71,7 @@ pub fn commands() -> Vec<C> {
             .inputs(renew_inputs)
             .read_ahead("Renew Earth Engine Layer", true, prepare_renew)
             .params(
-            r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id (a tile layer added by ee.add; absent: the one picked in the Layers pane, else the map's only one)} → makes the layer's Earth Engine map again from what the project keeps of it (its asset or expression, bands, values and palette), for when its tiles say the map has expired: in the project signed in with ee.signIn, with a request counted against that project's quota. The layer keeps its place and settings. Desktop app, command line and Python; not in the browser, which has no ee.signIn"#,
+            r#"{"name"?: unique name | "index"?: number (0 = top) | "id"?: unique catalog id (a tile layer added by ee.add; absent: the one picked in the Layers pane, else the map's only one)} → makes the layer's Earth Engine map again from what the project keeps of it (its asset or expression, bands, values and palette), for when its tiles say the map has expired: in the project signed in with ee.signIn, with a request counted against that project's quota. The layer keeps its place and settings. Desktop app, command line and Python; not in the browser, which has no ee.signIn"#,
         ),
     ]
 }
@@ -290,6 +292,21 @@ fn renewable(s: &impl super::InputSource, p: &Value) -> Result<(usize, Arc<Earth
     // One picked that an earlier RustGIS added is what is meant too: another isn't renewed for it.
     let shows = |i: &usize| tiles.get(*i).is_some_and(|t| t.earth_engine.is_some() || ee_maps::is_map(&t.url));
     let named = super::tiles::find(&context, p)?;
+    // A recorded selector can have become ambiguous. Match find's index/name/id precedence,
+    // but never renew the first of several matches just because it comes first now.
+    if let Some(first) = named
+        && super::f(p, "index").is_none()
+    {
+        let mut rest = tiles.iter().skip(first + 1);
+        let ambiguous = if let Some(name) = ps(p, "name") {
+            rest.any(|t| t.name.eq_ignore_ascii_case(name.trim()))
+        } else {
+            ps(p, "id").is_some_and(|id| rest.any(|t| t.id == id))
+        };
+        if ambiguous {
+            return Err(ErrorCode::InvalidParameter.message("several tile layers match: give a unique name or the layer's index"));
+        }
+    }
     // One that can't be read ("index": "first") isn't taken for none: that would renew another.
     if named.is_none() && ["name", "index", "id"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
         return Err(ErrorCode::InvalidParameter.message("name and id are text, and index is a whole number (0 = top)"));
@@ -363,6 +380,13 @@ fn hash_source(source: &EarthEngineSource, hasher: &mut impl std::hash::Hasher) 
     source.cell_size.map(f64::to_bits).hash(hasher);
 }
 
+/// Both add commands spend the signed-in project's quota, even for public images.
+fn add_inputs(_: &super::InputContext<'_>, _: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = super::Inputs::layers([]);
+    inputs.state["earthEngineSignIn"] = sign_in_identity(ee_auth::SignIn::now().as_ref());
+    Ok(inputs)
+}
+
 /// Binds an approval to the layer, the image asked for, and the active Earth Engine sign-in.
 fn renew_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     use std::hash::{DefaultHasher, Hasher};
@@ -382,11 +406,11 @@ fn sign_in_identity(sign_in: Option<&ee_auth::SignIn>) -> Value {
 /// Dispatch rechecks the plan, but the process-wide session can change afterwards. Pass
 /// exactly the sign-in checked here to the request, including when it waits on a worker.
 #[cfg(not(target_arch = "wasm32"))]
-fn renewal_account(s: &Session) -> Result<Option<ee_auth::SignIn>, String> {
+fn request_account(s: &Session) -> Result<Option<ee_auth::SignIn>, String> {
     if s.policy_user() {
         return Ok(ee_auth::SignIn::now());
     }
-    checked_account(s.renewal_sign_in().ok_or(ee_maps::SIGN_IN_CHANGED)?)
+    checked_account(s.earth_engine_sign_in().ok_or(ee_maps::SIGN_IN_CHANGED)?)
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -443,7 +467,7 @@ fn prepare_renew(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Re
     let (i, source) = renewable(s, p)?;
     let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
     let (layer, url) = s.map().tiles.get(i).map(|t| (t.instance_id(), t.url.clone())).ok_or("no tile layer at that index")?;
-    let sign_in = renewal_account(s)?;
+    let sign_in = request_account(s)?;
     let image = r.image.clone();
     let work = move || Renewed { layer, url, source, image, map: map_of(sign_in, r.image, &r.look) };
     Ok(Some(super::reads::ahead("Renew Earth Engine Layer", "ee.renew".into(), work)).into())
@@ -476,7 +500,7 @@ fn map_again(s: &mut Session, p: &Value) -> Result<(usize, Given, String), Strin
     let Some(made) = super::reads::take::<Renewed>(s, "ee.renew") else {
         let (i, source) = renewable(s, p)?;
         let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
-        let map = map_of(renewal_account(s)?, r.image.clone(), &r.look).map_err(|e| scoped_renew_error(e, user))?.made()?;
+        let map = map_of(request_account(s)?, r.image.clone(), &r.look).map_err(|e| scoped_renew_error(e, user))?.made()?;
         return Ok((i, r.image, map));
     };
     let map = made.map.map_err(|e| scoped_renew_error(e, user))?.made()?;
@@ -540,7 +564,7 @@ impl<T> Asked<T> {
 fn work(s: &Session, p: &Value, r: &Request) -> Result<Box<dyn FnOnce() -> Result<Asked<Made>, String> + Send>, String> {
     use crate::render::rustgis_tiles::ee_pixels;
     let (image, look) = (r.image.clone(), r.look.clone());
-    let sign_in = ee_auth::SignIn::now();
+    let sign_in = request_account(s)?;
     let Some(cell) = r.cell else {
         return Ok(Box::new(move || {
             let image = image.image()?;

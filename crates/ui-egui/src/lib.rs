@@ -6132,10 +6132,12 @@ impl RustGisApp {
         if !name.is_empty() && name.trim() == name && tiles.iter().filter(|t| t.name.eq_ignore_ascii_case(name)).count() == 1 {
             return Some(json!({"name": name}));
         }
-        self.session.notify(
-            tl!("Renewal wasn't recorded because the layer has no unique ID or name. Give it a unique name and renew it again."),
-            false,
-        );
+        if self.ws.recording_skipped_renewals.insert(tile.instance_id()) {
+            self.session.notify(
+                tl!("Renewal wasn't recorded because the layer has no unique ID or name. Give it a unique name and renew it again."),
+                false,
+            );
+        }
         None
     }
 
@@ -8195,7 +8197,7 @@ impl RustGisApp {
             "ui.taskRecord" => {
                 #[cfg(not(target_arch = "wasm32"))]
                 if self.ws.recording.is_none() && crate::readjob::renewal_pending(self) {
-                    return Err(tl!("Wait for the Earth Engine renewal to finish or cancel it before starting a recording.").into());
+                    return Err(tl!("Wait for the Earth Engine renewal to finish before starting a recording.").into());
                 }
                 if self.ws.recording.is_some() {
                     #[cfg(not(target_arch = "wasm32"))]
@@ -8218,6 +8220,7 @@ impl RustGisApp {
                         self.ws.recording_full = false;
                         self.ws.recording_undo_said = false;
                         self.ws.recording_shared_said.clear();
+                        self.ws.recording_skipped_renewals.clear();
                         self.ws.recording_key_said = false;
                         self.ws.recording_paste_said = false;
                         self.ws.recording_feature_paste_said = false;
@@ -12666,7 +12669,9 @@ mod record_tests {
         app.session.map_mut().tiles[1].id = "cat-srtm".into();
         assert_eq!(app.recorded_ee_renew_params(&first), Some(json!({"name": "SRTM"})));
         assert_eq!(app.recorded_ee_renew_params(&json!({"index": 1})), None);
-        assert!(app.session.notices.iter().any(|n| n.text.contains("Renewal wasn't recorded")));
+        assert_eq!(app.recorded_ee_renew_params(&json!({"index": 1})), None);
+        assert_eq!(app.recorded_ee_renew_params(&json!({"index": 2})), None);
+        assert_eq!(app.session.notices.iter().filter(|n| n.text.contains("Renewal wasn't recorded")).count(), 2);
     }
 
     /// A data cube's trend or summary records the active layer only when nothing else names its
