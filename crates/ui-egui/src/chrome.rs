@@ -911,8 +911,17 @@ fn geolibre_run_status(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
 
 /// Whether work is running that the status bar or a shell's busy strip shows with its progress and
 /// Cancel: an export, a tool run, a file or a layer being read, a download, a plugin command's
-/// summary or GeoLibre run.
+/// summary or GeoLibre run, or the attribute table's rows being sorted.
 pub(crate) fn background_busy(app: &RustGisApp) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    if crate::table::sorting(app) {
+        return true;
+    }
+    command_work_busy(app)
+}
+
+/// [`background_busy`] but for a sort of the table's rows, which no command started.
+pub(crate) fn command_work_busy(app: &RustGisApp) -> bool {
     #[cfg(target_arch = "wasm32")]
     if crate::surfaceui::busy(app) {
         return true;
@@ -925,7 +934,6 @@ pub(crate) fn background_busy(app: &RustGisApp) -> bool {
         || crate::readjob::showing(app)
         || sources_opening(app)
         || overviews_opening(app).next().is_some()
-        || crate::table::sorting(app)
     {
         return true;
     }

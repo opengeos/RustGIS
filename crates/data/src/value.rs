@@ -764,6 +764,14 @@ impl<'a> From<ValueRef<'a>> for Stored<'a> {
 /// a run of this many is sorted, or merged, between two looks at Cancel.
 const SORT_RUN: usize = 1 << 15;
 
+/// The most [`sort_rows`] holds for each row while it runs, counted from its buffers: about 50
+/// bytes for the rows' places, pairs and merge buffers, 60 more for a second column, and under 200
+/// for each different value, every value different at worst.
+const SORT_ROW_BYTES: u64 = 300;
+
+/// Rows [`sort_rows`] sorts with its workspace however little memory is free: about 300 MB.
+const SORT_PLANNED_FLOOR: usize = 1 << 20;
+
 /// Puts `rows` in the order [`cmp_values`] gives their values in each of the columns `descending`
 /// lists (`value(column, row)`), the greatest first in a column marked descending. A column is
 /// looked at only where those before it tie, and rows that tie on every one keep the order they
@@ -773,16 +781,21 @@ const SORT_RUN: usize = 1 << 15;
 /// rows hold are found (each once, however many rows hold it) and put in order, comparing texts
 /// by their first letters folded and only where those are alike letter by letter; the rows are
 /// then sorted by their values' places, as whole numbers. While it runs it holds about 50 bytes a
-/// row for one column (about 100 for several), and under 200 bytes (and the folded letters of a text that isn't ASCII) for each
-/// different value of the column it is at; nothing once it returns.
+/// row for one column (about 100 for several), and under 200 bytes (and the folded letters of a
+/// text that isn't ASCII) for each different value of the column it is at; nothing once it
+/// returns. Where that ([`SORT_ROW_BYTES`] a row) is more than a job plans for, the rows are
+/// compared in pairs instead, slower, holding about 12 bytes a row.
 ///
 /// Rows already in order, or in the reverse of it with no two equal, need one look along them and
-/// no sort. Long runs are sorted and merged on up to [`threads::max`](crate::threads::max)
-/// threads, and the work looks at Cancel ([`progress::check`](crate::progress::check)) between
+/// no sort. Long runs are sorted and merged on up to
+/// [`threads::for_items`](crate::threads::for_items) threads, and the work looks at Cancel ([`progress::check`](crate::progress::check)) between
 /// runs: cancelled, `rows` is left as it came.
 pub fn sort_rows<'a>(rows: &mut [usize], descending: &[bool], value: impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<()> {
     if descending.is_empty() || rows.len() < 2 || already_sorted(rows, descending, &value)? {
         return Ok(());
+    }
+    if rows.len() > crate::memory::planned(SORT_PLANNED_FLOOR, usize::MAX, SORT_ROW_BYTES) {
+        return sort_rows_lean(rows, descending, &value);
     }
     // Each row's place: by the first column, then within each place by the next.
     let mut place = places(rows, descending.first().copied().unwrap_or(false), |row| value(0, row))?;
@@ -810,6 +823,44 @@ pub fn sort_rows<'a>(rows: &mut [usize], descending: &[bool], value: impl Fn(usi
         }
     }
     Ok(())
+}
+
+/// [`sort_rows`]'s order where its workspace doesn't fit in the memory a job plans for
+/// ([`memory::planned`](crate::memory::planned)): the rows compared in pairs on this thread, each
+/// value read and folded at each comparison, slower but holding about 12 bytes a row (the rows as
+/// they came, put back if cancelled, and a merge buffer of half of them). Looks at Cancel every
+/// 65,536 comparisons.
+fn sort_rows_lean<'a>(rows: &mut [usize], descending: &[bool], value: &impl Fn(usize, usize) -> ValueRef<'a>) -> crate::Result<()> {
+    let from = rows.to_vec();
+    let compared = std::cell::Cell::new(0_u32);
+    let stopped: std::cell::Cell<Option<crate::DataError>> = std::cell::Cell::new(None);
+    rows.sort_by(|&a, &b| {
+        let count = compared.get().wrapping_add(1);
+        compared.set(count);
+        if count.is_multiple_of(1 << 16)
+            && let Err(e) = crate::progress::check()
+        {
+            stopped.set(Some(e));
+        }
+        if let Some(e) = stopped.take() {
+            // Once stopped every pair ties, so the sort ends in one more pass.
+            stopped.set(Some(e));
+            return std::cmp::Ordering::Equal;
+        }
+        descending.iter().enumerate().fold(std::cmp::Ordering::Equal, |o, (c, &down)| {
+            o.then_with(|| {
+                let o = SortKey::new(value(c, a)).cmp(&SortKey::new(value(c, b)));
+                if down { o.reverse() } else { o }
+            })
+        })
+    });
+    match stopped.take() {
+        Some(e) => {
+            rows.copy_from_slice(&from);
+            Err(e)
+        }
+        None => Ok(()),
+    }
 }
 
 /// Whether `rows` are in [`sort_rows`]'s order already; in the reverse of it with no two equal,
@@ -1456,6 +1507,9 @@ mod tests {
                 let mut got = rows.clone();
                 sort_rows(&mut got, &[descending], |_, r| column[r].view()).unwrap();
                 assert_eq!(got, want, "descending {descending}");
+                let mut lean = rows.clone();
+                sort_rows_lean(&mut lean, &[descending], &|_, r| column[r].view()).unwrap();
+                assert_eq!(lean, want, "lean, descending {descending}");
             }
         }
     }
@@ -1496,6 +1550,9 @@ mod tests {
                 let mut got = rows.clone();
                 sort_rows(&mut got, &directions, |c, r| columns[c][r].view()).unwrap();
                 assert_eq!(got, want, "directions {directions:?}");
+                let mut lean = rows.clone();
+                sort_rows_lean(&mut lean, &directions, &|c, r| columns[c][r].view()).unwrap();
+                assert_eq!(lean, want, "lean, directions {directions:?}");
                 // Rows sorted already stay as they are.
                 let mut again = want.clone();
                 sort_rows(&mut again, &directions, |c, r| columns[c][r].view()).unwrap();
@@ -1514,6 +1571,17 @@ mod tests {
             let _installed = crate::progress::install(Some(probe));
             let mut got = rows.clone();
             assert!(matches!(sort_rows(&mut got, &[false], |_, r| column[r].view()), Err(crate::DataError::Cancelled)), "after {checks}");
+            assert_eq!(got, rows);
+        }
+        // And the sort for little memory, between its comparisons.
+        for checks in [1, 2] {
+            let probe = std::sync::Arc::new(crate::progress::tests::Counted { after_checks: Some(checks), ..Default::default() });
+            let _installed = crate::progress::install(Some(probe));
+            let mut got = rows.clone();
+            assert!(
+                matches!(sort_rows_lean(&mut got, &[false], &|_, r| column[r].view()), Err(crate::DataError::Cancelled)),
+                "lean, after {checks}"
+            );
             assert_eq!(got, rows);
         }
     }

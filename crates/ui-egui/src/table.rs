@@ -351,9 +351,11 @@ struct RowOrder {
     selection: Option<Vec<usize>>,
     indices: Vec<usize>,
     /// The order `indices` are in: `sort`, or until a sort running off the frame lands, the order
-    /// shown before it (empty for the rows as they come).
+    /// shown before it (empty for the rows as they come). `None` when they are in no order the
+    /// headers can say: kept from before an edit changed the values they were sorted by, or from
+    /// before a column they were sorted by was hidden.
     #[cfg(not(target_arch = "wasm32"))]
-    sorted: Vec<(usize, bool)>,
+    sorted: Option<Vec<(usize, bool)>>,
     /// The sort of `indices` running off the frame, for `sort`.
     #[cfg(not(target_arch = "wasm32"))]
     pending: Option<SortJob>,
@@ -383,19 +385,19 @@ impl Drop for SortJob {
 #[cfg(not(target_arch = "wasm32"))]
 /// Why a sort off the frame gave no rows.
 enum SortStopped {
-    /// The system refused it a thread: the rows are sorted on the frame instead.
-    Refused,
     /// Told to stop.
     Cancelled,
-    /// A bug in RustGIS, said as [`crate::bug`] says it.
+    /// What to say of it: the system refused it a thread, or a bug in RustGIS, said as
+    /// [`crate::bug`] says it.
     Failed(String),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// What [`crate::work_off_frame`] says of a thread refused, which costs only speed here.
+/// What [`crate::work_off_frame`] says of a thread refused. The rows aren't sorted on the frame
+/// instead, which would hold the window for as long as the thread was to take.
 impl From<String> for SortStopped {
-    fn from(_: String) -> Self {
-        Self::Refused
+    fn from(said: String) -> Self {
+        Self::Failed(said)
     }
 }
 
@@ -424,7 +426,8 @@ fn sort_off_frame(ds: &Dataset, mut rows: Vec<usize>, sort: Vec<(usize, bool)>) 
         }));
         let landed = match sorted {
             Ok(Ok(())) => Ok(rows),
-            Ok(Err(_)) => Err(SortStopped::Cancelled),
+            Ok(Err(rustgis_engine::data::DataError::Cancelled)) => Err(SortStopped::Cancelled),
+            Ok(Err(e)) => Err(SortStopped::Failed(e.to_string())),
             Err(payload) => Err(SortStopped::Failed(crate::bug(tl!("Sorting the table"), payload.as_ref()))),
         };
         *slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(landed);
@@ -476,7 +479,7 @@ impl RowOrder {
                 });
             }
             #[cfg(not(target_arch = "wasm32"))]
-            let (mut sorted, mut pending) = (Vec::new(), None);
+            let (mut sorted, mut pending) = (Some(Vec::new()), None);
             #[cfg(not(target_arch = "wasm32"))]
             let off_frame = !sort.is_empty() && indices.len() > SORT_ON_FRAME;
             #[cfg(target_arch = "wasm32")]
@@ -496,14 +499,15 @@ impl RowOrder {
                     pending = Some(sort_off_frame(ds, indices.clone(), sort.to_vec()));
                     if let Some(mut b) = same_rows {
                         indices = std::mem::take(&mut b.indices);
-                        sorted = std::mem::take(&mut b.sorted);
+                        // Rows kept from before an edit aren't sorted by the values now.
+                        sorted = b.sorted.take().filter(|_| b.source.ptr_eq(&source));
                     }
                 }
             } else if !sort.is_empty() {
                 sort_on_frame(ds, &mut indices, sort);
                 #[cfg(not(target_arch = "wasm32"))]
                 {
-                    sorted = sort.to_vec();
+                    sorted = Some(sort.to_vec());
                 }
             }
             *cache = Some(Self {
@@ -522,37 +526,57 @@ impl RowOrder {
         cache.as_ref().map(|order| order.indices.as_slice())
     }
 
-    /// Takes the rows a sort off the frame sorted, once it lands, for `ds`, the rows it sorted. A
-    /// thread refused sorts them here instead. Gives back what to say of a sort that failed.
+    /// Takes the rows a sort off the frame sorted, once it lands, for `ds`, the rows it sorted, and
+    /// `sort`, the order the headers ask for: one asked for since is left to be replaced. A sort
+    /// that failed leaves the rows as shown, and `sort` says their order. Gives back what to say
+    /// of it.
     #[cfg(not(target_arch = "wasm32"))]
-    fn land(cache: &mut Option<Self>, ds: &Dataset) -> Option<String> {
-        let order = cache.as_mut().filter(|order| order.source.ptr_eq(&ds.features.allocation_key()))?;
+    fn land(cache: &mut Option<Self>, ds: &Dataset, sort: &mut Vec<(usize, bool)>) -> Option<String> {
+        let order = cache.as_mut().filter(|order| order.source.ptr_eq(&ds.features.allocation_key()) && order.sort == *sort)?;
         let landed = order.pending.as_ref()?.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()?;
-        order.pending = None;
         match landed {
             Ok(rows) => {
+                order.pending = None;
                 order.indices = rows;
-                order.sorted = order.sort.clone();
+                order.sorted = Some(order.sort.clone());
                 None
             }
-            // A thread refused costs the wait, not the sort. The rows came in order: put back so,
-            // ties keep it.
-            Err(SortStopped::Refused) => {
-                order.indices.sort_unstable();
-                sort_on_frame(ds, &mut order.indices, &order.sort);
-                order.sorted = order.sort.clone();
+            Err(SortStopped::Cancelled) => {
+                Self::keep_shown(cache, sort);
                 None
             }
-            // The rows stay as shown.
-            Err(SortStopped::Cancelled) => None,
-            Err(SortStopped::Failed(said)) => Some(said),
+            Err(SortStopped::Failed(said)) => {
+                Self::keep_shown(cache, sort);
+                Some(said)
+            }
         }
     }
 
-    /// Whether a sort runs off the frame.
+    /// Stops the sort running off the frame, leaving the rows as shown, and makes `sort`, the order
+    /// the headers say, theirs; rows in no order they can say are shown as they come instead.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn keep_shown(cache: &mut Option<Self>, sort: &mut Vec<(usize, bool)>) {
+        let Some(order) = cache.as_mut() else { return };
+        order.pending = None;
+        match order.sorted.clone() {
+            Some(shown) => {
+                order.sort.clone_from(&shown);
+                *sort = shown;
+            }
+            None => {
+                sort.clear();
+                *cache = None;
+            }
+        }
+    }
+
+    /// Whether a sort runs off the frame: started and not yet finished.
     #[cfg(not(target_arch = "wasm32"))]
     fn sorting(cache: &Option<Self>) -> bool {
-        cache.as_ref().is_some_and(|order| order.pending.is_some())
+        cache
+            .as_ref()
+            .and_then(|order| order.pending.as_ref())
+            .is_some_and(|job| job.slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).is_none())
     }
 }
 
@@ -566,10 +590,8 @@ pub(crate) fn sorting(app: &RustGisApp) -> bool {
 /// Stops the table's sort running off the frame: the rows stay in the order shown, and the column
 /// headers say that order.
 pub(crate) fn cancel_sort(app: &mut RustGisApp) {
-    if let Some(order) = app.table.row_order.as_mut().filter(|order| order.pending.is_some()) {
-        order.pending = None;
-        order.sort = order.sorted.clone();
-        app.table.sort = order.sorted.clone();
+    if app.table.row_order.as_ref().is_some_and(|order| order.pending.is_some()) {
+        RowOrder::keep_shown(&mut app.table.row_order, &mut app.table.sort);
     }
 }
 
@@ -1562,8 +1584,15 @@ fn contents(app: &mut RustGisApp, ui: &mut Ui, keys: Vec<egui::Key>, layer_id: O
     // to look again.
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let failed = source(&app.session, &app.table.table_selection, layer_id, key)
-            .and_then(|(ds, _)| RowOrder::land(&mut app.table.row_order, ds));
+        let failed = source(&app.session, &app.table.table_selection, layer_id, key).and_then(|(ds, _)| {
+            // Rows sorted by a column since hidden aren't put back in that order by Cancel.
+            if let (Some(view), Some(order)) = (app.table.views.get(&key), app.table.row_order.as_mut())
+                && order.sorted.as_ref().is_some_and(|sorted| sorted.iter().any(|&(c, _)| view.is_hidden(&ds.fields, c)))
+            {
+                order.sorted = None;
+            }
+            RowOrder::land(&mut app.table.row_order, ds, &mut app.table.sort)
+        });
         if let Some(said) = failed {
             app.session.notify(said, true);
         }
@@ -2707,15 +2736,30 @@ mod tests {
         assert_eq!(row_order(&values, false, "", None), reversed);
     }
 
-    /// Waits for the sort running off the frame to land, taking it as a frame would.
+    /// Whether a sort was started off the frame and not yet taken, finished or not.
     #[cfg(not(target_arch = "wasm32"))]
-    fn sort_lands(cache: &mut Option<RowOrder>, ds: &Dataset) {
+    fn started(cache: &Option<RowOrder>) -> bool {
+        cache.as_ref().is_some_and(|order| order.pending.is_some())
+    }
+
+    /// Waits for the sort running off the frame to finish, without taking it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sort_finishes(cache: &Option<RowOrder>) {
         let deadline = web_time::Instant::now() + std::time::Duration::from_secs(60);
         while RowOrder::sorting(cache) {
-            assert!(RowOrder::land(cache, ds).is_none(), "the sort failed");
-            assert!(web_time::Instant::now() < deadline, "the sort never landed");
+            assert!(web_time::Instant::now() < deadline, "the sort never finished");
             std::thread::yield_now();
         }
+    }
+
+    /// Waits for the sort running off the frame by `sort` to land, taking it as a frame would.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sort_lands(cache: &mut Option<RowOrder>, ds: &Dataset, sort: &[(usize, bool)]) {
+        sort_finishes(cache);
+        let mut asked = sort.to_vec();
+        assert!(RowOrder::land(cache, ds, &mut asked).is_none(), "the sort failed");
+        assert_eq!(asked, sort);
+        assert!(!started(cache), "the sort landed");
     }
 
     /// A sort of more rows than a frame sorts runs off it: the rows show in the order they were
@@ -2744,33 +2788,72 @@ mod tests {
         let mut cache = None;
         let shown = RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None).map(<[usize]>::to_vec);
         assert_eq!(shown, Some((0..n).collect()), "as they come until the sort lands");
-        assert!(RowOrder::sorting(&cache));
-        sort_lands(&mut cache, &ds);
+        assert!(started(&cache));
+        sort_lands(&mut cache, &ds, &[(0, true)]);
         let up = sorted(&[(0, true)]);
         assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None), Some(up.as_slice()));
         // Turned round: ascending until the descending order lands.
         assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None), Some(up.as_slice()));
-        sort_lands(&mut cache, &ds);
+        sort_lands(&mut cache, &ds, &[(0, false)]);
         assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None).map(<[usize]>::to_vec), Some(sorted(&[(0, false)])));
         // By a second column within the first.
         let by_two = [(1, false), (0, true)];
         RowOrder::displayed(&mut cache, &ds, &by_two, "", None);
-        sort_lands(&mut cache, &ds);
+        sort_lands(&mut cache, &ds, &by_two);
         assert_eq!(RowOrder::displayed(&mut cache, &ds, &by_two, "", None).map(<[usize]>::to_vec), Some(sorted(&by_two)));
 
         // Cancel: the rows stay as shown, ascending, and so does the sort the headers say.
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         RowOrder::displayed(&mut app.table.row_order, &ds, &[(0, true)], "", None);
-        sort_lands(&mut app.table.row_order, &ds);
+        sort_lands(&mut app.table.row_order, &ds, &[(0, true)]);
         app.table.sort = vec![(0, false)];
         RowOrder::displayed(&mut app.table.row_order, &ds, &[(0, false)], "", None);
-        assert!(sorting(&app));
+        assert!(started(&app.table.row_order));
         cancel_sort(&mut app);
-        assert!(!sorting(&app));
+        assert!(!started(&app.table.row_order));
         assert_eq!(app.table.sort, vec![(0, true)]);
         let sort = app.table.sort.clone();
         assert_eq!(RowOrder::displayed(&mut app.table.row_order, &ds, &sort, "", None), Some(up.as_slice()));
-        assert!(!sorting(&app), "the order shown is the sort's: nothing to sort again");
+        assert!(!started(&app.table.row_order), "the order shown is the sort's: nothing to sort again");
+
+        // A sort finished after another was asked for doesn't land: the rows stay as shown until
+        // the one asked for does.
+        let mut cache = None;
+        RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None);
+        sort_lands(&mut cache, &ds, &[(0, true)]);
+        RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None);
+        sort_finishes(&cache);
+        let mut asked = vec![(1, true)];
+        assert!(RowOrder::land(&mut cache, &ds, &mut asked).is_none());
+        assert_eq!(asked, vec![(1, true)]);
+        assert!(started(&cache), "left for the sort asked for to replace");
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &[(1, true)], "", None), Some(up.as_slice()));
+        sort_lands(&mut cache, &ds, &[(1, true)]);
+
+        // A sort that fails leaves the rows as shown, and the headers say their order.
+        RowOrder::displayed(&mut cache, &ds, &[(0, true)], "", None);
+        sort_lands(&mut cache, &ds, &[(0, true)]);
+        RowOrder::displayed(&mut cache, &ds, &[(0, false)], "", None);
+        if let Some(job) = cache.as_mut().and_then(|order| order.pending.as_mut()) {
+            job.slot = crate::Slot::default();
+            *job.slot.lock().unwrap() = Some(Err(SortStopped::Failed("refused".into())));
+        }
+        let mut asked = vec![(0, false)];
+        assert_eq!(RowOrder::land(&mut cache, &ds, &mut asked).as_deref(), Some("refused"));
+        assert_eq!(asked, vec![(0, true)]);
+        assert_eq!(RowOrder::displayed(&mut cache, &ds, &asked, "", None), Some(up.as_slice()));
+        assert!(!started(&cache), "the order shown is the headers': nothing to sort again");
+
+        // Rows kept from before an edit are in no order the headers can say: Cancel shows them as
+        // they come, unsorted.
+        let mut edited = ds.clone();
+        edited.features.set_value(0, 1, V::Int(-1));
+        RowOrder::displayed(&mut app.table.row_order, &edited, &[(0, true)], "", None);
+        app.table.sort = vec![(0, true)];
+        assert!(started(&app.table.row_order));
+        cancel_sort(&mut app);
+        assert!(app.table.sort.is_empty());
+        assert_eq!(RowOrder::displayed(&mut app.table.row_order, &edited, &[], "", None), None);
     }
 
     #[test]

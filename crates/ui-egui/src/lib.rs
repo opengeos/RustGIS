@@ -5035,8 +5035,9 @@ impl RustGisApp {
     }
 
     /// Whether any work a command started runs on in the background: what [`background_busy`]
-    /// shows, a tool run or a raster made in the background. The desktop's run marker keeps the
-    /// command that started it until then, as that work is what most often runs out of memory.
+    /// shows but a sort of the table's rows, a tool run or a raster made in the background. The
+    /// desktop's run marker keeps the command that started it until then, as that work is what
+    /// most often runs out of memory.
     ///
     /// [`background_busy`]: RustGisApp::background_busy
     pub fn work_under_way(&self) -> bool {
@@ -5044,7 +5045,7 @@ impl RustGisApp {
         if self.gp.tool_run.is_some() || self.workflow.job.is_some() {
             return true;
         }
-        self.background_busy()
+        chrome::command_work_busy(self)
     }
 
     /// Draws that work's progress and Cancel into `ui`, as the desktop's status bar does; with a
