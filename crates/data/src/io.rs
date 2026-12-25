@@ -14367,8 +14367,8 @@ mod tests {
         let (ds, rep) = read_path(&none).unwrap();
         assert!(!ds.zm_dropped && !said(&rep), "{:?}", rep.messages);
 
-        // GeoJSON: a third position value read in place, in a collection's member too; a number past
-        // it read whole, where the third is kept.
+        // GeoJSON keeps a third position value, in a collection's member too; a number past it is
+        // dropped, read whole or in place.
         let doc = |pos: &str| {
             format!(
                 r#"{{"type":"FeatureCollection","features":[{{"type":"Feature","properties":{{}},"geometry":{{"type":"GeometryCollection","geometries":[{{"type":"LineString","coordinates":[{pos},[3,4]]}}]}}}}]}}"#
@@ -14382,8 +14382,10 @@ mod tests {
         let (ds, rep) = read_geojson(&doc("[1,2]"), "track").unwrap();
         assert!(!ds.zm_dropped && !said(&rep));
         let path = dir.path().join("track.geojson");
-        std::fs::write(&path, doc("[1,2,9]")).unwrap();
-        assert!(crate::source::geojson::GeoJsonSource::open_path(&path, "track").unwrap().info().zm_dropped);
+        for (pos, dropped) in [("[1,2,9]", false), ("[1,2,9,4]", true)] {
+            std::fs::write(&path, doc(pos)).unwrap();
+            assert_eq!(crate::source::geojson::GeoJsonSource::open_path(&path, "track").unwrap().info().zm_dropped, dropped, "{pos}");
+        }
         // A number past the first position counts; one only in a geometry that isn't read doesn't.
         let line = r#"{"type":"Feature","properties":{},"geometry":{"type":"LineString","coordinates":[[1,2],[3,4,5,6]]}}"#;
         assert!(read_geojson(line, "line").unwrap().0.zm_dropped);

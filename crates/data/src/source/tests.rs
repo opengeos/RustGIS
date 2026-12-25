@@ -3817,7 +3817,9 @@ fn geojson_heights_are_read_in_place() {
         assert!(geojson_paths("heights.geojson", &text(crs, "")).1.is_empty(), "{crs}");
         let src = geojson::GeoJsonSource::open_with(&dir().join("geojson-crs").join("heights.geojson"), "x", 0).unwrap();
         assert!(!src.info().zm_dropped, "{crs}");
-        let rows = src.read(&Request { extent: Some(whole), limit: 10, own: None }).unwrap().features;
+        // The box in the file's own system: longitude and latitude's whole world has no place in UTM.
+        let own = Some((src.coord_crs(), Extent::new(0.0, 0.0, 10.0, 10.0)));
+        let rows = src.read(&Request { extent: Some(whole), limit: 10, own }).unwrap().features;
         let z = rows[0].zm().and_then(crate::Zm::z).unwrap();
         assert!(z[..2] == [0.0, 7.5] && z[2].is_nan() && rows[1].zm().is_none(), "{crs}: {rows:?}");
     }
