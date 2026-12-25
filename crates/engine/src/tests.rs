@@ -36852,8 +36852,8 @@ fn a_raster_is_not_clipped_to_polygons_a_definition_query_hides() {
         assert!(messages.is_null() && said.is_empty(), "a query's own doing is no loss: {messages} {said:?}");
     }
     // With nothing left to clip to, the run is refused, in the tools' words.
-    for (query, selection) in [("n > 5", &[][..]), ("n < 2", &[2])] {
-        let e = clip(query, selection, Value::Null).unwrap_err();
+    for (query, selection, selected_only) in [("n > 5", &[][..], Value::Null), ("n < 2", &[2], Value::Null), ("n < 2", &[2], json!(true))] {
+        let e = clip(query, selection, selected_only).unwrap_err();
         assert!(e.contains("plots: its definition query hides every feature the tool would read"), "{query}: {e}");
     }
     // A query that can't be read isn't applied, as on the map, and that is said with its code.
@@ -36865,6 +36865,24 @@ fn a_raster_is_not_clipped_to_polygons_a_definition_query_hides() {
                 && key == "{count} layer with an unreadable definition query; reading without that query: {layers}"),
         "{messages} {said:?}"
     );
+}
+
+/// A polygon clip matches the layer's definition query in its work, off the window's thread, and
+/// looks at Cancel there: cancelled as it starts, it stops before the query is found to hide all.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_raster_clip_matches_its_query_in_the_work_and_stops_on_cancel() {
+    use rustgis_analysis::control::Control;
+    let mut s = world();
+    s.run("layer.addDataBytes", &json!({"fileName": "dem.tif", "data": dem_b64()})).unwrap();
+    let dem = s.map().layers.iter().find(|l| l.is_raster()).unwrap().name.clone();
+    s.run("layer.definitionQuery", &json!({"layer": "Countries", "where": "1 = 0"})).unwrap();
+    let p = json!({"layer": dem, "operation": "clip", "polygon": "Countries"});
+    let mut run = |control| crate::cmd::workflows::raster_start(&mut s, "raster.process", &p).unwrap().run(&control).err().unwrap();
+    let e = run(std::sync::Arc::new(Control::default()));
+    assert!(e.contains("Countries: its definition query hides every feature the tool would read"), "{e}");
+    let e = run(Control::cancelled_once_started());
+    assert!(e.contains("cancelled"), "{e}");
 }
 
 /// Model Designer graphs: validated, run in flow order, intermediate results dropped, outputs named.
