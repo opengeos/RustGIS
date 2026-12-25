@@ -332,6 +332,10 @@ fn run_presented(
     if command == "layer.addData" && holds_after_open && presentation.is_none() && opening(app) {
         return hold_for_open_with(app, command, p, then);
     }
+    #[cfg(test)]
+    if let Some(answer) = app.probed_background_start(command) {
+        return answer;
+    }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
     if matches!(command, "edit.convertField" | "edit.addField")
@@ -2369,7 +2373,17 @@ mod tests {
     }
 
     #[test]
-    fn load_all_reads_on_a_thread() {
+    fn desktop_background_keep_rows_starts_a_read() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let answer = app.run_by_user("offline.keepRows", Value::Null).unwrap();
+        assert_eq!(answer["started"], "Keep Field Package Rows");
+        assert_eq!(app.reads.job.as_ref().unwrap().asked.command, "offline.keepRows");
+        landed(&mut app, 60);
+    }
+
+    #[test]
+    fn desktop_background_load_all_reads_on_a_thread() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
         let dir = std::env::temp_dir().join(format!("rustgis-read-job-all-{}", std::process::id()));
@@ -2379,7 +2393,8 @@ mod tests {
             .unwrap();
         let id = app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap()
             as u32;
-        assert_eq!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap()["started"], "Load All Features");
+        app.session.active_layer = Some(id);
+        assert_eq!(app.run_by_user("layer.loadAll", Value::Null).unwrap()["started"], "Load All Features");
         assert!(app.session.map().layer(id).unwrap().is_streamed());
         landed(&mut app, 60);
         let l = app.session.map().layer(id).unwrap();
@@ -2777,6 +2792,108 @@ mod tests {
             let kept = source::open_bytes("kept.fgb", source::fgb::write(&kept).ok()?, None).ok()?;
             Some(source::Narrowed { source: Box::new(Database(kept)), applied: source::Applied::Exactly })
         }
+    }
+
+    #[test]
+    fn desktop_background_dispatch_covers_declared_commands() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType};
+        use rustgis_engine::map::{Layer, design::Elevation, source::SourceLayer};
+
+        // These commands have no direct desktop route. Keep the reason with each exception so
+        // adding a declaration or fixing a route requires an explicit update.
+        const EXCEPTIONS: &[(&str, &str)] = &[
+            ("data.convert", "Format conversion starts work in the Workflows pane"),
+            ("ee.signIn", "Earth Engine sign-in starts from its sign-in flow"),
+            ("layer.addData", "The picker starts the read and dispatch holds requests during project open"),
+            ("layer.reloadData", "The layer controls and file watcher start reloads"),
+            ("layout.export", "The layout export controls start the write"),
+            ("map.exportOrbit", "The Export Orbit dialog starts the write"),
+            ("model.run", "The model pane starts work on a copy"),
+            ("profile.alongLine", "The profile pane owns the request and its chart"),
+            ("profile.alongSelected", "The profile pane owns the request and its chart"),
+            ("profile.autoComplete", "The profile pane owns the request and its chart"),
+            ("profile.create", "The profile pane owns the request and its chart"),
+            ("profile.crossSection", "The profile pane owns the request and its chart"),
+            ("raster.gcpFit", "The Georeference pane owns the fit request"),
+            ("raster.georeference", "The Georeference pane owns the warp request"),
+            ("report.export", "The report export controls start the write"),
+            ("script.run", "The script pane starts work on a copy"),
+            ("share.analyzeGeoLens", "Share analysis starts in the sharing workflow"),
+            ("share.exportLayer", "The Export Layer dialog starts the write"),
+            ("share.exportMap", "The Export Map dialog starts the write"),
+            ("share.exportRaster", "The Export Raster dialog starts the write"),
+            ("share.publishGeoLens", "Publishing starts in the sharing workflow"),
+        ];
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let mut sites = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        sites.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![rustgis_engine::data::Value::Int(1)]);
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&sites).unwrap());
+        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let source = SourceLayer::from_bytes("sites.fgb", bytes, None, Box::new(Database(file)));
+        app.session.map_mut().layers.push(Layer::new_streamed(1, source));
+        let s = &mut app.session;
+        s.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1"})).unwrap();
+        s.run("layout.new", &json!({"name": "Page", "page": "a4", "template": "map"})).unwrap();
+        s.run("layout.activate", &json!({"layout": "Page"})).unwrap();
+        let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+        let dem = s.run("layer.addDataBytes", &json!({"fileName": "grid.asc", "data": grid})).unwrap();
+        let dem_id = dem["layer"].as_u64().unwrap() as u32;
+        let dem = s.map_mut().layer_mut(dem_id).unwrap();
+        let dem_name = dem.name.clone();
+        let raster = dem.raster.as_mut().unwrap();
+        raster.tiled = true;
+        raster.path = Some("grid.tif".into());
+        s.map_mut().editing.settings.elevation = Elevation::Surface(dem_name);
+        s.run("task.new", &json!({"name": "SQL", "steps": [{"title": "Query", "command": "layer.addSql", "params": {"sql": "SELECT 1"}}]}))
+            .unwrap();
+
+        let mut polygon = Dataset::new("Polygon", GeometryType::Polygon, vec![]);
+        let ring = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)];
+        polygon.push(Some(Geometry::Polygon(vec![vec![ring.into_iter().map(|(x, y)| Coord::new(x, y)).collect()]])), vec![]);
+        let source_id = s.map_mut().add_dataset(polygon.clone());
+        s.run("style.new", &json!({"layer": source_id, "name": "Areas"})).unwrap();
+        s.project.styles[0].labels.default.by.text = Some("$area".into());
+        s.run("style.apply", &json!({"layer": source_id, "name": "Areas"})).unwrap();
+        s.run("layer.copySymbology", &json!({"layer": source_id})).unwrap();
+        let polygon_id = s.map_mut().add_dataset(polygon);
+
+        app.reads_off_frame = true;
+        app.probe_background_dispatch = true;
+        let mut missing = Vec::new();
+        for command in rustgis_engine::cmd::all().into_iter().filter(|c| c.declares_background_work()) {
+            let id = command.id;
+            // Exercise inputs that make each conditional route eligible.
+            let params = match id {
+                "analysis.lineOfSight" => json!({"layer": dem_id, "from": [0.5, 0.5], "to": [1.5, 1.5]}),
+                "info.fileLayers" => json!({"path": "layers.lpk"}),
+                "layer.addDatabase" => json!({"database": "layers.duckdb"}),
+                "layer.addDataBytes" => json!({"fileName": "grid.asc"}),
+                "layer.addDataText" => json!({"fileName": "grid.asc", "text": "ncols 2"}),
+                "layer.pasteSymbology" => json!({"layer": polygon_id}),
+                "layer.zoomTo" | "layer.loadAll" => json!({"layer": 1}),
+                "layout.frameZoom" => json!({"to": "layer", "layer": 1}),
+                "raster.spectral" => json!({"layer": dem_id}),
+                "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
+                _ => json!({}),
+            };
+            let mut answer = app.run_inner(id, params).unwrap();
+            if answer.is_null() {
+                // Standalone table edits require a table selector.
+                answer = app.run_inner(id, json!({"table": "Table"})).unwrap();
+            }
+            if answer.is_null() {
+                missing.push(id);
+            } else {
+                assert_eq!(answer, json!(id), "desktop dispatch routed the wrong command");
+            }
+        }
+        missing.sort_unstable();
+        assert_eq!(
+            missing,
+            EXCEPTIONS.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            "route new background commands through the desktop dispatcher or document an exception, and remove exceptions for commands now routed"
+        );
     }
 
     /// Zoom To Layer on a database read in place with a definition query asks it for the extent
