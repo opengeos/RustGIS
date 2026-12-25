@@ -40,6 +40,10 @@ fn an_export_keeps_heights_in_geojson_and_counts_what_a_format_leaves_out() {
         let path = dir.join(format!("out.{ext}")).to_string_lossy().into_owned();
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path}));
         let expected = if matches!(ext, "geojson" | "json") { HEIGHTS } else { NEITHER };
+        if ext == "gpkg" {
+            assert!(said.is_empty(), "{said:?}");
+            continue;
+        }
         assert_eq!(said, [format!("{path}: {expected}")], "{ext}");
         // The same through the text conversion, to a file and as text.
         if matches!(ext, "geojson" | "kml" | "gpx") {
@@ -57,7 +61,12 @@ fn an_export_keeps_heights_in_geojson_and_counts_what_a_format_leaves_out() {
     for ext in ["geojson", "gpkg", "fgb", "parquet", "kml", "gpx"] {
         let path = dir.join(format!("queried.{ext}")).to_string_lossy().into_owned();
         let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": path}));
-        assert_eq!(said, [format!("{path}: {}", if ext == "geojson" { HEIGHTS } else { &neither })], "{ext} with a query");
+        let expected = match ext {
+            "gpkg" => Vec::new(),
+            "geojson" => vec![format!("{path}: {HEIGHTS}")],
+            _ => vec![format!("{path}: {neither}")],
+        };
+        assert_eq!(said, expected, "{ext} with a query");
     }
     for name in ["out.geojson", "out.json", "converted.geojson", "queried.geojson"] {
         let written: Value = serde_json::from_slice(&std::fs::read(dir.join(name)).unwrap()).unwrap();
@@ -331,6 +340,43 @@ fn a_trigger_replacing_a_row_under_the_same_key_drops_its_heights() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A trigger's replacement of a row whose heights the table holds, and its removal of another, lose
+/// none the project had alone: the new row has the heights the trigger gave it, and nothing is said.
+#[test]
+fn a_trigger_on_a_table_with_heights_loses_none() {
+    let dir = dir("trigger-heights");
+    let path = dir.join("t.gpkg");
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    for i in 0..3 {
+        let point = Geometry::Point(Coord::new(f64::from(i), 1.0));
+        ds.push(Some(point.clone()), vec![rustgis_data::Value::Text("a".into())]);
+        let raised = Shape::with_zm(point, Zm::new(Some(vec![f64::from(i) * 5.0]), None).unwrap()).unwrap();
+        ds.features.set_shape(i as usize, Some(raised), &mut ZmDrops::default());
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+    let geom: String = conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
+    conn.execute_batch(&format!(
+        r#"CREATE TRIGGER both AFTER UPDATE OF name ON t WHEN NEW.name = 'go' BEGIN
+            INSERT OR REPLACE INTO t ("{key}", "{geom}", name) SELECT "{key}", "{geom}", 'rebuilt' FROM t WHERE "{key}" = 2;
+            DELETE FROM t WHERE "{key}" = 3;
+        END;"#
+    ))
+    .unwrap();
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "go"})).unwrap();
+    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    assert!(said.is_empty(), "{said:?}");
+    let features = &s.map().layer(id).unwrap().dataset.features;
+    let heights: Vec<_> = features.rows().map(|r| r.zm().and_then(Zm::z).map(<[f64]>::to_vec)).collect();
+    assert_eq!(heights, [Some(vec![0.0]), Some(vec![5.0])]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Deleting a row with heights ourselves must not be counted as a trigger removing it (#5788).
 #[test]
 fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
@@ -367,5 +413,62 @@ fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("a trigger removed them"), "{said:?}");
     assert_eq!(s.map().layer(id).unwrap().dataset.features.len(), 1);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Exported to a GeoPackage and added again, whole or in place, the features have what they had; a
+/// GeoJSON file made from the layer read in place says the measures it leaves out, as one made from
+/// the rows does.
+#[test]
+fn a_geopackage_brings_back_heights_and_measures() {
+    let dir = dir("back");
+    let mut s = session();
+    let zm = |ds: &Dataset| ds.features.rows().map(|r| r.zm().cloned()).collect::<Vec<_>>();
+    let wanted = zm(&s.map().layers[0].dataset);
+    assert_eq!(wanted.iter().flatten().count(), 2);
+    s.active_layer = Some(s.map().layers[0].id);
+    let path = dir.join("wells.gpkg").to_string_lossy().into_owned();
+    s.run("share.exportLayer", &json!({"path": path})).unwrap();
+    for stream in [false, true] {
+        let (_, said) = run(&mut s, "layer.addData", &json!({"path": path, "stream": stream}));
+        assert!(said.is_empty(), "stream {stream}: {said:?}");
+        let layer = s.map().layers.iter().max_by_key(|l| l.id).unwrap();
+        assert_eq!(layer.is_streamed(), stream);
+        let read = layer.load_all().unwrap();
+        assert_eq!(zm(&read), wanted, "stream {stream}");
+        s.active_layer = Some(layer.id);
+        let out = dir.join(format!("again-{stream}.geojson")).to_string_lossy().into_owned();
+        let (_, said) = run(&mut s, "share.exportLayer", &json!({"path": out}));
+        assert_eq!(said.len(), 1, "stream {stream}: {said:?}");
+        assert!(said[0].contains("1 feature(s) of") && said[0].contains("M values (measures)"), "stream {stream}: {said:?}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Heights loaded from a GeoPackage to edit are saved back: a height alone corrected, and a row
+/// whose name alone changed left as it was. Read again, both have theirs.
+#[test]
+fn heights_edited_in_a_geopackage_table_are_saved_to_it() {
+    let dir = dir("edit");
+    let path = dir.join("t.gpkg");
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    let raised = |x: f64, z: f64| Shape::with_zm(Geometry::Point(Coord::new(x, 1.0)), Zm::new(Some(vec![z]), None).unwrap()).unwrap();
+    for i in 0..2 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![rustgis_data::Value::Text("a".into())]);
+        ds.features.set_shape(i as usize, Some(raised(f64::from(i), 5.0)), &mut ZmDrops::default());
+    }
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(0, Some(raised(0.0, 0.0)), &mut ZmDrops::default());
+    s.run("edit.setValue", &json!({"layer": "T", "row": 1, "field": "name", "value": "b"})).unwrap();
+    let (saved, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    assert_eq!((saved["updated"].as_u64(), said.as_slice()), (Some(2), &[][..]));
+    assert_eq!(s.run("gpkg.pendingEdits", &json!({"layer": "T"})).unwrap()["updates"], 0);
+    let heights = |ds: &Dataset| ds.features.rows().map(|r| r.zm().and_then(Zm::z).map(<[f64]>::to_vec)).collect::<Vec<_>>();
+    let wanted = [Some(vec![0.0]), Some(vec![5.0])];
+    assert_eq!(heights(&s.map().layer(id).unwrap().dataset), wanted);
+    assert_eq!(heights(&rustgis_data::io::read_path(&path).unwrap().0), wanted);
     let _ = std::fs::remove_dir_all(dir);
 }

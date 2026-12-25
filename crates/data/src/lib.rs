@@ -1541,6 +1541,7 @@ impl ZmHeld {
     pub fn of(format: &str) -> ZmHeld {
         match format.to_ascii_lowercase().as_str() {
             "geojson" | "json" => ZmHeld::Heights,
+            "gpkg" => ZmHeld::Both,
             _ => ZmHeld::Neither,
         }
     }
