@@ -1002,12 +1002,13 @@ such a vertex in a line or polygon with other heights as at 0, which an export s
 Shapefile, FlatGeobuf, GeoParquet 2.0 and PostGIS hold both, and a vertex without a value is NaN there. In a Shapefile
 every shape has heights when one does, and the format has a value for a missing measure but none for
 a missing height: an export with such a vertex writes NaN, never 0, and says how many features have
-one, as some programs may not take it. GeoJSON and GeoParquet 1.1, which exports write unless 2.0 is
-asked for, have no place for measures, and the other formats are written in x and y: the export says
-how many features had values it left out. SQL Server, File Geodatabase, GeoJSON, KML (altitudes
-other than 0), GML and CSV WKT columns are checked; sources read through GDAL or DuckDB aren't yet.
-GPX elevations and LiDAR heights are kept as fields, and a File Geodatabase multipatch's heights as
-`z_min` and `z_max`.
+one, as some programs may not take it. GDAL, and programs that read through it, take a Shapefile's
+measures only when its first shape has one, unless opened with `ADJUST_GEOM_TYPE=ALL_SHAPES`.
+GeoJSON and GeoParquet 1.1, which exports write unless 2.0 is asked for, have no place for measures,
+and the other formats are written in x and y: the export says how many features had values it left
+out. SQL Server, File Geodatabase, GeoJSON, KML (altitudes other than 0), GML and CSV WKT columns
+are checked; sources read through GDAL or DuckDB aren't yet. GPX elevations and LiDAR heights are
+kept as fields, and a File Geodatabase multipatch's heights as `z_min` and `z_max`.
 
 An ArcGIS layer keeps the heights and measures its service gives, added whole or read by view.
 
