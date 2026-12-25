@@ -2,7 +2,7 @@
 //! taken along with them, and those of a place between two vertices, worked out along their edge.
 //! No tool makes one up: a result has heights only where every feature it is made of had them.
 use rustgis_data::loss::{LossCode, LossMessage};
-use rustgis_data::{Coord, Geometry, RowRef, Shape, Zm};
+use rustgis_data::{Coord, Dataset, Geometry, RowRef, Shape, Value, Zm};
 use std::ops::Range;
 
 /// What each tool that writes features made of its input's geometry does with their heights and
@@ -190,6 +190,23 @@ pub(crate) fn at_vertex(zm: &Zm, vertex: usize) -> Option<Zm> {
     between(zm, [vertex, vertex], 0.0, &mut Between::default())
 }
 
+/// Whether two vertices have the same height, or both none: 0 and -0 are one height, and a missing
+/// one is missing however it is written (NaN).
+pub(crate) fn same(a: Option<f64>, b: Option<f64>) -> bool {
+    a.filter(|v| !v.is_nan()) == b.filter(|v| !v.is_nan())
+}
+
+/// A row's copy, with `attrs`, at the end of `out`: its geometry with its heights and measures. An
+/// error when the memory for it runs out.
+pub(crate) fn push_copy(out: &mut Dataset, row: RowRef<'_>, attrs: Vec<Value>, tool: &str) -> Result<(), String> {
+    row.try_shape().and_then(|shape| out.try_push_next_shape(shape, attrs)).map_err(|e| no_memory(tool, &e))
+}
+
+/// What a tool says when the memory for its output runs out.
+pub(crate) fn no_memory(tool: &str, e: &std::collections::TryReserveError) -> String {
+    format!("{tool}: not enough memory for the output's features: {e}")
+}
+
 /// What [`between`] gave places between two vertices.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Between {
@@ -225,8 +242,7 @@ pub(crate) fn between(zm: &Zm, ends: [usize; 2], t: f64, said: &mut Between) -> 
     let mut value = |values: Option<&[f64]>| -> Option<Option<Vec<f64>>> {
         let Some(values) = values else { return Some(None) };
         let (a, b) = (*values.get(ends[0])?, *values.get(ends[1])?);
-        let same = a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
-        Some(Some(vec![if t <= 0.0 || same {
+        Some(Some(vec![if t <= 0.0 || same(Some(a), Some(b)) {
             a
         } else if t >= 1.0 {
             b
@@ -346,6 +362,7 @@ mod tests {
         // No such vertex.
         assert_eq!(between(&zm, [4, 5], 0.5, &mut said), None);
         assert_eq!(at_vertex(&zm, 5), None);
+        assert!(same(Some(0.0), Some(-0.0)) && same(Some(f64::NAN), Some(-f64::NAN)) && !same(Some(0.0), Some(f64::NAN)));
         // Between two without a height there is none to lose, however each writes that it has none.
         let none = Zm::new(Some(vec![f64::NAN, -f64::NAN]), None).unwrap();
         let mut said = Between::default();

@@ -2652,6 +2652,19 @@ impl Dataset {
         self.features.push_after_last(shape, attrs);
     }
 
+    /// [`Dataset::push_next_shape`], its memory asked for first.
+    pub fn try_push_next_shape(
+        &mut self,
+        shape: Option<Shape>,
+        mut attrs: Vec<Value>,
+    ) -> std::result::Result<(), std::collections::TryReserveError> {
+        attrs.try_reserve_exact(self.fields.len().saturating_sub(attrs.len()))?;
+        attrs.resize(self.fields.len(), Value::Null);
+        let last = self.features.row(self.features.len().wrapping_sub(1));
+        let id = last.map_or(1, |r| r.id().saturating_add(1));
+        self.features.try_push_shape(id, shape, attrs)
+    }
+
     /// Adds a field (if missing) and returns its index.
     pub fn ensure_field(&mut self, name: &str, ty: FieldType) -> usize {
         if let Some(i) = self.field_index(name) {

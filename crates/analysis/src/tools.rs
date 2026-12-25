@@ -6052,7 +6052,7 @@ impl VertexPlaces {
                         let last = (at + path.len()).saturating_sub(1);
                         if path.len() > 1 && path.first() == path.last() {
                             let apart =
-                                |v: Option<&[f64]>| v.is_some_and(|v| v.get(at).map(|z| z.to_bits()) != v.get(last).map(|z| z.to_bits()));
+                                |v: Option<&[f64]>| v.is_some_and(|v| !crate::heights::same(v.get(at).copied(), v.get(last).copied()));
                             closed_apart += usize::from(apart(zm.z()) || apart(zm.m()));
                         }
                         at += path.len();
@@ -9933,7 +9933,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
                 }
             }
             out.features.try_reserve_rows(1).map_err(|e| format!("Summarize Within: not enough memory for output rows: {e}"))?;
-            out.push_next_shape(f.shape(), attrs);
+            crate::heights::push_copy(&mut out, f, attrs, "Summarize Within")?;
         }
     }
 
@@ -13049,7 +13049,7 @@ fn near_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<ToolRes
             }
             None => attrs.extend([Value::Null, Value::Null, Value::Null, Value::Null]),
         }
-        out.push_next_shape(f.shape(), attrs);
+        crate::heights::push_copy(&mut out, f, attrs, "Near")?;
     }
     result(out, format!("Near: {found} of {total} features have a near feature"))
 }
@@ -13332,8 +13332,9 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 if !distance_field.is_empty() {
                     attrs.push(metres.map_or(Value::Null, |m| Value::Float(m / unit_m)));
                 }
-                out.push_next_shape(tf.shape(), attrs);
+                crate::heights::push_copy(&mut out, tf, attrs, "Spatial Join")?;
                 written_features += 1;
+                Ok::<_, String>(())
             };
             let values_of =
                 |jr: usize| -> Vec<Value> { join_field_indices.iter().map(|&ji| join.features.value(jr, ji).to_value()).collect() };
@@ -13346,11 +13347,11 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                         .iter()
                         .any(|m| m.rule == crate::join::Rule::Count)
                         .then(|| join_field_indices.iter().map(|ji| if counted(ji) { Value::Int(0) } else { Value::Null }).collect());
-                    push_row(0, none, None);
+                    push_row(0, none, None)?;
                 }
             } else if op_many {
                 for &(jr, d) in &matches {
-                    push_row(m_count as i64, Some(values_of(jr)), d);
+                    push_row(m_count as i64, Some(values_of(jr)), d)?;
                 }
             } else {
                 let Some(&(first, d)) = matches.first() else { continue };
@@ -13372,7 +13373,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                         *n += usize::from(lost.rounded);
                     }
                 }
-                push_row(m_count as i64, Some(values), d);
+                push_row(m_count as i64, Some(values), d)?;
             }
         }
     }
@@ -13688,7 +13689,8 @@ fn zonal_stats_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result<
             };
             attrs.push(val);
         }
-        out.features.push_row(Feature::with_shape(f.id(), f.shape(), attrs));
+        let no_memory = |e| crate::heights::no_memory("Zonal Statistics", &e);
+        out.features.try_push_shape(f.id(), f.try_shape().map_err(no_memory)?, attrs).map_err(no_memory)?;
     }
 
     let n_features = out.features.len();

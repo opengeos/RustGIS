@@ -102,20 +102,19 @@ impl CrsBlock {
         !matches!(self.0.vertical, Vertical::System(_))
     }
 
+    /// Whether it gives its vertical system's code, which tells it from another of the same definition.
+    pub fn has_code(&self) -> bool {
+        matches!(&self.0.vertical, Vertical::System(map) if code(map).is_some())
+    }
+
     /// Whether the two give the same vertical system: both unknown, one this version can't use saved
-    /// alike in both, or known by one code (`EPSG:5703`)
-    /// however each file's program wrote it out, or, when one gives no code, by one definition.
+    /// alike in both, or known by one code (`EPSG:5703`) however each file's program wrote it out, or,
+    /// when one gives no code, by one definition.
     pub fn same_system(&self, other: &Self) -> bool {
         let (Vertical::System(a), Vertical::System(b)) = (&self.0.vertical, &other.0.vertical) else {
             return self == other;
         };
-        let id = |map: &serde_json::Map<String, serde_json::Value>| {
-            let id = map.get("id")?;
-            let code = id.get("code")?;
-            let code = code.as_str().map_or_else(|| code.to_string(), str::to_string);
-            Some((id.get("authority")?.as_str()?.to_ascii_uppercase(), code))
-        };
-        match (id(a), id(b)) {
+        match (code(a), code(b)) {
             (Some(a), Some(b)) => a == b,
             // `$schema` names the version of PROJJSON it is written in, for a document of its own,
             // and a code one of them gives is of the same definition.
@@ -156,6 +155,14 @@ impl CrsBlock {
             std::sync::Arc::make_mut(&mut self.0).unread = false;
         }
     }
+}
+
+/// The authority and code a system's definition gives (`EPSG`, `5703`).
+fn code(map: &serde_json::Map<String, serde_json::Value>) -> Option<(String, String)> {
+    let id = map.get("id")?;
+    let code = id.get("code")?;
+    let code = code.as_str().map_or_else(|| code.to_string(), str::to_string);
+    Some((id.get("authority")?.as_str()?.to_ascii_uppercase(), code))
 }
 
 fn too_long() -> String {

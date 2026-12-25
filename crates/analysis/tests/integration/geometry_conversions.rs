@@ -284,6 +284,21 @@ fn unsplit_joins_heights_in_the_line_order_and_says_what_it_drops() {
     let said = zm_losses(&r);
     assert!(matches!(&said[..], [(LossCode::DroppedZm, text)] if text.starts_with("Unsplit Line: 3 line part(s)")), "{said:?}");
     assert_eq!(heights(&dataset(r)), [None]);
+
+    // Both in one run, in one notice.
+    tall(&mut l, Geometry::Line(vec![coords(&[20., 21.])]), &[1., 2.], None);
+    tall(&mut l, Geometry::Line(vec![coords(&[21., 22.])]), &[3., 4.], None);
+    let said = zm_losses(&run("unsplitLine", &l));
+    assert!(
+        matches!(&said[..], [(LossCode::DroppedZm, text)] if text.contains("3 line part(s)") && text.contains("; 1 end(s)")),
+        "{said:?}"
+    );
+
+    // 0 and -0 are one height, and a missing one is missing however it is written.
+    let mut l = layer(GeometryType::Polyline);
+    tall(&mut l, Geometry::Line(vec![coords(&[0., 1.])]), &[5., 0.], Some(&[1., f64::NAN]));
+    tall(&mut l, Geometry::Line(vec![coords(&[1., 2.])]), &[-0., 5.], Some(&[-f64::NAN, 1.]));
+    assert!(zm_losses(&run("unsplitLine", &l)).is_empty());
 }
 
 #[test]
@@ -294,6 +309,10 @@ fn points_at_vertices_have_their_heights() {
     let r = run("featureVerticesToPoints", &l);
     assert!(zm_losses(&r).is_empty(), "{:?}", r.losses);
     assert_eq!(heights(&dataset(r)), [1., 2., 3., 4., 5., 6.].map(|z| Some(vec![z])));
+    // Closed at -0 and started at 0: one height.
+    let mut level = layer(GeometryType::Polygon);
+    tall(&mut level, polygon.clone(), &[0., 2., 3., -0., 4., 5., 6.], None);
+    assert!(zm_losses(&run("featureVerticesToPoints", &level)).is_empty());
     // A ring that closes at another height than it starts at: that one has no point.
     tall(&mut l, polygon, &[1., 2., 3., 8., 4., 5., 6.], None);
     let said = zm_losses(&run("featureVerticesToPoints", &l));

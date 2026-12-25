@@ -1062,7 +1062,9 @@ fn with_vertical_system(
             (a, b) => a.is_none() && b.is_none(),
         })
     });
-    let block = if same { first.cloned() } else { Some(CrsBlock::unknown()) };
+    // With its code where any gives it.
+    let known = read.iter().flatten().find(|block| block.has_code()).copied().or(first);
+    let block = if same { known.cloned() } else { Some(CrsBlock::unknown()) };
     let made: Vec<&mut Dataset> = match &mut r.output {
         Output::Layer(ds) | Output::Update { dataset: ds, .. } => vec![ds],
         Output::Layers(layers) => layers
@@ -1095,15 +1097,27 @@ fn with_vertical_system(
 }
 
 /// Whether any of `rows` of `ds` (`None` for all) has a height at a vertex, not only the lack of one
-/// (NaN), up to the first that does. Checks Cancel every 4096 rows.
+/// (NaN), up to the first that does. Checks Cancel every 4096 rows, and every 65,536 vertices of a row.
 fn any_height(ds: &Dataset, rows: Option<&[usize]>) -> Result<bool, String> {
-    let has = |row: usize| ds.features.zm(row).and_then(|zm| zm.z()).is_some_and(|z| z.iter().any(|z| !z.is_nan()));
+    let has = |row: usize| -> Result<bool, String> {
+        for (i, z) in ds.features.zm(row).and_then(|zm| zm.z()).unwrap_or_default().chunks(1 << 16).enumerate() {
+            if i > 0 {
+                control::check()?;
+            }
+            if z.iter().any(|z| !z.is_nan()) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
     let n = rows.map_or(ds.features.len(), <[usize]>::len);
     for i in 0..n {
         if i > 0 && i % 4096 == 0 {
             control::check()?;
         }
-        if rows.map_or(Some(i), |rows| rows.get(i).copied()).is_some_and(has) {
+        if let Some(row) = rows.map_or(Some(i), |rows| rows.get(i).copied())
+            && has(row)?
+        {
             return Ok(true);
         }
     }

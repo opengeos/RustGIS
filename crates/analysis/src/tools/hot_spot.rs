@@ -355,7 +355,7 @@ fn run_on_with_budget(inp: &dyn Inputs, p: &Json, threads: Option<usize>, budget
             }
             None => attrs.extend([Value::Null, Value::Null, Value::Null, Value::Null]),
         }
-        out.push_next_shape(f.shape(), attrs);
+        crate::heights::push_copy(&mut out, f, attrs, TOOL)?;
     }
 
     let mut messages = vec![match &around {

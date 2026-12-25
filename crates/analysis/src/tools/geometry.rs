@@ -588,8 +588,8 @@ impl Joined {
             let (start, stop) = if *reverse { (last, first) } else { (first, last) };
             if let Some((before, at)) = end {
                 let same = |kept: bool, has: fn(&rustgis_data::Zm) -> Option<&[f64]>| {
-                    let value = |zm: &rustgis_data::Zm, at: usize| has(zm).and_then(|v| v.get(at)).map(|v| v.to_bits());
-                    !kept || value(before, at) == value(zm, start)
+                    let value = |zm: &rustgis_data::Zm, at: usize| has(zm).and_then(|v| v.get(at)).copied();
+                    !kept || crate::heights::same(value(before, at), value(zm, start))
                 };
                 self.differ += usize::from(!same(z, rustgis_data::Zm::z) || !same(m, rustgis_data::Zm::m));
             }
@@ -599,22 +599,25 @@ impl Joined {
         taken.shape(line, TOOL)
     }
 
-    fn losses(&self) -> Vec<rustgis_data::loss::LossMessage> {
-        let differ = (self.differ > 0).then(|| rustgis_data::loss::LossMessage {
-            code: rustgis_data::loss::LossCode::DroppedZm,
-            text: format!(
-                "Unsplit Line: {} end(s) were joined to one with another Z or M value (height or measure): the vertex there keeps the first line's",
-                self.differ
-            ),
-        });
-        let dropped = (self.dropped > 0).then(|| rustgis_data::loss::LossMessage {
-            code: rustgis_data::loss::LossCode::DroppedZm,
-            text: format!(
-                "Unsplit Line: {} line part(s) had Z or M values (heights or measures), which were dropped: they were joined to lines without them",
+    /// What the run says, both counts in one notice; `None` when it lost nothing.
+    fn loss(&self) -> Option<rustgis_data::loss::LossMessage> {
+        let dropped = (self.dropped > 0).then(|| {
+            format!(
+                "{} line part(s) had Z or M values (heights or measures), which were dropped: they were joined to lines without them",
                 self.dropped
-            ),
+            )
         });
-        dropped.into_iter().chain(differ).collect()
+        let differ = (self.differ > 0).then(|| {
+            format!(
+                "{} end(s) were joined to one with another Z or M value (height or measure): the vertex there keeps the first line's",
+                self.differ
+            )
+        });
+        let said: Vec<String> = dropped.into_iter().chain(differ).collect();
+        (!said.is_empty()).then(|| rustgis_data::loss::LossMessage {
+            code: rustgis_data::loss::LossCode::DroppedZm,
+            text: format!("Unsplit Line: {}", said.join("; ")),
+        })
     }
 }
 
@@ -696,7 +699,7 @@ pub(super) fn unsplit(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> 
         }
     }
     let mut result = finish(out, skipped, "Unsplit Line")?;
-    result.losses.extend(joined.losses());
+    result.losses.extend(joined.loss());
     Ok(result)
 }
 
