@@ -1435,6 +1435,7 @@ fn show_georeference(app: &mut RustGisApp, key: (u64, u64)) -> Result<(), String
     let owner_changed = w.georef_owner != Some(key);
     if owner_changed {
         w.georef.clear();
+        w.georef_selected = None;
         w.georef_crs_replace = None;
     }
     georef_set_owner(w, Some(key));
@@ -5799,6 +5800,21 @@ mod tests {
         georef_claim(&mut app);
         assert!(app.workflow.georef_owner.is_some());
         assert_eq!(app.workflow.georef_selected, Some(0));
+    }
+
+    /// #5794: opening the section on a raster empties a table that had no layer, and its selection with it, at once.
+    #[test]
+    fn opening_the_section_on_a_raster_empties_the_selection_with_the_rows() {
+        let mut app = RustGisApp::with_sample();
+        app.workflow.georef.push((true, ["".into(), "".into(), "3".into(), "4".into()]));
+        app.workflow.layer.clear();
+        georef_claim(&mut app);
+        app.workflow.georef_selected = Some(0);
+        let (a, _) = two_rasters(&mut app);
+        let key = key_of(&app, a);
+        show_georeference(&mut app, key).unwrap();
+        assert!(app.workflow.georef.is_empty());
+        assert_eq!(app.workflow.georef_selected, None);
     }
 
     /// #5794: the rows emphasised are the hovered row, the row of the hovered mark and the selected one; none outside the
