@@ -3943,9 +3943,11 @@ mod tests {
         let refused = app.run("ee.add", json!({"asset": "A/b", "bbox": [170, 0, -170, 10], "cellSize": 1})).unwrap_err();
         assert!(refused.contains("bbox") && !crate::readjob::busy(&app), "{refused}");
 
+        let mark = app.session.notice_mark();
         let composite = json!({"collection": "MODIS/061/MOD11A1", "start": "2026-06-01", "end": "2026-09-01"});
         assert_eq!(app.run_by_user("ee.composite", composite).unwrap(), json!({"started": "Add Earth Engine Composite"}));
         landed(&mut app, 60);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.error && n.text.contains(said)));
         // Command Search gives no parameters: the map's only layer is renewed.
         let mut tile = rustgis_engine::map::TileLayer::new(
             "A",

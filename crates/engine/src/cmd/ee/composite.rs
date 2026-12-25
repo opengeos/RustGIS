@@ -40,7 +40,7 @@ fn box_of(s: &Session, p: &Value, key: &str) -> Result<Option<[f64; 4]>, String>
 }
 
 /// `ee.add`'s parameters for the composite `p` asks for, its boxes resolved.
-fn as_added(s: &Session, p: &Value) -> Result<Value, String> {
+fn as_added(s: &Session, p: &Value) -> Result<(Value, super::Request), String> {
     let given = |key: &str| p.get(key).filter(|v| !v.is_null());
     let what = "collection is an Earth Engine image collection's ID (text, such as COPERNICUS/S2_SR_HARMONIZED)";
     let collection =
@@ -103,11 +103,19 @@ fn as_added(s: &Session, p: &Value) -> Result<Value, String> {
     };
     let bbox = box_of(s, p, "bbox")?;
     let area = box_of(s, p, "area")?.or(bbox);
-    let named = given("name").cloned().unwrap_or_else(|| {
-        let last = collection.rsplit('/').next().unwrap_or(collection);
-        json!(format!("{last} {} {start} – {end}", method.code()))
-    });
+    let (named, cut) = match given("name") {
+        Some(name) => (name.clone(), false),
+        None => {
+            let last = collection.rsplit('/').next().unwrap_or(collection);
+            let (name, cut) = super::derived_name(&format!("{last} {} {start} – {end}", method.code()));
+            (json!(name), cut)
+        }
+    };
     let bands = given("bands").cloned().or_else(|| index.as_ref().map(|_| json!(["nd"])));
+    if bbox.is_some() && bands.is_none() {
+        return Err(invalid("with bbox, give bands to read or index to compute a normalized difference"));
+    }
+    let indexed = index.is_some();
     let composite = Composite { collection: collection.to_string(), dates: (start, end), area, cloudiest, mask, method, index };
     let mut add = json!({"expression": composite.graph(), "bands": bands, "bbox": bbox, "name": named});
     for key in ["min", "max", "palette", "cellSize"] {
@@ -116,33 +124,44 @@ fn as_added(s: &Session, p: &Value) -> Result<Value, String> {
         }
     }
     // Said now, with the parameters, rather than after Earth Engine's work.
-    super::request(&add)?;
-    Ok(add)
+    let mut request = super::request(&add)?;
+    request.name_cut = cut;
+    if indexed && request.look.bands != ["nd"] {
+        return Err(invalid("with index, the only output band is nd: omit bands or give [\"nd\"]"));
+    }
+    Ok((add, request))
 }
-
-/// What [`prepare`] made: `ee.add`'s parameters as resolved then, and what Earth Engine answered.
-type Ahead = (Value, Result<super::Asked<super::Made>, String>);
 
 /// Asks for the composite off the window's thread, as `ee.add`'s read ahead does, with its
 /// requests, looks at Cancel and timeouts.
 pub(super) fn prepare(s: &mut Session, p: &Value, _: crate::cmd::reads::ReadContext) -> Result<crate::cmd::reads::Preparation, String> {
     // Refused here, not left to the command: by then the view may be another.
-    let add = as_added(s, p)?;
-    let work = super::work(s, &add, &super::request(&add)?)?;
-    let ahead = move || -> Ahead { (add, work()) };
+    let (add, request) = as_added(s, p)?;
+    let work = super::work(s, &add, &request)?;
+    let ahead = move || -> super::Ahead { (request, work()) };
     Ok(Some(crate::cmd::reads::ahead("Add Earth Engine Composite", "ee.composite".into(), ahead)).into())
 }
 
 /// Adds the composite as `ee.add` adds an expression's image. One read ahead is added with the
 /// boxes it was read with, the view having maybe moved since.
 pub(super) fn add(s: &mut Session, p: &Value) -> CmdResult {
-    let (add, made) = match crate::cmd::reads::take::<Ahead>(s, "ee.composite") {
+    let (request, made) = match crate::cmd::reads::take::<super::Ahead>(s, "ee.composite") {
         Some(ahead) => ahead,
         None => {
-            let add = as_added(s, p)?;
-            let work = super::work(s, &add, &super::request(&add)?)?;
-            (add, work())
+            let (add, request) = as_added(s, p)?;
+            let work = super::work(s, &add, &request)?;
+            (request, work())
         }
     };
-    super::add_made(s, &super::request(&add)?, made?.made()?)
+    let added = super::add_made(s, &request, made?.made()?)?;
+    if p.get("index").is_some_and(|v| !v.is_null()) {
+        s.notify_text(
+            crate::notice_text::NoticeText::format(
+                "{name}: Earth Engine masks index cells where either input band is negative. It does not report how many.",
+                [("name", request.name.into())],
+            ),
+            false,
+        );
+    }
+    Ok(added)
 }

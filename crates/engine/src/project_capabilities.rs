@@ -971,6 +971,7 @@ const COMMAND_CAPABILITIES: &[(&str, CommandCheck)] = &[
     ("tile-resampling", command_resamples_tiles),
     ("tile-mask", command_masks_tiles),
     ("earth-engine-source", command_computes_in_earth_engine),
+    ("earth-engine-composite", command_composites_in_earth_engine),
     ("raster-scaled", command_scales_tiles),
     ("scan-exif", command_imports_jpeg),
     ("scan-fit", command_keeps_scan_fit),
@@ -1580,12 +1581,18 @@ fn command_masks_tiles(id: &str, params: &Value) -> bool {
     }
 }
 
-/// A saved `ee.add` with an expression, `ee.composite` or `ee.renew` (#5550): an older reader has
-/// none of them.
+/// A reader can understand a saved expression without knowing how to build a composite.
+fn command_composites_in_earth_engine(id: &str, params: &Value) -> bool {
+    id == "ee.composite"
+        || (id == "script.run"
+            && params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_composites_in_earth_engine)))
+}
+
+/// A saved `ee.add` with an expression or `ee.renew` (#5550).
 fn command_computes_in_earth_engine(id: &str, params: &Value) -> bool {
     match id {
         "ee.add" => params.get("expression").is_some_and(|e| !e.is_null()),
-        "ee.composite" | "ee.renew" => true,
+        "ee.renew" => true,
         "script.run" => params.get("script").and_then(Value::as_str).is_some_and(|s| script_uses(s, command_computes_in_earth_engine)),
         _ => false,
     }
@@ -5670,6 +5677,12 @@ mod tests {
         assert!(!command_resamples_tiles("map.setTiles", &json!({"index": 0, "resampling": "bilinear"})));
     }
 
+    #[test]
+    fn a_saved_composite_step_needs_the_command() {
+        let fixture = Project::from_json(include_str!("../../../schema/fixtures/earth_engine_composite.rgis")).unwrap();
+        assert_eq!(serde_json::to_value(&fixture).unwrap()["requires"], json!(["earth-engine-composite"]));
+    }
+
     /// What Earth Engine layers show (#5550), a stored image's and a computed one's, reads back as
     /// it was and saving names `earth-engine-source`; layers without it name nothing.
     #[test]
@@ -6426,7 +6439,7 @@ mod tests {
             (&["tile-mask"], "map.setTiles", json!({"index": 0, "mask": "Countries"})),
             (&["earth-engine-source"], "ee.add", json!({"expression": {"result": "0", "values": {"0": {}}}})),
             (&["earth-engine-source"], "ee.renew", json!({})),
-            (&["earth-engine-source"], "ee.composite", json!({"collection": "MODIS/061/MOD11A1"})),
+            (&["earth-engine-composite"], "ee.composite", json!({"collection": "MODIS/061/MOD11A1"})),
             (&[], "map.setTiles", json!({"index": 0, "mask": null})),
             (&[], "map.setTiles", json!({"index": 0, "mask": " "})),
             (&["tile-mask"], "map.addTiles", json!({"url": "https://tiles.example.com/{z}/{x}/{y}.png", "mask": "Countries"})),

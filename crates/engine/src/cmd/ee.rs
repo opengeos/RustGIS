@@ -80,6 +80,15 @@ const ASSET: &str = "asset is an Earth Engine image's asset ID (text, such as US
 const EXPRESSION: &str = "expression is the JSON that image.serialize() gives in Earth Engine's Python library for a computed image (text, or the object itself)";
 /// The layer's name when an expression comes without one.
 const COMPUTED: &str = "Earth Engine image";
+/// Shorten a generated name and remember the loss until the layer is added.
+fn derived_name(derived: &str) -> (String, bool) {
+    if derived.chars().count() > MAX_TILE_NAME {
+        (format!("{}\u{2026}", derived.chars().take(MAX_TILE_NAME - 1).collect::<String>()), true)
+    } else {
+        (derived.to_string(), false)
+    }
+}
+
 /// What `ee.add` says of its bands parameter.
 const BANDS: &str = "bands is one band name, or three for red, green and blue (a list of text without spaces or commas, such as [\"B4\", \"B3\", \"B2\"], or one text with commas, \"B4,B3,B2\")";
 /// What `ee.add` says of its palette parameter.
@@ -246,11 +255,7 @@ fn request(p: &Value) -> Result<Request, String> {
                 Given::Asset(id) => id.rsplit('/').next().unwrap_or(id),
                 Given::Expression(_) => COMPUTED,
             };
-            if derived.chars().count() > MAX_TILE_NAME {
-                (format!("{}\u{2026}", derived.chars().take(MAX_TILE_NAME - 1).collect::<String>()), true)
-            } else {
-                (derived.to_string(), false)
-            }
+            derived_name(derived)
         }
     };
     Ok(Request { image, look: ee_maps::Look { bands, range, palette }, name, name_cut, cell })

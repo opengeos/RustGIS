@@ -27,6 +27,8 @@ fn a_composite_is_drawn_and_kept() {
         body["expression"]["values"]["0"]["functionInvocationValue"]["arguments"]["bandNames"],
         json!({"constantValue": ["B8", "B4"]})
     );
+    assert_eq!(s.notices.iter().filter(|n| n.text.contains("masks index cells")).count(), 1);
+    assert!(s.notices.iter().all(|n| n.loss().is_none()));
     let layer = s.map().tiles.last().unwrap();
     assert_eq!(layer.name, "S2_SR_HARMONIZED median 2026-06-01 – 2026-09-01");
     let kept = layer.earth_engine.clone().unwrap();
@@ -48,7 +50,11 @@ fn a_composite_s_parameters_are_refused_with_what_they_take() {
         s.run("ee.composite", &p).unwrap_err()
     };
     assert_eq!(refused(json!({})), "sign in to Earth Engine first (ee.signIn)");
+    assert_eq!(refused(json!({"bands": "nd"})), "sign in to Earth Engine first (ee.signIn)");
     for (changes, said) in [
+        (json!({"name": "x".repeat(MAX_TILE_NAME + 1)}), "120"),
+        (json!({"bands": ["B8"]}), "the only output band is nd"),
+        (json!({"bbox": [10, 46, 11, 47], "cellSize": 0.1, "index": null}), "give bands to read or index"),
         (json!({"collection": null}), "collection is an Earth Engine image collection's ID"),
         (json!({"collection": "a b"}), "\"a b\" isn't one"),
         (json!({"start": "2026-02-30"}), "start is \"2026-02-30\""),
@@ -81,7 +87,7 @@ fn a_composite_s_view_is_settled_before_earth_engine_is_asked() {
     let mut s = Session::new(crate::Project::default());
     let see = |s: &mut Session, extent: [f64; 4]| s.run("map.zoomToExtent", &json!({"extent": extent})).unwrap();
     see(&mut s, [10.0, 46.0, 11.0, 47.0]);
-    let p = json!({"collection": "MODIS/061/MOD11A1", "start": "2026-06-01", "end": "2026-06-02", "area": "view"});
+    let p = json!({"collection": format!("users/me/{}", "x".repeat(90)), "start": "2026-06-01", "end": "2026-06-02", "area": "view"});
     let context = super::super::super::reads::ReadContext { command: "ee.composite", name: "Add Earth Engine Composite", native: true };
     let work = prepare_composite(&mut s, &p, context).unwrap().work.expect("the composite is asked for ahead");
     let ready = work.run_here().unwrap();
@@ -90,6 +96,9 @@ fn a_composite_s_view_is_settled_before_earth_engine_is_asked() {
     let _ = ee_auth::sign_out();
     ee_maps::set_test_api(None);
     added.unwrap();
+    assert!(!s.notices.iter().any(|n| n.text.contains("masks index cells")));
+    assert_eq!(s.map().tiles.last().unwrap().name.chars().count(), MAX_TILE_NAME);
+    assert_eq!(s.notices.iter().filter(|n| n.loss() == Some(rustgis_data::loss::LossCode::ChangedCut)).count(), 1);
     let request = asked.recv_timeout(std::time::Duration::from_secs(10)).unwrap();
     let body = serde_json::from_str::<Value>(request.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert!(body["expression"].to_string().contains("GeometryConstructors.Rectangle"), "{body}");
