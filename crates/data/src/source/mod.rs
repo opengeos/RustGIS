@@ -2322,11 +2322,16 @@ fn read_whole_rows(
         let kept = held.get() as u64;
         let asked = asked.get() as u64;
         let scaled = src.info().count.and_then(|of| judged_total(kept, 0, read, of).map(|all| (all, of)));
-        match scaled {
-            Some((all, of)) if all > budget as u64 && all >= asked => needing(e, Need::Judged { held: kept, fixed: 0, read, of }),
-            _ if asked > budget as u64 => needing(e, Need::AtLeast(asked)),
-            _ => e,
+        let need = match scaled {
+            Some((all, of)) if all > budget as u64 && all >= asked => Need::Judged { held: kept, fixed: 0, read, of },
+            _ if asked > budget as u64 => Need::AtLeast(asked),
+            _ => return e,
+        };
+        // A read by type says its own refusal: what it needs goes with it.
+        if let Some(split) = split {
+            split.note_need(need);
         }
+        needing(e, need)
     });
     Some(result.and_then(|batch| {
         use crate::memory::allocation_block as block;
