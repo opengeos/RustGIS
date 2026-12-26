@@ -238,7 +238,8 @@ impl Chart {
                         // share of the turn, fading to zero at the pixel's border so it never
                         // spills into a neighbouring pixel on the far side of the apex.
                         let at_centre = most_of(1.0 - 2.0 * most_of(x.abs(), py.abs()), 0.0);
-                        let share = most_of(if s.wide { 1.0 - both } else { both }, s.turn * at_centre);
+                        let share =
+                            if s.wide { 1.0 - most_of(both, (1.0 - s.turn) * at_centre) } else { most_of(both, s.turn * at_centre) };
                         *fill = disc * share;
                         // The outline: the arc between the edges, and both edges as far as the rim.
                         let arc = if inside { (d - r).abs() * slant(x / d, py / d) } else { f32::INFINITY };

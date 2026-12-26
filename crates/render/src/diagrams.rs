@@ -1526,7 +1526,7 @@ mod tests {
     /// slices' blended edges; a bar chart's on a bar far lower than its pixel-wide outline, whose
     /// top and bottom the paths stroke over each other), the most it differs on average over the
     /// pixels the chart touches, and that at the largest size drawn on the pixels.
-    const PIE_LARGEST: u8 = 105;
+    const PIE_LARGEST: u8 = 92;
     const BAR_LARGEST: u8 = 80;
     const MEAN: f64 = 2.2;
     const TOP_MEAN: f64 = 1.5;
@@ -1537,17 +1537,19 @@ mod tests {
     #[test]
     fn a_pie_centred_on_a_pixel_fills_that_pixel_as_its_paths_do() {
         // Every slice's edges cross the middle of the pixel at the centre: the pixel still takes
-        // the slices, not the ground through them.
-        for n in 2..=6usize {
+        // the slices, not the ground through them (including when a wide slice is drawn last).
+        let cases: &[&[f64]] = &[&[1.0, 1.0], &[1.0; 3], &[1.0; 4], &[1.0; 5], &[1.0; 6], &[1.0, 100.0, 259.0]];
+        for slices in cases {
             let d = DiagramSettings { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..settings(DiagramKind::Pie) };
-            let values = categories(&vec![1.0; n]);
-            let (paths, pixels) = paths_and_pixels(&d, &values, n as f64, 8.0, 24.5, 24.5, 1.0);
+            let values = categories(slices);
+            let total: f64 = slices.iter().sum();
+            let (paths, pixels) = paths_and_pixels(&d, &values, total, 8.0, 24.5, 24.5, 1.0);
             let at = (24 * 48 + 24) * 4;
             let (p, q) = (&paths.pixmap().data()[at..at + 4], &pixels.pixmap().data()[at..at + 4]);
             let most = p.iter().zip(q).map(|(u, v)| u.abs_diff(*v)).max().unwrap();
             let from_ground = q.iter().zip(GROUND).map(|(u, v)| u.abs_diff(v)).max().unwrap();
-            eprintln!("{n} slices at the centre: paths {p:?}, pixels {q:?}");
-            assert!(from_ground > 20 && most <= CENTRE_LARGEST, "{n} slices: paths {p:?}, pixels {q:?}");
+            eprintln!("{slices:?} at the centre: paths {p:?}, pixels {q:?}");
+            assert!(from_ground > 20 && most <= CENTRE_LARGEST, "{slices:?}: paths {p:?}, pixels {q:?}");
         }
     }
 
