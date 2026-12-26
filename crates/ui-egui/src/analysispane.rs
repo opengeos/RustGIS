@@ -1321,10 +1321,11 @@ pub(crate) fn georef_scan_movable(app: &RustGisApp) -> Option<(u32, (u64, u64), 
     Some((layer.id, (app.session.map().instance_id(), layer.instance_id()), raster.placement?))
 }
 
-/// Whether the view lets a scan be moved by hand: the flat map, looking straight down, with the tool that drags (a drag
-/// elsewhere is the tool's own). On a globe or a tilted map the box on the screen is not the box in degrees.
+/// Whether the view lets a scan be moved by hand: the flat map, facing north and looking straight down, with the Explore tool
+/// (a drag off the scan pans with it; Select draws a box and the other tools have their own). On a globe, a turned or a tilted
+/// map the box on the screen is not the box in degrees.
 pub(crate) fn georef_move_view_ok(app: &RustGisApp) -> bool {
-    georef_move_flat(app) && matches!(app.session.tool, rustgis_engine::Tool::Explore | rustgis_engine::Tool::Select)
+    georef_move_flat(app) && app.session.tool == rustgis_engine::Tool::Explore
 }
 
 /// The map is flat, faces north and looks straight down.
@@ -1357,8 +1358,8 @@ pub(crate) fn georef_toggle_move(app: &mut RustGisApp) {
         return;
     }
     let Some((_, key, _)) = georef_scan_movable(app) else { return };
-    // A drag is the Explore tool's or Select's: with another tool the mode would be on and do nothing.
-    if !matches!(app.session.tool, rustgis_engine::Tool::Explore | rustgis_engine::Tool::Select)
+    // The Explore tool pans with a drag off the scan: with Select a drag off it is a box, with another tool the tool's own.
+    if app.session.tool != rustgis_engine::Tool::Explore
         && let Err(why) = app.run("tool.set", json!({"tool": "explore"}))
     {
         app.workflow.error = Some(why);
@@ -5973,17 +5974,22 @@ mod tests {
         assert!(app.workflow.georef_move.is_none());
     }
 
-    /// #5876: Move Scan takes the tool that drags (a drag is another tool's with Measure), and works on the flat map looking
-    /// straight down only: on a globe or a tilted map the box on the screen is not the box in degrees.
+    /// #5876: Move Scan takes the Explore tool (a drag off the scan is a box with Select and the tool's own with Measure), and
+    /// works on the flat map facing north and looking straight down only: on a globe, a turned or a tilted map the box on the
+    /// screen is not the box in degrees.
     #[test]
     fn move_scan_chooses_a_dragging_tool_and_needs_the_flat_map() {
         let mut app = RustGisApp::with_sample();
         let scan = a_scan(&mut app);
         app.run_ui("ui.georeference", &json!({"layer": scan})).unwrap();
-        app.run("tool.set", json!({"tool": "measure"})).unwrap();
-        georef_toggle_move(&mut app);
-        assert_eq!(app.session.tool, rustgis_engine::Tool::Explore, "the toggle chooses the tool that drags");
-        assert!(georef_move_active(&app).is_some());
+        for tool in ["measure", "select"] {
+            georef_move_settle(&mut app);
+            app.workflow.georef_move = None;
+            app.run("tool.set", json!({"tool": tool})).unwrap();
+            georef_toggle_move(&mut app);
+            assert_eq!(app.session.tool, rustgis_engine::Tool::Explore, "{tool}: the toggle chooses the tool that pans");
+            assert!(georef_move_active(&app).is_some(), "{tool}");
+        }
         app.session.map_mut().camera.pitch = 30.0;
         assert!(georef_move_active(&app).is_none(), "tilted");
         georef_move_settle(&mut app);

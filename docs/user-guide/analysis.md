@@ -2939,8 +2939,8 @@ commands described here aren't on the tab or part of the extension, and run whet
   coordinates of its own). Esc drops a drag under way and, as it chooses the Explore tool, ends the mode. The scan stays a scan: it reopens where it was left and Apply still
   fits it from its file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
   Move Scan needs the flat map facing north and looking straight down (it is off on the globe, on a turned map and
-  on a tilted one, where a box on the screen is not a box in degrees) and chooses the Explore tool, as a drag is
-  another tool's with Measure, say.
+  on a tilted one, where a box on the screen is not a box in degrees) and chooses the Explore tool, as a drag off the
+  scan is a box with Select and another tool's with Measure, say.
   The mode ends when its button is pressed again, a tool or another layer or section is chosen, or **Pick on Map** or a
   row's **Edit** is started; a drag outside the scan pans the map as always. The phone interface doesn't show the pane.
 

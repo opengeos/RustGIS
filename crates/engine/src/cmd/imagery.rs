@@ -385,9 +385,8 @@ fn scan_box_param(p: &Value) -> Result<[f64; 4], String> {
 
 /// `raster.moveScan`: lays a scan over another longitude/latitude box (#5876). It stays a scan: its placement is the new
 /// box, so it reopens there and a fit starts again from its file, which `raster.georeference` with an extent doesn't leave.
-/// The pixels get an allocation of their own: a copy while Undo holds the old ones (it always does, as the command runs after
-/// its snapshot), at the speed of a memory copy. It runs on the UI thread: the copy is one block with no loop to look at Cancel
-/// in, and it is refused up front when the room left (256 MiB when the computer doesn't say, as in the browser) can't hold it.
+/// No pixel is copied: the raster that describes where the scan lies is a new one, and it shares its bands with the one Undo
+/// holds (`Bands` is copy on write), so the command is a few field writes and runs on the UI thread with nothing to cancel.
 fn move_scan(s: &mut Session, p: &Value) -> CmdResult {
     let name = raster_name(s.map(), p)?.to_string();
     let bbox = scan_box_param(p)?;
@@ -401,11 +400,6 @@ fn move_scan(s: &mut Session, p: &Value) -> CmdResult {
     let held = rl.data.as_ref().ok_or_else(|| format!("{name}: its pixels aren't loaded"))?.preview_ok("moving the scan");
     if rl.placement.is_none() || held.georeferenced {
         return Err(format!("{name} is not a scan laid over the map: only one with no coordinates of its own is moved"));
-    }
-    // Undo holds the old pixels, so the new ones are a copy: not past what the computer has left.
-    let bytes = held.bands.iter().map(|b| b.data.len() as u64 * 4).sum::<u64>();
-    if Arc::strong_count(held) > 1 && rustgis_data::memory::room_now().unwrap_or(256 << 20) < bytes {
-        return Err(format!("{name}: not enough memory to move the scan; close what isn't needed first"));
     }
     let rl = s.map_mut().layer_mut(id).and_then(|l| l.raster.as_mut()).ok_or("no such layer")?;
     let (data, placed) =
