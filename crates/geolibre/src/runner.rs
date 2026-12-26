@@ -473,6 +473,7 @@ const WINDOWS_COMMAND_LINE: usize = 32_767;
 
 /// Refuses a run of tool `id` whose command line Windows won't take: the program, the tool and
 /// `argv` as [`Command`] writes them there, quoted and escaped (#5949).
+/// A batch file named as the runner goes through `cmd.exe`, which this doesn't measure.
 fn fits_windows_command_line(exe: &Path, id: &str, argv: &[String]) -> Result<(), String> {
     // The program is always quoted.
     let program = exe.as_os_str().to_string_lossy().encode_utf16().count() + 2;
@@ -522,24 +523,6 @@ fn stop_reason(live: &dyn Fn() -> Result<(), String>) -> Option<String> {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-
-    /// A command line Windows would refuse is refused first, with its length, up to the unit
-    /// (#5949). Quotes and spaces make it longer than the values.
-    #[test]
-    fn a_command_line_past_windows_limit_is_refused() {
-        assert_eq!(windows_quoted_len("abc"), 3);
-        assert_eq!(windows_quoted_len(""), 2);
-        assert_eq!(windows_quoted_len("a b"), 5);
-        assert_eq!(windows_quoted_len(r#"{"a":1}"#), 9);
-        assert_eq!(windows_quoted_len(r#"a\"b"#), 6);
-        assert_eq!(windows_quoted_len(r"a b\"), 7);
-        assert_eq!(windows_quoted_len("😀"), 2);
-        // `"g" t ` and the NUL are 7 units.
-        let fits = |n: usize| fits_windows_command_line(Path::new("g"), "t", &["x".repeat(n)]);
-        assert_eq!(fits(WINDOWS_COMMAND_LINE - 7), Ok(()));
-        let e = fits(WINDOWS_COMMAND_LINE - 6).unwrap_err();
-        assert!(e.starts_with("t: its command line is 32768 characters"), "{e}");
-    }
 
     /// The desktop's pinned release, the browser's `geolibre-wasm` version and the user guide's
     /// release link move together.
@@ -674,6 +657,24 @@ mod tests {
 #[cfg(test)]
 mod portable_tests {
     use super::*;
+
+    /// A command line Windows would refuse is refused first, with its length, up to the unit
+    /// (#5949). Quotes and spaces make it longer than the values.
+    #[test]
+    fn a_command_line_past_windows_limit_is_refused() {
+        assert_eq!(windows_quoted_len("abc"), 3);
+        assert_eq!(windows_quoted_len(""), 2);
+        assert_eq!(windows_quoted_len("a b"), 5);
+        assert_eq!(windows_quoted_len(r#"{"a":1}"#), 9);
+        assert_eq!(windows_quoted_len(r#"a\"b"#), 6);
+        assert_eq!(windows_quoted_len(r"a b\"), 7);
+        assert_eq!(windows_quoted_len("😀"), 2);
+        // `"g" t ` and the NUL are 7 units.
+        let fits = |n: usize| fits_windows_command_line(Path::new("g"), "t", &["x".repeat(n)]);
+        assert_eq!(fits(WINDOWS_COMMAND_LINE - 7), Ok(()));
+        let e = fits(WINDOWS_COMMAND_LINE - 6).unwrap_err();
+        assert!(e.starts_with("t: its command line is 32768 characters"), "{e}");
+    }
 
     /// A stopped run is refused before attempting even an invalid executable. This also keeps
     /// every busy-file retry behind the same cancellation check.
