@@ -38,7 +38,7 @@ A layer's source said its polygons lie on the left of their rings, and the file 
 
 **Where you see it:** running a GeoLibre tool on a layer whose source says so, which is given GeoJSON; exporting a layer read from GeoParquet that declares `orientation: counterclockwise`, or from SQL Server geography, whose polygons have rings looping around a pole; Merge where only some of its inputs say so; Copy, whose GeoJSON text doesn't say it; and Paste of features copied in this session into a layer that doesn't say what their source does (pasting GeoJSON text from elsewhere says nothing, as the text declares no side). Each counts only the rings that would be read as another side.
 
-**What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it.
+**What to do:** Cut such rings at 180 degrees and close them along the pole on the side meant before exporting, or save the project, which keeps it. For a GeoLibre tool, cut them in the layer before running it: the tool is given GeoJSON, whatever the project keeps.
 
 ### `dropped.extra-attributes` { #dropped.extra-attributes }
 
