@@ -479,8 +479,15 @@ pub(in crate::cmd::layout) fn scale_box_basis(s: &Session, li: usize) -> Option<
     let l = s.project.layouts.get(li)?;
     let named = |name: &str| l.elements.iter().find(|e| e.name == name);
     let (bar, written) = (named("Scale Bar")?, named("Scale")?);
-    let (ElementKind::ScaleBar { frame, .. }, ElementKind::Text { text, size, bold, case, .. }) = (&bar.kind, &written.kind) else {
+    let (ElementKind::ScaleBar { frame, .. }, ElementKind::Text { text, size, bold, case, markup, .. }) = (&bar.kind, &written.kind) else {
         return None;
+    };
+    // Without its marks (#5198), all of it as wide as its boldest part.
+    let (text, bold) = if *markup {
+        let read = rustgis_map::layout::read_markup(text);
+        (read.plain(), read.faces(*bold, false).iter().any(|f| f.0))
+    } else {
+        (text.clone(), *bold)
     };
     let fr = l.element(*frame)?;
     let ElementKind::MapFrame { map, center, scale, .. } = &fr.kind else { return None };
@@ -493,9 +500,9 @@ pub(in crate::cmd::layout) fn scale_box_basis(s: &Session, li: usize) -> Option<
         bar_id: bar.id,
         bar: bar.kind.clone(),
         text_id: written.id,
-        text: text.clone(),
+        text,
         size: *size,
-        bold: *bold,
+        bold,
         case: *case,
     })
 }

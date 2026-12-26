@@ -186,6 +186,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             let mut title_row = 0.0;
             // The lines a justified text spreads to its box's right edge (#5198), by index.
             let mut spread = Vec::new();
+            // The looks a marked text's lines are drawn in (#5198), by index; none for the rest.
+            let mut looks = Vec::new();
             // `fits`: how many of its lines the element draws, when it decides that itself.
             let (s, size, face, align, spacing, title, broken, fits, block) = match &e.kind {
                 ElementKind::Text {
@@ -205,14 +207,16 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     case,
                     outline,
                     fill,
+                    markup,
                     ..
-                } if rustgis_map::layout::text_shows(*color, *fill, *outline) => {
+                } if rustgis_map::layout::text_shows(*color, *fill, *outline) || *markup && marked_shows(t, *fill) => {
                     let style = text_style(*bold, *italic, *font, font_name.as_deref(), *align, *letter_spacing)
                         .with_block(*valign, *line_spacing)
                         .justified(*justify);
                     // Its lines as they are drawn: in its case, a wrapped text's broken to its box.
                     let s;
-                    (s, spread) = drawn_lines(expand(t, layout, info, first), *case, *wrap, e.w, *size, style);
+                    let filled = |t: &str| expand(t, layout, info, first);
+                    DrawnText { s, spread, looks } = drawn_text(t, *markup, filled, *case, *wrap, e.w, *size, style);
                     (
                         s,
                         *size as f32,
@@ -326,9 +330,10 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     }
                     continue;
                 }
-                let ink = text::styled_bounds(line, px, face, spacing * 1.33 * ppp);
+                let line = Line::new(line, looks.get(i));
+                let ink = line.bounds(px, face, spacing * 1.33 * ppp);
                 // A spread line's ink ends on its box's right edge.
-                let spreads = spread.get(i) == Some(&true) && spread_pieces(line, r.width(), px, face, spacing * 1.33 * ppp).is_some();
+                let spreads = spread.get(i) == Some(&true) && spread_line(line, r.width(), px, face, spacing * 1.33 * ppp).is_some();
                 off_page |= ink.is_some_and(|ink| {
                     let left = match align {
                         TextAlign::Left => r.x(),

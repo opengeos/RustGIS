@@ -2,6 +2,9 @@
 //! each page, headings kept with what follows, long text split between pages), with a page
 //! number footer. Layout sections are drawn as whole pages by the layout renderer.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use rustgis_map::layout::Layout;
 use rustgis_map::report::{Block, Doc};
 use rustgis_map::{Map, Rgba};
@@ -99,15 +102,43 @@ pub fn wrap_lines(s: &str, w: f64, width: impl Fn(&str) -> f64, max: usize) -> V
 /// [`wrap_lines`], each line with whether the wrap broke it off its paragraph (#5198): true when
 /// more of the same line of `s` follows it, false for a paragraph's last line.
 pub fn wrap_lines_marked(s: &str, w: f64, width: impl Fn(&str) -> f64, max: usize) -> Vec<(String, bool)> {
-    let past = |out: &[(String, bool)]| out.len() > max;
-    let keep = |out: &mut Vec<(String, bool)>, line: String, broken: bool| {
-        if out.len() < max || line.chars().any(|c| !c.is_whitespace()) {
+    let lines = wrap_ranges(s, w, |line| width(&joined(s, line)), max);
+    lines.into_iter().map(|(line, broken)| (joined(s, &line).into_owned(), broken)).collect()
+}
+
+/// The words of `s` at `line`, a space between each two.
+pub(crate) fn joined<'a>(s: &'a str, line: &[Range<usize>]) -> Cow<'a, str> {
+    let word = |r: &Range<usize>| s.get(r.clone()).unwrap_or_default();
+    match line {
+        [one] => Cow::Borrowed(word(one)),
+        many => {
+            let mut out = String::new();
+            for (i, r) in many.iter().enumerate() {
+                out.push_str(if i > 0 { " " } else { "" });
+                out.push_str(word(r));
+            }
+            Cow::Owned(out)
+        }
+    }
+}
+
+/// [`wrap_lines_marked`], each line as where its words are in `s` (drawn with a space between each
+/// two, [`joined`]), for a text whose parts are drawn in looks of their own (#5198).
+pub(crate) fn wrap_ranges(s: &str, w: f64, width: impl Fn(&[Range<usize>]) -> f64, max: usize) -> Vec<(Vec<Range<usize>>, bool)> {
+    let past = |out: &[(Vec<Range<usize>>, bool)]| out.len() > max;
+    let keep = |out: &mut Vec<(Vec<Range<usize>>, bool)>, line: Vec<Range<usize>>, broken: bool| {
+        if out.len() < max || joined(s, &line).chars().any(|c| !c.is_whitespace()) {
             out.push((line, broken));
         }
     };
+    // Where a piece of `s` is in it.
+    let at = |piece: &str| {
+        let start = piece.as_ptr() as usize - s.as_ptr() as usize;
+        start..start + piece.len()
+    };
     let mut out = Vec::new();
     'text: for para in s.lines() {
-        let mut line = String::new();
+        let mut line: Vec<Range<usize>> = Vec::new();
         for word in words(para) {
             if past(&out) {
                 break 'text;
@@ -126,7 +157,7 @@ pub fn wrap_lines_marked(s: &str, w: f64, width: impl Fn(&str) -> f64, max: usiz
                 let (mut fits, mut probe) = (1, 2);
                 let mut over = loop {
                     let p = prefix(probe);
-                    if width(p) > w {
+                    if width(&[at(p)]) > w {
                         break probe;
                     }
                     if p.len() == word.len() {
@@ -139,7 +170,7 @@ pub fn wrap_lines_marked(s: &str, w: f64, width: impl Fn(&str) -> f64, max: usiz
                 }
                 while over - fits > 1 {
                     let mid = (fits + over) / 2;
-                    if width(prefix(mid)) > w {
+                    if width(&[at(prefix(mid))]) > w {
                         over = mid;
                     } else {
                         fits = mid;
@@ -149,7 +180,7 @@ pub fn wrap_lines_marked(s: &str, w: f64, width: impl Fn(&str) -> f64, max: usiz
                     keep(&mut out, std::mem::take(&mut line), true);
                 }
                 let piece = prefix(fits);
-                keep(&mut out, piece.to_string(), true);
+                keep(&mut out, vec![at(piece)], true);
                 word = &word[piece.len()..];
                 if out.len() >= max {
                     word = word.trim_start();
@@ -158,12 +189,11 @@ pub fn wrap_lines_marked(s: &str, w: f64, width: impl Fn(&str) -> f64, max: usiz
             if word.is_empty() {
                 continue;
             }
-            let next = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
-            if !line.is_empty() && width(&next) > w {
+            line.push(at(word));
+            if line.len() > 1 && width(&line) > w {
+                line.pop();
                 keep(&mut out, std::mem::take(&mut line), true);
-                line = word.to_string();
-            } else {
-                line = next;
+                line.push(at(word));
             }
         }
         keep(&mut out, line, false);
