@@ -1321,17 +1321,18 @@ pub(crate) fn georef_scan_movable(app: &RustGisApp) -> Option<(u32, (u64, u64), 
     Some((layer.id, (app.session.map().instance_id(), layer.instance_id()), raster.placement?))
 }
 
-/// Whether the view lets a scan be moved by hand: the flat map, facing north and looking straight down, with the Explore tool
+/// Whether the view lets a scan be moved by hand: the Web Mercator map, facing north and looking straight down, with the Explore tool
 /// (a drag off the scan pans with it; Select draws a box and the other tools have their own). On a globe, a turned or a tilted
 /// map the box on the screen is not the box in degrees.
 pub(crate) fn georef_move_view_ok(app: &RustGisApp) -> bool {
     georef_move_flat(app) && app.session.tool == rustgis_engine::Tool::Explore
 }
 
-/// The map is flat, faces north and looks straight down.
+/// The map is Web Mercator, faces north and looks straight down. Any other projection bends meridians or parallels, and the
+/// box read from two corners would not be the one the preview shows.
 fn georef_move_flat(app: &RustGisApp) -> bool {
     let m = app.session.map();
-    !m.projection.is_globe() && m.camera.pitch == 0.0 && m.camera.bearing == 0.0
+    m.projection == rustgis_engine::map::Projection::WebMercator && m.camera.pitch == 0.0 && m.camera.bearing == 0.0
 }
 
 /// The scan being moved by hand, with the box it lies over, while the toggle is on and all it needs holds: the section
@@ -3236,7 +3237,7 @@ pub fn workflows(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
                         .add_enabled(flat, egui::Button::selectable(on, tl!("Move Scan")))
                         .on_hover_text(tl!("Drag the scan over the map to move it, or a corner of it to scale it"))
                         .on_disabled_hover_text(tl!(
-                            "Move Scan needs the flat map facing north and looking straight down: leave the globe, Reset North and level the tilt"
+                            "Move Scan needs the Web Mercator map facing north and looking straight down: leave the globe or another projection, Reset North and level the tilt"
                         ));
                     if button.clicked() {
                         georef_toggle_move(app);
@@ -6002,6 +6003,15 @@ mod tests {
         assert!(georef_move_active(&app).is_some());
         app.session.map_mut().projection = rustgis_engine::map::Projection::Globe;
         assert!(georef_move_active(&app).is_none(), "a globe");
+        // Another flat projection bends meridians or parallels: two corners would not give back the box the preview shows.
+        for code in ["robinson", "EPSG:32613"] {
+            app.session.map_mut().projection = rustgis_engine::map::Projection::Custom(code.into());
+            assert!(georef_move_active(&app).is_none(), "{code}");
+        }
+        app.session.map_mut().projection = rustgis_engine::map::Projection::Engineering;
+        assert!(georef_move_active(&app).is_none(), "a local plane");
+        app.session.map_mut().projection = rustgis_engine::map::Projection::WebMercator;
+        assert!(georef_move_active(&app).is_some(), "Web Mercator again");
     }
 
     /// #5876: a pick or a row's Edit that waits for clicks is ended by turning Move Scan on, and a pick or an Edit turns it off:
