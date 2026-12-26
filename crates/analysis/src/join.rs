@@ -441,6 +441,52 @@ impl MergeAcc {
     }
 
     /// Merges the next match's value, in match order.
+    /// The heap bytes it holds: a held value's text, or `join`'s text by its capacity, and the
+    /// delimiter.
+    pub fn held_bytes(&self) -> usize {
+        let text = |v: &Value| if let Value::Text(t) = v { t.capacity() } else { 0 };
+        self.delimiter.capacity().saturating_add(match &self.state {
+            MergeAccState::First { value, .. } | MergeAccState::Last { value } => text(value),
+            MergeAccState::MinMax { best, .. } => best.as_ref().map_or(0, text),
+            MergeAccState::Join { text, .. } => text.capacity(),
+            _ => 0,
+        })
+    }
+
+    /// [`MergeAcc::push`], with what it grows by charged to `kept` before it is allocated, and
+    /// what a replaced value held released: refused with `way_out` past its limit.
+    pub fn push_kept(&mut self, v: ValueRef<'_>, kept: &rustgis_data::memory::Kept, way_out: &str) -> Result<(), String> {
+        if let MergeAccState::Join { text, any } = &mut self.state {
+            if !v.is_null() {
+                let value = v.to_string();
+                let delimiter = if *any { self.delimiter.len() } else { 0 };
+                kept.reserve_str(text, delimiter.saturating_add(value.len()), way_out)?;
+                if *any {
+                    text.push_str(&self.delimiter);
+                }
+                text.push_str(&value);
+                *any = true;
+            }
+            return Ok(());
+        }
+        // The rest hold one value at most: its text is charged first, and what it changed by
+        // settled after.
+        let before = self.held_bytes();
+        let incoming = match v {
+            ValueRef::Text(t) => t.len(),
+            _ => 0,
+        };
+        kept.charge(incoming, way_out)?;
+        self.push(v);
+        let after = self.held_bytes();
+        match after.cmp(&before.saturating_add(incoming)) {
+            std::cmp::Ordering::Less => kept.release(before.saturating_add(incoming) - after),
+            std::cmp::Ordering::Greater => kept.charge(after - before.saturating_add(incoming), way_out)?,
+            std::cmp::Ordering::Equal => {}
+        }
+        Ok(())
+    }
+
     pub fn push(&mut self, v: ValueRef<'_>) {
         match &mut self.state {
             MergeAccState::First { seen, value } => {

@@ -2123,7 +2123,7 @@ fn read_at_once(src: &dyn FeatureSource) -> Result<Batch> {
 }
 
 fn too_many_at_once(info: &SourceInfo, count: u64) -> DataError {
-    DataError::Format(format!("{}: the layer has {count} features, more than the {MAX_LIMIT} read at once", info.name))
+    DataError::Format(format!("{}: the layer has {count} features, more than the {MAX_LIMIT} {READ_AT_ONCE}", info.name))
 }
 
 fn check_read_at_once_count(info: &SourceInfo) -> Result<()> {
@@ -2145,7 +2145,7 @@ fn check_read_at_once_summary(info: &SourceInfo, batch: &Batch, rows: usize) -> 
     }
     // Preserve Load All Features' conservative refusal when the source cannot give a count.
     if info.count.is_none() && rows >= MAX_LIMIT {
-        return Err(DataError::Format(format!("{}: the layer has more features than the {MAX_LIMIT} read at once", info.name)));
+        return Err(DataError::Format(format!("{}: the layer has more features than the {MAX_LIMIT} {READ_AT_ONCE}", info.name)));
     }
     Ok(())
 }
@@ -2260,6 +2260,10 @@ fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>
 /// What a refused whole read advises ([`whole_read_refusal`]), so a caller that is already clipping
 /// can say instead what would let it read less.
 pub const WHOLE_READ_ADVICE: &str = "Clip or filter it first";
+
+/// The words a reader's refusal of more than it reads at once ends a count with ("more than the
+/// 10,000,000 read at once"), so a caller can tell a refusal for size from other errors.
+pub const READ_AT_ONCE: &str = "read at once";
 
 /// Where the whole-read budget is changed.
 pub fn budget_setting() -> &'static str {

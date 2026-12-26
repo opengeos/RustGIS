@@ -167,11 +167,16 @@ impl RowBitmap {
         Self::default()
     }
 
-    /// Room for rows `0..new_len`, or an error when the memory isn't there.
-    pub fn try_grow(&mut self, new_len: usize) -> Result<(), String> {
+    /// Room for rows `0..new_len`, its growth charged to `kept` when it is kept across a run's
+    /// pieces, or an error when the memory isn't there.
+    pub fn try_grow(&mut self, new_len: usize, kept: Option<&rustgis_data::memory::Kept>) -> Result<(), String> {
+        const NO_ROOM: &str = "not enough memory to hold the selection bitmap; filter or clip the layer first";
         let need = new_len.div_ceil(64);
-        if need > self.words.len() {
-            self.words.try_reserve(need - self.words.len()).map_err(|_| "not enough memory to hold the selection bitmap".to_string())?;
+        if let Some(extra) = need.checked_sub(self.words.len()).filter(|&e| e > 0) {
+            match kept {
+                Some(kept) => kept.reserve(&mut self.words, extra, NO_ROOM)?,
+                None => self.words.try_reserve(extra).map_err(|_| NO_ROOM.to_string())?,
+            }
             self.words.resize(need, 0);
         }
         Ok(())
@@ -326,6 +331,12 @@ pub trait Inputs {
     /// gives the layer with no features, its fields and system as whole. `None` where the layer
     /// is read whole, as by default. An error of `visit`'s ends the read and is returned.
     fn pieces(&self, _layer: &str, _visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        None
+    }
+    /// The one budget a run reading a layer in pieces ([`Inputs::pieces`]) charges what it keeps
+    /// across them to, shared with what the inputs keep of the pieces themselves (the read rows'
+    /// ids). `None` where nothing is read in pieces; a tool then plans its own.
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
         None
     }
     /// The rings that loop around a pole in the pieces [`Inputs::pieces`] gave of `layer`, and the
@@ -1489,6 +1500,9 @@ impl Inputs for LoopsRead<'_> {
             counts.push((key, (rings, features)));
         }
         done
+    }
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
+        self.inner.kept()
     }
     fn pieces_pole_loops(&self, layer: &str) -> Option<(usize, usize)> {
         // What the pieces this read left around a pole; the inputs' own count, of the pieces as

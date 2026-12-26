@@ -7701,9 +7701,9 @@ fn select_rows_on(
     hit: impl Fn(&Geometry) -> Result<bool, String> + Sync,
 ) -> Result<(Output, usize, usize, usize), String> {
     let (mut bitmap, mut total, mut without) = (crate::RowBitmap::new(), 0usize, 0usize);
-    let mut scan = |piece: &Dataset, counted: bool| -> Result<(), String> {
+    let mut scan = |piece: &Dataset, counted: bool, kept: Option<&rustgis_data::memory::Kept>| -> Result<(), String> {
         let len = piece.features.len();
-        bitmap.try_grow(total.saturating_add(len))?;
+        bitmap.try_grow(total.saturating_add(len), kept)?;
         let t = threads.unwrap_or_else(|| crate::parallel::threads_for(len, PARALLEL_FEATURES));
         let found = crate::parallel::try_map_by(
             len,
@@ -7727,6 +7727,8 @@ fn select_rows_on(
     // there: refused in the same words, with the count of all of them, once all are read.
     let (mut past, polar) = (0usize, crate::convert::plane() != crate::convert::Plane::Own);
     let name = p.get("input").filter(|v| !v.is_number()).map(|_| s(p, "input"));
+    // The run's budget for the bitmap, or one planned when the first piece comes.
+    let own_kept = std::cell::OnceCell::new();
     let pieced = name.and_then(|name| {
         inp.pieces(name, &mut |piece| {
             if polar {
@@ -7735,7 +7737,8 @@ fn select_rows_on(
                     return Ok(());
                 }
             }
-            crate::control::uncounted(|| scan(piece, false))
+            let kept = inp.kept().unwrap_or_else(|| own_kept.get_or_init(rustgis_data::memory::Kept::new));
+            crate::control::uncounted(|| scan(piece, false, Some(kept)))
         })
     });
     let output = match pieced {
@@ -7745,7 +7748,7 @@ fn select_rows_on(
         }
         None => {
             crate::control::begin(ds.features.len());
-            scan(ds, true)?;
+            scan(ds, true, None)?;
             Output::Selection { layer: ds.name.clone(), rows: bitmap.to_vec() }
         }
     };
@@ -13095,12 +13098,44 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     let keeps_each = !one_best && (op_many || (mode == JoinMatch::WithinDistance && !merges.is_empty()));
     let values_of =
         |from: &Dataset, jr: usize| -> Vec<Value> { join_field_indices.iter().map(|&ji| from.features.value(jr, ji).to_value()).collect() };
-    // What the matches kept across pieces may hold before the run is refused.
-    let held_limit = rustgis_data::memory::planned(64 << 20, usize::MAX, 1);
-    // Adds a target's matches in `from`, found in that order, to what it has gathered. `held`
-    // counts the bytes of the matches kept, when they are kept until every piece is read.
-    let gather = |g: &mut Gathered, from: &Dataset, matches: Vec<(usize, Option<f64>)>, held: Option<&mut usize>| -> Result<(), String> {
-        let mut held = held;
+    // What a pieced run keeps of the matches is charged to the run's budget ([`Inputs::kept`]),
+    // by capacity and before it is allocated: each target's [`Gathered`], the values of its
+    // lead and of the matches it keeps, and its merge rules' state.
+    const KEEP_WAY_OUT: &str = "Spatial Join: what it keeps for each target doesn't fit in memory; filter or clip the join layer first";
+    // The bytes `values_of(from, jr)` will hold.
+    let values_bytes = |from: &Dataset, jr: usize| -> usize {
+        join_field_indices
+            .iter()
+            .map(|&ji| {
+                let text = match from.features.value(jr, ji) {
+                    ValueRef::Text(t) => t.len(),
+                    _ => 0,
+                };
+                std::mem::size_of::<Value>().saturating_add(text)
+            })
+            .sum()
+    };
+    let held_of = |values: &Vec<Value>| -> usize {
+        values.capacity().saturating_mul(std::mem::size_of::<Value>()).saturating_add(values.iter().map(value_text_bytes).sum::<usize>())
+    };
+    // Makes the values of `jr` in `from` a target's lead, charging them and releasing the lead's.
+    let lead_with = |g: &mut Gathered, from: &Dataset, score: Option<f64>, jr: usize, kept: Option<&rustgis_data::memory::Kept>| {
+        if let Some(kept) = kept {
+            kept.charge(values_bytes(from, jr), KEEP_WAY_OUT)?;
+            if let Some((_, old)) = &g.lead {
+                kept.release(held_of(old));
+            }
+        }
+        g.lead = Some((score, values_of(from, jr)));
+        Ok::<(), String>(())
+    };
+    // Adds a target's matches in `from`, found in that order, to what it has gathered: kept until
+    // every piece is read, charged to `kept`, when there is one.
+    let gather = |g: &mut Gathered,
+                  from: &Dataset,
+                  matches: Vec<(usize, Option<f64>)>,
+                  kept: Option<&rustgis_data::memory::Kept>|
+     -> Result<(), String> {
         for (jr, score) in matches {
             if one_best {
                 // A later piece's match replaces the best only when strictly better: of equally
@@ -13111,24 +13146,15 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                     _ => g.lead.is_none(),
                 };
                 if better {
-                    g.lead = Some((score, values_of(from, jr)));
+                    lead_with(g, from, score, jr, kept)?;
                 }
                 g.count = 1;
             } else if keeps_each {
-                let values = values_of(from, jr);
-                if let Some(held) = held.as_deref_mut() {
-                    // The values, and the room the target's list grows by, doubling as a push would.
-                    let grow = if g.each.len() == g.each.capacity() { g.each.capacity().max(4) } else { 0 };
-                    let bytes = values.iter().map(|v| std::mem::size_of::<Value>().saturating_add(value_text_bytes(v))).sum::<usize>();
-                    *held =
-                        held.saturating_add(bytes).saturating_add(grow.saturating_mul(std::mem::size_of::<(Option<f64>, Vec<Value>)>()));
-                    if *held > held_limit || g.each.try_reserve_exact(grow).is_err() {
-                        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
-                            "Spatial Join: the matches to keep for each target don't fit in memory; filter or clip the join layer first",
-                        ));
-                    }
+                if let Some(kept) = kept {
+                    kept.charge(values_bytes(from, jr), KEEP_WAY_OUT)?;
+                    kept.reserve(&mut g.each, 1, KEEP_WAY_OUT)?;
                 }
-                g.each.push((score, values));
+                g.each.push((score, values_of(from, jr)));
                 g.count += 1;
             } else {
                 // Within a distance's first match is the nearest: of equally near, the first.
@@ -13137,16 +13163,25 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                     _ => g.lead.is_none(),
                 };
                 if first {
-                    g.lead = Some((score, values_of(from, jr)));
+                    lead_with(g, from, score, jr, kept)?;
                 }
-                if g.merged.is_empty() {
-                    g.merged = merges
-                        .iter()
-                        .map(|m| crate::join::MergeAcc::new(m, join.fields.get(m.field).map_or(FieldType::Text, |f| f.ty)))
-                        .collect();
+                if g.merged.is_empty() && !merges.is_empty() {
+                    if let Some(kept) = kept {
+                        kept.reserve(&mut g.merged, merges.len(), KEEP_WAY_OUT)?;
+                    }
+                    g.merged.extend(
+                        merges.iter().map(|m| crate::join::MergeAcc::new(m, join.fields.get(m.field).map_or(FieldType::Text, |f| f.ty))),
+                    );
+                    if let Some(kept) = kept {
+                        kept.charge(g.merged.iter().map(crate::join::MergeAcc::held_bytes).sum(), KEEP_WAY_OUT)?;
+                    }
                 }
                 for (m, acc) in merges.iter().zip(&mut g.merged) {
-                    acc.push(from.features.value(jr, m.field));
+                    let v = from.features.value(jr, m.field);
+                    match kept {
+                        Some(kept) => acc.push_kept(v, kept, KEEP_WAY_OUT)?,
+                        None => acc.push(v),
+                    }
                 }
                 g.count += 1;
             }
@@ -13228,12 +13263,17 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
 
     // A join layer read a piece at a time is matched a piece at a time: each target's matches are
     // gathered as the pieces come, and its row written once every piece is read. The reader counts
-    // the progress then, as for Clip.
+    // the progress then, as for Clip. A match that fails ends the run as its piece is read, so the
+    // error names the first failing target met in the pieces' order, where a run of the whole
+    // layer names the first in the targets' order.
     let join_name = p.get("join").filter(|v| !v.is_number()).map(|_| s(p, "join"));
     let (mut past, polar) = (0usize, crate::convert::plane() != crate::convert::Plane::Own);
-    let (mut gathered, mut read, mut held) = (Vec::<Gathered>::new(), 0usize, 0usize);
+    let (mut gathered, mut read) = (Vec::<Gathered>::new(), 0usize);
+    // The run's budget, or one planned when the first piece comes where the inputs have none.
+    let own_kept = std::cell::OnceCell::new();
     let pieced = join_name.and_then(|name| {
         inp.pieces(name, &mut |piece| {
+            let kept = inp.kept().unwrap_or_else(|| own_kept.get_or_init(rustgis_data::memory::Kept::new));
             let len = piece.features.len();
             // The run checked the latitudes of the layer's rows before it started, and these
             // weren't there: refused in the same words, with the count of all of them.
@@ -13244,6 +13284,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 }
             }
             if gathered.is_empty() {
+                kept.reserve(&mut gathered, target_rows.len(), KEEP_WAY_OUT)?;
                 gathered.resize_with(target_rows.len(), Gathered::default);
             }
             let (all, base) = ((0..len).collect::<Vec<usize>>(), read);
@@ -13252,7 +13293,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 match_targets(piece, &all, base, &mut |start, batch, matched| {
                     for (g, matches) in gathered.iter_mut().skip(start).take(batch.len()).zip(matched) {
                         if let Some(matches) = matches? {
-                            gather(g, piece, matches, Some(&mut held))?;
+                            gather(g, piece, matches, Some(kept))?;
                         }
                     }
                     Ok(())
@@ -26367,6 +26408,75 @@ mod tests {
                     assert_eq!(pieced_res.messages, loaded_res.messages, "messages mismatch for {p} threads={threads:?}");
                 }
             }
+        }
+    }
+
+    /// What a pieced Spatial Join keeps across pieces is charged to the run's budget in each way it
+    /// keeps matches: Closest's lead, the text a one to one `join` merge builds, and one to many's
+    /// matches. Past the budget the run is refused with the way out.
+    #[test]
+    fn pieced_spatial_join_keeps_what_it_gathers_within_the_run_budget() {
+        struct Budgeted {
+            whole: Map,
+            source: Dataset,
+            kept: rustgis_data::memory::Kept,
+        }
+        impl Inputs for Budgeted {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.whole.dataset(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                self.whole.selection(layer)
+            }
+            fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+                if layer != "pts" {
+                    return None;
+                }
+                for start in (0..self.source.features.len()).step_by(3) {
+                    let mut piece = Dataset::new("pts", self.source.geometry_type, self.source.fields.clone());
+                    for i in start..(start + 3).min(self.source.features.len()) {
+                        let f = self.source.features.row(i).unwrap();
+                        piece.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
+                    }
+                    if let Err(e) = visit(&piece) {
+                        return Some(Err(e));
+                    }
+                }
+                Some(Ok(()))
+            }
+            fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
+                Some(&self.kept)
+            }
+        }
+        let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![Field::new("pid", FieldType::Integer)]);
+        polys.push(Some(sq(0.0, 0.0, 1.0)), vec![Value::Int(1)]);
+        let mut pts = Dataset::new("pts", GeometryType::Point, vec![Field::new("tag", FieldType::Text)]);
+        for _ in 0..30 {
+            pts.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![Value::Text("x".repeat(100))]);
+        }
+        let run = |p: &Json, limit: usize| {
+            let whole = Map(HashMap::from([
+                ("polys".to_string(), polys.clone()),
+                ("pts".to_string(), Dataset::new("pts", GeometryType::Point, pts.fields.clone())),
+            ]));
+            let inp = Budgeted { whole, source: pts.clone(), kept: rustgis_data::memory::Kept::within(limit) };
+            spatial_join_on(&inp, p, Some(1)).map(|_| ())
+        };
+        // Each budget holds the target's `Gathered`, and for the one to one merge its lead and
+        // merge state too, but not what the matches would grow: the 30 matches' text joined
+        // (about 3 KB), Closest's 132-byte lead, one to many's 30 kept matches.
+        let cases = [
+            (
+                serde_json::json!({"target": "polys", "join": "pts", "match": "Intersects", "merge": [{"field": "tag", "rule": "join", "delimiter": ","}]}),
+                2000,
+            ),
+            (serde_json::json!({"target": "polys", "join": "pts", "match": "Closest"}), std::mem::size_of::<Gathered>() + 40),
+            (serde_json::json!({"target": "polys", "join": "pts", "match": "Intersects", "operation": "Join one to many"}), 2000),
+        ];
+        for (p, limit) in &cases {
+            run(p, 1 << 20).unwrap();
+            let refused = run(p, *limit).unwrap_err();
+            assert!(refused.contains("filter or clip the join layer first"), "{p}: {refused}");
         }
     }
 
