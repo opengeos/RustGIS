@@ -1068,15 +1068,22 @@ fn a_geolibre_input_says_which_side_of_its_rings_is_lost() {
     });
     let (spec, meta) = spec_of(&manifest).unwrap();
     let mut f = Fixture::new();
-    for left in [false, true] {
+    // Westward, the left of an 80° N ring is the far side; eastward it is the cap, the smaller side
+    // whichever way it is read, so nothing is lost. A layer held in a polar projection is the same.
+    let (west, east) = ([0.0, -90.0, 180.0, 90.0, 0.0], [0.0, 90.0, 180.0, -90.0, 0.0]);
+    let cases = [(false, west, None, 0), (true, west, None, 1), (true, east, None, 0), (true, west, Some(Crs::Epsg(3413)), 1)];
+    for (left, lons, held, said) in cases {
         f.points = Dataset::new("pts", rustgis_data::GeometryType::Polygon, vec![]);
-        let ring = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        let ring = lons.iter().map(|x| Coord::new(*x, 80.0)).collect();
         f.points.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
         f.points.polygon_on_left = left;
+        if let Some(crs) = held {
+            f.points.hold_in(crs).unwrap();
+        }
         let job = prepare_with(&spec, &meta, &TakenNames(&f, &["PTS"]), &json!({"input":"pts;PTS"})).unwrap();
         let result = finish(&job, &mut [], &[], None);
         let sides: Vec<_> = result.losses.iter().filter(|m| m.code == LossCode::DroppedRingSide).collect();
-        assert_eq!(sides.len(), usize::from(left), "{sides:?}");
+        assert_eq!(sides.len(), said, "{lons:?} {held:?}: {sides:?}");
         assert!(sides.iter().all(|m| m.text.contains("of pts says") && m.text.contains("1 ring(s)")), "{sides:?}");
     }
 }

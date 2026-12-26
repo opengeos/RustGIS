@@ -942,24 +942,39 @@ const STAGING_SCALE_LIMIT: f64 = 0.005;
 struct InputFields {
     counted: std::collections::HashSet<*const Dataset>,
     changes: rustgis_data::io::FieldRenames,
-    /// The layers whose polygons lie on the left of their rings, how many of the rings staged go
-    /// around a pole, and the datasets looked at.
+    /// The layers whose polygons lie on the left of their rings, how many of the rings staged would
+    /// be read as another side, and the datasets looked at.
     left_rings: Vec<(String, usize)>,
     looked_at: std::collections::HashSet<*const Dataset>,
 }
 
 impl InputFields {
-    /// Counts the rings around a pole among the `rows` of the layer `name` (all of them when
-    /// empty) whose source says its polygons lie on the left of them (#1354): the GeoJSON staged
-    /// for a tool doesn't say so.
+    /// Counts the rings among the `rows` of the layer `name` (all of them when empty) that would
+    /// be read as another side once its source's statement that its polygons lie on the left of
+    /// their rings is gone (#1354): the GeoJSON staged for a tool doesn't say it. A layer held in
+    /// a projected system is looked at in longitude/latitude, as its rings are read.
     fn count_left_rings(&mut self, name: &str, ds: &Dataset, rows: &[usize]) {
-        if !ds.polygon_on_left || !self.looked_at.insert(std::ptr::from_ref(ds)) {
+        // A local engineering drawing has no poles.
+        if !ds.polygon_on_left || ds.coord_crs() == Crs::Engineering || !self.looked_at.insert(std::ptr::from_ref(ds)) {
             return;
         }
+        let from = (ds.coord_crs() != Crs::LonLat).then(|| ds.coord_crs().transformer().ok()).flatten();
+        let changes = |ring: &[Coord], hole: bool| match &from {
+            None => rustgis_geom::loop_changes_side(ring, hole),
+            Some(tf) => {
+                let ring: Option<Vec<Coord>> = ring.iter().map(|&c| tf.to_lonlat(c)).collect();
+                ring.is_some_and(|ring| rustgis_geom::loop_changes_side(&ring, hole))
+            }
+        };
         let count = if rows.is_empty() { ds.features.len() } else { rows.len() };
-        let row = |k: usize| if rows.is_empty() { Some(k) } else { rows.get(k).copied() };
-        let geometries = (0..count).filter_map(|k| row(k).and_then(|i| ds.features.geometry(i)));
-        let (rings, _) = rustgis_data::pole_loop_count(geometries);
+        let mut rings = 0usize;
+        for k in 0..count {
+            let row = if rows.is_empty() { Some(k) } else { rows.get(k).copied() };
+            let Some(Geometry::Polygon(polys)) = row.and_then(|i| ds.features.geometry(i)) else { continue };
+            for (n, ring) in polys.iter().flat_map(|rings| rings.iter().enumerate()) {
+                rings += usize::from(changes(ring, n > 0));
+            }
+        }
         if rings > 0 {
             self.left_rings.push((name.to_string(), rings));
         }
@@ -973,7 +988,7 @@ impl InputFields {
             Note::loss(
                 LossCode::DroppedRingSide,
                 format!(
-                    "{tool}: the source of {names} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole read as their smaller side by the tool"
+                    "{tool}: the source of {names} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole will be read as their smaller side by the tool"
                 ),
             )
         })
