@@ -377,16 +377,17 @@ fn a_trigger_on_a_table_with_heights_loses_none() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A trigger that takes the height of one vertex of a saved line and leaves the other's is said.
+/// A trigger that takes the height of one vertex of a saved line is said, though it gives another
+/// vertex one, so that the line has as many as before.
 #[test]
 fn a_trigger_stripping_one_vertex_of_its_height_is_said() {
     let dir = dir("trigger-strip-one");
     let path = dir.join("t.gpkg");
     let mut ds = Dataset::new("t", GeometryType::Polyline, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
-    let line = Geometry::Line(vec![vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0)]]);
-    let tall = |z: [f64; 2]| Some(Shape::with_zm(line.clone(), Zm::new(Some(z.to_vec()), None).unwrap()).unwrap());
+    let line = Geometry::Line(vec![vec![Coord::new(1.0, 1.0), Coord::new(2.0, 2.0), Coord::new(3.0, 3.0)]]);
+    let tall = |z: [f64; 3]| Some(Shape::with_zm(line.clone(), Zm::new(Some(z.to_vec()), None).unwrap()).unwrap());
     ds.push(None, vec![rustgis_data::Value::Text("a".into())]);
-    ds.features.set_shape(0, tall([5.0, 6.0]), &mut ZmDrops::default());
+    ds.features.set_shape(0, tall([5.0, 6.0, f64::NAN]), &mut ZmDrops::default());
     rustgis_data::io::write_path(&ds, &path).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
     let geom: String = conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
@@ -394,8 +395,8 @@ fn a_trigger_stripping_one_vertex_of_its_height_is_said() {
     thinned.extend(4326i32.to_le_bytes());
     thinned.push(1);
     thinned.extend(1002u32.to_le_bytes());
-    thinned.extend(2u32.to_le_bytes());
-    [1.0, 1.0, 9.0, 2.0, 2.0, f64::NAN].iter().for_each(|v| thinned.extend(v.to_le_bytes()));
+    thinned.extend(3u32.to_le_bytes());
+    [1.0, 1.0, 9.0, 2.0, 2.0, f64::NAN, 3.0, 3.0, 4.0].iter().for_each(|v| thinned.extend(v.to_le_bytes()));
     conn.execute_batch(&format!(
         r#"CREATE TABLE aside (thinned BLOB);
         CREATE TRIGGER thin AFTER UPDATE OF "{geom}" ON t WHEN (SELECT count(*) FROM aside) = 1 BEGIN
@@ -408,51 +409,104 @@ fn a_trigger_stripping_one_vertex_of_its_height_is_said() {
     let mut s = Session::new(Project::default());
     let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
     s.map_mut().editing.settings.enabled = true;
-    s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(0, tall([9.0, 6.0]), &mut ZmDrops::default());
+    s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(0, tall([9.0, 6.0, f64::NAN]), &mut ZmDrops::default());
     let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
     assert_eq!(said.len(), 1, "{said:?}");
     assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains("changed their geometry"), "{said:?}");
     let z = s.map().layer(id).unwrap().dataset.features.zm(0).and_then(Zm::z).map(<[f64]>::to_vec).unwrap();
-    assert!(z[0] == 9.0 && z[1].is_nan(), "{z:?}");
+    assert!(z[0] == 9.0 && z[1].is_nan() && z[2] == 4.0, "{z:?}");
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A saved row whose height the table is declared without, and which a trigger replaces with a row
-/// that has its own: the layer has that one, and nothing says the height left out stays in it.
+/// A row whose height the table is declared without, saved while a trigger gives the table's row a
+/// height of its own, in place or in a row that replaces it, or takes the row's place without any:
+/// the layer has the row as the table does, and says once that its own height is lost, not that it
+/// stays. So with a row the save adds.
 #[test]
-fn a_trigger_replacing_a_saved_row_with_its_own_heights_says_nothing_stayed() {
-    let dir = dir("trigger-own-heights");
+fn a_trigger_with_heights_of_its_own_for_a_saved_row_is_said_once() {
+    let point = Geometry::Point(Coord::new(1.0, 1.0));
+    let blob = |z: Option<f64>| {
+        let mut b = b"GP\0\x01".to_vec();
+        b.extend(4326i32.to_le_bytes());
+        b.push(1);
+        b.extend(if z.is_some() { 1001u32 } else { 1 }.to_le_bytes());
+        [1.0, 1.0].into_iter().chain(z).for_each(|v| b.extend(v.to_le_bytes()));
+        b
+    };
+    let replace = r#"INSERT OR REPLACE INTO t ("{key}", "{geom}", name) SELECT NEW."{key}", blob, 'rebuilt' FROM aside"#;
+    let update = r#"UPDATE t SET "{geom}" = (SELECT blob FROM aside) WHERE "{key}" = NEW."{key}""#;
+    for (event, does, stored, said_as) in [
+        ("UPDATE OF name", replace, Some(3.0), "a trigger replaced them"),
+        ("UPDATE OF name", update, Some(3.0), "changed their geometry"),
+        ("INSERT", replace, None, "a trigger replaced them"),
+        ("INSERT", update, Some(3.0), "changed their geometry"),
+    ] {
+        let dir = dir("trigger-own-heights");
+        let path = dir.join("t.gpkg");
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+        ds.push(Some(point.clone()), vec![rustgis_data::Value::Text("a".into())]);
+        rustgis_data::io::write_path(&ds, &path).unwrap();
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+        let geom: String =
+            conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
+        let does = does.replace("{key}", &key).replace("{geom}", &geom);
+        conn.execute_batch(&format!(
+            "CREATE TABLE aside (blob BLOB); CREATE TRIGGER own AFTER {event} ON t WHEN NEW.name = 'go' BEGIN {does}; END;"
+        ))
+        .unwrap();
+        conn.execute("INSERT INTO aside VALUES (?1)", [&blob(stored)]).unwrap();
+        drop(conn);
+        let mut s = Session::new(Project::default());
+        let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        s.map_mut().editing.settings.enabled = true;
+        let row = usize::from(event == "INSERT");
+        if row == 1 {
+            s.run("edit.addFeature", &json!({"layer": "T", "geometry": {"type": "Point", "coordinates": [1.0, 1.0]}})).unwrap();
+        }
+        let raised = Shape::with_zm(point.clone(), Zm::new(Some(vec![9.0]), None).unwrap()).unwrap();
+        s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(row, Some(raised), &mut ZmDrops::default());
+        s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "name", "value": "go"})).unwrap();
+        let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+        assert_eq!(said.len(), 1, "{event} {does}: {said:?}");
+        assert!(said[0].contains("1 feature(s) lost the Z or M values") && said[0].contains(said_as), "{event} {does}: {said:?}");
+        let z = s.map().layer(id).unwrap().dataset.features.zm(row).and_then(Zm::z).map(<[f64]>::to_vec);
+        assert_eq!(z, stored.map(|z| vec![z]), "{event} {does}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// A trigger that gives a row in x and y an infinite height: read back as missing, and said, once.
+#[test]
+fn a_trigger_writing_an_infinite_height_is_said() {
+    let dir = dir("trigger-infinite");
     let path = dir.join("t.gpkg");
     let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
-    let point = Geometry::Point(Coord::new(1.0, 1.0));
-    ds.push(Some(point.clone()), vec![rustgis_data::Value::Text("a".into())]);
+    ds.push(Some(Geometry::Point(Coord::new(1.0, 1.0))), vec![rustgis_data::Value::Text("a".into())]);
     rustgis_data::io::write_path(&ds, &path).unwrap();
     let conn = rusqlite::Connection::open(&path).unwrap();
-    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
     let geom: String = conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
+    let mut infinite = b"GP\0\x01".to_vec();
+    infinite.extend(4326i32.to_le_bytes());
+    infinite.push(1);
+    infinite.extend(1001u32.to_le_bytes());
+    [1.0, 1.0, f64::INFINITY].iter().for_each(|v| infinite.extend(v.to_le_bytes()));
     conn.execute_batch(&format!(
-        r#"CREATE TABLE aside (tall BLOB);
-        CREATE TRIGGER rebuild AFTER UPDATE OF name ON t WHEN NEW.name = 'go' BEGIN
-            INSERT OR REPLACE INTO t ("{key}", "{geom}", name) SELECT 1, tall, 'rebuilt' FROM aside;
-        END;"#
+        r#"CREATE TABLE aside (blob BLOB); CREATE TRIGGER own AFTER UPDATE OF name ON t WHEN NEW.name = 'go' BEGIN
+            UPDATE t SET "{geom}" = (SELECT blob FROM aside); END;"#
     ))
     .unwrap();
-    let mut tall = b"GP\0\x01".to_vec();
-    tall.extend(4326i32.to_le_bytes());
-    tall.push(1);
-    tall.extend(1001u32.to_le_bytes());
-    [1.0f64, 1.0, 3.0].iter().for_each(|v| tall.extend(v.to_le_bytes()));
-    conn.execute("INSERT INTO aside VALUES (?1)", [&tall]).unwrap();
+    conn.execute("INSERT INTO aside VALUES (?1)", [&infinite]).unwrap();
     drop(conn);
     let mut s = Session::new(Project::default());
-    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap();
     s.map_mut().editing.settings.enabled = true;
-    let raised = Shape::with_zm(point, Zm::new(Some(vec![9.0]), None).unwrap()).unwrap();
-    s.map_mut().layer_mut(id).unwrap().dataset.features.set_shape(0, Some(raised), &mut ZmDrops::default());
-    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "go"})).unwrap();
-    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
-    assert!(said.is_empty(), "{said:?}");
-    assert_eq!(s.map().layer(id).unwrap().dataset.features.zm(0).and_then(Zm::z), Some(&[3.0][..]));
+    for (value, says) in [("go", 1), ("again", 0)] {
+        s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": value})).unwrap();
+        let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+        assert_eq!(said.len(), says, "{value}: {said:?}");
+        assert!(said.iter().all(|n| n.contains("1 feature had infinite Z or M values")), "{said:?}");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 

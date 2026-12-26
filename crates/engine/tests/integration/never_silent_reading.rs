@@ -924,7 +924,14 @@ pub(super) fn cases(fixture_dir: &std::path::Path) -> Vec<Case> {
     out.extend([
         case("CityJSON: varying line heights", "a.city.json", cityjson(0), cityjson(5), Expect::Classified(LossCode::DroppedZm, "Z or M")),
         case("CityGML: varying line heights", "a.gml", citygml(0), citygml(5), Expect::Classified(LossCode::DroppedZm, "Z or M")),
-        case("GeoPackage: a height", "a.gpkg", gpkg(fixture_dir, false), gpkg(fixture_dir, true), Expect::Kept),
+        case("GeoPackage: a height", "a.gpkg", gpkg(fixture_dir, None), gpkg(fixture_dir, Some(3.0)), Expect::Kept),
+        case(
+            "GeoPackage: an infinite height",
+            "a.gpkg",
+            gpkg(fixture_dir, Some(3.0)),
+            gpkg(fixture_dir, Some(f64::INFINITY)),
+            Expect::Classified(LossCode::DroppedZm, "infinite Z or M values"),
+        ),
         case(
             "FlatGeobuf: a height",
             "a.fgb",
@@ -1039,9 +1046,10 @@ pub(super) fn raised() -> rustgis_engine::data::Dataset {
 
 /// An independently encoded ISO WKB point in a minimal GeoPackage. Do not use the 2D
 /// RustGIS exporter: it cannot produce the height whose loss this pair exercises.
-fn gpkg(dir: &std::path::Path, z: bool) -> Vec<u8> {
+fn gpkg(dir: &std::path::Path, z: Option<f64>) -> Vec<u8> {
     std::fs::create_dir_all(dir).unwrap();
-    let path = dir.join(if z { "xyz.gpkg" } else { "xy.gpkg" });
+    let path = dir.join(z.map_or("xy.gpkg".to_string(), |z| format!("xyz{z}.gpkg")));
+    let _ = std::fs::remove_file(&path);
     let c = rusqlite::Connection::open(&path).unwrap();
     c.execute_batch(
         "PRAGMA application_id = 1196444487;
@@ -1052,15 +1060,15 @@ fn gpkg(dir: &std::path::Path, z: bool) -> Vec<u8> {
          CREATE TABLE gpkg_geometry_columns (table_name TEXT, column_name TEXT, geometry_type_name TEXT, srs_id INTEGER, z TINYINT, m TINYINT);
          CREATE TABLE points (fid INTEGER PRIMARY KEY, geom BLOB);"
     ).unwrap();
-    c.execute("INSERT INTO gpkg_geometry_columns VALUES ('points', 'geom', 'POINT', 4326, ?1, 0)", [i32::from(z)]).unwrap();
+    c.execute("INSERT INTO gpkg_geometry_columns VALUES ('points', 'geom', 'POINT', 4326, ?1, 0)", [i32::from(z.is_some())]).unwrap();
     let mut blob = b"GP\x00\x01".to_vec();
     blob.extend(4326i32.to_le_bytes());
     blob.push(1); // Little-endian WKB, Point or PointZ.
-    blob.extend(if z { 1001u32 } else { 1u32 }.to_le_bytes());
+    blob.extend(if z.is_some() { 1001u32 } else { 1u32 }.to_le_bytes());
     blob.extend(1.0f64.to_le_bytes());
     blob.extend(2.0f64.to_le_bytes());
-    if z {
-        blob.extend(3.0f64.to_le_bytes());
+    if let Some(z) = z {
+        blob.extend(z.to_le_bytes());
     }
     c.execute("INSERT INTO points VALUES (1, ?1)", [&blob]).unwrap();
     c.close().unwrap();

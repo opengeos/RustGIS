@@ -896,7 +896,7 @@ impl GpkgSource {
         let part = keep_geometry && wkb::drops_members(body, &placed.geometry);
         let shape = if keep_geometry {
             // Its places are kept as the file has them, so each vertex keeps its height and measure.
-            let Some((shape, infinite)) = wkb::shape(placed.geometry, body) else { return Ok(Row::Bad) };
+            let (shape, infinite) = wkb::shape(placed.geometry, body)?;
             out.notes.count_infinite_zm(infinite.into());
             Some(shape)
         } else {
@@ -2263,7 +2263,7 @@ fn insert<'a>(
         let e = f.geometry().map_or(Extent::EMPTY, crate::Geometry::extent);
         // A list with no value in it isn't written: read back as none, it would leave the table
         // needing what the row lacks.
-        let zm = f.zm().map(crate::Zm::valued).transpose().map_err(|_| no_memory_for_zm())?.flatten();
+        let zm = f.zm().map(crate::Zm::valued).transpose().map_err(|_| wkb::no_memory_for_zm())?.flatten();
         held.add(f, zm.as_deref(), &e);
         if has_geom {
             row.push(f.geometry().map(|x| Sql::Blob(blob(x, zm.as_deref(), &e, multi_points, srs_id))).unwrap_or(Sql::Null));
@@ -2291,11 +2291,6 @@ fn insert<'a>(
         }
     }
     Ok(None)
-}
-
-/// Why a feature can't be written: its heights and measures can't be copied.
-fn no_memory_for_zm() -> DataError {
-    DataError::Format("not enough memory for the heights and measures of a feature".into())
 }
 
 /// A feature's box waiting to go into the spatial index, with its place along the Hilbert curve

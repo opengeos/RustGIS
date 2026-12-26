@@ -440,9 +440,12 @@ impl FeatureSource for GpkgMemSource {
                     return ControlFlow::Continue(());
                 }
                 let part = wkb::drops_members(body, &placed.geometry);
-                let Some((shape, infinite)) = wkb::shape(placed.geometry, body) else {
-                    skipped += 1;
-                    return ControlFlow::Continue(());
+                let (shape, infinite) = match wkb::shape(placed.geometry, body) {
+                    Ok(read) => read,
+                    Err(e) => {
+                        failed = Some(e);
+                        return ControlFlow::Break(());
+                    }
                 };
                 infinite_zm += u64::from(infinite);
                 // Integer keys, negative ones too, map to distinct ids.
@@ -563,9 +566,12 @@ impl GpkgMemSource {
                         return ControlFlow::Continue(());
                     }
                     lossy = wkb::drops_members(body, &placed.geometry).then_some(body);
-                    let Some((shape, infinite)) = wkb::shape(placed.geometry, body) else {
-                        out.skipped += 1;
-                        return ControlFlow::Continue(());
+                    let (shape, infinite) = match wkb::shape(placed.geometry, body) {
+                        Ok(read) => read,
+                        Err(e) => {
+                            failed = Some(e);
+                            return ControlFlow::Break(());
+                        }
                     };
                     out.notes.count_infinite_zm(infinite.into());
                     Some(shape)

@@ -31,15 +31,21 @@ pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
 /// `geometry`, which [`decode`] read from `bytes`, with the heights and measures `bytes` gives its
 /// vertices, and whether `bytes` has an infinite one, for the caller to say
 /// ([`crate::loss::Notes::count_infinite_zm`]). One that isn't a number (NaN or infinite) is none,
-/// and a geometry whose every height is none has no heights, likewise measures. `None` when there
+/// and a geometry whose every height is none has no heights, likewise measures. An error when there
 /// is no memory for them.
-pub(crate) fn shape(geometry: Geometry, bytes: &[u8]) -> Option<(Shape, bool)> {
+pub(crate) fn shape(geometry: Geometry, bytes: &[u8]) -> crate::Result<(Shape, bool)> {
     if !has_zm(bytes) {
-        return Some((Shape::flat(geometry), false));
+        return Ok((Shape::flat(geometry), false));
     }
     let mut reader = Reader::of_values(bytes);
-    let values = reader.geometry(0)??;
-    Some((shape_of(geometry, values)?, reader.infinite))
+    // It reads as it did for `geometry`, so only the lists can fail.
+    let shape = reader.geometry(0).flatten().and_then(|values| shape_of(geometry, values)).ok_or_else(no_memory_for_zm)?;
+    Ok((shape, reader.infinite))
+}
+
+/// Why a feature can't be read or written: there is no memory for its heights and measures.
+pub(crate) fn no_memory_for_zm() -> crate::DataError {
+    crate::DataError::Format("not enough memory for the heights and measures of a feature".into())
 }
 
 /// `geometry` with the heights and measures in `values`: the geometry read again by
@@ -50,16 +56,18 @@ fn shape_of(geometry: Geometry, values: Geometry) -> Option<Shape> {
         has_z |= !v.x.is_nan();
         has_m |= !v.y.is_nan();
     });
-    let list = |has: bool, of: fn(Coord) -> f64| -> Option<Option<Vec<f64>>> {
+    let list = |has: bool, of: fn(Coord) -> f64, lists: usize| -> Option<Option<Vec<f64>>> {
         if !has {
             return Some(None);
         }
         let mut list = Vec::new();
-        list.try_reserve_exact(values.coord_count()).ok()?;
+        list.try_reserve_exact(values.coord_count().saturating_mul(lists)).ok()?;
         values.for_each_coord(|v| list.push(of(v)));
         Some(Some(list))
     };
-    let (z, m) = (list(has_z, |v| v.x)?, list(has_m, |v| v.y)?);
+    // [`Zm::new`] adds the measures to the list of heights, which has room for both, so it takes no
+    // more memory.
+    let (z, m) = (list(has_z, |v| v.x, 1 + usize::from(has_m))?, list(has_m, |v| v.y, 1)?);
     drop(values);
     if z.is_none() && m.is_none() {
         return Some(Shape::flat(geometry));

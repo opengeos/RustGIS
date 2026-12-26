@@ -83,6 +83,8 @@ pub struct SavedRows {
     /// ([`crate::source::part_kept_note`]), except updated rows whose stored geometry the save left
     /// as it was: the load said those.
     pub part_kept: usize,
+    /// What else the rows read back lost, counted as [`SavedRows::part_kept`] is.
+    pub notes: crate::loss::Notes,
     /// Rows written, by key, whose heights (the first) or measures (the second) were left out: the
     /// table is declared without them.
     pub zm_left_out: HashMap<u64, (bool, bool)>,
@@ -200,9 +202,13 @@ impl EditTable {
             while let Some(row) = rows.next().map_err(err)? {
                 let id = row.get::<_, i64>(key).map_err(err)?.cast_unsigned();
                 let stored = row.get_ref(geom).map_err(err)?;
-                let Ok((geometry, part, infinite)) = self.geometry(stored, &Held::Own) else {
-                    out.skipped += 1;
-                    continue;
+                let (geometry, part, infinite) = match self.geometry(stored, &Held::Own) {
+                    Ok(read) => read,
+                    Err(Unread::NoMemory) => return Err(wkb::no_memory_for_zm()),
+                    Err(Unread::Unreadable | Unread::Unconverted) => {
+                        out.skipped += 1;
+                        continue;
+                    }
                 };
                 out.part_kept += usize::from(part);
                 out.notes.count_infinite_zm(infinite.into());
@@ -337,8 +343,9 @@ impl EditTable {
         let mut utc_dates = vec![0usize; fields.len()];
         let mut fine_dates = vec![0usize; fields.len()];
         let (mut unread_dates, mut rounded_dates, mut not_utf8) = (Vec::new(), Vec::new(), Vec::new());
-        // The stored geometry, hashed, of each updated row read with only some of its parts.
-        let mut parts_before = HashMap::new();
+        // The stored geometry, hashed, of each updated row read with only some of its parts or with
+        // an infinite height or measure.
+        let mut lossy_before = HashMap::new();
         let mut zm_left_out = HashMap::new();
         for (f, _) in &edits.updates {
             let row = current.get(&f.id.cast_signed()).ok_or_else(|| self.shape_error())?;
@@ -359,9 +366,9 @@ impl EditTable {
                 }
             }
             let old = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
-            let (stored, part, _) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
-            if part {
-                parts_before.insert(f.id.cast_signed(), fingerprint(std::iter::once(old)));
+            let (stored, part, infinite) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
+            if part || infinite {
+                lossy_before.insert(f.id.cast_signed(), fingerprint(std::iter::once(old)));
             }
             let (stored, held) = stored.map(Shape::into_parts).unzip();
             let held = held.flatten();
@@ -469,6 +476,7 @@ impl EditTable {
                     count_utc(&mut utc_dates, &mut fine_dates, i, attr, field.ty);
                 }
             }
+            feature_writes.expect_insert(new_key)?;
             let sql = format!("INSERT INTO {table} ({}) VALUES ({})", names.join(", "), vec!["?"; names.len()].join(", "));
             direct_changes += tx.execute(&sql, params_from_iter(args)).map_err(err)? as u64;
             let key = new_key;
@@ -507,6 +515,7 @@ impl EditTable {
         saved.deleted = edits.deletes.iter().filter(|(k, _)| !rows.contains_key(&k.cast_signed())).count();
         let mut features = Vec::with_capacity(keys.len());
         let mut part_kept = 0usize;
+        let mut notes = crate::loss::Notes::new();
         let originals = edits
             .updates
             .iter()
@@ -517,16 +526,18 @@ impl EditTable {
         for (original, k) in originals {
             let row = rows.get(&k).ok_or_else(|| DataError::Format(format!("row {k}: it was removed while saving")))?;
             let read_back = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
-            // The save writes no infinite height or measure ([`Zm::new`] refuses it), and the load
-            // said those the table had.
-            let (geometry, part, _) = self.geometry(read_back, how).map_err(|why| match (how, why) {
+            let (geometry, part, infinite) = self.geometry(read_back, how).map_err(|why| match (how, why) {
                 (Held::Other { crs, .. }, Unread::Unconverted) => {
                     DataError::Format(format!("row {k}: its stored geometry can't be converted to {}, so nothing was saved", crs.label()))
                 }
+                (_, Unread::NoMemory) => wkb::no_memory_for_zm(),
                 _ => DataError::Format(format!("row {k}: its stored geometry can't be read, so nothing was saved")),
             })?;
             // Said at the load, unless the save (a trigger) replaced it.
-            part_kept += usize::from(part && parts_before.get(&k) != Some(&fingerprint(std::iter::once(read_back))));
+            if (part || infinite) && lossy_before.get(&k) != Some(&fingerprint(std::iter::once(read_back))) {
+                part_kept += usize::from(part);
+                notes.count_infinite_zm(infinite.into());
+            }
             let mut feature = Feature::with_shape(k.cast_unsigned(), geometry, vec![Value::Null; fields.len()]);
             if let Some(original) = original {
                 for &i in &unstored_fields {
@@ -617,6 +628,7 @@ impl EditTable {
             rounded_dates,
             not_utf8,
             part_kept,
+            notes,
             zm_left_out,
         }))
     }
@@ -676,6 +688,7 @@ impl EditTable {
             (Held::Other { crs, .. }, Unread::Unconverted) => {
                 DataError::Format(format!("row {}: its stored geometry can't be converted to {}", id.cast_signed(), crs.label()))
             }
+            (_, Unread::NoMemory) => wkb::no_memory_for_zm(),
             _ => self.shape_error(),
         }
     }
@@ -692,7 +705,7 @@ impl EditTable {
             ValueRef::Blob(b) => {
                 let (_, body) = split_blob(b).ok_or(Unread::Unreadable)?;
                 let (g, part) = wkb::decode_parts(body).ok_or(Unread::Unreadable)?;
-                let (shape, infinite) = wkb::shape(g, body).ok_or(Unread::Unreadable)?;
+                let (shape, infinite) = wkb::shape(g, body).map_err(|_| Unread::NoMemory)?;
                 let (g, zm) = shape.into_parts();
                 let placed = match how {
                     Held::Own => Some(g),
@@ -718,7 +731,7 @@ impl EditTable {
         let Some(given) = given else { return Ok(None) };
         let z = self.z != 0 || held.is_some_and(|h| h.z().is_some());
         let m = self.m != 0 || held.is_some_and(|h| h.m().is_some());
-        given.only(z, m).map_err(|_| super::no_memory_for_zm())
+        given.only(z, m).map_err(|_| wkb::no_memory_for_zm())
     }
 
     /// `g`, with the heights and measures `zm` of its vertices, as the table stores it. For an
@@ -854,6 +867,8 @@ fn left_out(given: Option<&Zm>, kept: Option<&Zm>) -> Option<(bool, bool)> {
 
 #[derive(Clone, Copy, Default)]
 struct ResidentWrite {
+    /// A key the save gives a new row, not written yet: its first insert replaces nothing.
+    awaited: bool,
     changed: bool,
     replaced: bool,
 }
@@ -874,7 +889,15 @@ impl FeatureWrites {
         Ok(keys)
     }
 
-    /// Residents replaced by an INSERT or key-changing UPDATE trigger.
+    /// Watches `key`, which the save is about to insert, so a trigger that replaces the new row is
+    /// seen as one that replaces a resident is.
+    fn expect_insert(&self, key: i64) -> Result<()> {
+        let mut residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
+        residents.insert(key, ResidentWrite { awaited: true, ..Default::default() });
+        Ok(())
+    }
+
+    /// Residents, and rows the save inserted, replaced by an INSERT or key-changing UPDATE trigger.
     fn replaced(&self) -> Result<Vec<i64>> {
         let residents = self.residents.lock().map_err(|_| DataError::Format("GeoPackage write observer poisoned".into()))?;
         let mut keys: Vec<i64> = residents.iter().filter_map(|(&k, w)| w.replaced.then_some(k)).collect();
@@ -943,7 +966,7 @@ fn watch_feature_writes(conn: &Connection, table: &str, key: &str, residents: Ha
             && old != Some(key)
             && let Some(write) = residents.get_mut(&key)
         {
-            write.replaced = true;
+            write.replaced |= !std::mem::take(&mut write.awaited);
         }
         Ok(0_i64)
     })
@@ -1135,6 +1158,8 @@ enum Unread {
     Unreadable,
     /// It reads, but can't be given in the system the layer holds.
     Unconverted,
+    /// There is no memory for its heights and measures.
+    NoMemory,
 }
 
 /// How the edits' coordinates meet the table's ([`EditTable::save`]).
