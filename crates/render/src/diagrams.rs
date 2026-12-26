@@ -211,7 +211,7 @@ pub(crate) fn draw_all(
     // charts painted over in part, row by row (last first while the pass runs), with their bars
     // that are. A bar chart whose entry can't be had is drawn whole, which draws the same.
     let mut drawn: Vec<u64> = Vec::new();
-    let mut parts: Vec<(usize, u16)> = Vec::new();
+    let mut parts: Vec<(u32, u16)> = Vec::new();
     let mut values = Vec::new();
     let mut passed = false;
     if let Some(cover) = &mut cover
@@ -236,8 +236,12 @@ pub(crate) fn draw_all(
             let (all, part) = cover.covered(&chart, &values, total);
             if !all {
                 mark(&mut drawn);
-                if part != 0 && parts.try_reserve(1).is_ok() {
-                    parts.push((row, part));
+                // (A row past `u32` is drawn whole.)
+                if let Ok(key) = u32::try_from(row)
+                    && part != 0
+                    && parts.try_reserve(1).is_ok()
+                {
+                    parts.push((key, part));
                 }
                 cover.add(&chart, d, &values, total, opacity);
             }
@@ -267,12 +271,16 @@ fn draw_each(
     paused: bool,
     chart_at: &impl Fn(usize, &mut Vec<(f64, Rgba)>) -> Option<(f32, f32, f64)>,
     drawn: Option<&[u64]>,
-    parts: &[(usize, u16)],
+    parts: &[(u32, u16)],
 ) {
     let mut values = Vec::new();
     let mut one = |on: &mut Canvas, row: usize| {
         if let Some((x, y, total)) = chart_at(row, &mut values) {
-            let skip = parts.binary_search_by_key(&row, |p| p.0).map_or(0, |i| parts.get(i).map_or(0, |p| p.1));
+            let skip = u32::try_from(row)
+                .ok()
+                .and_then(|key| parts.binary_search_by_key(&key, |p| p.0).ok())
+                .and_then(|i| parts.get(i))
+                .map_or(0, |p| p.1);
             draw(on, x, y, d, &values, total, opacity, ppp, paused, skip);
         }
     };
@@ -335,11 +343,18 @@ impl Chart {
 /// A bar chart's box at (`x`, `y`), `size` pixels high with `n` bars, as [`bars`] lays it out
 /// (its background's, which holds its bars): left, top, right, bottom.
 fn bar_box(x: f32, y: f32, size: f32, n: usize) -> [f32; 4] {
+    let (_, gap, w) = bar_layout(size, n);
+    let (left, baseline) = (x - w / 2.0, y + size / 2.0);
+    [left - gap, baseline - size - gap, left + w + gap, baseline + gap]
+}
+
+/// A bar chart of `n` bars at `size` (see [`bars`]): each bar's width, the gap between two, and the
+/// width of the bars together. The cover ([`Cover`]) reads the chart's bars from it as they are
+/// drawn.
+fn bar_layout(size: f32, n: usize) -> (f32, f32, f32) {
     let n = n.max(1) as f32;
     let (bar, gap) = (size / n, size / 16.0);
-    let (w, baseline) = (bar * n + gap * (n - 1.0), y + size / 2.0);
-    let left = x - w / 2.0;
-    [left - gap, baseline - size - gap, left + w + gap, baseline + gap]
+    (bar, gap, bar * n + gap * (n - 1.0))
 }
 
 /// The pixels a canvas's diagrams drawn so far cover in full (see [`draw_all`]): a bit a pixel,
@@ -356,6 +371,38 @@ struct Cover {
     /// `width.div_ceil(64)` words a row.
     words: usize,
     bits: Vec<u64>,
+    /// Scratch for [`Cover::add`] and [`Cover::add_disc`], kept from chart to chart.
+    spokes: Vec<(f32, f32)>,
+    cut: Vec<(f32, f32)>,
+}
+
+/// Whether a pie's slices cover its disc, opaque all of them and making the whole turn, with the
+/// edges between them put in `spokes` as unit directions (none for one slice: a disc).
+fn seams(d: &DiagramSettings, values: &[(f64, Rgba)], total: f64, opaque: impl Fn(Rgba) -> bool, spokes: &mut Vec<(f32, f32)>) -> bool {
+    let mut from = d.start_angle;
+    let mut slices = 0;
+    for (v, colour) in values {
+        let sweep = (v / total * 360.0) as f32;
+        if sweep <= 0.0 {
+            continue;
+        }
+        if !opaque(*colour) {
+            return false;
+        }
+        slices += 1;
+        let a = (from - 90.0).to_radians();
+        spokes.push((a.cos(), a.sin()));
+        from += sweep;
+    }
+    // Short of the whole turn, a wedge is left empty.
+    if slices == 0 || from - d.start_angle < 360.0 - 1e-3 {
+        return false;
+    }
+    // One slice is a disc, with no edge across it.
+    if slices == 1 {
+        spokes.clear();
+    }
+    true
 }
 
 /// How far inside a fill's edge a pixel's nearest point must be for the pixel to count as covered:
@@ -366,6 +413,11 @@ const COVER_MARGIN: f32 = 0.75;
 /// to cover it in full: half a pixel's diagonal, and a quarter pixel more for tiny-skia's
 /// sub-pixel steps.
 const SEAM_CLEAR: f32 = 1.0;
+/// How far, as a share of its radius, what a pie's fill covers may lie from its circle: its arc's
+/// cubics (a quarter turn each) bulge out by up to 0.027%, and tiny-skia fills each as at most 64
+/// chords, falling in by up to 0.008%. Past a radius of a few thousand pixels (a print at a high
+/// resolution) that is more than the pixel each side the cover allows.
+const ARC_SLACK: f32 = 1e-3;
 
 impl Cover {
     /// For `on`'s pixels; `None` when the bits can't be had.
@@ -377,7 +429,7 @@ impl Cover {
         let mut bits = Vec::new();
         bits.try_reserve_exact(n).ok()?;
         bits.resize(n, 0);
-        Some(Cover { width, height, left: pad.left as f32, top: pad.top as f32, words, bits })
+        Some(Cover { width, height, left: pad.left as f32, top: pad.top as f32, words, bits, spokes: Vec::new(), cut: Vec::new() })
     }
 
     /// Whether every pixel `chart` can touch is covered; and, for a bar chart without a
@@ -386,7 +438,8 @@ impl Cover {
         let (x, y) = (c.x + self.left, c.y + self.top);
         match c.shape {
             Shape::Disc => {
-                let r = c.size + c.fringe;
+                // The arc's cubics run a little outside the circle (below 0.03% of the radius).
+                let r = c.size * (1.0 + ARC_SLACK) + c.fringe;
                 for row in self.rows(y - r, y + r) {
                     // The row's nearest point to the centre, and the run of the disc across it.
                     let row = row as f32;
@@ -400,9 +453,7 @@ impl Cover {
             }
             Shape::Box([l, t, r, b]) => (self.all_box(l + self.left, t + self.top, r + self.left, b + self.top, c.fringe), 0),
             Shape::Bars => {
-                let n = values.len();
-                let (bar, gap) = (c.size / n as f32, c.size / 16.0);
-                let w = bar * n as f32 + gap * (n as f32 - 1.0);
+                let (bar, gap, w) = bar_layout(c.size, values.len());
                 let (mut at, baseline) = (x - w / 2.0, y + c.size / 2.0);
                 let (mut all, mut part) = (true, 0u16);
                 for (k, (v, _)) in values.iter().enumerate() {
@@ -438,34 +489,15 @@ impl Cover {
         let (x, y) = (c.x + self.left, c.y + self.top);
         match d.kind {
             rustgis_map::DiagramKind::Pie => {
-                // The edges between slices, as unit directions; `None` when they don't cover.
-                let mut spokes: Vec<(f32, f32)> = Vec::new();
-                if !background {
-                    let mut from = d.start_angle;
-                    let mut slices = 0;
-                    for (v, colour) in values {
-                        let sweep = (v / total * 360.0) as f32;
-                        if sweep <= 0.0 {
-                            continue;
-                        }
-                        if !opaque(*colour) {
-                            return;
-                        }
-                        slices += 1;
-                        let a = (from - 90.0).to_radians();
-                        spokes.push((a.cos(), a.sin()));
-                        from += sweep;
-                    }
-                    // Short of the whole turn, a wedge is left empty.
-                    if slices == 0 || from - d.start_angle < 360.0 - 1e-3 {
-                        return;
-                    }
-                    // One slice is a disc, with no edge across it.
-                    if slices == 1 {
-                        spokes.clear();
-                    }
+                // The edges between slices, as unit directions, in a buffer kept from chart to chart.
+                let mut spokes = std::mem::take(&mut self.spokes);
+                spokes.clear();
+                // Without room for them nothing is marked: the charts under it are drawn.
+                let room = spokes.try_reserve(values.len()).is_ok();
+                if room && (background || seams(d, values, total, opaque, &mut spokes)) {
+                    self.add_disc(x, y, c.size, &spokes);
                 }
-                self.add_disc(x, y, c.size, &spokes);
+                self.spokes = spokes;
             }
             rustgis_map::DiagramKind::Bar => {
                 if background {
@@ -473,9 +505,7 @@ impl Cover {
                     self.add_box(l + self.left, t + self.top, r + self.left, b + self.top);
                     return;
                 }
-                let n = values.len();
-                let (bar, gap) = (c.size / n as f32, c.size / 16.0);
-                let w = bar * n as f32 + gap * (n as f32 - 1.0);
+                let (bar, gap, w) = bar_layout(c.size, values.len());
                 let (mut at, baseline) = (x - w / 2.0, y + c.size / 2.0);
                 for (v, colour) in values {
                     let h = (v / total) as f32 * c.size;
@@ -492,13 +522,19 @@ impl Cover {
     /// by [`COVER_MARGIN`], and farther than [`SEAM_CLEAR`] from each edge between slices: a ray from
     /// its centre along one of `spokes`, where two slices' anti-aliased edges meet.
     fn add_disc(&mut self, x: f32, y: f32, r: f32, spokes: &[(f32, f32)]) {
-        // A pixel's corner lies within half a diagonal of its centre.
-        let inner = r - COVER_MARGIN;
+        // A pixel's corner lies within half a diagonal of its centre. tiny-skia fills the arc's
+        // cubics as chords, which fall inside the circle by up to 0.008% of the radius.
+        let inner = r * (1.0 - ARC_SLACK) - COVER_MARGIN;
         let clear = SEAM_CLEAR;
         if inner <= 1.0 {
             return;
         }
-        let mut cut: Vec<(f32, f32)> = Vec::with_capacity(spokes.len());
+        let mut cut = std::mem::take(&mut self.cut);
+        // Without room for the cuts nothing is marked: the chart under it is drawn.
+        if cut.try_reserve(spokes.len()).is_err() {
+            self.cut = cut;
+            return;
+        }
         for row in self.rows(y - inner, y + inner) {
             let row = row as f32;
             let dy = row + 0.5 - y;
@@ -546,6 +582,7 @@ impl Cover {
             }
             self.set_centres(row, start, to, false);
         }
+        self.cut = cut;
     }
 
     /// Marks the pixels wholly inside the box from (`l`, `t`) to (`r`, `b`) by [`COVER_MARGIN`].
@@ -578,7 +615,7 @@ impl Cover {
     /// Marks pixels `from..to` of `row`.
     fn set(&mut self, row: f32, from: f32, to: f32) {
         let Some((row, from, to)) = self.span(row, from, to) else { return };
-        let words = &mut self.bits[row * self.words..(row + 1) * self.words];
+        let Some(words) = self.bits.get_mut(row * self.words..(row + 1) * self.words) else { return };
         for_words(from, to, |i, mask| {
             if let Some(w) = words.get_mut(i) {
                 *w |= mask;
@@ -769,10 +806,8 @@ fn bars(
     paused: bool,
     skip: u16,
 ) {
-    let n = values.len();
-    let (bar, gap) = (size / n as f32, size / 16.0);
-    let (w, baseline) = (bar * n as f32 + gap * (n as f32 - 1.0), y + size / 2.0);
-    let left = x - w / 2.0;
+    let (bar, gap, w) = bar_layout(size, values.len());
+    let (left, baseline) = (x - w / 2.0, y + size / 2.0);
     if let Some(bg) = d.background.filter(|c| c.a() > 0) {
         let mut pb = PathBuilder::new();
         rect(&mut pb, left - gap, baseline - size - gap, w + 2.0 * gap, size + 2.0 * gap);
@@ -1061,7 +1096,7 @@ mod tests {
         opacity: f32,
         rows: usize,
         chart_at: &impl Fn(usize, &mut Vec<(f64, Rgba)>) -> Option<(f32, f32, f64)>,
-    ) -> (Vec<u8>, Vec<u8>, usize) {
+    ) -> (Vec<u8>, Vec<u8>, usize, usize) {
         let mut culled = Canvas::new(w, h).unwrap();
         culled.fill_rect(
             tiny_skia::Rect::from_xywh(0.0, 0.0, w as f32, h as f32).unwrap(),
@@ -1078,20 +1113,22 @@ mod tests {
         );
         culled.begin_bands();
         BARS_LEFT_OUT.set(0);
-        let drawn = std::cell::Cell::new(0);
+        // Each call, and the row first asked for: the last row when a first pass runs.
+        let (asked, first) = (std::cell::Cell::new(0), std::cell::Cell::new(None));
         draw_all(&mut culled, rows, d, opacity, 1.25, false, &|i, out: &mut Vec<_>| {
-            let c = chart_at(i, out);
-            drawn.set(drawn.get() + 1);
-            c
+            asked.set(asked.get() + 1);
+            first.set(first.get().or(Some(i)));
+            chart_at(i, out)
         });
         culled.end_bands();
         whole.begin_bands();
         draw_each(&mut whole, rows, d, opacity, 1.25, false, chart_at, None, &[]);
         whole.end_bands();
-        // Each chart is asked for once a pass: with no first pass, none was left out. With the
-        // bars left out of charts drawn in part.
-        let hidden = if drawn.get() == rows { 0 } else { 2 * rows - drawn.get() + BARS_LEFT_OUT.get() };
-        (culled.pixmap().data().to_vec(), whole.pixmap().data().to_vec(), hidden)
+        // The charts left out: those the drawing pass didn't ask for after the first pass asked for
+        // every row (each row has a chart here). And the bars left out of charts drawn in part.
+        let passed = rows > 1 && first.get() == Some(rows - 1);
+        let charts = if passed { 2 * rows - asked.get() } else { 0 };
+        (culled.pixmap().data().to_vec(), whole.pixmap().data().to_vec(), charts, BARS_LEFT_OUT.get())
     }
 
     #[test]
@@ -1113,9 +1150,13 @@ mod tests {
                         background,
                         ..settings(kind)
                     };
-                    let (culled, whole, hidden) = both_ways(w, h, &d, 1.0, rows, &chart_at);
+                    let (culled, whole, charts, bars) = both_ways(w, h, &d, 1.0, rows, &chart_at);
                     assert!(culled == whole, "{kind:?} on {w}×{h} with {background:?} drew differently");
-                    assert!(hidden > rows / 8, "{kind:?} on {w}×{h}: only {hidden} charts or bars of {rows} charts were left out");
+                    // Without a background, a bar chart's bars are mostly left out one by one.
+                    let (least_charts, least_bars) =
+                        if kind == DiagramKind::Bar && background.is_none() { (0, rows / 8) } else { (rows / 8, 0) };
+                    assert!(charts > least_charts, "{kind:?} on {w}×{h} with {background:?}: only {charts} charts of {rows} were left out");
+                    assert!(bars >= least_bars, "{kind:?} on {w}×{h}: only {bars} bars were left out of charts drawn in part");
                 }
             }
         }
@@ -1141,10 +1182,53 @@ mod tests {
         for size in [20.0, rustgis_map::diagram::MAX_SIZE] {
             for kind in [DiagramKind::Pie, DiagramKind::Bar] {
                 let d = DiagramSettings { size: DiagramSize::Fixed(size), ..settings(kind) };
-                let (culled, whole, _) = both_ways(100, 100, &d, 1.0, 4, &near);
+                let (culled, whole, ..) = both_ways(100, 100, &d, 1.0, 4, &near);
                 assert!(culled == whole, "{kind:?} of size {size} drew differently");
             }
         }
+    }
+
+    #[test]
+    fn a_pie_thousands_of_pixels_across_leaves_out_only_what_it_covers() {
+        // A print's pie of radius 5,000 px whose edge crosses the canvas, over small pies along
+        // that edge, inside it and out: its arc's cubics stray past what a fixed margin allows.
+        let rows = 600;
+        let big = |i: usize, out: &mut Vec<(f64, Rgba)>| {
+            let total = if i == rows - 1 { 1_000.0 } else { 1.0 };
+            *out = vec![(total * 0.4, CATEGORY_COLORS[0]), (total * 0.6, CATEGORY_COLORS[1])];
+            if i == rows - 1 {
+                // 4,000 × 1.25 px: its edge at x = 150 on the middle row.
+                return Some((-4_850.0, 150.0, total));
+            }
+            // From 15 px inside the edge to 4 px past it.
+            let (along, across) = ((i % 30) as f32 * 10.0, (i / 30) as f32 - 15.0);
+            Some((150.0 + across - (along - 150.0).powi(2) / 10_000.0, along, total))
+        };
+        let d = DiagramSettings {
+            size: DiagramSize::Scaled { min_size: 3.0, max_size: 4_000.0, min: 1.0, max: 1_000.0 },
+            ..settings(DiagramKind::Pie)
+        };
+        let (culled, whole, charts, _) = both_ways(300, 300, &d, 1.0, rows, &big);
+        assert!(culled == whole, "drew differently");
+        assert!(charts > 0, "none of the small pies inside the big one was left out");
+    }
+
+    #[test]
+    fn charts_under_the_last_are_all_left_out() {
+        // Two small pies, and a large one over both (away from its centre, where its slices'
+        // edges meet): the two under it are left out.
+        let same = |i: usize, out: &mut Vec<(f64, Rgba)>| {
+            let total = if i == 2 { 100.0 } else { 2.0 };
+            *out = vec![(total * 0.4, CATEGORY_COLORS[0]), (total * 0.6, CATEGORY_COLORS[1])];
+            Some(if i == 2 { (50.0, 50.0, total) } else { (25.0 + i as f32, 50.0, total) })
+        };
+        let d = DiagramSettings {
+            size: DiagramSize::Scaled { min_size: 5.0, max_size: 40.0, min: 1.0, max: 100.0 },
+            ..settings(DiagramKind::Pie)
+        };
+        let (culled, whole, charts, bars) = both_ways(100, 100, &d, 1.0, 3, &same);
+        assert!(culled == whole, "drew differently");
+        assert_eq!((charts, bars), (2, 0));
     }
 
     #[test]
@@ -1167,13 +1251,13 @@ mod tests {
         let chart_at = crowd(300.0, 200.0, |_| vec![(2.0, CATEGORY_COLORS[0]), (3.0, CATEGORY_COLORS[1])]);
         // A layer's transparency, a clear slice, and labels: every chart is drawn.
         let d = settings(DiagramKind::Pie);
-        let (culled, whole, hidden) = both_ways(300, 200, &d, 0.5, 4000, &chart_at);
+        let (culled, whole, hidden, _) = both_ways(300, 200, &d, 0.5, 4000, &chart_at);
         assert!(culled == whole && hidden == 0, "{hidden} see-through charts were left out");
         let clear_slice = crowd(300.0, 200.0, |_| vec![(2.0, CATEGORY_COLORS[0]), (3.0, Rgba::new(0, 0, 0, 0))]);
-        let (culled, whole, hidden) = both_ways(300, 200, &d, 1.0, 4000, &clear_slice);
+        let (culled, whole, hidden, _) = both_ways(300, 200, &d, 1.0, 4000, &clear_slice);
         assert!(culled == whole && hidden == 0, "{hidden} charts with a clear slice were left out");
         let labelled = DiagramSettings { labels: DiagramLabel::Percent, ..settings(DiagramKind::Pie) };
-        let (culled, whole, hidden) = both_ways(300, 200, &labelled, 1.0, 4000, &chart_at);
+        let (culled, whole, hidden, _) = both_ways(300, 200, &labelled, 1.0, 4000, &chart_at);
         assert!(culled == whole && hidden == 0, "{hidden} labelled charts were left out");
     }
 
