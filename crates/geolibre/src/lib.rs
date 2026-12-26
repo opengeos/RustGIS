@@ -942,6 +942,42 @@ const STAGING_SCALE_LIMIT: f64 = 0.005;
 struct InputFields {
     counted: std::collections::HashSet<*const Dataset>,
     changes: rustgis_data::io::FieldRenames,
+    /// The layers whose polygons lie on the left of their rings, how many of the rings staged go
+    /// around a pole, and the datasets looked at.
+    left_rings: Vec<(String, usize)>,
+    looked_at: std::collections::HashSet<*const Dataset>,
+}
+
+impl InputFields {
+    /// Counts the rings around a pole among the `rows` of the layer `name` (all of them when
+    /// empty) whose source says its polygons lie on the left of them (#1354): the GeoJSON staged
+    /// for a tool doesn't say so.
+    fn count_left_rings(&mut self, name: &str, ds: &Dataset, rows: &[usize]) {
+        if !ds.polygon_on_left || !self.looked_at.insert(std::ptr::from_ref(ds)) {
+            return;
+        }
+        let count = if rows.is_empty() { ds.features.len() } else { rows.len() };
+        let row = |k: usize| if rows.is_empty() { Some(k) } else { rows.get(k).copied() };
+        let geometries = (0..count).filter_map(|k| row(k).and_then(|i| ds.features.geometry(i)));
+        let (rings, _) = rustgis_data::pole_loop_count(geometries);
+        if rings > 0 {
+            self.left_rings.push((name.to_string(), rings));
+        }
+    }
+
+    /// The one notice for all the layers counted, or `None` when no ring is affected.
+    fn ring_side_note(&self, tool: &str) -> Option<Note> {
+        let rings: usize = self.left_rings.iter().map(|(_, n)| n).sum();
+        let names = self.left_rings.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+        (rings > 0).then(|| {
+            Note::loss(
+                LossCode::DroppedRingSide,
+                format!(
+                    "{tool}: the source of {names} says its polygons lie on the left of their rings, which GeoJSON doesn't carry: {rings} ring(s) going around a pole read as their smaller side by the tool"
+                ),
+            )
+        })
+    }
 }
 
 /// A vector layer (its selection, if any) as GeoJSON in `crs`, converted from the system it is held
@@ -1168,6 +1204,7 @@ fn stage(
             let text = rustgis_data::io::to_csv(&lonlat).map_err(|e| format!("{value}: {e}"))?;
             return Ok(job.stage(value, "csv", text.into_bytes()));
         }
+        fields.count_left_rings(value, ds, inputs.selection(value));
         let (bytes, lost) = vector_bytes(ds, inputs.selection(value), stage_crs, tf, fields)?;
         if lost > 0 {
             job.notes.push(Note::loss(
@@ -1734,7 +1771,9 @@ fn prepare_with(spec: &ToolSpec, meta: &Meta, inputs: &dyn Inputs, params: &Valu
         job.outputs.push((PCA_REPORT.to_string(), free));
     }
     // One notice per kind, with a count.
+    let ring_side = fields.ring_side_note(spec.name);
     job.notes.extend(fields.changes.geojson_note(spec.name));
+    job.notes.extend(ring_side);
     if !renamed.is_empty() {
         job.notes.push(Note::plain(format!(
             "{}: {} output name(s) in use already, so numbered: {}",

@@ -1057,6 +1057,30 @@ fn geojson_input_renames_reach_the_geolibre_result() {
     }
 }
 
+/// Polygons said to lie on the left of their rings reach a tool as GeoJSON, which can't say so: a
+/// ring around a pole is said, once though the layer is given under two names (#5280).
+#[test]
+fn a_geolibre_input_says_which_side_of_its_rings_is_lost() {
+    let manifest = json!({
+        "id":"test_inputs", "display_name":"Test inputs", "category":"Vector", "summary":"",
+        "params":[{"name":"input","io_role":"input","data_kind":"vector","required":true,
+                   "schema":{"kind":"input","cardinality":"multiple"}}]
+    });
+    let (spec, meta) = spec_of(&manifest).unwrap();
+    let mut f = Fixture::new();
+    for left in [false, true] {
+        f.points = Dataset::new("pts", rustgis_data::GeometryType::Polygon, vec![]);
+        let ring = [0.0, -90.0, 180.0, 90.0, 0.0].iter().map(|x| Coord::new(*x, 80.0)).collect();
+        f.points.push(Some(Geometry::Polygon(vec![vec![ring]])), vec![]);
+        f.points.polygon_on_left = left;
+        let job = prepare_with(&spec, &meta, &TakenNames(&f, &["PTS"]), &json!({"input":"pts;PTS"})).unwrap();
+        let result = finish(&job, &mut [], &[], None);
+        let sides: Vec<_> = result.losses.iter().filter(|m| m.code == LossCode::DroppedRingSide).collect();
+        assert_eq!(sides.len(), usize::from(left), "{sides:?}");
+        assert!(sides.iter().all(|m| m.text.contains("of pts says") && m.text.contains("1 ring(s)")), "{sides:?}");
+    }
+}
+
 /// The browser's path, with no runner: prepare a run, then finish it from files a runner
 /// would have written.
 #[test]
