@@ -81,6 +81,7 @@ pub(crate) struct Sidecars {
     /// Whether a part written for the first time is named in upper case: the `.shp`'s extension is.
     upper: bool,
     /// Whether another `.shp` of the name in another case is there ([`taken_rank`]).
+    #[cfg(not(target_arch = "wasm32"))]
     paired: bool,
     parts: Vec<Part>,
 }
@@ -230,7 +231,16 @@ impl Sidecars {
                 Part { ext, found }
             })
             .collect();
-        (Sidecars { upper, file, paired, parts }, past)
+        (
+            Sidecars {
+                upper,
+                file,
+                #[cfg(not(target_arch = "wasm32"))]
+                paired,
+                parts,
+            },
+            past,
+        )
     }
 
     fn part(&self, ext: &str) -> Option<&Part> {
@@ -248,7 +258,9 @@ impl Sidecars {
     }
 
     /// Every ASCII spelling of the part `ext` beside the `.shp`, there or not, in the order its
-    /// entries are taken in: for a check that looks at each by name instead of listing the folder.
+    /// entries are taken in: for a check that looks at each by name instead of listing the folder
+    /// (the in-place reader's, which the browser doesn't have).
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn spellings_in_order(&self, ext: &str) -> Vec<PathBuf> {
         let mut spellings = case_spellings(ext);
         spellings.sort_by_key(|e| taken_rank(ext, e.as_bytes(), self.paired, self.upper));
