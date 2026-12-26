@@ -684,11 +684,18 @@ mod tests {
     /// reading the archive names (#4529).
     #[test]
     fn a_directory_names_members_by_their_unicode_path() {
+        let named = |archive: &[u8], flags: u16| {
+            let end = archive.len() - 22;
+            let central = u32::from_le_bytes(archive[end + 16..end + 20].try_into().unwrap()) as usize;
+            let mut records = archive[central..end].to_vec();
+            records[8..10].copy_from_slice(&flags.to_le_bytes());
+            Directory::parse(records, central as u64, 1).unwrap().entries[0].name.clone()
+        };
         let archive = crate::zip::with_unicode_path("legacy.geojson", "legacy.geojson", "café.geojson");
-        let end = archive.len() - 22;
-        let central = u32::from_le_bytes(archive[end + 16..end + 20].try_into().unwrap()) as usize;
-        let directory = Directory::parse(archive[central..end].to_vec(), central as u64, 1).unwrap();
-        assert_eq!(directory.entries[0].name, "café.geojson");
+        assert_eq!(named(&archive, 0), "café.geojson");
+        assert_eq!(named(&archive, 0x800), "legacy.geojson");
+        let stale = crate::zip::with_unicode_path("legacy.geojson", "renamed.geojson", "café.geojson");
+        assert_eq!(named(&stale, 0), "legacy.geojson");
     }
 
     #[test]

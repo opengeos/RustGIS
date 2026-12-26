@@ -1104,8 +1104,9 @@ any conversion and applies to every Shapefile in a ZIP; other formats keep their
 This adds a new layer, so existing layer edits and styles are not transferred.
 
 A member of a ZIP is named by its Info-ZIP Unicode Path field where it has a valid one, else by
-the name stored, read as UTF-8. Names stored in a code page such as Big5 without that field are
-garbled.
+the name stored, read as UTF-8. In a name stored in a code page such as Big5 without that field,
+the bytes that aren't UTF-8 become the replacement character (U+FFFD), and Add Data says how many
+names did.
 
 For Shapefiles in a ZIP, RustGIS matches decoded paths and base names ignoring ASCII case.
 If two members match the same `.shp`, `.dbf`, `.shx`, `.prj` or `.cpg` component, the entire

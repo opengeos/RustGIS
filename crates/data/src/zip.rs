@@ -541,15 +541,16 @@ fn spreadsheet_end(bytes: &[u8]) -> Result<Option<usize>, Failure> {
 }
 
 /// Info-ZIP Unicode Path (APPNOTE 4.6.9). zip 9.5.1 ignores the version byte and
-/// applies the last UTF-8 name whose checksum matches the original filename.
-fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8]) -> Option<&'a [u8]> {
+/// applies the last UTF-8 name whose checksum matches the original filename. `version_1` takes
+/// only a field of the one version the APPNOTE defines, as it asks.
+fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8], version_1: bool) -> Option<&'a [u8]> {
     let mut name = raw;
     let mut raw_crc = None;
     while !extra.is_empty() {
         let kind = u16_at(extra, 0)?;
         let end = 4 + u16_at(extra, 2)?;
         let field = extra.get(4..end)?;
-        if kind == 0x7075 {
+        if kind == 0x7075 && (!version_1 || field.first() == Some(&1)) {
             let checksum = u32_at(field, 1)?;
             let candidate = field.get(5..)?;
             if checksum == *raw_crc.get_or_insert_with(|| crc32(raw) as usize) && std::str::from_utf8(candidate).is_ok() {
@@ -565,7 +566,7 @@ fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8]) -> Option<&'a [u8]> {
 /// where the header's flags don't already call the name UTF-8 (bit 11) and the field's checksum is
 /// that of the name stored, else the name stored (#4529). A damaged extra field changes nothing.
 pub(crate) fn member_name(flags: usize, raw: &[u8], extra: &[u8]) -> String {
-    let name = if flags & 0x800 == 0 { effective_name(raw, extra).unwrap_or(raw) } else { raw };
+    let name = if flags & 0x800 == 0 { effective_name(raw, extra, true).unwrap_or(raw) } else { raw };
     String::from_utf8_lossy(name).into_owned()
 }
 
@@ -659,7 +660,7 @@ fn read_within_detail(
         let raw = bytes.get(at(46)?..name_end).ok_or_else(bad)?;
         let name = if spreadsheet {
             let extra = bytes.get(name_end..add(&[name_end, xl]).ok_or_else(bad)?).ok_or_else(bad)?;
-            String::from_utf8_lossy(effective_name(raw, extra).ok_or_else(bad)?).into_owned()
+            String::from_utf8_lossy(effective_name(raw, extra, false).ok_or_else(bad)?).into_owned()
         } else {
             // An extra field that runs past the archive changes no name.
             member_name(flags, raw, add(&[name_end, xl]).and_then(|end| bytes.get(name_end..end)).unwrap_or_default())
@@ -827,8 +828,9 @@ pub(crate) fn visit_entries(
         let (nl, xl, cl, local) = (field(28, false)?, field(30, false)?, field(32, false)?, field(42, true)?);
         let mut raw = vec![0; nl];
         dir.read_exact(&mut raw).map_err(|_| bad())?;
-        let mut extra = vec![0; xl];
-        dir.read_exact(&mut extra).map_err(|_| bad())?;
+        // A field said to run past the archive is read as far as it goes: it then changes no name.
+        let mut extra = Vec::new();
+        (&mut dir).take(xl as u64).read_to_end(&mut extra).map_err(|_| bad())?;
         dir.seek_relative(cl as i64).map_err(|_| bad())?;
         let name = member_name(flags, &raw, &extra);
         if name.ends_with('/') || !want(&name) {
@@ -1458,6 +1460,15 @@ mod tests {
         let central = u32_at(&utf8, utf8.len() - 22 + 16).unwrap();
         utf8[central + 8..central + 10].copy_from_slice(&0x800u16.to_le_bytes());
         assert_eq!(listed(&utf8), (raw.to_string(), vec![raw.to_string()]));
+
+        let mut newer = archive.clone();
+        newer[central + 46 + raw.len() + 4] = 2;
+        assert_eq!(listed(&newer), (raw.to_string(), vec![raw.to_string()]));
+
+        // An extra field said to run past the end still lists and reads the member.
+        let mut long = archive.clone();
+        long[central + 30..central + 32].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert_eq!(listed(&long), (raw.to_string(), vec![raw.to_string()]));
     }
 
     #[test]
