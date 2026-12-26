@@ -190,13 +190,7 @@ pub(crate) fn unpack_shapefile<S: crate::zip::Source + ?Sized>(
     parts: &UnpackedParts<'_>,
     budget: &mut usize,
 ) -> Result<Arc<UnpackWorkspace>, UnpackError> {
-    let entries = [
-        ("layer.shp", Some(parts.shp)),
-        ("layer.dbf", Some(parts.dbf)),
-        ("layer.shx", parts.shx),
-        ("layer.prj", parts.prj),
-        ("layer.cpg", parts.cpg),
-    ];
+    let entries = [("shp", Some(parts.shp)), ("dbf", Some(parts.dbf)), ("shx", parts.shx), ("prj", parts.prj), ("cpg", parts.cpg)];
     // Limits checked before any folder is made; `budget` changes only once it is unpacked.
     let mut room = *budget;
     let mut need = 0u64;
@@ -212,7 +206,7 @@ pub(crate) fn unpack_shapefile<S: crate::zip::Source + ?Sized>(
     let failed = |e: io::Error| UnpackError::Fallback(format!("writing the unpacked copy failed ({e})"));
     let mut buf = vec![0u8; CHUNK_BYTES];
     let mut written = 0u64;
-    for (file_name, entry) in entries {
+    for (ext, entry) in entries {
         let Some(entry) = entry else { continue };
         let mut member = crate::zip::Member::new(archive.reader(), entry.clone()).map_err(UnpackError::Archive)?;
         let mut opts = OpenOptions::new();
@@ -222,7 +216,8 @@ pub(crate) fn unpack_shapefile<S: crate::zip::Source + ?Sized>(
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut out = BufWriter::with_capacity(4 * CHUNK_BYTES, opts.open(workspace.path().join(file_name)).map_err(failed)?);
+        let mut out =
+            BufWriter::with_capacity(4 * CHUNK_BYTES, opts.open(workspace.path().join("layer").with_extension(ext)).map_err(failed)?);
         loop {
             crate::progress::check().map_err(|_| UnpackError::Cancelled)?;
             match member.read(&mut buf) {
