@@ -344,7 +344,7 @@ fn an_empty_shape_has_no_box() {
         b[36 + 8 * k..44 + 8 * k].copy_from_slice(&v.to_le_bytes());
     }
     std::fs::write(&path, &b).unwrap();
-    let scanned = index::scanned(&path, b.len() as u64).unwrap();
+    let scanned = index::scanned(&path, b.len() as u64, &crate::sidecar::shx_at(&path).unwrap()).unwrap();
     assert_eq!((scanned.count, scanned.bounds, scanned.unboxed), (2, Some([12.0, 22.0, 12.5, 22.5]), 0));
     cache::with_index_dir(tmp.path().join("cache"), || {
         let s = ShpSource::open_path(&path, "pts").unwrap();
@@ -1620,7 +1620,6 @@ fn a_scan_that_finds_the_shx_changed_since_opening_is_refused() {
 /// the `.shx` found at opening by itself, never listing the folder, and a `.shx` that was no usable
 /// file at opening (a link to nothing) and still isn't leaves it unchanged, so the layer isn't
 /// drawn again on every frame. One come since, or the one there changed, still changes it.
-#[cfg(unix)]
 #[test]
 fn whether_a_shapefile_is_as_opened_looks_at_its_shx_without_listing_the_folder() {
     let tmp = tempfile::tempdir().unwrap();
@@ -1636,17 +1635,22 @@ fn whether_a_shapefile_is_as_opened_looks_at_its_shx_without_listing_the_folder(
     set_shx(&shp, &shx_entries(&shp).into_iter().rev().collect::<Vec<_>>());
     assert!(!source.same_as_opened().unwrap(), "the .shx changed");
 
-    // A link to nothing at opening: unchanged while it stays so.
-    std::fs::remove_file(shp.with_extension("shx")).unwrap();
-    std::os::unix::fs::symlink(tmp.path().join("gone.shx"), shp.with_extension("shx")).unwrap();
-    let source = open();
-    let before = crate::sidecar::listings();
-    for _ in 0..100 {
-        assert!(source.same_as_opened().unwrap(), "no usable .shx, as at opening");
+    // A link to nothing at opening (where one is made without rights): unchanged while it stays so.
+    #[cfg(unix)]
+    {
+        std::fs::remove_file(shp.with_extension("shx")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone.shx"), shp.with_extension("shx")).unwrap();
+        let source = open();
+        let before = crate::sidecar::listings();
+        for _ in 0..100 {
+            assert!(source.same_as_opened().unwrap(), "no usable .shx, as at opening");
+        }
+        assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+        squares(&tmp.path().join("gone.shp"));
+        assert!(!source.same_as_opened().unwrap(), "the link reaches a .shx now");
     }
-    assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+    #[cfg(not(unix))]
     squares(&tmp.path().join("gone.shp"));
-    assert!(!source.same_as_opened().unwrap(), "the link reaches a .shx now");
 
     // None at opening: one come since changes it, without a listing.
     std::fs::remove_file(shp.with_extension("shx")).unwrap();
@@ -1669,6 +1673,24 @@ fn whether_a_shapefile_is_as_opened_looks_at_its_shx_without_listing_the_folder(
         assert!(source.same_as_opened().unwrap(), "as opened, with its .SHX");
         std::fs::copy(shp.with_extension("SHX"), shp.with_extension("shx")).unwrap();
         assert!(!source.same_as_opened().unwrap(), "a .shx is taken before the .SHX");
+
+        // Beside another `.shp` of the name in another case, a reader takes the parts spelled in
+        // this one's case first, and the check looks in that order too.
+        let dir = tmp.path().join("paired");
+        std::fs::create_dir(&dir).unwrap();
+        let gone = tmp.path().join("gone.shp");
+        for ext in ["shp", "dbf", "shx"] {
+            std::fs::copy(gone.with_extension(ext), dir.join(format!("SQ.{}", ext.to_ascii_uppercase()))).unwrap();
+            std::fs::copy(gone.with_extension(ext), dir.join(format!("SQ.{ext}"))).unwrap();
+        }
+        let upper = dir.join("SQ.SHP");
+        let open_upper = || cache::with_index_dir(tmp.path().join("cache"), || ShpSource::open_path(&upper, "sq")).unwrap();
+        assert!(open_upper().same_as_opened().unwrap(), "as opened, its .SHX taken before the other's .shx");
+        std::fs::remove_file(dir.join("SQ.SHX")).unwrap();
+        let source = open_upper();
+        assert!(source.same_as_opened().unwrap(), "as opened, with the .shx alone");
+        std::fs::copy(dir.join("SQ.shx"), dir.join("SQ.SHX")).unwrap();
+        assert!(!source.same_as_opened().unwrap(), "a .SHX is taken before the .shx");
     }
 }
 
@@ -1716,7 +1738,7 @@ fn every_shapefile_reader_takes_a_shx_alike() {
         ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![Value::Int(i64::from(i))]);
     }
     type Make = fn(&Path);
-    let mut cases: Vec<(&str, Make, bool)> = vec![
+    let cases: Vec<(&str, Make, bool)> = vec![
         ("followed", |_| {}, true),
         ("in upper case", |shx| std::fs::rename(shx, shx.with_extension("SHX")).unwrap(), true),
         (
@@ -1744,26 +1766,26 @@ fn every_shapefile_reader_takes_a_shx_alike() {
             },
             false,
         ),
+        #[cfg(unix)]
+        (
+            "a link to nothing",
+            |shx| {
+                std::fs::remove_file(shx).unwrap();
+                std::os::unix::fs::symlink(shx.with_extension("gone"), shx).unwrap();
+            },
+            false,
+        ),
+        // Unreadable for its rights, where they hold (not for root).
+        #[cfg(unix)]
+        (
+            "without the right to read it",
+            |shx| {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(shx, std::fs::Permissions::from_mode(0o000)).unwrap();
+            },
+            false,
+        ),
     ];
-    #[cfg(unix)]
-    cases.push((
-        "a link to nothing",
-        |shx| {
-            std::fs::remove_file(shx).unwrap();
-            std::os::unix::fs::symlink(shx.with_extension("gone"), shx).unwrap();
-        },
-        false,
-    ));
-    // Unreadable for its rights, where they hold (not for root).
-    #[cfg(unix)]
-    cases.push((
-        "without the right to read it",
-        |shx| {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(shx, std::fs::Permissions::from_mode(0o000)).unwrap();
-        },
-        false,
-    ));
     let first_x = |ds: &Dataset| match ds.features.row(0).and_then(|f| f.geometry()) {
         Some(Geometry::Point(c)) => c.x,
         other => panic!("{other:?}"),
@@ -1791,7 +1813,7 @@ fn every_shapefile_reader_takes_a_shx_alike() {
         let said = source.info().notes.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder));
         let (placed, _) = crate::source::materialize(&source).unwrap();
         assert_eq!((first_x(&placed), said), (want, !followed), "{case}, in place: {:?}", source.info().notes);
-        // As Publish reads the original: the `.shx` the readers take, when it is a file.
+        // From bytes, as a read-back reads them: the `.shx` the readers take, when it is a file.
         let original = match crate::sidecar::shx_at(&shp).unwrap() {
             crate::sidecar::ShxFound::File(at) => std::fs::read(at).ok(),
             _ => None,
@@ -1809,7 +1831,7 @@ fn every_shapefile_reader_takes_a_shx_alike() {
             false,
         )
         .unwrap();
-        assert_eq!(first_x(&sliced), want, "{case}, as Publish reads it");
+        assert_eq!(first_x(&sliced), want, "{case}, from bytes");
         // Zipped, with the `.shx` when it is a file.
         let mut parts = vec![(format!("{name}.shp"), shp_bytes), (format!("{name}.dbf"), dbf_bytes)];
         parts.extend(original.map(|b| (format!("{name}.shx"), b)));

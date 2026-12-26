@@ -80,7 +80,18 @@ pub(crate) struct Sidecars {
     file: PathBuf,
     /// Whether a part written for the first time is named in upper case: the `.shp`'s extension is.
     upper: bool,
+    /// Whether another `.shp` of the name in another case is there ([`taken_rank`]).
+    paired: bool,
     parts: Vec<Part>,
+}
+
+/// Where a part spelled with extension `e` comes in the order its spellings are taken in: beside
+/// another `.shp` of the name in another case (`paired`), those spelled in this one's case first
+/// (in upper case beside an upper-case `.shp`, `upper`); then the lower-case spelling, then the
+/// others in byte order.
+fn taken_rank(ext: &str, e: &[u8], paired: bool, upper: bool) -> (bool, bool, Vec<u8>) {
+    let unlike = paired && (if upper { !upper_extension(e) } else { e != ext.as_bytes() });
+    (unlike, e != ext.as_bytes(), e.to_vec())
 }
 
 /// What tells two entries for one file apart from two files: device and inode on Unix, else the
@@ -207,8 +218,7 @@ impl Sidecars {
             .map(|(ext, mut entries)| {
                 entries.sort_by_key(|p| {
                     let e = p.extension().map(|e| e.as_encoded_bytes().to_vec()).unwrap_or_default();
-                    let unlike = paired && (if upper { !upper_extension(&e) } else { e != ext.as_bytes() });
-                    (unlike, e != ext.as_bytes(), e.clone(), p.as_os_str().as_encoded_bytes().to_vec())
+                    (taken_rank(ext, &e, paired, upper), p.as_os_str().as_encoded_bytes().to_vec())
                 });
                 let found = entries
                     .into_iter()
@@ -220,7 +230,7 @@ impl Sidecars {
                 Part { ext, found }
             })
             .collect();
-        (Sidecars { upper, file, parts }, past)
+        (Sidecars { upper, file, paired, parts }, past)
     }
 
     fn part(&self, ext: &str) -> Option<&Part> {
@@ -235,6 +245,14 @@ impl Sidecars {
     /// Every entry for `ext`, in the order they are taken in (none when it isn't a Shapefile's).
     pub(crate) fn spellings(&self, ext: &str) -> Vec<&Path> {
         self.part(ext).map(|p| p.found.iter().map(|(p, _)| p.as_path()).collect()).unwrap_or_default()
+    }
+
+    /// Every ASCII spelling of the part `ext` beside the `.shp`, there or not, in the order its
+    /// entries are taken in: for a check that looks at each by name instead of listing the folder.
+    pub(crate) fn spellings_in_order(&self, ext: &str) -> Vec<PathBuf> {
+        let mut spellings = case_spellings(ext);
+        spellings.sort_by_key(|e| taken_rank(ext, e.as_bytes(), self.paired, self.upper));
+        spellings.into_iter().map(|e| self.file.with_extension(e)).collect()
     }
 
     /// The part `ext`: the first of its spellings that is a file.
@@ -400,48 +418,49 @@ pub(crate) enum ShxFound {
     None,
     /// A file to follow, at this path.
     File(PathBuf),
-    /// One there that can't be followed (a folder, a link to nothing), with the note saying so:
-    /// the shapes are read in file order.
-    FileOrder(crate::loss::Note),
+    /// One there that can't be followed (a folder, a link to nothing), and why: a reader says so
+    /// ([`record_order_note`]) and reads the shapes in file order.
+    FileOrder(String),
 }
 
 /// The `.shx` beside the `.shp` at `shp`, in any case its folder spells it: a file to follow, or
 /// one there that isn't a file, said and read in file order. One the open guard refuses is an
 /// error. Every Shapefile reader takes its `.shx` through this, so they pair shapes with rows alike.
 pub(crate) fn shx_at(shp: &Path) -> crate::Result<ShxFound> {
-    let files = Sidecars::shapefile(shp);
-    let Some(at) = shx_entry(&files) else { return Ok(ShxFound::None) };
+    shx_kind(shx_entry(&Sidecars::shapefile(shp)))
+}
+
+/// What the entry [`shx_entry`] found is, as [`shx_at`] takes it.
+pub(crate) fn shx_kind(at: Option<PathBuf>) -> crate::Result<ShxFound> {
+    let Some(at) = at else { return Ok(ShxFound::None) };
     crate::open_guard::check(&at)?;
     Ok(match std::fs::metadata(&at) {
         Ok(m) if m.is_file() => ShxFound::File(at),
-        Ok(_) => ShxFound::FileOrder(record_order_note("isn't a file")),
-        Err(e) => ShxFound::FileOrder(record_order_note(&format!("can't be read ({e})"))),
+        Ok(_) => ShxFound::FileOrder("isn't a file".into()),
+        Err(e) => ShxFound::FileOrder(format!("can't be read ({e})")),
     })
 }
 
-/// The entry [`shx_at`] takes: the `.shx` file, else one there that isn't a file, else a link to
-/// nothing.
+/// The entry [`shx_at`] takes: the `.shx` file, else one there that isn't a file (a folder, a link
+/// to nothing), else any other entry under a spelling of it.
 pub(crate) fn shx_entry(files: &Sidecars) -> Option<PathBuf> {
     files.existing("shx").or_else(|| files.unreadable("shx")).or_else(|| files.spellings("shx").into_iter().next()).map(Path::to_path_buf)
 }
 
 /// Opens the `.shx` file [`shx_at`] found: one that can't be opened, for its rights or otherwise,
-/// is the note to say and read in file order; one the open guard refuses is an error.
-pub(crate) fn open_shx(at: &Path) -> crate::Result<std::result::Result<std::fs::File, crate::loss::Note>> {
+/// gives why, to say and read in file order; one the open guard refuses is an error.
+pub(crate) fn open_shx(at: &Path) -> crate::Result<std::result::Result<std::fs::File, String>> {
     match crate::provenance::open(at) {
         Ok(f) => Ok(Ok(f)),
         Err(e) if crate::open_guard::refusal(&e) => Err(e.into()),
-        Err(e) => Ok(Err(record_order_note(&format!("can't be read ({e})")))),
+        Err(e) => Ok(Err(format!("can't be read ({e})"))),
     }
 }
 
-/// A `.shx` held whole (read, or inflated from a zip), when it can be followed; else the note
-/// saying why not, its shapes then read in file order.
-pub(crate) fn followable_shx(shx: Vec<u8>) -> std::result::Result<Vec<u8>, crate::loss::Note> {
-    match shx_records(&shx, shx.len() as u64) {
-        Ok(_) => Ok(shx),
-        Err(why) => Err(record_order_note(&why)),
-    }
+/// A `.shx` held whole (read, or inflated from a zip), when it can be followed; else why not, its
+/// shapes then read in file order.
+pub(crate) fn followable_shx(shx: Vec<u8>) -> std::result::Result<Vec<u8>, String> {
+    shx_records(&shx, shx.len() as u64).map(|_| shx)
 }
 
 /// How many records a `.shx` of `size` bytes beginning `header` lists, checked as both readers

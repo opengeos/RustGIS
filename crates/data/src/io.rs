@@ -411,7 +411,7 @@ fn check_size(path: &Path) -> Result<()> {
 
 /// Refuses an oversized file with advice supplied by its reader, and one the run's guard forbids
 /// before its size is looked at ([`crate::open_guard::check`]).
-fn check_size_with(path: &Path, message: impl FnOnce(&str, u64, u64) -> String) -> Result<()> {
+pub(crate) fn check_size_with(path: &Path, message: impl FnOnce(&str, u64, u64) -> String) -> Result<()> {
     crate::open_guard::check(path)?;
     let len = std::fs::metadata(path)?.len();
     let max = max_bytes();
@@ -7651,8 +7651,8 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
     // A `.shx` that can't be followed is said, and the shapes read in file order, as in place.
     let shx = match shx_whole(shx)? {
         Ok(shx) => shx,
-        Err(note) => {
-            notes.push(note);
+        Err(why) => {
+            notes.push(crate::sidecar::record_order_note(&why));
             None
         }
     };
@@ -7681,24 +7681,25 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
     Ok((ds, report))
 }
 
-/// The `.shx` [`crate::sidecar::shx_at`] found, read whole when it can be followed; else the note
-/// saying why it can't, its shapes then read in file order. One the open guard refuses is an error.
-pub(crate) fn shx_whole(found: crate::sidecar::ShxFound) -> Result<std::result::Result<Option<Vec<u8>>, crate::loss::Note>> {
+/// The `.shx` [`crate::sidecar::shx_at`] found, read whole when it can be followed; else why it
+/// can't (the inner `Err`), for a reader to say as it reads the shapes in file order. The outer
+/// `Err` is a refusal: one the open guard refuses.
+pub(crate) fn shx_whole(found: crate::sidecar::ShxFound) -> Result<std::result::Result<Option<Vec<u8>>, String>> {
     use std::io::Read as _;
     let at = match found {
         crate::sidecar::ShxFound::None => return Ok(Ok(None)),
-        crate::sidecar::ShxFound::FileOrder(note) => return Ok(Err(note)),
+        crate::sidecar::ShxFound::FileOrder(why) => return Ok(Err(why)),
         crate::sidecar::ShxFound::File(at) => at,
     };
     let file = match crate::sidecar::open_shx(&at)? {
         Ok(file) => file,
-        Err(note) => return Ok(Err(note)),
+        Err(why) => return Ok(Err(why)),
     };
     // Within the size checked before it was opened: one grown since is cut there, and is then
     // one whose header gives a length the bytes read don't hold.
     let mut shx = Vec::new();
     if let Err(e) = file.take(max_bytes()).read_to_end(&mut shx) {
-        return Ok(Err(crate::sidecar::record_order_note(&format!("can't be read ({e})"))));
+        return Ok(Err(format!("can't be read ({e})")));
     }
     Ok(crate::sidecar::followable_shx(shx).map(Some))
 }
@@ -8638,8 +8639,8 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         let mut advisory = crate::loss::Notes::new();
         // A `.shx` that can't be followed is said, and the shapes read in file order, as loose.
         let shx = match shx.map(crate::sidecar::followable_shx) {
-            Some(Err(note)) => {
-                advisory.push(note);
+            Some(Err(why)) => {
+                advisory.push(crate::sidecar::record_order_note(&why));
                 None
             }
             Some(Ok(shx)) => Some(shx),

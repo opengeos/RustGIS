@@ -75,6 +75,9 @@ pub struct ShpSource {
     boxes: AtomicU8,
     /// The `.shx` read with it, which orders the records, when there is one.
     shx: Option<PathBuf>,
+    /// Every spelling of the `.shx`, in the order a reader takes them
+    /// ([`crate::sidecar::Sidecars::spellings_in_order`]).
+    shx_spellings: Vec<PathBuf>,
     /// The `.shp`'s, the `.dbf`'s and the `.shx`'s versions as opened
     /// ([`FeatureSource::same_as_opened`]).
     stamps: [Option<Stamp>; 3],
@@ -157,7 +160,8 @@ impl ShpSource {
             return Err(bad(format!("{} is missing", dbf.display())));
         }
         // Taken before anything is read, so a file written while it opens is seen as changed.
-        let shx = index::shx_path(path);
+        let shx = crate::sidecar::shx_entry(&files);
+        let shx_spellings = files.spellings_in_order("shx");
         let stamps = [Stamp::of(path), Stamp::of(&dbf), shx.as_deref().and_then(Stamp::of)];
         let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
@@ -324,7 +328,7 @@ impl ShpSource {
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
         let guard = crate::open_guard::Kept::now();
-        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, shx, index, table, encoding, reproject, boxes, stamps, guard })
+        Ok(ShpSource { info, shp: path.to_path_buf(), dbf, shx, shx_spellings, index, table, encoding, reproject, boxes, stamps, guard })
     }
 }
 
@@ -744,19 +748,18 @@ impl FeatureSource for ShpSource {
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
-        // The `.shx` found at opening, and each spelling a reader would take before it, looked at
-        // by name (at most eight): this runs for each drawn layer on each frame, where listing
-        // the folder would cost a read of all of it. Any a reader would now take instead
-        // ([`crate::sidecar::shx_entry`]) is a change.
-        let spellings = || crate::sidecar::case_spellings("shx").into_iter().map(|e| self.shp.with_extension(e));
+        // The `.shx` found at opening, and each spelling a reader would take before it, in the
+        // reader's own order, looked at by name (at most eight): this runs for each drawn layer
+        // on each frame, where listing the folder would cost a read of all of it. Any a reader
+        // would now take instead ([`crate::sidecar::shx_entry`]) is a change.
+        let spellings = || self.shx_spellings.iter();
         let shx = match &self.shx {
             Some(shx) => {
                 self.guard.check(shx)?;
                 let usable = std::fs::metadata(shx).is_ok_and(|m| m.is_file());
                 // A file now under a spelling taken first, or under any when this one is no file.
-                let taken_first = spellings()
-                    .take_while(|p| !usable || p != shx)
-                    .any(|p| p != *shx && p.is_file() && !crate::sidecar::same_file(&p, shx));
+                let taken_first =
+                    spellings().take_while(|p| !usable || *p != shx).any(|p| p != shx && p.is_file() && !crate::sidecar::same_file(p, shx));
                 !taken_first
                     && match (std::fs::symlink_metadata(shx), &self.stamps[2], Stamp::of(shx)) {
                         (Err(_), _, _) => false,
