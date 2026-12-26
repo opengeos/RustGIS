@@ -210,6 +210,14 @@ A feature's geometry could not be read or written, or its place can't be given i
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
 
+### `dropped.bent-vertices` { #dropped.bent-vertices }
+
+A line with more than two vertices was bent between its two ends, so the vertices between them were left out.
+
+**Where you see it:** Bend Lines; the notice says how many lines.
+
+**What to do:** Keep the input layer where its path matters, or run Split Line At Vertices first to bend each segment on its own.
+
 ### `dropped.mask` { #dropped.mask }
 
 A layer's mask was cleared because its map no longer has a compatible mask layer by that name.
@@ -1353,3 +1361,11 @@ A layer's or table's heights are recorded in a vertical coordinate system RustGI
 **Where you see it:** opening a project, importing maps, or adding a layer or group file whose layers or tables record the vertical system of their heights (`crs_block`) in a form this release can't use, such as one a newer release wrote. The definition is kept and saved again unchanged.
 
 **What to do:** Open the project in a RustGIS release that reads that vertical system (a newer one, if a newer release saved it), or correct the layer's vertical system in the project file.
+
+### `assumed.shapefile-order` { #assumed.shapefile-order }
+
+A Shapefile read in place had an unreadable or invalid `.shx` index, so RustGIS paired its shapes with the `.dbf` rows in the order the `.shp` holds them.
+
+**Where you see it:** opening a Shapefile in place (past the whole-read cap or with `"stream": true`) when its `.shx` sidecar is damaged, truncated, or not a regular file.
+
+**What to do:** Repair or rebuild the Shapefile's .shx index, or remove a corrupt .shx if file order is intended, then add the layer again.

@@ -649,6 +649,8 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name", "statistic": "sum", "field": "pop_max", "scope": "view"}));
     // The whole layer, with no rows to mark: it looks at Cancel as it tallies them.
     read(&s, "info.chart", &json!({"layer": "Cities", "group": "adm0name"}));
+    read(&s, "data.profile", &json!({"layer": "Cities"}));
+    read(&s, "data.explore", &json!({"layer": "Cities"}));
     read(&s, "data.similar", &json!({"layer": "Cities", "row": 0, "fields": ["pop_max"], "count": 2}));
     // Network routing builds the graph and searches off the UI thread, checking Cancel throughout.
     let river_ends = s
@@ -861,6 +863,7 @@ pub(super) fn long_commands(boundaries: bool, shard: usize, shards: usize) {
         ("featureEnvelopeToPolygon", json!({"input": "Countries"})),
         ("splitLineAtVertices", json!({"input": "Rivers"})),
         ("unsplitLine", json!({"input": "Rivers"})),
+        ("bendLines", json!({"input": "Rivers"})),
         ("exportFeatures", json!({"input": "Cities", "where": "pop_max > 0"})),
         ("checkGeometry", json!({"input": "Countries"})),
         ("repairGeometry", json!({"input": "Countries"})),
