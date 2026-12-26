@@ -1604,7 +1604,7 @@ fn publication_inner(
     let scale_box = |ground_per_pt: f64, scale: f64| {
         let Some(bar) = &scale_kind else { return (0.0, 0.0) };
         let ratio = crate::render::layout::scale_ratio_text(scale, comma);
-        let text = (ratio.as_str(), small_pt, false);
+        let text = scale_text_mm(&ratio, small_pt, false);
         (scale_box_width(ground_per_pt, fw, bar, comma, text), sh + nh)
     };
     let ground_per_pt = |s: &Session, center: Coord, scale: f64| {

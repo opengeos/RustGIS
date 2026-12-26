@@ -1312,7 +1312,8 @@ fn draw_page(
                 } else if let Some(area) = text_area(r, words, *size as f32, style, ppp) {
                     // Room for its halo and its outline, which may reach farther than the margin
                     // round its letters.
-                    let halo_reach = halo.drawn(*color).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
+                    let ink = marked::halo_ink(*color, drawn.looks.iter().flatten().map(|(_, look)| look.color));
+                    let halo_reach = halo.drawn(ink).map_or(0.0, |(_, w)| text::halo_reach(w as f32));
                     let reach = halo_reach.max(look.outline_width() / 2.0) * 1.33 * ppp as f32;
                     let area = area.outset(reach, reach).unwrap_or(area);
                     draw_turned_box(&mut pm, r, *rotation as f32, area, |c, r, k| {

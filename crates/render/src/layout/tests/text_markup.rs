@@ -355,3 +355,18 @@ fn a_part_that_shows_in_a_clear_text_has_its_halo() {
     assert!(halo.contains(r#" fill="none" stroke="none" stroke-width"#), "{halo}");
     assert!(halo.contains(r##"<tspan fill="#0000ff" stroke="#0000ff">mm</tspan>"##), "{halo}");
 }
+
+/// A turned text has room for the halo of the part that shows, its own colour clear or not.
+#[test]
+fn a_turned_clear_text_keeps_the_halo_of_its_part() {
+    let turned = |clear: bool| {
+        drawn(&page("{color=#A8431F}mm{/color}", true, |k| {
+            if let ElementKind::Text { color, halo, rotation, .. } = k {
+                *color = if clear { Rgba::rgb(0, 0, 0).with_alpha(0) } else { Rgba::rgb(0, 0, 0) };
+                *rotation = 30.0;
+                (halo.on, halo.color, halo.width) = (true, Some(Rgba::rgb(0, 0, 255)), 10.0);
+            }
+        }))
+    };
+    assert!(turned(true).data() == turned(false).data(), "the halo is cut");
+}

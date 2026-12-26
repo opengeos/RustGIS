@@ -177,6 +177,14 @@ fn a_publication_scale_box_is_measured_without_its_marks() {
     // Bold: narrower at the size of a text that isn't, so only bold ink fills the box.
     let part = width(json!({"text": format!("**{t}**"), "size": near(t, true)}));
     assert!((part - plain).abs() < 0.01, "{plain} {part}");
+    // Each part in its own weight, at a size the whole in bold would be too wide at.
+    let mm = |t: &str, size: f64, bold: bool| rustgis_render::report::width_mm(t, size as f32, bold);
+    width(json!({"text": "a"}));
+    let size = near(t, true) * 1.01;
+    let mixed = width(json!({"text": "**Scale of the** map", "size": size}));
+    let want = mm("Scale of the", size, true) + mm(" map", size, false) + 2.0;
+    assert!(want > bar + 0.5 && want < frame * 0.3 && mm(t, size, true) + 2.0 > frame * 0.3, "{want}");
+    assert!((mixed - want).abs() < 0.05, "{mixed} {want}");
     // A token a mark breaks is drawn as typed, so it is measured as typed.
     let broken = "Scale of the map {sca{color=#A8431F}le{/color}}";
     width(json!({"text": "a"}));
