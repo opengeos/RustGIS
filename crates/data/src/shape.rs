@@ -158,6 +158,7 @@ impl Zm {
 
     /// These without a list whose every value is missing (NaN), which reads back as none; `None`
     /// when neither has any.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn valued(&self) -> Option<std::borrow::Cow<'_, Zm>> {
         use std::borrow::Cow;
         let any = |list: Option<&[f64]>| list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
