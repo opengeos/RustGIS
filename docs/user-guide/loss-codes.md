@@ -156,9 +156,9 @@ A calculation gave no result for some rows, or for some points along a line over
 
 Z (height) or M (measure) values were not kept.
 
-**Where you see it:** reading KML, CSV, WKT or DXF, the irregular lines of LandXML, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (GeoJSON holds heights, not measures); a GeoJSON geometry with Z or M values given to Create Feature, Set Geometry, Cut Polygon or Reshape (`edit.addFeature`, `edit.setGeometry`, `edit.cutPolygon`, `edit.reshape`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
+**Where you see it:** reading KML, CSV, WKT or DXF, GeoJSON or TopoJSON positions with more numbers than a height, the irregular lines of LandXML, or a table read through DuckDB or GDAL; exporting a layer whose Z or M values were dropped when it was read; exporting, copying, sharing or saving to a database table features that have Z or M values, where what is written doesn't hold them (GeoJSON holds heights, not measures); a GeoJSON line with Z or M values given to Cut Polygon or Reshape (`edit.cutPolygon`, `edit.reshape`), or a geometry with numbers past the height given to Create Feature or Set Geometry (`edit.addFeature`, `edit.setGeometry`); an edit that gives a feature with Z or M values a shape that isn't its own vertices moved, such as Set Geometry, Merge, Split, Explode, Cut Polygon or Reshape, a shape brought back from an offline area, or a map package that simplifies its features.
 
-**What to do:** Keep the source file where heights or measures matter: RustGIS keeps x and y only when it reads one. To export features that have heights with them, write GeoJSON.
+**What to do:** Keep the source file where heights or measures matter: only the heights of GeoJSON and TopoJSON are kept so far. To export features that have heights with them, write GeoJSON.
 
 ### `dropped.unreadable-z` { #dropped.unreadable-z }
 
@@ -209,6 +209,14 @@ A feature's geometry could not be read or written, or its place can't be given i
 **Where you see it:** reading CSV with WKT, GPX, LandXML, TopoJSON or MapInfo data; reading a GeoParquet with a feature of several parts, of which only those that can be read, of one type (points, lines or polygons), are kept; exporting layers with a place the target coordinate system cannot hold; exporting 3D models and web scenes, or running Repair Geometry, IDW Interpolation, Ordinary Kriging, Kernel Density, Aggregate Points to Grid or Generate Tessellation; reading data in a coordinate system that cannot give some of its places in longitude and latitude (a File Geodatabase, GML, DXF, LandXML, MapInfo, Shapefile, GeoJSON, LiDAR, CityGML, CityJSON or feature service layer, or any other layer read whole), or Reproject Vector's output.
 
 **What to do:** Correct the geometry in the source; when the notice names a coordinate system, give the one its coordinates are in.
+
+### `dropped.bent-vertices` { #dropped.bent-vertices }
+
+A line with more than two vertices was bent between its two ends, so the vertices between them were left out.
+
+**Where you see it:** Bend Lines; the notice says how many lines.
+
+**What to do:** Keep the input layer where its path matters, or run Split Line At Vertices first to bend each segment on its own.
 
 ### `dropped.mask` { #dropped.mask }
 

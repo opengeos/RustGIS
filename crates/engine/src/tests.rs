@@ -56,6 +56,9 @@ mod esri_packages;
 #[path = "tests/grads_url.rs"]
 mod grads_url;
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/layer_picks.rs"]
+mod layer_picks;
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/shapefile_url_moved.rs"]
 mod shapefile_url_moved;
 #[cfg(not(target_arch = "wasm32"))]
@@ -648,6 +651,78 @@ fn a_failed_step_counts_unless_its_savepoint_undid_it() {
         assert!(s.shared_step(&spec, half_done).is_err());
         assert_eq!((s.map().name == name, s.shared_steps.edited), (savepoint, !savepoint), "savepoint: {savepoint}");
         s.map_mut().name = name.clone();
+    }
+}
+
+/// `edit.setGeometry` run as a plugin's step keeps the new shape when `apply` then refuses it, so
+/// the numbers left out past the height are still said; a refusal before the write says nothing
+/// (#5860).
+#[test]
+fn set_geometry_step_that_keeps_its_shape_says_the_numbers_left_out() {
+    let mut s = world();
+    s.run("data.attributeRule", &json!({"layer": "Rivers", "name": "short", "kind": "constraint", "expression": "$length < 1"})).unwrap();
+    let before = s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).cloned();
+    let mut step = |geometry: Value| {
+        let mark = s.notice_mark();
+        let p = json!({"layer": "Rivers", "row": 0, "geometry": geometry});
+        let op = s.authorize("edit.setGeometry", &p).unwrap();
+        let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
+        let shape = s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).cloned();
+        let dropped = Some(rustgis_data::loss::LossCode::DroppedZm);
+        (err, shape, s.notices_since(mark).iter().filter(|n| n.loss() == dropped).count())
+    };
+    let (err, shape, said) = step(json!({"type": "LineString", "coordinates": [[1, 2, 3, 4], [5, 6, 7, 8]]}));
+    assert!(err.contains("short"), "{err}");
+    assert_ne!(shape, before, "the step keeps its write");
+    assert_eq!(said, 1);
+    // Refused for its kind: nothing written, nothing said.
+    let (err, after, said) = step(json!({"type": "Point", "coordinates": [1, 2, 3, 4]}));
+    assert!(err.contains("can't replace"), "{err}");
+    assert_eq!((after, said), (shape.clone(), 0));
+    // Positions of no more than a height, written by the step: nothing left out, nothing said.
+    let (_, after, said) = step(json!({"type": "LineString", "coordinates": [[9, 9, 1], [10, 10, 2]]}));
+    assert_ne!(after, shape);
+    assert_eq!(said, 0);
+    // Run by itself, the refused edit is rolled back, and its notice with it.
+    let mark = s.notice_mark();
+    let line = json!({"type": "LineString", "coordinates": [[1, 2, 3, 4], [5, 6, 7, 8]]});
+    let err = s.run("edit.setGeometry", &json!({"layer": "Rivers", "row": 0, "geometry": line})).unwrap_err();
+    assert!(err.contains("short"), "{err}");
+    assert_eq!(s.map().layer_by_name("Rivers").unwrap().dataset.features.geometry(0).cloned(), after);
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedZm)));
+}
+
+/// Reshape and Cut Polygon run as a plugin's step keep their write when `apply` then refuses it, so
+/// the drawn line's heights they left out are still said (#5860).
+#[test]
+fn sketch_edit_step_that_keeps_its_shape_says_the_line_heights_dropped() {
+    let square = json!({"type": "Polygon", "coordinates": [[[0, 0], [10, 0], [10, 10], [0, 10], [0, 0]]]});
+    let cases = [
+        (
+            "edit.reshape",
+            "Rivers",
+            json!({"type": "LineString", "coordinates": [[0, 0], [10, 0]]}),
+            "$length < 1",
+            vec![[2, -1, 5], [3, 1, 5], [7, 1, 5], [8, -1, 5]],
+        ),
+        ("edit.cutPolygon", "Countries", square, "$area < 1", vec![[-1, 5, 5], [11, 5, 5]]),
+    ];
+    // Each with its drawn line's heights, and with none, which says nothing.
+    for ((command, layer, shape, rule, line), heights) in cases.iter().flat_map(|c| [(c.clone(), true), (c.clone(), false)]) {
+        let line: Vec<Vec<i32>> = line.iter().map(|p| if heights { p.to_vec() } else { p[..2].to_vec() }).collect();
+        let mut s = world();
+        s.run("edit.setGeometry", &json!({"layer": layer, "row": 0, "geometry": shape})).unwrap();
+        s.run("data.attributeRule", &json!({"layer": layer, "name": "small", "kind": "constraint", "expression": rule})).unwrap();
+        let l = s.map().layer_by_name(layer).unwrap();
+        let (id, before) = (l.id, l.dataset.features.geometry(0).cloned());
+        s.map_mut().layer_mut(id).unwrap().selection = vec![0];
+        let mark = s.notice_mark();
+        let op = s.authorize(command, &json!({"line": {"type": "LineString", "coordinates": line}})).unwrap();
+        let err = s.invoke(op, crate::policy::Txn::Shared).unwrap_err();
+        assert!(err.contains("small"), "{command}: {err}");
+        assert_ne!(s.map().layer_by_name(layer).unwrap().dataset.features.geometry(0).cloned(), before, "{command}");
+        let dropped = Some(rustgis_data::loss::LossCode::DroppedZm);
+        assert_eq!(s.notices_since(mark).iter().filter(|n| n.loss() == dropped).count(), usize::from(heights), "{command}");
     }
 }
 
@@ -24762,8 +24837,9 @@ fn csv_and_gpx_exports_say_what_they_leave_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A layer whose Z values were dropped on import says so when added, read whole or in place, and
-/// again when exported or converted; a 2D layer's export says nothing of it.
+/// A layer whose Z or M values were dropped on import says so when added, and again when exported
+/// or converted: a GeoJSON number past the height, which itself is kept, read whole or in place. A
+/// 2D layer's export says nothing of it.
 #[test]
 fn dropped_z_values_are_said_on_import_and_export() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-zm-{}", std::process::id()));
@@ -24771,7 +24847,7 @@ fn dropped_z_values_are_said_on_import_and_export() {
     let src = dir.join("wells.geojson");
     std::fs::write(
         &src,
-        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2,30]}}]}"#,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2,30,7]}}]}"#,
     )
     .unwrap();
     isolate_plugins();
@@ -24779,13 +24855,16 @@ fn dropped_z_values_are_said_on_import_and_export() {
     for stream in [false, true] {
         let mark = s.notice_mark();
         let id = s.run("layer.addData", &json!({"path": src, "stream": stream})).unwrap()["layer"].as_u64().unwrap();
-        assert!(s.notices_since(mark).iter().any(|n| n.text.contains("Z or M values")), "stream {stream}: {:?}", s.notices_since(mark));
+        let what = "more numbers than x, y and a height";
+        assert!(s.notices_since(mark).iter().any(|n| n.text.contains(what)), "stream {stream}: {:?}", s.notices_since(mark));
         let said = |s: &Session, mark, path: &std::path::Path| {
-            let notes: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("Z or M")).map(|n| &n.text).collect();
+            // Heights kept but not written to WKT are said beside it, as another loss.
+            let lost = |n: &&crate::Notice| (n.text.contains("Z or M") || n.text.contains(what)) && !n.text.contains("are left out");
+            let notes: Vec<_> = s.notices_since(mark).iter().filter(lost).map(|n| &n.text).collect();
             let loss = if stream {
-                format!("wells: {}", rustgis_data::zm_note(Some(1)))
+                "wells: 1 feature had a position with more numbers than x, y and a height, or a height that isn't a number, which were dropped: GeoJSON doesn't say what they are"
             } else {
-                "its geometry lacks the Z or M values that were dropped when wells was read".into()
+                "its geometry lacks the Z or M values that were dropped when wells was read"
             };
             assert_eq!(notes, [&format!("{}: {loss}", path.display())], "stream {stream}");
         };
@@ -24796,7 +24875,7 @@ fn dropped_z_values_are_said_on_import_and_export() {
             let mark = s.notice_mark();
             s.run("share.exportLayer", &json!({"layer": id, "path": out})).unwrap();
             said(&s, mark, &out);
-            assert!(std::fs::read_to_string(&out).unwrap().contains("[1.0,2.0]"));
+            assert!(std::fs::read_to_string(&out).unwrap().contains("[1.0,2.0,30.0]"));
         }
         let converted = dir.join(format!("converted-{stream}.csv"));
         let mark = s.notice_mark();
@@ -24810,9 +24889,9 @@ fn dropped_z_values_are_said_on_import_and_export() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
-/// A standalone table can hold geometry whose Z values were dropped when it was read (a plugin's
+/// A standalone table can hold geometry whose measures were dropped when it was read (a plugin's
 /// output, a project file): exporting it says so, to every format, once the file is written, as
-/// `share.exportLayer` does. A table read without Z, and a write that fails, say nothing of it.
+/// `share.exportLayer` does. A table read without them, and a write that fails, say nothing of it.
 #[test]
 fn exporting_a_table_says_its_dropped_z_values() {
     let dir = std::env::temp_dir().join(format!("rustgis-engine-table-zm-{}", std::process::id()));
@@ -24821,13 +24900,13 @@ fn exporting_a_table_says_its_dropped_z_values() {
     let src = dir.join("source").join("wells.geojson");
     std::fs::write(
         &src,
-        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2,30]}}]}"#,
+        r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{"depth":30},"geometry":{"type":"Point","coordinates":[1,2,null,30]}}]}"#,
     )
     .unwrap();
     isolate_plugins();
     let mut s = Session::new(Project::default());
     let (wells, report) = rustgis_data::io::read_path(&src).unwrap();
-    assert!(wells.zm_dropped && report.messages.iter().any(|m| m.contains("Z or M")), "premise: the reader dropped Z");
+    assert!(wells.zm_dropped && report.messages.iter().any(|m| m.contains("more numbers")), "premise: the reader dropped them");
     s.project.add_table(wells);
     let said = |s: &Session, mark| -> Vec<String> {
         s.notices_since(mark).iter().filter(|n| n.text.contains("Z or M")).map(|n| n.text.clone()).collect()
@@ -33559,7 +33638,8 @@ fn remove_shp(p: &std::path::Path) {
 #[test]
 fn shapefiles_too_large_to_load_whole_still_open() {
     // Few records, but a .shp or .dbf past what the whole-file reader takes (#1055): opened and
-    // kept in place, so it never has to fit in memory whole, rather than refused as too large.
+    // kept in place, so it never has to fit in memory whole, rather than refused as too large;
+    // copied, read a part at a time.
     // Grown sparse where the file system allows.
     for grown in ["dbf", "shp"] {
         let p = line_of_points_shp(&format!("wide-{grown}"), 20);
@@ -33573,13 +33653,16 @@ fn shapefiles_too_large_to_load_whole_still_open() {
             assert_eq!(r["streamed"], true, "{grown}: {r}");
             assert!(s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().is_streamed());
         }
-        // "stream": false still asks for the whole-file reader, which refuses it where it takes
-        // no more than the floor (it would read it whole on a computer whose reader takes more).
+        // "stream": false copies it through its in-place reader, within the whole-read budget,
+        // where the whole-file reader takes no more than the floor: not refused for the size of
+        // its files (#4678 B7).
         let mut s = Session::new(Project::default());
-        let e = rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
-            s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap_err()
+        let r = rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
+            s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap()
         });
-        assert!(e.contains("too large"), "{grown}: {e}");
+        assert_eq!(r["features"], 20, "{grown}: {r}");
+        let layer = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
+        assert!(!layer.is_streamed() && layer.dataset.features.len() == 20, "{grown}: copied: {r}");
         remove_shp(&p);
     }
 }

@@ -343,7 +343,7 @@ Line, Split Line At Vertices, Feature Envelope To Polygon, Unsplit Line, Feature
 Points, Check Geometry, Repair Geometry and Compare Repairs; the overlays Clip, Erase, Intersect, Identity, Union,
 Symmetrical Difference, Update, Split and Dissolve; Minimum Bounding Geometry (convex hull),
 Feature To Point and Summarize Within; Select Layer By Location and Spatial Join; Buffer,
-Simplify, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation,
+Simplify, Bend Lines, Points Along Lines and Near; Hot Spot Analysis (Getis-Ord Gi\*); and IDW Interpolation,
 Kriging, Kernel Density, Zonal Statistics and Tabulate Area (the last five as said below). Their other vector inputs are converted
 into that system for the run, and their new layers are kept in it, so the coordinates of what they
 copy stay exactly as they were. An overlay there takes each edge as straight in that system, not in
@@ -610,6 +610,7 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
 | XY Table To Point | `xyTableToPoint` | Data Management › Features |
 | Calculate Geometry Attributes | `calculateGeometry` | Data Management › Features |
 | Simplify | `simplify` | Cartography › Generalization |
+| Bend Lines | `bendLines` | Cartography › Flow Maps |
 | Tissot's Indicatrix | `tissot` | Cartography › Projections |
 | Generate Tessellation | `a5Grid` | Analysis › DGGS |
 | Aggregate Points to Grid | `a5Aggregate` | Analysis › DGGS |
@@ -646,9 +647,9 @@ Use these ids in `gp.run`'s `tool` parameter (`gp.tools` lists the available too
   are dropped, with a notice. Minimum Bounding Geometry gives a hull the values of the vertices it
   runs through (where several are at one place, the first's), and the one hull of a whole layer has
   them when every feature in it does.
-- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip and
-  Erase. A repaired or cut feature has none, nor has one written without its geometry, with a
-  notice.
+- *Keeps those of the features it leaves unchanged*: Repair Geometry, Check Geometry, Clip, Erase
+  and Bend Lines. A repaired, cut or bent feature has none, nor has one written without its
+  geometry, with a notice.
 - *Interpolates them along the edge*: Points Along Lines, with a notice. Between a vertex with a
   height and one without, a point has none.
 - *Drops them*, with a notice: every other tool that makes features from its input's, such as
@@ -756,6 +757,24 @@ fewer than 2 vertices beside a longer one is left out; and, in a run that can't 
 feature too intricate to simplify whole within the work allowed keeps more vertices than asked in
 part of it (a run you can cancel takes no limit, looking at Cancel within each feature). The tool
 says how many of each.
+
+**Bend Lines** (`bendLines`) turns each line into an arc from its first vertex to its last, to the
+left of the direction of travel, so a flow from A to B and one from B to A become two separate
+arcs. `bulge` is the arc's height as a share of the straight distance between the ends (default
+0.2, above 0 and at most 1), and `vertices` is how many each arc has, its ends among them (default
+24, from 3 to 1000). The arc is real geometry, so it exports and takes labels like any line. It is
+made in the layer's own system when that is a projected one the tool works in (see above), and
+otherwise in the plane of Web Mercator. There, ends more than 180° of longitude apart are joined
+the short way round, across the antimeridian, even where the input line is drawn the other way, and
+the arc's longitudes continue past ±180°. A line with more than two vertices is bent between its
+ends, and the tool says how many were (`dropped.bent-vertices`). Copied as they are, with a count,
+are lines with no length between their ends (closed ones included), and lines with a missing or
+infinite end or whose arc would pass a pole or be too large to compute. Each part of a multipart
+line is bent on its own.
+
+```text
+gp.run={"tool":"bendLines","params":{"input":"flows","bulge":0.2}}
+```
 
 **Kernel Density** (`kernelDensity`) calculates a continuous magnitude-per-unit-area raster
 surface from point features using a Quartic (biweight, default) or Gaussian kernel (truncated at 3σ and
@@ -2327,6 +2346,9 @@ infinity or other text) are left out and counted in a notice
 ([`dropped.value`](loss-codes.md#dropped.value)); empty values are skipped. Embeddings also
 compares and standardizes numeric values over every resident row; the selection supplies its
 reference when `row` is omitted or null.
+On the desktop, Data Engineering and Exploratory Analysis read the rows in the background with
+progress and **Cancel**; when the layer changes meanwhile (its name, rows, fields or definition
+query), nothing is shown and the run says to ask again.
 An explicit `row` must be a zero-based whole number in the layer. `count` must be a whole number
 from 1 to 1000; omitting it or passing null uses 10. Invalid values are refused without changing
 selection.
@@ -2578,7 +2600,7 @@ too, so a file that opened earlier in the session can be refused later.
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
 | `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 3 bytes for each byte of the file (about 1.3 GiB for every 16 GB) | 4 GiB |
-| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF and the like; LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; a GeoJSON FeatureCollection, KML or KMZ past it is read from its file within the whole-read budget instead; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
+| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF and the like; LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; a GeoJSON FeatureCollection, KML, KMZ or Shapefile past it is read from its file within the whole-read budget instead; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
 RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
 To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
@@ -2939,8 +2961,15 @@ commands described here aren't on the tab or part of the extension, and run whet
   mark of a row can be dragged (Esc drops the drag) to move that point: letting go writes the column and row of
   the file's pixel under it, and Apply fits again. The blue square, the row's place on the map, is dragged the same
   way and writes its x and y. A row's **Edit** button takes its two points again with two clicks on the map (the
-  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. A fit saved
-  before RustGIS kept the file's own size can be picked and drawn only on a square scan; the pane says why
+  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. Hovering a
+  row of the table rings its two marks and thickens its residual line, and hovering a mark highlights its row; a
+  click on a mark selects its row, which stays emphasised until another mark is clicked, Esc is pressed (not
+  inside a table cell, where it is the cell's) or another tool is chosen, the selected row is removed (removing
+  an earlier row moves the selection up with its row), or the table is emptied, replaced or changes layer or
+  project (a click on the empty map keeps it). A click on a mark selects its row and does nothing else there,
+  so a feature under the mark is not selected by that click. While a pick or a row's Edit waits for its clicks,
+  a click places the point and selects nothing. A fit saved before RustGIS kept the file's own size can be
+  picked and drawn only on a square scan; the pane says why
   when it draws no image points, and **Load Fit's Points** (shown while nothing is typed in the table) puts the
   points it was fitted with back in it, with their system and transformation, so Apply makes the fit anew. Apply
   sends no output system, cell size or resampling, so a transformation that warps puts the output in the points'

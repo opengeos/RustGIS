@@ -5310,6 +5310,7 @@ impl RustGisApp {
         crate::analysispane::forget_similar(&mut self.workflow);
         crate::analysispane::forget_route(&mut self.workflow);
         crate::analysispane::forget_simulation(&mut self.workflow);
+        crate::analysispane::forget_rows(&mut self.workflow);
         (self.workflow.result, self.workflow.error) = (None, None);
         self.ws.task_edit = None;
         self.ws.task_step = 0;
@@ -5332,6 +5333,12 @@ impl RustGisApp {
     /// [`Self::reset_replaced_project`].
     fn follow_project_reads(&mut self) {
         if self.ui.reads_opened != self.session.opened {
+            // A profile or an exploration, shown or under way, is of the old project's layer: one under
+            // way whatever section is shown now.
+            analysispane::forget_rows(&mut self.workflow);
+            if matches!(self.workflow.section, "profile" | "explore") {
+                (self.workflow.result, self.workflow.error) = (None, None);
+            }
             self.retire_reads_of_replaced_project();
         }
     }
@@ -5599,6 +5606,10 @@ impl RustGisApp {
             }
             if id == "data.similar" {
                 return readjob::run(self, "data.similar", params);
+            }
+            // Profiling or exploring a layer goes over every row of its fields (#5768).
+            if let Some(command) = ["data.profile", "data.explore"].into_iter().find(|command| *command == id) {
+                return readjob::run(self, command, params);
             }
             if id == "layer.sizeBy" {
                 return readjob::run(self, "layer.sizeBy", params);
@@ -5977,7 +5988,7 @@ impl RustGisApp {
             // Esc chooses Explore: a plugin's pick stops waiting for the map, as for any tool.
             pluginpanel::cancel_pick(self);
             // And so does a row's Edit in the Georeference section: the key never reaches that pane.
-            analysispane::georef_cancel_edit(&mut self.workflow);
+            analysispane::georef_end_edit_and_selection(&mut self.workflow);
         }
         if let Err(e) = &r {
             self.command_failed(id, e, notice_mark);
@@ -7056,10 +7067,10 @@ impl RustGisApp {
                 self.workflow.pick = None;
                 match section.and_then(|s| analysispane::SECTIONS.iter().find(|x| x.0 == s)) {
                     Some((id, _)) => {
-                        // Opening the same Similar, Network or Simulation section preserves its
-                        // pending/completed result, including when the pane was hidden while the
-                        // worker finished.
-                        if !matches!(*id, "similar" | "network" | "simulation") || self.workflow.section != *id {
+                        // Opening the same Similar, Network, Simulation, Data Engineering or Exploratory
+                        // Analysis section preserves its pending/completed result, including when the pane
+                        // was hidden while the worker finished.
+                        if !matches!(*id, "similar" | "network" | "simulation" | "profile" | "explore") || self.workflow.section != *id {
                             analysispane::forget_similar(&mut self.workflow);
                             analysispane::forget_route(&mut self.workflow);
                             self.workflow.result = None;

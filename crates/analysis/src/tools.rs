@@ -1,5 +1,6 @@
 //! The tools.
 
+mod bend_lines;
 mod check_dem;
 pub use check_dem::PLAUSIBLE_ELEVATION;
 mod check_geometry;
@@ -761,6 +762,33 @@ pub static TOOLS: &[ToolSpec] = &[
             P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
         ],
         run: simplify,
+    },
+    ToolSpec {
+        id: "bendLines",
+        name: "Bend Lines",
+        toolbox: "Cartography › Flow Maps",
+        summary: "Turns each line into an arc to the left of its direction of travel, so lines there and back stay apart.",
+        params: &[
+            P { name: "input", label: "Input Line Features", kind: K::LineLayer, required: true, default: "", help: "" },
+            P {
+                name: "bulge",
+                label: "Bulge",
+                kind: K::Number,
+                required: false,
+                default: "0.2",
+                help: "The arc's height as a share of the straight distance between the line's ends: above 0, at most 1.",
+            },
+            P {
+                name: "vertices",
+                label: "Vertices",
+                kind: K::Number,
+                required: false,
+                default: "24",
+                help: "Vertices of each arc, its two ends among them: a whole number from 3 to 1000.",
+            },
+            P { name: "output", label: "Output Name", kind: K::Text, required: false, default: "", help: "" },
+        ],
+        run: bend_lines::run,
     },
     ToolSpec {
         id: "tissot",
@@ -7824,8 +7852,8 @@ fn select_by_location_on(
         // Charge the index's temporary extent array before building it and what it keeps before
         // selection.
         storage.charge(selectors.len().saturating_mul(std::mem::size_of::<Extent>()))?;
-        // Strays stay in the tree: apart, they would give the candidates in another order, and the
-        // run's count of selector checks could then go past its limit where it didn't before.
+        // Outliers stay in the tree: kept apart, each would be a candidate of every input feature,
+        // and the run's limit counts selector checks, so far fewer runs would fit within it.
         let index = ExtentIndex::build(selectors.iter().map(|(_, ext, _)| *ext), false, crate::control::check)?;
         // The selectors reaching each pole, where they meet whatever else reaches it (#1033).
         let at_poles = AtPoles::new(selectors.iter().map(|(_, _, at)| *at));

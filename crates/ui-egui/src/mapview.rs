@@ -4143,6 +4143,10 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.camera_moved = true;
             app.map.last_interaction = time;
         }
+        // The view moves under the pointer: no mark is hovered (#5794).
+        if crate::analysispane::georef_set_hover(app, None) {
+            ui.ctx().request_repaint();
+        }
         cancel_changed_selection(app, rect);
         return;
     }
@@ -4154,6 +4158,13 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             || target != crate::analysispane::georef_drag_target(app))
     {
         app.map.drag = None;
+    }
+    // The mark under the pointer is the row the Georeference table shows hovered (#5794); none while anything is dragged.
+    let over = if app.map.drag.is_none() { resp.hover_pos() } else { None };
+    let hit = over.and_then(|at| crate::analysispane::georef_mark_at(app, at, |c| lonlat_to_screen(app, rect, c)));
+    if crate::analysispane::georef_set_hover(app, hit) {
+        // The table drew before the map this frame: one more frame shows the row.
+        ui.ctx().request_repaint();
     }
     if selection_tool(tool) && !middle && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
         selection_interact(app, ui, resp, rect);
@@ -4632,6 +4643,15 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.split_mode = false;
             let _ = app.run("edit.split", json!({"lon": c.x, "lat": c.y}));
             return;
+        }
+        // A click on a mark of the Georeference table's rows selects its row (#5794), as a drag of it moves it.
+        if matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl {
+            let hit = crate::analysispane::georef_mark_at(app, p, |c| lonlat_to_screen(app, rect, c));
+            if crate::analysispane::georef_click_mark(app, hit) {
+                // The table drew before this click: one more frame shows the selected row.
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         // A click anywhere on a text graphic's text selects it, not only on its anchor; on the
         // one already selected, it brings back the Format pane closed over it (#516). Shift and
@@ -9265,6 +9285,65 @@ mod tests {
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
     }
 
+    /// #5794: the pointer over a mark of the Georeference table emphasises its row, a click on it selects the row (and stays
+    /// when the pointer leaves, or a click lands on nothing), and a click on another mark takes the selection.
+    #[test]
+    fn hovering_and_clicking_a_georeference_mark_emphasises_its_row() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: -1.0, origin_y: 5.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("scan", 60, 60, vec![vec![0.0; 3600]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = h.state_mut().session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        h.state_mut().workflow.georef.push((true, ["20".into(), "30".into(), "1".into(), "2".into()]));
+        h.state_mut().workflow.georef.push((true, ["40".into(), "30".into(), "3".into(), "2".into()]));
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        let (first, second) = (screen(&h, Coord::new(1.05, 1.95)), screen(&h, Coord::new(3.05, 1.95)));
+        let nothing = screen(&h, Coord::new(2.05, 3.9));
+        let primary = egui::PointerButton::Primary;
+        let emphasis = |h: &egui_kittest::Harness<'_, RustGisApp>| crate::analysispane::georef_emphasis(h.state());
+        assert!(emphasis(&h).is_empty());
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "the pointer over a mark");
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert!(emphasis(&h).is_empty(), "and off it");
+        let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        click(&mut h, first);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "a click on a mark selects its row, and it stays when the pointer leaves");
+        click(&mut h, nothing);
+        assert_eq!(emphasis(&h), [0], "a click on the empty map keeps it");
+        click(&mut h, second);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "another mark takes it");
+        // A right-button drag turns or pans the map: the hover ring of the mark it started on goes (the selection stays).
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0, 1]);
+        let secondary = egui::PointerButton::Secondary;
+        h.event(egui::Event::PointerButton { pos: first, button: secondary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(30., -10.)));
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(60., -20.)));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "no hover ring while the map is dragged");
+    }
+
     /// #5493: an image mark of the Georeference table, grabbed and let go on another place of the scan, moves its row to
     /// the pixel there, and the map does not pan under that drag.
     #[test]
@@ -11828,6 +11907,111 @@ mod tests {
         // Drawn here once the size holds.
         let drawn = (0..2).find_map(|_| frame(&mut here, 400.0)).expect("the resized frame drawn here");
         assert!(landed == drawn, "the worker's resized frame differs from the one drawn here");
+    }
+
+    /// Each change to a tilted map's terrain water (set, glint, shore, level, another layer, off,
+    /// Undo and Redo, and a project opened with water) is drawn off the UI thread, the frame on
+    /// screen standing in, and the frame that lands is of the map as it now is: never a picture of
+    /// the water before the change.
+    #[test]
+    fn a_change_to_terrain_water_settles_off_frame() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let ctx = egui::Context::default();
+        let time = std::cell::Cell::new(10.0);
+        // The map's picture when a frame drew one.
+        let frame = |app: &mut RustGisApp| {
+            time.set(time.get() + 1.0);
+            let input = egui::RawInput { time: Some(time.get()), ..Default::default() };
+            let before = app.map.last_render;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_size(vec2(300.0, 200.0));
+                main_view(app, ui, &Tokens::light());
+            });
+            let id = app.map.texture.as_ref().map(|t| t.id());
+            let image = id.and_then(|id| output.textures_delta.set.get(&id)).and_then(|deltas| {
+                let egui::ImageData::Color(image) = &deltas.last()?.image;
+                Some(image.pixels().to_vec())
+            });
+            output.textures_delta.clear();
+            (app.map.last_render != before).then_some(image).flatten()
+        };
+        // A frame the change is drawn in on the worker, and the frame it lands in.
+        let settle = |app: &mut RustGisApp, what: &str| {
+            let shown = app.map.key;
+            assert_eq!(frame(app), None, "{what}: the map was drawn on the UI thread");
+            assert_eq!(app.map.key, shown, "{what}: the frame on screen was replaced");
+            assert!(app.map.tilt_settle.busy(), "{what}: not drawn on the worker");
+            app.map.tilt_settle.wait_for_result().expect(what);
+            let landed = frame(app).expect("the worker's frame");
+            assert_eq!(app.map.key.map(|k| (k.rev, k.draft)), Some((app.session.revision, false)), "{what}: a stale frame");
+            landed
+        };
+        let mut app = RustGisApp::with_sample();
+        app.map.hide_overlays = true;
+        app.map.inline_frames = false;
+        app.session.map_mut().basemap = rustgis_engine::map::Basemap::Blank;
+        // A hill, and two lakes high on it, as two layers: in files, to be opened again. Each lake's
+        // levels lie above part of the ground inside it, so its water shows.
+        let dir = tempfile::tempdir().unwrap();
+        let n = 64usize;
+        let heights: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) as f32 / n as f32 - 0.5, (i / n) as f32 / n as f32 - 0.5);
+                3000.0 * (-(x * x + y * y) * 20.0).exp()
+            })
+            .collect();
+        let gt = GeoTransform { origin_x: 9.0, origin_y: 49.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
+        let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        std::fs::write(dir.path().join("dem.tif"), rustgis_engine::data::raster::geotiff::write(&dem, 0).unwrap()).unwrap();
+        for (name, x0, level, deep) in [("tarns", 9.8, 2500.0, 2700.0), ("ponds", 10.0, 2700.0, 2500.0)] {
+            let ring = json!([[[x0, 47.8], [x0 + 0.3, 47.8], [x0 + 0.3, 48.1], [x0, 48.1], [x0, 47.8]]]);
+            let fc = json!({"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"level": level, "deep": deep}, "geometry": {"type": "Polygon", "coordinates": ring}}]});
+            std::fs::write(dir.path().join(format!("{name}.geojson")), fc.to_string()).unwrap();
+        }
+        for name in ["dem.tif", "tarns.geojson", "ponds.geojson"] {
+            let path = dir.path().join(name);
+            app.run("layer.addData", json!({"path": path.to_string_lossy(), "stream": false})).expect(name);
+        }
+        app.run("map.terrain", json!({"layer": "dem", "exaggeration": 2})).expect("terrain");
+        app.session.map_mut().camera =
+            Camera { center: rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 47.4)), res: 600.0, bearing: 0.0, pitch: 60.0 };
+        app.run("map.setPitch", json!({"pitch": 60})).expect("tilt");
+        // The first frame, drawn on the worker as well.
+        let mut before = settle(&mut app, "the first frame");
+        let water = |w: Value| json!({"water": w});
+        let changes: [(&str, &str, Value); 6] = [
+            ("set", "map.terrain", water(json!({"layer": "tarns", "level": "level"}))),
+            ("glint", "map.terrain", water(json!({"layer": "tarns", "level": "level", "glint": 0.9}))),
+            ("shore", "map.terrain", water(json!({"layer": "tarns", "level": "level", "glint": 0.9, "shore": 0.9}))),
+            ("level", "map.terrain", water(json!({"layer": "tarns", "level": "deep", "glint": 0.9, "shore": 0.9}))),
+            ("layer", "map.terrain", water(json!({"layer": "ponds", "level": "deep", "glint": 0.9, "shore": 0.9}))),
+            ("off", "map.terrain", water(json!(false))),
+        ];
+        let mut pictures = vec![before.clone()];
+        for (what, command, params) in changes {
+            app.run(command, params).expect(what);
+            let landed = settle(&mut app, what);
+            assert!(landed != before, "{what}: the water looks as it did");
+            pictures.push(landed.clone());
+            before = landed;
+        }
+        // Undo takes the water back to the other layer's, Redo off again: the pictures from then.
+        app.run("edit.undo", json!({})).expect("undo");
+        assert!(settle(&mut app, "undo") == pictures[5], "undo: not the water before it was turned off");
+        app.run("edit.redo", json!({})).expect("redo");
+        assert!(settle(&mut app, "redo") == pictures[6], "redo: not the map with the water off");
+        // A project opened with water retires the frame before it and draws its own on the worker.
+        app.run("edit.undo", json!({})).expect("undo again");
+        let with_water = settle(&mut app, "undo again");
+        let (saved, _) = app.session.project.saved_text(None).expect("saved");
+        app.run("project.openText", json!({"text": saved})).expect("open");
+        assert_eq!(frame(&mut app), None, "open: the map was drawn on the UI thread");
+        assert!(app.map.tilt_settle.busy(), "open: not drawn on the worker");
+        app.map.tilt_settle.wait_for_result().expect("open");
+        let opened = frame(&mut app).expect("the opened project's frame");
+        assert_eq!(app.map.key.map(|k| (k.rev, k.draft)), Some((app.session.revision, false)), "open: a stale frame");
+        assert!(opened == with_water, "open: the water differs from the project saved");
     }
 
     /// Frames of a map on the CPU, one at a time.
