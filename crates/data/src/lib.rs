@@ -1404,13 +1404,16 @@ impl Dataset {
 
     /// Records the vertical system of heights just read ([`Dataset::crs_block`]), once the features
     /// and their system are set: `given` by the file's definition, else the vertical part of a
-    /// compound code (`EPSG:7415`), else unknown when any vertex has a height. A geographic 3D code
-    /// (`EPSG:4979`) says of itself that its heights are above the ellipsoid, so nothing is recorded.
+    /// compound code (`EPSG:7415`), else unknown. A geographic 3D code (`EPSG:4979`) says of itself
+    /// that its heights are above the ellipsoid, so nothing is recorded; nor for features none of
+    /// which has a height, so a project of them opens in older releases as it did. A dataset with no
+    /// features (what a piece of a source looks like, for an export in pieces) keeps the one `given`.
     pub fn record_vertical(&mut self, given: Option<crs_block::CrsBlock>) {
+        if !self.features.rows().any(has_height) {
+            self.crs_block = given.filter(|_| self.features.is_empty());
+            return;
+        }
         self.crs_block = given.or_else(|| {
-            if !self.features.rows().any(has_height) {
-                return None;
-            }
             let code = u32::from(self.crs.unwrap_or(self.held_in).epsg());
             match crs_block::CrsBlock::of_epsg(code) {
                 None if terrio_crs::SpatialRef::from_epsg(code).is_ok_and(|sr| sr.has_height()) => None,

@@ -337,17 +337,22 @@ fn a_strict_run_stops_at_a_legend_that_cuts_a_shadow_off() {
 fn a_strict_run_passes_a_compound_system_rustgis_wrote() {
     let dir = TempDir(std::env::temp_dir().join(format!("rustgis-cli-strict-compound-{}", std::process::id())));
     std::fs::create_dir_all(&dir.0).unwrap();
-    let point = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85]}}]});
+    let point = serde_json::json!({"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[2.35,48.85,35.0]}}]});
     let add = format!("layer.addDataText={}", serde_json::json!({"fileName":"site.geojson","text":point.to_string()}));
-    for crs in ["EPSG:7400", "EPSG:4326"] {
+    for (crs, recorded) in [("EPSG:7400", "NGF-IGN69 height"), ("EPSG:4326", "\"unknown\"")] {
         let path = dir.0.join(format!("site-{}.gpkg", crs.replace(':', "-")));
         let path = path.to_str().unwrap();
         let export = format!("share.exportLayer={}", serde_json::json!({"layer":"site","path":path,"crs":crs}));
         let out = cli(&["--cmd", &add, "--cmd", &export]);
         assert_eq!(out.status.code(), Some(0), "{crs}: {}", String::from_utf8_lossy(&out.stderr));
-        let out = cli(&["--strict", "--data", path]);
+        let project = dir.0.join(format!("site-{}.rgis", crs.replace(':', "-")));
+        let save = format!("project.saveAs={}", serde_json::json!({"path": project}));
+        let out = cli(&["--strict", "--data", path, "--cmd", &save]);
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(0), "{crs}: {err}");
         assert!(!err.contains("dropped.vertical-crs"), "{crs}: {err}");
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&project).unwrap()).unwrap();
+        let vertical = &saved["maps"][0]["layers"][0]["dataset"]["crs_block"]["vertical"];
+        assert!(vertical.to_string().contains(recorded), "{crs}: {vertical}");
     }
 }

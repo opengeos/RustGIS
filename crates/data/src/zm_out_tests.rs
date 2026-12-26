@@ -197,6 +197,22 @@ fn heights_read_record_their_vertical_system_or_that_it_is_unknown() {
     ds.crs = Some(Crs::Epsg(4979));
     ds.record_vertical(None);
     assert_eq!(ds.crs_block, None, "its own code gives them");
+    // Of a collection split by geometry type, for the layers with heights only.
+    let mixed = r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"GeometryCollection","geometries":[{"type":"Point","coordinates":[1,2,3]},{"type":"LineString","coordinates":[[1,2],[3,4]]}]}}]}"#;
+    let (point, report) = crate::io::read_geojson_for_import(mixed, "t").unwrap();
+    let blocks: Vec<_> = std::iter::once(&point).chain(&report.split).map(|ds| (ds.geometry_type, ds.crs_block.clone())).collect();
+    assert_eq!(blocks.len(), 2);
+    assert!(
+        blocks.contains(&(GeometryType::Point, Some(CrsBlock::unknown()))) && blocks.contains(&(GeometryType::Polyline, None)),
+        "{blocks:?}"
+    );
+    // One the file gives is recorded for features with heights, and for none yet read.
+    let nap = CrsBlock::of_epsg(5709);
+    let empty = Dataset::new("t", GeometryType::Point, vec![]);
+    for (mut ds, recorded) in [(position("", "[1,2,3]"), nap.clone()), (position("", "[1,2]"), None), (empty, nap.clone())] {
+        ds.record_vertical(nap.clone());
+        assert_eq!(ds.crs_block, recorded);
+    }
 }
 
 /// An export of heights in a known vertical system says the file isn't written with it (#726), and one

@@ -233,11 +233,16 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
     // Each dataset's rows replace these: the fields and what is known of the source are copied.
     let kept = std::mem::take(&mut ds.features);
     let name = std::mem::take(&mut ds.name);
-    let split = moved
+    let mut split: Vec<_> = moved
         .into_iter()
         .map(|(kind, features)| Dataset { name: layer_name(&name, kind), geometry_type: kind, features, ..ds.clone() })
         .collect();
     ds.features = kept;
+    // The heights may all be another type's.
+    for ds in std::iter::once(&mut *ds).chain(&mut split) {
+        let vertical = ds.crs_block.take();
+        ds.record_vertical(vertical);
+    }
     ds.name = layer_name(&name, keep);
     ds.geometry_type = keep;
     Ok(Some(split))

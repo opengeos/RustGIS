@@ -9143,8 +9143,6 @@ fn load_all(s: &mut Session, p: &Value) -> CmdResult {
     // Named as the layer is now: it may have been renamed while the read ran.
     ds.name = l.dataset.name.clone();
     ds.dbf_encoding = l.source.as_ref().and_then(|source| source.dbf_encoding.clone());
-    // The vertical system of its heights, which the source read doesn't give.
-    ds.crs_block = l.dataset.crs_block.clone();
     let n = ds.features.len();
     unread.say(s);
     let l = s.map_mut().layer_mut(id).ok_or("no such layer")?;

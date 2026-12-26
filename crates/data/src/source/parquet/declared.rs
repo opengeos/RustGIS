@@ -414,7 +414,7 @@ impl Column {
                     LossCode::DroppedVerticalCrs,
                     format!("its vertical system for heights can't be read ({}) and isn't kept; heights are read as they are", clip(&e)),
                 ));
-                None
+                Some(crate::crs_block::CrsBlock::unknown())
             }
         };
         let crs = match self.system(said)? {
@@ -1400,7 +1400,7 @@ mod tests {
         unreadable["components"][1] = json!({"type": "VerticalCRS", "name": "x"});
         let nap = CrsBlock::of_epsg(5709);
         assert!(nap.is_some());
-        for (crs, block, lost) in [(compound, nap, 0), (unreadable, None, 1), (projjson(28992), None, 0)] {
+        for (crs, block, lost) in [(compound, nap, 0), (unreadable, Some(CrsBlock::unknown()), 1), (projjson(28992), None, 0)] {
             let bytes = file(&[("geometry", None)], Coord::new(155_000.0, 463_000.0), &[geo("1.1.0", json!({"crs": crs}))]);
             let s = ParquetSource::open_bytes(bytes, "t").unwrap();
             assert_eq!(s.info().crs_block, block, "{crs}");

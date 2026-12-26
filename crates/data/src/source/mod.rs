@@ -180,7 +180,9 @@ pub struct SourceInfo {
     pub notes: crate::loss::Notes,
     /// The source has Z or M values, which reading drops (see [`Dataset::zm_dropped`]).
     pub zm_dropped: bool,
-    /// The vertical system the source gives its heights in ([`Dataset::crs_block`]).
+    /// The vertical system the source gives its heights in ([`Dataset::crs_block`]). Whether its
+    /// features have heights, in one it doesn't give, is known once they are read
+    /// ([`Dataset::record_vertical`]).
     pub crs_block: Option<crate::crs_block::CrsBlock>,
 }
 
@@ -2571,9 +2573,10 @@ impl Reproject {
         self
     }
 
-    /// The vertical system the source's definition gives ([`SourceInfo::crs_block`]).
+    /// The vertical system the source's definition gives, else the vertical part of its compound code
+    /// (`EPSG:7415`) ([`SourceInfo::crs_block`]).
     pub(crate) fn vertical(&self) -> Option<crate::crs_block::CrsBlock> {
-        self.vertical.clone()
+        self.vertical.clone().or_else(|| crate::crs_block::CrsBlock::of_epsg(u32::from(self.crs.epsg())))
     }
 
     pub(crate) fn label(&self) -> String {
@@ -2851,10 +2854,11 @@ pub(crate) struct DeclaredCrs<'a> {
 pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss::Notes) -> Option<Result<Reproject>> {
     let DeclaredCrs { what, organization, code: declared_code, epsg, wkt1, wkt2 } = declared;
     let definition = wkt2.or(wkt1);
-    // The vertical system of the definition read, or what is said of one that can't be recorded.
+    // The vertical system of the definition read. One that can't be recorded is said, and recorded as
+    // unknown, not as the one a compound code beside it has.
     let vertical = |definition: Option<&str>, notes: &mut crate::loss::Notes| {
         let mut said: crate::loss::Notes = definition.and_then(crate::raster::wkt::vertical_note).into_iter().collect();
-        let vertical = definition.and_then(|d| crate::raster::wkt::recorded_vertical(d, &mut said));
+        let vertical = definition.and_then(|d| crate::raster::wkt::vertical_recorded(d, &mut said));
         notes.extend(said.into_iter().map(|n| n.prefixed(what)));
         vertical
     };
@@ -2935,7 +2939,7 @@ pub(crate) fn declared_reproject(declared: DeclaredCrs, notes: &mut crate::loss:
         let crs = match read {
             Ok((crs, said)) => {
                 let mut said = crate::loss::Notes::from(said);
-                vertical = crate::raster::wkt::recorded_vertical(definition, &mut said);
+                vertical = crate::raster::wkt::vertical_recorded(definition, &mut said);
                 notes.extend(said.into_iter().map(|n| n.prefixed(what)));
                 // An IAU code names another body's system, so an Earth definition read in its
                 // place is said.

@@ -131,6 +131,18 @@ impl CrsBlock {
         Some(serde_json::to_string(vertical).map_err(|e| e.to_string()).and_then(|text| Self::vertical(&text)))
     }
 
+    /// The block of a dataset whose rows are read again, or replaced by others, from its source:
+    /// what the `read` found, as it is of the rows read, not what the dataset `held`. A value of a
+    /// newer RustGIS this version can't use is kept unless the read found a system it can.
+    pub fn read_again(held: Option<&Self>, read: Option<Self>) -> Option<Self> {
+        match held {
+            Some(held) if matches!(held.0.vertical, Vertical::Unusable(_)) && read.as_ref().is_none_or(Self::is_unknown) => {
+                Some(held.clone())
+            }
+            _ => read,
+        }
+    }
+
     /// The vertical system's name (`NAVD88 height`), when one is known.
     pub fn name(&self) -> Option<&str> {
         match &self.0.vertical {
@@ -355,6 +367,21 @@ mod tests {
             bound = serde_json::json!({"type": "BoundCRS", "source_crs": bound});
         }
         assert_eq!(CrsBlock::of_projjson(&bound), None);
+    }
+
+    #[test]
+    fn a_read_again_gives_its_own_vertical_system() {
+        let (nap, navd88) = (CrsBlock::of_epsg(5709), CrsBlock::of_epsg(5703));
+        assert!(nap.is_some() && navd88.is_some());
+        let newer: CrsBlock = serde_json::from_value(serde_json::json!({"vertical": "ellipsoidal"})).unwrap();
+        for read in [navd88.clone(), Some(CrsBlock::unknown()), None] {
+            assert_eq!(CrsBlock::read_again(nap.as_ref(), read.clone()), read);
+            assert_eq!(CrsBlock::read_again(None, read.clone()), read);
+        }
+        assert_eq!(CrsBlock::read_again(Some(&newer), navd88.clone()), navd88);
+        for read in [Some(CrsBlock::unknown()), None] {
+            assert_eq!(CrsBlock::read_again(Some(&newer), read), Some(newer.clone()));
+        }
     }
 
     #[test]

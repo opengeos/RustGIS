@@ -296,7 +296,7 @@ fn vertical_node(text: &str) -> Option<Node> {
 
 /// What a reader that doesn't record the vertical system in `text` says of it, whichever system is
 /// kept: a `dropped.vertical-crs` loss naming it. A reader that keeps heights records it instead
-/// ([`recorded_vertical`]). `None` when there is none.
+/// ([`vertical_recorded`]). `None` when there is none.
 pub fn vertical_note(text: &str) -> Option<Note> {
     vertical_node(text).map(|vertical| vertical_dropped(vertical.title()))
 }
@@ -311,11 +311,15 @@ pub(crate) fn vertical_dropped(title: &str) -> Note {
 
 /// The vertical system in `text`, for a layer to record beside its heights
 /// ([`crate::Dataset::crs_block`]), taken out of `notes`, which said it isn't kept
-/// ([`vertical_note`]). One that can't be recorded (terrio-crs writes those EPSG has) stays said.
-pub(crate) fn recorded_vertical(text: &str, notes: &mut crate::loss::Notes) -> Option<crate::crs_block::CrsBlock> {
+/// ([`vertical_note`]). One that can't be recorded (terrio-crs writes those EPSG has) stays said, and
+/// is recorded as unknown. `None` when the text gives none.
+pub(crate) fn vertical_recorded(text: &str, notes: &mut crate::loss::Notes) -> Option<crate::crs_block::CrsBlock> {
+    use crate::crs_block::CrsBlock;
     let mut wkt = String::new();
     write_node(&vertical_node(text)?, &mut wkt);
-    let block = crate::crs_block::CrsBlock::vertical(&spatial_ref_of_wkt(&wkt).to_projjson().ok()?).ok()?;
+    let Some(block) = spatial_ref_of_wkt(&wkt).to_projjson().ok().and_then(|text| CrsBlock::vertical(&text).ok()) else {
+        return Some(CrsBlock::unknown());
+    };
     notes.retain(|n| n.loss != Some(LossCode::DroppedVerticalCrs));
     Some(block)
 }
