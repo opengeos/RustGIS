@@ -866,7 +866,7 @@ pub(super) fn public_web(
             r
         }
     };
-    s3::public_url(href, region.as_deref())
+    Ok(s3::anonymous_once(&s3::public_url(href, region.as_deref())?))
 }
 
 /// Where a bucket's files are read on the desktop: AWS's global endpoint, or the bucket's region's
@@ -3147,6 +3147,40 @@ mod tests {
         s3::disconnect(bucket);
         assert_eq!(region, Ok(Some("af-south-1".to_string())));
         assert_eq!(*signed.lock().unwrap(), [false, false]);
+    }
+
+    /// A connection given a public bucket doesn't sign cube asset reads returned by
+    /// `public_web` either (#5906).
+    #[test]
+    fn public_web_stays_anonymous_with_a_bucket_connection() {
+        // Connecting signs the whole process out of what it read, so this runs in its own.
+        if crate::tests::isolate_process_test("cmd::stac::tests::public_web_stays_anonymous_with_a_bucket_connection") {
+            return;
+        }
+        use crate::render::rustgis_tiles::s3;
+        let bucket = "stac-cube-anonymous-public-web";
+        s3::connect(s3::Connection {
+            name: bucket.into(),
+            endpoint: None,
+            region: "us-east-1".into(),
+            buckets: vec![bucket.into()],
+            credentials: Some(s3::Credentials {
+                access_key_id: "AKIDEXAMPLE".into(),
+                secret_access_key: "secret".into(),
+                session_token: None,
+            }),
+        })
+        .unwrap();
+        let mut regions = std::collections::HashMap::new();
+        let url = super::public_web(&format!("s3://{bucket}/a.tif"), &mut regions, &|_| Ok(Some("af-south-1".into())));
+        let prepared = url.as_deref().map(s3::prepare);
+        s3::disconnect(bucket);
+        let choice = prepared.unwrap().unwrap();
+        assert!(!choice.signed, "anonymous public_web URL must not be signed");
+        let url = url.unwrap();
+        let (plain, anon) = s3::split_anonymous(&url);
+        assert!(anon, "public_web URL must preserve anonymous intent: {url}");
+        assert_eq!(plain, format!("https://{bucket}.s3.af-south-1.amazonaws.com/a.tif"));
     }
 
     /// A search's documents asked for through the read's gate and answered at once, each asking
