@@ -210,7 +210,12 @@ impl Original {
         let missing = |ext: &str| refused(path, format!("its .{ext} isn't there"));
         let shp = read(path)?.ok_or_else(|| missing("shp"))?;
         let dbf = read(&files.path("dbf"))?.ok_or_else(|| missing("dbf"))?;
-        let shx = read(&files.path("shx"))?;
+        // Its `.shx` as every reader takes it: one that can't be followed is read past, in file
+        // order, as the layer was read.
+        let shx = match crate::sidecar::shx_at(path)? {
+            crate::sidecar::ShxFound::File(at) => read(&at)?,
+            _ => None,
+        };
         let prj = read(&files.path("prj"))?;
         let cpg_path = files.path("cpg");
         let cpg = read(&cpg_path)?.map(|bytes| (cpg_path, bytes));

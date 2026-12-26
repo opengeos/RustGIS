@@ -744,22 +744,31 @@ impl FeatureSource for ShpSource {
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
-        // The `.shx` found at opening, looked at by itself: this runs for each drawn layer on each
-        // frame, where listing the folder would cost a read of all of it.
+        // The `.shx` found at opening, and each spelling a reader would take before it, looked at
+        // by name (at most eight): this runs for each drawn layer on each frame, where listing
+        // the folder would cost a read of all of it. Any a reader would now take instead
+        // ([`crate::sidecar::shx_entry`]) is a change.
+        let spellings = || crate::sidecar::case_spellings("shx").into_iter().map(|e| self.shp.with_extension(e));
         let shx = match &self.shx {
             Some(shx) => {
                 self.guard.check(shx)?;
-                match (std::fs::symlink_metadata(shx), &self.stamps[2], Stamp::of(shx)) {
-                    (Err(_), _, _) => false,
-                    (Ok(_), Some(was), Some(now)) => *was == now,
-                    // No usable `.shx` (a link to nothing, say), as at opening: it still isn't.
-                    // One there without a version is no more trusted than a `.shp` without one.
-                    (Ok(_), None, None) => std::fs::metadata(shx).is_err(),
-                    (Ok(_), _, _) => false,
-                }
+                let usable = std::fs::metadata(shx).is_ok_and(|m| m.is_file());
+                // A file now under a spelling taken first, or under any when this one is no file.
+                let taken_first = spellings()
+                    .take_while(|p| !usable || p != shx)
+                    .any(|p| p != *shx && p.is_file() && !crate::sidecar::same_file(&p, shx));
+                !taken_first
+                    && match (std::fs::symlink_metadata(shx), &self.stamps[2], Stamp::of(shx)) {
+                        (Err(_), _, _) => false,
+                        (Ok(_), Some(was), Some(now)) => *was == now,
+                        // No usable `.shx` (a link to nothing, say), as at opening: it still isn't.
+                        // One there without a version is no more trusted than a `.shp` without one.
+                        (Ok(_), None, None) => !usable,
+                        (Ok(_), _, _) => false,
+                    }
             }
-            // None at opening: one come since, under the spellings a writer gives it.
-            None => !["shx", "SHX"].iter().any(|e| self.shp.with_extension(e).symlink_metadata().is_ok()),
+            // None at opening: one come since, under any spelling a reader takes.
+            None => !spellings().any(|p| p.symlink_metadata().is_ok()),
         };
         let [shp, dbf, _] = &self.stamps;
         Ok(shp.is_some() && dbf.is_some() && shx && Stamp::of(&self.shp) == *shp && Stamp::of(&self.dbf) == *dbf)

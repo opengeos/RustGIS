@@ -394,6 +394,56 @@ pub(crate) fn record_order_note(why: &str) -> crate::loss::Note {
     )
 }
 
+/// The `.shx` of a Shapefile, as every reader of one takes it ([`shx_at`]).
+pub(crate) enum ShxFound {
+    /// None beside the `.shp`.
+    None,
+    /// A file to follow, at this path.
+    File(PathBuf),
+    /// One there that can't be followed (a folder, a link to nothing), with the note saying so:
+    /// the shapes are read in file order.
+    FileOrder(crate::loss::Note),
+}
+
+/// The `.shx` beside the `.shp` at `shp`, in any case its folder spells it: a file to follow, or
+/// one there that isn't a file, said and read in file order. One the open guard refuses is an
+/// error. Every Shapefile reader takes its `.shx` through this, so they pair shapes with rows alike.
+pub(crate) fn shx_at(shp: &Path) -> crate::Result<ShxFound> {
+    let files = Sidecars::shapefile(shp);
+    let Some(at) = shx_entry(&files) else { return Ok(ShxFound::None) };
+    crate::open_guard::check(&at)?;
+    Ok(match std::fs::metadata(&at) {
+        Ok(m) if m.is_file() => ShxFound::File(at),
+        Ok(_) => ShxFound::FileOrder(record_order_note("isn't a file")),
+        Err(e) => ShxFound::FileOrder(record_order_note(&format!("can't be read ({e})"))),
+    })
+}
+
+/// The entry [`shx_at`] takes: the `.shx` file, else one there that isn't a file, else a link to
+/// nothing.
+pub(crate) fn shx_entry(files: &Sidecars) -> Option<PathBuf> {
+    files.existing("shx").or_else(|| files.unreadable("shx")).or_else(|| files.spellings("shx").into_iter().next()).map(Path::to_path_buf)
+}
+
+/// Opens the `.shx` file [`shx_at`] found: one that can't be opened, for its rights or otherwise,
+/// is the note to say and read in file order; one the open guard refuses is an error.
+pub(crate) fn open_shx(at: &Path) -> crate::Result<std::result::Result<std::fs::File, crate::loss::Note>> {
+    match crate::provenance::open(at) {
+        Ok(f) => Ok(Ok(f)),
+        Err(e) if crate::open_guard::refusal(&e) => Err(e.into()),
+        Err(e) => Ok(Err(record_order_note(&format!("can't be read ({e})")))),
+    }
+}
+
+/// A `.shx` held whole (read, or inflated from a zip), when it can be followed; else the note
+/// saying why not, its shapes then read in file order.
+pub(crate) fn followable_shx(shx: Vec<u8>) -> std::result::Result<Vec<u8>, crate::loss::Note> {
+    match shx_records(&shx, shx.len() as u64) {
+        Ok(_) => Ok(shx),
+        Err(why) => Err(record_order_note(&why)),
+    }
+}
+
 /// How many records a `.shx` of `size` bytes beginning `header` lists, checked as both readers
 /// check one (its file code, and a length its file holds); else why it can't be followed.
 pub(crate) fn shx_records(header: &[u8], size: u64) -> std::result::Result<u32, String> {

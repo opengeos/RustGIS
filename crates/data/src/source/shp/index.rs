@@ -23,8 +23,7 @@ const SHX_BUFFER: usize = 64 << 10;
 /// The `.shx` sidecar entry beside `path`, whether a regular file or an unreadable entry
 /// (such as a directory or dangling link).
 pub(super) fn shx_path(path: &Path) -> Option<std::path::PathBuf> {
-    let files = crate::sidecar::Sidecars::shapefile(path);
-    files.existing("shx").or_else(|| files.unreadable("shx")).or_else(|| files.spellings("shx").into_iter().next()).map(Path::to_path_buf)
+    crate::sidecar::shx_entry(&crate::sidecar::Sidecars::shapefile(path))
 }
 
 /// File version for cache signatures: file type, length, signed mtime nanoseconds (preserving
@@ -801,19 +800,22 @@ enum Shx {
 /// The `.shx` beside the `.shp` at `path`, checked as a whole read reads one (its file code, and a
 /// length its file holds) and gone through once, for how often it moves back.
 fn shx_order(path: &Path, len: u64) -> Result<Shx> {
-    let Some(at) = shx_path(path) else { return Ok(Shx::None) };
-    crate::open_guard::check(&at)?;
+    use crate::sidecar::ShxFound;
+    let at = match crate::sidecar::shx_at(path)? {
+        ShxFound::None => return Ok(Shx::None),
+        ShxFound::FileOrder(note) => return Ok(Shx::Unusable(note)),
+        ShxFound::File(at) => at,
+    };
     let unusable = |why: String| Ok(Shx::Unusable(crate::sidecar::record_order_note(&why)));
-    let size = match std::fs::metadata(&at) {
-        Ok(m) if !m.is_file() => return unusable("isn't a file".into()),
+    let file = match crate::sidecar::open_shx(&at)? {
+        Ok(file) => file,
+        Err(note) => return Ok(Shx::Unusable(note)),
+    };
+    let size = match file.metadata() {
         Ok(m) => m.len(),
         Err(e) => return unusable(format!("can't be read ({e})")),
     };
-    let mut shx = match crate::provenance::open(&at) {
-        Ok(f) => BufReader::with_capacity(SHX_BUFFER, f),
-        Err(e) if crate::open_guard::refusal(&e) => return Err(e.into()),
-        Err(e) => return unusable(format!("can't be read ({e})")),
-    };
+    let mut shx = BufReader::with_capacity(SHX_BUFFER, file);
     let mut header = [0u8; 100];
     if shx.read_exact(&mut header).is_err() {
         return unusable("isn't one".into());
@@ -830,15 +832,16 @@ fn shx_order(path: &Path, len: u64) -> Result<Shx> {
         if shx.read_exact(&mut entry).is_err() {
             return unusable("is cut short".into());
         }
-        let (at, content) = (place_of(&entry, 0), place_of(&entry, 4));
-        // A place the `.shp` doesn't hold is skipped when read, never moved to: it neither moves
-        // the read back nor says where the next record would be.
-        let next = at.saturating_add(8).saturating_add(content);
-        if at < 100 || next > len {
+        let at = place_of(&entry, 0);
+        // A place the `.shp` doesn't hold is skipped when read, never moved to ([`scan_from`]
+        // skips the same): it doesn't move the read back. Any other is moved to whatever length
+        // the `.shx` gives it, as the scan reads the length from the `.shp`: a move back is a
+        // place before the last one's header ends.
+        if at < 100 || at.saturating_add(8) > len {
             continue;
         }
         back += u64::from(at < end);
-        end = next;
+        end = at.saturating_add(8);
     }
     shx.seek(std::io::SeekFrom::Start(100))?;
     Ok(Shx::Follow { order: Order { shx, left }, back })
@@ -1307,6 +1310,18 @@ mod tests {
         bytes[116..120].copy_from_slice(&10i32.to_be_bytes());
         std::fs::write(&shx, &bytes).unwrap();
         assert_eq!(back(), 0, "a place before the records");
+        // A length the file doesn't hold, at a place it does: moved to all the same, so the
+        // entries listed backwards move back each time.
+        crate::io::write_path(&ds, &path).unwrap();
+        let mut bytes = std::fs::read(&shx).unwrap();
+        let entries: Vec<[u8; 8]> = bytes[100..].chunks(8).map(|e| e.try_into().unwrap()).collect();
+        for (i, entry) in entries.iter().rev().enumerate() {
+            let at = 100 + i * 8;
+            bytes[at..at + 4].copy_from_slice(&entry[..4]);
+            bytes[at + 4..at + 8].copy_from_slice(&i32::MAX.to_be_bytes());
+        }
+        std::fs::write(&shx, &bytes).unwrap();
+        assert_eq!(back(), 5, "backwards, with lengths past the file");
     }
 
     /// Canceled while the records are scanned, an index build stops the open: no scan in its

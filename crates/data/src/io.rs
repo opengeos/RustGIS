@@ -7642,28 +7642,17 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
         return Err(DataError::Format(format!("Shapefile: {} is missing", dbf.display())));
     }
     check_size_with(&dbf, shapefile_too_large)?;
-    let shx = files.existing("shx");
-    if let Some(shx) = shx {
+    let shx = crate::sidecar::shx_at(path)?;
+    if let crate::sidecar::ShxFound::File(shx) = &shx {
         check_size_with(shx, shapefile_too_large)?;
     }
     let mut notes = crate::loss::Notes::new();
     let shp = crate::provenance::read(path)?;
     // A `.shx` that can't be followed is said, and the shapes read in file order, as in place.
-    let shx = match shx {
-        Some(shx) => {
-            let shx = crate::provenance::read(shx)?;
-            match crate::sidecar::shx_records(&shx, shx.len() as u64) {
-                Ok(_) => Some(shx),
-                Err(why) => {
-                    notes.push(crate::sidecar::record_order_note(&why));
-                    None
-                }
-            }
-        }
-        None => {
-            if files.unreadable("shx").is_some() {
-                notes.push(crate::sidecar::record_order_note("isn't a file"));
-            }
+    let shx = match shx_whole(shx)? {
+        Ok(shx) => shx,
+        Err(note) => {
+            notes.push(note);
             None
         }
     };
@@ -7690,6 +7679,28 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
         _ => true,
     }));
     Ok((ds, report))
+}
+
+/// The `.shx` [`crate::sidecar::shx_at`] found, read whole when it can be followed; else the note
+/// saying why it can't, its shapes then read in file order. One the open guard refuses is an error.
+pub(crate) fn shx_whole(found: crate::sidecar::ShxFound) -> Result<std::result::Result<Option<Vec<u8>>, crate::loss::Note>> {
+    use std::io::Read as _;
+    let at = match found {
+        crate::sidecar::ShxFound::None => return Ok(Ok(None)),
+        crate::sidecar::ShxFound::FileOrder(note) => return Ok(Err(note)),
+        crate::sidecar::ShxFound::File(at) => at,
+    };
+    let file = match crate::sidecar::open_shx(&at)? {
+        Ok(file) => file,
+        Err(note) => return Ok(Err(note)),
+    };
+    // Within the size checked before it was opened: one grown since is cut there, and is then
+    // one whose header gives a length the bytes read don't hold.
+    let mut shx = Vec::new();
+    if let Err(e) = file.take(max_bytes()).read_to_end(&mut shx) {
+        return Ok(Err(crate::sidecar::record_order_note(&format!("can't be read ({e})"))));
+    }
+    Ok(crate::sidecar::followable_shx(shx).map(Some))
 }
 
 /// The files of a Shapefile besides its `.shp` that [`gather_shapefiles`] zips with it.
@@ -8625,6 +8636,15 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         }
         let shx = shx.map(|e| inflate(&e)).transpose()?;
         let mut advisory = crate::loss::Notes::new();
+        // A `.shx` that can't be followed is said, and the shapes read in file order, as loose.
+        let shx = match shx.map(crate::sidecar::followable_shx) {
+            Some(Err(note)) => {
+                advisory.push(note);
+                None
+            }
+            Some(Ok(shx)) => Some(shx),
+            None => None,
+        };
         let advise = |ldid| {
             if encoding.is_none() {
                 crate::dbf::unused_cst(cpg.as_deref(), ldid, || cst_names.contains(&format!("{base}.cst")), &mut advisory);
@@ -9785,13 +9805,19 @@ pub(crate) fn read_shapefile_slices_with_encoding(
     let mut header = shp.get(..100.min(shp.len())).unwrap_or(shp).to_vec();
     let stale_header = patch_shp_header_length(&mut header, actual_shp_len);
     let shp_reader = PatchedSlice::new(header, shp.get(100.min(shp.len())..).unwrap_or(&[]));
+    // A `.shx` that can't be followed is said, and the shapes read in file order, as by the other
+    // readers ([`crate::sidecar::followable_shx`]).
+    let (shx, order) = match shx.map(|shx| crate::sidecar::shx_records(shx, shx.len() as u64)) {
+        Some(Err(why)) => (None, Some(crate::sidecar::record_order_note(&why))),
+        _ => (shx, None),
+    };
     let shapes = match shx {
         Some(shx) => shapefile::ShapeReader::with_shx(shp_reader, Cursor::new(shx)),
         None => shapefile::ShapeReader::new(shp_reader),
     }
     .map_err(fmt)?;
     let too_large = || DataError::Format(format!("{name}: the Shapefile's rows are too large"));
-    read_shapefile_readers_with_encoding(
+    let (ds, mut report) = read_shapefile_readers_with_encoding(
         dbf_read,
         shapes,
         stale_header,
@@ -9804,7 +9830,9 @@ pub(crate) fn read_shapefile_slices_with_encoding(
         usize::MAX,
         &too_large,
         places,
-    )
+    )?;
+    report.messages.extend(order.map(|note| note.prefixed(name)));
+    Ok((ds, report))
 }
 
 /// Decodes attributes and shapes together, tracking geometry lost during CRS conversion so
@@ -19227,8 +19255,8 @@ mod tests {
             report.messages
         );
 
-        // 7. Stale `.shp` header paired with a corrupt `.shx`: `ShapeReader::with_shx` rejects the
-        //    corrupt index with an error rather than panicking or claiming `.shx` read the shapes.
+        // 7. Stale `.shp` header paired with a corrupt `.shx`: read in file order and said, never
+        //    claimed to be read by the `.shx`.
         let corrupt_shx = five_points_with_header_words(dir.path(), "corrupt_shx", 50);
         std::fs::write(corrupt_shx.with_extension("shx"), [0u8; 10]).unwrap();
         let (ds, report) = read_shapefile_in(&corrupt_shx, "corrupt_shx", None).unwrap();

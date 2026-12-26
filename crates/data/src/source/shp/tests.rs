@@ -1656,6 +1656,20 @@ fn whether_a_shapefile_is_as_opened_looks_at_its_shx_without_listing_the_folder(
     std::fs::copy(tmp.path().join("gone.shx"), shp.with_extension("shx")).unwrap();
     assert!(!source.same_as_opened().unwrap(), "a .shx come since");
     assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+
+    // In other cases, where they are told apart: one come since in any case a reader takes, and
+    // one a reader takes before the one found at opening.
+    if !crate::sidecar::tests::ignores_case(tmp.path()) {
+        std::fs::remove_file(shp.with_extension("shx")).unwrap();
+        let source = open();
+        std::fs::copy(tmp.path().join("gone.shx"), shp.with_extension("Shx")).unwrap();
+        assert!(!source.same_as_opened().unwrap(), "a .Shx come since");
+        std::fs::rename(shp.with_extension("Shx"), shp.with_extension("SHX")).unwrap();
+        let source = open();
+        assert!(source.same_as_opened().unwrap(), "as opened, with its .SHX");
+        std::fs::copy(shp.with_extension("SHX"), shp.with_extension("shx")).unwrap();
+        assert!(!source.same_as_opened().unwrap(), "a .shx is taken before the .SHX");
+    }
 }
 
 /// A `.dbf` with other than one row a shape says so with its code: rows past the last shape are
@@ -1686,4 +1700,122 @@ fn a_streamed_shapefile_codes_rows_and_shapes_that_dont_pair() {
     let (loss, text) = count_note(&open("c")).unwrap();
     assert_eq!(loss, Some(LossCode::DroppedFeature), "{text}");
     assert!(text.ends_with("the 2 row(s) past the last shape are left out"), "{text}");
+}
+
+/// Every Shapefile reader takes its `.shx` alike ([`crate::sidecar::shx_at`]): followed when it
+/// can be, else read in file order and said with `assumed.shapefile-order`, whole or in place,
+/// loose or zipped, or as Publish reads the original it checks before writing over it. The
+/// `.shx` lists the shapes backwards, so a reader that follows it pairs the last shape with the
+/// first row.
+#[test]
+fn every_shapefile_reader_takes_a_shx_alike() {
+    use crate::loss::LossCode;
+    let tmp = tempfile::tempdir().unwrap();
+    let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+    for i in 0..5 {
+        ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 1.0))), vec![Value::Int(i64::from(i))]);
+    }
+    type Make = fn(&Path);
+    let mut cases: Vec<(&str, Make, bool)> = vec![
+        ("followed", |_| {}, true),
+        ("in upper case", |shx| std::fs::rename(shx, shx.with_extension("SHX")).unwrap(), true),
+        (
+            "not one",
+            |shx| {
+                let mut b = std::fs::read(shx).unwrap();
+                b[..4].fill(0);
+                std::fs::write(shx, b).unwrap();
+            },
+            false,
+        ),
+        (
+            "cut short",
+            |shx| {
+                let b = std::fs::read(shx).unwrap();
+                std::fs::write(shx, &b[..120]).unwrap();
+            },
+            false,
+        ),
+        (
+            "a folder",
+            |shx| {
+                std::fs::remove_file(shx).unwrap();
+                std::fs::create_dir(shx).unwrap();
+            },
+            false,
+        ),
+    ];
+    #[cfg(unix)]
+    cases.push((
+        "a link to nothing",
+        |shx| {
+            std::fs::remove_file(shx).unwrap();
+            std::os::unix::fs::symlink(shx.with_extension("gone"), shx).unwrap();
+        },
+        false,
+    ));
+    // Unreadable for its rights, where they hold (not for root).
+    #[cfg(unix)]
+    cases.push((
+        "without the right to read it",
+        |shx| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(shx, std::fs::Permissions::from_mode(0o000)).unwrap();
+        },
+        false,
+    ));
+    let first_x = |ds: &Dataset| match ds.features.row(0).and_then(|f| f.geometry()) {
+        Some(Geometry::Point(c)) => c.x,
+        other => panic!("{other:?}"),
+    };
+    let order_note = |report: &crate::ReadReport| report.messages.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder));
+    for (i, (case, make, followed)) in cases.into_iter().enumerate() {
+        let shp = tmp.path().join(format!("pts{i}.shp"));
+        crate::io::write_path(&ds, &shp).unwrap();
+        let shx = shp.with_extension("shx");
+        let mut bytes = std::fs::read(&shx).unwrap();
+        let entries: Vec<Vec<u8>> = bytes[100..].chunks(8).map(<[u8]>::to_vec).rev().collect();
+        bytes.truncate(100);
+        bytes.extend(entries.concat());
+        std::fs::write(&shx, &bytes).unwrap();
+        make(&shx);
+        if case.starts_with("without") && std::fs::File::open(&shx).is_ok() {
+            continue;
+        }
+        // Paired as the `.shx` says, or in file order.
+        let want = if followed { 4.0 } else { 0.0 };
+        let name = format!("pts{i}");
+        let (whole, report) = crate::io::read_shapefile_in(&shp, &name, None).unwrap();
+        assert_eq!((first_x(&whole), order_note(&report)), (want, !followed), "{case}, whole: {:?}", report.messages);
+        let source = cache::with_index_dir(tmp.path().join(format!("cache{i}")), || ShpSource::open_path(&shp, &name)).unwrap();
+        let said = source.info().notes.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder));
+        let (placed, _) = crate::source::materialize(&source).unwrap();
+        assert_eq!((first_x(&placed), said), (want, !followed), "{case}, in place: {:?}", source.info().notes);
+        // As Publish reads the original: the `.shx` the readers take, when it is a file.
+        let original = match crate::sidecar::shx_at(&shp).unwrap() {
+            crate::sidecar::ShxFound::File(at) => std::fs::read(at).ok(),
+            _ => None,
+        };
+        let (shp_bytes, dbf_bytes) = (std::fs::read(&shp).unwrap(), std::fs::read(shp.with_extension("dbf")).unwrap());
+        let (sliced, _) = crate::io::read_shapefile_slices_with_encoding(
+            &shp_bytes,
+            original.as_deref(),
+            &dbf_bytes,
+            None,
+            None,
+            &name,
+            None,
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(first_x(&sliced), want, "{case}, as Publish reads it");
+        // Zipped, with the `.shx` when it is a file.
+        let mut parts = vec![(format!("{name}.shp"), shp_bytes), (format!("{name}.dbf"), dbf_bytes)];
+        parts.extend(original.map(|b| (format!("{name}.shx"), b)));
+        let zip = crate::zip::write(&parts).unwrap();
+        let (zipped, report) = crate::io::read_bytes(&format!("{name}.zip"), &zip).unwrap();
+        assert_eq!(first_x(&zipped), want, "{case}, zipped: {:?}", report.messages);
+        assert_eq!(order_note(&report), !followed && parts.len() == 3, "{case}, zipped: {:?}", report.messages);
+    }
 }
