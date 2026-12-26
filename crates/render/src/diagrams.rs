@@ -188,7 +188,8 @@ pub(crate) fn draw(
 
 /// The chart [`draw`] draws, to be drawn straight on the pixels ([`crate::chart_pixels`]): one up to
 /// [`chart_pixels::MAX_SIZE_PX`] on an antialiased canvas that draws pixels, without value labels,
-/// its outline no wider than [`chart_pixels::MAX_WIDTH_PX`] or than its radius (or half its height).
+/// its outline no wider than [`chart_pixels::MAX_WIDTH_PX`] and half of it less than the radius (the
+/// height, for bars).
 /// `None` for any other, drawn with paths.
 fn on_pixels(
     pm: &Canvas,
@@ -1475,7 +1476,7 @@ mod tests {
                     for (at, size) in
                         [0.6f32, 1.0, 1.5, 2.0, 3.0, 4.0, 5.5, 7.0, 9.0, 12.0, chart_pixels::MAX_SIZE_PX].into_iter().enumerate()
                     {
-                        for (fx, fy) in [(0.0, 0.0), (0.25, 0.5), (0.5, 0.73), (0.81, 0.1)] {
+                        for (fx, fy) in [(0.0, 0.0), (0.25, 0.5), (0.5, 0.5), (0.5, 0.73), (0.81, 0.1)] {
                             for values in SLICES {
                                 for start in [0.0, 37.0] {
                                     let mut d = settings(kind);
@@ -1522,12 +1523,33 @@ mod tests {
 
     /// The most a channel of a chart on the pixels differs from its paths ([`chart_pixels`]), an edge
     /// pixel's blend (a pie's most at its centre, where the paths let the ground show between two
-    /// slices' blended edges), the most it differs on average over the pixels the chart touches,
-    /// and that at the largest size drawn on the pixels.
-    const PIE_LARGEST: u8 = 115;
-    const BAR_LARGEST: u8 = 64;
+    /// slices' blended edges; a bar chart's on a bar far lower than its pixel-wide outline, whose
+    /// top and bottom the paths stroke over each other), the most it differs on average over the
+    /// pixels the chart touches, and that at the largest size drawn on the pixels.
+    const PIE_LARGEST: u8 = 105;
+    const BAR_LARGEST: u8 = 80;
     const MEAN: f64 = 2.2;
     const TOP_MEAN: f64 = 1.5;
+    /// The most a channel of the pixel at a pie's centre differs from its paths, the centre on the
+    /// pixel's middle.
+    const CENTRE_LARGEST: u8 = 12;
+
+    #[test]
+    fn a_pie_centred_on_a_pixel_fills_that_pixel_as_its_paths_do() {
+        // Every slice's edges cross the middle of the pixel at the centre: the pixel still takes
+        // the slices, not the ground through them.
+        for n in 2..=6usize {
+            let d = DiagramSettings { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..settings(DiagramKind::Pie) };
+            let values = categories(&vec![1.0; n]);
+            let (paths, pixels) = paths_and_pixels(&d, &values, n as f64, 8.0, 24.5, 24.5, 1.0);
+            let at = (24 * 48 + 24) * 4;
+            let (p, q) = (&paths.pixmap().data()[at..at + 4], &pixels.pixmap().data()[at..at + 4]);
+            let most = p.iter().zip(q).map(|(u, v)| u.abs_diff(*v)).max().unwrap();
+            let from_ground = q.iter().zip(GROUND).map(|(u, v)| u.abs_diff(v)).max().unwrap();
+            eprintln!("{n} slices at the centre: paths {p:?}, pixels {q:?}");
+            assert!(from_ground > 20 && most <= CENTRE_LARGEST, "{n} slices: paths {p:?}, pixels {q:?}");
+        }
+    }
 
     #[test]
     fn a_pixel_the_cover_holds_keeps_no_trace_of_what_was_under_the_chart() {

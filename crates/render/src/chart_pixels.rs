@@ -139,6 +139,7 @@ impl Chart {
                         across1: u1.0.abs() + u1.1.abs(),
                         wide: sweep > 180.0,
                         whole: sweep >= 360.0,
+                        turn: least(sweep / 360.0, 1.0),
                         colour,
                     };
                     count += 1;
@@ -231,7 +232,11 @@ impl Chart {
                         let h0 = least(most_of(0.5 + if in0 { e0 } else { -e0 }, 0.0), 1.0);
                         let h1 = least(most_of(0.5 + if in1 { e1 } else { -e1 }, 0.0), 1.0);
                         let both = most_of(h0 + h1 - 1.0, 0.0);
-                        let share = if s.wide { 1.0 - both } else { both };
+                        // At the centre, where both edges cross the pixel, the two sides take
+                        // less than the slice holds (none at all with the centre on the pixel's
+                        // middle): there it holds at least its share of the turn, fading out a
+                        // pixel away.
+                        let share = most_of(if s.wide { 1.0 - both } else { both }, s.turn * most_of(1.0 - d, 0.0));
                         *fill = disc * share;
                         // The outline: the arc between the edges, and both edges as far as the rim.
                         let arc = if inside { (d - r).abs() * slant(x / d, py / d) } else { f32::INFINITY };
@@ -293,7 +298,8 @@ impl Chart {
 }
 
 /// A pie's slice as [`Chart::apply`] draws it: its edges as unit directions (screen space, y down)
-/// and how wide a pixel is across each, whether it spans more than half the turn, and whether the whole turn (a disc, with no edge).
+/// and how wide a pixel is across each, whether it spans more than half the turn, whether the whole turn (a disc, with
+/// no edge), and its share of the turn.
 #[derive(Clone, Copy)]
 struct Slice {
     u0: (f32, f32),
@@ -302,12 +308,23 @@ struct Slice {
     across1: f32,
     wide: bool,
     whole: bool,
+    /// Its share of the turn.
+    turn: f32,
     colour: Rgba,
 }
 
 impl Default for Slice {
     fn default() -> Slice {
-        Slice { u0: (0.0, 0.0), u1: (0.0, 0.0), across0: 1.0, across1: 1.0, wide: false, whole: false, colour: Rgba::new(0, 0, 0, 0) }
+        Slice {
+            u0: (0.0, 0.0),
+            u1: (0.0, 0.0),
+            across0: 1.0,
+            across1: 1.0,
+            wide: false,
+            whole: false,
+            turn: 0.0,
+            colour: Rgba::new(0, 0, 0, 0),
+        }
     }
 }
 
