@@ -1999,6 +1999,51 @@ pub fn visit_extent(
     }
 }
 
+/// [`materialize`] a piece at a time ([`FeatureSource::visit_chunks`]), for a caller that keeps
+/// none of the features: each piece goes to `visit` as a dataset holding its rows as [`materialize`]
+/// would hold them, and once every piece is visited, the read's report says what the whole read's
+/// would. So what is held at once is a piece, not the whole layer.
+/// A source that cannot visit chunks falls back to [`materialize`], visited as one piece.
+pub fn visit_whole(
+    src: &std::sync::Arc<dyn FeatureSource>,
+    bytes: usize,
+    visit: &mut dyn FnMut(Dataset) -> Result<()>,
+) -> Result<ReadReport> {
+    let mut visited = false;
+    let mut places: Option<crate::ReadPlaces> = None;
+    let read = if src.remote().is_none() && (src.visits_chunks() || src.visits_extent_chunks()) {
+        Some(src.visit_chunks(None, bytes.max(1), &mut |features| {
+            visited = true;
+            let ds = batch_dataset(src.as_ref(), features, None, None)?;
+            if !src.says_unplaced_at_open()
+                && let Some(counted) = ds.unplaced_places().map_err(DataError::of_conversion)?
+            {
+                places.get_or_insert_with(Default::default).add(counted);
+            }
+            visit(ds)
+        }))
+    } else {
+        None
+    };
+    match read {
+        Some(Ok(batch)) if !batch.complete => Err(DataError::Format(format!("{}: the read did not reach every feature", src.info().name))),
+        Some(Ok(batch)) => {
+            let mut report = batch_report(src.as_ref(), batch);
+            if let Some(places) = places {
+                let notes = places.notes(src.coord_crs());
+                report.messages.extend(notes.map(|n| n.prefixed(&src.info().name)));
+            }
+            Ok(report)
+        }
+        Some(Err(e)) if visited || matches!(e, DataError::Cancelled) => Err(e),
+        _ => {
+            let (ds, report) = materialize(src.as_ref())?;
+            visit(ds)?;
+            Ok(report)
+        }
+    }
+}
+
 /// The dataset of an area read's `features` ([`visit_extent`]), named and typed as the source
 /// says, in its own system: with none, what a piece of it looks like.
 pub fn extent_dataset(src: &dyn FeatureSource, features: Vec<Feature>) -> Result<Dataset> {

@@ -153,6 +153,79 @@ pub struct ParamSpec {
     pub help: &'static str,
 }
 
+/// The rows a tool selects, a bit a row: 16.25 MiB for 130 million rows, where their numbers
+/// would take 1 GiB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowBitmap {
+    words: Vec<u64>,
+    selected: usize,
+}
+
+impl RowBitmap {
+    /// No rows.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Room for rows `0..new_len`, or an error when the memory isn't there.
+    pub fn try_grow(&mut self, new_len: usize) -> Result<(), String> {
+        let need = new_len.div_ceil(64);
+        if need > self.words.len() {
+            self.words.try_reserve(need - self.words.len()).map_err(|_| "not enough memory to hold the selection bitmap".to_string())?;
+            self.words.resize(need, 0);
+        }
+        Ok(())
+    }
+
+    /// Selects `row`, which [`Self::try_grow`] made room for (a row past that is ignored).
+    #[inline]
+    pub fn set(&mut self, row: usize) {
+        let word = row >> 6;
+        let mask = 1u64 << (row & 63);
+        if let Some(slot) = self.words.get_mut(word)
+            && (*slot & mask) == 0
+        {
+            *slot |= mask;
+            self.selected += 1;
+        }
+    }
+
+    /// How many rows are selected.
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        self.selected
+    }
+
+    /// The bytes it holds.
+    #[inline]
+    pub fn storage_bytes(&self) -> usize {
+        self.words.len().saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    /// The selected rows, ascending.
+    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &word)| {
+            let mut w = word;
+            let base = wi << 6;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let tz = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(base + tz)
+            })
+        })
+    }
+
+    /// The selected rows' numbers, ascending.
+    pub fn to_vec(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.selected);
+        out.extend(self.iter_ones());
+        out
+    }
+}
+
 /// What a tool produced.
 #[derive(Clone, Debug)]
 pub enum Output {
@@ -160,6 +233,9 @@ pub enum Output {
     Layer(Dataset),
     /// Rows to select in an existing layer.
     Selection { layer: String, rows: Vec<usize> },
+    /// Rows to select in an existing layer read in pieces, a bit a row: such a layer can have
+    /// more rows than their numbers would fit in memory.
+    SelectionBitmap { layer: String, rows: RowBitmap },
     /// An existing layer's dataset replaced (e.g. new fields).
     Update { layer: String, dataset: Dataset },
     /// A standalone table.
@@ -981,7 +1057,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
                 OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
             })
             .collect(),
-        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
     if made.is_empty() {
         return Ok(r);
@@ -1085,7 +1161,7 @@ fn with_vertical_system(
                 OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
             })
             .collect(),
-        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
     let mut recorded = false;
     for ds in made {

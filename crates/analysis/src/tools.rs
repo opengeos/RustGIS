@@ -7658,8 +7658,92 @@ fn validate_select_mode(raw: &str) -> Result<(), String> {
     Err(format!("Selection Type must be one of {} (not '{raw}')", SELECTION_MODES.join(", ")))
 }
 
+/// The rows of Select Layer By Location's input that `hit` selects (or, with `invert`, doesn't),
+/// tested on `threads` threads (by their number when `None`). An input read a piece at a time
+/// ([`Inputs::pieces`]) is tested a piece at a time, a bit kept for each row and the rows not held:
+/// the selection is then a bitmap of the rows of the source in its order. The reader counts the
+/// progress then, as for Clip. With the selection, how many rows it has, how many have no geometry
+/// and how many the input has.
+fn select_rows_on(
+    inp: &dyn Inputs,
+    p: &Json,
+    ds: &Dataset,
+    invert: bool,
+    threads: Option<usize>,
+    hit: impl Fn(&Geometry) -> Result<bool, String> + Sync,
+) -> Result<(Output, usize, usize, usize), String> {
+    let (mut bitmap, mut total, mut without) = (crate::RowBitmap::new(), 0usize, 0usize);
+    let mut scan = |piece: &Dataset, counted: bool| -> Result<(), String> {
+        let len = piece.features.len();
+        bitmap.try_grow(total.saturating_add(len))?;
+        let t = threads.unwrap_or_else(|| crate::parallel::threads_for(len, PARALLEL_FEATURES));
+        let found = crate::parallel::try_map_by(
+            len,
+            t,
+            crate::parallel::BATCH,
+            counted,
+            || (),
+            |_, r| piece.features.geometry(r).map(|g| hit(g).map(|h| h != invert)).transpose(),
+        )?;
+        for (r, f) in found.into_iter().enumerate() {
+            match f {
+                None => without += 1,
+                Some(true) => bitmap.set(total + r),
+                Some(false) => {}
+            }
+        }
+        total += len;
+        Ok(())
+    };
+    // The run checked the latitudes of the layer's rows before it started, and these weren't
+    // there: refused in the same words, with the count of all of them, once all are read.
+    let (mut past, polar) = (0usize, crate::convert::plane() != crate::convert::Plane::Own);
+    let name = p.get("input").filter(|v| !v.is_number()).map(|_| s(p, "input"));
+    let pieced = name.and_then(|name| {
+        inp.pieces(name, &mut |piece| {
+            if polar {
+                past += crate::latitudes_past(piece, 0..piece.features.len());
+                if past > 0 {
+                    return Ok(());
+                }
+            }
+            crate::control::uncounted(|| scan(piece, false))
+        })
+    });
+    let output = match pieced {
+        Some(done) => {
+            done.and_then(|()| crate::refuse_latitudes(&ds.name, past))?;
+            Output::SelectionBitmap { layer: ds.name.clone(), rows: bitmap }
+        }
+        None => {
+            crate::control::begin(ds.features.len());
+            scan(ds, true)?;
+            Output::Selection { layer: ds.name.clone(), rows: bitmap.to_vec() }
+        }
+    };
+    let n = match &output {
+        Output::SelectionBitmap { rows, .. } => rows.count_ones(),
+        Output::Selection { rows, .. } => rows.len(),
+        _ => 0,
+    };
+    Ok((output, n, without, total))
+}
+
 /// Injects the large-selector candidate allowance for deterministic work-exhaustion regressions.
 fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, bytes: usize, checks: usize) -> Result<ToolResult, String> {
+    select_by_location_on(inp, p, limit, bytes, checks, None)
+}
+
+/// [`select_by_location_with_work_limit`] on `threads` threads (by the number of features when
+/// `None`).
+fn select_by_location_on(
+    inp: &dyn Inputs,
+    p: &Json,
+    limit: usize,
+    bytes: usize,
+    checks: usize,
+    threads: Option<usize>,
+) -> Result<ToolResult, String> {
     let ds = input(inp, p, "input")?;
     let sel_ds = input(inp, p, "select")?;
     let rel = parse_select_relationship(s(p, "relationship"))?;
@@ -7711,10 +7795,9 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
     let chosen = rows(inp, p, "select", sel_ds);
     let picked: Vec<&Geometry> = chosen.iter().filter_map(|r| sel_ds.features.geometry(*r)).collect();
     let invert = s(p, "invert") == "Yes";
-    let mut hits = Vec::new();
     // Selecting features whose buffers kept edges coarser than their outline allows.
     let coarse = std::sync::atomic::AtomicUsize::new(0);
-    if rel == JoinMatch::Intersects && dist > 0.0 {
+    let (output, n, without, total_rows) = if rel == JoinMatch::Intersects && dist > 0.0 {
         // Each selector has its own complexity limit. Retained selectors share a separate byte
         // budget; zero-distance selection keeps its existing unbuffered behavior.
         let storage = BufferStorage::new(bytes);
@@ -7748,24 +7831,20 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
         let at_poles = AtPoles::new(selectors.iter().map(|(_, _, at)| *at));
         storage.charge(index.storage_bytes().saturating_add(at_poles.storage_bytes()))?;
         let bounded_checks = selectors.len() > ExtentIndex::MAX_LINEAR_FEATURES;
-        let mut remaining_checks = checks;
-        crate::control::begin(ds.features.len());
-        for (r, feature) in ds.features.rows().enumerate() {
-            crate::control::check()?;
-            crate::control::reached(r);
-            let Some(g) = feature.geometry() else { continue };
+        // How many selectors may still be tested: the run's demand for them is the same however its
+        // features are shared among threads, so whether it runs out is too.
+        let remaining = std::sync::atomic::AtomicUsize::new(checks);
+        select_rows_on(inp, p, ds, invert, threads, |g| {
             let gg = to_geo(g);
             let ext = merc_extent(&gg);
             let mut exhausted = false;
             let hit = at_poles.any(poles(&g.extent()))
                 || index.any_candidate(&ext, |i| {
-                    if bounded_checks {
-                        if remaining_checks == 0 {
-                            exhausted = true;
-                            // Stop the candidate traversal; this sentinel is never used as a match.
-                            return true;
-                        }
-                        remaining_checks -= 1;
+                    use std::sync::atomic::Ordering::Relaxed;
+                    if bounded_checks && remaining.try_update(Relaxed, Relaxed, |n| n.checked_sub(1)).is_err() {
+                        exhausted = true;
+                        // Stop the candidate traversal; this sentinel is never used as a match.
+                        return true;
                     }
                     selectors.get(i).is_some_and(|(s, e, _)| e.intersects(&ext) && s.intersects(&gg))
                 });
@@ -7774,10 +7853,8 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
                     "Distance selection exceeds its limit of {checks} selector checks; select fewer features or selectors"
                 ));
             }
-            if hit != invert {
-                hits.push(r);
-            }
-        }
+            Ok(hit)
+        })?
     } else {
         // Shared predicates with Spatial Join: same plane, pole handling and geodesic distance.
         crate::control::begin(picked.len());
@@ -7794,51 +7871,43 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             AtPoles::default()
         };
         let nearby = Nearby { feats: &selectors, index: &index };
-        crate::control::begin(ds.features.len());
-        for (r, feature) in ds.features.rows().enumerate() {
-            crate::control::check()?;
-            crate::control::reached(r);
-            let Some(g) = feature.geometry() else { continue };
-            let hit = match rel {
+        let eval = |g: &Geometry| -> Result<bool, String> {
+            match rel {
                 JoinMatch::Intersects | JoinMatch::Contains | JoinMatch::Within => {
                     let t_ext = g.extent();
                     let t_geo = to_geo(g);
                     let t_poles = poles(&t_ext);
-                    (rel == JoinMatch::Intersects && at_poles.any(t_poles))
+                    Ok((rel == JoinMatch::Intersects && at_poles.any(t_poles))
                         || index.any_candidate(&t_ext, |i| {
                             selectors.get(i).is_some_and(|j| spatial_match(rel, &t_ext, &t_geo, t_poles, &j.ext, &j.geo, poles(&j.ext)))
-                        })
+                        }))
                 }
-                JoinMatch::CentreIn => interior_point(g).is_some_and(|pt| {
+                JoinMatch::CentreIn => Ok(interior_point(g).is_some_and(|pt| {
                     let (p_ext, p_geo) = (pt.extent(), to_geo(&pt));
                     let p_poles = poles(&p_ext);
                     at_poles.any(p_poles)
                         || index.any_candidate(&p_ext, |i| {
                             selectors.get(i).is_some_and(|j| j.ext.intersects(&p_ext) && j.geo.intersects(&p_geo))
                         })
-                }),
+                })),
                 JoinMatch::WithinDistance => {
                     let t_ext = g.extent();
                     let t_geo = to_geo(g);
-                    nearby.any_within(g, &t_ext, &t_geo, dist)?
+                    nearby.any_within(g, &t_ext, &t_geo, dist)
                 }
-                JoinMatch::LargestOverlap | JoinMatch::Closest => false,
-            };
-            if hit != invert {
-                hits.push(r);
+                JoinMatch::LargestOverlap | JoinMatch::Closest => Ok(false),
             }
-        }
-    }
-    let n = hits.len();
+        };
+        select_rows_on(inp, p, ds, invert, threads, eval)?
+    };
     let mut messages = vec![format!("Selected {n} features in {}", ds.name)];
-    let without = ds.features.rows().filter(|f| f.geometry().is_none()).count();
     if without > 0 {
         // With Add or Remove a feature keeps the selection it had: it is left as it was, not "not
         // selected" (#4595).
         let mode = s(p, "mode").trim();
         let keeps = mode.eq_ignore_ascii_case("add") || mode.eq_ignore_ascii_case("remove");
         let what = if keeps { "are left as they were" } else { "are not selected" };
-        messages.push(format!("{without} of {} features lack geometry, so they {what}", ds.features.len()));
+        messages.push(format!("{without} of {total_rows} features lack geometry, so they {what}"));
     }
     if picked.len() < chosen.len() {
         messages.push(format!(
@@ -7853,7 +7922,7 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
             "{coarse} selecting features' buffers have outline edges left with fewer points along them than they need (the points a ring may add ran out, as on a ring of thousands of long edges, or a very long edge was halved as many times as it may be): features near their edges there may be selected or not by more than a buffer otherwise keeps to (0.012% of the distance, 0.05% along a line or outline buffered in stretches, or 1 cm)"
         ));
     }
-    Ok(ToolResult { findings: None, losses: Vec::new(), output: Output::Selection { layer: ds.name.clone(), rows: hits }, messages })
+    Ok(ToolResult { findings: None, losses: Vec::new(), output, messages })
 }
 
 fn select_by_attributes(inp: &dyn Inputs, p: &Json) -> Result<ToolResult, String> {
@@ -9626,9 +9695,7 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     let mut summarised: Vec<usize> = Vec::new();
     let mut distinct_met: usize = 0;
 
-    crate::control::begin(feature_rows.len());
     let cand_bytes = zones.len().saturating_mul(std::mem::size_of::<usize>());
-    let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(feature_rows.len(), PARALLEL_FEATURES, cand_bytes));
 
     let mut left_out_count = 0usize;
     let mut unplaced_count = 0usize;
@@ -9638,140 +9705,183 @@ fn count_points_with_limit(inp: &dyn Inputs, p: &Json, threads: Option<usize>, m
     // the batch is as many features as a quarter of the budget holds then.
     let worst = zones.len().max(1).saturating_mul(std::mem::size_of::<(usize, f64, f64)>());
     let batch_len = (if kind == SummaryKind::Points { POINT_BATCH } else { SHAPE_BATCH }).min((max_bytes / 4 / worst).max(1));
-    for batch in feature_rows.chunks(batch_len) {
-        let met_by: Vec<FeatureSummaryMatch> = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| match kind {
-            SummaryKind::Points => {
-                let Some(g) = pts.features.geometry(r).filter(|g| is_points(g) && !no_finite_point(g)) else {
-                    return Ok::<_, String>(FeatureSummaryMatch { met: Vec::new(), left_out: true, unplaced: false, unresolved: false });
-                };
-                let pg = to_geo(g);
-                let ext = merc_extent(&pg);
-                index.candidates_into(&ext, cand_buf);
-                let at = poles(&g.extent());
-                at_poles.add_to(at, cand_buf);
-                let mut met = Vec::new();
-                for &zi in cand_buf.iter() {
-                    let meets =
-                        zones.get(zi).is_some_and(|z| meet_at_a_pole(at, z.at_poles) || (z.ext.intersects(&ext) && z.mask.intersects(&pg)));
-                    if meets {
-                        met.try_reserve(1)
-                            .map_err(|e| format!("Summarize Within: not enough memory to keep each point's polygons: {e}"))?;
-                        met.push((zi, 0.0, 1.0));
-                    }
-                }
-                Ok(FeatureSummaryMatch { met, left_out: false, unplaced: false, unresolved: false })
-            }
-            SummaryKind::Polygons | SummaryKind::Lines => {
-                let Some(to) = to_lonlat.as_ref() else { return Err("Summarize Within: no way to longitude/latitude".into()) };
-                if kind == SummaryKind::Polygons {
-                    summarize_polygon_feature(pts, r, &zones, &index, cand_buf, to, own_plane)
-                } else {
-                    summarize_line_feature(pts, r, &zones, &index, cand_buf, to, num_w_sums > 0)
-                }
-            }
-        })?;
-
-        for (i, (&r, fm)) in batch.iter().zip(met_by).enumerate() {
-            // A dense batch can take a while to fold: Cancel is looked at now and then.
-            if (i + 1) % CHECK_EVERY == 0 {
-                crate::control::check()?;
-            }
-            left_out_count += usize::from(fm.left_out);
-            unplaced_count += usize::from(fm.unplaced);
-            unresolved_count += usize::from(fm.unresolved);
-            if fm.met.is_empty() {
-                continue;
-            }
-            distinct_met += 1;
-            if detect && let Some(g) = pts.features.geometry(r) {
-                if kind == SummaryKind::Lines {
-                    feats_unsplit += usize::from(line_jumps(g));
-                } else {
-                    feats_unsplit += usize::from(polygon_unsplit(g));
-                    feats_polar += usize::from(polygon_polar(g));
-                }
-            }
-            let group_idx = row_to_group.get(&r).copied();
-            for (zi, measure_m, share) in fm.met {
-                let Some(z) = zones.get(zi) else { continue };
-                let row = z.row;
-                if let Some(c) = counts.get_mut(row) {
-                    *c += 1;
-                }
-                let measure_ok = measure_m.is_finite();
-                if kind != SummaryKind::Points {
-                    if !measure_ok {
-                        if let Some(u) = zone_unplaced.get_mut(row) {
-                            *u = true;
+    // The features of `pts`, or of a piece of it, at `rows` matched with the zones and counted.
+    let mut fold = |pts: &Dataset, rows: &[usize]| -> Result<(), String> {
+        let threads = threads.unwrap_or_else(|| crate::parallel::threads_for_scratch(rows.len(), PARALLEL_FEATURES, cand_bytes));
+        for batch in rows.chunks(batch_len) {
+            let met_by: Vec<FeatureSummaryMatch> = crate::parallel::try_map_on(batch, threads, Vec::new, |cand_buf, _, &r| match kind {
+                SummaryKind::Points => {
+                    let Some(g) = pts.features.geometry(r).filter(|g| is_points(g) && !no_finite_point(g)) else {
+                        return Ok::<_, String>(FeatureSummaryMatch {
+                            met: Vec::new(),
+                            left_out: true,
+                            unplaced: false,
+                            unresolved: false,
+                        });
+                    };
+                    let pg = to_geo(g);
+                    let ext = merc_extent(&pg);
+                    index.candidates_into(&ext, cand_buf);
+                    let at = poles(&g.extent());
+                    at_poles.add_to(at, cand_buf);
+                    let mut met = Vec::new();
+                    for &zi in cand_buf.iter() {
+                        let meets = zones
+                            .get(zi)
+                            .is_some_and(|z| meet_at_a_pole(at, z.at_poles) || (z.ext.intersects(&ext) && z.mask.intersects(&pg)));
+                        if meets {
+                            met.try_reserve(1)
+                                .map_err(|e| format!("Summarize Within: not enough memory to keep each point's polygons: {e}"))?;
+                            met.push((zi, 0.0, 1.0));
                         }
-                    } else if let Some(m) = measures.get_mut(row) {
-                        *m += measure_m;
+                    }
+                    Ok(FeatureSummaryMatch { met, left_out: false, unplaced: false, unresolved: false })
+                }
+                SummaryKind::Polygons | SummaryKind::Lines => {
+                    let Some(to) = to_lonlat.as_ref() else { return Err("Summarize Within: no way to longitude/latitude".into()) };
+                    if kind == SummaryKind::Polygons {
+                        summarize_polygon_feature(pts, r, &zones, &index, cand_buf, to, own_plane)
+                    } else {
+                        summarize_line_feature(pts, r, &zones, &index, cand_buf, to, num_w_sums > 0)
                     }
                 }
-                if let Some(gi) = group_idx {
-                    match group_cells.entry((row, gi)) {
-                        std::collections::btree_map::Entry::Occupied(mut e) => {
-                            let (cnt, m, unp) = e.get_mut();
-                            *cnt += 1;
-                            if kind != SummaryKind::Points {
-                                if measure_ok {
-                                    *m += measure_m;
-                                } else {
-                                    *unp = true;
+            })?;
+
+            for (i, (&r, fm)) in batch.iter().zip(met_by).enumerate() {
+                // A dense batch can take a while to fold: Cancel is looked at now and then.
+                if (i + 1) % CHECK_EVERY == 0 {
+                    crate::control::check()?;
+                }
+                left_out_count += usize::from(fm.left_out);
+                unplaced_count += usize::from(fm.unplaced);
+                unresolved_count += usize::from(fm.unresolved);
+                if fm.met.is_empty() {
+                    continue;
+                }
+                distinct_met += 1;
+                if detect && let Some(g) = pts.features.geometry(r) {
+                    if kind == SummaryKind::Lines {
+                        feats_unsplit += usize::from(line_jumps(g));
+                    } else {
+                        feats_unsplit += usize::from(polygon_unsplit(g));
+                        feats_polar += usize::from(polygon_polar(g));
+                    }
+                }
+                let group_idx = row_to_group.get(&r).copied();
+                for (zi, measure_m, share) in fm.met {
+                    let Some(z) = zones.get(zi) else { continue };
+                    let row = z.row;
+                    if let Some(c) = counts.get_mut(row) {
+                        *c += 1;
+                    }
+                    let measure_ok = measure_m.is_finite();
+                    if kind != SummaryKind::Points {
+                        if !measure_ok {
+                            if let Some(u) = zone_unplaced.get_mut(row) {
+                                *u = true;
+                            }
+                        } else if let Some(m) = measures.get_mut(row) {
+                            *m += measure_m;
+                        }
+                    }
+                    if let Some(gi) = group_idx {
+                        match group_cells.entry((row, gi)) {
+                            std::collections::btree_map::Entry::Occupied(mut e) => {
+                                let (cnt, m, unp) = e.get_mut();
+                                *cnt += 1;
+                                if kind != SummaryKind::Points {
+                                    if measure_ok {
+                                        *m += measure_m;
+                                    } else {
+                                        *unp = true;
+                                    }
                                 }
                             }
-                        }
-                        std::collections::btree_map::Entry::Vacant(e) => {
-                            // Each cell's row copies its group's key, text and all.
-                            let key_bytes = group_list.get(gi).map_or(0, |g| {
-                                g.key.iter().map(|v| std::mem::size_of::<Value>().saturating_add(value_text_bytes(v))).sum::<usize>()
-                            });
-                            charge(&mut held_bytes, GROUP_CELL_BYTES.saturating_add(key_bytes))?;
-                            e.insert((1, if measure_ok { measure_m } else { 0.0 }, !measure_ok));
+                            std::collections::btree_map::Entry::Vacant(e) => {
+                                // Each cell's row copies its group's key, text and all.
+                                let key_bytes = group_list.get(gi).map_or(0, |g| {
+                                    g.key.iter().map(|v| std::mem::size_of::<Value>().saturating_add(value_text_bytes(v))).sum::<usize>()
+                                });
+                                charge(&mut held_bytes, GROUP_CELL_BYTES.saturating_add(key_bytes))?;
+                                e.insert((1, if measure_ok { measure_m } else { 0.0 }, !measure_ok));
+                            }
                         }
                     }
-                }
-                if use_weights {
-                    for (req_i, req) in requests.iter().enumerate() {
-                        let value = pts.value(r, req.field);
-                        // A whole number a decimal can't hold exactly (compared widened, as i64::MAX rounds up).
-                        let past_2_53 = matches!(value, ValueRef::Int(i) if (i as f64) as i128 != i128::from(i));
-                        if let Some(slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
-                            // A part that couldn't be measured is left out, as the loss says.
-                            if measure_ok
+                    if use_weights {
+                        for (req_i, req) in requests.iter().enumerate() {
+                            let value = pts.value(r, req.field);
+                            // A whole number a decimal can't hold exactly (compared widened, as i64::MAX rounds up).
+                            let past_2_53 = matches!(value, ValueRef::Int(i) if (i as f64) as i128 != i128::from(i));
+                            if let Some(slot) = weighted_sum_slots.get(req_i).and_then(|s| *s) {
+                                // A part that couldn't be measured is left out, as the loss says.
+                                if measure_ok
+                                    && let Some(v) = value.as_f64()
+                                    && let Some(cell) = w_sums.get_mut(row).and_then(|r| r.get_mut(slot))
+                                {
+                                    cell.0 += v * share;
+                                    cell.1 = true;
+                                    cell.2 |= past_2_53;
+                                }
+                            } else if let Some(slot) = weighted_mean_slots.get(req_i).and_then(|s| *s)
+                                && measure_ok
+                                && measure_m > 0.0
                                 && let Some(v) = value.as_f64()
-                                && let Some(cell) = w_sums.get_mut(row).and_then(|r| r.get_mut(slot))
+                                && let Some(cell) = w_means.get_mut(row).and_then(|r| r.get_mut(slot))
                             {
-                                cell.0 += v * share;
-                                cell.1 = true;
+                                // Each term scaled before they are added: no difference of two values,
+                                // nor product of a value and its weight, that could overflow.
+                                let weight = cell.1 + measure_m;
+                                cell.0 = cell.0 * (cell.1 / weight) + v * (measure_m / weight);
+                                cell.1 = weight;
                                 cell.2 |= past_2_53;
                             }
-                        } else if let Some(slot) = weighted_mean_slots.get(req_i).and_then(|s| *s)
-                            && measure_ok
-                            && measure_m > 0.0
-                            && let Some(v) = value.as_f64()
-                            && let Some(cell) = w_means.get_mut(row).and_then(|r| r.get_mut(slot))
-                        {
-                            // Each term scaled before they are added: no difference of two values,
-                            // nor product of a value and its weight, that could overflow.
-                            let weight = cell.1 + measure_m;
-                            cell.0 = cell.0 * (cell.1 / weight) + v * (measure_m / weight);
-                            cell.1 = weight;
-                            cell.2 |= past_2_53;
                         }
                     }
+                    if let Some(m) = members.get_mut(row) {
+                        charge(&mut held_bytes, std::mem::size_of::<usize>())?;
+                        m.try_reserve(1).map_err(|e| {
+                            format!("Summarize Within: not enough memory to keep each polygon's features for its statistics: {e}")
+                        })?;
+                        m.push(r);
+                    }
                 }
-                if let Some(m) = members.get_mut(row) {
-                    charge(&mut held_bytes, std::mem::size_of::<usize>())?;
-                    m.try_reserve(1).map_err(|e| {
-                        format!("Summarize Within: not enough memory to keep each polygon's features for its statistics: {e}")
-                    })?;
-                    m.push(r);
+                if !requests.is_empty() {
+                    summarised.push(r);
                 }
             }
-            if !requests.is_empty() {
-                summarised.push(r);
+        }
+        Ok(())
+    };
+    // An input read a piece at a time is counted a piece at a time: what is held at once is a piece
+    // and a count for each polygon, not the whole input. The reader counts the progress then, as
+    // for Clip. Statistics and groups keep each polygon's features, so they need the input whole.
+    let name = p.get("points").filter(|v| !v.is_number()).map(|_| s(p, "points"));
+    let (mut past, polar) = (0usize, crate::convert::plane() != crate::convert::Plane::Own);
+    let pieced = name.and_then(|name| {
+        inp.pieces(name, &mut |piece| {
+            if !requests.is_empty() || !group_keys.is_empty() {
+                return Err(format!(
+                    "Summarize Within: '{}' is too large to give statistics or groups of; filter or clip it first",
+                    pts.name
+                ));
             }
+            // The run checked the latitudes of the layer's rows before it started, and these
+            // weren't there: refused in the same words, with the count of all of them.
+            if polar {
+                past += crate::latitudes_past(piece, 0..piece.features.len());
+                if past > 0 {
+                    return Ok(());
+                }
+            }
+            let all: Vec<usize> = (0..piece.features.len()).collect();
+            crate::control::uncounted(|| fold(piece, &all))
+        })
+    });
+    match pieced {
+        Some(done) => done.and_then(|()| crate::refuse_latitudes(&pts.name, past))?,
+        None => {
+            crate::control::begin(feature_rows.len());
+            fold(pts, &feature_rows)?;
         }
     }
 
@@ -12764,45 +12874,6 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         return Err("Largest overlap joins polygons to polygon or line target features".into());
     }
 
-    let target_rows = rows(inp, p, "target", target);
-    let join_rows = rows(inp, p, "join", join);
-    // A ring through both poles, whose area is ambiguous, is one in longitude/latitude: a projected
-    // system's own plane has none.
-    if mode == JoinMatch::LargestOverlap && crate::convert::plane() == crate::convert::Plane::Analysis {
-        for (ds, selected) in [(target, &target_rows), (join, &join_rows)] {
-            if let Some(message) = rustgis_data::ambiguous_area_message(selected.iter().filter_map(|&r| ds.features.geometry(r))) {
-                return Err(format!("Spatial Join: {}: {message}", ds.name));
-            }
-        }
-    }
-
-    let mut join_bytes = None;
-    let mut join_scratch = || -> Result<usize, String> {
-        if let Some(bytes) = join_bytes {
-            return Ok(bytes);
-        }
-        let bytes = largest_geometry_bytes(join, &join_rows)?.saturating_mul(2);
-        join_bytes = Some(bytes);
-        Ok(bytes)
-    };
-    let join_threads = geometry_threads(join_rows.len(), threads, &mut join_scratch)?;
-    // The join features converted: Cancel looked at, and progress counted, feature by feature.
-    let join_geoms: Vec<Located<'_>> = crate::parallel::try_map_on(
-        &join_rows,
-        join_threads,
-        || (),
-        |_, _, &jr| {
-            let located = join.features.geometry(jr).map(|g| {
-                let geo = if mode == JoinMatch::LargestOverlap { oriented(g) } else { to_geo(g) };
-                Located { row: jr, ext: g.extent(), finite: g.is_finite(), geo, geom: g }
-            });
-            Ok::<_, String>(located)
-        },
-    )?
-    .into_iter()
-    .flatten()
-    .collect();
-
     let mut out = copy_schema(target, out_name(p, format!("{}_SpatialJoin", target.name)), target.geometry_type);
     out.source = None;
     out.crs = target.crs;
@@ -12828,167 +12899,362 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     let target_fields_len = target.fields.len();
     let join_fields_len = join_field_indices.len();
 
-    let index = ExtentIndex::with_checks(join_geoms.iter().map(|j| j.ext), crate::control::check)?;
-    let nearby = Nearby { feats: &join_geoms, index: &index };
-    // For Intersects and Center In, the join features reaching each pole.
-    let joins_at_poles = if matches!(mode, JoinMatch::Intersects | JoinMatch::CentreIn) {
-        AtPoles::new(join_geoms.iter().map(|j| poles(&j.ext)))
-    } else {
-        AtPoles::default()
-    };
+    let target_rows = rows(inp, p, "target", target);
+    // A ring through both poles, whose area is ambiguous, is one in longitude/latitude: a projected
+    // system's own plane has none.
+    let check_ambiguous = mode == JoinMatch::LargestOverlap && crate::convert::plane() == crate::convert::Plane::Analysis;
+    if check_ambiguous
+        && let Some(message) = rustgis_data::ambiguous_area_message(target_rows.iter().filter_map(|&r| target.features.geometry(r)))
+    {
+        return Err(format!("Spatial Join: {}: {message}", target.name));
+    }
 
     let mut total_matches = 0usize;
     let mut written_features = 0usize;
-    // Each target's matches are found independently and replayed in target order, including
-    // overlap errors. Batches hold at most FEATURE_BATCH targets per thread, fewer when their
-    // retained match lists would use the remaining scratch budget.
-    let match_bytes = join_match_bytes(mode, join_geoms.len());
-    let mut worker_bytes = 0;
-    let target_threads = geometry_threads(target_rows.len(), threads, || {
-        // Distance searches retain a measured map and sorted distance results; other modes
-        // keep candidate indices. Converted join geometries are shared, never copied per worker.
-        let search = if by_distance {
-            nearby.scratch_bytes()
-        } else {
-            join_geoms.len().max(index.references).saturating_mul(std::mem::size_of::<usize>()).saturating_mul(2)
+    // Matches every target with the join features of `from` at `from_rows`: the join layer, or a
+    // piece of it, whose first feature is the join layer's feature `base`. Each batch of targets
+    // goes to `found` with where it starts in `target_rows` and each target's matches (None for a
+    // row with no feature): their rows in `from`, in the order the run finds them, with their
+    // distances (or Largest overlap's overlap).
+    let mut target_bytes = None;
+    let mut match_targets = |from: &Dataset, from_rows: &[usize], base: usize, found: &mut JoinFound<'_>| -> Result<(), String> {
+        if check_ambiguous
+            && let Some(message) = rustgis_data::ambiguous_area_message(from_rows.iter().filter_map(|&r| from.features.geometry(r)))
+        {
+            return Err(format!("Spatial Join: {}: {message}", join.name));
+        }
+        let mut join_bytes = None;
+        let mut join_scratch = || -> Result<usize, String> {
+            if let Some(bytes) = join_bytes {
+                return Ok(bytes);
+            }
+            let bytes = largest_geometry_bytes(from, from_rows)?.saturating_mul(2);
+            join_bytes = Some(bytes);
+            Ok(bytes)
         };
-        worker_bytes = search
-            .saturating_add(largest_geometry_bytes(target, &target_rows)?.saturating_mul(3))
-            .saturating_add(if mode == JoinMatch::LargestOverlap { join_scratch()? } else { 0 });
-        Ok(worker_bytes.saturating_add(match_bytes))
-    })?;
-    let batch_size = join_target_batch(target_threads, worker_bytes, match_bytes, crate::parallel::scratch_budget());
-    for batch in target_rows.chunks(batch_size) {
-        // A memory-capped batch can have fewer than BATCH targets per worker. Take one at a
-        // time so its first worker cannot claim the entire batch and leave the others idle.
-        let found = crate::parallel::try_map_each_on(batch, target_threads, Vec::new, |cand_buf, _, &tr| {
-            let Some(tf) = target.features.row(tr) else { return Ok(Ok(None)) };
-            let mut matches: Vec<(usize, Option<f64>)> = Vec::new();
-            if let Some(tg) = tf.geometry() {
-                let t_ext = tg.extent();
-                let t_geo = if mode == JoinMatch::LargestOverlap { oriented(tg) } else { to_geo(tg) };
-                let at = |idx: usize| join_geoms.get(idx);
+        let join_threads = geometry_threads(from_rows.len(), threads, &mut join_scratch)?;
+        // The join features converted: Cancel looked at, and progress counted, feature by feature.
+        let join_geoms: Vec<Located<'_>> = crate::parallel::try_map_on(
+            from_rows,
+            join_threads,
+            || (),
+            |_, _, &jr| {
+                let located = from.features.geometry(jr).map(|g| {
+                    let geo = if mode == JoinMatch::LargestOverlap { oriented(g) } else { to_geo(g) };
+                    Located { row: jr, ext: g.extent(), finite: g.is_finite(), geo, geom: g }
+                });
+                Ok::<_, String>(located)
+            },
+        )?
+        .into_iter()
+        .flatten()
+        .collect();
 
-                match mode {
-                    JoinMatch::Intersects | JoinMatch::Contains | JoinMatch::Within => {
-                        index.candidates_into(&t_ext, cand_buf);
-                        let t_poles = poles(&t_ext);
-                        joins_at_poles.add_to(t_poles, cand_buf);
-                        for j in cand_buf.iter().copied().filter_map(at) {
-                            if spatial_match(mode, &t_ext, &t_geo, t_poles, &j.ext, &j.geo, poles(&j.ext)) {
-                                matches.push((j.row, None));
-                            }
-                        }
-                    }
-                    JoinMatch::CentreIn => {
-                        if let Some(pt) = interior_point(tg) {
-                            let (p_ext, p_geo) = (pt.extent(), to_geo(&pt));
-                            index.candidates_into(&p_ext, cand_buf);
-                            let p_poles = poles(&p_ext);
-                            joins_at_poles.add_to(p_poles, cand_buf);
-                            for j in cand_buf.iter().copied().filter_map(at) {
-                                if meet_at_a_pole(p_poles, poles(&j.ext)) || (j.ext.intersects(&p_ext) && j.geo.intersects(&p_geo)) {
-                                    matches.push((j.row, None));
+        let index = ExtentIndex::with_checks(join_geoms.iter().map(|j| j.ext), crate::control::check)?;
+        let nearby = Nearby { feats: &join_geoms, index: &index };
+        // For Intersects and Center In, the join features reaching each pole.
+        let joins_at_poles = if matches!(mode, JoinMatch::Intersects | JoinMatch::CentreIn) {
+            AtPoles::new(join_geoms.iter().map(|j| poles(&j.ext)))
+        } else {
+            AtPoles::default()
+        };
+
+        // Each target's matches are found independently and replayed in target order, including
+        // overlap errors. Batches hold at most FEATURE_BATCH targets per thread, fewer when their
+        // retained match lists would use the remaining scratch budget.
+        let match_bytes = join_match_bytes(mode, join_geoms.len());
+        let mut worker_bytes = 0;
+        let target_threads =
+            geometry_threads(target_rows.len(), threads, || {
+                // Distance searches retain a measured map and sorted distance results; other modes
+                // keep candidate indices. Converted join geometries are shared, never copied per worker.
+                let search = if by_distance {
+                    nearby.scratch_bytes()
+                } else {
+                    join_geoms.len().max(index.references).saturating_mul(std::mem::size_of::<usize>()).saturating_mul(2)
+                };
+                let largest_target = match target_bytes {
+                    Some(bytes) => bytes,
+                    None => *target_bytes.insert(largest_geometry_bytes(target, &target_rows)?),
+                };
+                worker_bytes = search
+                    .saturating_add(largest_target.saturating_mul(3))
+                    .saturating_add(if mode == JoinMatch::LargestOverlap { join_scratch()? } else { 0 });
+                Ok(worker_bytes.saturating_add(match_bytes))
+            })?;
+        let batch_size = join_target_batch(target_threads, worker_bytes, match_bytes, crate::parallel::scratch_budget());
+        for (k, batch) in target_rows.chunks(batch_size).enumerate() {
+            // A memory-capped batch can have fewer than BATCH targets per worker. Take one at a
+            // time so its first worker cannot claim the entire batch and leave the others idle.
+            let matched = crate::parallel::try_map_each_on(batch, target_threads, Vec::new, |cand_buf, _, &tr| {
+                let Some(tf) = target.features.row(tr) else { return Ok(Ok(None)) };
+                let mut matches: Vec<(usize, Option<f64>)> = Vec::new();
+                if let Some(tg) = tf.geometry() {
+                    let t_ext = tg.extent();
+                    // Converted only when some join feature may match: most targets meet none of
+                    // a piece's.
+                    let t_geo = || if mode == JoinMatch::LargestOverlap { oriented(tg) } else { to_geo(tg) };
+                    let at = |idx: usize| join_geoms.get(idx);
+
+                    match mode {
+                        JoinMatch::Intersects | JoinMatch::Contains | JoinMatch::Within => {
+                            index.candidates_into(&t_ext, cand_buf);
+                            let t_poles = poles(&t_ext);
+                            joins_at_poles.add_to(t_poles, cand_buf);
+                            if !cand_buf.is_empty() {
+                                let t_geo = t_geo();
+                                for j in cand_buf.iter().copied().filter_map(at) {
+                                    if spatial_match(mode, &t_ext, &t_geo, t_poles, &j.ext, &j.geo, poles(&j.ext)) {
+                                        matches.push((j.row, None));
+                                    }
                                 }
                             }
                         }
-                    }
-                    JoinMatch::LargestOverlap => {
-                        let mut best: Option<(usize, f64)> = None;
-                        index.candidates_into(&t_ext, cand_buf);
-                        for j in cand_buf.iter().copied().filter_map(at) {
-                            if !t_ext.intersects(&j.ext) {
-                                continue;
-                            }
-                            let o = overlap(&t_geo, &j.geo);
-                            if !o.is_finite() {
-                                return Ok(Err(format!(
-                                    "Spatial Join: the overlap of target row {} and join row {} cannot be measured",
-                                    tr + 1,
-                                    j.row + 1
-                                )));
-                            }
-                            if o > 0.0 && best.is_none_or(|(_, b)| o > b) {
-                                best = Some((j.row, o));
+                        JoinMatch::CentreIn => {
+                            if let Some(pt) = interior_point(tg) {
+                                let (p_ext, p_geo) = (pt.extent(), to_geo(&pt));
+                                index.candidates_into(&p_ext, cand_buf);
+                                let p_poles = poles(&p_ext);
+                                joins_at_poles.add_to(p_poles, cand_buf);
+                                for j in cand_buf.iter().copied().filter_map(at) {
+                                    if meet_at_a_pole(p_poles, poles(&j.ext)) || (j.ext.intersects(&p_ext) && j.geo.intersects(&p_geo)) {
+                                        matches.push((j.row, None));
+                                    }
+                                }
                             }
                         }
-                        matches.extend(best.map(|(row, _)| (row, None)));
+                        JoinMatch::LargestOverlap => {
+                            let mut best: Option<(usize, f64)> = None;
+                            index.candidates_into(&t_ext, cand_buf);
+                            let t_geo = if cand_buf.is_empty() { None } else { Some(t_geo()) };
+                            for j in cand_buf.iter().copied().filter_map(at) {
+                                let Some(t_geo) = t_geo.as_ref().filter(|_| t_ext.intersects(&j.ext)) else { continue };
+                                let o = overlap(t_geo, &j.geo);
+                                if !o.is_finite() {
+                                    return Ok(Err(format!(
+                                        "Spatial Join: the overlap of target row {} and join row {} cannot be measured",
+                                        tr + 1,
+                                        base + j.row + 1
+                                    )));
+                                }
+                                if o > 0.0 && best.is_none_or(|(_, b)| o > b) {
+                                    best = Some((j.row, o));
+                                }
+                            }
+                            matches.extend(best.map(|(row, o)| (row, Some(o))));
+                        }
+                        JoinMatch::Closest | JoinMatch::WithinDistance => {
+                            let t_geo = t_geo();
+                            let near = match (mode, limit) {
+                                (JoinMatch::WithinDistance, Some(l)) => nearby.all_within(tg, &t_ext, &t_geo, l),
+                                (JoinMatch::WithinDistance, None) => Vec::new(),
+                                _ => nearby.closest(tg, &t_ext, &t_geo, limit, None).into_iter().collect(),
+                            };
+                            matches.extend(near.into_iter().filter_map(|(idx, d)| Some((at(idx)?.row, Some(d)))));
+                        }
                     }
-                    JoinMatch::Closest | JoinMatch::WithinDistance => {
-                        let near = match (mode, limit) {
-                            (JoinMatch::WithinDistance, Some(l)) => nearby.all_within(tg, &t_ext, &t_geo, l),
-                            (JoinMatch::WithinDistance, None) => Vec::new(),
-                            _ => nearby.closest(tg, &t_ext, &t_geo, limit, None).into_iter().collect(),
-                        };
-                        matches.extend(near.into_iter().filter_map(|(idx, d)| Some((at(idx)?.row, Some(d)))));
+                }
+                Ok::<_, String>(Ok::<_, String>(Some(matches)))
+            })?;
+            found(k.saturating_mul(batch_size), batch, matched)?;
+        }
+        Ok(())
+    };
+
+    // Closest and Largest overlap keep one match, the best; one to many keeps each match, as does a
+    // merge by distance; else one to one keeps the first match and merges the rest as they come.
+    let one_best = matches!(mode, JoinMatch::Closest | JoinMatch::LargestOverlap);
+    let keeps_each = !one_best && (op_many || (mode == JoinMatch::WithinDistance && !merges.is_empty()));
+    let values_of =
+        |from: &Dataset, jr: usize| -> Vec<Value> { join_field_indices.iter().map(|&ji| from.features.value(jr, ji).to_value()).collect() };
+    // What the matches kept across pieces may hold before the run is refused.
+    let held_limit = rustgis_data::memory::planned(64 << 20, usize::MAX, 1);
+    // Adds a target's matches in `from`, found in that order, to what it has gathered. `held`
+    // counts the bytes of the matches kept, when they are kept until every piece is read.
+    let gather = |g: &mut Gathered, from: &Dataset, matches: Vec<(usize, Option<f64>)>, held: Option<&mut usize>| -> Result<(), String> {
+        let mut held = held;
+        for (jr, score) in matches {
+            if one_best {
+                // A later piece's match replaces the best only when strictly better: of equally
+                // good ones, the first stays, as in one search of every feature.
+                let better = match (g.lead.as_ref().and_then(|l| l.0), score) {
+                    (Some(best), Some(s)) if mode == JoinMatch::Closest => s.total_cmp(&best).is_lt(),
+                    (Some(best), Some(s)) => s.total_cmp(&best).is_gt(),
+                    _ => g.lead.is_none(),
+                };
+                if better {
+                    g.lead = Some((score, values_of(from, jr)));
+                }
+                g.count = 1;
+            } else if keeps_each {
+                let values = values_of(from, jr);
+                if let Some(held) = held.as_deref_mut() {
+                    let bytes = values.iter().map(|v| std::mem::size_of::<Value>().saturating_add(value_text_bytes(v))).sum::<usize>();
+                    *held = held.saturating_add(bytes.saturating_add(std::mem::size_of::<(Option<f64>, Vec<Value>)>()));
+                    if *held > held_limit {
+                        return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
+                            "Spatial Join: the matches to keep for each target don't fit in memory; filter or clip the join layer first",
+                        ));
                     }
                 }
-            }
-            Ok::<_, String>(Ok::<_, String>(Some(matches)))
-        })?;
-
-        for (&tr, matches) in batch.iter().zip(found) {
-            let Some(tf) = target.features.row(tr) else { continue };
-            let Some(matches) = matches? else { continue };
-            let m_count = matches.len();
-            total_matches += m_count;
-
-            let mut push_row = |count: i64, joined: Option<Vec<Value>>, metres: Option<f64>| {
-                let mut attrs = Vec::with_capacity(out.fields.len());
-                for i in 0..target_fields_len {
-                    attrs.push(tf.value(i).to_value());
-                }
-                attrs.push(Value::Int(count));
-                match joined {
-                    Some(values) => attrs.extend(values),
-                    None => attrs.resize(attrs.len() + join_fields_len, Value::Null),
-                }
-                if !distance_field.is_empty() {
-                    attrs.push(metres.map_or(Value::Null, |m| Value::Float(m / unit_m)));
-                }
-                crate::heights::push_copy(&mut out, tf, attrs, "Spatial Join")?;
-                written_features += 1;
-                Ok::<_, String>(())
-            };
-            let values_of =
-                |jr: usize| -> Vec<Value> { join_field_indices.iter().map(|&ji| join.features.value(jr, ji).to_value()).collect() };
-
-            if m_count == 0 {
-                if keep_all {
-                    // A count of no matches is 0; every other value is null.
-                    let counted = |ji: &usize| merges.iter().any(|m| m.field == *ji && m.rule == crate::join::Rule::Count);
-                    let none = merges
-                        .iter()
-                        .any(|m| m.rule == crate::join::Rule::Count)
-                        .then(|| join_field_indices.iter().map(|ji| if counted(ji) { Value::Int(0) } else { Value::Null }).collect());
-                    push_row(0, none, None)?;
-                }
-            } else if op_many {
-                for &(jr, d) in &matches {
-                    push_row(m_count as i64, Some(values_of(jr)), d)?;
-                }
+                g.each.push((score, values));
+                g.count += 1;
             } else {
-                let Some(&(first, d)) = matches.first() else { continue };
-                let mut values = values_of(first);
-                for (k, m) in merges.iter().enumerate() {
-                    let column: Vec<ValueRef<'_>> = matches.iter().map(|(jr, _)| join.features.value(*jr, m.field)).collect();
-                    let ty = join.fields.get(m.field).map_or(FieldType::Text, |f| f.ty);
-                    let (merged, lost) = m.apply(ty, &column);
-                    if let Some(slot) = join_field_indices.iter().position(|&ji| ji == m.field).and_then(|k| values.get_mut(k)) {
-                        *slot = merged;
-                    }
-                    if let Some(n) = overflowed.get_mut(k) {
-                        *n += usize::from(lost.overflowed);
-                    }
-                    if let Some(n) = left_out.get_mut(k) {
-                        *n += lost.left_out;
-                    }
-                    if let Some(n) = rounded.results.get_mut(k) {
-                        *n += usize::from(lost.rounded);
-                    }
+                // Within a distance's first match is the nearest: of equally near, the first.
+                let first = match (g.lead.as_ref().and_then(|l| l.0), score) {
+                    (Some(nearest), Some(d)) => d.total_cmp(&nearest).is_lt(),
+                    _ => g.lead.is_none(),
+                };
+                if first {
+                    g.lead = Some((score, values_of(from, jr)));
                 }
-                push_row(m_count as i64, Some(values), d)?;
+                if g.merged.is_empty() {
+                    g.merged = merges
+                        .iter()
+                        .map(|m| crate::join::MergeAcc::new(m, join.fields.get(m.field).map_or(FieldType::Text, |f| f.ty)))
+                        .collect();
+                }
+                for (m, acc) in merges.iter().zip(&mut g.merged) {
+                    acc.push(from.features.value(jr, m.field));
+                }
+                g.count += 1;
             }
+        }
+        Ok(())
+    };
+    // Writes a target's row, or rows, from what its matches came to.
+    let mut emit = |tf: rustgis_data::RowRef<'_>, g: Gathered| -> Result<(), String> {
+        let mut push_row = |count: usize, joined: Option<Vec<Value>>, metres: Option<f64>| {
+            let mut attrs = Vec::with_capacity(out.fields.len());
+            for i in 0..target_fields_len {
+                attrs.push(tf.value(i).to_value());
+            }
+            attrs.push(Value::Int(i64::try_from(count).unwrap_or(i64::MAX)));
+            match joined {
+                Some(values) => attrs.extend(values),
+                None => attrs.resize(attrs.len() + join_fields_len, Value::Null),
+            }
+            if !distance_field.is_empty() {
+                attrs.push(metres.map_or(Value::Null, |m| Value::Float(m / unit_m)));
+            }
+            crate::heights::push_copy(&mut out, tf, attrs, "Spatial Join")?;
+            written_features += 1;
+            Ok::<_, String>(())
+        };
+        let metres = |score: Option<f64>| score.filter(|_| by_distance);
+        total_matches += g.count;
+        let Gathered { count, lead, mut merged, mut each } = g;
+        // Within a distance's matches, nearest first; equal distances keep the features' order.
+        each.sort_by(|a, b| a.0.unwrap_or(0.0).total_cmp(&b.0.unwrap_or(0.0)));
+        if count == 0 {
+            if keep_all {
+                // A count of no matches is 0; every other value is null.
+                let counted = |ji: &usize| merges.iter().any(|m| m.field == *ji && m.rule == crate::join::Rule::Count);
+                let none = merges
+                    .iter()
+                    .any(|m| m.rule == crate::join::Rule::Count)
+                    .then(|| join_field_indices.iter().map(|ji| if counted(ji) { Value::Int(0) } else { Value::Null }).collect());
+                push_row(0, none, None)?;
+            }
+            return Ok(());
+        }
+        if op_many {
+            for (score, values) in lead.into_iter().chain(each) {
+                push_row(count, Some(values), metres(score))?;
+            }
+            return Ok(());
+        }
+        let Some((score, mut values)) = lead.or_else(|| each.first().cloned()) else { return Ok(()) };
+        // The merge rules not fed as the matches came, fed the kept matches now.
+        if merged.is_empty() && !merges.is_empty() {
+            let kept: Vec<&Vec<Value>> = if each.is_empty() { vec![&values] } else { each.iter().map(|(_, v)| v).collect() };
+            for m in merges.iter() {
+                let mut acc = crate::join::MergeAcc::new(m, join.fields.get(m.field).map_or(FieldType::Text, |f| f.ty));
+                let slot = join_field_indices.iter().position(|&ji| ji == m.field);
+                for v in &kept {
+                    acc.push(slot.and_then(|k| v.get(k)).map_or(ValueRef::Null, ValueRef::from));
+                }
+                merged.push(acc);
+            }
+        }
+        for (k, (m, acc)) in merges.iter().zip(merged).enumerate() {
+            let (value, lost) = acc.finish();
+            if let Some(slot) = join_field_indices.iter().position(|&ji| ji == m.field).and_then(|k| values.get_mut(k)) {
+                *slot = value;
+            }
+            if let Some(n) = overflowed.get_mut(k) {
+                *n += usize::from(lost.overflowed);
+            }
+            if let Some(n) = left_out.get_mut(k) {
+                *n += lost.left_out;
+            }
+            if let Some(n) = rounded.results.get_mut(k) {
+                *n += usize::from(lost.rounded);
+            }
+        }
+        push_row(count, Some(values), metres(score))
+    };
+
+    // A join layer read a piece at a time is matched a piece at a time: each target's matches are
+    // gathered as the pieces come, and its row written once every piece is read. The reader counts
+    // the progress then, as for Clip.
+    let join_name = p.get("join").filter(|v| !v.is_number()).map(|_| s(p, "join"));
+    let (mut past, polar) = (0usize, crate::convert::plane() != crate::convert::Plane::Own);
+    let (mut gathered, mut read, mut held) = (Vec::<Gathered>::new(), 0usize, 0usize);
+    let pieced = join_name.and_then(|name| {
+        inp.pieces(name, &mut |piece| {
+            let len = piece.features.len();
+            // The run checked the latitudes of the layer's rows before it started, and these
+            // weren't there: refused in the same words, with the count of all of them.
+            if polar {
+                past += crate::latitudes_past(piece, 0..len);
+                if past > 0 {
+                    return Ok(());
+                }
+            }
+            if gathered.is_empty() {
+                gathered.resize_with(target_rows.len(), Gathered::default);
+            }
+            let (all, base) = ((0..len).collect::<Vec<usize>>(), read);
+            read += len;
+            crate::control::uncounted(|| {
+                match_targets(piece, &all, base, &mut |start, batch, matched| {
+                    for (g, matches) in gathered.iter_mut().skip(start).take(batch.len()).zip(matched) {
+                        if let Some(matches) = matches? {
+                            gather(g, piece, matches, Some(&mut held))?;
+                        }
+                    }
+                    Ok(())
+                })
+            })
+        })
+    });
+    match pieced {
+        Some(done) => {
+            done.and_then(|()| crate::refuse_latitudes(&join.name, past))?;
+            let mut gathered = gathered.into_iter();
+            for (k, &tr) in target_rows.iter().enumerate() {
+                if (k + 1) % CHECK_EVERY == 0 {
+                    crate::control::check()?;
+                }
+                let g = gathered.next().unwrap_or_default();
+                if let Some(tf) = target.features.row(tr) {
+                    emit(tf, g)?;
+                }
+            }
+        }
+        None => {
+            let join_rows = rows(inp, p, "join", join);
+            match_targets(join, &join_rows, 0, &mut |_, batch, matched| {
+                for (&tr, matches) in batch.iter().zip(matched) {
+                    let Some(tf) = target.features.row(tr) else { continue };
+                    let Some(matches) = matches? else { continue };
+                    let mut g = Gathered::default();
+                    gather(&mut g, join, matches, None)?;
+                    emit(tf, g)?;
+                }
+                Ok(())
+            })?;
         }
     }
 
@@ -13025,6 +13291,22 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
     messages.extend(said);
     losses.extend(rounded);
     Ok(ToolResult { findings: None, losses, output: Output::Layer(out), messages })
+}
+
+/// One batch of Spatial Join's targets matched: where the batch starts in the targets, its rows,
+/// and each one's matches.
+type JoinFound<'a> = dyn FnMut(usize, &[usize], Vec<Result<Option<Vec<(usize, Option<f64>)>>, String>>) -> Result<(), String> + 'a;
+
+/// What one Spatial Join target's matches come to, gathered from the whole join layer or piece
+/// by piece: how many there are, the match whose values the row takes (with its distance or
+/// overlap), one to one's merge rules fed match by match, and the matches kept to write a row each
+/// or to merge in order of distance.
+#[derive(Default)]
+struct Gathered {
+    count: usize,
+    lead: Option<(Option<f64>, Vec<Value>)>,
+    merged: Vec<crate::join::MergeAcc>,
+    each: Vec<(Option<f64>, Vec<Value>)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -14104,7 +14386,9 @@ mod tests {
     fn layer(r: ToolResult) -> Dataset {
         match r.output {
             Output::Layer(d) | Output::Table(d) | Output::Update { dataset: d, .. } => d,
-            Output::Selection { .. } | Output::Layers(_) | Output::File { .. } => panic!("expected a dataset"),
+            Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Layers(_) | Output::File { .. } => {
+                panic!("expected a dataset")
+            }
         }
     }
 
@@ -25953,6 +26237,269 @@ mod tests {
             })),
             join_dist_hits
         );
+    }
+
+    /// Pieced Select Layer By Location matches the loaded path bit-for-bit on 1 thread and on
+    /// several threads across every relationship, distance, Invert, and empty-geometry case.
+    #[test]
+    fn pieced_select_by_location_matches_loaded_on_one_and_several_threads() {
+        let mut zones = Dataset::new("zones", GeometryType::Polygon, vec![]);
+        zones.push(Some(sq(0.0, 0.0, 1.0)), vec![]);
+        zones.push(Some(sq(3.0, 0.0, 0.5)), vec![]);
+        zones.push(None, vec![]);
+
+        let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![]);
+        for i in 0..80usize {
+            let x = (i % 10) as f64 * 0.5 - 0.25;
+            let y = (i / 10) as f64 * 0.2 - 0.1;
+            if i % 11 == 0 {
+                polys.push(None, vec![]);
+            } else {
+                polys.push(Some(sq(x, y, 0.3 + (i % 4) as f64 * 0.2)), vec![]);
+            }
+        }
+        // Explicitly cover a polygon enclosing a zone for Contains.
+        polys.push(Some(sq(2.8, -0.2, 1.0)), vec![]);
+
+        let loaded = Map(HashMap::from([("zones".to_string(), zones.clone()), ("polys".to_string(), polys.clone())]));
+        struct PiecedSelect {
+            whole: Map,
+            layer: &'static str,
+            source: Dataset,
+            chunk: usize,
+        }
+        impl Inputs for PiecedSelect {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.whole.dataset(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                self.whole.selection(layer)
+            }
+            fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+                if !layer.eq_ignore_ascii_case(self.layer) {
+                    return None;
+                }
+                let total = self.source.features.len();
+                let mut start = 0;
+                while start < total {
+                    let end = (start + self.chunk).min(total);
+                    let mut piece = Dataset::new(self.source.name.clone(), self.source.geometry_type, self.source.fields.clone());
+                    for i in start..end {
+                        let f = self.source.features.row(i).unwrap();
+                        piece.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
+                    }
+                    if let Err(e) = visit(&piece) {
+                        return Some(Err(e));
+                    }
+                    start = end;
+                }
+                Some(Ok(()))
+            }
+        }
+        let pieced = PiecedSelect {
+            whole: Map(HashMap::from([
+                ("zones".to_string(), zones),
+                ("polys".to_string(), Dataset::new("polys", GeometryType::Polygon, vec![])),
+            ])),
+            layer: "polys",
+            source: polys,
+            chunk: 7,
+        };
+
+        let cases = [
+            serde_json::json!({"input": "polys", "select": "zones", "relationship": "Intersects"}),
+            serde_json::json!({"input": "polys", "select": "zones", "relationship": "Intersects", "distance": 25.0, "units": "Kilometers"}),
+            serde_json::json!({"input": "polys", "select": "zones", "relationship": "Contains"}),
+            serde_json::json!({"input": "polys", "select": "zones", "relationship": "Within"}),
+            serde_json::json!({"input": "polys", "select": "zones", "relationship": "Have their center in"}),
+            serde_json::json!({"input": "polys", "select": "zones", "relationship": "Within a distance", "distance": 25.0, "units": "Kilometers"}),
+        ];
+
+        for base in &cases {
+            for invert in ["No", "Yes"] {
+                let mut p = base.clone();
+                p.as_object_mut().unwrap().insert("invert".into(), serde_json::json!(invert));
+
+                let loaded_res =
+                    select_by_location_on(&loaded, &p, MAX_BUFFER_VERTICES, max_buffer_bytes(), MAX_SELECTOR_CHECKS, Some(1)).unwrap();
+                let Output::Selection { rows: loaded_rows, .. } = loaded_res.output else {
+                    panic!("loaded run must return Output::Selection");
+                };
+
+                for threads in [Some(1), Some(4)] {
+                    let pieced_res =
+                        select_by_location_on(&pieced, &p, MAX_BUFFER_VERTICES, max_buffer_bytes(), MAX_SELECTOR_CHECKS, threads).unwrap();
+                    let Output::SelectionBitmap { rows: bitmap, .. } = pieced_res.output else {
+                        panic!("pieced run must return Output::SelectionBitmap");
+                    };
+                    assert_eq!(bitmap.to_vec(), loaded_rows, "mismatch for {p} threads={threads:?}");
+                    assert_eq!(pieced_res.messages, loaded_res.messages, "messages mismatch for {p} threads={threads:?}");
+                }
+            }
+        }
+    }
+
+    /// Pieced Count Points and Spatial Join match the loaded path bit-for-bit on 1 thread and on
+    /// several threads across every match mode, ties, empty geometry, 1-to-1 and 1-to-many,
+    /// keepAll true/false, and all 8 merge rules.
+    #[test]
+    fn pieced_count_points_and_spatial_join_match_loaded_on_one_and_several_threads() {
+        struct PiecedLayer {
+            whole: Map,
+            layer: &'static str,
+            source: Dataset,
+            chunk: usize,
+        }
+        impl Inputs for PiecedLayer {
+            fn dataset(&self, layer: &str) -> Option<&Dataset> {
+                self.whole.dataset(layer)
+            }
+            fn selection(&self, layer: &str) -> &[usize] {
+                self.whole.selection(layer)
+            }
+            fn pieces(&self, layer: &str, visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+                if !layer.eq_ignore_ascii_case(self.layer) {
+                    return None;
+                }
+                let total = self.source.features.len();
+                let mut start = 0;
+                while start < total {
+                    let end = (start + self.chunk).min(total);
+                    let mut piece = Dataset::new(self.source.name.clone(), self.source.geometry_type, self.source.fields.clone());
+                    for i in start..end {
+                        let f = self.source.features.row(i).unwrap();
+                        piece.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
+                    }
+                    if let Err(e) = visit(&piece) {
+                        return Some(Err(e));
+                    }
+                    start = end;
+                }
+                Some(Ok(()))
+            }
+        }
+
+        // Small target polygons (with an empty-geometry target too).
+        let mut polys = Dataset::new("polys", GeometryType::Polygon, vec![Field::new("pid", FieldType::Integer)]);
+        polys.push(Some(sq(0.0, 0.0, 1.0)), vec![Value::Int(1)]);
+        polys.push(Some(sq(2.0, 0.0, 1.0)), vec![Value::Int(2)]);
+        polys.push(Some(sq(5.0, 5.0, 0.5)), vec![Value::Int(3)]);
+        polys.push(None, vec![Value::Int(4)]);
+
+        // Points layer for Count Points + Spatial Join (includes ties at exact same coords, nulls).
+        let mut pts =
+            Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer), Field::new("tag", FieldType::Text)]);
+        for i in 0..45usize {
+            if i % 9 == 0 {
+                pts.push(None, vec![Value::Int(i as i64), Value::Text(format!("null_{i}"))]);
+            } else if i % 5 == 0 {
+                // Exact coordinate tie inside poly 0.
+                pts.push(Some(Geometry::Point(Coord::new(0.5, 0.5))), vec![Value::Int(i as i64), Value::Text(format!("t_{i}"))]);
+            } else {
+                let x = (i % 15) as f64 * 0.25 - 0.1;
+                let y = (i / 15) as f64 * 0.35;
+                pts.push(Some(Geometry::Point(Coord::new(x, y))), vec![Value::Int(i as i64), Value::Text(format!("p_{i}"))]);
+            }
+        }
+
+        // 1. Count Points: loaded vs pieced on 1 and 4 threads (keepAll true and false).
+        let cp_loaded = Map(HashMap::from([("polys".into(), polys.clone()), ("pts".into(), pts.clone())]));
+        let cp_pieced = PiecedLayer {
+            whole: Map(HashMap::from([
+                ("polys".into(), polys.clone()),
+                ("pts".into(), Dataset::new("pts", GeometryType::Point, pts.fields.clone())),
+            ])),
+            layer: "pts",
+            source: pts.clone(),
+            chunk: 7,
+        };
+        for keep_all in [true, false] {
+            let p = serde_json::json!({"polygons": "polys", "points": "pts", "keepAll": keep_all});
+            let expected = count_points_with_limit(&cp_loaded, &p, Some(1), max_summarize_bytes()).unwrap();
+            let Output::Layer(exp_ds) = expected.output else { panic!("expected layer") };
+            for t in [Some(1), Some(4)] {
+                let actual = count_points_with_limit(&cp_pieced, &p, t, max_summarize_bytes()).unwrap();
+                let Output::Layer(act_ds) = actual.output else { panic!("expected layer") };
+                assert_eq!(act_ds.features, exp_ds.features, "countPoints mismatch keepAll={keep_all} threads={t:?}");
+                assert_eq!(actual.messages, expected.messages);
+            }
+        }
+
+        // 2. Spatial Join: polygon join layer so Largest overlap, Contains, Within, CentreIn,
+        // Intersects, Closest, WithinDistance (including exact overlap & distance ties) all run!
+        let mut join_polys = Dataset::new(
+            "jpolys",
+            GeometryType::Polygon,
+            vec![Field::new("amt", FieldType::Integer), Field::new("wt", FieldType::Double), Field::new("lbl", FieldType::Text)],
+        );
+        // Exact tie in overlap and distance on poly 0: rows 0 and 1 identical geometry, different attrs.
+        join_polys.push(Some(sq(0.2, 0.2, 0.6)), vec![Value::Int(10), Value::Float(1.5), Value::Text("first".into())]);
+        join_polys.push(Some(sq(0.2, 0.2, 0.6)), vec![Value::Int(20), Value::Float(2.5), Value::Text("second".into())]);
+        // Encloses poly 1 completely (Within).
+        join_polys.push(Some(sq(1.8, -0.2, 1.4)), vec![Value::Int(30), Value::Float(3.0), Value::Text("wrap".into())]);
+        // Partial overlap with poly 1 + null attr.
+        join_polys.push(Some(sq(2.5, 0.5, 0.8)), vec![Value::Null, Value::Float(4.5), Value::Null]);
+        // Empty geometry.
+        join_polys.push(None, vec![Value::Int(99), Value::Float(9.0), Value::Text("none".into())]);
+        // Near poly 2 (about 11 km east of 5.5, 5.25).
+        join_polys.push(Some(sq(5.6, 5.1, 0.2)), vec![Value::Int(40), Value::Float(5.5), Value::Text("near2".into())]);
+        // Exact distance tie near poly 2.
+        join_polys.push(Some(sq(5.6, 5.1, 0.2)), vec![Value::Int(50), Value::Float(6.5), Value::Text("near2_tie".into())]);
+
+        let sj_loaded = Map(HashMap::from([("polys".into(), polys.clone()), ("jpolys".into(), join_polys.clone())]));
+        let sj_pieced = PiecedLayer {
+            whole: Map(HashMap::from([
+                ("polys".into(), polys),
+                ("jpolys".into(), Dataset::new("jpolys", GeometryType::Polygon, join_polys.fields.clone())),
+            ])),
+            layer: "jpolys",
+            source: join_polys,
+            chunk: 2,
+        };
+
+        let merge_all = serde_json::json!([
+            {"field": "amt", "rule": "sum"},
+            {"field": "wt", "rule": "mean"},
+            {"field": "lbl", "rule": "join", "delimiter": "|"}
+        ]);
+        let merge_minmax = serde_json::json!([
+            {"field": "amt", "rule": "min"},
+            {"field": "wt", "rule": "max"},
+            {"field": "lbl", "rule": "last"}
+        ]);
+        let merge_first_count = serde_json::json!([
+            {"field": "amt", "rule": "count"},
+            {"field": "lbl", "rule": "first"}
+        ]);
+
+        let cases = [
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Intersects", "merge": merge_all}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Intersects", "merge": merge_minmax}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Intersects", "merge": merge_first_count, "keepAll": "Keep only matching"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Intersects", "operation": "Join one to many"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Contains"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Within"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Have their center in"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Largest overlap"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Closest", "distanceField": "dist_km", "units": "Kilometers"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Closest", "distance": 25.0, "units": "Kilometers", "distanceField": "dist_km"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Within a distance", "distance": 25.0, "units": "Kilometers", "distanceField": "dist_km"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Within a distance", "distance": 25.0, "units": "Kilometers", "merge": merge_all, "distanceField": "dist_km"}),
+            serde_json::json!({"target": "polys", "join": "jpolys", "match": "Within a distance", "distance": 25.0, "units": "Kilometers", "operation": "Join one to many", "distanceField": "dist_km"}),
+        ];
+
+        for p in &cases {
+            let expected = spatial_join_on(&sj_loaded, p, Some(1)).unwrap();
+            let Output::Layer(exp_ds) = expected.output else { panic!("expected layer") };
+            for t in [Some(1), Some(4)] {
+                let actual = spatial_join_on(&sj_pieced, p, t).unwrap();
+                let Output::Layer(act_ds) = actual.output else { panic!("expected layer") };
+                assert_eq!(act_ds.fields, exp_ds.fields, "fields mismatch for {p} threads={t:?}");
+                assert_eq!(act_ds.features, exp_ds.features, "features mismatch for {p} threads={t:?}");
+                assert_eq!(actual.messages, expected.messages, "messages mismatch for {p} threads={t:?}");
+                assert_eq!(actual.losses, expected.losses, "losses mismatch for {p} threads={t:?}");
+            }
+        }
     }
 
     #[test]
