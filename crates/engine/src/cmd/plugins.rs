@@ -641,10 +641,10 @@ impl<'a> Bridge<'a> {
             }
         }
         // GeoJSON doesn't say the polygons lie on the left of their rings (#1354): a layer the
-        // plugin returns reads its rings around a pole as their smaller side. Counted as held,
-        // before a system asked for moves them.
+        // plugin returns reads its rings around a pole as their smaller side. Counted from the
+        // layer, before a system asked for moves them.
         if l.dataset.polygon_on_left {
-            let rings: usize = slice.iter().filter_map(|&i| l.dataset.features.geometry(i)).map(|g| g.pole_loop_rings()).sum();
+            let rings = rustgis_plugins::tools::rings_losing_side(&l.dataset, slice.iter().copied())?;
             if rings > 0 {
                 self.s.notify_loss(
                     rustgis_data::loss::LossCode::DroppedRingSide,
@@ -1593,9 +1593,26 @@ mod tests {
             crate::cmd::layer::add_dataset(&mut s, ds);
         }
         let dropped = |n: &&crate::Notice| n.loss() == Some(rustgis_data::loss::LossCode::DroppedRingSide);
+        // Eastward the left is already the smaller side; held in a polar projection, the westward
+        // ring still loses its side.
+        for (name, lon, held) in [("East", [0.0, 90.0, 180.0, -90.0, 0.0], None), ("Polar", [0.0, -90.0, 180.0, 90.0, 0.0], Some(3413))] {
+            let ring = lon.iter().map(|x| rustgis_geom::Coord::new(*x, 80.0)).collect();
+            let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
+            ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
+            ds.polygon_on_left = true;
+            if let Some(epsg) = held {
+                ds.hold_in(rustgis_data::raster::Crs::Epsg(epsg)).unwrap();
+            }
+            crate::cmd::layer::add_dataset(&mut s, ds);
+        }
         let mark = s.notice_mark();
-        Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Plain"})).unwrap();
+        for name in ["Plain", "East"] {
+            Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": name})).unwrap();
+        }
         assert_eq!(s.notices_since(mark).iter().filter(dropped).count(), 0);
+        Between { s: &mut s, plugin: plugin.clone() }.call("host.features", &json!({"layer": "Polar"})).unwrap();
+        assert_eq!(s.notices_since(mark).iter().filter(dropped).count(), 1);
+        let mark = s.notice_mark();
         Between { s: &mut s, plugin }.call("host.features", &json!({"layer": "Left"})).unwrap();
         let notes: Vec<_> = s.notices_since(mark).iter().filter(dropped).collect();
         assert!(notes.len() == 1 && notes[0].text.contains("Left") && notes[0].text.contains("1 ring(s)"), "{notes:?}");
