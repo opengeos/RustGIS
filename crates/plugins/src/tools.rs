@@ -222,18 +222,23 @@ struct InputFields {
 ///
 /// # Errors
 ///
-/// When the run is cancelled ([`rustgis_data::progress`]).
+/// When the run is cancelled ([`rustgis_data::progress`]), or the layer's system can't be converted.
 pub fn rings_losing_side(ds: &rustgis_data::Dataset, rows: impl Iterator<Item = usize>) -> Result<usize, String> {
     use rustgis_data::raster::Crs;
     // A local engineering drawing has no poles.
     if !ds.polygon_on_left || ds.coord_crs() == Crs::Engineering {
         return Ok(0);
     }
-    let from = (ds.coord_crs() != Crs::LonLat).then(|| ds.coord_crs().transformer().ok()).flatten();
+    let held = ds.coord_crs();
+    let from = match held {
+        Crs::LonLat => None,
+        _ => Some(held.transformer().map_err(|e| format!("{}: its system ({}) can't be converted: {e}", ds.name, held.label()))?),
+    };
     let changes = |ring: &[rustgis_data::Coord], hole: bool| match &from {
         None => rustgis_geom::loop_changes_side(ring, hole),
         Some(tf) => {
-            let ring: Option<Vec<_>> = ring.iter().map(|&c| tf.to_lonlat(c)).collect();
+            // Not noted: a count keeps none of the places.
+            let ring: Option<Vec<_>> = ring.iter().map(|&c| tf.to_lonlat_unnoted(c)).collect();
             ring.is_some_and(|ring| rustgis_geom::loop_changes_side(&ring, hole))
         }
     };
