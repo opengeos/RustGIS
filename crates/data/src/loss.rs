@@ -515,6 +515,12 @@ loss_codes! {
         "Exclusions from Needs attention that this version can't use (from a newer RustGIS, or damaged) were not applied, so the features they cover can appear in Needs attention again. The entries are kept when the project is saved, unchanged except that a rejected duplicate gains \"ignored\": \"duplicate\", its other fields as they were.",
         "Open the project in a newer RustGIS to apply exclusions from a newer version, or inspect and re-exclude the features in Needs attention.",
     ),
+    DroppedLayer => (
+        "dropped.layer",
+        Dropped,
+        "A layer or a basemap was left out of a map published to a server, because the server can't show it, doesn't host its tiles or has no matching basemap.",
+        "Publish the layer's data on its own, add the tiles to the map on the server, or pick a basemap the server offers there.",
+    ),
     ChangedRepaired => (
         "changed.repaired",
         Changed,
@@ -562,6 +568,12 @@ loss_codes! {
         Changed,
         "A number or time was rounded to what the format or the field holds.",
         "Keep the source file where finer values matter, or write to a format that holds them (times finer than the format keeps, numbers past a dBase field's precision, or whole numbers past 2^53 in a decimal field)."
+    ),
+    ChangedDateType => (
+        "changed.date-type",
+        Changed,
+        "A date was changed to a date and time at midnight UTC, because the format it was sent in has no type for dates.",
+        "Use only the day of these values where the data is read, or make the field a date there.",
     ),
     ChangedGridStep => (
         "changed.grid-step",
