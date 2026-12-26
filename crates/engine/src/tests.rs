@@ -44021,7 +44021,8 @@ fn a_background_selection_follows_a_window_moved_before_it_is_finished() {
     s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
     render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
     let finished = s.run("gp.finish", &json!({"id": id}));
-    assert!(finished.as_ref().is_err_and(|e| e.contains("removed or replaced after")), "{finished:?}");
+    // Refused by the run's continuation, which pinned the layer's source when it started.
+    assert!(finished.as_ref().is_err_and(|e| e.contains("the live source or account changed")), "{finished:?}");
     let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
     assert_eq!(selected, 0, "{finished:?}");
 
