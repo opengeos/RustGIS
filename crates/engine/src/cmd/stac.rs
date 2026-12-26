@@ -449,10 +449,11 @@ pub const MAX_SERIES_ITEMS: usize = 10_000;
 pub const MAX_CUBE_PAGES: usize = 100;
 
 /// A STAC collection's band as files: by grid tile, then by day, the address of the first item's
-/// asset found (the search's order), with the asset's scale and offset. What `stac.addCube` adds
-/// as tile layers and `cube.trend` reads as a data cube (#559, #579).
+/// asset found (the search's order) and whether it came from a public `s3://` asset (#5906), with
+/// the asset's scale and offset. What `stac.addCube` adds as tile layers and `cube.trend` reads as
+/// a data cube (#559, #579).
 pub struct CubeFiles {
-    pub tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
+    pub tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>>,
     /// The first asset's (scale, offset), from `raster:bands` or `eo:bands`.
     pub scale: Option<(f64, f64)>,
     /// Each file's own (scale, offset), by its address: a trend reads each date's values as its
@@ -473,23 +474,20 @@ pub struct CubeFiles {
     pub scales_differ: bool,
     /// Files whose metadata names codes for a failed retrieval (JAXA Earth's `dn.error`).
     pub coded: usize,
-    /// Each file's mask, the same item's quality asset, with the values its metadata says aren't
-    /// values, by the file's tile and day (one item each): only when a mask is asked for
-    /// (`cube.reduce`'s `"mask"`).
-    pub masks: std::collections::HashMap<(String, i64), (String, Vec<f64>)>,
+    /// Each file's mask, the same item's quality asset (with its public `s3://` flag), with the
+    /// values its metadata says aren't values, by the file's tile and day (one item each): only
+    /// when a mask is asked for (`cube.reduce`'s `"mask"`).
+    pub masks: std::collections::HashMap<(String, i64), (String, bool, Vec<f64>)>,
     /// Each file's item's other bands, in the order asked, by the file's tile and day: only when
     /// several are asked for (`cube.reduce`'s `"assets"`).
     pub bands: std::collections::HashMap<(String, i64), Vec<Band>>,
-    /// Plain web addresses converted from public `s3://` assets ([`public_web`]): kept clean for
-    /// display and saved projects, and marked anonymous whenever read (#5906).
-    pub public_s3: std::collections::HashSet<String>,
     pub collection: String,
     pub asset: String,
 }
 
-/// One of an item's other bands: its address, (scale, offset), and the stored values its metadata
-/// says aren't values.
-pub type Band = (String, (f64, f64), Vec<f64>);
+/// One of an item's other bands: its address, whether it stays anonymous (public `s3://` or an
+/// anonymous cube), (scale, offset), and the stored values its metadata says aren't values.
+pub type Band = (String, bool, (f64, f64), Vec<f64>);
 
 /// The first moment after a period given as a year (`"2024"`) or a month (`"2024-03"`), so an
 /// end given so takes all of it; `None` for a date (an end on that day) or anything else.
@@ -689,7 +687,7 @@ impl CubeSearch {
             return Err(format!("no item of {collection} in the area and period"));
         }
         // By tile, then by day: the first item found for a tile and day (the search's order).
-        let mut tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>> = Default::default();
+        let mut tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>> = Default::default();
         let mut scale: Option<(f64, f64)> = None;
         let mut scales: std::collections::HashMap<String, (f64, f64)> = Default::default();
         let mut nodata: std::collections::HashMap<String, Vec<f64>> = Default::default();
@@ -698,21 +696,14 @@ impl CubeSearch {
         let mut codes_unread = 0usize;
         let mut duplicates = 0usize;
         let mut without = 0usize;
-        let mut masks: std::collections::HashMap<(String, i64), (String, Vec<f64>)> = Default::default();
+        let mut masks: std::collections::HashMap<(String, i64), (String, bool, Vec<f64>)> = Default::default();
         let mut unmasked = 0usize;
         let mut bands: std::collections::HashMap<(String, i64), Vec<Band>> = Default::default();
         let mut lacking = 0usize;
         // Each public bucket's region, found once ([`public_web`]).
         let mut regions: std::collections::HashMap<String, Option<String>> = Default::default();
-        let mut public_s3: std::collections::HashSet<String> = Default::default();
-        let mut resolve_public = |href: String| -> Result<String, String> {
-            if s3::is_s3(&href) {
-                let web = public_web(&href, &mut regions, region_of)?;
-                public_s3.insert(web.clone());
-                Ok(web)
-            } else {
-                Ok(href)
-            }
+        let mut resolve_public = |href: String| -> Result<(String, bool), String> {
+            if s3::is_s3(&href) { Ok((public_web(&href, &mut regions, region_of)?, true)) } else { Ok((href, false)) }
         };
         for i in &items {
             let Some(ms) = rustgis_data::time::parse_text(&i.datetime) else {
@@ -772,20 +763,20 @@ impl CubeSearch {
             let href = crate::render::rustgis_tiles::logins::inherit(&api, a.href.split('#').next().unwrap_or(&a.href));
             // A public bucket's `s3://` file (Digital Earth Australia's, the Copernicus DEM's) is read
             // anonymously at its web address, as a cube's files are kept.
-            let href = resolve_public(href)?;
+            let (href, public_s3) = resolve_public(href)?;
             if let Some(m) = masked_by {
                 let mh = crate::render::rustgis_tiles::logins::inherit(&api, m.href.split('#').next().unwrap_or(&m.href));
-                let mh = resolve_public(mh)?;
+                let (mh, m_pub) = resolve_public(mh)?;
                 let stored = m.nodata.iter().chain(&m.invalid).copied().collect();
-                masks.insert((key.clone(), d), (mh, stored));
+                masks.insert((key.clone(), d), (mh, m_pub, stored));
             }
             if !more.is_empty() {
                 let mut these = Vec::with_capacity(more.len());
                 for b in more {
                     let bh = crate::render::rustgis_tiles::logins::inherit(&api, b.href.split('#').next().unwrap_or(&b.href));
-                    let bh = resolve_public(bh)?;
+                    let (bh, b_pub) = resolve_public(bh)?;
                     let stored = b.nodata.iter().chain(&b.invalid).copied().collect();
-                    these.push((bh, (b.scale.unwrap_or(1.0), b.offset.unwrap_or(0.0)), stored));
+                    these.push((bh, b_pub, (b.scale.unwrap_or(1.0), b.offset.unwrap_or(0.0)), stored));
                 }
                 bands.insert((key, d), these);
             }
@@ -797,7 +788,7 @@ impl CubeSearch {
                 nodata.insert(href.clone(), stored);
             }
             coded += usize::from(!a.invalid.is_empty());
-            by_day.insert(d, href);
+            by_day.insert(d, (href, public_s3));
             scales_differ |= scale.is_some_and(|s| s != this);
             scale.get_or_insert(this);
         }
@@ -831,8 +822,8 @@ impl CubeSearch {
         let all = || {
             tiles
                 .values()
-                .flat_map(|by_day| by_day.values())
-                .chain(masks.values().map(|(m, _)| m))
+                .flat_map(|by_day| by_day.values().map(|(h, _)| h))
+                .chain(masks.values().map(|(m, ..)| m))
                 .chain(bands.values().flatten().map(|(b, ..)| b))
         };
         if let Some(e) = all().find_map(|href| crate::render::rustgis_tiles::address::check(href, Some(&api)).err()) {
@@ -852,7 +843,6 @@ impl CubeSearch {
             coded,
             masks,
             bands,
-            public_s3,
             collection: collection.to_string(),
             asset: asset.to_string(),
         })
@@ -970,21 +960,6 @@ fn share_pixels() -> f64 {
 #[cfg(test)]
 pub(crate) static BANDS_READ: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
-/// Anonymous-read intent carried alongside clean cube asset addresses (#5906): either the whole
-/// cube was asked anonymously, or the specific file came from a public `s3://` asset via
-/// [`public_web`].
-#[derive(Clone, Default)]
-struct ReadAuth {
-    anonymous: bool,
-    public_s3: std::sync::Arc<std::collections::HashSet<String>>,
-}
-
-impl ReadAuth {
-    fn fetch_url(&self, href: &str) -> String {
-        crate::service_logins::fetch_url(self.anonymous || self.public_s3.contains(href), href)
-    }
-}
-
 /// A STAC collection's band as a data cube for `cube.trend` (#579): each date's files (a grid
 /// tile each, MODIS's h13v09 and h13v10 for one date), read in place from their tiled GeoTIFFs
 /// over an area, at one level of their overviews, and put together on one grid. A large area is
@@ -992,13 +967,11 @@ impl ReadAuth {
 /// composites can be worked out whole.
 pub struct StacCube {
     dates: Vec<f64>,
-    /// Each date's files, with their (scale, offset), the stored values their metadata says
-    /// aren't values, and when masked their mask (the same item's quality asset): its address and
-    /// the stored values its metadata says aren't values; and its item's other bands, when several
-    /// are asked for (`"assets"`).
-    files: Vec<Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
-    /// Which files stay anonymous when fetched (public `s3://` assets, or the whole cube).
-    auth: ReadAuth,
+    /// Each date's files: address, whether it stays anonymous (public `s3://` or an anonymous
+    /// cube, #5906), (scale, offset), the stored values their metadata says aren't values, and
+    /// when masked their mask (the same item's quality asset), plus its item's other bands when
+    /// several are asked for (`"assets"`).
+    files: Vec<Vec<(String, bool, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
     /// The bands asked for, when several (`"assets"`): a slice holds one band for each.
     assets: Vec<String>,
     /// Pixels with a value in some of the bands but not all at a date, left out of it (so each
@@ -1238,10 +1211,9 @@ struct CubeBuild {
     average: bool,
     bbox: [f64; 4],
     assets: Vec<String>,
-    tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
-    by_day: std::collections::BTreeMap<i64, Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
-    auth: ReadAuth,
-    first: String,
+    tiles: std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>>,
+    by_day: std::collections::BTreeMap<i64, Vec<(String, bool, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>>,
+    first: (String, bool),
     collection: String,
     asset: String,
     /// Tests: [`CubePlan`]'s.
@@ -1261,17 +1233,30 @@ impl CubePlan {
         let piece_values = self.piece_values;
         let CubePlan { mask, size, average, bbox, assets, search, .. } = self;
         let anonymous = search.anonymous;
-        let CubeFiles { tiles, scales, nodata, masks, mut bands, public_s3, collection, asset, .. } =
-            search.files(found, warn, region_of)?;
-        let auth = ReadAuth { anonymous, public_s3: std::sync::Arc::new(public_s3) };
+        let CubeFiles { mut tiles, scales, nodata, masks, mut bands, collection, asset, .. } = search.files(found, warn, region_of)?;
+        if anonymous {
+            for days in tiles.values_mut() {
+                for (_, anon) in days.values_mut() {
+                    *anon = true;
+                }
+            }
+        }
         // Every tile's file for a date, by day.
-        let mut by_day: std::collections::BTreeMap<i64, Vec<(String, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>> = Default::default();
+        let mut by_day: std::collections::BTreeMap<i64, Vec<(String, bool, (f64, f64), Vec<f64>, Option<Mask>, Vec<Band>)>> =
+            Default::default();
         for (tile, days) in &tiles {
-            for (d, href) in days {
+            for (d, (href, anon)) in days {
                 let scale = scales.get(href).copied().unwrap_or((1.0, 0.0));
-                let mask = masks.get(&(tile.clone(), *d)).map(|(m, stored)| (m.clone(), stored.iter().map(|v| *v as f32).collect()));
-                let more = bands.remove(&(tile.clone(), *d)).unwrap_or_default();
-                let file = (href.clone(), scale, nodata.get(href).cloned().unwrap_or_default(), mask, more);
+                let mask = masks
+                    .get(&(tile.clone(), *d))
+                    .map(|(m, m_pub, stored)| (m.clone(), anonymous || *m_pub, stored.iter().map(|v| *v as f32).collect()));
+                let mut more = bands.remove(&(tile.clone(), *d)).unwrap_or_default();
+                if anonymous {
+                    for (_, b_anon, ..) in &mut more {
+                        *b_anon = true;
+                    }
+                }
+                let file = (href.clone(), *anon, scale, nodata.get(href).cloned().unwrap_or_default(), mask, more);
                 by_day.entry(*d).or_default().push(file);
             }
         }
@@ -1283,7 +1268,7 @@ impl CubePlan {
             ));
         }
         // The first file's header gives the coordinate system, the grid and its overviews.
-        let first = by_day.values().flatten().next().map(|(h, ..)| h.clone()).ok_or("no file to read")?;
+        let first = by_day.values().flatten().next().map(|(h, a, ..)| (h.clone(), *a)).ok_or("no file to read")?;
         Ok(CubeBuild {
             mask,
             size,
@@ -1292,7 +1277,6 @@ impl CubePlan {
             assets,
             tiles,
             by_day,
-            auth,
             first,
             collection,
             asset,
@@ -1309,9 +1293,9 @@ impl CubeBuild {
     fn cube(&self, reads: &mut dyn SliceReads) -> Result<(StacCube, Vec<String>), Miss> {
         use crate::render::rustgis_tiles::cog;
         let mut notes = Vec::new();
-        let CubeBuild { mask, size, average, bbox, assets, tiles, by_day, first, collection, asset, .. } = self;
+        let CubeBuild { mask, size, average, bbox, assets, tiles, by_day, first: (first, first_anon), collection, asset, .. } = self;
         let (size, average, bbox) = (*size, *average, *bbox);
-        let info = reads.header(first)?;
+        let info = reads.header(first, *first_anon)?;
         let layout = &info.layout;
         if layout.transform.pixel_height > 0.0 {
             return Err(Miss::from(crate::sources::message_with_address(first, "stored bottom up, which a trend doesn't read yet")));
@@ -1416,12 +1400,12 @@ impl CubeBuild {
             let y = span(t.origin_y, t.origin_y + f64::from(full.height) * t.pixel_height);
             i.layout.crs == layout.crs && x.0 < ax.1 && ax.0 < x.1 && y.0 < ay.1 && ay.0 < y.1
         };
-        let mut others = tiles.values().filter_map(|days| days.values().next()).filter(|h| *h != first);
+        let mut others = tiles.values().filter_map(|days| days.values().next()).filter(|(h, _)| h != first);
         let mut covered = covers(&info);
         let mut probed = 0;
         while !covered && probed < COVER_PROBES {
-            let Some(h) = others.next() else { break };
-            covered = covers(&*reads.header(h)?);
+            let Some((h, h_anon)) = others.next() else { break };
+            covered = covers(&*reads.header(h, *h_anon)?);
             probed += 1;
         }
         // Tiles beyond the probes are left to the reading, which leaves what none covers empty.
@@ -1448,7 +1432,6 @@ impl CubeBuild {
         let cube = StacCube {
             dates,
             files,
-            auth: self.auth.clone(),
             level: read,
             factor,
             transform,
@@ -1476,9 +1459,6 @@ struct BuildSteps {
 
 impl ReadSteps for BuildSteps {
     type Out = (StacCube, Vec<String>);
-    fn read_auth(&self) -> ReadAuth {
-        self.built.auth.clone()
-    }
     fn count(&self) -> usize {
         1
     }
@@ -1517,9 +1497,10 @@ fn assets(p: &Value) -> Result<Vec<String>, String> {
 /// overview level is the one nearest that many pixels over the area.
 const SHARE_PIXELS: f64 = 1_000_000.0;
 
-/// A file's mask: its address, and the stored values its metadata says aren't values (SCL's 0 at
-/// the Brazil Data Cube), never let through whatever the test says.
-type Mask = (String, Vec<f32>);
+/// A file's mask: its address, whether it stays anonymous (public `s3://` or an anonymous cube),
+/// and the stored values its metadata says aren't values (SCL's 0 at the Brazil Data Cube), never
+/// let through whatever the test says.
+type Mask = (String, bool, Vec<f32>);
 
 /// A mask file's header, its level read for a band window, and the window's columns' and rows'
 /// pixels in it (`None` off the file): [`StacCube::mask_place`].
@@ -1531,11 +1512,12 @@ fn mask_values(
     reads: &mut dyn SliceReads,
     info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
     href: &str,
+    anonymous: bool,
     level: usize,
     cols: (u32, u32),
     rows: (u32, u32),
 ) -> Result<std::sync::Arc<Values>, Miss> {
-    let read = reads.values(info, href, level, cols, rows)?;
+    let read = reads.values(info, href, anonymous, level, cols, rows)?;
     let (_, rounded, lost) = &*read;
     if rounded + lost > 0 {
         return Err(Miss::Failed(crate::sources::message_with_address(
@@ -1583,13 +1565,14 @@ impl StacCube {
     fn mask_place(
         &self,
         href: &str,
+        anonymous: bool,
         lt: &rustgis_data::raster::GeoTransform,
         cols: (u32, u32),
         rows: (u32, u32),
         reads: &mut dyn SliceReads,
     ) -> Result<MaskPlace, Miss> {
         use super::cube_mask::nearest;
-        let info = reads.header(href)?;
+        let info = reads.header(href, anonymous)?;
         if info.layout.crs != self.crs {
             return Err(crate::sources::message_with_address(href, "a mask in another coordinate system than its band").into());
         }
@@ -1606,7 +1589,7 @@ impl StacCube {
     /// `None` for a pixel the mask file doesn't cover.
     fn mask_window(
         &self,
-        (href, stored): &Mask,
+        (href, anonymous, stored): &Mask,
         test: &super::cube_mask::Test,
         lt: &rustgis_data::raster::GeoTransform,
         cols: (u32, u32),
@@ -1614,9 +1597,9 @@ impl StacCube {
         reads: &mut dyn SliceReads,
     ) -> Result<Vec<Option<bool>>, Miss> {
         use super::cube_mask::span;
-        let (info, level, xs, ys) = self.mask_place(href, lt, cols, rows, reads)?;
+        let (info, level, xs, ys) = self.mask_place(href, *anonymous, lt, cols, rows, reads)?;
         let (Some(mc), Some(mr)) = (span(&xs), span(&ys)) else { return Ok(vec![None; xs.len() * ys.len()]) };
-        let read = mask_values(reads, &info, href, level, mc, mr)?;
+        let read = mask_values(reads, &info, href, *anonymous, level, mc, mr)?;
         let m = &read.0;
         let across = (mc.1 - mc.0) as usize;
         let mut out = Vec::with_capacity(xs.len() * ys.len());
@@ -1764,10 +1747,10 @@ type Decided<'a> = Box<dyn Fn(usize) -> bool + Send + Sync + 'a>;
 /// A read a step of a slice (or of a clear share) needs and doesn't have yet (#3883).
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 enum Want {
-    /// A file's header ([`values_header`]).
-    Header(String),
-    /// A window of a file's first band, its header read: the file, its level, columns and rows.
-    Values(String, usize, (u32, u32), (u32, u32)),
+    /// A file's header ([`values_header`]): address and whether it stays anonymous.
+    Header(String, bool),
+    /// A window of a file's first band, its header read: the file, anonymous flag, level, columns and rows.
+    Values(String, bool, usize, (u32, u32), (u32, u32)),
 }
 
 /// Why a step stopped: a read it needs, not had yet ([`Want`]), or why it can't go on.
@@ -1793,20 +1776,21 @@ impl From<&str> for Miss {
 /// ([`Stored`], read with callbacks).
 trait SliceReads {
     /// A file's header, for reading its values (a GeoTIFF in strips too).
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss>;
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss>;
     /// A window of a file's first band.
     fn values(
         &mut self,
         info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss>;
     /// Lets go of a window read for the step under way once the step has counted it, so a step
     /// taken again doesn't hold it (or count it twice): reads that wait hold none.
-    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
-        let _ = (href, level, cols, rows);
+    fn forget(&mut self, href: &str, anonymous: bool, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        let _ = (href, anonymous, level, cols, rows);
     }
 }
 
@@ -1815,24 +1799,24 @@ trait SliceReads {
 #[cfg(not(target_arch = "wasm32"))]
 struct Waiting<'a> {
     stop: &'a std::sync::atomic::AtomicBool,
-    auth: ReadAuth,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl SliceReads for Waiting<'_> {
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
-        let fetch = self.auth.fetch_url(href);
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let fetch = crate::service_logins::fetch_url(anonymous, href);
         Ok(values_header(&fetch, self.stop)?)
     }
     fn values(
         &mut self,
         info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
-        let fetch = self.auth.fetch_url(href);
+        let fetch = crate::service_logins::fetch_url(anonymous, href);
         let read = crate::render::rustgis_tiles::cog::read_values_counted_blocking(info, &fetch, level, 0, cols, rows, self.stop)?;
         Ok(std::sync::Arc::new(read))
     }
@@ -1843,8 +1827,6 @@ impl SliceReads for Waiting<'_> {
 /// (#3883): a slice's files ([`SliceSteps`]), a date's masks ([`ClearSteps`]).
 trait ReadSteps: Send {
     type Out: Send;
-    /// Anonymous-read rules applied to outbound reads for these steps.
-    fn read_auth(&self) -> ReadAuth;
     /// How many steps there are.
     fn count(&self) -> usize;
     /// Step `k`: the reads it needs through `reads`, then what it adds to the read.
@@ -1856,7 +1838,7 @@ trait ReadSteps: Send {
 /// `steps` taken one after another, each read waited for ([`Waiting`], with `stop`).
 #[cfg(not(target_arch = "wasm32"))]
 fn read_waiting<T: ReadSteps>(mut steps: T, stop: &std::sync::atomic::AtomicBool) -> Result<T::Out, String> {
-    let mut reads = Waiting { stop, auth: steps.read_auth() };
+    let mut reads = Waiting { stop };
     for k in 0..steps.count() {
         match steps.step(k, &mut reads) {
             Ok(()) => {}
@@ -1987,8 +1969,8 @@ enum Got {
 struct Stored<'a>(&'a mut std::collections::HashMap<Want, Result<Got, String>>);
 
 impl SliceReads for Stored<'_> {
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
-        let want = Want::Header(href.to_string());
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let want = Want::Header(href.to_string(), anonymous);
         match self.0.get(&want) {
             Some(Ok(Got::Header(info))) => Ok(info.clone()),
             Some(Ok(Got::Values(_))) => Err(Miss::Failed(format!("{href}: a header was read as values"))),
@@ -2000,11 +1982,12 @@ impl SliceReads for Stored<'_> {
         &mut self,
         _: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
-        let want = Want::Values(href.to_string(), level, cols, rows);
+        let want = Want::Values(href.to_string(), anonymous, level, cols, rows);
         match self.0.get(&want) {
             Some(Ok(Got::Values(read))) => Ok(read.clone()),
             Some(Ok(Got::Header(_))) => Err(Miss::Failed(format!("{href}: values were read as a header"))),
@@ -2012,8 +1995,8 @@ impl SliceReads for Stored<'_> {
             None => Err(Miss::Need(want)),
         }
     }
-    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
-        self.0.remove(&Want::Values(href.to_string(), level, cols, rows));
+    fn forget(&mut self, href: &str, anonymous: bool, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.0.remove(&Want::Values(href.to_string(), anonymous, level, cols, rows));
     }
 }
 
@@ -2022,7 +2005,6 @@ struct Stepping<T: ReadSteps> {
     stop: std::sync::Arc<Stop>,
     /// The request context it was asked in: every read is asked for within it.
     still: Option<crate::render::rustgis_tiles::cache::Still>,
-    auth: ReadAuth,
     state: std::sync::Mutex<SteppingState<T>>,
 }
 
@@ -2042,11 +2024,9 @@ struct SteppingState<T: ReadSteps> {
 /// taken again once it is had (#3883): the browser's reads, which can't wait. Once `stop` is set,
 /// no more is asked for (the reads under way end, for the cache) and `done` gets "cancelled".
 fn read_with_callbacks<T: ReadSteps + 'static>(steps: T, stop: std::sync::Arc<Stop>, done: StepsDone<T::Out>) {
-    let auth = steps.read_auth();
     let run = std::sync::Arc::new(Stepping {
         stop,
         still: crate::render::rustgis_tiles::cache::current_still(),
-        auth,
         state: std::sync::Mutex::new(SteppingState {
             steps: Some(steps),
             k: 0,
@@ -2141,11 +2121,11 @@ fn step_on<T: ReadSteps + 'static>(run: &std::sync::Arc<Stepping<T>>) {
             Err(Miss::Need(want)) => {
                 // A window's header was read for this step: it is in the store.
                 let info = match &want {
-                    Want::Values(href, ..) => match state.store.get(&Want::Header(href.clone())) {
+                    Want::Values(href, anonymous, ..) => match state.store.get(&Want::Header(href.clone(), *anonymous)) {
                         Some(Ok(Got::Header(info))) => Some(info.clone()),
                         _ => None,
                     },
-                    Want::Header(_) => None,
+                    Want::Header(..) => None,
                 };
                 drop(state);
                 // Refused once cancelled, under the lock the Cancel takes: the read ends.
@@ -2184,18 +2164,18 @@ fn ask_for<T: ReadSteps + 'static>(
         #[cfg(test)]
         if let Ok(mut made) = DISPATCHED.lock() {
             made.push(match &want {
-                Want::Header(href) => format!("header:{href}"),
+                Want::Header(href, _) => format!("header:{href}"),
                 Want::Values(href, ..) => format!("values:{href}"),
             });
         }
         cache::with_optional_still(run.still.clone(), || match want {
-            Want::Header(href) => {
-                let fetch = run.auth.fetch_url(&href);
+            Want::Header(href, anonymous) => {
+                let fetch = crate::service_logins::fetch_url(anonymous, &href);
                 cog::window_info(&fetch, Box::new(move |r| answer(r.map(Got::Header))))
             }
-            Want::Values(href, level, cols, rows) => match info {
+            Want::Values(href, anonymous, level, cols, rows) => match info {
                 Some(info) => {
-                    let fetch = run.auth.fetch_url(&href);
+                    let fetch = crate::service_logins::fetch_url(anonymous, &href);
                     cog::read_bands_stepped(
                         &info,
                         &fetch,
@@ -2279,12 +2259,12 @@ struct Twice<'a> {
 
 #[cfg(test)]
 impl SliceReads for Twice<'_> {
-    fn header(&mut self, href: &str) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
-        let want = Want::Header(href.to_string());
+    fn header(&mut self, href: &str, anonymous: bool) -> Result<std::sync::Arc<crate::render::rustgis_tiles::cog::Info>, Miss> {
+        let want = Want::Header(href.to_string(), anonymous);
         if let Some(Got::Header(info)) = self.had.get(&want) {
             return Ok(info.clone());
         }
-        let info = self.waiting.header(href)?;
+        let info = self.waiting.header(href, anonymous)?;
         self.had.insert(want.clone(), Got::Header(info));
         Err(Miss::Need(want))
     }
@@ -2292,21 +2272,22 @@ impl SliceReads for Twice<'_> {
         &mut self,
         info: &std::sync::Arc<crate::render::rustgis_tiles::cog::Info>,
         href: &str,
+        anonymous: bool,
         level: usize,
         cols: (u32, u32),
         rows: (u32, u32),
     ) -> Result<std::sync::Arc<Values>, Miss> {
-        let want = Want::Values(href.to_string(), level, cols, rows);
+        let want = Want::Values(href.to_string(), anonymous, level, cols, rows);
         if let Some(Got::Values(read)) = self.had.get(&want) {
             *self.looks.entry(want).or_default() += 1;
             return Ok(read.clone());
         }
-        let read = self.waiting.values(info, href, level, cols, rows)?;
+        let read = self.waiting.values(info, href, anonymous, level, cols, rows)?;
         self.had.insert(want.clone(), Got::Values(read));
         Err(Miss::Need(want))
     }
-    fn forget(&mut self, href: &str, level: usize, cols: (u32, u32), rows: (u32, u32)) {
-        self.had.remove(&Want::Values(href.to_string(), level, cols, rows));
+    fn forget(&mut self, href: &str, anonymous: bool, level: usize, cols: (u32, u32), rows: (u32, u32)) {
+        self.had.remove(&Want::Values(href.to_string(), anonymous, level, cols, rows));
     }
 }
 
@@ -2317,8 +2298,7 @@ impl StacCube {
     /// bands of rows a file was read in.
     pub(crate) fn clear_share_needing_each_read(self: &std::sync::Arc<Self>, i: usize) -> Result<(Option<f64>, usize, usize), String> {
         let Some(mut steps) = ClearSteps::new(self.clone(), i, &NEVER)? else { return Ok((None, 0, 0)) };
-        let mut reads =
-            Twice { waiting: Waiting { stop: &NEVER, auth: steps.read_auth() }, had: Default::default(), looks: Default::default() };
+        let mut reads = Twice { waiting: Waiting { stop: &NEVER }, had: Default::default(), looks: Default::default() };
         for k in 0..steps.count() {
             loop {
                 match steps.step(k, &mut reads) {
@@ -2331,7 +2311,7 @@ impl StacCube {
         let most = reads.looks.values().copied().max().unwrap_or(0);
         let mut bands: std::collections::HashMap<&str, std::collections::HashSet<(u32, u32)>> = Default::default();
         for want in reads.looks.keys() {
-            if let Want::Values(href, _, _, rows) = want {
+            if let Want::Values(href, _, _, _, rows) = want {
                 bands.entry(href.as_str()).or_default().insert(*rows);
             }
         }
@@ -2379,21 +2359,18 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> SliceSteps<'a, C> {
 
 impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, C> {
     type Out = Option<(std::sync::Arc<rustgis_data::raster::Raster>, usize)>;
-    fn read_auth(&self) -> ReadAuth {
-        self.cube.auth.clone()
-    }
     fn count(&self) -> usize {
         self.cube.files.get(self.i).map_or(0, Vec::len)
     }
     fn step(&mut self, k: usize, reads: &mut dyn SliceReads) -> Result<(), Miss> {
         let cube = &*self.cube;
-        let Some((href, scale, fill, mask, more)) = cube.files.get(self.i).and_then(|f| f.get(k)) else { return Ok(()) };
+        let Some((href, anon, scale, fill, mask, more)) = cube.files.get(self.i).and_then(|f| f.get(k)) else { return Ok(()) };
         let (w, h, top, f) = (cube.width, self.h, self.top, cube.factor.max(1));
         let grid = &self.grid;
         let (wf, top_f, hf) = (i64::from(w) * i64::from(f), i64::from(top) * i64::from(f), i64::from(h) * i64::from(f));
         // Cached per address for the process (`with_info`, a failure too, for a while), so a
         // file's header is fetched once however many pieces and dates read it.
-        let info = reads.header(href)?;
+        let info = reads.header(href, *anon)?;
         if info.layout.crs != cube.crs {
             return Err(crate::sources::message_with_address(href, "in another coordinate system than the first file").into());
         }
@@ -2442,8 +2419,8 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         if let Some(decided) = decided
             && (0..pixels).all(|i| decided(cell_of(i)))
             && match (&cube.mask, mask) {
-                (Some(_), Some((m, _))) => {
-                    let (_, _, xs, ys) = cube.mask_place(m, &lt, cols, rows, reads)?;
+                (Some(_), Some((m, m_anon, _))) => {
+                    let (_, _, xs, ys) = cube.mask_place(m, *m_anon, &lt, cols, rows, reads)?;
                     xs.iter().chain(&ys).all(Option::is_some)
                 }
                 _ => cube.mask.is_none(),
@@ -2472,18 +2449,18 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
                 return Ok(());
             }
         }
-        let bands = std::iter::once((href, scale, fill)).chain(more.iter().map(|(h, s, f)| (h, s, f)));
+        let bands = std::iter::once((href, *anon, scale, fill)).chain(more.iter().map(|(h, a, s, f)| (h, *a, s, f)));
         // Every band's window is read before any pixel goes in, so a cell's bands are the mean of
         // the same pixels: one with a value in only some of them goes in none (said).
         let nb = cube.assets.len().max(1);
         let mut reads_of: Vec<(std::sync::Arc<Values>, Vec<f32>, (f64, f64))> = Vec::with_capacity(nb);
-        for (b, (bh, (k, o), fill)) in bands.enumerate() {
+        for (b, (bh, b_anon, (k, o), fill)) in bands.enumerate() {
             let fill: Vec<f32> = fill.iter().map(|v| *v as f32).collect();
             // The item's other bands are read on its first band's pixels, the same window.
             let read = if b == 0 {
-                reads.values(&info, href, cube.level, cols, rows)?
+                reads.values(&info, href, *anon, cube.level, cols, rows)?
             } else {
-                let bi = reads.header(bh)?;
+                let bi = reads.header(bh, b_anon)?;
                 let same = bi.layout.crs == cube.crs
                     && bi.layout.levels.get(cube.level).is_some_and(|l| {
                         (l.width, l.height) == (lv.width, lv.height) && offset_in(grid, &bi.layout.transform_of(l)) == Some((dx, dy))
@@ -2495,7 +2472,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
                     )
                     .into());
                 }
-                reads.values(&bi, bh, cube.level, cols, rows)?
+                reads.values(&bi, bh, b_anon, cube.level, cols, rows)?
             };
             #[cfg(test)]
             if let Ok(mut read) = BANDS_READ.lock() {
@@ -2542,7 +2519,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for SliceSteps<'_, 
         }
         cube.partial.fetch_add(partial, std::sync::atomic::Ordering::Relaxed);
         if outside > 0
-            && let (Ok(mut u), Some((m, _))) = (cube.uncovered.lock(), mask)
+            && let (Ok(mut u), Some((m, _, _))) = (cube.uncovered.lock(), mask)
         {
             u.0 += outside;
             u.1.get_or_insert_with(|| m.clone());
@@ -2607,7 +2584,7 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> ClearSteps<'a, C> {
     fn new(cube: C, i: usize, cancel: &'a std::sync::atomic::AtomicBool) -> Result<Option<Self>, String> {
         let Some(test) = cube.mask.clone() else { return Ok(None) };
         let files = cube.files.get(i).ok_or_else(|| format!("no date {i}"))?;
-        let masks: Vec<Mask> = files.iter().filter_map(|f| f.3.clone()).collect();
+        let masks: Vec<Mask> = files.iter().filter_map(|f| f.4.clone()).collect();
         let t = &cube.transform;
         let (x0, x1) = (t.origin_x, t.origin_x + f64::from(cube.width) * t.pixel_width);
         let (y1, y0) = (t.origin_y, t.origin_y + f64::from(cube.height) * t.pixel_height);
@@ -2631,9 +2608,6 @@ impl<'a, C: std::ops::Deref<Target = StacCube>> ClearSteps<'a, C> {
 
 impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, C> {
     type Out = Option<f64>;
-    fn read_auth(&self) -> ReadAuth {
-        self.cube.auth.clone()
-    }
     fn count(&self) -> usize {
         self.masks.len()
     }
@@ -2642,8 +2616,8 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
     fn step(&mut self, k: usize, reads: &mut dyn SliceReads) -> Result<(), Miss> {
         use super::cube_mask::{nearest, span};
         use std::sync::atomic::Ordering::Relaxed;
-        let Some((href, stored)) = self.masks.get(k).cloned() else { return Ok(()) };
-        let header = reads.header(&href);
+        let Some((href, anon, stored)) = self.masks.get(k).cloned() else { return Ok(()) };
+        let header = reads.header(&href, anon);
         let info = self.heard(header)?;
         if info.layout.crs != self.cube.crs {
             return Err(crate::sources::message_with_address(&href, "a mask in another coordinate system than its band").into());
@@ -2669,7 +2643,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
             let next = r.saturating_add(band).min(gh);
             let ys = nearest(self.y1, -sy, (r, next), mt.origin_y, mt.pixel_height, lv.height);
             if let Some(mr) = span(&ys) {
-                let read = mask_values(reads, &info, &href, level, mc, mr);
+                let read = mask_values(reads, &info, &href, anon, level, mc, mr);
                 let read = self.heard(read)?;
                 let m = &read.0;
                 let across = (mc.1 - mc.0) as usize;
@@ -2686,7 +2660,7 @@ impl<C: std::ops::Deref<Target = StacCube> + Send> ReadSteps for ClearSteps<'_, 
                     }
                 }
                 // Counted: its window is let go, and a step taken again goes on past it.
-                reads.forget(&href, level, mc, mr);
+                reads.forget(&href, anon, level, mc, mr);
             }
             r = next;
             self.row = next;
@@ -2749,7 +2723,6 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             duplicates,
             scales_differ,
             coded,
-            public_s3,
             collection,
             asset,
             ..
@@ -2760,35 +2733,11 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 "{collection}: {coded} file(s) mark failed retrievals with codes, which the map draws as values (inside its range or stretch); Trend Analysis and cube summaries skip them"
             ));
         }
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
-        let base = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| format!("{collection} {asset}"), str::to_string);
-        let many = tiles.len() > 1;
-        // Partition a tile only when it mixes public `s3://` dates with non-public dates, so public
-        // dates stay anonymous without stripping credentials from private dates (#5906).
-        let mut tile_groups: Vec<(String, bool, Vec<(i64, &String)>)> = Vec::with_capacity(tiles.len());
-        for (tile, by_day) in &tiles {
-            let name = if many { format!("{base} {tile}") } else { base.clone() };
-            if anonymous {
-                tile_groups.push((name, true, by_day.iter().map(|(d, u)| (*d, u)).collect()));
-            } else {
-                let (pub_dates, other_dates): (Vec<_>, Vec<_>) =
-                    by_day.iter().map(|(d, u)| (*d, u)).partition(|(_, u)| public_s3.contains(u.as_str()));
-                if pub_dates.is_empty() {
-                    tile_groups.push((name, false, other_dates));
-                } else if other_dates.is_empty() {
-                    tile_groups.push((name, true, pub_dates));
-                } else {
-                    tile_groups.push((format!("{name} (public)"), true, pub_dates));
-                    tile_groups.push((name, false, other_dates));
-                }
-            }
-        }
-        // Refused before anything is read for a range. A tile layer per grid tile (or auth group
-        // when a tile mixes public `s3://` and credentialed dates), each reading its first file's
-        // header, within the map's room for tile layers: a catalog without grid tiles (keyed by
-        // footprint) could make hundreds.
+        // Refused before anything is read for a range. A tile layer per grid tile, each reading its
+        // first file's header, within the map's room for tile layers: a catalog without grid tiles
+        // (keyed by footprint) could make hundreds.
         let room = rustgis_map::tiles::MAX_TILE_LAYERS.saturating_sub(s.map().tiles.len());
-        if tile_groups.len() > room {
+        if tiles.len() > room {
             // Items naming no grid tile are told apart by footprint, which can differ scene by scene.
             let why = if !named_tiles {
                 format!("{collection}'s items name no grid tile, so each footprint counts as one")
@@ -2797,13 +2746,13 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             };
             return Err(format!(
                 "{} grid tiles, and the map has room for {room} more tile layers (at most {}): {why}",
-                tile_groups.len(),
+                tiles.len(),
                 rustgis_map::tiles::MAX_TILE_LAYERS
             ));
         }
         // Every file a web address of sane length, as a project keeps them (TileLayer::repair),
         // so the cube reopens as it was made.
-        if let Some(bad) = tiles.values().flat_map(|by_day| by_day.values()).find(|h| {
+        if let Some((bad, _)) = tiles.values().flat_map(|by_day| by_day.values()).find(|(h, _)| {
             let plain = crate::render::rustgis_tiles::logins::inner(h);
             let lower = plain.to_ascii_lowercase();
             !(lower.starts_with("https://") || lower.starts_with("http://")) || plain.len() > 4000
@@ -2811,6 +2760,17 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             return Err(format!(
                 "{}: a data cube's files are read in place from web addresses (http, https)",
                 bad.chars().take(200).collect::<String>()
+            ));
+        }
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        // One TileLayer carries a single anonymous flag: refuse a tile that mixes public `s3://`
+        // dates with other web addresses unless the cube is read anonymously (#5906).
+        if !anonymous
+            && let Some((tile, _)) =
+                tiles.iter().find(|(_, by_day)| by_day.values().any(|(_, pub_s3)| *pub_s3) && by_day.values().any(|(_, pub_s3)| !*pub_s3))
+        {
+            return Err(format!(
+                "{collection}: tile {tile} mixes public s3:// and other web addresses across dates; pass \"anonymous\": true to read the cube anonymously"
             ));
         }
         // The cube's dates, all its tiles' (as the slider will step through them), within the
@@ -2850,7 +2810,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             ));
             None
         } else {
-            match sample_range(&tiles, &scales, scale, &nodata, anonymous, &public_s3) {
+            match sample_range(&tiles, &scales, scale, &nodata, anonymous) {
                 Ok(Sample::Range(r)) => {
                     sampled = Some(r);
                     Some((r[0], r[1]))
@@ -2893,6 +2853,8 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             (Some((lo, hi)), None) => format!("#range={lo},{hi}"),
             (None, _) => String::new(),
         };
+        let base = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| format!("{collection} {asset}"), str::to_string);
+        let many = tiles.len() > 1;
         let mut added = Vec::new();
         // What the map had: a cube that can't be added whole puts its tile layers back as they
         // were (those it replaced, the same cube added before, included) and takes out the layers
@@ -2905,12 +2867,12 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             m.tiles = tiles_before.clone();
             m.layers.retain(|l| layers_before.contains(&l.id));
         };
-        for (name, tile_anonymous, by_day) in tile_groups {
+        for (tile, by_day) in &tiles {
             // Each date's file keeps the cube's look, and says it is a data cube's: the map draws
             // it in place in strips too (#2592), at every date the slider shows.
             let urls: Vec<(f64, String)> = by_day
                 .iter()
-                .map(|(d, u)| {
+                .map(|(d, (u, _))| {
                     let file = format!("{u}{look}");
                     let mut cube = crate::render::rustgis_tiles::cog::split(&file).1;
                     cube.cube = true;
@@ -2918,8 +2880,10 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 })
                 .collect();
             let Some((_, first)) = urls.first() else { continue };
+            let name = if many { format!("{base} {tile}") } else { base.clone() };
             // Public `s3://` cube assets keep clean https:// URLs on the tile layer while staying
             // anonymous when probed and drawn (#5906).
+            let tile_anonymous = anonymous || by_day.values().all(|(_, pub_s3)| *pub_s3);
             let mut add = json!({"url": first, "name": name, "cube": true});
             if tile_anonymous {
                 add["anonymous"] = json!(true);
@@ -3071,20 +3035,19 @@ const SAMPLE_SIDE: u32 = 512;
 /// step Cancel doesn't interrupt.
 #[cfg(not(target_arch = "wasm32"))]
 fn sample_range(
-    tiles: &std::collections::BTreeMap<String, std::collections::BTreeMap<i64, String>>,
+    tiles: &std::collections::BTreeMap<String, std::collections::BTreeMap<i64, (String, bool)>>,
     scales: &std::collections::HashMap<String, (f64, f64)>,
     scale: Option<(f64, f64)>,
     nodata: &std::collections::HashMap<String, Vec<f64>>,
     anonymous: bool,
-    public_s3: &std::collections::HashSet<String>,
 ) -> Result<Sample, String> {
     use crate::render::rustgis_tiles::{cog, cubes};
-    let newest: Vec<&String> = tiles.values().filter_map(|by_day| by_day.values().next_back()).collect();
+    let newest: Vec<&(String, bool)> = tiles.values().filter_map(|by_day| by_day.values().next_back()).collect();
     let n = newest.len();
-    let picked: Vec<&String> = (0..n.min(SAMPLE_FILES)).filter_map(|i| newest.get(i * n / n.min(SAMPLE_FILES))).copied().collect();
+    let picked: Vec<&(String, bool)> = (0..n.min(SAMPLE_FILES)).filter_map(|i| newest.get(i * n / n.min(SAMPLE_FILES))).copied().collect();
     let mut values = Vec::new();
-    for href in picked {
-        let fetch_href = crate::service_logins::fetch_url(anonymous || public_s3.contains(href), href);
+    for (href, public_s3) in picked {
+        let fetch_href = crate::service_logins::fetch_url(anonymous || *public_s3, href);
         let info = values_header(&fetch_href, &uncancelled())?;
         let l = &info.layout;
         if l.palette.is_some() {
@@ -3399,16 +3362,23 @@ mod tests {
         let prepared = s3::prepare(&spec.url).unwrap();
         assert!(!prepared.signed && prepared.anonymous, "render tile_spec must stay unsigned: {spec:?}");
 
-        // Zoom To Tile Layer hits the same anonymous COG header cache key without issuing a signed read.
+        // Zoom To Tile Layer and map.setTiles band checks hit the same anonymous COG header cache
+        // key without issuing a signed read.
         let zoom = reopened.run("map.zoomToTiles", &serde_json::json!({"index": 0})).unwrap();
         assert!(zoom.get("bounds").is_some(), "extent_of must find the cached anonymous header: {zoom}");
+        let bad_band = reopened.run("map.setTiles", &serde_json::json!({"index": 0, "bands": [99]})).unwrap_err();
+        assert!(
+            bad_band.contains("has ") && bad_band.contains("bands"),
+            "setTiles must validate against cached anonymous header: {bad_band}"
+        );
 
         let add_cube_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
         assert!(!add_cube_reads.is_empty(), "stac.addCube must read bucket files during sample/probe");
         assert!(add_cube_reads.iter().all(|(_, signed)| !*signed), "addCube reads must be unsigned: {add_cube_reads:?}");
 
-        // A tile mixing a public `s3://` date with a credentialed HTTPS date splits so the public
-        // date stays anonymous while the private date retains bucket credentials.
+        // A tile mixing a public `s3://` date with a non-public HTTPS date is refused unless the
+        // cube is explicitly read anonymously, so private credentials are never silently dropped
+        // and no duplicate overlapping tile layers are created.
         let mixed_body = serde_json::json!({
             "type": "FeatureCollection",
             "features": [
@@ -3438,7 +3408,8 @@ mod tests {
         let mixed_server = std::thread::Builder::new()
             .spawn(move || {
                 use std::io::{Read, Write};
-                if let Ok((mut stream, _)) = mixed_listener.accept() {
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = mixed_listener.accept() else { break };
                     let mut buf = [0u8; 4096];
                     let _ = stream.read(&mut buf);
                     let resp = format!(
@@ -3451,7 +3422,7 @@ mod tests {
             })
             .unwrap();
         let mut mixed_session = crate::Session::new(crate::Project::default());
-        let mixed_added = mixed_session
+        let mixed_err = mixed_session
             .run(
                 "stac.addCube",
                 &serde_json::json!({
@@ -3463,22 +3434,28 @@ mod tests {
                     "end": "2024-06-03"
                 }),
             )
+            .unwrap_err();
+        assert!(mixed_err.contains("mixes public s3://"), "{mixed_err}");
+        let mixed_anon = mixed_session
+            .run(
+                "stac.addCube",
+                &serde_json::json!({
+                    "url": mixed_api,
+                    "collection": "mixed",
+                    "asset": "B04",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "start": "2024-06-01",
+                    "end": "2024-06-03",
+                    "anonymous": true
+                }),
+            )
             .unwrap();
         mixed_server.join().unwrap();
-        assert_eq!(mixed_added["layers"], 2, "{mixed_added}");
-        let pub_layer = mixed_session.map().tiles.iter().find(|t| t.url.contains("/pub.tif")).expect("public layer");
-        let priv_layer = mixed_session.map().tiles.iter().find(|t| t.url.contains("/priv.tif")).expect("private layer");
-        assert!(pub_layer.anonymous, "public s3:// date layer must be anonymous");
-        assert!(!priv_layer.anonymous, "private https:// date layer must keep credentials");
+        assert_eq!(mixed_anon["layers"], 1, "{mixed_anon}");
+        assert!(mixed_session.map().tiles[0].anonymous);
         let mixed_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
-        assert!(
-            mixed_reads.iter().any(|(u, signed)| u.contains("/pub.tif") && !*signed),
-            "public date read must be unsigned: {mixed_reads:?}"
-        );
-        assert!(
-            mixed_reads.iter().any(|(u, signed)| u.contains("/priv.tif") && *signed),
-            "private date read must keep signing: {mixed_reads:?}"
-        );
+        assert!(!mixed_reads.is_empty());
+        assert!(mixed_reads.iter().all(|(_, signed)| !*signed), "anonymous mixed cube reads must be unsigned: {mixed_reads:?}");
 
         // Analytical cube reads (blocking and callbacks, band and mask) must also stay unsigned.
         let trend_p = serde_json::json!({
@@ -3663,9 +3640,6 @@ mod tests {
 
     impl super::ReadSteps for Cancelling {
         type Out = u32;
-        fn read_auth(&self) -> super::ReadAuth {
-            super::ReadAuth::default()
-        }
         fn count(&self) -> usize {
             self.count
         }

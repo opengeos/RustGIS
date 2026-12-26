@@ -183,7 +183,6 @@ pub fn is_tile(url: &str) -> bool {
 }
 
 /// Whether an archive address is a file on this computer rather than a web address.
-/// (As `rustgis_map::tiles::is_local_archive` decides it, which a layer's address went through.)
 /// Addresses wrapped for a saved login, saved S3 connection or anonymous read are never files.
 pub fn is_local(archive: &str) -> bool {
     if rustgis_data::login_address::is_wrapper(archive)
