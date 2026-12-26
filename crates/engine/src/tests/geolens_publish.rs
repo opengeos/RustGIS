@@ -3992,6 +3992,140 @@ fn a_renamed_map_and_its_layers_keep_their_datasets() {
     assert_eq!(rows_of(&analyze_map(&mut s, &c)), ["pontos upload update"]);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn analyze_while_publishing_map(partial: bool) {
+    use crate::analysis::control::Control;
+    use crate::cmd::exports::{export_land, export_start};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let server = GeoLens::new();
+    let d = dir("map-analyze-meanwhile");
+    let (mut s, c) = map_session(&server, &d);
+    let key = pontos_key(&s, 0);
+    if partial {
+        server.behaviour.lock().unwrap().refuse_title = Some("outros");
+    }
+    let params = json!({"connection": c, "target": "webMap"});
+    let run = export_start(&mut s, "share.publishGeoLens", &params).unwrap();
+    let started = run.started();
+    let done = run.run(&Control::new());
+
+    // A script can analyze the map before the desktop delivers the publish's result.
+    for layer in ["pontos", "outros"] {
+        s.run("layer.visibility", &json!({"layer": layer, "visible": false})).unwrap();
+    }
+    add_layer(&mut s, &d, "novos", POINTS);
+    s.run("script.run", &json!({"script": format!("share.analyzeGeoLens {params}")})).unwrap();
+    let newer = map_remote(&s);
+    assert_eq!(newer.datasets.len(), 1);
+    assert_eq!(newer.datasets[0].layer, "novos");
+    let result = export_land(&mut s, started, done);
+    if partial {
+        let error = result.unwrap_err();
+        assert!(error.contains("outros: ") && error.contains("pontos (created)"), "{error}");
+    } else {
+        result.unwrap();
+    }
+    let after = map_remote(&s);
+    assert_eq!(after.analyzed, newer.analyzed);
+    assert!(after.datasets.contains(&newer.datasets[0]));
+    assert!(after.datasets.iter().any(|d| d.key == key && d.sent && d.shown != partial && d.id.is_some()));
+    let rows = rows_of(&analyze_map(&mut s, &c));
+    assert!(rows.contains(&"pontos upload update".to_string()), "{rows:?}");
+    let outros = if partial { "outros leftOut -" } else { "outros upload update" };
+    assert!(rows.contains(&outros.to_string()), "{rows:?}");
+    assert_eq!(analyze_pontos(&mut s, &c, json!({})).unwrap()["datasetKey"], key);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_map_publish_keeps_sent_keys_after_another_analyze() {
+    analyze_while_publishing_map(false);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_partial_map_publish_keeps_sent_keys_after_another_analyze() {
+    analyze_while_publishing_map(true);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn set_server_layer(s: &mut Session, server: &GeoLens, id: &str) {
+    s.project.map_mut().layers.iter_mut().find(|l| l.name == "outros").unwrap().dataset.source =
+        Some(format!("{}/collections/{id}/items", server.api));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_map_publish_keeps_a_server_layer_named_by_another_analyze() {
+    use crate::analysis::control::Control;
+    use crate::cmd::exports::{export_land, export_start};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let server = GeoLens::new();
+    let d = dir("map-reference-newer");
+    let (mut s, c) = map_session(&server, &d);
+    let id = "3f6c1f62-8d1e-4c5a-9a43-2f6f0b3c7d11";
+    set_server_layer(&mut s, &server, id);
+    s.run("layer.visibility", &json!({"layer": "outros", "visible": false})).unwrap();
+    assert!(rows_of(&analyze_map(&mut s, &c)).contains(&"outros leftOut -".to_string()));
+    let run = export_start(&mut s, "share.publishGeoLens", &json!({"connection": c, "target": "webMap"})).unwrap();
+    let started = run.started();
+    let done = run.run(&Control::new());
+    let named = json!({"connection": c, "target": "webMap", "includeHidden": ["outros"]});
+    s.run("script.run", &json!({"script": format!("share.analyzeGeoLens {named}")})).unwrap();
+    export_land(&mut s, started, done).unwrap();
+    s.run("project.save", &json!({})).unwrap();
+    publish_map(&mut s, &c, json!({})).unwrap();
+    let applied = server.applied();
+    let layers = applied.last().unwrap()["maps"][0]["layers"].as_array().unwrap();
+    assert!(layers.iter().any(|l| l["dataset_id"] == id && l["visible"] == false));
+    assert_eq!(map_remote(&s).datasets.iter().filter(|d| d.key.is_empty()).count(), 1);
+
+    // A successful removal forgets the old reference, even if its hidden source comes back.
+    set_server_layer(&mut s, &server, "3f6c1f62-8d1e-4c5a-9a43-2f6f0b3c7d22");
+    assert_eq!(analyze_map(&mut s, &c)["removedLayers"][0]["name"], "outros");
+    publish_map(&mut s, &c, json!({"accept": ["A059"]})).unwrap();
+    set_server_layer(&mut s, &server, id);
+    assert!(rows_of(&analyze_map(&mut s, &c)).contains(&"outros leftOut -".to_string()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_lost_map_reply_keeps_the_original_server_layer_after_another_analyze() {
+    use crate::analysis::control::Control;
+    use crate::cmd::exports::{export_land, export_start};
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    for changed in [false, true] {
+        let server = GeoLens::new();
+        let d = dir("map-reference-lost");
+        let (mut s, c) = map_session(&server, &d);
+        let id = "3f6c1f62-8d1e-4c5a-9a43-2f6f0b3c7d11";
+        set_server_layer(&mut s, &server, id);
+        s.run("layer.visibility", &json!({"layer": "outros", "visible": false})).unwrap();
+        let named = json!({"connection": c, "target": "webMap", "includeHidden": ["outros"]});
+        s.run("share.analyzeGeoLens", &named).unwrap();
+        s.run("project.save", &json!({})).unwrap();
+        server.behaviour.lock().unwrap().fail = Some(("maps", 504));
+        let params = json!({"connection": c, "target": "webMap"});
+        let run = export_start(&mut s, "share.publishGeoLens", &params).unwrap();
+        let started = run.started();
+        let done = run.run(&Control::new());
+        server.behaviour.lock().unwrap().fail = None;
+        if changed {
+            set_server_layer(&mut s, &server, "3f6c1f62-8d1e-4c5a-9a43-2f6f0b3c7d22");
+        }
+        let analyze = if changed { named } else { params };
+        s.run("script.run", &json!({"script": format!("share.analyzeGeoLens {analyze}")})).unwrap();
+        assert!(export_land(&mut s, started, done).unwrap_err().starts_with("(publish.unconfirmed)"));
+        if changed {
+            assert!(rows_of(&analyze_map(&mut s, &c)).contains(&"outros leftOut -".to_string()));
+            set_server_layer(&mut s, &server, id);
+        }
+        assert!(rows_of(&analyze_map(&mut s, &c)).contains(&"outros dataset -".to_string()));
+        publish_map(&mut s, &c, json!({})).unwrap();
+        assert_eq!(server.applied().last().unwrap()["maps"][0]["layers"].as_array().unwrap().len(), 2);
+    }
+}
+
 /// The names given while a map publishes are the ones its item and its layer's own item keep.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
@@ -4414,7 +4548,8 @@ fn geolens_publish_sends_field_aliases_and_says_how_many_it_leaves_out() {
     named(&mut s, "wide", &|i| Some("x".repeat(if i < 499 { 500 } else { 501 })));
     server.forget();
     let cut = "wide: 1 field alias(es) are cut to 500 characters, the most GeoLens takes";
-    assert_eq!(publish(&mut s, "wide"), [left, cut, left, cut]);
+    let both = format!("GeoLens cuts or leaves out 2 part(s): {left}; {cut}");
+    assert_eq!(publish(&mut s, "wide"), [both.clone(), both]);
     let sent = &server.applied()[0]["datasets"][0]["attributes"];
     assert!(sent.as_array().unwrap().iter().all(|a| a["title"] == "x".repeat(500)), "{sent}");
 
@@ -4444,6 +4579,35 @@ fn geolens_publish_sends_field_aliases_and_says_how_many_it_leaves_out() {
         let said: Vec<_> = s.notices_since(mark).iter().filter(|n| n.text.contains("its name is cut to 500")).map(|n| n.loss()).collect();
         assert_eq!(said, vec![Some(rustgis_data::loss::LossCode::DroppedOverLimit); if cut { 2 } else { 0 }], "{n}");
         assert_eq!(server.applied()[0]["datasets"][0]["title"], "n".repeat(500));
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_layer_reports_alias_and_title_limits_once_per_command() {
+    use rustgis_data::loss::LossCode;
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    let server = GeoLens::new();
+    let d = dir("layer-limits");
+    let (mut s, c) = session(&server, &d);
+    let layer = &mut s.map_mut().layers[0];
+    layer.name = "n".repeat(501);
+    for field in &mut layer.dataset.fields {
+        field.alias = Some("x".repeat(501));
+    }
+    let target = json!({"connection": c, "layer": layer.name});
+    for command in ["share.analyzeGeoLens", "share.publishGeoLens"] {
+        s.project.name = "p".repeat(201);
+        let mark = s.notice_mark();
+        s.run(command, &target).unwrap();
+        let losses: Vec<_> = s.notices_since(mark).iter().filter(|n| n.loss() == Some(LossCode::DroppedOverLimit)).collect();
+        assert_eq!(losses.len(), 1, "{command}");
+        let text = &losses[0].text;
+        assert!(text.contains("cuts or leaves out 3 part(s)"), "{command}: {text}");
+        assert!(text.contains("2 field alias(es) are cut to 500"), "{command}: {text}");
+        assert!(text.contains("its name is cut to 500"), "{command}: {text}");
+        assert!(text.contains("project's name is sent to GeoLens cut to 200"), "{command}: {text}");
+        s.run("project.save", &json!({"path": d.0.join("limits.rgis")})).unwrap();
     }
 }
 

@@ -800,13 +800,16 @@ mod desktop {
         (name.chars().take(MOST).collect(), note)
     }
 
-    /// What publishing `layer` on its own leaves out or cuts of its name and its fields' aliases.
-    fn cut_notes(layer: &rustgis_map::Layer) -> Vec<Note> {
-        let mut said = titles(&layer.dataset.fields).1;
+    /// One notice for the limits on a single layer's aliases and the dataset and catalog titles.
+    fn cut_note(layer: &rustgis_map::Layer, catalog_cut: Option<Note>) -> Option<Note> {
+        let mut said: Vec<_> = titles(&layer.dataset.fields).1.into_iter().map(|s| format!("{}: {s}", layer.name)).collect();
         if layer.name.chars().count() > MAX_TITLE {
-            said.push(format!("its name is cut to {MAX_TITLE} characters, the most GeoLens takes for a dataset's title"));
+            said.push(format!("{}: its name is cut to {MAX_TITLE} characters, the most GeoLens takes for a dataset's title", layer.name));
         }
-        said.iter().map(|s| Note::loss(rustgis_data::loss::LossCode::DroppedOverLimit, format!("{}: {s}", layer.name))).collect()
+        said.extend(catalog_cut.map(|n| n.text));
+        let text =
+            if said.len() > 1 { format!("GeoLens cuts or leaves out {} part(s): {}", said.len(), said.join("; ")) } else { said.pop()? };
+        Some(Note::loss(rustgis_data::loss::LossCode::DroppedOverLimit, text))
     }
 
     pub(super) fn analyze_work(s: &Session, p: &Value) -> Result<Work, String> {
@@ -877,8 +880,7 @@ mod desktop {
             let fields: Vec<Value> =
                 plan.layer.dataset.fields.iter().map(|f| json!({"name": f.name, "type": f.ty.label(), "alias": f.alias})).collect();
             notes.push(format!("{layer}: fields hidden in the attribute table are published too"));
-            notes.extend(cut_notes(&plan.layer));
-            notes.extend(catalog_title(&plan.catalog).1);
+            notes.extend(cut_note(&plan.layer, catalog_title(&plan.catalog).1));
             if exported.features == 0 {
                 notes.push(Note::plain(format!("{layer} has no features with a shape to publish (publish.empty)")));
             }
@@ -1609,8 +1611,7 @@ mod desktop {
             if caps.ext == Some("fgb") {
                 notes.extend(dates_note(&layer, date_fields(&plan.layer)));
             }
-            notes.extend(cut_notes(&plan.layer));
-            notes.extend(catalog_cut);
+            notes.extend(cut_note(&plan.layer, catalog_cut));
             let dry = match cache::post_named_blocking(&apply_url, cache::Body::Json(&manifest(true)), WAIT)
                 .map_err(refused_request)
                 .and_then(|a| entry_for(&a.bytes, &remote.dataset_key, true))

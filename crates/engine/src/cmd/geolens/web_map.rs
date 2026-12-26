@@ -690,6 +690,11 @@ pub(super) fn analyze_work(s: &Session, p: &Value) -> Result<Work, String> {
     }))
 }
 
+/// Uploaded layers have a key. A layer read from the server can change datasets without changing its layer id.
+fn same_dataset(a: &MapDataset, b: &MapDataset) -> bool {
+    a.key == b.key && (!a.key.is_empty() || (a.layer_id, &a.id) == (b.layer_id, &b.id))
+}
+
 /// Records map `t`'s item on its server with `key`, the `datasets` its layers are sent to and the
 /// digest of what Analyze `listed`: the item it had, now bound to the map, or a new one. Its id.
 fn record_item(s: &mut Session, t: &Target, key: &str, datasets: Vec<MapDataset>, listed: String) -> Result<u32, String> {
@@ -705,9 +710,7 @@ fn record_item(s: &mut Session, t: &Target, key: &str, datasets: Vec<MapDataset>
             r.connection.clone_from(&t.connection);
             r.analyzed = listed;
             r.datasets.retain(|d| d.sent);
-            let has = |d: &MapDataset| {
-                r.datasets.iter().any(|o| o.key == d.key && (!d.key.is_empty() || (o.layer_id, &o.id) == (d.layer_id, &d.id)))
-            };
+            let has = |d: &MapDataset| r.datasets.iter().any(|o| same_dataset(o, d));
             let new: Vec<MapDataset> = datasets.into_iter().filter(|d| !has(d)).collect();
             r.datasets.extend(new);
         }
@@ -1137,9 +1140,11 @@ struct Record {
     map: String,
     /// The session's project when the publish began.
     opened: u64,
+    /// The map's dataset records when this publish began.
+    listed: Vec<MapDataset>,
     datasets: Vec<Taken>,
     /// The layers read from the server that the map shows, once the map is sent.
-    refs: Vec<u32>,
+    refs: Vec<MapDataset>,
     /// What the exports have to say to the session.
     exported: Vec<Then>,
 }
@@ -1181,15 +1186,26 @@ impl Record {
         r.project.clone_from(&self.project);
         r.connection.clone_from(&self.connection);
         for taken in &self.datasets {
-            if let Some(d) = r.datasets.iter_mut().find(|d| d.key == taken.key) {
+            // A script can analyze the map again and drop a key before its first upload lands.
+            let at = r.datasets.iter().position(|d| d.key == taken.key).unwrap_or(r.datasets.len());
+            if at == r.datasets.len()
+                && let Some(original) = self.listed.iter().find(|d| d.key == taken.key)
+            {
+                r.datasets.push(original.clone());
+            }
+            if let Some(d) = r.datasets.get_mut(at) {
                 d.sent = true;
                 d.project.clear();
                 d.id = taken.id_after(d.id.take());
                 d.layer.clone_from(&taken.layer);
             }
         }
-        for d in r.datasets.iter_mut().filter(|d| d.key.is_empty() && self.refs.contains(&d.layer_id)) {
-            d.sent = true;
+        for original in &self.refs {
+            if let Some(d) = r.datasets.iter_mut().find(|d| same_dataset(d, original)) {
+                d.sent = true;
+            } else {
+                r.datasets.push(MapDataset { sent: true, ..original.clone() });
+            }
         }
         Some(item)
     }
@@ -1336,7 +1352,7 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
     let item = t.item.clone().ok_or_else(|| {
         format!("run share.analyzeGeoLens for {name} with \"target\": \"webMap\" first: it lists what a publish sends and records the keys every publish of the map sends")
     })?;
-    let remote = item.remote.clone().ok_or("the shared item wasn't published to GeoLens")?;
+    let remote = item.remote.ok_or("the shared item wasn't published to GeoLens")?;
     if remote.map != name {
         return Err(format!(
             "shared item {} was recorded for a map since deleted. To publish {name} to its GeoLens map, run share.analyzeGeoLens with \"item\": {} first",
@@ -1433,6 +1449,7 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
             connection,
             map: m.name.clone(),
             opened,
+            listed: remote.datasets,
             datasets: Vec::new(),
             refs: Vec::new(),
             exported: Vec::new(),
@@ -1523,8 +1540,8 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
         // map has its own, or its layers changed: GeoLens shows a thumbnail only while the map
         // draws the datasets it was drawn of. A publish key can't replace one.
         let own_thumbnail = m.thumbnail.as_deref().is_some_and(|t| !t.trim().is_empty());
-        let before = remote.datasets.iter().filter(|d| d.shown).count();
-        let same_layers = before == plan.shown.len() && taken_off(&m, &shows, &remote.datasets).is_empty();
+        let before = record.listed.iter().filter(|d| d.shown).count();
+        let same_layers = before == plan.shown.len() && taken_off(&m, &shows, &record.listed).is_empty();
         if remote.dataset_id.is_some() && !same_layers && caps.publish_only {
             notes.push(Note::plain(format!(
                 "{}: its layers changed, so GeoLens may show no thumbnail until someone who can edit the map opens it there; a publish key can't replace one",
@@ -1590,7 +1607,7 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
                     return Err(refusal(&server, &dry_map));
                 }
                 let makes = |e: &Value| e["action"] == "create";
-                let unknown = |key: &str| !own_sent.iter().any(|k| k == key) && !remote.datasets.iter().any(|d| d.key == key && d.sent);
+                let unknown = |key: &str| !own_sent.iter().any(|k| k == key) && !record.listed.iter().any(|d| d.key == key && d.sent);
                 let mut there: Vec<&str> =
                     entries.iter().zip(&sent).filter(|(e, u)| !makes(e) && unknown(&u.key)).map(|(_, u)| u.layer.as_str()).collect();
                 if remote.project.is_empty() && !makes(&dry_map) {
@@ -1645,7 +1662,13 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
         let mut first: Vec<Message> = Vec::new();
         // Why the run ends with an error though the map was written.
         let mut stop: Option<String> = None;
-        let refs = || shows.iter().filter(|(_, s)| matches!(s, Shows::Dataset(_))).map(|(id, _)| *id).collect::<Vec<u32>>();
+        let refs = || {
+            shows
+                .iter()
+                .filter(|(_, s)| matches!(s, Shows::Dataset(_)))
+                .filter_map(|(id, s)| recorded_as(&record.listed, *id, s).cloned())
+                .collect()
+        };
         if !datasets.is_empty() {
             let maybe = |u: &Sent| Taken { key: u.key.clone(), layer: u.layer.clone(), dataset: None, link: None, created: false };
             let (applied, first_map) = match apply(&apply_url, &manifest(false, true)) {
@@ -1737,7 +1760,7 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
                     _ => {}
                 }
                 if action == "create"
-                    && let Some(before) = remote.datasets.iter().find(|d| d.key == u.key).and_then(|d| d.id.as_ref())
+                    && let Some(before) = record.listed.iter().find(|d| d.key == u.key).and_then(|d| d.id.as_ref())
                 {
                     notes.push(format!(
                         "{server}: the dataset {} was published to before ({before}) is gone, so GeoLens made a new one, private unless this publish shares it",
@@ -1903,9 +1926,11 @@ pub(super) fn publish_work(s: &Session, p: &Value) -> Result<Work, String> {
                 Some(i) => {
                     if let Some(r) = i.remote.as_mut() {
                         r.dataset_id = if created { map_id.clone() } else { map_id.clone().or(r.dataset_id.take()) };
-                        r.datasets.retain(|d| !d.key.is_empty());
+                        // Keep references a newer Analyze listed for the next publish.
+                        let shown = |d: &MapDataset| on_map.iter().any(|n| same_dataset(n, d));
+                        r.datasets.retain(|d| !d.key.is_empty() || (!d.sent && !shown(d)));
                         for d in &mut r.datasets {
-                            d.shown = on_map.iter().any(|n| n.key == d.key);
+                            d.shown = shown(d);
                         }
                         r.datasets.extend(on_map.into_iter().filter(|d| d.key.is_empty()));
                     }
