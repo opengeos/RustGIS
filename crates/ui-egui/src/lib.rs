@@ -5658,6 +5658,12 @@ impl RustGisApp {
             if id == "select.byRadius" {
                 return readjob::run(self, "select.byRadius", params);
             }
+            // Attribute selection and filtered Select All / Switch Selection evaluate expressions
+            // per row: on a thread of their own when needed, inline when unfiltered (#5847).
+            if let Some(command) = ["select.byAttributes", "select.all", "select.switch"].into_iter().find(|c| *c == id) {
+                let params = if params.is_null() { json!({}) } else { params };
+                return readjob::run(self, command, params);
+            }
             // Reading a style's file and its images' files: on a thread of its own, with Cancel.
             if id == "style.importQgis" {
                 return readjob::run(self, "style.importQgis", params);
