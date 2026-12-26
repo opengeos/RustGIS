@@ -206,9 +206,9 @@ Whole features, rows or items were left out because they could not be read, are 
 
 A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.
 
-**Where you see it:** selecting (Select All, Switch Selection and Select By Attributes), Explore, Profile, Domain, Similar Records and the Workflows commands on a layer read in place from its file or database, when not all of it is loaded.
+**Where you see it:** selecting (Select All, Switch Selection, Select By Attributes and selecting by rectangle, polygon or radius), Explore, Profile, Domain, Similar Records and the Workflows commands on a layer read in place from its file or database, when not all of it is loaded.
 
-**What to do:** Load All Features on the layer (`layer.loadAll`) and run the command again. Switch Selection inverts what is selected, so before running it again, make the selection it started from once more.
+**What to do:** Load All Features on the layer (`layer.loadAll`), which clears its selection, then run the command again, first selecting again whatever it started from.
 
 ### `dropped.geometry` { #dropped.geometry }
 
