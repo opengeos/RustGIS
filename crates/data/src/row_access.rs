@@ -74,22 +74,26 @@ impl Feature {
         (self.geometry, self.zm) = Shape::into_feature(shape);
     }
 
-    /// Gives the feature the heights `row` has and the feature lacks where the first of `held` says
-    /// so, and the same of measures by the second: for a row read back from a table that was given
-    /// none, beside the layer's own, which the table's lack of them doesn't change. Only when each
+    /// Gives the feature the heights `row` has and the feature lacks where the first of `left_out`
+    /// says the table was given none, and the same of measures by the second: for a row read back
+    /// from that table, beside the layer's own, which the table's lack of them doesn't change. Only when each
     /// vertex is where `row` has it, to the rounding of a conversion into the table's system and
     /// back: a trigger can have moved them or put them in another order. Whether a value of `row`'s
-    /// was left out, for the caller to say.
+    /// was left out, or the feature has fewer of a kind than `row` (a trigger took some), for the
+    /// caller to say.
     #[must_use]
-    pub fn take_missing_zm(&mut self, row: RowRef<'_>, held: (bool, bool)) -> bool {
+    pub fn take_missing_zm(&mut self, row: RowRef<'_>, left_out: (bool, bool)) -> bool {
         let Some(had) = row.zm() else { return false };
         let own = self.zm();
         let (own_z, own_m) = (own.and_then(Zm::z), own.and_then(Zm::m));
         let missing = |own: Option<&[f64]>, had: Option<&[f64]>| own.is_none() && had.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
         let missing = (missing(own_z, had.z()), missing(own_m, had.m()));
-        let take = (missing.0 && held.0, missing.1 && held.1);
+        let take = (missing.0 && left_out.0, missing.1 && left_out.1);
+        let count = |list: Option<&[f64]>| list.map_or(0, |v| v.iter().filter(|v| !v.is_nan()).count());
+        let fewer = |own: Option<&[f64]>, had: Option<&[f64]>| own.is_some() && count(own) < count(had);
+        let fewer = fewer(own_z, had.z()) || fewer(own_m, had.m());
         if take == (false, false) {
-            return missing != take;
+            return missing != take || fewer;
         }
         let shape = match (&self.geometry, row.geometry()) {
             (Some(geometry), Some(before)) if same_places(geometry, before) => {
@@ -98,7 +102,7 @@ impl Feature {
             }
             _ => None,
         };
-        let lost = shape.is_none() || missing != take;
+        let lost = shape.is_none() || missing != take || fewer;
         if let Some(shape) = shape {
             self.set_shape(Some(shape));
         }

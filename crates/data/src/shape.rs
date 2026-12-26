@@ -159,16 +159,28 @@ impl Zm {
     /// These without a list whose every value is missing (NaN), which reads back as none; `None`
     /// when neither has any.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn valued(&self) -> Option<std::borrow::Cow<'_, Zm>> {
-        use std::borrow::Cow;
+    pub(crate) fn valued(&self) -> Result<Option<std::borrow::Cow<'_, Zm>>, TryReserveError> {
         let any = |list: Option<&[f64]>| list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
-        let copy = |list: Option<&[f64]>, has: Has, of: u64| Zm { values: Values::of(list.unwrap_or_default().to_vec()), has, of };
-        match (self.has, any(self.z()), any(self.m())) {
-            (_, false, false) => None,
-            (Has::Both, true, false) => Some(Cow::Owned(copy(self.z(), Has::Z, self.of))),
-            (Has::Both, false, true) => Some(Cow::Owned(copy(self.m(), Has::M, self.of))),
-            _ => Some(Cow::Borrowed(self)),
-        }
+        self.only(any(self.z()), any(self.m()))
+    }
+
+    /// The heights of these where `z` says so and the measures where `m` does; `None` when that
+    /// leaves neither. Copied only when one of the two is left out, fallibly as in
+    /// [`Zm::try_clone`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn only(&self, z: bool, m: bool) -> Result<Option<std::borrow::Cow<'_, Zm>>, TryReserveError> {
+        use std::borrow::Cow;
+        let (list, has) = match (self.has, z, m) {
+            (Has::Z, true, _) | (Has::M, _, true) | (Has::Both, true, true) => return Ok(Some(Cow::Borrowed(self))),
+            (Has::Both, true, false) => (self.z(), Has::Z),
+            (Has::Both, false, true) => (self.m(), Has::M),
+            _ => return Ok(None),
+        };
+        let list = list.unwrap_or_default();
+        let mut copy = Vec::new();
+        copy.try_reserve_exact(list.len())?;
+        copy.extend_from_slice(list);
+        Ok(Some(Cow::Owned(Zm { values: Values::of(copy), has, of: self.of })))
     }
 
     /// A copy, its values reserved fallibly, so a large copy can give an allocation error where

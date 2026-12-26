@@ -392,6 +392,7 @@ impl FeatureSource for GpkgMemSource {
         // A whole read knows its count; an extent, bounded natively or not, is matched as it goes.
         let mut sample = if req.extent.is_none() { Sampler::with_total(limit, self.info.count.unwrap_or(0)) } else { Sampler::new(limit) };
         let (mut skipped, mut unread_dates, mut rounded_dates, mut not_utf8) = (0, Vec::new(), Vec::new(), Vec::new());
+        let mut infinite_zm = 0u64;
         let mut failed = None;
         crate::progress::begin(self.info.count.and_then(|n| usize::try_from(n).ok()).unwrap_or(0));
         self.db
@@ -439,10 +440,11 @@ impl FeatureSource for GpkgMemSource {
                     return ControlFlow::Continue(());
                 }
                 let part = wkb::drops_members(body, &placed.geometry);
-                let Some(shape) = wkb::shape(placed.geometry, body) else {
+                let Some((shape, infinite)) = wkb::shape(placed.geometry, body) else {
                     skipped += 1;
                     return ControlFlow::Continue(());
                 };
+                infinite_zm += u64::from(infinite);
                 // Integer keys, negative ones too, map to distinct ids.
                 let attrs = self.attrs(r, &mut unread_dates, &mut rounded_dates, &mut not_utf8);
                 sample.keep((Feature::with_shape(rowid as u64, Some(shape), attrs), part));
@@ -454,6 +456,8 @@ impl FeatureSource for GpkgMemSource {
         }
         let (matched, complete) = (sample.seen(), sample.complete());
         let (features, parts) = sample.features();
+        let mut notes: crate::loss::Notes = parts.into_iter().collect();
+        notes.count_infinite_zm(infinite_zm);
         Ok(Batch {
             matched,
             complete,
@@ -462,7 +466,7 @@ impl FeatureSource for GpkgMemSource {
             unread_dates,
             rounded_dates,
             null_text: Vec::new(),
-            notes: parts.into_iter().collect(),
+            notes,
             not_utf8,
             every_row: None,
         })
@@ -559,10 +563,11 @@ impl GpkgMemSource {
                         return ControlFlow::Continue(());
                     }
                     lossy = wkb::drops_members(body, &placed.geometry).then_some(body);
-                    let Some(shape) = wkb::shape(placed.geometry, body) else {
+                    let Some((shape, infinite)) = wkb::shape(placed.geometry, body) else {
                         out.skipped += 1;
                         return ControlFlow::Continue(());
                     };
+                    out.notes.count_infinite_zm(infinite.into());
                     Some(shape)
                 }
                 // Without geometry (NULL, or an empty one): kept unless an extent is asked for.

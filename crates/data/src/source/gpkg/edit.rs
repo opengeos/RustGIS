@@ -10,6 +10,7 @@ use rusqlite::functions::FunctionFlags;
 use rusqlite::types::{Value as Sql, ValueRef};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 use rustgis_geom::Extent;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{
@@ -38,6 +39,8 @@ pub struct Editable {
     pub not_utf8: Vec<usize>,
     /// Rows whose geometry kept only some of its parts ([`crate::source::part_kept_note`]).
     pub part_kept: usize,
+    /// What else the read lost, each kind counted.
+    pub notes: crate::loss::Notes,
     pub writable: bool,
 }
 
@@ -181,6 +184,7 @@ impl EditTable {
             rounded_dates: Vec::new(),
             not_utf8: Vec::new(),
             part_kept: 0,
+            notes: crate::loss::Notes::new(),
             writable: std::fs::metadata(&self.path).is_ok_and(|m| !m.permissions().readonly()),
         };
         {
@@ -196,11 +200,12 @@ impl EditTable {
             while let Some(row) = rows.next().map_err(err)? {
                 let id = row.get::<_, i64>(key).map_err(err)?.cast_unsigned();
                 let stored = row.get_ref(geom).map_err(err)?;
-                let Ok((geometry, part)) = self.geometry(stored, &Held::Own) else {
+                let Ok((geometry, part, infinite)) = self.geometry(stored, &Held::Own) else {
                     out.skipped += 1;
                     continue;
                 };
                 out.part_kept += usize::from(part);
+                out.notes.count_infinite_zm(infinite.into());
                 let mut hash = FNV_OFFSET;
                 for i in 0..self.columns.len() {
                     hash_value(&mut hash, row.get_ref(i).map_err(err)?);
@@ -354,23 +359,23 @@ impl EditTable {
                 }
             }
             let old = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
-            let (stored, part) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
+            let (stored, part, _) = self.geometry(old, how).map_err(|why| self.unread(f.id, how, why))?;
             if part {
                 parts_before.insert(f.id.cast_signed(), fingerprint(std::iter::once(old)));
             }
             let (stored, held) = stored.map(Shape::into_parts).unzip();
             let held = held.flatten();
             let given = f.as_row().zm();
-            let zm = self.storable(given, held.as_ref());
-            if let Some(kinds) = left_out(given, zm.as_ref()) {
+            let zm = self.storable(given, held.as_ref())?;
+            if let Some(kinds) = left_out(given, zm.as_deref()) {
                 zm_left_out.insert(f.id, kinds);
             }
             // Without any, as a layer saved by a RustGIS that read none has them, the row's own stay
             // as they are while its places do.
-            let geometry_changed = stored != f.geometry || zm.is_some() && zm != held;
+            let geometry_changed = stored != f.geometry || zm.is_some() && zm.as_deref() != held.as_ref();
             spatial_changed |= geometry_changed;
             if geometry_changed {
-                let blob = self.geometry_blob(f.geometry.as_ref(), zm.as_ref(), Some((f.id, held.as_ref(), part)), how)?;
+                let blob = self.geometry_blob(f.geometry.as_ref(), zm.as_deref(), Some((f.id, held.as_ref(), part)), how)?;
                 sets.push(format!("{} = ?", quote(self.geometry_column())));
                 args.push(blob);
             }
@@ -447,11 +452,11 @@ impl EditTable {
             let mut args = vec![Sql::Integer(new_key)];
             if let Some(g) = &f.geometry {
                 let given = f.as_row().zm();
-                let zm = self.storable(given, None);
-                if let Some(kinds) = left_out(given, zm.as_ref()) {
+                let zm = self.storable(given, None)?;
+                if let Some(kinds) = left_out(given, zm.as_deref()) {
                     zm_left_out.insert(new_key.cast_unsigned(), kinds);
                 }
-                let blob = self.geometry_blob(Some(g), zm.as_ref(), None, how)?;
+                let blob = self.geometry_blob(Some(g), zm.as_deref(), None, how)?;
                 names.push(quote(self.geometry_column()));
                 args.push(blob);
             }
@@ -512,7 +517,9 @@ impl EditTable {
         for (original, k) in originals {
             let row = rows.get(&k).ok_or_else(|| DataError::Format(format!("row {k}: it was removed while saving")))?;
             let read_back = ValueRef::from(row.get(geom).ok_or_else(|| self.shape_error())?);
-            let (geometry, part) = self.geometry(read_back, how).map_err(|why| match (how, why) {
+            // The save writes no infinite height or measure ([`Zm::new`] refuses it), and the load
+            // said those the table had.
+            let (geometry, part, _) = self.geometry(read_back, how).map_err(|why| match (how, why) {
                 (Held::Other { crs, .. }, Unread::Unconverted) => {
                     DataError::Format(format!("row {k}: its stored geometry can't be converted to {}, so nothing was saved", crs.label()))
                 }
@@ -676,15 +683,17 @@ impl EditTable {
     // `Err` says why a geometry isn't there: unreadable, or (in another system) not converted;
     // `Ok(None)` is a valid NULL or empty geometry. As the table holds it, in longitude/latitude
     // (for a layer a project saved before RustGIS kept a table's own coordinates), or in another
-    // system. With whether it kept only some of its parts ([`wkb::drops_members`]).
-    fn geometry(&self, v: ValueRef<'_>, how: &Held) -> std::result::Result<(Option<Shape>, bool), Unread> {
+    // system. With whether it kept only some of its parts ([`wkb::drops_members`]), and whether it
+    // had an infinite height or measure, read as missing.
+    fn geometry(&self, v: ValueRef<'_>, how: &Held) -> std::result::Result<(Option<Shape>, bool, bool), Unread> {
         match v {
-            ValueRef::Null => Ok((None, false)),
-            ValueRef::Blob(b) if is_empty_blob(b) => Ok((None, false)),
+            ValueRef::Null => Ok((None, false, false)),
+            ValueRef::Blob(b) if is_empty_blob(b) => Ok((None, false, false)),
             ValueRef::Blob(b) => {
                 let (_, body) = split_blob(b).ok_or(Unread::Unreadable)?;
                 let (g, part) = wkb::decode_parts(body).ok_or(Unread::Unreadable)?;
-                let (g, zm) = wkb::shape(g, body).ok_or(Unread::Unreadable)?.into_parts();
+                let (shape, infinite) = wkb::shape(g, body).ok_or(Unread::Unreadable)?;
+                let (g, zm) = shape.into_parts();
                 let placed = match how {
                     Held::Own => Some(g),
                     Held::LonLat => self.src.reproject.to_lonlat_geometry(g),
@@ -695,19 +704,21 @@ impl EditTable {
                     Some(zm) => Shape::with_zm(g, zm).ok(),
                     None => Some(Shape::flat(g)),
                 });
-                shape.map(|shape| (Some(shape), part)).ok_or(Unread::Unconverted)
+                shape.map(|shape| (Some(shape), part, infinite)).ok_or(Unread::Unconverted)
             }
             _ => Err(Unread::Unreadable),
         }
     }
 
     /// The heights and measures of `given` that a row holding `held` can: those the table is declared
-    /// with, or that the row has all the same.
-    fn storable(&self, given: Option<&Zm>, held: Option<&Zm>) -> Option<Zm> {
-        let given = given?;
-        let z = given.z().filter(|_| self.z != 0 || held.is_some_and(|h| h.z().is_some()));
-        let m = given.m().filter(|_| self.m != 0 || held.is_some_and(|h| h.m().is_some()));
-        Zm::new(z.map(<[f64]>::to_vec), m.map(<[f64]>::to_vec)).ok()
+    /// with, or that the row has all the same. A list with no value (each NaN) is kept, so a row
+    /// whose heights were all taken out is saved as the layer has it; a table that needs heights
+    /// refuses it ([`Self::geometry_blob`]).
+    fn storable<'z>(&self, given: Option<&'z Zm>, held: Option<&Zm>) -> Result<Option<Cow<'z, Zm>>> {
+        let Some(given) = given else { return Ok(None) };
+        let z = self.z != 0 || held.is_some_and(|h| h.z().is_some());
+        let m = self.m != 0 || held.is_some_and(|h| h.m().is_some());
+        given.only(z, m).map_err(|_| super::no_memory_for_zm())
     }
 
     /// `g`, with the heights and measures `zm` of its vertices, as the table stores it. For an
@@ -717,7 +728,10 @@ impl EditTable {
         // Check before returning NULL: removing geometry must not silently drop existing Z/M.
         let held = row.and_then(|(_, held, _)| held);
         let lacks = |declared: i64, of: fn(&Zm) -> Option<&[f64]>| {
-            (declared == 1 || held.is_some_and(|h| of(h).is_some())) && zm.is_none_or(|zm| of(zm).is_none())
+            let list = zm.and_then(of);
+            // A list with no value reads back as none, which isn't what the table needs.
+            let valued = list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+            declared == 1 && !valued || list.is_none() && held.is_some_and(|h| of(h).is_some())
         };
         if lacks(self.z, Zm::z) || lacks(self.m, Zm::m) {
             let message = match row {
@@ -2146,6 +2160,18 @@ mod tests {
             let zm: Vec<_> = read.features.iter().map(|f| f.as_row().zm().cloned()).collect();
             let wanted = [vec![7.0, f64::NAN], vec![1.0, 2.0]].map(|z| Some(Zm::new(Some(z), None).unwrap()));
             assert_eq!(zm, wanted, "{srs}");
+            // No height left at all: refused where the table needs them; where it takes them, saved
+            // as the layer has it, NaN at each vertex, which reads back as none.
+            let emptied = Feature::with_shape(id, Some(raised(1.7, Some([f64::NAN; 2]), None)), vec![Value::Null; 2]);
+            let emptied = Edits { updates: vec![(emptied, read.versions[0].1)], ..Default::default() };
+            let refused = table.save(&emptied, &table.info().fields, std::iter::empty(), &read.revision, held).unwrap_err();
+            assert!(refused.to_string().contains("its table needs them"), "{refused}");
+            conn.execute("UPDATE gpkg_geometry_columns SET z = 2", []).unwrap();
+            let table = EditTable::open(&path, "roads").unwrap();
+            let saved = table.save(&emptied, &table.info().fields, std::iter::empty(), &read.revision, held).unwrap().unwrap();
+            assert_eq!((heights(&saved.features[0]), saved.zm_left_out.len()), (None, 0));
+            let stored = blob_at(&path, 1);
+            assert!(wkb::has_zm(split_blob(&stored).unwrap().1));
         }
     }
 

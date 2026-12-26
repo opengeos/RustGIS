@@ -121,7 +121,11 @@ fn heights_that_are_all_missing_are_none() {
 /// only those is in x and y.
 #[test]
 fn wkb_of_other_programs_gives_each_vertex_its_values() {
-    let shape = |bytes: &[u8]| wkb::shape(wkb::decode(bytes).unwrap(), bytes).unwrap();
+    let shape = |bytes: &[u8]| {
+        let (shape, infinite) = wkb::shape(wkb::decode(bytes).unwrap(), bytes).unwrap();
+        assert!(!infinite);
+        shape
+    };
     let point = |ty: u32, values: &[f64]| {
         let mut b = vec![0];
         b.extend(ty.to_be_bytes());
@@ -136,7 +140,6 @@ fn wkb_of_other_programs_gives_each_vertex_its_values() {
         (0x8000_0001, &[1.0, 2.0, 3.0], zm(Some(3.0), None)),
         (0x4000_0001, &[1.0, 2.0, 4.0], zm(None, Some(4.0))),
         (3001, &[1.0, 2.0, f64::NAN, 4.0], zm(None, Some(4.0))),
-        (1001, &[1.0, 2.0, f64::INFINITY], None),
         (1, &[1.0, 2.0], None),
     ] {
         let read = shape(&point(ty, values));
@@ -158,4 +161,53 @@ fn wkb_of_other_programs_gives_each_vertex_its_values() {
     // What reading it needs room for holds the geometry twice and its values.
     let held = kept.held_bytes();
     assert!(wkb::shape_workspace(&collection) >= held, "{held}");
+}
+
+/// An infinite height or measure is read as missing, and each reader says how many features had
+/// one, once; a file without any says nothing (which [`read`] checks).
+#[test]
+fn infinite_heights_and_measures_are_said() {
+    let point = |z: f64, m: f64| {
+        let mut b = vec![1];
+        b.extend(3001u32.to_le_bytes());
+        [1.0, 2.0, z, m].iter().for_each(|v| b.extend(v.to_le_bytes()));
+        b
+    };
+    let flat = || Some(Shape::with_zm(Geometry::Point(c(1.0, 2.0)), Zm::new(Some(vec![3.0]), Some(vec![4.0])).unwrap()).unwrap());
+    let (_dir, path) = write(vec![flat(), flat(), flat()], GeometryType::Point);
+    let conn = Connection::open(&path).unwrap();
+    // Without the triggers, which call functions only GeoPackage software defines.
+    let triggers: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'trigger'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .collect::<rusqlite::Result<_>>()
+        .unwrap();
+    triggers.iter().for_each(|t| conn.execute_batch(&format!("DROP TRIGGER \"{t}\"")).unwrap());
+    let heights = |path: &Path| read(path).iter().map(|f| f.as_row().zm().cloned()).collect::<Vec<_>>();
+    assert_eq!(heights(&path), vec![Zm::new(Some(vec![3.0]), Some(vec![4.0])).ok(); 3]);
+    for (id, body) in [(1, point(f64::INFINITY, 4.0)), (2, point(f64::NEG_INFINITY, f64::INFINITY))] {
+        let g = Geometry::Point(c(1.0, 2.0));
+        conn.execute("UPDATE t SET geom = ?1 WHERE rowid = ?2", rusqlite::params![super::header_blob(&body, &g.extent(), 4326), id])
+            .unwrap();
+    }
+    drop(conn);
+    let wanted = [Zm::new(None, Some(vec![4.0])).ok(), None, Zm::new(Some(vec![3.0]), Some(vec![4.0])).ok()];
+    let said = |notes: &crate::loss::Notes| {
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedZm));
+        assert_eq!(notes[0].text, "2 features had infinite Z or M values (heights or measures), which are read as missing");
+    };
+    let all = Request { extent: None, limit: usize::MAX, own: None };
+    let own = GpkgSource::open(&path, None).unwrap();
+    let mem = GpkgMemSource::open_shared(Shared(std::sync::Arc::new(std::fs::read(&path).unwrap())), None).unwrap();
+    for src in [&own as &dyn FeatureSource, &mem] {
+        let batch = src.read(&all).unwrap();
+        assert_eq!(batch.features.iter().map(|f| f.as_row().zm().cloned()).collect::<Vec<_>>(), wanted);
+        said(&batch.notes);
+        said(&src.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap().notes);
+    }
+    let table = super::edit::EditTable::open(&path, "t").unwrap();
+    said(&table.read_editable(10).unwrap().notes);
 }

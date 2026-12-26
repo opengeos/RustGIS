@@ -524,7 +524,7 @@ fn gdal_reads_and_writes_the_heights_and_measures_of_our_exports() {
         let path = file.display().to_string();
         let text = ogr2ogr(&["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"]);
         assert!(text.contains(" ZM (") && text.contains("(1 1 0 10,2 2 -7.5 20)"), "{path}: {text}");
-        assert!(text.contains("5 1") && text.contains("6 2"), "{path}: {text}");
+        assert!(text.contains("LINESTRING ((5 1,6 2))"), "{path}: {text}");
         let theirs = file.with_extension("theirs.gpkg");
         ogr2ogr(&[theirs.display().to_string().as_str(), &path]);
         let (read, _) = crate::io::read_path(&theirs).unwrap();

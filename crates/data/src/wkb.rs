@@ -29,14 +29,17 @@ pub(crate) fn decode_with_empty(bytes: &[u8]) -> Option<Option<Geometry>> {
 }
 
 /// `geometry`, which [`decode`] read from `bytes`, with the heights and measures `bytes` gives its
-/// vertices. One that isn't a number (NaN or infinite) is none, and a geometry whose every height
-/// is none has no heights, likewise measures. `None` when there is no memory for them.
-pub(crate) fn shape(geometry: Geometry, bytes: &[u8]) -> Option<Shape> {
+/// vertices, and whether `bytes` has an infinite one, for the caller to say
+/// ([`crate::loss::Notes::count_infinite_zm`]). One that isn't a number (NaN or infinite) is none,
+/// and a geometry whose every height is none has no heights, likewise measures. `None` when there
+/// is no memory for them.
+pub(crate) fn shape(geometry: Geometry, bytes: &[u8]) -> Option<(Shape, bool)> {
     if !has_zm(bytes) {
-        return Some(Shape::flat(geometry));
+        return Some((Shape::flat(geometry), false));
     }
-    let values = Reader::of_values(bytes).geometry(0)??;
-    shape_of(geometry, values)
+    let mut reader = Reader::of_values(bytes);
+    let values = reader.geometry(0)??;
+    Some((shape_of(geometry, values)?, reader.infinite))
 }
 
 /// `geometry` with the heights and measures in `values`: the geometry read again by
@@ -395,7 +398,8 @@ pub(crate) fn decode_parts(bytes: &[u8]) -> Option<(Geometry, bool)> {
 /// is what it kept), as one geometry of each other kind (points, lines, polygons), and whether any
 /// part is still left out: one that can't be used ([`UNUSABLE`]), or one a multipart geometry of
 /// another kind holds, counted by its parts. With `zm`, each with the heights and measures of its
-/// vertices. `None` when malformed.
+/// vertices, an infinite one none ([`shape`] tells of those of every member). `None` when
+/// malformed.
 pub(crate) fn other_kinds(bytes: &[u8], kept: &Geometry, zm: bool) -> Option<(Vec<Shape>, bool)> {
     let of_kind = |mut reader: Reader<'_>| {
         let mut members = Vec::new();
@@ -410,11 +414,11 @@ pub(crate) fn other_kinds(bytes: &[u8], kept: &Geometry, zm: bool) -> Option<(Ve
         }
         Some(others)
     };
-    let others = of_kind(Reader::new(bytes))?;
+    let others: Vec<Geometry> = of_kind(Reader::new(bytes))?;
     let given = others.iter().chain([kept]).map(part_count).sum::<usize>();
     let unusable = Reader::new(bytes).kinds(0)? & UNUSABLE != 0;
     let others = if zm && has_zm(bytes) {
-        let values = of_kind(Reader::of_values(bytes))?;
+        let values = of_kind(Reader::of_values(bytes)).filter(|values| values.len() == others.len())?;
         others.into_iter().zip(values).map(|(g, values)| shape_of(g, values)).collect::<Option<_>>()?
     } else {
         others.into_iter().map(Shape::flat).collect()
@@ -473,6 +477,8 @@ struct Reader<'a> {
     pos: usize,
     /// Read each vertex's height and measure in place of its x and y ([`Reader::of_values`]).
     values: bool,
+    /// Whether one of those heights and measures was infinite.
+    infinite: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -486,14 +492,14 @@ struct Head {
 
 impl<'a> Reader<'a> {
     fn new(bytes: &'a [u8]) -> Self {
-        Self { b: bytes, pos: 0, values: false }
+        Self { b: bytes, pos: 0, values: false, infinite: false }
     }
 
     /// A reader whose geometries hold, for each vertex they keep, its height as x and its measure
     /// as y, NaN for one it hasn't. What it keeps is chosen by the vertices' own places, as
     /// [`Reader::new`]'s is, so both give geometries laid out alike.
     fn of_values(bytes: &'a [u8]) -> Self {
-        Self { b: bytes, pos: 0, values: true }
+        Self { b: bytes, pos: 0, values: true, infinite: false }
     }
 
     fn left(&self) -> usize {
@@ -614,9 +620,13 @@ impl<'a> Reader<'a> {
     }
 
     /// The height and measure, as x and y, of the vertex in `ch`; NaN for one it hasn't or that
-    /// isn't a number.
-    fn values_at(ch: &[u8], h: Head) -> Coord {
-        let at = |has: bool, off: usize| has.then(|| f64_at(ch, off, h.little)).flatten().filter(|v| v.is_finite()).unwrap_or(f64::NAN);
+    /// isn't a number, noting an infinite one ([`Reader::infinite`]).
+    fn values_at(&mut self, ch: &[u8], h: Head) -> Coord {
+        let mut at = |has: bool, off: usize| {
+            let value = has.then(|| f64_at(ch, off, h.little)).flatten();
+            self.infinite |= value.is_some_and(f64::is_infinite);
+            value.filter(|v| v.is_finite()).unwrap_or(f64::NAN)
+        };
         Coord::new(at(h.z, 16), at(h.m, if h.z { 24 } else { 16 }))
     }
 
@@ -633,7 +643,7 @@ impl<'a> Reader<'a> {
         for ch in run.chunks_exact(stride) {
             let c = Coord::new(f64_at(ch, 0, h.little)?, f64_at(ch, 8, h.little)?);
             finite &= c.is_finite();
-            v.push(if self.values { Self::values_at(ch, h) } else { c });
+            v.push(if self.values { self.values_at(ch, h) } else { c });
         }
         Some((v, finite))
     }
@@ -875,7 +885,7 @@ impl<'a> Reader<'a> {
             1 => {
                 let start = self.pos;
                 let c = self.coord(h)?;
-                let kept = if self.values { Self::values_at(self.b.get(start..self.pos)?, h) } else { c };
+                let kept = if self.values { self.values_at(self.b.get(start..self.pos)?, h) } else { c };
                 // An empty point is NaN, NaN.
                 Some(c.is_finite().then_some(Geometry::Point(kept)))
             }
@@ -1079,7 +1089,8 @@ mod tests {
             holding(7, &[holding(4, &[flat.clone(), tall])]),
         ] {
             assert!(has_zm(&bytes));
-            let shape = shape(decode(&bytes).unwrap(), &bytes).unwrap();
+            let (shape, infinite) = shape(decode(&bytes).unwrap(), &bytes).unwrap();
+            assert!(!infinite);
             let z = shape.zm().and_then(Zm::z).unwrap();
             assert!(z.len() == 2 && z[0].is_nan() && z[1] == 5.0, "{z:?}");
         }

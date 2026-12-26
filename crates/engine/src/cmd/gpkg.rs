@@ -146,6 +146,9 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(note) = rustgis_data::source::part_kept_note(editable.part_kept) {
             s.say(note.map_text(|note| format!("{name}: {note}; {PARTS_KEPT}")));
         }
+        for note in editable.notes {
+            s.say(note.prefixed(&name));
+        }
         if !editable.writable {
             s.notify(format!("{name}: the file is read-only, so edits can't be saved to it"), false);
         }
@@ -375,8 +378,9 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                     let own = row.as_row().zm();
                     if only_here(local, own.is_some_and(|zm| zm.z().is_some()), own.is_some_and(|zm| zm.m().is_some())) {
                         replaced_zm += 1;
-                        without_zm.remove(&local.id());
                     }
+                    // Whatever the save left out isn't in the layer any more.
+                    without_zm.remove(&local.id());
                 } else {
                     // Those the table was given are its own to hold: gone from the row read back, a
                     // trigger took them, and the layer has the row as the table does.
@@ -548,6 +552,7 @@ pub(super) fn read_candidate(name: &str, edit: &rustgis_map::source::GpkgEdit) -
     if let Some(note) = rustgis_data::source::part_kept_note(editable.part_kept) {
         notes.push(note.map_text(|note| format!("{note}; {PARTS_KEPT}")));
     }
+    notes.extend(editable.notes.into_vec());
     if !editable.writable {
         notes.push("the file is read-only, so edits can't be saved to it");
     }
