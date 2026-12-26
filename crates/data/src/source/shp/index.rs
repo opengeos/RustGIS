@@ -757,7 +757,7 @@ fn box_from_points(shp: &mut Option<super::Cursor>, buf: &mut Vec<u8>, path: &Pa
 /// without a `.shx`, in file order. A `.shx` that can't be followed is said, and file order taken.
 fn scan(path: &Path, len: u64, visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>) -> Result<(u32, bool, Vec<crate::loss::Note>)> {
     let mut notes = Vec::new();
-    let (order, capacity) = match shx_order(path)? {
+    let (order, capacity) = match shx_order(path, len)? {
         Shx::None => (None, BUFFER),
         Shx::Unusable(note) => {
             notes.push(note);
@@ -800,7 +800,7 @@ enum Shx {
 
 /// The `.shx` beside the `.shp` at `path`, checked as a whole read reads one (its file code, and a
 /// length its file holds) and gone through once, for how often it moves back.
-fn shx_order(path: &Path) -> Result<Shx> {
+fn shx_order(path: &Path, len: u64) -> Result<Shx> {
     let Some(at) = shx_path(path) else { return Ok(Shx::None) };
     crate::open_guard::check(&at)?;
     let unusable = |why: String| Ok(Shx::Unusable(crate::sidecar::record_order_note(&why)));
@@ -831,8 +831,14 @@ fn shx_order(path: &Path) -> Result<Shx> {
             return unusable("is cut short".into());
         }
         let (at, content) = (place_of(&entry, 0), place_of(&entry, 4));
+        // A place the `.shp` doesn't hold is skipped when read, never moved to: it neither moves
+        // the read back nor says where the next record would be.
+        let next = at.saturating_add(8).saturating_add(content);
+        if at < 100 || next > len {
+            continue;
+        }
         back += u64::from(at < end);
-        end = at.saturating_add(8).saturating_add(content);
+        end = next;
     }
     shx.seek(std::io::SeekFrom::Start(100))?;
     Ok(Shx::Follow { order: Order { shx, left }, back })
@@ -1271,6 +1277,36 @@ mod tests {
         let note = note.expect("expected a cut-short .shx note");
         assert_eq!(note.loss, Some(crate::loss::LossCode::DroppedFeature));
         assert!(note.contains("the .shx couldn't be read from record 1; the rest are left out"), "{note:?}");
+    }
+
+    /// A `.shx` entry at a place the `.shp` doesn't hold is skipped when read, never moved to: it
+    /// doesn't count as a move back, so one bad entry in a `.shx` in order doesn't shrink the read
+    /// buffer for the rest of the scan.
+    #[test]
+    fn a_shx_place_past_the_file_isnt_a_move_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pts.shp");
+        let mut ds = Dataset::new("pts", GeometryType::Point, vec![]);
+        for i in 0..6 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![]);
+        }
+        crate::io::write_path(&ds, &path).unwrap();
+        let len = std::fs::metadata(&path).unwrap().len();
+        let back = || match shx_order(&path, len).unwrap() {
+            Shx::Follow { back, .. } => back,
+            _ => panic!("the .shx is followed"),
+        };
+        assert_eq!(back(), 0, "in order");
+        // The third entry's place past the end of the `.shp`.
+        let shx = path.with_extension("shx");
+        let mut bytes = std::fs::read(&shx).unwrap();
+        bytes[116..120].copy_from_slice(&i32::MAX.to_be_bytes());
+        std::fs::write(&shx, &bytes).unwrap();
+        assert_eq!(back(), 0, "a place past the file");
+        // Before the records.
+        bytes[116..120].copy_from_slice(&10i32.to_be_bytes());
+        std::fs::write(&shx, &bytes).unwrap();
+        assert_eq!(back(), 0, "a place before the records");
     }
 
     /// Canceled while the records are scanned, an index build stops the open: no scan in its

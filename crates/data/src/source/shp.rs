@@ -209,10 +209,25 @@ impl ShpSource {
         drop(f);
         let index = index::Index::open(path, shp_len, &mut notes)?;
         if table.rows != index.count {
-            notes.push(if index.by_shx {
+            let matched = if index.by_shx {
                 format!("the .shx lists {} shapes and the .dbf {} rows; rows are matched by the .shx's order", index.count, table.rows)
             } else {
                 format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows)
+            };
+            // Rows past the last shape aren't read; shapes past the last row are kept without
+            // attributes.
+            notes.push(if table.rows > index.count {
+                let left = table.rows - index.count;
+                crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedFeature,
+                    format!("{matched}: the {left} row(s) past the last shape are left out"),
+                )
+            } else {
+                let bare = index.count - table.rows;
+                crate::loss::Note::loss(
+                    crate::loss::LossCode::DroppedValue,
+                    format!("{matched}: the {bare} shape(s) past the last row have no attributes"),
+                )
             });
         }
         let prj = if crs.is_none() { files.existing("prj").map(crate::raster::read_prj_file).transpose()?.flatten() } else { None };
@@ -729,13 +744,25 @@ impl FeatureSource for ShpSource {
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
-        let shx = index::shx_path(&self.shp);
-        if let Some(shx) = &shx {
-            self.guard.check(shx)?;
-        }
-        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf), shx.as_deref().and_then(Stamp::of)];
+        // The `.shx` found at opening, looked at by itself: this runs for each drawn layer on each
+        // frame, where listing the folder would cost a read of all of it.
+        let shx = match &self.shx {
+            Some(shx) => {
+                self.guard.check(shx)?;
+                match (std::fs::symlink_metadata(shx), &self.stamps[2], Stamp::of(shx)) {
+                    (Err(_), _, _) => false,
+                    (Ok(_), Some(was), Some(now)) => *was == now,
+                    // No usable `.shx` (a link to nothing, say), as at opening: it still isn't.
+                    // One there without a version is no more trusted than a `.shp` without one.
+                    (Ok(_), None, None) => std::fs::metadata(shx).is_err(),
+                    (Ok(_), _, _) => false,
+                }
+            }
+            // None at opening: one come since, under the spellings a writer gives it.
+            None => !["shx", "SHX"].iter().any(|e| self.shp.with_extension(e).symlink_metadata().is_ok()),
+        };
         let [shp, dbf, _] = &self.stamps;
-        Ok(shp.is_some() && dbf.is_some() && (shx.is_none() || now[2].is_some()) && shx == self.shx && now == self.stamps)
+        Ok(shp.is_some() && dbf.is_some() && shx && Stamp::of(&self.shp) == *shp && Stamp::of(&self.dbf) == *dbf)
     }
     /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
     /// Counts scanned records and checks Cancel before filtering them.

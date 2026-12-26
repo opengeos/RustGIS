@@ -1608,4 +1608,82 @@ fn a_scan_that_finds_the_shx_changed_since_opening_is_refused() {
     bytes[..4].fill(0);
     std::fs::write(shp.with_extension("shx"), &bytes).unwrap();
     refused(&source);
+    // Cut short: the scan would end early and the read be taken as whole.
+    set_shx(&shp, &entries);
+    let source = opened();
+    let bytes = std::fs::read(shp.with_extension("shx")).unwrap();
+    std::fs::write(shp.with_extension("shx"), &bytes[..bytes.len() - 16]).unwrap();
+    refused(&source);
+}
+
+/// Whether a source is as it was opened is asked for each drawn layer on each frame: it looks at
+/// the `.shx` found at opening by itself, never listing the folder, and a `.shx` that was no usable
+/// file at opening (a link to nothing) and still isn't leaves it unchanged, so the layer isn't
+/// drawn again on every frame. One come since, or the one there changed, still changes it.
+#[cfg(unix)]
+#[test]
+fn whether_a_shapefile_is_as_opened_looks_at_its_shx_without_listing_the_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let open = || cache::with_index_dir(tmp.path().join("cache"), || ShpSource::open_path(&shp, "sq")).unwrap();
+    let source = open();
+    let before = crate::sidecar::listings();
+    for _ in 0..100 {
+        assert!(source.same_as_opened().unwrap());
+    }
+    assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+    set_shx(&shp, &shx_entries(&shp).into_iter().rev().collect::<Vec<_>>());
+    assert!(!source.same_as_opened().unwrap(), "the .shx changed");
+
+    // A link to nothing at opening: unchanged while it stays so.
+    std::fs::remove_file(shp.with_extension("shx")).unwrap();
+    std::os::unix::fs::symlink(tmp.path().join("gone.shx"), shp.with_extension("shx")).unwrap();
+    let source = open();
+    let before = crate::sidecar::listings();
+    for _ in 0..100 {
+        assert!(source.same_as_opened().unwrap(), "no usable .shx, as at opening");
+    }
+    assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+    squares(&tmp.path().join("gone.shp"));
+    assert!(!source.same_as_opened().unwrap(), "the link reaches a .shx now");
+
+    // None at opening: one come since changes it, without a listing.
+    std::fs::remove_file(shp.with_extension("shx")).unwrap();
+    let source = open();
+    let before = crate::sidecar::listings();
+    assert!(source.same_as_opened().unwrap());
+    std::fs::copy(tmp.path().join("gone.shx"), shp.with_extension("shx")).unwrap();
+    assert!(!source.same_as_opened().unwrap(), "a .shx come since");
+    assert_eq!(crate::sidecar::listings(), before, "no folder listed");
+}
+
+/// A `.dbf` with other than one row a shape says so with its code: rows past the last shape are
+/// left out (`dropped.feature`), shapes past the last row have no attributes (`dropped.value`).
+/// Rows and shapes that pair say nothing.
+#[test]
+fn a_streamed_shapefile_codes_rows_and_shapes_that_dont_pair() {
+    use crate::loss::LossCode;
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let count_note =
+        |s: &ShpSource| s.info().notes.iter().find(|n| n.contains(" rows; rows are matched by ")).map(|n| (n.loss, n.text.clone()));
+    let open = |cache: &str| cache::with_index_dir(tmp.path().join(cache), || ShpSource::open_path(&shp, "sq")).unwrap();
+    assert_eq!(count_note(&open("a")), None, "they pair");
+    // The `.dbf` says 9 rows: the last shape has none.
+    let dbf = shp.with_extension("dbf");
+    let mut bytes = std::fs::read(&dbf).unwrap();
+    bytes[4..8].copy_from_slice(&9u32.to_le_bytes());
+    std::fs::write(&dbf, &bytes).unwrap();
+    let (loss, text) = count_note(&open("b")).unwrap();
+    assert_eq!(loss, Some(LossCode::DroppedValue), "{text}");
+    assert!(text.ends_with("the 1 shape(s) past the last row have no attributes"), "{text}");
+    // The `.shx` lists 8: the last two rows have no shape.
+    bytes[4..8].copy_from_slice(&10u32.to_le_bytes());
+    std::fs::write(&dbf, &bytes).unwrap();
+    set_shx(&shp, &shx_entries(&shp)[..8]);
+    let (loss, text) = count_note(&open("c")).unwrap();
+    assert_eq!(loss, Some(LossCode::DroppedFeature), "{text}");
+    assert!(text.ends_with("the 2 row(s) past the last shape are left out"), "{text}");
 }

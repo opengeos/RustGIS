@@ -351,9 +351,22 @@ fn probe(path: &Path, ext: &str, upper: bool, seen: &mut Vec<Identity>, part: &m
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many folders [`list`] has listed on this thread (tests only).
+#[cfg(test)]
+pub(crate) fn listings() -> usize {
+    LISTINGS.with(std::cell::Cell::get)
+}
+
 /// The names in `path`'s folder whose stem is `path`'s in any ASCII case; an error when the
 /// folder holds more than `limit` entries, which it stops at (`true`), or can't be listed (`false`).
 fn list(path: &Path, limit: usize) -> Result<Vec<std::ffi::OsString>, bool> {
+    #[cfg(test)]
+    LISTINGS.with(|n| n.set(n.get() + 1));
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let stem = path.file_stem().ok_or(false)?.as_encoded_bytes();
     let mut entries = Vec::new();
