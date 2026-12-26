@@ -1114,6 +1114,11 @@ fn decode_float_coverage_tile(blob: &[u8], expected_w: u32, expected_h: u32, lim
     if !matches!(dec.colortype().ok()?, tiff::ColorType::Gray(_)) {
         return None;
     }
+    // GeoPackage tiled gridded coverages do not use WebP compression; refuse it before decoding
+    // rather than relying on the `tiff` crate's sample-count check.
+    if super::webp::is_webp(&mut dec) {
+        return None;
+    }
     let expected = (w as usize).checked_mul(h as usize)?;
     let out: Vec<f64> = match dec.read_image().ok()? {
         tiff::decoder::DecodingResult::F32(v) => v.into_iter().map(f64::from).collect(),

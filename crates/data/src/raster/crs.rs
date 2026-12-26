@@ -2274,7 +2274,9 @@ impl Terrio {
                 let slack = 5.0 / unit + 1e-7 * c.x.abs().max(c.y.abs());
                 // Van der Grinten's own formula loses its digits near the centre, PROJ's too (6 m
                 // off 50 km out, 900 m at 10 km), where its inverse doesn't: no edge is near there.
-                let centred = p.method == "vandg" && (c.x - p.x_0 / unit).hypot(c.y - p.y_0 / unit) * unit < 0.02 * p.a;
+                let (e0, n0) = (self.lon_sign * p.x_0 / unit, self.lat_sign * p.y_0 / unit);
+                let (cx, cy) = if self.lat_first { (n0, e0) } else { (e0, n0) };
+                let centred = p.method == "vandg" && (c.x - cx).hypot(c.y - cy) * unit < 0.02 * p.a;
                 let lands = |(fx, fy): (f64, f64)| (fx - c.x).abs() <= slack && (fy - c.y).abs() <= slack;
                 if !centred && !forward.transform(x, y).is_ok_and(lands) {
                     return None;
@@ -4312,6 +4314,16 @@ mod tests {
         let t = |def: &str| Crs::parse(def).unwrap().transformer().unwrap();
         let p = t("+proj=vandg +R=6371000 +units=m +no_defs").to_lonlat(Coord::new(1000.0, 1000.0)).unwrap();
         assert!((p.x - 0.008993216).abs() < 1e-8 && (p.y - 0.008993216).abs() < 1e-8, "{p:?}");
+        // Reversed and north-first axes with unequal false offsets measure the centre exemption in
+        // native axes.
+        let p_wsu = t("+proj=vandg +R=6371000 +units=m +axis=wsu +x_0=1000000 +y_0=2000000 +no_defs")
+            .to_lonlat(Coord::new(-1001000.0, -2001000.0))
+            .unwrap();
+        assert!((p_wsu.x - 0.008993216).abs() < 1e-8 && (p_wsu.y - 0.008993216).abs() < 1e-8, "{p_wsu:?}");
+        let p_neu = t("+proj=vandg +R=6371000 +units=m +axis=neu +x_0=1000000 +y_0=2000000 +no_defs")
+            .to_lonlat(Coord::new(2001000.0, 1001000.0))
+            .unwrap();
+        assert!((p_neu.x - 0.008993216).abs() < 1e-8 && (p_neu.y - 0.008993216).abs() < 1e-8, "{p_neu:?}");
         // Both edges of Goode's cuts: the pieces' own coordinates there, and a centimetre inside.
         let goode = t("+proj=igh +R=6371000 +units=m +no_defs");
         for (cut, lats) in [(-40.0, 1..90), (-100.0, -89..0), (-20.0, -89..0), (80.0, -89..0)] {
