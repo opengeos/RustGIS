@@ -735,7 +735,7 @@ impl FeatureSource for ShpSource {
         }
         let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf), shx.as_deref().and_then(Stamp::of)];
         let [shp, dbf, _] = &self.stamps;
-        Ok(shp.is_some() && dbf.is_some() && shx == self.shx && now == self.stamps)
+        Ok(shp.is_some() && dbf.is_some() && (shx.is_none() || now[2].is_some()) && shx == self.shx && now == self.stamps)
     }
     /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
     /// Counts scanned records and checks Cancel before filtering them.

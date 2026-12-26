@@ -1408,7 +1408,7 @@ fn shx_appearance_and_pre_epoch_timestamps_invalidate_state() {
         let t1 = std::time::UNIX_EPOCH - std::time::Duration::from_secs(20);
         let t2 = std::time::UNIX_EPOCH - std::time::Duration::from_secs(10);
         let set_time = |t: std::time::SystemTime| {
-            let _ = std::fs::File::options().write(true).open(&shx_path).unwrap().set_modified(t);
+            std::fs::File::options().write(true).open(&shx_path).unwrap().set_modified(t).unwrap();
         };
         set_time(t1);
         let first = in_place_as_whole(&path);
