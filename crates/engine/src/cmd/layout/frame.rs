@@ -453,9 +453,9 @@ pub(in crate::cmd::layout) fn basis_text(l: &Layout, m: &rustgis_map::Map, b: &B
     let cam = rustgis_map::layout::frame_camera(m, b.center, b.scale, 0.0, 0.0);
     let ratio = crate::render::layout::scale_ratio_text(b.scale, l.decimal_comma);
     let filled = |t: &str| crate::render::layout::expand(&t.replace("{scale}", &ratio), l, &info, Some((m, cam)));
-    // Each part of a marked text filled in by itself, so a token a mark breaks is none.
+    // The parts of a marked text as the page fills them in, in one pass over a layer's figures.
     let text =
-        if b.markup { rustgis_map::layout::read_markup(&b.text).parts.iter().map(|p| filled(&p.text)).collect() } else { filled(&b.text) };
+        if b.markup { crate::render::layout::filled_parts(&b.text, filled).into_iter().map(|p| p.text).collect() } else { filled(&b.text) };
     b.case.kept().apply(text)
 }
 

@@ -293,3 +293,65 @@ fn a_clear_part_draws_nothing_and_loses_nothing() {
     assert_eq!(blue("{color=#A8431F00}mm{/color}"), 0);
     assert!(svg(&page("a{color=#A8431F00}mm{/color}", true, halo)).contains(r#"<tspan fill="none" stroke="none">mm</tspan>"#));
 }
+
+/// The wrap stops at the line past the limit: ink after a clear one is still told, and a clear
+/// rest isn't.
+#[test]
+fn ink_past_a_clear_last_line_is_told() {
+    let wrapped = |k: &mut ElementKind| {
+        if let ElementKind::Text { wrap, size, .. } = k {
+            (*wrap, *size) = (true, 2.0);
+        }
+    };
+    let told = |end: &str| {
+        let text = format!("{{color=#00000000}}{}{{/color}}{end}", "x\n".repeat(230));
+        let mut l = page(&text, true, wrapped);
+        l.elements[0].h = 2000.0;
+        text_losses(&l, &[], 96.0, &PageInfo::default())
+    };
+    let losses = told("seen");
+    assert!(losses.len() == 1 && losses[0].past_limit && losses[0].at_least && losses[0].left_out == 1, "{losses:?}");
+    assert_eq!(told("{color=#A8431F00}clear{/color}"), []);
+}
+
+/// A spread line that ends in a clear part reaches off the page only where its ink does.
+#[test]
+fn a_spread_line_is_off_the_page_by_its_ink() {
+    let losses = |last: &str| {
+        let text = format!("one two {{color={last}}}three{{/color}} moremore");
+        let mut l = page(&text, true, |k| {
+            if let ElementKind::Text { wrap, justify, .. } = k {
+                (*wrap, *justify) = (true, true);
+            }
+        });
+        // The box's right edge, where the word is spread to, is 2 mm off the page.
+        l.elements[0].x = 62.0;
+        text_losses(&l, &[], 96.0, &PageInfo::default()).iter().filter(|t| t.off_page).count()
+    };
+    let d = marked("one two three moremore", true, TextCase::None, plain().justified(true));
+    assert_eq!((d.s.lines().next(), d.spread.first()), (Some("one two three"), Some(&true)));
+    assert_eq!((losses("#A8431F"), losses("#A8431F00")), (1, 0));
+}
+
+/// A part that shows in a clear text has the text's halo, which its clear parts don't.
+#[test]
+fn a_part_that_shows_in_a_clear_text_has_its_halo() {
+    let set = |k: &mut ElementKind| {
+        if let ElementKind::Text { color, halo, .. } = k {
+            *color = Rgba::rgb(0, 0, 0).with_alpha(0);
+            (halo.on, halo.color, halo.width) = (true, Some(Rgba::rgb(0, 0, 255)), 2.0);
+        }
+    };
+    let blue = |text: &str| {
+        let pm = drawn(&page(text, true, set));
+        pm.pixels().iter().filter(|p| p.red() < 100 && p.blue() > 200).count()
+    };
+    let alone = blue("{color=#A8431F}mm{/color}");
+    assert!(alone > 100, "{alone}");
+    assert_eq!(blue("{color=#A8431F}mm{/color} mmm"), alone);
+    assert_eq!(blue("mm"), 0);
+    let out = svg(&page("{color=#A8431F}mm{/color} n", true, set));
+    let halo = out.split("aria-hidden").nth(1).unwrap().split("</g>").next().unwrap();
+    assert!(halo.contains(r#" fill="none" stroke="none" stroke-width"#), "{halo}");
+    assert!(halo.contains(r##"<tspan fill="#0000ff" stroke="#0000ff">mm</tspan>"##), "{halo}");
+}

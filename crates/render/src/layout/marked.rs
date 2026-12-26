@@ -1,7 +1,7 @@
 //! A layout text as it is drawn, its lines in one look or, its marks read (#5198), in several.
 
 use super::*;
-use rustgis_map::layout::{MarkLook, read_markup};
+use rustgis_map::layout::{MarkLook, MarkedPart, read_markup};
 use std::ops::Range;
 
 /// Where a part of a line ends, in bytes, and its look.
@@ -19,6 +19,8 @@ pub(crate) struct DrawnText {
     pub(crate) spread: Vec<bool>,
     /// The looks of each line's parts, by index: none for a text without marks.
     pub(crate) looks: Vec<Vec<PartLook>>,
+    /// The looks of the parts with letters after the last of the lines, where the wrap stopped.
+    pub(crate) rest: Vec<MarkLook>,
 }
 
 impl DrawnText {
@@ -130,10 +132,7 @@ impl<'a> Line<'a> {
                 let ink = text::styled_bounds(p.text, px, p.face, spacing)?;
                 Rect::from_ltrb(ink.left() + p.pen, ink.top() + p.down, ink.right() + p.pen, ink.bottom() + p.down)
             })
-            .reduce(|a, b| {
-                let (l, t) = (a.left().min(b.left()), a.top().min(b.top()));
-                Rect::from_ltrb(l, t, a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a)
-            })
+            .reduce(around)
     }
 
     /// [`text::styled_extent`] of the line.
@@ -145,6 +144,51 @@ impl<'a> Line<'a> {
 /// Whether a text whose own colour doesn't show has a part marked in one that does, filled.
 pub(super) fn marked_shows(t: &str, fill: TextFill) -> bool {
     fill.kept() != TextFill::None && read_markup(t).parts.iter().any(|p| p.look.color.is_some_and(|c| c.a() > 0))
+}
+
+/// The parts of the marked text `t` (#5198), their tokens filled in by `filled` ([`expand`]): a
+/// token a mark breaks is none. Filled in together, so a layer's figures are read in one pass
+/// however many parts show them; each by itself when a value holds the separator.
+pub fn filled_parts(t: &str, filled: impl Fn(&str) -> String) -> Vec<MarkedPart> {
+    let mut parts = read_markup(t).parts;
+    let tokens: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].text.contains('{')).collect();
+    if tokens.is_empty() {
+        return parts;
+    }
+    let all = filled(&tokens.iter().map(|&i| parts[i].text.as_str()).collect::<Vec<_>>().join(&PART.to_string()));
+    let each: Vec<String> = all.split(PART).map(str::to_string).collect();
+    let each = if each.len() == tokens.len() { each } else { tokens.iter().map(|&i| filled(&parts[i].text)).collect() };
+    for (i, text) in tokens.into_iter().zip(each) {
+        parts[i].text = text;
+    }
+    parts
+}
+
+/// The colour a text of `base` takes its halo for: its own, or, clear, that of the first of its
+/// parts (`own`, none in the text's) that shows.
+pub(crate) fn halo_ink(base: Rgba, mut own: impl Iterator<Item = Option<Rgba>>) -> Rgba {
+    if base.a() > 0 { base } else { own.find_map(|c| c.filter(|c| c.a() > 0)).unwrap_or(base) }
+}
+
+/// [`Line::bounds_of`] a line spread in `pieces` ([`spread_line`]), from the box's left edge.
+pub(super) fn spread_bounds(
+    pieces: &[(Line, f32)],
+    px: f32,
+    face: text::Face,
+    spacing: f32,
+    shows: impl Fn(Option<Rgba>) -> bool,
+) -> Option<Rect> {
+    let placed = |(piece, pen): &(Line, f32)| {
+        let ink = piece.bounds_of(px, face, spacing, &shows)?;
+        Rect::from_ltrb(ink.left() + pen, ink.top(), ink.right() + pen, ink.bottom())
+    };
+    pieces.iter().filter_map(placed).reduce(around)
+}
+
+/// The rectangle round both.
+fn around(a: Rect, b: Rect) -> Rect {
+    let (l, t) = (a.left().min(b.left()), a.top().min(b.top()));
+    Rect::from_ltrb(l, t, a.right().max(b.right()), a.bottom().max(b.bottom())).unwrap_or(a)
 }
 
 /// A text element's lines as they are drawn, `t` its text as typed: its marks read when `markup`
@@ -164,21 +208,9 @@ pub(crate) fn drawn_text(
 ) -> DrawnText {
     if !markup {
         let (s, spread) = drawn_lines(filled(t), case, wrap, width_mm, size, style);
-        return DrawnText { s, spread, looks: Vec::new() };
+        return DrawnText { s, spread, looks: Vec::new(), rest: Vec::new() };
     }
-    let mut parts = read_markup(t).parts;
-    // Filled in together, so a layer's figures are read in one pass however many parts show them;
-    // each by itself when a value holds the separator.
-    let tokens: Vec<usize> = (0..parts.len()).filter(|&i| parts[i].text.contains('{')).collect();
-    let together = tokens.iter().map(|&i| parts[i].text.as_str()).collect::<Vec<_>>().join(&PART.to_string());
-    if !tokens.is_empty() {
-        let all = filled(&together);
-        let each: Vec<String> = all.split(PART).map(str::to_string).collect();
-        let each = if each.len() == tokens.len() { each } else { tokens.iter().map(|&i| filled(&parts[i].text)).collect() };
-        for (i, text) in tokens.into_iter().zip(each) {
-            parts[i].text = text;
-        }
-    }
+    let parts = filled_parts(t, filled);
     let (mut s, mut looks) = (String::new(), Vec::new());
     // Its case is the whole text's, as a letter's can hang on the ones round it (a word's last
     // sigma), but it is as long whichever, so each part ends where its own case ends it.
@@ -212,7 +244,18 @@ pub(crate) fn drawn_text(
     if !wrap && lines.last().is_some_and(|(line, _)| line.iter().all(|r| r.is_empty())) {
         drawn.push('\n');
     }
+    let mut rest = Vec::new();
+    if lines.len() > MAX_TEXT_LINES {
+        let mut from = lines.last().and_then(|(line, _)| line.last()).map_or(s.len(), |r| r.end);
+        for &(end, look) in &looks {
+            if s.get(from..end).is_some_and(|part| !part.trim().is_empty()) {
+                rest.push(look);
+            }
+            from = from.max(end);
+        }
+    }
     DrawnText {
+        rest,
         s: drawn,
         spread: if style.justify { lines.iter().map(|(_, broken)| *broken).collect() } else { Vec::new() },
         looks: lines.iter().map(|(line, _)| line_looks(&looks, line)).collect(),

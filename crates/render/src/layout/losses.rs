@@ -188,6 +188,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
             let mut spread = Vec::new();
             // The looks a marked text's lines are drawn in (#5198), by index; none for the rest.
             let mut looks = Vec::new();
+            // Those of what its wrap left off past the most lines drawn.
+            let mut rest = Vec::new();
             // `fits`: how many of its lines the element draws, when it decides that itself.
             let (s, size, face, align, spacing, title, broken, fits, block) = match &e.kind {
                 ElementKind::Text {
@@ -216,7 +218,7 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     // Its lines as they are drawn: in its case, a wrapped text's broken to its box.
                     let s;
                     let filled = |t: &str| expand(t, layout, info, first);
-                    DrawnText { s, spread, looks } = drawn_text(t, *markup, filled, *case, *wrap, e.w, *size, style);
+                    DrawnText { s, spread, looks, rest } = drawn_text(t, *markup, filled, *case, *wrap, e.w, *size, style);
                     (
                         s,
                         *size as f32,
@@ -328,7 +330,9 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 // ink ([`crate::report::wrap_lines`]): a long text isn't shaped past its box.
                 if !drawn {
                     let inked = |(part, look): (&str, rustgis_map::layout::MarkLook)| shows(look.color) && !part.trim().is_empty();
-                    if Line::new(line, looks.get(i)).parts().any(inked) {
+                    // The wrap stops at the line past the limit, so what shows after it counts there.
+                    let goes_on = i + 1 == looks.len() && rest.iter().any(|look| shows(look.color));
+                    if Line::new(line, looks.get(i)).parts().any(inked) || goes_on {
                         (cut, left_out) = (true, left_out + 1);
                         if i < 200 {
                             below_box = true;
@@ -341,17 +345,22 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 let line = Line::new(line, looks.get(i));
                 let spaced = spacing * 1.33 * ppp;
                 let ink = line.bounds(px, face, spaced);
+                let pieces = (spread.get(i) == Some(&true)).then(|| spread_line(line, r.width(), px, face, spaced)).flatten();
                 // What of it shows, which a part in a clear colour doesn't.
-                let seen = if looks.is_empty() { ink } else { line.bounds_of(px, face, spaced, shows) };
+                let seen = match &pieces {
+                    _ if looks.is_empty() => ink,
+                    Some(pieces) => spread_bounds(pieces, px, face, spaced, shows),
+                    None => line.bounds_of(px, face, spaced, shows),
+                };
                 // A spread line's ink ends on its box's right edge.
-                let spreads = spread.get(i) == Some(&true) && spread_line(line, r.width(), px, face, spaced).is_some();
+                let to_edge = pieces.is_some() && looks.is_empty();
                 off_page |= ink.zip(seen).is_some_and(|(ink, seen)| {
                     let left = match align {
                         TextAlign::Left => r.x(),
                         TextAlign::Center => r.x() + (r.width() - ink.width()) / 2.0 - ink.left(),
                         TextAlign::Right => r.right() - ink.width() - ink.left(),
                     };
-                    let right = if spreads { r.width() } else { seen.right() };
+                    let right = if to_edge { r.width() } else { seen.right() };
                     let (l, rt, t, b) = (seen.left() - stroke, right + stroke, seen.top() - stroke, seen.bottom() + stroke);
                     let mut corners = [
                         tiny_skia::Point::from_xy(left + l, cy + t),

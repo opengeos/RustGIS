@@ -52,6 +52,7 @@ pub use frame::*;
 pub use grid::*;
 pub use legend::*;
 pub use losses::*;
+pub use marked::filled_parts;
 pub(crate) use marked::*;
 use north::*;
 pub use picture::*;

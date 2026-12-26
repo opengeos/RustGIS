@@ -370,13 +370,13 @@ pub(super) fn text_block<'w>(
         place(line, left, y);
         y += px * 1.25 * style.line_spacing;
     }
-    if let Some(halo) = look.halo.drawn(color) {
+    if let Some(halo) = look.halo.drawn(halo_ink(color, placed.iter().map(|p| p.4))) {
         let mut from = 0;
         for to in runs {
             let run: Vec<_> = placed[from..to]
                 .iter()
                 // A part in a clear colour takes none, as a clear text doesn't.
-                .filter(|(.., own)| own.is_none_or(|c| c.a() > 0))
+                .filter(|(.., own)| own.unwrap_or(color).a() > 0)
                 .map(|&(piece, left, y, face, _)| (piece, left, y, face))
                 .collect();
             text::line_halo_at(pm, &run, px, spacing, halo, ppp as f32);

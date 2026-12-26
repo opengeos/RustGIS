@@ -259,18 +259,24 @@ fn elements(
                 };
                 // Its halo, as a PDF page keeps it (#1815): the text again under itself, filled and
                 // stroked in the halo's colour, in one coat at its alpha, and not read twice.
-                if let Some((behind, width)) = halo.drawn(*color) {
+                let owns = lines.iter().flat_map(|(_, line, _)| line.parts().map(|(_, look)| look.color));
+                if let Some((behind, width)) = halo.drawn(crate::layout::halo_ink(*color, owns)) {
                     let opaque = behind.with_alpha(255);
                     let reach = f64::from(crate::text::halo_reach(width as f32)) * 1.33 / PT_PER_MM;
                     let _ = writeln!(s, r#"<g aria-hidden="true" opacity="{}">"#, num(f64::from(behind.a()) / 255.0));
+                    let haloed = format!("{}{}", paint("fill", opaque), paint("stroke", opaque));
+                    // A part in a clear colour takes none, as a clear text doesn't.
+                    let own = |c: Rgba| match c.a() {
+                        0 => r#" fill="none" stroke="none""#.to_string(),
+                        // Said where the text itself, clear, takes none.
+                        _ if color.a() == 0 => haloed.clone(),
+                        _ => String::new(),
+                    };
                     let stroked = format!(
-                        r#"{}{} stroke-width="{}" stroke-linejoin="round""#,
-                        paint("fill", opaque),
-                        paint("stroke", opaque),
+                        r#"{} stroke-width="{}" stroke-linejoin="round""#,
+                        if color.a() == 0 { own(*color) } else { haloed.clone() },
                         num(2.0 * reach)
                     );
-                    // A part in a clear colour takes none, as a clear text doesn't.
-                    let own = |c: Rgba| if c.a() == 0 { r#" fill="none" stroke="none""#.to_string() } else { String::new() };
                     element(&mut s, &stroked, &own);
                     s.push_str("</g>\n");
                 }
