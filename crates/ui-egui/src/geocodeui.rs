@@ -308,7 +308,8 @@ pub fn find_place(app: &mut RustGisApp, ui: &mut egui::Ui) -> bool {
         let r = ui.add(egui::TextEdit::singleline(&mut app.dialogs.a).hint_text(tl!("A place or an address")).desired_width(330.0));
         // Read before the focus is taken back below: Enter gives it up.
         let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-        // Focus the box when the dialog opens, not every frame (the Server box is typed in too).
+        // Take the focus whenever nothing has it: on opening, and after Enter. A box in use, such as
+        // the Server box, keeps it.
         if ui.memory(|m| m.focused().is_none()) {
             r.request_focus();
         }
@@ -821,7 +822,9 @@ mod tests {
         let first = h.state().ui.geocode.search.as_ref().map(|(_, slot)| slot.clone()).expect("Enter searched");
         assert!(h.state().ui.geocode.searching);
         h.step();
-        assert!(h.ctx.memory(|m| m.focused().is_some()), "the box keeps the focus");
+        h.event(egui::Event::Text("x".into()));
+        h.step();
+        assert!(h.state().dialogs.a.contains('x'), "the place box keeps the focus: {}", h.state().dialogs.a);
         h.key_press(egui::Key::Enter);
         h.step();
         let now = h.state().ui.geocode.search.as_ref().map(|(_, slot)| slot.clone()).unwrap();
