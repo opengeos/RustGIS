@@ -1006,7 +1006,12 @@ mod desktop {
     /// The failure is listed under the `id` asked for, as that is the item that wasn't saved.
     fn check_reread(given: &Value, item: &stac::Item) -> Result<(), String> {
         for (key, read) in [("id", &item.id), ("collection", &item.collection)] {
-            let Some(asked) = given.get(key).and_then(Value::as_str).filter(|a| !a.trim().is_empty()) else { continue };
+            let asked = match given.get(key) {
+                None | Some(Value::Null) => continue,
+                Some(Value::String(asked)) if asked.trim().is_empty() => continue,
+                Some(Value::String(asked)) => asked,
+                Some(_) => return Err(format!("its {key} must be text")),
+            };
             // As given, spaces and all, and cut as the item's own text was when it was read.
             if !read.is_empty() && !asked.chars().take(stac::MAX_TEXT).eq(read.chars()) {
                 return Err(format!("its address now gives the item with {key} '{}', not '{}'", for_message(read), for_message(asked)));
@@ -1376,6 +1381,11 @@ mod desktop {
                 (json!({"id": "asked", "collection": "new"}), "asked: its address now gives the item with id 'other', not 'asked'"),
                 (json!({"id": "other", "collection": "old"}), "other: its address now gives the item with collection 'new', not 'old'"),
             ] {
+                let said = run(given).map(|w| w.answer.to_string()).unwrap_or_else(|e| e);
+                assert!(said.contains(why), "{said}");
+            }
+            for (given, why) in [(json!({"id": 5}), "its id must be text"), (json!({"collection": ["new"]}), "its collection must be text")]
+            {
                 let said = run(given).map(|w| w.answer.to_string()).unwrap_or_else(|e| e);
                 assert!(said.contains(why), "{said}");
             }
