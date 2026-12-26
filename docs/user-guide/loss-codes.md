@@ -208,7 +208,7 @@ A layer read in place held only the features loaded for its view, so the command
 
 **Where you see it:** selecting (Select All, Switch Selection and Select By Attributes), Explore, Profile, Domain, Similar Records and the Workflows commands on a layer read in place from its file or database, when not all of it is loaded.
 
-**What to do:** Load All Features on the layer (`layer.loadAll`) and run the command again.
+**What to do:** Load All Features on the layer (`layer.loadAll`) and run the command again. Switch Selection inverts what is selected, so before running it again, make the selection it started from once more.
 
 ### `dropped.geometry` { #dropped.geometry }
 

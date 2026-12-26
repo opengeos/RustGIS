@@ -249,7 +249,7 @@ loss_codes! {
         "dropped.unread-feature",
         Dropped,
         "A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.",
-        "Load All Features on the layer (`layer.loadAll`) and run the command again."
+        "Load All Features on the layer (`layer.loadAll`) and run the command again. Switch Selection inverts what is selected, so before running it again, make the selection it started from once more."
     ),
     DroppedGeometry => (
         "dropped.geometry",
