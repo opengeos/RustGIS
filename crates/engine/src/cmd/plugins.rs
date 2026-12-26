@@ -1611,14 +1611,21 @@ mod tests {
         let pkg = rustgis_plugins::Package::from_zip(&rustgis_plugins::testing::package("eng-left-tool", &["edit"])).unwrap();
         rustgis_plugins::load(pkg, "test").unwrap();
         let mut s = Session::new(crate::Project::default());
-        for (name, left) in [("Plain", false), ("Left", true)] {
+        // Westward, the left of an 80° N ring is the far side; eastward it is the cap, the smaller
+        // side whichever way it is read, so nothing is lost.
+        let (west, east) = ([0.0, -90.0, 180.0, 90.0, 0.0], [0.0, 90.0, 180.0, -90.0, 0.0]);
+        for (name, left, lon, held) in
+            [("Plain", false, west, None), ("Left", true, west, None), ("East", true, east, None), ("Polar", true, west, Some(3413))]
+        {
             let mut ds = Dataset::new(name, GeometryType::Polygon, vec![]);
             for _ in 0..2 {
-                let lon = [0.0, -90.0, 180.0, 90.0, 0.0];
                 let ring = lon.iter().map(|x| rustgis_geom::Coord::new(*x, 80.0)).collect();
                 ds.push(Some(rustgis_data::Geometry::Polygon(vec![vec![ring]])), vec![]);
             }
             ds.polygon_on_left = left;
+            if let Some(epsg) = held {
+                ds.hold_in(rustgis_data::raster::Crs::Epsg(epsg)).unwrap();
+            }
             crate::cmd::layer::add_dataset(&mut s, ds);
         }
         let said = |s: &mut Session, layer: &str| {
@@ -1628,6 +1635,9 @@ mod tests {
             s.notices_since(mark).iter().filter(dropped).map(|n| n.text.clone()).collect::<Vec<_>>()
         };
         assert!(said(&mut s, "Plain").is_empty());
+        assert!(said(&mut s, "East").is_empty());
+        let polar = said(&mut s, "Polar");
+        assert!(polar.len() == 1 && polar[0].contains("2 ring(s)"), "{polar:?}");
         let notes = said(&mut s, "Left");
         assert!(notes.len() == 1 && notes[0].contains("Left") && notes[0].contains("2 ring(s)"), "{notes:?}");
         s.run("select.byAttributes", &json!({"layer": "Left", "where": "$id = 1"})).unwrap();
