@@ -1313,8 +1313,8 @@ pub struct Dataset {
     pub held_in: raster::Crs,
     /// The vertical coordinate system of its heights, that they are above the ellipsoid of the
     /// datum of [`Dataset::held_in`], or that it has heights in a system the file didn't give
-    /// ([`crs_block::CrsBlock`]): recorded, not applied. Its horizontal system is
-    /// [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too (which a source
+    /// ([`crs_block::CrsBlock`]). Changed with the heights by [`Dataset::convert_heights`]. Its
+    /// horizontal system is [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too (which a source
     /// read again doesn't give back), and requires `crs-block`.
     #[serde(default)]
     pub crs_block: Option<crs_block::CrsBlock>,
@@ -1514,7 +1514,8 @@ impl Dataset {
     }
 
     /// Converts its geometry into `crs` and holds it there ([`Dataset::held_in`]); a missing
-    /// coordinate (NaN, infinite) stays as it is. Refused, naming the first feature, when its
+    /// coordinate (NaN, infinite) stays as it is. Its heights keep their numbers; in a vertical
+    /// system it names ([`Dataset::crs_block`]), a datum shift takes each place at its height. Refused, naming the first feature, when its
     /// system can't be converted to `crs` or one of its places can't be held there (in Web
     /// Mercator, one past 85.05°, which it would hold at 85.05°); and for a window onto a source
     /// read in place, whose rows are read again in longitude/latitude. Nothing changes then.
@@ -1539,6 +1540,8 @@ impl Dataset {
                 }
                 past
             };
+            // At their heights, when it says which vertical system they are in.
+            let at_heights = self.conversion_at_heights(crs);
             let held = |g: &Geometry| (!past(g)).then(|| convert_keeping_missing(&to, g, &HeldPlaces::default())).flatten();
             // Each place is converted once, and what goes in is what was checked (a second pass
             // could convert otherwise, as grids arriving meanwhile change the operations): the
@@ -1548,9 +1551,14 @@ impl Dataset {
             let mut converted = Vec::with_capacity(self.features.len());
             for (i, f) in self.features.rows().enumerate() {
                 stop_when_asked(i)?;
+                let tall = at_heights.as_ref().zip(f.zm().and_then(Zm::z));
                 converted.push(match f.geometry() {
                     Some(g) => {
-                        Some(held(g).ok_or_else(|| {
+                        let placed = match tall {
+                            Some((to, z)) if !past(g) => to.geometry(g, z).ok().map(|(g, _)| g),
+                            _ => held(g),
+                        };
+                        Some(placed.ok_or_else(|| {
                             format!("{}: feature {} has a place that can't be held in {}", self.name, f.id(), crs.label())
                         })?)
                     }

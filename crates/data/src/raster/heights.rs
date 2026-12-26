@@ -1,0 +1,455 @@
+//! Heights from one vertical coordinate system to another, with the places they are at (#2032
+//! phase D).
+//!
+//! terrio-crs computes them, between the compound systems the horizontal and vertical parts make
+//! (`cs2cs EPSG:4326+5773 EPSG:4979`): a change of unit or direction, a transformation between two
+//! vertical datums, a geoid model to or from heights above the ellipsoid. Never PROJ's ballpark,
+//! which keeps the number and calls it a height in the other system: where no transformation or
+//! geoid model applies, or its grid isn't there, the height isn't converted and the caller is told
+//! ([`HeightFault::Height`]).
+//!
+//! A place's x and y are those [`Reprojection`] gives, moved by what its height does to a datum
+//! shift, as PROJ takes it: 4 cm at 2,000 m between DHDN and ETRS89. With the same vertical system
+//! at both ends a height keeps its number exactly. A missing height (NaN) stays missing, its place
+//! converted as one without heights.
+
+use super::crs::Crs;
+use super::reproject::Reprojection;
+use crate::crs_block::CrsBlock;
+use crate::{Dataset, Geometry};
+use rustgis_geom::Coord;
+
+/// How far, in metres, a height may move a place from where the conversion of x and y alone puts
+/// it: a datum shift of 1 km moves it by about 1.5 m over 10,000 m of height. Farther, terrio-crs
+/// read the compound system otherwise than the horizontal one, and what it gives isn't taken.
+const HEIGHT_MOVES: f64 = 5.0;
+
+/// Why a place with a height couldn't be converted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeightFault {
+    /// Its x and y have no place in the target system, or are none in the source's.
+    Place,
+    /// No transformation between the vertical systems applies to its height there.
+    Height,
+}
+
+/// Converts places with their heights: [`HeightConversion::new`].
+pub struct HeightConversion {
+    flat: Reprojection,
+    /// Whether both ends have the same vertical system, so a height keeps its number.
+    keeps: bool,
+    /// `None` where nothing is left for it to do: the same systems at both ends, or, with the same
+    /// vertical system, horizontal systems terrio-crs has no transformation between but a ballpark.
+    op: Option<terrio_crs::Transformer>,
+    /// Whether `op` converts the height alone, in the source's horizontal system.
+    in_source: bool,
+    /// The target's turn of longitude and whether its latitude comes first; `None` for a
+    /// projected one.
+    turn: Option<(f64, bool)>,
+    /// How far, in a projected target's units, a height may move a place ([`HEIGHT_MOVES`]).
+    slack: f64,
+}
+
+impl std::fmt::Debug for HeightConversion {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HeightConversion({:?} to {:?})", self.flat.source(), self.flat.target())
+    }
+}
+
+/// The system `crs` makes with the vertical one of `heights`, for terrio-crs: for heights above
+/// the ellipsoid, `crs` itself, whose heights [`terrio_crs::TransformOptions::promote_to_3d`] then
+/// takes as such.
+fn with_heights(crs: Crs, heights: &CrsBlock) -> Result<terrio_crs::SpatialRef, String> {
+    let horizontal = crs.spatial_ref()?;
+    if !horizontal.is_earth() {
+        return Err(format!("{}: heights are converted only on the Earth", crs.label()));
+    }
+    if heights.is_ellipsoidal() {
+        return Ok(horizontal);
+    }
+    let unknown = || "the vertical coordinate system of its heights isn't known".to_string();
+    let vertical = terrio_crs::SpatialRef::from_projjson(&heights.projjson().ok_or_else(unknown)?).map_err(|e| e.to_string())?;
+    let unwritable = |what: &str| format!("{what} can't be written with a vertical coordinate system");
+    let h = horizontal.to_wkt().ok_or_else(|| unwritable(&crs.label()))?;
+    let v = vertical.to_wkt().ok_or_else(|| unwritable(&heights.label()))?;
+    let compound = terrio_crs::SpatialRef::from_wkt(&format!("COMPD_CS[\"heights\",{h},{v}]"));
+    if compound.vertical_axis().is_none() {
+        return Err(unwritable(&crs.label()));
+    }
+    Ok(compound)
+}
+
+impl HeightConversion {
+    /// The conversion of places in `source` with heights in `from` to `target` with heights in
+    /// `to`. Refused, saying why, when a vertical system isn't known, either horizontal system
+    /// can't be converted ([`Crs::to`]) or takes no heights (another body's, a local drawing's), or
+    /// there is no transformation between them. One whose grid is missing is refused place by place
+    /// ([`HeightConversion::point`]), as it may be needed in only some.
+    pub fn new(source: Crs, from: &CrsBlock, target: Crs, to: &CrsBlock) -> Result<Self, String> {
+        let flat = source.to(target)?;
+        let keeps = from.same_system(to) && !from.is_unknown() && (!from.is_ellipsoidal() || flat.is_identity());
+        let (a, b) = (with_heights(source, from)?, with_heights(target, to)?);
+        let turn = target.turn();
+        // Web Mercator's metres are up to 12 to one on the ground, at 85.05°.
+        let slack = if target == Crs::WebMercator { 12.0 } else { 1.0 } * HEIGHT_MOVES / target.metres_per_unit();
+        if keeps && flat.is_identity() {
+            return Ok(Self { flat, keeps, op: None, in_source: false, turn, slack });
+        }
+        let options = terrio_crs::TransformOptions {
+            allow_ballpark: Some(false),
+            promote_to_3d: from.is_ellipsoidal() || to.is_ellipsoidal(),
+            ..Default::default()
+        };
+        // What it has to say of a missing grid is the places it refuses, and the horizontal
+        // conversion's own note.
+        let build = |a: &terrio_crs::SpatialRef, b: &terrio_crs::SpatialRef| {
+            terrio_crs::Transformer::with_options(a, b, &options).map(|op| op.with_warning_handler(|_| {}))
+        };
+        let (op, in_source) = match build(&a, &b) {
+            Ok(op) => (Some(op), false),
+            Err(_) if keeps => (None, false),
+            // Horizontal systems with only a ballpark between their datums, which the conversion of
+            // x and y takes: the height is converted in the source's. Not one above the target's
+            // ellipsoid, which the source's datum doesn't tell.
+            Err(e) => match with_heights(source, to).ok().filter(|_| !to.is_ellipsoidal()).and_then(|b| build(&a, &b).ok()) {
+                Some(op) => (Some(op), true),
+                None => return Err(format!("{} can't be converted to {}: {e}", from.label(), to.label())),
+            },
+        };
+        Ok(Self { flat, keeps, op, in_source, turn, slack })
+    }
+
+    /// Its horizontal conversion.
+    pub fn flat(&self) -> &Reprojection {
+        &self.flat
+    }
+
+    /// The place `c` with the height `z` in the target's systems. A missing height (NaN) stays
+    /// missing, and its place is converted alone.
+    pub fn point(&self, c: Coord, z: f64) -> Result<(Coord, f64), HeightFault> {
+        let same = self.flat.is_identity();
+        let via = if same { c } else { self.flat.point(c).ok_or(HeightFault::Place)? };
+        let Some(op) = self.op.as_ref().filter(|_| !z.is_nan()) else { return Ok((via, z)) };
+        let (x, y, height) = match op.transform_3d(c.x, c.y, z) {
+            Ok(out) => out,
+            Err(_) if self.keeps => return Ok((via, z)),
+            Err(_) => return Err(HeightFault::Height),
+        };
+        let place = self.near(Coord::new(x, y), via);
+        if self.keeps {
+            return Ok((if same { via } else { place.unwrap_or(via) }, z));
+        }
+        if self.in_source {
+            return if height.is_finite() { Ok((via, height)) } else { Err(HeightFault::Height) };
+        }
+        // Somewhere else than the place it is: terrio-crs took the compound system's coordinates
+        // otherwise, and the height is another place's.
+        let place = place.filter(|_| height.is_finite()).ok_or(HeightFault::Height)?;
+        Ok((if same { via } else { place }, height))
+    }
+
+    /// `out`, on the turn of longitude `via` is on, when it is within [`HEIGHT_MOVES`] of it.
+    fn near(&self, mut out: Coord, via: Coord) -> Option<Coord> {
+        if !out.is_finite() {
+            return None;
+        }
+        let (mut x, mut y) = (self.slack, self.slack);
+        if let Some((turn, lat_first)) = self.turn {
+            let (lon, lon_via, lat_via) = if lat_first { (&mut out.y, via.y, via.x) } else { (&mut out.x, via.x, via.y) };
+            *lon += turn * ((lon_via - *lon) / turn).round();
+            // A quarter turn of latitude is about 10,000 km.
+            let lat = HEIGHT_MOVES / 1.0e7 * turn / 4.0;
+            let wide = lat / (lat_via / turn * std::f64::consts::TAU).cos().abs().max(1e-9);
+            (x, y) = if lat_first { (lat, wide) } else { (wide, lat) };
+        }
+        ((out.x - via.x).abs() <= x && (out.y - via.y).abs() <= y).then_some(out)
+    }
+}
+
+impl HeightConversion {
+    /// `g`, whose vertices are at the heights `z`, in the target's systems: its places, and their
+    /// heights. A missing coordinate (NaN, infinite) stays as it is, with its height.
+    pub fn geometry(&self, g: &Geometry, z: &[f64]) -> Result<(Geometry, Vec<f64>), HeightFault> {
+        let heights = std::cell::RefCell::new(Vec::with_capacity(z.len()));
+        let fault = std::cell::Cell::new(None);
+        let out = g.map_coords(&|c| {
+            let mut heights = heights.borrow_mut();
+            let height = z.get(heights.len()).copied().unwrap_or(f64::NAN);
+            let (place, height) = if c.is_finite() && fault.get().is_none() {
+                self.point(c, height).unwrap_or_else(|e| {
+                    fault.set(Some(e));
+                    (c, height)
+                })
+            } else {
+                (c, height)
+            };
+            heights.push(height);
+            place
+        });
+        match fault.get() {
+            Some(e) => Err(e),
+            None => Ok((out, heights.into_inner())),
+        }
+    }
+}
+
+impl Dataset {
+    /// Converts its heights to those `to` names, another vertical system or the ellipsoid of its
+    /// own datum, and records it ([`Dataset::crs_block`]). Its x and y, its measures and its
+    /// missing heights stay as they are. Refused, naming the first feature, when a height can't be
+    /// converted: its vertical system isn't known, or no transformation or geoid model RustGIS has
+    /// applies there. Nothing changes then, nor on a Cancel. Holds the new heights, 8 bytes a
+    /// vertex, beside the layer until all are converted.
+    pub fn convert_heights(&mut self, to: &CrsBlock) -> Result<(), String> {
+        if self.windowed {
+            return Err(format!("{}: the heights of a layer read in place are its source's", self.name));
+        }
+        let from = self.crs_block.clone().unwrap_or_else(CrsBlock::unknown);
+        let held = self.held_in;
+        let convert = HeightConversion::new(held, &from, held, to).map_err(|e| format!("{}: {e}", self.name))?;
+        let mut converted = Vec::new();
+        for (i, f) in self.features.rows().enumerate() {
+            crate::stop_when_asked(i)?;
+            let Some((g, zm, z)) = f.geometry().zip(f.zm()).and_then(|(g, zm)| Some((g, zm, zm.z()?))) else { continue };
+            let refused = |_| {
+                format!(
+                    "{}: feature {} has a height that can't be converted from {} to {}: no transformation or geoid model RustGIS has applies there",
+                    self.name,
+                    f.id(),
+                    from.label(),
+                    to.label()
+                )
+            };
+            let (_, z) = convert.geometry(g, z).map_err(refused)?;
+            converted.push((i, zm.with_heights(z).ok_or_else(|| refused(HeightFault::Height))?));
+        }
+        if converted.is_empty() {
+            return Err(format!("{}: it has no heights to convert", self.name));
+        }
+        self.features.with_geometry_rows(|rows| {
+            for (i, zm) in converted {
+                if let Some(f) = rows.get_mut(i) {
+                    f.zm = Some(Box::new(zm));
+                }
+            }
+        });
+        self.crs_block = Some(to.clone());
+        Ok(())
+    }
+
+    /// The conversion of its places into `crs` at their heights, which move a datum shift by
+    /// centimetres: `None` when it has no heights, or none in a vertical system it names. Its
+    /// heights keep their numbers.
+    pub(crate) fn conversion_at_heights(&self, crs: Crs) -> Option<HeightConversion> {
+        let block = self.crs_block.as_ref().filter(|b| !b.is_unknown() && !b.is_ellipsoidal())?;
+        if !self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some())) {
+            return None;
+        }
+        HeightConversion::new(self.held_in, block, crs, block).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Shape, Zm, ZmDrops};
+
+    fn vertical(code: u32) -> CrsBlock {
+        CrsBlock::vertical(&terrio_crs::SpatialRef::from_epsg(code).unwrap().to_projjson().unwrap()).unwrap()
+    }
+
+    fn convert(from: (u16, &CrsBlock), to: (u16, &CrsBlock), c: (f64, f64), z: f64) -> Result<(Coord, f64), HeightFault> {
+        let of = |code: u16| Crs::from_epsg(u32::from(code)).unwrap();
+        HeightConversion::new(of(from.0), from.1, of(to.0), to.1).unwrap().point(Coord::new(c.0, c.1), z)
+    }
+
+    #[track_caller]
+    fn near(got: Result<(Coord, f64), HeightFault>, x: f64, y: f64, z: f64, tol: f64) {
+        let (c, h) = got.unwrap();
+        assert!((c.x - x).abs() < tol && (c.y - y).abs() < tol && (h - z).abs() < 1e-6, "{c:?} {h}, not {x} {y} {z}");
+    }
+
+    /// A geoid model over 7 to 9 degrees east and 46 to 48 north, 1 degree apart, in place of
+    /// EGM96's: 50, 51, 52 m from west to east in the south, 2 m less each degree north. The file
+    /// PROJ was given for the values below.
+    fn register_geoid() {
+        let mut b = Vec::new();
+        for v in [46.0f64, 7.0, 1.0, 1.0] {
+            b.extend(v.to_be_bytes());
+        }
+        for v in [3i32, 3] {
+            b.extend(v.to_be_bytes());
+        }
+        for v in [50.0f32, 51.0, 52.0, 48.0, 49.0, 50.0, 46.0, 47.0, 48.0] {
+            b.extend(v.to_be_bytes());
+        }
+        super::super::crs::register_grid("egm96_15.gtx", b);
+    }
+
+    /// PROJ 9.9.1, network off (`cs2cs -d 9 EPSG:4269+5703 EPSG:4269+6360 <<< "38 -120 3000"`,
+    /// 9842.5; `EPSG:4326+5714 EPSG:4326+5715 <<< "46 7 100"`, -100): NAVD88 in metres to US
+    /// survey feet, heights to depths. The place stays the one it is, to the bit.
+    #[test]
+    fn a_unit_and_a_direction_are_converted() {
+        let got = convert((4269, &vertical(5703)), (4269, &vertical(6360)), (-120.0, 38.0), 3000.0).unwrap();
+        assert!(got.0 == Coord::new(-120.0, 38.0) && (got.1 - 9842.5).abs() < 1e-9, "{got:?}");
+        let depth = convert((4326, &vertical(5714)), (4326, &vertical(5715)), (7.0, 46.0), 100.0).unwrap();
+        assert_eq!(depth, (Coord::new(7.0, 46.0), -100.0));
+    }
+
+    /// PROJ 9.9.1, network off (`cs2cs -d 9`): a datum shift is taken at the height, which keeps
+    /// its number. `EPSG:4267+5703 EPSG:4269+5703 <<< "38 -120 3000"`: 37.999905956 -120.000983552.
+    /// `EPSG:31467+5783 EPSG:25832+5783 <<< "5400000 3500000 2000"` (its input northing first):
+    /// 499924.550757 5398279.580678; at 0 m, 499924.543645 5398279.544875.
+    #[test]
+    fn a_datum_shift_is_taken_at_the_height() {
+        let navd = vertical(5703);
+        near(convert((4267, &navd), (4269, &navd), (-120.0, 38.0), 3000.0), -120.000_983_552, 37.999_905_956, 3000.0, 1e-9);
+        let flat = Crs::Epsg(4267).to(Crs::Epsg(4269)).unwrap().point(Coord::new(-120.0, 38.0)).unwrap();
+        let low = convert((4267, &navd), (4269, &navd), (-120.0, 38.0), 0.0).unwrap().0;
+        assert!((low.x - flat.x).abs() < 1e-10 && (low.y - flat.y).abs() < 1e-10, "{low:?} {flat:?}");
+        let dhhn = vertical(5783);
+        let gk = |z: f64| convert((31467, &dhhn), (25832, &dhhn), (3_500_000.0, 5_400_000.0), z);
+        near(gk(2000.0), 499_924.550_757, 5_398_279.580_678, 2000.0, 1e-5);
+        near(gk(0.0), 499_924.543_645, 5_398_279.544_875, 0.0, 1e-5);
+        near(
+            convert((26711, &navd), (26911, &vertical(6360)), (300_000.0, 4_200_000.0), 3000.0),
+            299_920.173_078,
+            4_200_197.897_156,
+            9842.5,
+            1e-5,
+        );
+    }
+
+    /// Without its grid a geoid conversion is refused, never kept as it was; so is one PROJ has only
+    /// a ballpark for (EGM96 to EGM2008 without theirs). With it, PROJ 9.9.1 given the same file:
+    /// `cs2cs -d 9 EPSG:4326+5773 EPSG:4979 <<< "47.25 8.5 100"`: 149; the way back, 51;
+    /// `EPSG:32632+5773 EPSG:4979 <<< "500000 5200000 100"`: 46.953529202 9 150.092941595.
+    #[test]
+    fn a_geoid_needs_its_grid() {
+        let (egm96, ellipsoid) = (vertical(5773), CrsBlock::ellipsoidal());
+        assert_eq!(convert((4326, &egm96), (4326, &vertical(3855)), (8.5, 47.25), 100.0), Err(HeightFault::Height));
+        register_geoid();
+        near(convert((4326, &egm96), (4326, &ellipsoid), (8.5, 47.25), 100.0), 8.5, 47.25, 149.0, 1e-12);
+        near(convert((4326, &ellipsoid), (4326, &egm96), (8.5, 47.25), 100.0), 8.5, 47.25, 51.0, 1e-12);
+        near(convert((32632, &egm96), (4326, &ellipsoid), (500_000.0, 5_200_000.0), 100.0), 9.0, 46.953_529_202, 150.092_941_595, 1e-9);
+        // Outside it, refused.
+        assert_eq!(convert((4326, &egm96), (4326, &ellipsoid), (20.0, 47.0), 100.0), Err(HeightFault::Height));
+    }
+
+    /// An unknown vertical system is refused, and a missing height stays missing, its place
+    /// converted as one without heights.
+    #[test]
+    fn unknown_heights_are_refused_and_missing_ones_stay() {
+        let (navd, unknown) = (vertical(5703), CrsBlock::unknown());
+        for (a, b) in [(&unknown, &navd), (&navd, &unknown), (&unknown, &unknown)] {
+            let e = HeightConversion::new(Crs::Epsg(4269), a, Crs::Epsg(4269), b).unwrap_err();
+            assert!(e.contains("isn't known"), "{e}");
+        }
+        assert!(HeightConversion::new(Crs::Engineering, &navd, Crs::Engineering, &vertical(6360)).is_err());
+        let c = Coord::new(-120.0, 38.0);
+        let (at, z) = convert((4267, &navd), (4269, &vertical(6360)), (c.x, c.y), f64::NAN).unwrap();
+        assert!(z.is_nan());
+        assert_eq!(Some(at), Crs::Epsg(4267).to(Crs::Epsg(4269)).unwrap().point(c));
+    }
+
+    /// The compound system is read as its horizontal one is, whatever that was read from: at height
+    /// 0 a place is where the conversion without heights puts it, in degrees, feet, a north-first or
+    /// south-pointing system, one with its own datum shift, and Web Mercator.
+    #[test]
+    fn a_compound_system_places_as_its_horizontal_part() {
+        let msl = vertical(5714);
+        let custom = |def: &str| Crs::parse(def).unwrap();
+        for (crs, at) in [
+            (Crs::Epsg(2056), (8.0, 47.0)),
+            (Crs::Epsg(31467), (9.0, 50.0)),
+            (Crs::Epsg(2274), (-86.0, 35.5)),
+            (Crs::Epsg(22275), (15.0, -30.0)),
+            (Crs::Epsg(4807), (2.0, 47.0)),
+            (Crs::WebMercator, (8.0, 80.0)),
+            (custom("+proj=laea +lat_0=50 +lon_0=9 +ellps=bessel +towgs84=1,2,3 +units=m"), (8.0, 47.0)),
+            (custom("+proj=tmerc +lat_0=0 +lon_0=9 +ellps=GRS80 +axis=neu +units=m"), (8.0, 47.0)),
+        ] {
+            let c = Coord::new(at.0, at.1);
+            let there = HeightConversion::new(Crs::LonLat, &msl, crs, &vertical(5715)).unwrap();
+            let flat = there.flat().point(c).unwrap();
+            let (p, z) = there.point(c, 0.0).unwrap();
+            let unit = crs.turn().map_or(1e-3, |_| 1e-8);
+            assert!((p.x - flat.x).abs() < unit && (p.y - flat.y).abs() < unit && z == 0.0, "{crs:?}: {p:?} {flat:?} {z}");
+            let back = HeightConversion::new(crs, &vertical(5715), Crs::LonLat, &msl).unwrap().point(p, -250.0).unwrap();
+            assert!((back.0.x - c.x).abs() < 1e-5 && (back.0.y - c.y).abs() < 1e-5 && (back.1 - 250.0).abs() < 1e-9, "{crs:?}: {back:?}");
+        }
+    }
+
+    fn tall_layer(crs: Crs, block: Option<CrsBlock>) -> Dataset {
+        let line = Geometry::Line(vec![
+            vec![Coord::new(-120.0, 38.0), Coord::new(-119.0, 38.0)],
+            vec![Coord::new(-118.0, 39.0), Coord::new(f64::NAN, f64::NAN), Coord::new(-117.0, 39.0)],
+        ]);
+        let mut ds = Dataset::new("tall", crate::GeometryType::Polyline, vec![]);
+        ds.held_in = crs;
+        ds.crs_block = block;
+        ds.push(Some(line.clone()), vec![]);
+        ds.push(Some(line.clone()), vec![]);
+        ds.push(None, vec![]);
+        let zm = Zm::new(Some(vec![3000.0, f64::NAN, 0.0, 5.0, 100.0]), Some(vec![1.0, 2.0, 3.0, 4.0, 5.0])).unwrap();
+        ds.features.set_shape(0, Some(Shape::with_zm(line, zm).unwrap()), &mut ZmDrops::default());
+        ds
+    }
+
+    /// A layer's heights are converted in place, and nothing else is: its places, measures, missing
+    /// heights and a row without heights stay. Refused, it stays as it was.
+    #[test]
+    fn a_layers_heights_are_converted_in_place() {
+        let before = tall_layer(Crs::Epsg(4269), Some(vertical(5703)));
+        let mut ds = before.clone();
+        ds.convert_heights(&vertical(6360)).unwrap();
+        assert_eq!(ds.crs_block, Some(vertical(6360)));
+        let zm = ds.features.row(0).unwrap().zm().unwrap().clone();
+        let z = zm.z().unwrap();
+        assert!((z[0] - 9842.5).abs() < 1e-9 && z[1].is_nan() && z[2] == 0.0 && z[3] == 5.0 && (z[4] - 328.083_333).abs() < 1e-6, "{z:?}");
+        assert_eq!(zm.m(), Some(&[1.0, 2.0, 3.0, 4.0, 5.0][..]));
+        for i in 0..3 {
+            assert_eq!(format!("{:?}", ds.features.geometry(i)), format!("{:?}", before.features.geometry(i)));
+        }
+        assert!(ds.features.row(1).unwrap().zm().is_none());
+        for (block, to, why) in [
+            (None, vertical(6360), "isn't known"),
+            (Some(CrsBlock::unknown()), vertical(6360), "isn't known"),
+            (Some(vertical(5703)), vertical(3855), "tall: feature 1 has a height that can't be converted"),
+        ] {
+            let mut ds = tall_layer(Crs::Epsg(4269), block.clone());
+            let e = ds.convert_heights(&to).unwrap_err();
+            assert!(e.contains(why), "{e}");
+            assert_eq!(ds.crs_block, block);
+            assert_eq!(ds.features.row(0).unwrap().zm(), before.features.row(0).unwrap().zm());
+        }
+        let mut flat = before.clone();
+        flat.features.set_geometry(0, None, &mut ZmDrops::default());
+        assert!(flat.convert_heights(&vertical(6360)).unwrap_err().contains("no heights"));
+    }
+
+    /// Held in another system, a layer with heights in a known vertical system has its places shifted
+    /// at their heights, which keep their numbers; with an unknown one, or none, as without heights.
+    #[test]
+    fn a_layer_is_held_in_another_system_at_its_heights() {
+        let first = |ds: &Dataset| match ds.features.geometry(0) {
+            Some(Geometry::Line(l)) => l[0][0],
+            g => panic!("{g:?}"),
+        };
+        let mut known = tall_layer(Crs::Epsg(4267), Some(vertical(5703)));
+        let zm = known.features.row(0).unwrap().zm().cloned();
+        known.hold_in(Crs::Epsg(4269)).unwrap();
+        let at = first(&known);
+        assert!((at.x + 120.000_983_552).abs() < 1e-9 && (at.y - 37.999_905_956).abs() < 1e-9, "{at:?}");
+        assert_eq!(known.features.row(0).unwrap().zm().cloned(), zm);
+        assert_eq!(known.crs_block, Some(vertical(5703)));
+        let flat = Crs::Epsg(4267).to(Crs::Epsg(4269)).unwrap().point(Coord::new(-120.0, 38.0)).unwrap();
+        assert!((at.x - flat.x).abs() > 1e-7);
+        for block in [None, Some(CrsBlock::unknown())] {
+            let mut ds = tall_layer(Crs::Epsg(4267), block);
+            ds.hold_in(Crs::Epsg(4269)).unwrap();
+            assert_eq!(first(&ds), flat);
+        }
+    }
+}

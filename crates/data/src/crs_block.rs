@@ -5,7 +5,8 @@
 //!
 //! The horizontal system is never written here, so the block can't contradict `held_in`: a
 //! compound system (`EPSG:25832+5783`) is `held_in` with this block's vertical part. The vertical
-//! part is recorded, not applied: converting a dataset into another system leaves it as it is.
+//! part is applied by [`crate::raster::heights`]: heights change only when converted to another
+//! vertical system ([`crate::Dataset::convert_heights`]).
 //! A project with a block requires `crs-block`.
 
 use serde::{Deserialize, Serialize};
@@ -96,6 +97,18 @@ impl CrsBlock {
     /// Whether its heights are above the ellipsoid ([`CrsBlock::ellipsoidal`]).
     pub fn is_ellipsoidal(&self) -> bool {
         self.0.vertical == Vertical::Ellipsoidal
+    }
+
+    /// Its heights in a message: the vertical system by its name.
+    pub fn label(&self) -> String {
+        match &self.0.vertical {
+            Vertical::Ellipsoidal => "heights above the ellipsoid".into(),
+            Vertical::System(map) => match map.get("name").and_then(serde_json::Value::as_str) {
+                Some(name) => name.chars().take(80).collect(),
+                None => "heights in an unnamed vertical coordinate system".into(),
+            },
+            Vertical::Unknown | Vertical::Unusable(_) => "heights in an unknown vertical coordinate system".into(),
+        }
     }
 
     /// Heights in the vertical system `projjson` gives: a PROJJSON `VerticalCRS` terrio-crs reads,
@@ -467,6 +480,18 @@ mod tests {
         let compound = terrio_crs::SpatialRef::compound(25832, 5783).and_then(|s| s.to_projjson()).unwrap();
         assert_eq!(CrsBlock::vertical(&compound), Err("not a PROJJSON VerticalCRS".into()));
         assert!(CrsBlock::vertical(&"x".repeat(MAX_PROJJSON_BYTES + 1)).unwrap_err().contains("longer than 64 KiB"));
+    }
+
+    /// Heights above the ellipsoid are a word of their own, neither unknown nor a vertical system.
+    #[test]
+    fn heights_above_the_ellipsoid_are_saved_as_a_word() {
+        let block = CrsBlock::ellipsoidal();
+        let saved = serde_json::to_value(&block).unwrap();
+        assert_eq!(saved, serde_json::json!({"vertical": "ellipsoidal"}));
+        let back: CrsBlock = serde_json::from_value(saved).unwrap();
+        assert!(back == block && back.is_ellipsoidal() && !back.is_unknown() && !back.unread());
+        assert_eq!((back.projjson(), back.vertical_axis()), (None, None));
+        assert!(back.same_system(&block) && !back.same_system(&CrsBlock::unknown()));
     }
 
     #[test]
