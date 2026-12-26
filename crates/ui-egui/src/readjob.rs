@@ -423,8 +423,10 @@ fn run_presented(
                 | "style.importQgis"
                 | "raster.georeference"
                 | "edit.calculateGeometry"
+                | "select.all"
+                | "select.switch"
         )
-        || (matches!(command, "edit.convertField" | "edit.addField") && p.get("table").is_none_or(Value::is_null)))
+        || (matches!(command, "edit.convertField" | "edit.addField" | "select.byAttributes") && p.get("table").is_none_or(Value::is_null)))
     .then(|| app.session.layer_id(&p).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
     .flatten();
     let notice_mark = app.session.notice_mark();
@@ -712,6 +714,9 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "map.zoomFull") => tl_raw!("Full Extent"),
         (true, "layout.frameZoom") => tl_raw!("Zoom Frame"),
         (true, "select.byRadius") => tl_raw!("Select by Radius"),
+        (true, "select.byAttributes") => tl_raw!("Select By Attributes"),
+        (true, "select.all") => tl_raw!("Select All"),
+        (true, "select.switch") => tl_raw!("Switch Selection"),
         (true, "style.apply") => tl_raw!("Apply Style"),
         (true, "layer.pasteSymbology") => tl_raw!("Paste Symbology"),
         (true, "style.importQgis") => tl_raw!("Import QGIS Style"),

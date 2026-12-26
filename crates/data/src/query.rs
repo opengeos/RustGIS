@@ -2771,6 +2771,9 @@ impl<'a> Eval<'a> {
     }
 }
 
+/// How many rows a cancellable query scan evaluates between looks at Cancel.
+pub const CHECK_ROWS: usize = 256;
+
 /// Rows matching the clause.
 pub fn select(text: &str, ds: &Dataset) -> Result<Vec<usize>, String> {
     let e = parse(text, ds)?;
@@ -2781,6 +2784,23 @@ pub fn select(text: &str, ds: &Dataset) -> Result<Vec<usize>, String> {
 pub fn select_with_diagnostics(text: &str, ds: &Dataset) -> Result<Vec<usize>, String> {
     let e = parse_with_diagnostics(text, ds)?;
     Ok((0..ds.features.len()).filter(|r| eval(&e, ds, *r)).collect())
+}
+
+/// Rows matching a clause, with the syntax diagnostics of [`parse_with_diagnostics`], stopping on
+/// Cancel ([`crate::progress::check`]) before scanning and every [`CHECK_ROWS`] rows.
+pub fn select_with_diagnostics_checked(text: &str, ds: &Dataset) -> Result<Vec<usize>, String> {
+    crate::progress::check().map_err(|e| e.to_string())?;
+    let e = parse_with_diagnostics(text, ds)?;
+    let mut rows = Vec::new();
+    for r in 0..ds.features.len() {
+        if r > 0 && r.is_multiple_of(CHECK_ROWS) {
+            crate::progress::check().map_err(|e| e.to_string())?;
+        }
+        if eval(&e, ds, r) {
+            rows.push(r);
+        }
+    }
+    Ok(rows)
 }
 
 #[cfg(test)]
