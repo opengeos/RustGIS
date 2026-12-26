@@ -729,10 +729,20 @@ impl FeatureSource for ShpSource {
         check_workspace: &dyn Fn(usize) -> Result<()>,
         visit: &mut dyn FnMut(Feature, usize) -> Result<()>,
     ) -> Option<Result<Batch>> {
-        Some(
-            self.visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, Some(check_workspace), visit)
-                .map(|result| self.finish_visit(result)),
-        )
+        // A .shp or .dbf replaced while its rows are read would mix two files: refused rather
+        // than kept. Compared where the system gives versions; without them it is read as before.
+        let now = || [Stamp::of(&self.shp), Stamp::of(&self.dbf)];
+        let before = now();
+        let read = self.visit_rows(&Request { extent: None, limit: usize::MAX, own: None }, None, None, Some(check_workspace), visit).and_then(|batch| {
+            if before.iter().all(Option::is_some) && now() != before {
+                return Err(DataError::Format(format!(
+                    "{}: the Shapefile changed on disk while it was read, so it wasn't read whole; try again once nothing is writing to it",
+                    self.shp.display()
+                )));
+            }
+            Ok(batch)
+        });
+        Some(read.map(|result| self.finish_visit(result)))
     }
     /// As [`FeatureSource::visit_chunks`], narrowed by the request's box in the file's own system
     /// when it gives one ([`Request::own`]), and each shape's own box tested against it.
