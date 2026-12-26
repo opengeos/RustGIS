@@ -2932,17 +2932,19 @@ commands described here aren't on the tab or part of the extension, and run whet
 
   A scan laid over the view and not yet fitted can be put nearer its place by hand before any point: **Move Scan**, in
   the Georeference section, turns on a mode in which dragging the scan moves it and dragging one of its four corners
-  scales it from the opposite corner, keeping its shape; a blue outline with a handle on each corner follows the pointer,
-  and the scan is laid over the new box when the button comes up (the command is `raster.moveScan`, `{"layer": "scan",
-  "extent": [west, south, east, north]}` in degrees, one Undo step; it refuses a box that is not four numbers with each
-  west below its east and each south below its north, latitudes within ±90, longitudes within ±720, and a layer that is fitted or has
-  coordinates of its own). Esc drops a drag under way and, as it chooses the Explore tool, ends the mode. The scan stays a scan: it reopens where it was left and Apply still
-  fits it from its file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
+  scales it from the opposite corner, keeping its shape; a blue outline with a handle on each corner follows the
+  pointer, and the scan is laid over the new box when the button comes up (the command is `raster.moveScan`,
+  `{"layer": "scan", "extent": [west, south, east, north]}` in degrees, one Undo step; it refuses a box that is not
+  four numbers with each west below its east and each south below its north, latitudes within ±90, longitudes within
+  ±720, and a layer that is fitted or has coordinates of its own). Esc drops a drag under way; it is also the Explore
+  tool's key, so it ends the mode. The scan stays a scan: it reopens where it was left and Apply still fits it from its
+  file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
   Move Scan needs the Web Mercator map facing north and looking straight down (it is off on the globe, in another
-  projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the Explore tool, as a drag off the
-  scan is a box with Select and another tool's with Measure, say.
-  The mode ends when its button is pressed again, a tool or another layer or section is chosen, or **Pick on Map** or a
-  row's **Edit** is started; a drag outside the scan pans the map as always. The phone interface doesn't show the pane.
+  projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the
+  Explore tool, as a drag off the scan is a box with Select and another tool's with Measure, say.
+  The mode ends when its button is pressed again, a tool or another layer or section is chosen, or **Pick on Map** or
+  a row's **Edit** is started; a drag outside the scan pans the map as always. The phone interface doesn't show the
+  pane.
 
   For layers that are not scans, Apply makes a new layer "<layer> georeferenced", as before. A fitted scan is picked
   with the mouse all the same: its pixels are the warp's, so the click is taken back through the fit the

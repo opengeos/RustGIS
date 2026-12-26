@@ -1195,6 +1195,13 @@ impl LayerPixels {
 #[derive(Clone, Default)]
 pub struct Bands(Arc<Vec<Band>>);
 
+impl Bands {
+    /// The identity of the allocation the cells live in, equal for copies that share them: what memory accounting counts once.
+    pub fn allocation(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
+
 impl std::ops::Deref for Bands {
     type Target = Vec<Band>;
     fn deref(&self) -> &Vec<Band> {
