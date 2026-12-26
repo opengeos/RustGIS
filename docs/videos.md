@@ -1,7 +1,7 @@
 # Video Tutorials
 
 Recorded walkthroughs of RustGIS, oldest first: start at the top for a guided tour, or jump to
-the one that matches your task. Every video is part of the
+the one that matches your task. Every full-length video is part of the
 [RustGIS playlist](https://www.youtube.com/playlist?list=PLBQuwPke8dNI) on the Open Geospatial
 Solutions channel; subscribe there to catch new ones.
 
@@ -9,15 +9,6 @@ For written, step-by-step versions of the same workflows, see
 [Getting Started](getting-started.md) and the [User Guide](user-guide/index.md).
 
 [Watch the full playlist](https://www.youtube.com/playlist?list=PLBQuwPke8dNI){ .md-button .md-button--primary }
-
-## Short tutorials
-
-Looking for one specific task? [RustGIS Tutorials](https://tutorials.rustgis.app) has short videos
-of about a minute each, from first steps to symbology, labels and tables. Each one has its own
-page listing the steps. They are published on the
-[TerraPipe](https://www.youtube.com/@TerraPipe) channel.
-
-[Browse the short tutorials](https://tutorials.rustgis.app){ .md-button }
 
 ## RustGIS: A Fast, Free GIS That Runs on Your Desktop and in Your Browser
 
@@ -35,6 +26,15 @@ AI Assistant.
 Related: [Getting Started](getting-started.md) · [Data](user-guide/data.md) ·
 [Cartography](user-guide/cartography.md) · [Analysis](user-guide/analysis.md) ·
 [Maps and Basemaps](user-guide/maps.md) · [AI Assistant](user-guide/assistant.md)
+
+## Short tutorials
+
+Looking for one specific task? [RustGIS Tutorials](https://tutorials.rustgis.app) has short videos
+of about a minute each, from first steps to symbology, labels and tables. Each one has its own
+page listing the steps. They are published on the
+[TerraPipe](https://www.youtube.com/@TerraPipe) channel.
+
+[Browse the short tutorials](https://tutorials.rustgis.app){ .md-button }
 
 ## More videos
 
