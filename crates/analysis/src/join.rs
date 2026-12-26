@@ -458,13 +458,22 @@ impl MergeAcc {
     pub fn push_kept(&mut self, v: ValueRef<'_>, kept: &rustgis_data::memory::Kept, way_out: &str) -> Result<(), String> {
         if let MergeAccState::Join { text, any } = &mut self.state {
             if !v.is_null() {
-                let value = v.to_string();
+                // Text is appended from where it is, after its length is charged; only another
+                // value is written out first, a number or date's few bytes.
+                let other;
+                let value = match v {
+                    ValueRef::Text(t) => t,
+                    _ => {
+                        other = v.to_string();
+                        other.as_str()
+                    }
+                };
                 let delimiter = if *any { self.delimiter.len() } else { 0 };
                 kept.reserve_str(text, delimiter.saturating_add(value.len()), way_out)?;
                 if *any {
                     text.push_str(&self.delimiter);
                 }
-                text.push_str(&value);
+                text.push_str(value);
                 *any = true;
             }
             return Ok(());
