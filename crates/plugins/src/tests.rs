@@ -1984,7 +1984,7 @@ fn process_tools_show_progress_and_can_be_cancelled() {
     let p = crate::load(Package::from_dir(&dir).unwrap(), "test").unwrap();
     let job = crate::tools::Job {
         plugin: p.clone(),
-        input_renames: None,
+        input_losses: Vec::new(),
         name: "Work Forever".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "w", "params": {}, "layers": {}, "lang": "en"}),
     };
@@ -2008,7 +2008,7 @@ fn process_tools_show_progress_and_can_be_cancelled() {
     // Progress shows while a tool runs, but isn't kept in its messages as log lines are.
     let job = crate::tools::Job {
         plugin: p,
-        input_renames: None,
+        input_losses: Vec::new(),
         name: "Make Points".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "m", "params": {}, "layers": {}, "lang": "en"}),
     };
@@ -3300,7 +3300,7 @@ fn plugin_settings_are_for_commands_not_tools() {
     // The tool `t` sends its params to the host as a request (see `testing`).
     let job = |params: Value| crate::tools::Job {
         plugin: plugin.clone(),
-        input_renames: None,
+        input_losses: Vec::new(),
         name: "Remember".into(),
         request: json!({"abi": 1, "kind": "tool", "id": "t", "params": params, "layers": {}, "lang": "en"}),
     };
