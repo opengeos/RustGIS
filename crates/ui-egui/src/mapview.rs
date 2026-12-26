@@ -4236,12 +4236,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
         // The selected text, grabbed by its text, moves (#516); any other drag is as before.
-        // With the primary button only: another button's drag (Back, Forward) is not a grab, and its release lays nothing.
-        let plain_grab = matches!(tool, Tool::Explore | Tool::Select)
-            && !middle
-            && !shift
-            && !ctrl
-            && resp.drag_started_by(egui::PointerButton::Primary);
+        let plain_grab = matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl;
         // A touch has no other button to pan with: a shape covering the view would hold every drag.
         let touch = ui.input(|i| i.any_touches());
         let grabbed = plain_grab
@@ -4286,9 +4281,12 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .flatten()
         {
             DragKind::GeorefMark { row, map, target: crate::analysispane::georef_drag_target(app) }
-        // The scan Move Scan is on for, pressed on (a mark above is grabbed first), is moved or scaled.
+        // The scan Move Scan is on for, pressed on (a mark above is grabbed first), is moved or scaled: with the primary button
+        // only, as another button's drag (Back, Forward) lays nothing.
         } else if let Some((layer, grab, start, quad)) =
-            (plain_grab && !touch && !crate::pluginpanel::picks_box(app)).then(|| scan_grab(app, rect, origin)).flatten()
+            (plain_grab && resp.drag_started_by(egui::PointerButton::Primary) && !touch && !crate::pluginpanel::picks_box(app))
+                .then(|| scan_grab(app, rect, origin))
+                .flatten()
         {
             DragKind::MoveScan {
                 grab,
