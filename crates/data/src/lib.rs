@@ -1549,16 +1549,20 @@ impl Dataset {
             // or a Cancel changes nothing. Only geometry is kept twice meanwhile, never the
             // attributes, and rows no one else holds aren't copied.
             let mut converted = Vec::with_capacity(self.features.len());
+            // The heights that change with it, by their row: none but above another ellipsoid.
+            let mut moved = Vec::new();
             for (i, f) in self.features.rows().enumerate() {
                 stop_when_asked(i)?;
                 converted.push(match f.geometry() {
                     Some(g) => {
                         let placed = match at_heights.zip(f.zm()).and_then(|(to, zm)| Some((to, zm, zm.z()?))) {
-                            Some((to, zm, z)) if !past(g) => to
-                                .geometry(g, z)
-                                .ok()
-                                .and_then(|(g, z)| Some((g, if heights_move { Some(Box::new(zm.with_heights(z)?)) } else { None }))),
-                            _ => held(g).map(|g| (g, None)),
+                            Some((to, zm, z)) if !past(g) => to.geometry(g, z).ok().and_then(|(g, z)| {
+                                if heights_move {
+                                    moved.push((i, zm.with_heights(z)?));
+                                }
+                                Some(g)
+                            }),
+                            _ => held(g),
                         };
                         Some(placed.ok_or_else(|| {
                             format!("{}: feature {} has a place that can't be held in {}", self.name, f.id(), crs.label())
@@ -1569,11 +1573,12 @@ impl Dataset {
             }
             let mut converted = converted.into_iter();
             self.features.with_geometry_rows(|rows| {
-                for f in rows {
-                    let (geometry, zm) = converted.next().flatten().unzip();
-                    f.geometry = geometry;
-                    if let Some(zm) = zm.flatten() {
-                        f.zm = Some(zm);
+                for f in rows.iter_mut() {
+                    f.geometry = converted.next().flatten();
+                }
+                for (i, zm) in moved {
+                    if let Some(f) = rows.get_mut(i) {
+                        f.zm = Some(Box::new(zm));
                     }
                 }
             });
