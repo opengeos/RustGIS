@@ -80,8 +80,9 @@ pub struct SavedRows {
     /// ([`crate::source::part_kept_note`]), except updated rows whose stored geometry the save left
     /// as it was: the load said those.
     pub part_kept: usize,
-    /// Rows written whose heights or measures were left out: the table is declared without them.
-    pub zm_left_out: usize,
+    /// Rows written, by key, whose heights (the first) or measures (the second) were left out: the
+    /// table is declared without them.
+    pub zm_left_out: HashMap<u64, (bool, bool)>,
 }
 
 /// An existing feature table; its read connection is never reused for writes.
@@ -333,7 +334,7 @@ impl EditTable {
         let (mut unread_dates, mut rounded_dates, mut not_utf8) = (Vec::new(), Vec::new(), Vec::new());
         // The stored geometry, hashed, of each updated row read with only some of its parts.
         let mut parts_before = HashMap::new();
-        let mut zm_left_out = 0usize;
+        let mut zm_left_out = HashMap::new();
         for (f, _) in &edits.updates {
             let row = current.get(&f.id.cast_signed()).ok_or_else(|| self.shape_error())?;
             let mut sets = Vec::new();
@@ -361,7 +362,9 @@ impl EditTable {
             let held = held.flatten();
             let given = f.as_row().zm();
             let zm = self.storable(given, held.as_ref());
-            zm_left_out += usize::from(leaves_out(given, zm.as_ref()));
+            if let Some(kinds) = left_out(given, zm.as_ref()) {
+                zm_left_out.insert(f.id, kinds);
+            }
             // Without any, as a layer saved by a RustGIS that read none has them, the row's own stay
             // as they are while its places do.
             let geometry_changed = stored != f.geometry || zm.is_some() && zm != held;
@@ -445,7 +448,9 @@ impl EditTable {
             if let Some(g) = &f.geometry {
                 let given = f.as_row().zm();
                 let zm = self.storable(given, None);
-                zm_left_out += usize::from(leaves_out(given, zm.as_ref()));
+                if let Some(kinds) = left_out(given, zm.as_ref()) {
+                    zm_left_out.insert(new_key.cast_unsigned(), kinds);
+                }
                 let blob = self.geometry_blob(Some(g), zm.as_ref(), None, how)?;
                 names.push(quote(self.geometry_column()));
                 args.push(blob);
@@ -825,10 +830,12 @@ impl EditTable {
     }
 }
 
-/// Whether `kept` lacks some of the heights or measures `given`, a missing one (NaN) not counted.
-pub(crate) fn leaves_out(given: Option<&Zm>, kept: Option<&Zm>) -> bool {
+/// Whether `kept` lacks the heights `given`, and the measures, a missing one (NaN) not counted.
+/// `None` when it lacks neither.
+fn left_out(given: Option<&Zm>, kept: Option<&Zm>) -> Option<(bool, bool)> {
     let lost = |given: Option<&[f64]>, kept: Option<&[f64]>| kept.is_none() && given.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
-    given.is_some_and(|g| lost(g.z(), kept.and_then(Zm::z)) || lost(g.m(), kept.and_then(Zm::m)))
+    let kinds = (lost(given.and_then(Zm::z), kept.and_then(Zm::z)), lost(given.and_then(Zm::m), kept.and_then(Zm::m)));
+    (kinds != (false, false)).then_some(kinds)
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2123,7 +2130,7 @@ mod tests {
             attrs[0] = Value::Text("named".into());
             let edit = Feature::with_shape(id, Some(own.clone()), attrs.clone());
             let saved = save(&Edits { updates: vec![(edit, read.versions[0].1)], ..Default::default() });
-            assert_eq!((saved.changes.updated, saved.zm_left_out), (1, 0));
+            assert_eq!((saved.changes.updated, saved.zm_left_out.len()), (1, 0));
             assert_eq!(blob_at(&path, 1), blob, "{srs}");
             // One height corrected to 0, the places as they were.
             let corrected = Shape::with_zm(own.geometry().clone(), Zm::new(Some(vec![0.0, 6.0]), None).unwrap()).unwrap();
@@ -2134,7 +2141,7 @@ mod tests {
             let moved = Feature::with_shape(id, Some(raised(1.5, Some([7.0, f64::NAN]), Some([1.0, 2.0]))), attrs);
             let new = Feature::with_shape(9, Some(raised(1.6, Some([1.0, 2.0]), None)), vec![]);
             let saved = save(&Edits { updates: vec![(moved, saved.changes.versions[0].1)], inserts: vec![new], ..Default::default() });
-            assert_eq!(saved.zm_left_out, 1);
+            assert_eq!(saved.zm_left_out.into_iter().collect::<Vec<_>>(), [(id, (false, true))]);
             let read = table.read_editable(MAX_EDITABLE).unwrap();
             let zm: Vec<_> = read.features.iter().map(|f| f.as_row().zm().cloned()).collect();
             let wanted = [vec![7.0, f64::NAN], vec![1.0, 2.0]].map(|z| Some(Zm::new(Some(z), None).unwrap()));

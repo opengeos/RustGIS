@@ -336,8 +336,9 @@ impl GpkgSource {
     }
 
     /// Opens a feature table (`layer`, else the first) on an open database from its metadata,
-    /// noting what reading changes: an unknown coordinate system, other tables. `id` identifies the file for later traversals. On-disk sources capture it before
-    /// opening; an upload identifies its private copy.
+    /// noting what reading changes: an unknown coordinate system, other tables. `id` identifies the
+    /// file for later traversals. On-disk sources capture it before opening; an upload identifies
+    /// its private copy.
     /// `path` is the file as the caller named it, made absolute. SQLite's own name for it resolves symbolic links
     /// (macOS's temporary folder `/var` is `/private/var`), so it isn't the path to record.
     fn open_conn(conn: Connection, path: &Path, layer: Option<&str>, id: Option<(u64, u64)>) -> Result<Self> {
@@ -727,7 +728,7 @@ impl GpkgSource {
                 if piecewise {
                     pending_progress = pending_progress.saturating_add(1);
                 }
-                let (cells, decoded) = feature_workspace(r, fields);
+                let (cells, decoded) = feature_workspace(r, fields, true);
                 if cells.saturating_add(decoded) > left {
                     return Err(area_too_large());
                 }
@@ -1427,7 +1428,7 @@ impl GpkgSource {
             crate::progress::step(1)?;
             let decoder = if let Some(check) = workspace {
                 let st = r.as_ref();
-                let (cells, decoded) = feature_workspace(r, fields);
+                let (cells, decoded) = feature_workspace(r, fields, keep_geometry);
                 let rest = cache_bytes.saturating_add(cells).saturating_add(counts).saturating_add(lengths);
                 let statement = if guarded {
                     prepared_bytes
@@ -1470,8 +1471,9 @@ impl GpkgSource {
     }
 }
 
-/// SQLite's row buffers and the Rust allocations needed to decode them.
-fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field]) -> (usize, usize) {
+/// SQLite's row buffers and the Rust allocations needed to decode them, with the heights and
+/// measures only when the geometry is kept.
+fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field], keep_geometry: bool) -> (usize, usize) {
     use crate::memory::allocation_block as block;
     let st = r.as_ref();
     let cells = (0..st.column_count()).fold(0usize, |bytes, col| {
@@ -1482,7 +1484,10 @@ fn feature_workspace(r: &rusqlite::Row<'_>, fields: &[Field]) -> (usize, usize) 
         bytes.saturating_add(held)
     });
     let geometry = match r.get_ref(1) {
-        Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => split_blob(blob).map_or(0, |(_, body)| wkb::shape_workspace(body)),
+        Ok(ValueRef::Blob(blob)) if !is_whole_empty_blob(blob) => {
+            let workspace = if keep_geometry { wkb::shape_workspace } else { wkb::decode_workspace };
+            split_blob(blob).map_or(0, |(_, body)| workspace(body))
+        }
         _ => 0,
     };
     let text = fields.iter().enumerate().filter_map(|(k, f)| match r.get_ref(k + 2) {
@@ -1957,11 +1962,11 @@ struct Held {
 }
 
 impl Held {
-    fn add(&mut self, f: crate::RowRef<'_>, extent: &Extent) {
+    fn add(&mut self, f: crate::RowRef<'_>, zm: Option<&crate::Zm>, extent: &Extent) {
         self.extent = self.extent.union(extent);
         self.geometries += u64::from(f.geometry().is_some());
-        self.z += u64::from(f.zm().is_some_and(|zm| zm.z().is_some()));
-        self.m += u64::from(f.zm().is_some_and(|zm| zm.m().is_some()));
+        self.z += u64::from(zm.is_some_and(|zm| zm.z().is_some()));
+        self.m += u64::from(zm.is_some_and(|zm| zm.m().is_some()));
     }
 
     /// The `z` and `m` of `gpkg_geometry_columns`: 0 when no geometry has them, 1 when every one
@@ -2255,9 +2260,12 @@ fn insert<'a>(
         row.push(id);
         // The geometry's box, for its blob, the table's extent and the index.
         let e = f.geometry().map_or(Extent::EMPTY, crate::Geometry::extent);
-        held.add(f, &e);
+        // A list with no value in it isn't written: read back as none, it would leave the table
+        // needing what the row lacks.
+        let zm = f.zm().and_then(crate::Zm::valued);
+        held.add(f, zm.as_deref(), &e);
         if has_geom {
-            row.push(f.geometry().map(|x| Sql::Blob(blob(x, f.zm(), &e, multi_points, srs_id))).unwrap_or(Sql::Null));
+            row.push(f.geometry().map(|x| Sql::Blob(blob(x, zm.as_deref(), &e, multi_points, srs_id))).unwrap_or(Sql::Null));
         }
         for (k, fd) in fields.iter().enumerate() {
             row.push(sql_value(f.value(k), fd.ty));

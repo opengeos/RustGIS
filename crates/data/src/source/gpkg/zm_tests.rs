@@ -97,6 +97,25 @@ fn a_table_says_whether_none_some_or_all_have_them() {
     }
 }
 
+/// A list with no value in it is no heights: it isn't written, nor does the table ask for any.
+#[test]
+fn heights_that_are_all_missing_are_none() {
+    let shape = |z: Option<f64>, m: Option<f64>| {
+        let list = |v: Option<f64>| v.map(|v| vec![v]);
+        Some(Shape::with_zm(Geometry::Point(c(1.0, 1.0)), Zm::new(list(z), list(m)).unwrap()).unwrap())
+    };
+    for (row, wanted, kept) in [
+        (shape(Some(f64::NAN), None), (0, 0), None),
+        (shape(Some(f64::NAN), Some(f64::NAN)), (0, 0), None),
+        (shape(Some(f64::NAN), Some(3.0)), (0, 1), Zm::new(None, Some(vec![3.0])).ok()),
+        (shape(Some(2.0), Some(f64::NAN)), (1, 0), Zm::new(Some(vec![2.0]), None).ok()),
+    ] {
+        let (_dir, path) = write(vec![row], GeometryType::Point);
+        assert_eq!(declared(&path), wanted);
+        assert_eq!(read(&path)[0].as_row().zm(), kept.as_ref());
+    }
+}
+
 /// WKB written by others: PostGIS's flags as well as ISO's thousands, big-endian, and a collection,
 /// whose other kinds keep their own values. A value that isn't a number is none, and a geometry of
 /// only those is in x and y.

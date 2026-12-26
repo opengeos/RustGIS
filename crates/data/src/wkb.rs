@@ -344,9 +344,14 @@ fn header_type(bytes: &[u8]) -> Option<u32> {
     }
 }
 
-/// Whether a WKB header carries Z or M dimensions.
+/// Whether a WKB geometry carries Z or M dimensions: by its header, or by a member's when it is a
+/// multipart geometry or a collection whose own header says x and y alone.
 pub fn has_zm(bytes: &[u8]) -> bool {
-    header_type(bytes).is_some_and(|ty| ty & 0xC000_0000 != 0 || (ty & 0x0FFF_FFFF) / 1000 > 0)
+    header_type(bytes).is_some_and(|ty| {
+        ty & 0xC000_0000 != 0
+            || (ty & 0x0FFF_FFFF) / 1000 > 0
+            || matches!(ty & 0x0FFF_FFFF, 4..=7) && Reader::new(bytes).any_zm(0) == Some(true)
+    })
 }
 
 /// The type a WKB header gives, without its dimensions: 1 a point to 7 a collection.
@@ -687,6 +692,40 @@ impl<'a> Reader<'a> {
         }
     }
 
+    /// Whether the next geometry or any of its members has Z or M. Members are read past by their
+    /// counts, their coordinates unread. `None` when malformed before one that has.
+    fn any_zm(&mut self, depth: usize) -> Option<bool> {
+        if depth > MAX_DEPTH {
+            return None;
+        }
+        let h = self.head()?;
+        if h.z || h.m {
+            return Some(true);
+        }
+        match h.ty {
+            1 => {
+                self.coord(h)?;
+            }
+            2 => {
+                self.skip_coords(h)?;
+            }
+            3 => {
+                for _ in 0..self.count(h, 4)? {
+                    self.skip_coords(h)?;
+                }
+            }
+            4..=7 => {
+                for _ in 0..self.count(h, 5)? {
+                    if self.any_zm(depth + 1)? {
+                        return Some(true);
+                    }
+                }
+            }
+            _ => return None,
+        }
+        Some(false)
+    }
+
     /// The kinds of the next geometry's members, a bit each (points, lines, polygons, [`UNUSABLE`]),
     /// leaving out the empty ones. Nothing is allocated, as the geometry decoded is still held.
     /// `None` when malformed.
@@ -1014,6 +1053,37 @@ mod tests {
             }
         }
         assert!(!has_zm(&[7, 255, 255, 255, 255]));
+    }
+
+    /// A collection or multipart geometry whose header says x and y alone keeps the heights its
+    /// members have, however deep, and a member without any has none.
+    #[test]
+    fn members_with_heights_keep_them_under_a_flat_header() {
+        let point = |ty: u32, numbers: &[f64]| {
+            let mut out = vec![1];
+            out.extend(ty.to_le_bytes());
+            numbers.iter().for_each(|n| out.extend(n.to_le_bytes()));
+            out
+        };
+        let holding = |ty: u32, members: &[Vec<u8>]| {
+            let mut out = vec![1];
+            out.extend(ty.to_le_bytes());
+            out.extend((members.len() as u32).to_le_bytes());
+            out.extend(members.concat());
+            out
+        };
+        let (flat, tall) = (point(1, &[1.0, 2.0]), point(1001, &[3.0, 4.0, 5.0]));
+        for bytes in [
+            holding(7, &[flat.clone(), tall.clone()]),
+            holding(4, &[flat.clone(), tall.clone()]),
+            holding(7, &[holding(4, &[flat.clone(), tall])]),
+        ] {
+            assert!(has_zm(&bytes));
+            let shape = shape(decode(&bytes).unwrap(), &bytes).unwrap();
+            let z = shape.zm().and_then(Zm::z).unwrap();
+            assert!(z.len() == 2 && z[0].is_nan() && z[1] == 5.0, "{z:?}");
+        }
+        assert!(!has_zm(&holding(7, &[flat.clone(), flat])));
     }
 
     #[test]

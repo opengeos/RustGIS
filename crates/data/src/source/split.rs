@@ -297,7 +297,8 @@ pub(crate) fn push(rows: &mut ReadRows<'_>, row: Feature, part: bool, body: Opti
     if part && let (Some(progress), Some(body), Some(kept)) = (rows.split(), body, row.geometry.as_ref()) {
         let (attrs, held) = (attr_bytes(&row), decoder.saturating_add(feature_bytes(&row)));
         // Its members decoded again, then gathered by type.
-        if let Err(error) = rows.check_workspace(held.saturating_add(crate::wkb::shape_workspace(body).saturating_mul(2))) {
+        let workspace = if zm { crate::wkb::shape_workspace(body) } else { crate::wkb::decode_workspace(body) };
+        if let Err(error) = rows.check_workspace(held.saturating_add(workspace.saturating_mul(2))) {
             progress.note_split_refusal(&error);
             return Err(error);
         }

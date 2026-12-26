@@ -377,6 +377,58 @@ fn a_trigger_on_a_table_with_heights_loses_none() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A trigger that strips the heights of a saved row, which the table had a place for: the layer has
+/// the row as the table does, and says so, beside the notice of another row's measures, which the
+/// table has no place for and stay in the layer.
+#[test]
+fn a_trigger_stripping_saved_heights_is_said_beside_measures_left_out() {
+    let dir = dir("trigger-strip");
+    let path = dir.join("t.gpkg");
+    let mut ds = Dataset::new("t", GeometryType::Point, vec![rustgis_data::Field::new("name", rustgis_data::FieldType::Text)]);
+    let point = |i: usize| Geometry::Point(Coord::new(i as f64, 1.0));
+    for i in 0..3 {
+        ds.push(Some(point(i)), vec![rustgis_data::Value::Text("a".into())]);
+    }
+    let tall = |i: usize, z: Option<f64>, m: Option<f64>| {
+        Some(Shape::with_zm(point(i), Zm::new(z.map(|v| vec![v]), m.map(|v| vec![v])).unwrap()).unwrap())
+    };
+    ds.features.set_shape(0, tall(0, Some(5.0), None), &mut ZmDrops::default());
+    rustgis_data::io::write_path(&ds, &path).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let geom: String = conn.query_row("SELECT column_name FROM gpkg_geometry_columns WHERE table_name = 't'", [], |r| r.get(0)).unwrap();
+    let key: String = conn.query_row("SELECT name FROM pragma_table_info('t') WHERE pk = 1", [], |r| r.get(0)).unwrap();
+    // The row's own place without its height, kept aside.
+    conn.execute_batch(&format!(
+        r#"CREATE TABLE aside (flat BLOB);
+        CREATE TRIGGER strip AFTER UPDATE OF "{geom}" ON t WHEN NEW."{key}" = 1 BEGIN
+            UPDATE t SET "{geom}" = (SELECT flat FROM aside) WHERE "{key}" = 1;
+        END;"#
+    ))
+    .unwrap();
+    let mut flat = b"GP\0\x01".to_vec();
+    flat.extend(4326i32.to_le_bytes());
+    flat.extend(rustgis_data::wkb::encode(&point(0)));
+    conn.execute("INSERT INTO aside VALUES (?1)", [&flat]).unwrap();
+    drop(conn);
+    let mut s = Session::new(Project::default());
+    let id = s.run("gpkg.addLayer", &json!({"path": path, "table": "t", "name": "T"})).unwrap()["layer"].as_u64().unwrap() as u32;
+    s.map_mut().editing.settings.enabled = true;
+    let features = &mut s.map_mut().layer_mut(id).unwrap().dataset.features;
+    features.set_shape(0, tall(0, Some(9.0), None), &mut ZmDrops::default());
+    features.set_shape(1, tall(1, None, Some(7.0)), &mut ZmDrops::default());
+    for row in 0..2 {
+        s.run("edit.setValue", &json!({"layer": "T", "row": row, "field": "name", "value": "b"})).unwrap();
+    }
+    let (_, said) = run(&mut s, "gpkg.saveEdits", &json!({"layer": "T"}));
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[0].contains("1 feature(s) had M values") && said[0].contains("stay in the project's layer"), "{said:?}");
+    assert!(said[1].contains("1 feature(s) lost the Z or M values") && said[1].contains("changed their geometry"), "{said:?}");
+    let features = &s.map().layer(id).unwrap().dataset.features;
+    assert!(features.zm(0).is_none(), "as the table has it");
+    assert_eq!(features.zm(1).and_then(Zm::m), Some(&[7.0][..]));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Deleting a row with heights ourselves must not be counted as a trigger removing it (#5788).
 #[test]
 fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {

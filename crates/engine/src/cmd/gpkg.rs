@@ -334,10 +334,10 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let mut moved_zm = 0usize;
         let mut removed_zm = 0usize;
         let mut replaced_zm = 0usize;
-        // Whether a row has a height or measure of a kind not held elsewhere (`z`, `m`).
-        let only_here = |row: rustgis_data::RowRef<'_>, z: bool, m: bool| {
+        // Whether a row has a height or measure of a kind that isn't held elsewhere.
+        let only_here = |row: rustgis_data::RowRef<'_>, held_z: bool, held_m: bool| {
             let any = |values: Option<&[f64]>| values.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
-            row.zm().is_some_and(|zm| !z && any(zm.z()) || !m && any(zm.m()))
+            row.zm().is_some_and(|zm| !held_z && any(zm.z()) || !held_m && any(zm.m()))
         };
         if let Some(l) = s.map_mut().layer_mut(id) {
             for (row, (_, key)) in rows.iter().zip(&saved.inserted) {
@@ -356,6 +356,7 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 // deletes, which were asked for.
                 let removed = |id| saved_rows.removed.binary_search(&id).is_ok() && !deleted.contains(&id);
                 removed_zm = l.dataset.features.rows().filter(|r| removed(r.id()) && only_here(*r, z != 0, m != 0)).count();
+                without_zm.retain(|id, _| saved_rows.removed.binary_search(id).is_err());
                 l.dataset.features.retain_rows(|f| saved_rows.removed.binary_search(&f.id()).is_err());
                 if l.dataset.features.len() != before {
                     geometry_changed = true;
@@ -368,17 +369,28 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 let Some(mut row) = stored.remove(&local.id()) else { continue };
                 geometry_changed |= row.as_row().geometry() != local.geometry();
                 // Heights and measures the table doesn't hold stay in the layer, as values it has
-                // no column for do. A row a trigger replaced under the same key, or whose vertices
-                // a trigger moved, loses them, though not those the new row has its own of.
+                // no column for do. A row a trigger replaced under the same key, or whose geometry
+                // a trigger changed, loses them, though not those the new row has its own of.
                 if saved_rows.replaced.binary_search(&local.id()).is_ok() {
                     let own = row.as_row().zm();
                     if only_here(local, own.is_some_and(|zm| zm.z().is_some()), own.is_some_and(|zm| zm.m().is_some())) {
                         replaced_zm += 1;
-                        without_zm = without_zm.saturating_sub(usize::from(submitted.contains(&local.id())));
+                        without_zm.remove(&local.id());
                     }
-                } else if row.take_missing_zm(local) {
-                    moved_zm += 1;
-                    without_zm = without_zm.saturating_sub(usize::from(submitted.contains(&local.id())));
+                } else {
+                    // Those the table was given are its own to hold: gone from the row read back, a
+                    // trigger took them, and the layer has the row as the table does.
+                    let left_out = match submitted.contains(&local.id()) {
+                        true => without_zm.get(&local.id()).copied().unwrap_or_default(),
+                        false => (z == 0, m == 0),
+                    };
+                    if row.take_missing_zm(local, left_out) {
+                        moved_zm += 1;
+                        let stay = row.as_row().zm().is_some_and(|zm| left_out.0 && zm.z().is_some() || left_out.1 && zm.m().is_some());
+                        if !stay {
+                            without_zm.remove(&local.id());
+                        }
+                    }
                 }
                 if let Ok(old) = l.dataset.features.replace_row(i, row) {
                     let (_, _, mut values) = old.into_parts();
@@ -425,14 +437,14 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 format!("{name}: {table} has no column for {}, so it wasn't saved", saved.skipped_fields.join(", ")),
             ));
         }
-        if let Some(note) = super::saved_zm_note(without_zm, (z != 0, m != 0), &super::saved_target(&name, table)) {
+        if let Some(note) = super::saved_zm_note(without_zm.len(), (z != 0, m != 0), &super::saved_target(&name, table)) {
             s.say(note);
         }
         if moved_zm > 0 {
             s.say(rustgis_data::loss::Note::loss(
                 rustgis_data::loss::LossCode::DroppedZm,
                 format!(
-                    "{}: {moved_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: the table changed their vertices as it was saved (a trigger)",
+                    "{}: {moved_zm} feature(s) lost the Z or M values (heights or measures) they had in the project's layer: the table changed their geometry as it was saved (a trigger)",
                     super::saved_target(&name, table)
                 ),
             ));

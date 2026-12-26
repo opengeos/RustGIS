@@ -74,28 +74,31 @@ impl Feature {
         (self.geometry, self.zm) = Shape::into_feature(shape);
     }
 
-    /// Gives the feature the heights `row` has and the feature lacks, and the same of measures: for
-    /// a row read back from a table that holds none, beside the layer's own, which the table's lack
-    /// of them doesn't change. Only when each vertex is where `row` has it, to the rounding of a
-    /// conversion into the table's system and back: a trigger can have moved them or put them in
-    /// another order. Whether a value of `row`'s was left out, for the caller to say.
+    /// Gives the feature the heights `row` has and the feature lacks where the first of `held` says
+    /// so, and the same of measures by the second: for a row read back from a table that was given
+    /// none, beside the layer's own, which the table's lack of them doesn't change. Only when each
+    /// vertex is where `row` has it, to the rounding of a conversion into the table's system and
+    /// back: a trigger can have moved them or put them in another order. Whether a value of `row`'s
+    /// was left out, for the caller to say.
     #[must_use]
-    pub fn take_missing_zm(&mut self, row: RowRef<'_>) -> bool {
+    pub fn take_missing_zm(&mut self, row: RowRef<'_>, held: (bool, bool)) -> bool {
         let Some(had) = row.zm() else { return false };
         let own = self.zm();
         let (own_z, own_m) = (own.and_then(Zm::z), own.and_then(Zm::m));
         let missing = |own: Option<&[f64]>, had: Option<&[f64]>| own.is_none() && had.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
-        if !missing(own_z, had.z()) && !missing(own_m, had.m()) {
-            return false;
+        let missing = (missing(own_z, had.z()), missing(own_m, had.m()));
+        let take = (missing.0 && held.0, missing.1 && held.1);
+        if take == (false, false) {
+            return missing != take;
         }
         let shape = match (&self.geometry, row.geometry()) {
             (Some(geometry), Some(before)) if same_places(geometry, before) => {
-                let list = |own: Option<&[f64]>, had: Option<&[f64]>| own.or(had).map(<[f64]>::to_vec);
-                Zm::new(list(own_z, had.z()), list(own_m, had.m())).and_then(|zm| Shape::with_zm(geometry.clone(), zm)).ok()
+                let list = |own: Option<&[f64]>, had: Option<&[f64]>, take: bool| own.or(had.filter(|_| take)).map(<[f64]>::to_vec);
+                Zm::new(list(own_z, had.z(), take.0), list(own_m, had.m(), take.1)).and_then(|zm| Shape::with_zm(geometry.clone(), zm)).ok()
             }
             _ => None,
         };
-        let lost = shape.is_none();
+        let lost = shape.is_none() || missing != take;
         if let Some(shape) = shape {
             self.set_shape(Some(shape));
         }

@@ -156,6 +156,20 @@ impl Zm {
         }
     }
 
+    /// These without a list whose every value is missing (NaN), which reads back as none; `None`
+    /// when neither has any.
+    pub(crate) fn valued(&self) -> Option<std::borrow::Cow<'_, Zm>> {
+        use std::borrow::Cow;
+        let any = |list: Option<&[f64]>| list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+        let copy = |list: Option<&[f64]>, has: Has, of: u64| Zm { values: Values::of(list.unwrap_or_default().to_vec()), has, of };
+        match (self.has, any(self.z()), any(self.m())) {
+            (_, false, false) => None,
+            (Has::Both, true, false) => Some(Cow::Owned(copy(self.z(), Has::Z, self.of))),
+            (Has::Both, false, true) => Some(Cow::Owned(copy(self.m(), Has::M, self.of))),
+            _ => Some(Cow::Borrowed(self)),
+        }
+    }
+
     /// A copy, its values reserved fallibly, so a large copy can give an allocation error where
     /// `clone` would end the program.
     pub(crate) fn try_clone(&self) -> Result<Zm, TryReserveError> {
