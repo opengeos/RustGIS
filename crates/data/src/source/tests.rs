@@ -1116,6 +1116,7 @@ fn workspace_refusal_uses_held_bytes_and_drops_recovered_probes() {
         indexed: false,
         notes: crate::loss::Notes::default(),
         zm_dropped: false,
+        crs_block: None,
     };
     let budget = 32u64 << 20;
 
