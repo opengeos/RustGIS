@@ -27,7 +27,8 @@ const NODE: usize = 16;
 /// Peak memory per feature while building the index: the collected 32-byte extent with its
 /// 16-byte local box, 8-byte sort key and 4-byte id; later the same box, key and id beside the
 /// radix sort's 8-byte scratch, or beside the 20 bytes of the packed leaf. What the index keeps is
-/// that leaf and about a fifteenth of it again in internal nodes.
+/// that leaf and about a fifteenth of it again in internal nodes. Strays come on top, at most
+/// [`ExtentIndex::MAX_ALL_STRAYS`] of 40 bytes.
 const BUILD_BYTES: usize = 60;
 
 /// Minimum feature count an index may cover even when physical memory is unknown (browser/wasm32):
@@ -253,18 +254,22 @@ impl Occupancy {
         ((f64::from(v) - lo) * inv).floor().clamp(0.0, 127.0) as usize
     }
 
-    fn build(root: &[f32; 4], leaves: &[[f32; 4]]) -> Option<Self> {
+    fn build<E>(root: &[f32; 4], leaves: &[[f32; 4]], check: &mut impl FnMut() -> Result<(), E>) -> Result<Option<Self>, E> {
         let rx0 = f64::from(root[0]);
         let ry0 = f64::from(root[1]);
         let rw = f64::from(root[2]) - rx0;
         let rh = f64::from(root[3]) - ry0;
         if !(rw > 0.0 && rw.is_finite() && rh > 0.0 && rh.is_finite()) {
-            return None;
+            return Ok(None);
         }
         let inv_w = 128.0 / rw;
         let inv_h = 128.0 / rh;
         let mut rows = Box::new([[0u64; 2]; 128]);
-        for b in leaves {
+        for (i, b) in leaves.iter().enumerate() {
+            // A leaf can set every one of the 128 rows.
+            if i.is_multiple_of(CHECK_EVERY / 128) {
+                check()?;
+            }
             let x0 = Self::cell(b[0], rx0, inv_w);
             let x1 = Self::cell(b[2], rx0, inv_w);
             let y0 = Self::cell(b[1], ry0, inv_h);
@@ -291,7 +296,7 @@ impl Occupancy {
                 }
             }
         }
-        Some(Self { rx0, ry0, inv_w, inv_h, rows })
+        Ok(Some(Self { rx0, ry0, inv_w, inv_h, rows }))
     }
 
     /// Returns `false` only when `q` lies in a single empty cell and cannot intersect any leaf.
@@ -373,7 +378,10 @@ impl PackedTree {
             }
             levels.push(std::mem::replace(&mut up, next));
         }
-        let occupancy = up.first().and_then(|root| Occupancy::build(root, &leaf_boxes));
+        let occupancy = match up.first() {
+            Some(root) => Occupancy::build(root, &leaf_boxes, check)?,
+            None => None,
+        };
         levels.push(up);
         Ok(Some(Self { origin, leaf_boxes, leaf_ids, levels, occupancy }))
     }
@@ -517,6 +525,10 @@ impl ExtentIndex {
     pub(crate) const MAX_LINEAR_FEATURES: usize = 16;
     /// The most spatial outliers kept out of the tree's quantization box.
     const MAX_STRAYS: usize = 64;
+    /// The most strays of every kind (outliers, non-finite extents, extents past `f32`). Each query
+    /// looks at every stray, so past this the index isn't built and every feature is a candidate,
+    /// which costs a query about what that many strays would.
+    const MAX_ALL_STRAYS: usize = 1024;
     /// The most features the outlier fence is sampled from.
     const SAMPLE: usize = 1024;
 
@@ -725,7 +737,7 @@ impl ExtentIndex {
                     raw_ids.extend(0..raw_boxes.len() as u32);
                     shifted = true;
                 }
-                if strays.try_reserve(1).is_err() {
+                if strays.len() >= Self::MAX_ALL_STRAYS || strays.try_reserve(1).is_err() {
                     return Ok(Self::unindexed(total, len));
                 }
                 strays.push((i, *e));
@@ -1000,7 +1012,7 @@ impl ExtentIndexBuilder {
                         continue;
                     }
                     if !is_finite_extent(e) {
-                        if self.strays.try_reserve(1).is_err() {
+                        if self.strays.len() >= ExtentIndex::MAX_ALL_STRAYS || self.strays.try_reserve(1).is_err() {
                             self.done = true;
                             return true;
                         }
@@ -1008,7 +1020,7 @@ impl ExtentIndexBuilder {
                         continue;
                     }
                     let Some(b) = local_f32_box(e, self.origin.0, self.origin.1) else {
-                        if self.strays.try_reserve(1).is_err() {
+                        if self.strays.len() >= ExtentIndex::MAX_ALL_STRAYS || self.strays.try_reserve(1).is_err() {
                             self.done = true;
                             return true;
                         }
@@ -1205,6 +1217,21 @@ mod tests {
         let err = ExtentIndex::with_checks(boxes.iter().copied(), crate::control::check);
         assert!(err.is_err(), "cancel during radix sort/pack must stop the build");
         assert_eq!(cancel_sort.looked(), 10_005);
+    }
+
+    /// Past the most strays a query should look at, there's no tree, and every feature is a
+    /// candidate.
+    #[test]
+    fn many_strays_give_every_feature() {
+        let mut boxes: Vec<Extent> = (0..2000).map(|i| Extent::new(f64::from(i), 0.0, f64::from(i) + 0.5, 0.5)).collect();
+        let infinite = |i: i32| Extent::new(f64::NEG_INFINITY, f64::from(i), f64::INFINITY, f64::from(i) + 0.5);
+        boxes.extend((0..1000).map(infinite));
+        assert!(ExtentIndex::new(boxes.iter().copied()).cell_size().is_some());
+        boxes.extend((1000..1100).map(infinite));
+        let index = ExtentIndex::new(boxes.iter().copied());
+        assert!(index.cell_size().is_none());
+        let q = Extent::new(10.1, 0.1, 10.2, 0.2);
+        assert_eq!(index.candidates(&q), (0..boxes.len()).collect::<Vec<_>>());
     }
 
     #[test]
