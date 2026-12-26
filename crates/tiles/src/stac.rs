@@ -30,6 +30,7 @@ pub const MAX_ITEMS: usize = 200;
 
 /// The most collections one search asks: the rest are left out of its request.
 pub const MOST_COLLECTIONS: usize = 50;
+
 /// The most collections read from an API.
 const MAX_COLLECTIONS: usize = 2000;
 /// The most assets read from an item.

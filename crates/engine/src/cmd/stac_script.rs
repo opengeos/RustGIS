@@ -102,8 +102,15 @@ const MOST_BYTES: usize = 4 << 20;
 const CMD_LINE: usize = 6000;
 
 /// What ends each line that writes the body of a Windows script: a write that fails removes the file
-/// begun and stops the script, so no body is left behind and none is posted.
-const CMD_FAIL: &str = " || (del \"%BODY%\" 2>nul & exit /b 1)";
+/// begun and its folder and stops the script, so no body is left behind and none is posted.
+const CMD_FAIL: &str = " || (del \"%BODY%\" 2>nul & rmdir \"%WORK%\" 2>nul & exit /b 1)";
+
+/// Makes the folder a Windows script writes its body in. `mkdir` fails on one that is there, so two
+/// runs that draw the same number never share a body: the second draws again, 20 times at most.
+const CMD_RESERVE: &str = "set \"TRIES=0\"\r\n:reserve\r\nset /a TRIES+=1\r\n\
+    if %TRIES% gtr 20 echo Could not make a temporary folder for the search. 1>&2 & exit /b 1\r\n\
+    set \"WORK=%TEMP%\\rustgis-stac-search-%RANDOM%%RANDOM%\"\r\nmkdir \"%WORK%\" 2>nul || goto reserve\r\n\
+    set \"BODY=%WORK%\\search.json\"\r\n";
 
 /// The request a search makes: where, and with what body.
 struct Request {
@@ -191,6 +198,15 @@ fn render(kind: Kind, r: &Request) -> Result<String, String> {
     if r.body.to_string().len() > MOST_BYTES {
         return Err(format!("the search is too large for a script ({} MB at most): narrow it", MOST_BYTES >> 20));
     }
+    // A character that reorders how text is shown makes code read as something else than it is: an
+    // address or a value holding one is refused for every kind, since each writes it as a literal.
+    let shown = format!("{}{}{}", r.api, r.post, r.body);
+    if let Some(c) = shown.chars().find(|c| is_bidi_control(*c)) {
+        return Err(format!(
+            "the search holds a text-direction control character (U+{:04X}), which a script can't carry safely",
+            u32::from(c)
+        ));
+    }
     match kind {
         Kind::Python => python(r),
         Kind::Notebook => notebook(r),
@@ -199,6 +215,11 @@ fn render(kind: Kind, r: &Request) -> Result<String, String> {
         Kind::R => r_script(r),
         Kind::Rust => rust(r),
     }
+}
+
+/// Whether `c` changes the direction text is shown in (the Unicode bidirectional controls).
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}')
 }
 
 /// The body as the readable JSON the scripts hold, or why it can't be written.
@@ -288,7 +309,7 @@ fn bash(r: &Request) -> Result<String, String> {
     let body = pretty(&r.body)?;
     let d = delimiter(&body);
     Ok(format!(
-        "#!/usr/bin/env bash\n# A STAC search, from RustGIS ({}).\n# Needs curl. This is the first page of the answer; its \"next\" link, if any, is the next.\nset -euo pipefail\n\ncurl --silent --show-error --fail-with-body \\\n  --request POST {} \\\n  --header 'Content-Type: application/json' \\\n  --header 'Accept: application/geo+json' \\\n  --data-binary @- <<'{d}'\n{body}\n{d}\n",
+        "#!/usr/bin/env bash\n# A STAC search, from RustGIS ({}).\n# Needs curl. This is the first page of the answer; its \"next\" link, if any, is the next.\nset -euo pipefail\n\ncurl --globoff --silent --show-error --fail-with-body \\\n  --request POST {} \\\n  --header 'Content-Type: application/json' \\\n  --header 'Accept: application/geo+json' \\\n  --data-binary @- <<'{d}'\n{body}\n{d}\n",
         comment_text(&r.api),
         shell(&r.post)
     ))
@@ -394,7 +415,7 @@ fn cmd(r: &Request) -> Result<String, String> {
     }
     let mut out = format!(
         "@echo off\r\nrem A STAC search, from RustGIS ({}).\r\nrem Needs curl (in Windows 10 and later). This is the first page of the answer.\r\nsetlocal\r\n\
-         rem A file of this run's own, so two runs at once don't read each other's body.\r\nset \"BODY=%TEMP%\\rustgis-stac-search-%RANDOM%%RANDOM%.json\"\r\ndel \"%BODY%\" 2>nul\r\n",
+         rem A folder of this run's own, so two runs at once don't read each other's body.\r\n{CMD_RESERVE}",
         cmd_comment(&r.api)
     );
     for (i, l) in lines.iter().enumerate() {
@@ -403,7 +424,7 @@ fn cmd(r: &Request) -> Result<String, String> {
         out.push_str(&format!("{redirect}\"%BODY%\" echo {l}{CMD_FAIL}\r\n"));
     }
     let curl = format!(
-        "curl --silent --show-error --fail-with-body --request POST {} --header \"Content-Type: application/json\" --header \"Accept: application/geo+json\" --data-binary \"@%BODY%\"\r\nset \"CODE=%ERRORLEVEL%\"\r\ndel \"%BODY%\"\r\nexit /b %CODE%\r\n",
+        "curl --globoff --silent --show-error --fail-with-body --request POST {} --header \"Content-Type: application/json\" --header \"Accept: application/geo+json\" --data-binary \"@%BODY%\"\r\nset \"CODE=%ERRORLEVEL%\"\r\ndel \"%BODY%\"\r\nrmdir \"%WORK%\"\r\nexit /b %CODE%\r\n",
         cmd_url(&r.post)?
     );
     // The curl line is one line to cmd too: the address makes it long.
@@ -535,7 +556,7 @@ mod tests {
         let mut r = request(&["x"]);
         r.body["collections"] = json!(many);
         let text = cmd(&r).unwrap();
-        let lines: Vec<&str> = text.split("\r\n").filter(|l| l.contains("echo ")).collect();
+        let lines: Vec<&str> = text.split("\r\n").filter(|l| l.contains("\"%BODY%\" echo ")).collect();
         assert!(lines.len() > 5, "{} lines", lines.len());
         assert!(lines.iter().all(|l| l.len() < 8000), "a line passes what cmd reads");
         let json: String = lines.iter().filter_map(|l| l.split_once(" echo ").map(|(_, r)| r.trim_end_matches(CMD_FAIL))).collect();
@@ -717,17 +738,76 @@ mod tests {
         assert!(cmd(&r).unwrap_err().contains("exclamation mark"));
     }
 
-    /// A run of the script has a body file of its own, deleted before the first write, and a write
-    /// that fails stops it, so it never posts a body an earlier run left.
+    /// A run of the script reserves a folder of its own for its body before the first write, and
+    /// every way out after that removes it.
     #[test]
-    fn a_batch_script_writes_a_body_file_of_its_own_and_stops_when_a_write_fails() {
+    fn a_batch_script_reserves_a_folder_for_its_body_and_removes_it() {
         let text = cmd(&request(&["x"])).unwrap();
-        assert!(text.contains("set \"BODY=%TEMP%\\rustgis-stac-search-%RANDOM%%RANDOM%.json\""), "{text}");
-        let (set, del, first) =
-            (text.find("set \"BODY=").unwrap(), text.find("del \"%BODY%\" 2>nul").unwrap(), text.find(">\"%BODY%\" echo").unwrap());
-        assert!(set < del && del < first, "the file is named, cleared, then written");
+        let (made, named, first) = (
+            text.find("mkdir \"%WORK%\" 2>nul || goto reserve").unwrap(),
+            text.find("set \"BODY=%WORK%\\search.json\"").unwrap(),
+            text.find(">\"%BODY%\" echo").unwrap(),
+        );
+        assert!(made < named && named < first, "the folder is made, the file named, then written: {text}");
+        assert!(text.contains("if %TRIES% gtr 20 "), "the tries are bounded: {text}");
         assert!(text.split("\r\n").filter(|l| l.contains("\"%BODY%\" echo")).all(|l| l.ends_with(CMD_FAIL)));
-        assert!(text.contains("del \"%BODY%\"\r\nexit /b %CODE%"));
+        assert!(text.ends_with("del \"%BODY%\"\r\nrmdir \"%WORK%\"\r\nexit /b %CODE%\r\n"), "{text}");
+    }
+
+    /// curl reads `[1-2]` and `{a,b}` in an address as several addresses unless told not to.
+    #[test]
+    fn curl_is_told_to_take_the_address_as_it_is() {
+        let mut r = request(&["x"]);
+        r.post = "https://example.test/[1-2]/{a,b}/search".into();
+        for text in [bash(&r).unwrap(), cmd(&r).unwrap()] {
+            assert!(text.contains("curl --globoff ") && text.contains(&r.post), "{text}");
+        }
+    }
+
+    /// The script as cmd runs it: the body arrives whole at the address as given, and neither that
+    /// run nor one that can't reach its server leaves anything in the temporary folder.
+    #[cfg(windows)]
+    #[test]
+    fn cmd_runs_the_script_and_leaves_nothing_behind() {
+        use std::io::{Read, Write};
+        let dir = std::env::temp_dir().join(format!("rustgis-cmd-script-{} (a)", std::process::id()));
+        let temp = dir.join("temp");
+        std::fs::create_dir_all(&temp).unwrap();
+        let run = |r: &Request| {
+            let script = dir.join("search.cmd");
+            std::fs::write(&script, cmd(r).unwrap()).unwrap();
+            let done = std::process::Command::new(&script).env("TEMP", &temp).env("NO_PROXY", "*").output().unwrap();
+            assert_eq!(std::fs::read_dir(&temp).unwrap().count(), 0, "nothing is left in the temporary folder");
+            done
+        };
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut r = request(&[HOSTILE, "sentinel-2-l2a"]);
+        r.post = format!("http://{}/[1-2]/search", server.local_addr().unwrap());
+        let serving = std::thread::Builder::new()
+            .spawn(move || {
+                let (mut c, _) = server.accept().unwrap();
+                let (mut got, mut chunk) = (Vec::new(), [0u8; 4096]);
+                loop {
+                    let n = c.read(&mut chunk).unwrap();
+                    got.extend_from_slice(&chunk[..n]);
+                    let text = String::from_utf8(got.clone()).unwrap();
+                    let Some((head, body)) = text.split_once("\r\n\r\n") else { continue };
+                    let length = head.lines().find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length: ").map(str::to_string));
+                    if n == 0 || body.len() >= length.unwrap().parse::<usize>().unwrap() {
+                        c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}").unwrap();
+                        return (head.to_string(), body.to_string());
+                    }
+                }
+            })
+            .unwrap();
+        let done = run(&r);
+        assert!(done.status.success(), "{done:?}");
+        let (head, body) = serving.join().unwrap();
+        assert!(head.starts_with("POST /[1-2]/search "), "{head}");
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), r.body);
+        // The server is gone: curl's failure is the script's.
+        assert!(!run(&r).status.success());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Every kind refuses a search field the scripts don't carry, not only Python.
@@ -898,6 +978,23 @@ mod tests {
         assert!(bash(&r).unwrap().contains(&r.post), "the request keeps the whole address");
         let short = request(&["x"]);
         assert!(!python(&short).unwrap().contains("(cut)"));
+    }
+
+    /// A text-direction control in the address or a value is refused for every kind, not written.
+    #[test]
+    fn a_text_direction_control_is_refused_for_every_kind() {
+        for bad in ["\u{202E}", "\u{2066}", "\u{200F}"] {
+            let mut r = request(&["x"]);
+            r.api = format!("https://example.test/a{bad}b");
+            r.post = format!("{}/search", r.api);
+            for kind in [Kind::Python, Kind::Notebook, Kind::Bash, Kind::Cmd, Kind::R, Kind::Rust] {
+                assert!(render(kind, &r).unwrap_err().contains("text-direction"), "{kind:?} {bad:?}");
+            }
+            let mut r = request(&["x"]);
+            r.body["collections"] = json!([format!("a{bad}b")]);
+            assert!(render(Kind::Bash, &r).unwrap_err().contains("text-direction"));
+        }
+        assert!(render(Kind::Bash, &request(&["x"])).is_ok());
     }
 
     /// The search command says the same cuts as the export, from one helper.
