@@ -1198,8 +1198,9 @@ fn forget_georef_answer(w: &mut Workflow) {
 }
 
 /// A click on a mark of the table's rows (`hit`, from [`georef_mark_at`]) selects its row (#5794) and returns `true`. While a
-/// pick still waits for its clicks the click is the pick's instead and places a point (the map takes the pick's click first;
-/// this keeps the rule in one place). A click on the empty map (no `hit`) keeps the selection.
+/// pick still waits for its clicks the click is the pick's instead and places a point (the map takes the pick's click first,
+/// and this check repeats that rule, so a caller that doesn't check first still gets it). A click on the empty map (no `hit`)
+/// keeps the selection.
 pub(crate) fn georef_click_mark(app: &mut RustGisApp, hit: Option<(usize, bool)>) -> bool {
     if app.workflow.pick.as_ref().is_some_and(|p| p.points.len() < p.needed) {
         return false;
