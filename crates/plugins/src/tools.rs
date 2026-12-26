@@ -212,6 +212,8 @@ struct InputFields {
     /// The layers whose polygons lie on the left of their rings, and how many of the rings sent
     /// go around a pole.
     left_rings: Vec<(String, usize)>,
+    /// The datasets whose rings were looked at (not `counted`, which is the field names').
+    looked_at: HashSet<*const rustgis_data::Dataset>,
 }
 
 impl InputFields {
@@ -219,7 +221,7 @@ impl InputFields {
     /// empty) whose source says its polygons lie on the left of them (#1354): GeoJSON doesn't say
     /// so, and the tool reads them as their smaller side.
     fn count_left_rings(&mut self, name: &str, ds: &rustgis_data::Dataset, rows: &[usize]) -> Result<(), String> {
-        if !ds.polygon_on_left {
+        if !ds.polygon_on_left || !self.looked_at.insert(std::ptr::from_ref(ds)) {
             return Ok(());
         }
         let count = if rows.is_empty() { ds.features.len() } else { rows.len() };
