@@ -161,6 +161,9 @@ fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate
             removed.iter().take(5).map(|n| n.chars().take(80).collect::<String>()).collect::<Vec<_>>().join(", ")
         )]
     };
+    let mut notes = crate::loss::Notes::from(notes);
+    let in_part = crate::ZmHeld::Heights.heights_in_part(ds.features.rows());
+    notes.extend(crate::heights_in_part_of(&ds.name, in_part, &path.display().to_string()));
     let targets = vec![(path.to_path_buf(), written)];
     // The file as it will be, hashed while the rows read back are, unless they are the layer's.
     let same = known.and_then(|k| k.of_same(&read));
@@ -179,7 +182,7 @@ fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate
     })();
     crate::io::unstage(&staged);
     placed?;
-    Ok(Published { files, read, rows, native, features: ds.features.len(), notes: notes.into() })
+    Ok(Published { files, read, rows, native, features: ds.features.len(), notes })
 }
 
 /// Lightweight index of a `FeatureCollection` source document without holding a whole `Json` tree.
@@ -1438,7 +1441,10 @@ mod tests {
         let line = ds.features.geometry(1).unwrap().clone();
         let zm = Zm::new(Some(vec![7.5, f64::NAN]), None).unwrap();
         ds.features.set_shape(1, Some(Shape::with_zm(line, zm).unwrap()), &mut ZmDrops::default());
-        geojson(&ds, &path, &sync).unwrap();
+        let notes = geojson(&ds, &path, &sync).unwrap().notes;
+        // Right as written, but a program that gives a line one number of dimensions reads a 0.
+        assert!(notes.len() == 1 && notes[0].loss.is_none(), "{notes:?}");
+        assert!(notes[0].text.contains("1 feature(s)") && notes[0].text.contains("at some of their vertices only"), "{notes:?}");
         let written: Json = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let expected: Json = serde_json::from_str(text).unwrap();
         assert_eq!(written["features"][0], expected["features"][0]);
