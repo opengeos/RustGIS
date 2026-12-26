@@ -157,7 +157,7 @@ impl ShpSource {
             return Err(bad(format!("{} is missing", dbf.display())));
         }
         // Taken before anything is read, so a file written while it opens is seen as changed.
-        let shx = files.existing("shx").map(Path::to_path_buf);
+        let shx = index::shx_path(path);
         let stamps = [Stamp::of(path), Stamp::of(&dbf), shx.as_deref().and_then(Stamp::of)];
         let mut notes = crate::loss::Notes::new();
         let table = read_table(&dbf)?;
@@ -209,7 +209,11 @@ impl ShpSource {
         drop(f);
         let index = index::Index::open(path, shp_len, &mut notes)?;
         if table.rows != index.count {
-            notes.push(format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows));
+            notes.push(if index.by_shx {
+                format!("the .shx lists {} shapes and the .dbf {} rows; rows are matched by the .shx's order", index.count, table.rows)
+            } else {
+                format!("the .shp holds {} shapes and the .dbf {} rows; rows are matched by position", index.count, table.rows)
+            });
         }
         let prj = if crs.is_none() { files.existing("prj").map(crate::raster::read_prj_file).transpose()?.flatten() } else { None };
         // A system given or in a `.prj` (even one that can't be used, said on its own) isn't one
@@ -264,9 +268,12 @@ impl ShpSource {
         // nothing else frames the layer, so.
         if index.unboxed > 0 {
             let none = if native.is_none() { ", so the layer has no extent" } else { "" };
-            notes.push(format!(
-                "{} shape(s) have no usable bounding box (a coordinate that isn't a number or is out of range, a record that can't be read, or a shape RustGIS doesn't read, such as a multipatch): they're left out of the layer's extent and of reads by area{none}",
-                index.unboxed
+            notes.push(crate::loss::Note::loss(
+                crate::loss::LossCode::DroppedFeature,
+                format!(
+                    "{} shape(s) have no usable bounding box (a coordinate that isn't a number or is out of range, a record that can't be read, or a shape RustGIS doesn't read, such as a multipatch): they're left out of the layer's extent and of reads by area{none}",
+                    index.unboxed
+                ),
             ));
         }
         let extent = native.map_or(Extent::EMPTY, |n| reproject.extent_to_lonlat(&n));
@@ -328,7 +335,7 @@ impl ShpSource {
     }
 
     /// A complete visit of a request's records, or of those numbered `numbered` (from 0, given
-    /// in any order and each visited once, in file order), parsed and given a chunk at a time
+    /// in any order and each visited once, in record order), parsed and given a chunk at a time
     /// ([`FeatureSource::visit_request_chunks`], [`FeatureSource::visit_ids_chunks`]). Only a
     /// whole read looks at the stored boxes.
     fn visit_with(
@@ -379,6 +386,7 @@ impl ShpSource {
         if let Some(check) = check_workspace {
             check(fixed(BUFFER, BUFFER))?;
         }
+        let _guard = self.guard.enter();
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         let mut shp = Cursor::open(&self.shp)?;
@@ -573,6 +581,7 @@ impl FeatureSource for ShpSource {
             return Ok(Batch { complete: super::stride(0, limit) == 1, ..Batch::default() });
         }
         let bounds = extent.map(|e| [e.min_x as f32, e.min_y as f32, e.max_x as f32, e.max_y as f32]);
+        let _guard = self.guard.enter();
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         let mut shp = Cursor::open(&self.shp)?;
@@ -715,13 +724,18 @@ impl FeatureSource for ShpSource {
     /// Both files opened as a read opens them, so one gone gives a read's error, then their
     /// versions ([`Stamp`]) compared with those at opening, the `.shx`'s too.
     fn same_as_opened(&self) -> Result<bool> {
+        let _guard = self.guard.enter();
         self.guard.check(&self.shp)?;
         self.guard.check(&self.dbf)?;
         drop(crate::provenance::open(&self.shp)?);
         drop(crate::provenance::open(&self.dbf)?);
-        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf), self.shx.as_deref().and_then(Stamp::of)];
+        let shx = index::shx_path(&self.shp);
+        if let Some(shx) = &shx {
+            self.guard.check(shx)?;
+        }
+        let now = [Stamp::of(&self.shp), Stamp::of(&self.dbf), shx.as_deref().and_then(Stamp::of)];
         let [shp, dbf, _] = &self.stamps;
-        Ok(shp.is_some() && dbf.is_some() && now == self.stamps)
+        Ok(shp.is_some() && dbf.is_some() && shx == self.shx && now == self.stamps)
     }
     /// Visits located shapes in a spatial request; geometry-less rows belong only to whole reads.
     /// Counts scanned records and checks Cancel before filtering them.
@@ -749,7 +763,7 @@ impl FeatureSource for ShpSource {
     fn visits_ids(&self) -> bool {
         true
     }
-    /// The records whose features have these ids (record numbers from 1), in file order.
+    /// The records whose features have these ids (record numbers from 1), in record order.
     fn visit_ids_chunks(&self, ids: &[u64], bytes: usize, visit: &mut dyn FnMut(Vec<Feature>) -> Result<()>) -> Result<Batch> {
         self.visit_draw_chunks(super::DrawRows::Ids(ids), None, bytes, visit)
     }
