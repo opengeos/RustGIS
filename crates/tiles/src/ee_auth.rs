@@ -866,7 +866,8 @@ mod native {
 
     /// Keeps `grant`, the service account `email`'s, with its key file at `path` for renewals, as
     /// the sign-in for `project`, replacing the one kept before: what was read before is forgotten,
-    /// as in [`keep`]. A grant that failed keeps the session there was, and [`progress`] tells why.
+    /// as in [`keep`]. A grant that failed keeps the session there was, and [`progress`] tells why,
+    /// without the key file's path.
     pub fn sign_in_service(
         project: &str,
         path: &std::path::Path,
@@ -877,7 +878,9 @@ mod native {
         if f.generation != request.generation {
             return Err(STALE_SIGN_IN.into());
         }
-        let (email, grant) = grant.inspect_err(|e| f.progress = Progress::Failed(e.clone()))?;
+        // Any caller may read the progress; only the one who gave the key file is told its path.
+        let (email, grant) =
+            grant.inspect_err(|e| f.progress = Progress::Failed(e.replace(&path.display().to_string(), "the key file")))?;
         // What an earlier sign-out's revocation said belongs to a sign-in no longer shown.
         f.revoked = None;
         f.revocations += 1;

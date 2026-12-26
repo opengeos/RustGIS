@@ -279,7 +279,11 @@ fn the_status_tells_of_a_service_sign_in_under_way() {
     assert_eq!(told(), (json!({"state": "pending", "project": "other-ee-project"}), json!("first-ee-project")));
     let failing = run(failing);
     let why = crate::cmd::reads::read_land(&mut s, failing).unwrap_err();
-    assert_eq!(told(), (json!({"state": "failed", "error": why}), json!("first-ee-project")));
+    // Its caller is told the file's path; the status, which any command may read, isn't.
+    let shown = missing.display().to_string();
+    assert!(why.contains(&shown), "{why}");
+    assert_eq!(told(), (json!({"state": "failed", "error": why.replace(&shown, "the key file")}), json!("first-ee-project")));
+    assert!(!status().to_string().contains(&shown));
 
     drop(ask(&mut s, "other-ee-project", &path));
     assert_eq!(told(), (json!({"state": "failed", "error": "the sign-in was cancelled"}), json!("first-ee-project")));
