@@ -2155,23 +2155,62 @@ fn a_zipped_shapefile_that_cant_be_unpacked_is_read_whole_with_a_notice() {
         assert_eq!(layer.dataset.features.len(), 10);
         layer.report.messages.iter().find(|m| m.text.contains("not read in place")).map(|m| m.text.clone())
     };
+    let members: u64 = ["shp", "shx", "dbf"].iter().map(|e| std::fs::metadata(shp_path.with_extension(e)).unwrap().len()).sum();
     cache::with_index_dir(idx.clone(), || {
         let low = crate::dirs::with_disk_space((10 << 20, 100 << 20), || whole(Some(true))).unwrap();
-        assert!(low.contains("MiB free"), "{low}");
+        assert!(low.contains("MiB free") && low.contains("zip-shp"), "{low}");
         let limit = unpack::with_limits(1 << 20, u64::MAX, || whole(Some(true))).unwrap();
-        assert!(limit.contains("of a limit of"), "{limit}");
+        assert!(limit.contains("of a limit of") && limit.contains("zip-shp"), "{limit}");
         let full = unpack::with_limits(u64::MAX, 100, || whole(Some(true))).unwrap();
         assert!(full.contains("disk full"), "{full}");
+        // The members written, then its index not: the copy dropped too.
+        let index = unpack::with_limits(u64::MAX, members, || whole(Some(true))).unwrap();
+        assert!(index.contains("disk full"), "{index}");
         assert_eq!(unpacked(&idx), 0);
         assert_eq!(whole(Some(false)), None);
         assert_eq!(whole(None), None);
+        // Another unpack under way, its 9 GiB planned and none of it written yet, counts for the
+        // limit and for the disk.
+        let root = idx.join("zip-shp");
+        let busy = root.join(format!("zip-shp-{}-busy", 9u64 << 30));
+        std::fs::create_dir_all(&busy).unwrap();
+        let lock = cache::lease_file(&busy.join("owner.lock"), true).unwrap();
+        lock.lock().unwrap();
+        assert!(whole(Some(true)).unwrap().contains("of a limit of 8.0 GiB"));
+        let gib = 1u64 << 30;
+        let disk = unpack::with_limits(u64::MAX, u64::MAX, || crate::dirs::with_disk_space((5 * gib, 100 * gib), || whole(Some(true))));
+        assert!(disk.unwrap().contains("GiB free"));
+        drop(lock);
+        let _ = std::fs::remove_dir_all(&busy);
     });
     cache::with_index_dir(cache::index_fallback_dir(), || {
-        assert!(whole(Some(true)).unwrap().contains("no cache folder"));
+        assert!(whole(Some(true)).unwrap().contains("temporary folder"));
     });
 }
 
-/// What an ended process left is removed; a running one's folder stays.
+/// A zip put in place of the one opened, before it is read, is refused, not taken for it.
+#[cfg(unix)]
+#[test]
+fn a_zip_replaced_once_opened_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp_path = tmp.path().join("sq.shp");
+    squares(&shp_path);
+    let (zip_path, other) = (tmp.path().join("sq.zip"), tmp.path().join("other.zip"));
+    std::fs::write(&zip_path, zip_shapefile(&shp_path, "sq")).unwrap();
+    std::fs::write(&other, zip_shapefile(&shp_path, "other")).unwrap();
+    cache::with_index_dir(tmp.path().join("idx"), || {
+        let file = crate::provenance::open(&zip_path).unwrap();
+        std::fs::rename(&other, &zip_path).unwrap();
+        let opts = crate::io::ZipStreamOptions { stream: Some(true), stream_above: 100_000 };
+        let read = crate::io::read_zip_layers_file_in_place(&zip_path, &file, &crate::io::CsvOptions::default(), None, opts);
+        let e = read.map(|_| ()).expect_err("replaced").to_string();
+        assert!(e.contains("the archive changed while it was read"), "{e}");
+        assert_eq!(unpacked(&tmp.path().join("idx")), 0);
+    });
+}
+
+/// What an ended process left is removed; a running one's folder stays; a start doesn't wait for
+/// the folder.
 #[test]
 fn unpacked_copies_an_ended_process_left_are_removed_and_live_ones_kept() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2183,13 +2222,18 @@ fn unpacked_copies_an_ended_process_left_are_removed_and_live_ones_kept() {
     cache::with_index_dir(idx.clone(), || {
         let crate::io::ZipLayerRead::Streamed(live) = read_in_place(&zip_path, Some(true)).unwrap().remove(0) else { panic!("read whole") };
         let live_dir = live.source.workspace_dir().unwrap().to_path_buf();
-        // One whose owner ended after locking it, one that ended before.
+        // One whose owner ended after locking it (its marker not written), one that ended before.
         let root = idx.join("zip-shp");
         let ended = root.join("zip-shp-ended");
         std::fs::create_dir(&ended).unwrap();
-        std::fs::write(ended.join("owner.lock"), b"RustGIS zip-shp workspace v1\n").unwrap();
+        std::fs::write(ended.join("owner.lock"), b"").unwrap();
         std::fs::write(ended.join("layer.shp"), b"partial").unwrap();
         std::fs::create_dir(root.join("zip-shp-unlocked")).unwrap();
+        {
+            // Held by another (a start never waits on it): nothing swept, at once.
+            let _held = cache::directory_lock(&root).unwrap();
+            assert_eq!(unpack::cleanup_abandoned_in(&root).unwrap(), 0);
+        }
         assert_eq!(unpack::cleanup_abandoned_in(&root).unwrap(), 2);
         assert_eq!(unpacked(&idx), 1);
         assert_eq!(crate::source::materialize(&live.source).unwrap().0.features.len(), 10);

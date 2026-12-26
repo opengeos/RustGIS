@@ -304,7 +304,7 @@ pub fn unpack_within(package: &Path, packages: &Path, limits: Limits) -> Result<
 /// would otherwise fill the disk before anything noticed. When the free space can't be read (the
 /// system doesn't say, or no disk holds the folder), the unpack goes on, within [`Limits::bytes`].
 fn room_for(shown: &str, packages: &Path, bytes: u64) -> Result<()> {
-    let Some((free, total)) = disk_space(packages) else { return Ok(()) };
+    let Some((free, total)) = dirs::disk_space(packages) else { return Ok(()) };
     let spare = (1u64 << 30).max(total / 20).min(4 << 30);
     if bytes.saturating_add(spare) <= free {
         return Ok(());
@@ -318,18 +318,6 @@ fn room_for(shown: &str, packages: &Path, bytes: u64) -> Result<()> {
         size_text(spare),
         dirs::PACKAGES_ENV
     )))
-}
-
-/// The free and total bytes of the disk holding `folder` (or the nearest folder above it that is
-/// there): the disk mounted at the longest path it lies under. `None` when the system doesn't say,
-/// and when it lists no disk the folder lies under (a network share named by its server, which the
-/// system's list of disks leaves out, say).
-fn disk_space(folder: &Path) -> Option<(u64, u64)> {
-    #[cfg(test)]
-    if let Some(space) = tests::DISK_SPACE.with(std::cell::Cell::get) {
-        return Some(space);
-    }
-    dirs::disk_space(folder)
 }
 
 /// `bytes` for a person: in GiB from 1 GiB, else in MiB.

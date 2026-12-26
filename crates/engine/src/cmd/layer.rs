@@ -5496,26 +5496,64 @@ fn add_picked_zip(
             o.remove("layer");
         }
     }
-    let mut results = Vec::new();
+    // A layer that can't be added is skipped and said, the others still added, as [`add_reads`]
+    // adds them; Cancel stops them all, and the command's rollback takes out what went in.
+    let (mut results, mut failed) = (Vec::new(), Vec::new());
+    let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
     for layer in unpacked {
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let name = layer.source.info().name.clone();
         let mut one = q.clone();
         if let Some(o) = one.as_object_mut() {
             o.insert("layer".into(), json!(layer.member));
+            // Unpacked to be read in place, it stays linked, whatever its count: read whole here,
+            // it would be read on the UI thread. A local engineering drawing is still read whole.
+            o.insert("stream".into(), json!(true));
         }
-        results.push(add_source_with(s, &one, Origin::Path(file_name), Some(Box::new(layer.source)), zoom)?);
-        // A name given goes to the first layer added.
-        if let Some(o) = q.as_object_mut() {
-            o.remove("name");
+        match add_source_with(s, &one, Origin::Path(file_name), Some(Box::new(layer.source)), zoom) {
+            Ok(r) => {
+                results.push(r);
+                // A name given goes to the first layer added.
+                if let Some(o) = q.as_object_mut() {
+                    o.remove("name");
+                }
+            }
+            Err(e) => failed.push(format!("{name}: {e}")),
         }
     }
     if !whole.is_empty() {
-        results.push(add_reads(s, &q, file_name, whole, Vec::new(), zoom)?);
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        match add_reads(s, &q, file_name, whole, Vec::new(), zoom) {
+            Ok(r) => results.push(r),
+            Err(e) => failed.push(e),
+        }
+    }
+    if results.is_empty() {
+        return Err(failed.join("; "));
+    }
+    for f in &failed {
+        s.notify(format!("{file_name}: {f}"), true);
     }
     for note in wide {
         s.say(note);
     }
-    // One result for them all, as one read gives.
-    let mut out = json!({"layers": [], "tables": [], "features": 0, "streamed": true});
+    // One order for them all, bottom first ([`stack_rank`]), as one read stacks its layers: those
+    // added on top of this map, outside any group.
+    let map = s.map();
+    let fresh = map.layers.iter().rev().take_while(|l| !before.contains(&l.id) && map.groups_of(l.id).is_empty()).count();
+    let first = map.layers.len() - fresh;
+    let mut order: Vec<(u8, u32)> = map.layers.iter().skip(first).map(|l| (stack_rank(l.geometry_type()), l.id)).collect();
+    order.sort_by_key(|&(rank, _)| rank);
+    for (to, (_, id)) in order.into_iter().enumerate() {
+        if let Some(from) = s.map().layer_index(id)
+            && from != first + to
+        {
+            let _ = s.map_mut().move_layer(from, first + to);
+        }
+    }
+    // One result for them all, as one read gives: streamed when a layer added is.
+    let streamed = results.iter().any(|r| r.get("streamed") == Some(&json!(true)));
+    let mut out = json!({"layers": [], "tables": [], "features": 0, "streamed": streamed});
     for r in &results {
         for key in ["layers", "tables", "onOtherMaps"] {
             let more: Vec<Value> = match r.get(key) {
@@ -18329,6 +18367,176 @@ mod geodatabase_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `len` bytes that don't compress: a zip member that takes a zip past the size it is read
+    /// whole within (`provenance::DIGEST_MAX`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn incompressible(len: usize) -> Vec<u8> {
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        (0..len / 8)
+            .flat_map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x.to_le_bytes()
+            })
+            .collect()
+    }
+
+    /// A local engineering system in metres, as a `.prj` gives it.
+    #[cfg(not(target_arch = "wasm32"))]
+    const SITE_PRJ: &[u8] = br#"LOCAL_CS["Site",LOCAL_DATUM["Local",32767],UNIT["metre",1],AXIS["X",EAST],AXIS["Y",NORTH]]"#;
+
+    /// A zip at `dir/name` past the size a zip is read whole within, holding `members` and, for
+    /// each Shapefile named in `shapefiles` (its stem, its geometry type and maybe a `.prj`), one
+    /// feature of it.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn padded_zip(
+        dir: &std::path::Path,
+        name: &str,
+        shapefiles: &[(&str, rustgis_data::GeometryType, Option<&[u8]>)],
+        members: Vec<(String, Vec<u8>)>,
+    ) -> Result<std::path::PathBuf, Box<dyn std::error::Error>> {
+        use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value};
+        use rustgis_geom::Coord;
+        let mut parts = members;
+        parts.push(("padding.bin".to_string(), incompressible(9 << 20)));
+        for &(stem, kind, prj) in shapefiles {
+            let mut ds = Dataset::new(stem, kind, vec![Field::new("n", FieldType::Integer)]);
+            let ring = vec![Coord::new(0.0, 0.0), Coord::new(1.0, 0.0), Coord::new(1.0, 1.0), Coord::new(0.0, 0.0)];
+            let shape = match kind {
+                GeometryType::Polygon => Geometry::Polygon(vec![vec![ring]]),
+                _ => Geometry::Point(Coord::new(0.5, 0.5)),
+            };
+            ds.push(Some(shape), vec![Value::Int(1)]);
+            let shp = dir.join(format!("{stem}.shp"));
+            rustgis_data::io::write_path(&ds, &shp)?;
+            for ext in ["shp", "shx", "dbf"] {
+                parts.push((format!("{stem}.{ext}"), std::fs::read(shp.with_extension(ext))?));
+            }
+            if let Some(prj) = prj {
+                parts.push((format!("{stem}.prj"), prj.to_vec()));
+            }
+        }
+        let zip = dir.join(name);
+        std::fs::write(&zip, rustgis_data::zip::write(&parts)?)?;
+        Ok(zip)
+    }
+
+    /// Of a zip's two Shapefiles unpacked, one that can't be added is said and the other still
+    /// goes in; one Undo step takes out all that went in, both or one.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_zipped_shapefile_that_cant_be_added_is_said_and_the_other_goes_in() {
+        use rustgis_data::GeometryType::Point;
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-partial-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        // `b` in a local engineering system, so adding it reads it whole.
+        let zip = padded_zip(&dir.0, "two.zip", &[("a", Point, None), ("b", Point, Some(SITE_PRJ))], Vec::new()).unwrap();
+        let idx = dir.0.join("idx");
+        rustgis_data::source::shp::with_index_dir(idx.clone(), || {
+            let args = serde_json::json!({"path": zip, "stream": true, "zoom": false});
+            let mut s = crate::Session::new(crate::Project::default());
+            assert_eq!(s.run("layer.addData", &args).unwrap()["layers"].as_array().map(Vec::len), Some(2));
+            s.run("edit.undo", &serde_json::json!({})).unwrap();
+            assert!(s.map().layers.is_empty());
+            // Read ahead, then `b`'s unpacked .shp gone before it lands.
+            let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &args).unwrap();
+            let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
+            let b = std::fs::read_dir(idx.join("zip-shp"))
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .find(|d| std::fs::read_to_string(d.join("layer.prj")).is_ok_and(|p| p.contains("LOCAL_CS")))
+                .unwrap();
+            std::fs::remove_file(b.join("layer.shp")).unwrap();
+            let mark = s.notice_mark();
+            let added = crate::cmd::reads::read_land(&mut s, read).unwrap();
+            assert_eq!(added["layers"].as_array().map(Vec::len), Some(1), "{added}");
+            assert_eq!(s.map().layers.len(), 1);
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            assert!(said.iter().any(|t| t.contains(": b: ")), "{said:?}");
+            s.run("edit.undo", &serde_json::json!({})).unwrap();
+            assert!(s.map().layers.is_empty());
+        });
+    }
+
+    /// Unpacked, a Shapefile of few features stays linked when "stream" isn't given, never read
+    /// whole on the UI thread; the layers go in one order, polygons under points; and "streamed"
+    /// says whether one added is.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unpacked_zip_layers_stay_linked_stack_with_the_rest_and_say_streamed() {
+        use rustgis_data::GeometryType::{Point, Polygon};
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-linked-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let area = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,0]]]}}]}"#;
+        let mixed = padded_zip(&dir.0, "mixed.zip", &[("pts", Point, None)], vec![("area.geojson".into(), area.to_vec())]).unwrap();
+        let site = padded_zip(&dir.0, "site.zip", &[("site", Point, Some(SITE_PRJ))], Vec::new()).unwrap();
+        // Unpacked as Add Data unpacks a large one, then added without "stream".
+        let unpacked = |zip: &std::path::Path| {
+            let file = std::fs::File::open(zip).unwrap();
+            let opts = rustgis_data::io::ZipStreamOptions { stream: Some(true), stream_above: rustgis_map::source::STREAM_ABOVE };
+            rustgis_data::io::read_zip_layers_file_in_place(zip, &file, &rustgis_data::io::CsvOptions::default(), None, opts).unwrap()
+        };
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            let mut s = crate::Session::new(crate::Project::default());
+            let added =
+                super::add_picked_zip(&mut s, &serde_json::json!({"path": mixed}), "mixed.zip", unpacked(&mixed), Some(false)).unwrap();
+            assert_eq!(added["streamed"], true, "{added}");
+            let layers = &s.map().layers;
+            assert_eq!(layers.iter().map(|l| l.geometry_type()).collect::<Vec<_>>(), [Polygon, Point], "polygons under points");
+            let pts = layers.iter().find(|l| l.geometry_type() == Point).unwrap();
+            assert!(pts.is_streamed() && pts.dataset.features.is_empty(), "read whole");
+            // A local engineering drawing is read whole: nothing added is streamed.
+            let mut s = crate::Session::new(crate::Project::default());
+            let added =
+                super::add_picked_zip(&mut s, &serde_json::json!({"path": site}), "site.zip", unpacked(&site), Some(false)).unwrap();
+            assert_eq!(added["streamed"], false, "{added}");
+        });
+    }
+
+    /// A saved layer of a zip that can't be unpacked when its project opens again stays, with its
+    /// link and settings, says why, and is saved again unchanged.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_zipped_layer_that_cant_be_unpacked_on_reopening_stays_and_is_saved_again() {
+        use rustgis_data::GeometryType::Point;
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-reopen-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let zip = padded_zip(&dir.0, "kept.zip", &[("kept", Point, None)], Vec::new()).unwrap();
+        let (first, again) = (dir.0.join("first.rgis"), dir.0.join("again.rgis"));
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            let mut s = crate::Session::new(crate::Project::default());
+            s.run("layer.addData", &serde_json::json!({"path": zip, "stream": true, "encoding": "UTF-8"})).unwrap();
+            s.run("project.save", &serde_json::json!({"path": first})).unwrap();
+        });
+        // A file where the cache folder would be: nothing can be unpacked.
+        let blocked = dir.0.join("blocked");
+        std::fs::write(&blocked, b"").unwrap();
+        rustgis_data::source::shp::with_index_dir(blocked, || {
+            let mut s = crate::Session::new(crate::Project::default());
+            let mark = s.notice_mark();
+            let opened = s.run("project.open", &serde_json::json!({"path": first}));
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            let why = format!("{opened:?} {said:?}");
+            assert!(why.contains("wasn't unpacked to be read in place") && why.contains("blocked"), "{why}");
+            let layer = s.map().layers.first().unwrap();
+            let src = layer.source.as_ref().unwrap();
+            assert_eq!((src.table.as_deref(), src.dbf_encoding.as_deref()), (Some("kept.shp"), Some("UTF-8")));
+            s.run("project.save", &serde_json::json!({"path": again})).unwrap();
+        });
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            let mut s = crate::Session::new(crate::Project::default());
+            s.run("project.open", &serde_json::json!({"path": again})).unwrap();
+            let src = s.map_mut().layers[0].source.as_mut().unwrap();
+            src.open().unwrap();
+            assert_eq!(src.read_all().unwrap().0.features.len(), 1);
+        });
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn zipped_shapefile_in_place_save_reopen_undo_reload_and_package() {
@@ -18372,17 +18580,7 @@ mod geodatabase_tests {
                 ("sub/parcels.cpg".to_string(), b"UTF-8".to_vec()),
                 // Past the size a zip is read whole within (`provenance::DIGEST_MAX`): bytes that
                 // don't compress.
-                ("sub/padding.bin".to_string(), {
-                    let mut x = 0x9E37_79B9_7F4A_7C15u64;
-                    (0..(9 << 20) / 8)
-                        .flat_map(|_| {
-                            x ^= x << 13;
-                            x ^= x >> 7;
-                            x ^= x << 17;
-                            x.to_le_bytes()
-                        })
-                        .collect()
-                }),
+                ("sub/padding.bin".to_string(), incompressible(9 << 20)),
             ];
             std::fs::write(zip_path, rustgis_data::zip::write(&parts).unwrap()).unwrap();
         };
@@ -18400,92 +18598,101 @@ mod geodatabase_tests {
                 .collect()
         };
 
-        let cache_root = rustgis_data::source::shp::use_temporary_index_dir().join("zip-shp");
-        let before = list_ws(&cache_root);
+        // An index folder of its own, so no test beside it adds a copy to the one counted here.
+        rustgis_data::source::shp::with_index_dir(dir.join("idx"), || {
+            let cache_root = dir.join("idx").join("zip-shp");
 
-        let mut s = crate::Session::new(crate::Project::new("zip-in-place"));
-        let res = s
-            .run(
-                "layer.addData",
-                &serde_json::json!({
-                    "path": zip_path.display().to_string(),
-                    "stream": true,
-                    "encoding": "UTF-8"
-                }),
-            )
-            .unwrap();
-        assert_eq!(res["streamed"], true);
-        let id = res["layer"].as_u64().unwrap() as u32;
-        assert_eq!(res["features"], 4);
+            let mut s = crate::Session::new(crate::Project::new("zip-in-place"));
+            let res = s
+                .run(
+                    "layer.addData",
+                    &serde_json::json!({
+                        "path": zip_path.display().to_string(),
+                        "stream": true,
+                        "encoding": "UTF-8"
+                    }),
+                )
+                .unwrap();
+            assert_eq!(res["streamed"], true);
+            let id = res["layer"].as_u64().unwrap() as u32;
+            assert_eq!(res["features"], 4);
 
-        let after = list_ws(&cache_root);
-        let created: Vec<_> = after.difference(&before).cloned().collect();
-        assert_eq!(created.len(), 1, "expected exactly one unpack workspace, got {created:?}");
-        let ws_dir = created[0].clone();
-        assert!(ws_dir.is_dir());
+            let after = list_ws(&cache_root);
+            let created: Vec<_> = after.into_iter().collect();
+            assert_eq!(created.len(), 1, "expected exactly one unpack workspace, got {created:?}");
+            let ws_dir = created[0].clone();
+            assert!(ws_dir.is_dir());
 
-        // Verify reordered .shx pairing via in-place read.
-        let src = s.map().layer(id).unwrap().source.as_ref().unwrap();
-        assert_eq!(src.path.as_deref(), Some(zip_path.display().to_string().as_str()));
-        assert_eq!(src.table.as_deref(), Some("sub/parcels.shp"));
-        let (mat, _) = src.read_all().unwrap();
-        assert_eq!(mat.features.len(), 4);
-        assert_eq!(mat.features.first().unwrap().geometry, Some(Geometry::Point(Coord::new(1.0, 0.5))));
-        assert_eq!(mat.features.first().unwrap().attrs[0], Value::Int(0));
-        assert_eq!(mat.features.get(1).unwrap().geometry, Some(Geometry::Point(Coord::new(0.0, 0.0))));
-        assert_eq!(mat.features.get(1).unwrap().attrs[0], Value::Int(1));
+            // Verify reordered .shx pairing via in-place read.
+            let src = s.map().layer(id).unwrap().source.as_ref().unwrap();
+            assert_eq!(src.path.as_deref(), Some(zip_path.display().to_string().as_str()));
+            assert_eq!(src.table.as_deref(), Some("sub/parcels.shp"));
+            let (mat, _) = src.read_all().unwrap();
+            assert_eq!(mat.features.len(), 4);
+            assert_eq!(mat.features.first().unwrap().geometry, Some(Geometry::Point(Coord::new(1.0, 0.5))));
+            assert_eq!(mat.features.first().unwrap().attrs[0], Value::Int(0));
+            assert_eq!(mat.features.get(1).unwrap().geometry, Some(Geometry::Point(Coord::new(0.0, 0.0))));
+            assert_eq!(mat.features.get(1).unwrap().attrs[0], Value::Int(1));
 
-        // Provenance must record county.zip and NEVER the temporary unpack directory.
-        let ws_str = ws_dir.display().to_string();
-        let log_text = format!("{:?}", s.log.entries().collect::<Vec<_>>());
-        assert!(log_text.contains("county.zip"), "log should record county.zip: {log_text}");
-        assert!(!log_text.contains(&ws_str) && !log_text.contains("zip-shp-"), "log must never contain temporary unpack paths: {log_text}");
+            // Provenance must record county.zip and NEVER the temporary unpack directory.
+            let ws_str = ws_dir.display().to_string();
+            let log_text = format!("{:?}", s.log.entries().collect::<Vec<_>>());
+            assert!(log_text.contains("county.zip"), "log should record county.zip: {log_text}");
+            assert!(
+                !log_text.contains(&ws_str) && !log_text.contains("zip-shp-"),
+                "log must never contain temporary unpack paths: {log_text}"
+            );
 
-        // Save project: saved .rgis must reference county.zip + sub/parcels.shp, never zip-shp-.
-        let proj_path = dir.join("saved.rgis");
-        s.run("project.save", &serde_json::json!({"path": proj_path.display().to_string()})).unwrap();
-        let saved_text = std::fs::read_to_string(&proj_path).unwrap();
-        assert!(saved_text.contains("county.zip"), "saved project must reference the zip");
-        assert!(saved_text.contains("sub/parcels.shp"), "saved project must reference the member");
-        assert!(
-            !saved_text.contains(&ws_str) && !saved_text.contains("zip-shp-"),
-            "saved project must never contain temporary unpack paths"
-        );
+            // Save project: saved .rgis must reference county.zip + sub/parcels.shp, never zip-shp-.
+            let proj_path = dir.join("saved.rgis");
+            s.run("project.save", &serde_json::json!({"path": proj_path.display().to_string()})).unwrap();
+            let saved_text = std::fs::read_to_string(&proj_path).unwrap();
+            assert!(saved_text.contains("county.zip"), "saved project must reference the zip");
+            assert!(saved_text.contains("sub/parcels.shp"), "saved project must reference the member");
+            assert!(
+                !saved_text.contains(&ws_str) && !saved_text.contains("zip-shp-"),
+                "saved project must never contain temporary unpack paths"
+            );
 
-        // Package project: bundles county.zip, never the temporary unpack folder.
-        let pkg_path = dir.join("bundled.rgisz");
-        s.run("project.package", &serde_json::json!({"path": pkg_path.display().to_string()})).unwrap();
-        assert!(pkg_path.is_file());
+            // Package project: bundles county.zip, never the temporary unpack folder.
+            let pkg_path = dir.join("bundled.rgisz");
+            s.run("project.package", &serde_json::json!({"path": pkg_path.display().to_string()})).unwrap();
+            assert!(pkg_path.is_file());
 
-        // Remove layer -> workspace MUST survive while the Undo step holds the layer.
-        s.run("layer.remove", &serde_json::json!({"layer": id})).unwrap();
-        assert!(ws_dir.exists(), "workspace must remain while Undo still references the removed layer");
-        // Undo brings the layer back and it still reads cleanly!
-        s.run("edit.undo", &serde_json::json!({})).unwrap();
-        assert_eq!(s.map().layer(id).unwrap().source.as_ref().unwrap().read_all().unwrap().0.features.len(), 4);
+            // Remove layer -> workspace MUST survive while the Undo step holds the layer.
+            s.run("layer.remove", &serde_json::json!({"layer": id})).unwrap();
+            assert!(ws_dir.exists(), "workspace must remain while Undo still references the removed layer");
+            // Undo brings the layer back and it still reads cleanly!
+            s.run("edit.undo", &serde_json::json!({})).unwrap();
+            assert_eq!(s.map().layer(id).unwrap().source.as_ref().unwrap().read_all().unwrap().0.features.len(), 4);
 
-        // Replace county.zip with 6 records and reloadData -> picks up the 6 new records.
-        make_zip(&zip_path, 6, false);
-        let old_mtime = std::fs::metadata(&zip_path).unwrap().modified().unwrap();
-        std::fs::File::options().write(true).open(&zip_path).unwrap().set_modified(old_mtime + std::time::Duration::from_secs(2)).unwrap();
-        s.run("layer.reloadData", &serde_json::json!({"layer": id})).unwrap();
-        let (reloaded, _) = s.map().layer(id).unwrap().source.as_ref().unwrap().read_all().unwrap();
-        assert_eq!(reloaded.features.len(), 6);
+            // Replace county.zip with 6 records and reloadData -> picks up the 6 new records.
+            make_zip(&zip_path, 6, false);
+            let old_mtime = std::fs::metadata(&zip_path).unwrap().modified().unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&zip_path)
+                .unwrap()
+                .set_modified(old_mtime + std::time::Duration::from_secs(2))
+                .unwrap();
+            s.run("layer.reloadData", &serde_json::json!({"layer": id})).unwrap();
+            let (reloaded, _) = s.map().layer(id).unwrap().source.as_ref().unwrap().read_all().unwrap();
+            assert_eq!(reloaded.features.len(), 6);
 
-        // Dropping session releases all Undo steps and layers -> initial workspace MUST be deleted!
-        drop(s);
-        assert!(!ws_dir.exists(), "workspace must be removed once the layer and its Undo steps are gone");
+            // Dropping session releases all Undo steps and layers -> initial workspace MUST be deleted!
+            drop(s);
+            assert!(!ws_dir.exists(), "workspace must be removed once the layer and its Undo steps are gone");
 
-        // Reopen saved .rgis project -> unpacks updated county.zip (6 features) and reads cleanly.
-        let mut s2 = crate::Session::new(crate::Project::new("reopen"));
-        s2.run("project.open", &serde_json::json!({"path": proj_path.display().to_string()})).unwrap();
-        let reopened_src = s2.map_mut().layers[0].source.as_mut().unwrap();
-        reopened_src.open().unwrap();
-        assert_eq!(reopened_src.table.as_deref(), Some("sub/parcels.shp"));
-        assert_eq!(reopened_src.dbf_encoding.as_deref(), Some("UTF-8"));
-        assert_eq!(reopened_src.read_all().unwrap().0.features.len(), 6);
-        drop(s2);
-
+            // Reopen saved .rgis project -> unpacks updated county.zip (6 features) and reads cleanly.
+            let mut s2 = crate::Session::new(crate::Project::new("reopen"));
+            s2.run("project.open", &serde_json::json!({"path": proj_path.display().to_string()})).unwrap();
+            let reopened_src = s2.map_mut().layers[0].source.as_mut().unwrap();
+            reopened_src.open().unwrap();
+            assert_eq!(reopened_src.table.as_deref(), Some("sub/parcels.shp"));
+            assert_eq!(reopened_src.dbf_encoding.as_deref(), Some("UTF-8"));
+            assert_eq!(reopened_src.read_all().unwrap().0.features.len(), 6);
+            drop(s2);
+        });
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -193,6 +193,15 @@ pub(super) fn directory_lock(root: &Path) -> io::Result<Directory> {
     directory.file.lock()?;
     Ok(directory)
 }
+/// [`directory_lock`], or `None` at once when another process holds it.
+pub(super) fn try_directory_lock(root: &Path) -> io::Result<Option<Directory>> {
+    let directory = directory_file(root)?;
+    match directory.file.try_lock() {
+        Ok(()) => Ok(Some(directory)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e),
+    }
+}
 fn lease_path(path: &Path) -> PathBuf {
     path.with_extension("lease")
 }

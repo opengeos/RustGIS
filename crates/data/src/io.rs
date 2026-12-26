@@ -8503,7 +8503,9 @@ fn read_zip_in_place(
     if start.len() > max {
         return Err(DataError::Format(file_too_large(&file_name, start.len(), max)));
     }
-    let zip_stamp = crate::source::shp::Stamp::of(zip_path);
+    // The version of the file read, from its handle: a zip put in its place meanwhile is never
+    // taken for the one read.
+    let zip_stamp = crate::source::shp::Stamp::from(&start);
     let (_, zip_fingerprints) = crate::provenance::snapshot(|| crate::provenance::opened(zip_path, file));
     let in_place = ZipInPlace { zip_path, zip_stamp: zip_stamp.clone(), zip_fingerprints, stream_opts, reopening, only };
     let reads = read_zip_source_with(&file_name, file, opts, &mut csv_memory_budget(), encoding, &mut ZipRows::reserve(), Some(&in_place))?;
@@ -8835,9 +8837,10 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             use crate::source::shp::unpack::{UnpackError, UnpackedParts};
             let parts = UnpackedParts { shp: &shp, dbf: &dbf, shx: shx.as_ref(), prj: prj_entry.as_ref(), cpg: cpg_entry.as_ref() };
             let mut room = inflated.get();
-            match crate::source::shp::unpack::unpack_shapefile(archive, &parts, &mut room) {
+            // Not unpacked, or its copy not opened (its index not written, say): read from the
+            // archive below, the copy gone; a saved layer reopened says why instead.
+            let why = match crate::source::shp::unpack::unpack_shapefile(archive, &parts, &mut room) {
                 Ok(workspace) => {
-                    inflated.set(room);
                     let has_cst = encoding.is_none() && cst_names.contains(&format!("{base}.cst"));
                     let (stamp, fingerprints) = (ctx.zip_stamp.clone(), ctx.zip_fingerprints.clone());
                     match crate::source::shp::ShpSource::open_unpacked(
@@ -8850,21 +8853,29 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                         crs,
                         encoding,
                     ) {
-                        Ok(source) => out.push(ZipLayerRead::Streamed(Box::new(ZipStreamedLayer {
-                            source,
-                            member: n,
-                            extra_notes: crate::loss::Notes::new(),
-                        }))),
-                        Err(e) if ctx.reopening || matches!(e, DataError::Cancelled) => return Err(e),
-                        Err(e) => skipped.push(format!("{n} ({e})")),
+                        Ok(source) => {
+                            inflated.set(room);
+                            out.push(ZipLayerRead::Streamed(Box::new(ZipStreamedLayer {
+                                source,
+                                member: n,
+                                extra_notes: crate::loss::Notes::new(),
+                            })));
+                            continue;
+                        }
+                        Err(e @ DataError::Cancelled) => return Err(e),
+                        Err(e) => e.to_string(),
                     }
-                    continue;
                 }
                 Err(UnpackError::Archive(why)) => return Err(archive_error(why)),
                 Err(UnpackError::Cancelled) => return Err(DataError::Cancelled),
-                Err(UnpackError::Fallback(why)) if ctx.reopening => return Err(archive_error(why)),
-                Err(UnpackError::Fallback(why)) => not_unpacked.push(format!("{name}: {why}")),
+                Err(UnpackError::Fallback(why)) => why,
+            };
+            if ctx.reopening {
+                return Err(archive_error(format!(
+                    "{name} wasn't unpacked to be read in place: {why}; make room, or add the zip again with \"stream\": false to read it whole"
+                )));
             }
+            not_unpacked.push(format!("{name}: {why}"));
         }
         let prj = prj_entry.map(|e| inflate(&e)).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let cpg = cpg_entry.map(|e| inflate(&e)).transpose()?;

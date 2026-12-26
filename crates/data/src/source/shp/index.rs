@@ -233,6 +233,8 @@ impl DiskIndex {
     /// would use it again.
     fn open_in_workspace(path: &Path, len: u64, db: &Path, notes: &mut crate::loss::Notes) -> Result<Self> {
         crate::progress::check()?;
+        #[cfg(test)]
+        super::unpack::check_write(u64::MAX)?;
         let mut create = std::fs::OpenOptions::new();
         create.write(true).create_new(true);
         #[cfg(unix)]
@@ -581,9 +583,6 @@ enum Storage {
 /// layer as opened, and say nothing of it: refused instead ([`Opened::rescan`]).
 struct Opened {
     by_shx: bool,
-    /// Its files are in a private folder of RustGIS's own, not the user's: their reads aren't
-    /// recorded as the run's inputs ([`crate::provenance::without`]).
-    private: bool,
     shx: Option<(std::path::PathBuf, String)>,
     said: Vec<String>,
 }
@@ -624,8 +623,7 @@ impl Rescan<'_> {
     /// One pass over the records ([`scan_for`]): refused when it follows the `.shx`, or says,
     /// otherwise than at opening.
     fn pass(&self, by_area: bool, visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>) -> Result<u32> {
-        let scan = || scan_for(self.path, self.len, &self.shx, by_area, visit);
-        let (count, by_shx, notes) = if self.opened.private { crate::provenance::without(scan) } else { scan() }?;
+        let (count, by_shx, notes) = scan_for(self.path, self.len, &self.shx, by_area, visit)?;
         let said: Vec<String> = notes.iter().map(|n| n.text.clone()).collect();
         if by_shx != self.opened.by_shx || said != self.opened.said {
             return Err(changed());
@@ -662,35 +660,18 @@ impl Index {
         }
     }
     /// [`Index::open`] for a `.shp` unpacked into a private folder, the index built at `db` there.
-    /// The caller keeps the opening's reads out of the run's inputs; later scans keep theirs out.
+    /// The caller keeps the opening's reads out of the run's inputs. One that can't be built
+    /// fails the open, and the zip is read whole instead.
     pub fn open_in_workspace(path: &Path, len: u64, db: &Path, notes: &mut crate::loss::Notes) -> Result<Self> {
-        match DiskIndex::open_in_workspace(path, len, db, notes) {
-            Ok(disk) => Ok(Self {
-                count: disk.count,
-                by_shx: disk.by_shx,
-                bounds: disk.bounds,
-                unboxed: disk.unboxed,
-                storage: Storage::Disk(disk),
-            }),
-            Err(e @ crate::DataError::Cancelled) => Err(e),
-            Err(error) => {
-                // Removed best-effort: what is left goes with the folder.
-                let _ = std::fs::remove_file(db);
-                notes.push(format!("spatial index unavailable ({error}); reading the .shp by scanning record headers"));
-                Self::scanning_in(path, len, true, notes)
-            }
-        }
+        let disk = DiskIndex::open_in_workspace(path, len, db, notes)?;
+        Ok(Self { count: disk.count, by_shx: disk.by_shx, bounds: disk.bounds, unboxed: disk.unboxed, storage: Storage::Disk(disk) })
     }
     /// The index without a cache: the records' headers scanned now, and again for each read.
     pub(super) fn scanning(path: &Path, len: u64, notes: &mut crate::loss::Notes) -> Result<Self> {
-        Self::scanning_in(path, len, false, notes)
-    }
-    /// [`Index::scanning`], of files in a private folder when `private`.
-    fn scanning_in(path: &Path, len: u64, private: bool, notes: &mut crate::loss::Notes) -> Result<Self> {
         let at = shx_path(path);
         let shx = Opened::stamped(at.as_deref());
         let Scanned { count, by_shx, notes: scan_notes, bounds, unboxed } = scanned(path, len, &crate::sidecar::shx_kind(at)?)?;
-        let opened = Opened { by_shx, private, shx, said: scan_notes.iter().map(|n| n.text.clone()).collect() };
+        let opened = Opened { by_shx, shx, said: scan_notes.iter().map(|n| n.text.clone()).collect() };
         notes.extend(scan_notes);
         Ok(Self { count: u64::from(count), by_shx, bounds, unboxed, storage: Storage::Scan { path: path.to_path_buf(), len, opened } })
     }

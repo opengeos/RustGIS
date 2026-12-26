@@ -150,9 +150,13 @@ pub fn refuse_whole_read_before_open(shp: &Path, name: &str) -> Result<()> {
 
 impl Stamp {
     pub(crate) fn of(path: &Path) -> Option<Stamp> {
+        Self::from(&std::fs::metadata(path).ok()?)
+    }
+
+    /// The version of the file a handle has open, whatever its path names now.
+    pub(crate) fn from(m: &std::fs::Metadata) -> Option<Stamp> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
-        let m = std::fs::metadata(path).ok()?;
         Some(Stamp {
             len: m.len(),
             modified: m.modified().ok()?,
