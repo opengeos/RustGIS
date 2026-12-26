@@ -9495,7 +9495,8 @@ fn zip_shapefile_passes<R: std::io::Read + std::io::Seek>(
     }
     let room = usize::try_from(max_bytes()).unwrap_or(usize::MAX) / size_of::<usize>();
     // Single-pass inflation whenever the header's record length matches the sum of its field
-    // descriptors (and the header isn't shorter than the 32-byte prefix already read).
+    // descriptors and the header gives itself a length no shorter than the 32-byte prefix already
+    // read. A header the member cut short comes here too; `dbase` then says the `.dbf` is cut short.
     if header_len >= head.len() && record_len == count.row_len as u64 && record_len > 0 {
         notes.extend(crate::dbf::not_utf8_names_note(count.names(), encoding.name()));
         let (date_columns, decimals) = patch_dbf_header(&mut head);
@@ -18609,6 +18610,41 @@ mod tests {
         // completed is row 2, so the answer would be wrong; it is refused.
         scan.feed(record(2));
         assert!(scan.deleted(1).is_err(), "{:?}", scan.deleted(1));
+    }
+
+    /// A zipped `.dbf` read in one pass is still checked whole (its size and checksum) when bytes
+    /// after its last record reach past the last window the rows were read from: a damaged one is
+    /// the archive's error, as when it is read in two passes.
+    #[test]
+    fn a_zipped_dbf_with_a_long_tail_and_a_bad_checksum_is_refused() {
+        let mut ds = Dataset::new("pts", GeometryType::Point, vec![Field::new("n", FieldType::Integer)]);
+        for i in 0..20 {
+            ds.push(Some(Geometry::Point(Coord::new(f64::from(i), 0.0))), vec![Value::Int(i64::from(i))]);
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let shp = dir.path().join("pts.shp");
+        write_path(&ds, &shp).unwrap();
+        let mut dbf = std::fs::read(shp.with_extension("dbf")).unwrap();
+        // More than a window (64 KiB) after the last record, past the end-of-file mark.
+        dbf.resize(dbf.len() + (200 << 10), 0x1A);
+        let parts = vec![
+            ("pts.shp".to_string(), std::fs::read(&shp).unwrap()),
+            ("pts.shx".to_string(), std::fs::read(shp.with_extension("shx")).unwrap()),
+            ("pts.dbf".to_string(), dbf),
+        ];
+        let good = crate::zip::write(&parts).unwrap();
+        assert_eq!(read_bytes("pts.zip", &good).unwrap().0.features.len(), 20, "read whole when it isn't damaged");
+        // The `.dbf`'s checksum, in its local header and in the directory, made wrong.
+        let mut zip = good.clone();
+        let word = |zip: &[u8], at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+        for (sig, crc_at, name_len_at, name_at) in [(*b"PK\x03\x04", 14, 26, 30), (*b"PK\x01\x02", 16, 28, 46)] {
+            let at = (0..zip.len() - name_at)
+                .find(|&o| zip[o..o + 4] == sig && zip[o + name_at..o + name_at + word(&zip, o + name_len_at)].ends_with(b".dbf"))
+                .unwrap();
+            zip[at + crc_at] ^= 0xFF;
+        }
+        let e = read_bytes("pts.zip", &zip).err().expect("a damaged .dbf is refused").to_string();
+        assert!(e.contains("pts.dbf") && e.contains("damaged"), "{e}");
     }
 
     /// Streaming a zipped Shapefile inflates its `.dbf` once (not twice) while giving the same
