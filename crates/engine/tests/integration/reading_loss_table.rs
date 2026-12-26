@@ -102,7 +102,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("GeoParquet", "geometry in GeoArrow's native encodings, or Brotli compression", Refuses, Unchecked(PARQUET)),
     ("GeoParquet", "rows without geometry", Keeps, Cases(&["GeoParquet: a row without geometry"])),
     ("GeoPackage", "heights or measures", Keeps, Cases(&["GeoPackage: a height"])),
-    ("GeoPackage", "infinite heights or measures", Loses(DroppedZm), Cases(&["GeoPackage: an infinite height"])),
+    ("GeoPackage", "infinite heights or measures", Loses(DroppedZm), Gdal(&["GeoPackage: an infinite height"])),
     ("GeoPackage", "parts of geometries that can't be read, such as a line of one point", Loses(DroppedGeometry), Gdal(&["GeoPackage: a part that can't be read"])),
     ("GeoPackage", "a coordinate epoch", Loses(DroppedEpoch), Gdal(&["GeoPackage: a coordinate epoch"])),
     ("GeoPackage", "a coordinate system RustGIS can't use", Loses(AssumedCrs), Gdal(&["GeoPackage: a coordinate system RustGIS can't use"])),
