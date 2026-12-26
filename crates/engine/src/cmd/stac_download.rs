@@ -686,7 +686,7 @@ mod desktop {
         // An item reread by address must be the one asked for: saved under another's id and listed
         // as it, its file would pass for the one chosen.
         if wrapped.get("url").is_some() {
-            check_reread(given, &item).map_err(|e| (given["id"].as_str().map(shown), e))?;
+            check_reread(given, &item).map_err(|e| (given["id"].as_str().map(for_message), e))?;
         }
         // An item may name its own asset, as the STAC Search pane's choice on each card does.
         let item_asset = parse_asset_key(given).map_err(fail)?.or(asset);
@@ -1002,19 +1002,21 @@ mod desktop {
     }
 
     /// Refuses an item read from an address whose `id` or `collection` isn't the one given with the
-    /// address. What isn't given, or what the item read doesn't name, isn't compared.
+    /// address. What isn't given or is blank, or what the item read doesn't name, isn't compared.
+    /// The failure is listed under the `id` asked for, as that is the item that wasn't saved.
     fn check_reread(given: &Value, item: &stac::Item) -> Result<(), String> {
         for (key, read) in [("id", &item.id), ("collection", &item.collection)] {
-            let Some(asked) = given.get(key).and_then(Value::as_str).map(str::trim).filter(|a| !a.is_empty()) else { continue };
-            if !read.is_empty() && asked != read {
-                return Err(format!("its address now gives the item with {key} '{}', not '{}'", shown(read), shown(asked)));
+            let Some(asked) = given.get(key).and_then(Value::as_str).filter(|a| !a.trim().is_empty()) else { continue };
+            // As given, spaces and all, and cut as the item's own text was when it was read.
+            if !read.is_empty() && !asked.chars().take(stac::MAX_TEXT).eq(read.chars()) {
+                return Err(format!("its address now gives the item with {key} '{}', not '{}'", for_message(read), for_message(asked)));
             }
         }
         Ok(())
     }
 
     /// Text from an item, short and without control characters, to be named in a message.
-    fn shown(text: &str) -> String {
+    fn for_message(text: &str) -> String {
         text.chars().take(80).map(|c| if c.is_control() { '?' } else { c }).collect()
     }
 
@@ -1342,8 +1344,13 @@ mod desktop {
                         let read = s.read(&mut buf).unwrap_or(0);
                         let req = String::from_utf8_lossy(&buf[..read]).to_string();
                         let path = req.split_whitespace().nth(1).unwrap_or("/");
+                        let id = match path {
+                            "/padded.json" => " padded ".to_string(),
+                            "/long.json" => "a".repeat(2001),
+                            _ => "other".to_string(),
+                        };
                         let body = if path.ends_with(".json") {
-                            json!({"type": "Feature", "stac_version": "1.0.0", "id": "other", "collection": "new", "geometry": null,
+                            json!({"type": "Feature", "stac_version": "1.0.0", "id": id, "collection": "new", "geometry": null,
                                 "properties": {"datetime": "2025-01-01T00:00:00Z"}, "links": [],
                                 "assets": {"data": {"href": "a.tif", "type": "image/tiff"}}})
                             .to_string()
@@ -1358,12 +1365,13 @@ mod desktop {
             let server = Server { base: format!("http://{addr}"), addr, done };
             let folder = std::env::temp_dir().join(format!("rustgis-stac-reread-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&folder);
-            let run = |given: Value| {
+            let run_at = |doc: &str, given: Value| {
                 let mut item = given;
-                item["url"] = json!(format!("{}/item.json", server.base));
+                item["url"] = json!(format!("{}/{doc}.json", server.base));
                 let s = Session::new(crate::Project::default());
                 download_work(&s, &json!({"items": [item], "folder": folder})).unwrap()()
             };
+            let run = |given: Value| run_at("item", given);
             for (given, why) in [
                 (json!({"id": "asked", "collection": "new"}), "asked: its address now gives the item with id 'other', not 'asked'"),
                 (json!({"id": "other", "collection": "old"}), "other: its address now gives the item with collection 'new', not 'old'"),
@@ -1372,8 +1380,16 @@ mod desktop {
                 assert!(said.contains(why), "{said}");
             }
             assert_eq!(files.load(Ordering::Relaxed), 0, "no file is fetched for another item");
-            for given in [json!({"id": "other", "collection": "new"}), json!({})] {
-                assert_eq!(run(given).unwrap().answer["files"].as_array().unwrap().len(), 1);
+            // Spaces are part of an id, and one longer than is kept is compared as far as it is.
+            for (doc, given) in [
+                ("item", json!({"id": "other", "collection": "new"})),
+                ("item", json!({"id": " ", "collection": ""})),
+                ("item", json!({})),
+                ("padded", json!({"id": " padded ", "collection": "new"})),
+                ("long", json!({"id": "a".repeat(2001)})),
+            ] {
+                let wrote = run_at(doc, given).unwrap();
+                assert_eq!(wrote.answer["files"].as_array().unwrap().len(), 1, "{doc}: {}", wrote.answer);
             }
             let _ = std::fs::remove_dir_all(&folder);
         }
