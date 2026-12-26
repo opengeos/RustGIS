@@ -45,6 +45,13 @@ pub(crate) struct Table {
 }
 
 impl Table {
+    /// A table seeded from already-parsed chunk offsets and byte counts (for example
+    /// [`crate::raster::cog::Level::offsets`] and [`crate::raster::cog::Level::counts`]), avoiding
+    /// re-parsing the IFD tags on every per-tile decode.
+    pub(crate) fn from_chunks(offsets: &[u64], counts: &[u64]) -> Self {
+        Self { offsets: Arc::new(offsets.to_vec()), counts: Arc::new(counts.to_vec()) }
+    }
+
     /// Chunk `index`'s offset and byte count, the table read from the decoder's current image the
     /// first time.
     pub(crate) fn get<R: Read + Seek>(&mut self, dec: &mut Decoder<R>, tiled: bool, index: u32) -> Result<(u64, u64)> {
@@ -441,6 +448,13 @@ mod tests {
                 assert_eq!(r.value(0, x, y), Some((x as f64 * 0.25 - y as f64 * 1.5) as f32), "({x}, {y})");
             }
         }
+    }
+
+    #[test]
+    fn table_from_chunks_returns_seeded_offsets_and_counts() {
+        let table = super::Table::from_chunks(&[100, 250], &[42, 0]);
+        assert_eq!(*table.offsets, vec![100, 250]);
+        assert_eq!(*table.counts, vec![42, 0]);
     }
 
     #[test]
