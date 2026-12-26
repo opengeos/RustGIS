@@ -48,6 +48,7 @@ impl Heights {
 pub(crate) fn of_tool(id: &str) -> Option<Heights> {
     Some(match id {
         "exportFeatures"
+        | "setValuesToNull"
         | "joinField"
         | "calculateGeometry"
         | "polygonToLine"
@@ -59,7 +60,7 @@ pub(crate) fn of_tool(id: &str) -> Option<Heights> {
         | "zonalStats"
         | "getisOrdGiStar"
         | "simplify" => Heights::Keeps,
-        "checkGeometry" | "repairGeometry" | "clip" | "erase" => Heights::KeepsUnchanged,
+        "checkGeometry" | "repairGeometry" | "clip" | "erase" | "bendLines" => Heights::KeepsUnchanged,
         "merge" | "convexHull" => Heights::KeepsIfAllHave,
         "unsplitLine" => Heights::KeepsIfJoinedHave,
         "pointsAlongLines" => Heights::Interpolates,
