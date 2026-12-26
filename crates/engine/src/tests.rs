@@ -34392,6 +34392,252 @@ fn removal_counts_literal_graph_ports_without_connections() {
 }
 
 #[test]
+fn layer_rename_follows_only_effective_graph_inputs() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Buffered","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":" Cities "},
+                {"id":"b","kind":"tool","x":240,"y":0,"tool":"buffer","params":{"input":"Cities","distance":10}},
+                {"id":"o","kind":"output","x":480,"y":0,"name":"Buffered","layer":"Cities"}
+            ],
+            "edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"},{"from":"b","fromPort":"out","to":"o","toPort":"in"}]
+        }}),
+    )
+    .unwrap();
+    let before = renamed_project_state(&s);
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let nodes = &s.project.models.last().unwrap().graph.as_ref().unwrap().nodes;
+    assert_eq!(nodes[0].layer.as_deref(), Some("Towns"));
+    assert_eq!(nodes[1].params["input"], "Cities");
+    assert_eq!(nodes[2].layer.as_deref(), Some("Cities"));
+    assert!(s.notices_since(mark).is_empty());
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(renamed_project_state(&s), before);
+    s.run("edit.redo", &Value::Null).unwrap();
+    s.run("model.run", &json!({"name":"Buffered"})).unwrap();
+    assert!(s.map().layer_by_name("Buffered").is_some());
+}
+
+#[test]
+fn model_revision_tracks_saves_and_undo_without_changing_project_files() {
+    let mut s = world();
+    let graph = json!({"nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]});
+    s.run("model.new", &json!({"name":"Places","graph":graph})).unwrap();
+    let first = s.project.model_revision("places");
+    assert_ne!(first, 0);
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), first);
+    s.run("model.save", &json!({"name":"Places","rename":"Other","graph":graph})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), 0);
+    let second = s.project.model_revision("Other");
+    assert_ne!(second, first);
+    s.run("edit.undo", &Value::Null).unwrap();
+    assert_eq!(s.project.model_revision("Places"), first);
+    s.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+    assert_ne!(s.project.model_revision("Places"), second);
+    assert!(serde_json::to_value(&s.project).unwrap().get("model_revisions").is_none());
+    s.run("model.remove", &json!({"name":"Places"})).unwrap();
+    assert_eq!(s.project.model_revision("Places"), 0);
+}
+
+#[test]
+fn layer_rename_preserves_ambiguous_model_input_spelling() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Shared","graph":{
+            "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":" Cities "}],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let mut second = s.map().clone();
+    second.name = "Second".into();
+    s.project.maps.push(second);
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 project reference(s)")));
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" Cities "));
+
+    let table = rustgis_data::Dataset::new("People", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(" Towns ".into());
+    let destination = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Towns","name":"9001"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" Towns "));
+    assert!(s.notices_since(destination).iter().any(|n| n.text.contains("standalone table")));
+    s.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(" 9001 ".into());
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"9001","name":"Places"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" 9001 "));
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
+}
+
+#[test]
+fn layer_rename_preserves_a_temporarily_shadowed_table_id_on_one_map() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("People", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"People model","graph":{
+            "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":" 9001 "}],"edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"9001"})).unwrap();
+    let after = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"9001","name":"Towns"})).unwrap();
+    assert_eq!(s.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some(" 9001 "));
+    assert_eq!(s.notices_since(mark).iter().filter(|n| n.text.contains("standalone table")).count(), 2);
+    assert!(s.notices_since(after).iter().any(|n| n.text.contains("9001")));
+}
+
+#[test]
+fn layer_rename_warns_when_saved_tools_would_read_a_layer_instead_of_a_table() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("Towns", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"Steps","steps":[
+            {"tool":"summaryStatistics","params":{"input":"Towns","field":"population"}}
+        ]}),
+    )
+    .unwrap();
+    s.run(
+        "model.new",
+        &json!({"name":"Graph","graph":{
+            "nodes":[
+                {"id":"t","x":0,"y":0,"kind":"tool","tool":"summaryStatistics","params":{"input":"Towns","field":"population"}},
+                {"id":"r","x":0,"y":100,"kind":"tool","tool":"lidarGrid","params":{"grid":"Towns"}}
+            ],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 saved model input") && notices[0].text.contains("standalone table"));
+}
+
+#[test]
+fn layer_rename_reports_a_shared_raster_destination_even_with_a_namesake_table() {
+    let mut s = with_raster();
+    let table = rustgis_data::Dataset::new("Towns", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    let mut second = s.map().clone();
+    second.name = "Second".into();
+    let raster = second.layers.iter_mut().find(|l| l.is_raster()).unwrap();
+    let old = std::mem::replace(&mut raster.name, "Towns".into());
+    s.project.maps.push(second);
+    s.run(
+        "model.new",
+        &json!({"name":"Grid","graph":{
+            "nodes":[{"id":"r","x":0,"y":0,"kind":"tool","tool":"lidarGrid","params":{"grid":"Towns"}}],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    s.run("model.new", &json!({"name":"Stats","steps":[{"tool":"summaryStatistics","params":{"input":"Towns","field":"population"}}]}))
+        .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":old,"name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("1 layer or project reference(s) already name 'Towns'")));
+    assert!(notices.iter().any(|n| n.text.contains("1 saved model input") && n.text.contains("standalone table")));
+}
+
+#[test]
+fn layer_rename_reports_a_duplicate_when_the_destination_already_hides_a_table() {
+    let mut s = world();
+    let table = rustgis_data::Dataset::new("Countries", rustgis_data::GeometryType::Point, vec![]);
+    s.project.tables.push(crate::project::Table::new(9001, table));
+    s.run(
+        "model.new",
+        &json!({"name":"Graph","graph":{
+            "nodes":[{"id":"i","x":0,"y":0,"kind":"input","layer":"Countries"}],"edges":[]
+        }}),
+    )
+    .unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Countries"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().any(|n| n.text.contains("already name 'Countries'")));
+    assert!(notices.iter().all(|n| !n.text.contains("standalone table")));
+}
+
+#[test]
+fn layer_rename_warns_when_a_saved_tool_cannot_be_checked() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Offline","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":"Countries"},
+                {"id":"t","kind":"tool","x":200,"y":0,"tool":"unavailable_tool","params":{"source":" Cities ","wired":"Rivers"}}
+            ],
+            "edges":[{"from":"i","fromPort":"out","to":"t","toPort":"wired"}]
+        }}),
+    )
+    .unwrap();
+    // Steps can outlive a provider that was present when the model was made.
+    s.project.models.push(crate::project::Model {
+        name: "Offline steps".into(),
+        graph: None,
+        steps: vec![crate::project::ModelStep { tool: "unavailable_tool".into(), params: json!({"layers":["Cities","Lakes"]}) }],
+    });
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 saved tool parameters"));
+    assert!(notices[0].text.contains("unavailable"));
+}
+
+#[test]
+fn layer_rename_reports_saved_tool_inputs_without_rewriting_them() {
+    let mut s = world();
+    s.run(
+        "model.new",
+        &json!({"name":"Joined","steps":[
+            {"tool":"joinField","params":{"input":"Cities","source":"Countries","targetField":"name","output":"Rivers"}}
+        ]}),
+    )
+    .unwrap();
+    s.run(
+        "model.new",
+        &json!({"name":"Merged","graph":{
+            "nodes":[{"id":"m","kind":"tool","x":0,"y":0,"tool":"merge","params":{"inputs":["Cities","Lakes"]}}],
+            "edges":[]
+        }}),
+    )
+    .unwrap();
+    let models = serde_json::to_value(&s.project.models).unwrap();
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Rivers","name":"Streams"})).unwrap();
+    assert!(s.notices_since(mark).is_empty());
+    s.run("layer.rename", &json!({"layer":"Cities","name":"Towns"})).unwrap();
+    let notices = s.notices_since(mark);
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].text.contains("2 layer inputs in saved tool parameters still name 'Cities'"));
+    let mark = s.notice_mark();
+    s.run("layer.rename", &json!({"layer":"Countries","name":"Nations"})).unwrap();
+    assert!(s.notices_since(mark).iter().any(|n| n.text.contains("1 layer input in saved tool parameters still names 'Countries'")));
+    assert_eq!(serde_json::to_value(&s.project.models).unwrap(), models);
+}
+
+#[test]
 fn removal_ignores_a_layer_field_on_a_model_output() {
     let mut s = world();
     s.run(
@@ -34561,12 +34807,25 @@ fn layer_rename_keeps_case_sensitive_selectors_current() {
     }
     s.project.layouts.push(other_layout);
     s.map_mut().editing.settings.elevation = Elevation::Surface("Countries".into());
+    s.run(
+        "model.new",
+        &json!({"name":"Case","graph":{
+            "nodes":[
+                {"id":"i","kind":"input","x":0,"y":0,"layer":"Countries"},
+                {"id":"b","kind":"tool","x":240,"y":0,"tool":"buffer","params":{"distance":10}}
+            ],"edges":[{"from":"i","fromPort":"out","to":"b","toPort":"input"}]
+        }}),
+    )
+    .unwrap();
     let before = renamed_project_state(&s);
     let mark = s.notice_mark();
     s.run("layer.rename", &json!({"layer": "Countries", "name": "countries"})).unwrap();
     assert_eq!(s.map().editing.settings.elevation, Elevation::Surface("countries".into()));
     assert_eq!(s.project.layouts[0].series.as_ref().unwrap().layer, "countries");
     assert_eq!(s.project.layouts[1].series.as_ref().unwrap().layer, "Countries");
+    let graph = s.project.models.last().unwrap().graph.as_ref().unwrap();
+    assert_eq!(graph.nodes[0].layer.as_deref(), Some("Countries"));
+    assert!(crate::model::validate(&s, graph).is_empty());
     assert!(s.notices_since(mark).is_empty());
     s.run("edit.undo", &Value::Null).unwrap();
     assert_eq!(renamed_project_state(&s), before);
@@ -34582,14 +34841,21 @@ fn layer_rename_reports_references_already_using_a_duplicate_destination() {
             second.name = "Second".into();
             second.layers.iter_mut().find(|l| l.name == "Countries").unwrap().name = "Nations".into();
             s.project.maps.push(second);
-            ("Countries", "Nations", 1)
+            ("Countries", "Nations", 2)
         } else {
             s.run("layer.mask", &json!({"layer": "Rivers", "mask": "Countries"})).unwrap();
             s.run("layout.new", &json!({"page": "a4"})).unwrap();
             s.run("layout.addElement", &json!({"kind": "table", "layer": "Countries"})).unwrap();
-            ("Cities", "Countries", 3)
+            ("Cities", "Countries", 4)
         };
         s.run("report.new", &json!({"layer": new, "name": "Report", "fields": ["name"]})).unwrap();
+        s.run(
+            "model.new",
+            &json!({"name":"Buffers","steps":[
+                {"tool":"buffer","params":{"input":new,"distance":10}}
+            ]}),
+        )
+        .unwrap();
         let before = renamed_project_state(&s);
         let mark = s.notice_mark();
         s.run("layer.rename", &json!({"layer": layer, "name": new})).unwrap();

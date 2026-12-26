@@ -7,7 +7,7 @@
 //! (`rustgis_engine::model`), which validates, lays out and runs it: the canvas only edits a copy
 //! and saves it with `model.save`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use egui::{Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use rustgis_engine::analysis::{ParamKind, ToolSpec};
@@ -53,6 +53,34 @@ pub enum LogKind {
     Error,
 }
 
+/// A newly created input can reuse a deleted node's id and name. Only the
+/// snapshots that saw the original layer disappear lose that binding.
+struct CanvasEdit {
+    graph: ModelGraph,
+    missing: MissingInputs,
+}
+
+#[derive(Clone, Default)]
+struct MissingInputs {
+    layers: HashSet<String>,
+    tables: HashSet<String>,
+}
+
+impl MissingInputs {
+    fn forget(&mut self, id: &str) {
+        self.layers.remove(id);
+        self.tables.remove(id);
+    }
+
+    fn remember_tables(&mut self, graph: &ModelGraph, removed: impl Fn(&str) -> bool) {
+        for node in &graph.nodes {
+            if node.kind == ModelNodeKind::Input && node.layer.as_deref().is_some_and(&removed) {
+                self.tables.insert(node.id.clone());
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct ModelDesigner {
     /// The view's tab is in the tab strip.
@@ -71,6 +99,16 @@ pub struct ModelDesigner {
     pub graph: ModelGraph,
     /// The graph as last opened or saved, to tell unsaved changes.
     saved: ModelGraph,
+    saved_revision: u64,
+    /// Live names by layer identity at the previous refresh.
+    layer_names: HashMap<u64, String>,
+    /// Missing inputs still referenced by the canvas or its history. None means
+    /// several identities disappeared, so a survivor cannot establish a binding.
+    missing_inputs: HashMap<String, Option<u64>>,
+    missing_nodes: MissingInputs,
+    table_names: HashSet<String>,
+    table_ids: HashSet<u32>,
+    layer_revision: Option<u64>,
     pub selected: Option<String>,
     selected_edge: Option<usize>,
     /// Canvas offset (in graph units) and scale.
@@ -80,8 +118,8 @@ pub struct ModelDesigner {
     fit: bool,
     /// The node whose output port a wire is being dragged from.
     wiring: Option<String>,
-    undo: Vec<ModelGraph>,
-    redo: Vec<ModelGraph>,
+    undo: Vec<CanvasEdit>,
+    redo: Vec<CanvasEdit>,
     pub search: String,
     pub log: Vec<(String, LogKind)>,
     pub status: HashMap<String, Status>,
@@ -130,7 +168,7 @@ impl ModelDesigner {
 
     /// Records the graph before an edit, for undo.
     fn edit(&mut self) {
-        self.undo.push(self.graph.clone());
+        self.undo.push(CanvasEdit { graph: self.graph.clone(), missing: self.missing_nodes.clone() });
         if self.undo.len() > UNDO_LIMIT {
             self.undo.remove(0);
         }
@@ -138,16 +176,25 @@ impl ModelDesigner {
         self.status.clear();
     }
 
+    fn restore_edit(&mut self, edit: CanvasEdit) -> CanvasEdit {
+        CanvasEdit {
+            graph: std::mem::replace(&mut self.graph, edit.graph),
+            missing: std::mem::replace(&mut self.missing_nodes, edit.missing),
+        }
+    }
+
     pub fn undo(&mut self) {
         if let Some(g) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.graph, g));
+            let previous = self.restore_edit(g);
+            self.redo.push(previous);
             self.forget_missing();
         }
     }
 
     pub fn redo(&mut self) {
         if let Some(g) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.graph, g));
+            let previous = self.restore_edit(g);
+            self.undo.push(previous);
             self.forget_missing();
         }
     }
@@ -166,6 +213,12 @@ impl ModelDesigner {
     fn load(&mut self, name: &str, saved_as: Option<String>, graph: ModelGraph, imported: bool) {
         self.name = name.to_string();
         self.saved_as = saved_as;
+        self.layer_names.clear();
+        self.missing_inputs.clear();
+        self.missing_nodes = MissingInputs::default();
+        self.table_names.clear();
+        self.table_ids.clear();
+        self.layer_revision = None;
         self.imported = imported;
         self.saved = graph.clone();
         self.graph = graph;
@@ -183,6 +236,7 @@ impl ModelDesigner {
     pub fn delete_selected(&mut self) -> bool {
         if let Some(id) = self.selected.clone() {
             self.edit();
+            self.missing_nodes.forget(&id);
             self.graph.nodes.retain(|n| n.id != id);
             self.graph.edges.retain(|e| e.from != id && e.to != id);
             self.selected = None;
@@ -203,6 +257,11 @@ impl ModelDesigner {
         };
         self.edit();
         let id = model::new_id(&self.graph, prefix(n.kind));
+        for missing in [&mut self.missing_nodes.layers, &mut self.missing_nodes.tables] {
+            if missing.contains(&n.id) {
+                missing.insert(id.clone());
+            }
+        }
         let copy = ModelNode { id: id.clone(), x: n.x + 24.0, y: n.y + 24.0, ..n };
         self.graph.nodes.push(copy);
         self.selected = Some(id);
@@ -383,11 +442,248 @@ fn load_saved(app: &mut RustGisApp, name: &str) -> Result<(), String> {
     let imported = !app.session.item_trusted("model", &m.name);
     let n = m.name.clone();
     app.mb.load(&n, Some(n.clone()), graph, imported);
+    app.mb.saved_revision = app.session.project.model_revision(&n);
+    follow_layer_renames(app);
     Ok(())
+}
+
+/// A model edit can change an input without renaming any layer. Follow live
+/// layer identities across project revisions, independently of canvas saves.
+fn follow_layer_renames(app: &mut RustGisApp) {
+    let mb = &mut app.mb;
+    if mb.layer_revision == Some(app.session.revision) {
+        return;
+    }
+    mb.layer_revision = Some(app.session.revision);
+    let project = &app.session.project;
+    let live = project.maps.iter().flat_map(|m| &m.layers).map(|l| (l.instance_id(), l.name.clone())).collect();
+    // A table may disappear between the rename and the next designer frame.
+    let tables = project.tables.iter().map(|t| t.name.to_ascii_lowercase()).collect();
+    let prior_ids = std::mem::replace(&mut mb.table_ids, project.tables.iter().map(|t| t.id).collect());
+    let prior_tables = std::mem::replace(&mut mb.table_names, tables);
+    // A table-only revision can leave a layer with the same name. Remember
+    // the affected choices before discarding the old table lookup.
+    if !prior_tables.is_subset(&mb.table_names) || !prior_ids.is_subset(&mb.table_ids) {
+        let removed = |name: &str| {
+            let name = name.trim();
+            let key = name.to_ascii_lowercase();
+            (prior_tables.contains(&key) && !mb.table_names.contains(&key))
+                || name.parse::<u32>().is_ok_and(|id| prior_ids.contains(&id) && !mb.table_ids.contains(&id))
+        };
+        mb.missing_nodes.remember_tables(&mb.graph, removed);
+        for edit in mb.undo.iter_mut().chain(&mut mb.redo) {
+            edit.missing.remember_tables(&edit.graph, removed);
+        }
+    }
+    if mb.layer_names == live {
+        return;
+    }
+    let mut previous = std::mem::replace(&mut mb.layer_names, live);
+    let mut missing = std::mem::take(&mut mb.missing_inputs);
+    // A project Undo can bring a known identity back under an earlier name.
+    missing.retain(|name, id| {
+        if let Some(id) = *id
+            && mb.layer_names.contains_key(&id)
+        {
+            previous.insert(id, name.clone());
+            return false;
+        }
+        true
+    });
+    let name_counts = |layers: &HashMap<u64, String>| {
+        let mut counts = HashMap::new();
+        for name in layers.values() {
+            *counts.entry(name.to_ascii_lowercase()).or_insert(0usize) += 1;
+        }
+        counts
+    };
+    let sources = name_counts(&previous);
+    let counts = name_counts(&mb.layer_names);
+    let mut candidates = HashMap::new();
+    // An outside Save can look exactly like a rename in two snapshots.
+    // Only follow the engine's edits to the graph this canvas opened or saved.
+    let current = mb
+        .saved_as
+        .as_ref()
+        .filter(|name| project.model_revision(name) == mb.saved_revision)
+        .and_then(|name| project.models.iter().find(|m| m.name.eq_ignore_ascii_case(name)))
+        .and_then(|m| m.graph.as_ref());
+    let restored = mb
+        .layer_names
+        .iter()
+        .filter(|(id, _)| !previous.contains_key(id))
+        .map(|(_, name)| name.to_ascii_lowercase())
+        .collect::<HashSet<_>>();
+    let mut vanished = HashSet::new();
+    let mut ambiguous = HashSet::new();
+    for (&id, old) in &previous {
+        match mb.layer_names.get(&id) {
+            Some(new) if !old.eq_ignore_ascii_case(new) => {
+                let old = old.to_ascii_lowercase();
+                // Only a namesake on the renamed layer's own map already hid the table.
+                let collision = counts.get(&new.to_ascii_lowercase()).is_some_and(|&n| n > 1)
+                    && project.maps.iter().any(|m| {
+                        m.layers.iter().any(|l| l.instance_id() == id)
+                            && m.layers.iter().any(|l| {
+                                l.name.eq_ignore_ascii_case(new)
+                                    && previous.get(&l.instance_id()).is_some_and(|name| name.eq_ignore_ascii_case(new))
+                            })
+                    });
+                ambiguous.extend(model::table_conflicts_on_rename(project, &old, new, collision).map(str::to_ascii_lowercase));
+                candidates.entry(old).or_insert_with(Vec::new).push(new.clone());
+            }
+            None => {
+                // A surviving namesake is not evidence that an input belonged to
+                // it. Remember the disappeared identity even when the name lives on.
+                // If several vanished, never choose one by iteration order.
+                vanished.insert(old.to_ascii_lowercase());
+                missing.entry(old.to_ascii_lowercase()).and_modify(|slot| *slot = None).or_insert(Some(id));
+            }
+            Some(_) => {}
+        }
+    }
+    if !vanished.is_empty() || !candidates.is_empty() || !restored.is_empty() {
+        // A canvas-only choice has no saved graph to disambiguate it. Both
+        // snapshots must identify a single layer, even if a map disappeared.
+        let mut changes = HashMap::new();
+        let was_table = |name: &str| prior_tables.contains(name) || name.trim().parse::<u32>().is_ok_and(|id| prior_ids.contains(&id));
+        for (old, names) in &candidates {
+            if was_table(old) {
+                ambiguous.insert(old.clone());
+            }
+            if let [new] = names.as_slice()
+                && sources.get(old) == Some(&1)
+                && !counts.contains_key(old)
+                && counts.get(&new.to_ascii_lowercase()) == Some(&1)
+                && !ambiguous.contains(old)
+            {
+                changes.insert(old.clone(), new);
+            }
+        }
+        // Warn once when a layer takes or leaves an unresolved table name.
+        let mut affected_names = restored.clone();
+        for (old, names) in &candidates {
+            affected_names.insert(old.clone());
+            affected_names.extend(names.iter().map(|name| name.to_ascii_lowercase()));
+        }
+        ambiguous.extend(apply_input_renames(mb, current, &affected_names, &changes, &vanished, &missing));
+        if !ambiguous.is_empty() {
+            // Count a name once across the canvas and its history.
+            let mut affected = [&mb.graph]
+                .into_iter()
+                .chain(mb.undo.iter().chain(&mb.redo).map(|edit| &edit.graph))
+                .flat_map(|g| &g.nodes)
+                .filter(|n| n.kind == ModelNodeKind::Input)
+                .filter_map(|n| n.layer.as_deref())
+                .map(str::trim)
+                .filter(|name| ambiguous.remove(&name.to_ascii_lowercase()));
+            if let Some(name) = affected.next() {
+                let count = 1 + affected.count();
+                let warning = if count == 1 {
+                    crate::i18n::fmt(
+                        "Check model input '{name}' before running. A rename may hide or expose a standalone table.",
+                        &[("name", name)],
+                    )
+                } else {
+                    crate::i18n::fmt(
+                        "Check {count} model input names including '{name}'. Renames may hide or expose standalone tables.",
+                        &[("count", &count.to_string()), ("name", name)],
+                    )
+                };
+                mb.log(warning.clone(), LogKind::Info);
+                app.session.notify(warning, false);
+            }
+        }
+    }
+
+    // Bound missing bindings by the names still in the editor, even across saves.
+    if !missing.is_empty() {
+        for graph in [&mb.saved, &mb.graph].into_iter().chain(mb.undo.iter().chain(&mb.redo).map(|edit| &edit.graph)) {
+            for node in &graph.nodes {
+                if node.kind == ModelNodeKind::Input
+                    && let Some(layer) = &node.layer
+                    && let Some((name, id)) = missing.remove_entry(&layer.trim().to_ascii_lowercase())
+                {
+                    mb.missing_inputs.insert(name, id);
+                }
+            }
+        }
+    }
+}
+
+/// The saved graph can settle an ambiguous rename only for its own input.
+/// A rename preserves node order and ids. Ignore pairs that no longer line up.
+fn apply_input_renames(
+    mb: &mut ModelDesigner,
+    current: Option<&ModelGraph>,
+    affected_names: &HashSet<String>,
+    changes: &HashMap<String, &String>,
+    vanished: &HashSet<String>,
+    missing: &HashMap<String, Option<u64>>,
+) -> HashSet<String> {
+    let mut confirmed = HashMap::new();
+    if let Some(current) = current {
+        for (saved, node) in mb.saved.nodes.iter().zip(&current.nodes) {
+            if saved.kind == ModelNodeKind::Input
+                && node.kind == ModelNodeKind::Input
+                && saved.id == node.id
+                && let (Some(old), Some(new)) = (&saved.layer, &node.layer)
+            {
+                let same = old.trim().eq_ignore_ascii_case(new.trim());
+                confirmed.insert(saved.id.clone(), (old.trim().to_owned(), (!same).then_some(new)));
+            }
+        }
+    }
+    let mut retained_tables = HashSet::new();
+    let mut rewrite = |graph: &mut ModelGraph, lost: &mut MissingInputs, history: bool| {
+        let mut changed = false;
+        for node in &mut graph.nodes {
+            if node.kind != ModelNodeKind::Input {
+                continue;
+            }
+            let Some(layer) = &mut node.layer else { continue };
+            let key = layer.trim().to_ascii_lowercase();
+            if !missing.contains_key(&key) {
+                lost.layers.remove(&node.id);
+            }
+            // A confirmed map replacement applies to edits that still had
+            // this binding at the last refresh, even though its id just vanished.
+            let new = match confirmed.get(&node.id) {
+                _ if history && lost.layers.contains(&node.id) => None,
+                _ if lost.tables.contains(&node.id) => {
+                    if affected_names.contains(&key) {
+                        retained_tables.insert(key);
+                    }
+                    continue;
+                }
+                Some((old, new)) if old.eq_ignore_ascii_case(layer.trim()) => *new,
+                _ if vanished.contains(&key) || lost.layers.contains(&node.id) => None,
+                _ => changes.get(&key).copied(),
+            };
+            if let Some(new) = new {
+                lost.forget(&node.id);
+                layer.clone_from(new);
+                changed = true;
+            } else if vanished.contains(&key) {
+                lost.layers.insert(node.id.clone());
+            }
+        }
+        changed
+    };
+    if rewrite(&mut mb.graph, &mut mb.missing_nodes, false) {
+        // Only changing the live inputs invalidates the previous run's node statuses.
+        mb.status.clear();
+    }
+    rewrite(&mut mb.saved, &mut MissingInputs::default(), false);
+    for edit in mb.undo.iter_mut().chain(&mut mb.redo) {
+        rewrite(&mut edit.graph, &mut edit.missing, true);
+    }
+    retained_tables
 }
 
 /// Saves the canvas as a project model.
 fn save(app: &mut RustGisApp) -> bool {
+    follow_layer_renames(app);
     let name = app.mb.name.trim().to_string();
     let name = if name.is_empty() { untitled(app) } else { name };
     let mut p = json!({"name": app.mb.saved_as.clone().unwrap_or_else(|| name.clone()), "graph": app.mb.graph});
@@ -401,7 +697,9 @@ fn save(app: &mut RustGisApp) -> bool {
             let saved = v["model"].as_str().unwrap_or(&name).to_string();
             app.mb.name = saved.clone();
             app.mb.saved_as = Some(saved.clone());
+            app.mb.saved_revision = app.session.project.model_revision(&saved);
             app.mb.saved = app.mb.graph.clone();
+            follow_layer_renames(app);
             app.mb.log(crate::i18n::fmt("Saved {name}.", &[("name", &saved)]), LogKind::Ok);
             true
         }
@@ -746,6 +1044,7 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
 
     let fresh = matches!(&app.mb.problems, Some((rev, g, _)) if *rev == app.session.revision && *g == app.mb.graph);
     if !fresh {
+        follow_layer_renames(app);
         let p = model::validate(&app.session, &app.mb.graph);
         app.mb.problems = Some((app.session.revision, app.mb.graph.clone(), p));
     }
@@ -1216,7 +1515,7 @@ fn canvas_ui(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, t: &Tokens, problems
         }
         app.mb.edit();
         if let Some(last) = app.mb.undo.last_mut() {
-            *last = before;
+            last.graph = before;
         }
     }
     let _ = drag_moved;
@@ -1549,11 +1848,27 @@ fn input_settings(app: &mut RustGisApp, ui: &mut Ui, i: usize, n: &ModelNode) {
         })
         .response
         .labelled_by(input_label.id);
-    if let Some(p) = picked.filter(|p| *p != cur) {
-        app.mb.edit();
-        if let Some(m) = app.mb.graph.nodes.get_mut(i) {
-            m.layer = Some(p);
+    if let Some(name) = picked {
+        pick_input(app, i, name);
+    }
+}
+
+fn pick_input(app: &mut RustGisApp, i: usize, name: String) {
+    let Some(node) = app.mb.graph.nodes.get(i) else { return };
+    if node.layer.as_ref() == Some(&name) {
+        // Reselecting a unique layer can settle a previously missing binding.
+        let missing = &app.mb.missing_nodes;
+        if !(missing.tables.contains(&node.id) || missing.layers.contains(&node.id))
+            || rustgis_engine::project::find_table(&app.session.project.tables, &name).is_some()
+            || app.session.project.maps.iter().flat_map(|m| &m.layers).filter(|l| l.name.eq_ignore_ascii_case(&name)).count() != 1
+        {
+            return;
         }
+    }
+    app.mb.edit();
+    if let Some(node) = app.mb.graph.nodes.get_mut(i) {
+        app.mb.missing_nodes.forget(&node.id);
+        node.layer = Some(name);
     }
 }
 
@@ -2061,6 +2376,511 @@ mod tests {
             },
             app,
         )
+    }
+
+    fn places_model() -> RustGisApp {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name":"Places","graph":{
+                "nodes":[{"id":"i","kind":"input","x":0,"y":0,"layer":"Cities"}],"edges":[]
+            }}),
+        )
+        .unwrap();
+        app
+    }
+
+    #[test]
+    fn canvas_follows_the_last_remaining_layer_after_ambiguity_ends() {
+        let mut app = places_model();
+        let mut second = app.session.map().clone();
+        second.name = "Second".into();
+        for layer in &mut second.layers {
+            layer.renew_instance_id();
+        }
+        app.session.project.maps.push(second);
+        open(&mut app, Some("Places")).unwrap();
+        app.session.project.active_map = 1;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Other"})).unwrap();
+        app.session.project.active_map = 0;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        assert!(save(&mut app));
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+    }
+
+    #[test]
+    fn undoing_a_map_replacement_preserves_the_recovered_model() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        let original = app.session.map().name.clone();
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("map.duplicate", json!({"name":"Copy"})).unwrap();
+        app.run("map.remove", json!({"name":original})).unwrap();
+        follow_layer_renames(&mut app);
+        for _ in 0..3 {
+            app.session.run("edit.undo", &Value::Null).unwrap();
+        }
+        assert!(save(&mut app));
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn replacing_a_map_after_undoing_save_is_not_a_rename() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Countries".into());
+        assert!(save(&mut app));
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        let original = app.session.map().name.clone();
+        app.run("map.duplicate", json!({"name":"Copy"})).unwrap();
+        app.run("map.remove", json!({"name":original})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Countries"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn a_recreated_input_follows_the_new_layer_without_rebinding_history() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.selected = Some("i".into());
+        assert!(app.mb.delete_selected());
+        let first = app.mb.add(&Add::Input, pos2(0., 0.));
+        app.mb.graph.nodes[0].layer = Some("Cities".into());
+        app.run("layer.remove", json!({"layer":"Cities"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert!(app.mb.delete_selected());
+        assert_eq!(app.mb.add(&Add::Input, pos2(0., 0.)), first);
+        app.mb.graph.nodes[0].layer = Some("Cities".into());
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Cities"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        app.mb.undo();
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn a_local_table_input_survives_a_temporary_namesake() {
+        for name in ["People", "09001"] {
+            let mut app = places_model();
+            let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+            app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+            open(&mut app, Some("Places")).unwrap();
+            app.mb.edit();
+            app.mb.graph.nodes[0].layer = Some(name.into());
+            app.run("layer.rename", json!({"layer":"Rivers","name":name})).unwrap();
+            follow_layer_renames(&mut app);
+            app.run("layer.rename", json!({"layer":name,"name":"Streams"})).unwrap();
+            app.session.project.tables.clear();
+            let mark = app.session.notice_mark();
+            follow_layer_renames(&mut app);
+            assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some(name));
+            assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
+        }
+    }
+
+    #[test]
+    fn a_temporarily_free_destination_preserves_the_engine_rename() {
+        let mut app = places_model();
+        app.run("map.duplicate", json!({"name":"Second"})).unwrap();
+        app.session.project.active_map = 1;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        app.session.project.active_map = 0;
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.session.project.active_map = 1;
+        app.run("layer.rename", json!({"layer":"Towns","name":"Temporary"})).unwrap();
+        app.session.project.active_map = 0;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        app.session.project.active_map = 1;
+        app.run("layer.rename", json!({"layer":"Temporary","name":"Towns"})).unwrap();
+        app.session.project.active_map = 0;
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Towns"));
+        assert!(save(&mut app));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Towns"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+    }
+
+    #[test]
+    fn importing_a_table_before_a_rename_keeps_the_canvas_choice_after_an_external_save() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        let table = rustgis_engine::data::Dataset::new("Cities", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Cities"));
+        let mut graph = app.mb.saved.clone();
+        graph.nodes[0].layer = Some("Towns".into());
+        app.session.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn importing_a_table_after_a_rename_does_not_revert_the_saved_input() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        let table = rustgis_engine::data::Dataset::new("Cities", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        follow_layer_renames(&mut app);
+        assert!(save(&mut app));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Towns"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+    }
+
+    #[test]
+    fn independent_model_save_cannot_confirm_a_rename_on_another_map() {
+        let mut app = places_model();
+        app.run("map.duplicate", json!({"name":"Second"})).unwrap();
+        app.session.project.active_map = 0;
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Towns"})).unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.session.project.active_map = 1;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        let mut graph = app.mb.saved.clone();
+        graph.nodes[0].layer = Some("Towns".into());
+        app.session.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+        app.session.project.active_map = 0;
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn independent_model_save_cannot_confirm_an_ambiguous_table_rename() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        app.session.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some("People".into());
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.run("layer.rename", json!({"layer":"Rivers","name":"People"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("layer.rename", json!({"layer":"People","name":"Streams"})).unwrap();
+        let mut graph = app.mb.saved.clone();
+        graph.nodes[0].layer = Some("Streams".into());
+        app.session.run("model.save", &json!({"name":"Places","graph":graph})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+        assert_eq!(app.mb.saved.nodes[0].layer.as_deref(), Some("People"));
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+    }
+
+    #[test]
+    fn table_removal_between_renames_keeps_the_canvas_choice_and_history() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("People".into());
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.run("layer.rename", json!({"layer":"Rivers","name":"People"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("table.remove", json!({"table":9001})).unwrap();
+        follow_layer_renames(&mut app);
+        // A fresh input selected after removal has no table binding.
+        app.mb.add(&Add::Input, pos2(0., 0.));
+        app.mb.graph.nodes[1].layer = Some("People".into());
+        app.run("layer.rename", json!({"layer":"People","name":"Streams"})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+        assert_eq!(app.mb.graph.nodes[1].layer.as_deref(), Some("Streams"));
+        assert_eq!(app.session.notices_since(mark).iter().filter(|n| n.text.contains("standalone table")).count(), 1);
+        app.mb.undo();
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+    }
+
+    #[test]
+    fn a_duplicate_keeps_a_missing_table_until_the_layer_is_explicitly_selected() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        open(&mut app, Some("Places")).unwrap();
+        pick_input(&mut app, 0, "People".into());
+        app.run("table.remove", json!({"table":9001})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("layer.rename", json!({"layer":"Rivers","name":"People"})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("standalone table")));
+        app.mb.selected = Some("i".into());
+        assert!(app.mb.duplicate_selected());
+        pick_input(&mut app, 0, "People".into());
+        app.run("layer.rename", json!({"layer":"People","name":"Streams"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Streams"));
+        assert_eq!(app.mb.graph.nodes[1].layer.as_deref(), Some("People"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("People"));
+    }
+
+    #[test]
+    fn two_renames_between_refreshes_warn_only_for_a_newly_hidden_table() {
+        for already_hidden in [false, true] {
+            let mut app = places_model();
+            let table = rustgis_engine::data::Dataset::new("People", GeometryType::Point, vec![]);
+            app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+            if already_hidden {
+                app.run("layer.rename", json!({"layer":"Lakes","name":"People"})).unwrap();
+            }
+            open(&mut app, Some("Places")).unwrap();
+            app.mb.edit();
+            app.mb.graph.nodes[0].layer = Some("People".into());
+            for layer in ["Rivers", "Countries"] {
+                app.run("layer.rename", json!({"layer":layer,"name":"People"})).unwrap();
+            }
+            let mark = app.session.notice_mark();
+            follow_layer_renames(&mut app);
+            let notices = app.session.notices_since(mark);
+            assert_eq!(notices.iter().filter(|n| n.text.contains("standalone table")).count(), usize::from(!already_hidden));
+        }
+    }
+
+    #[test]
+    fn a_local_input_warns_when_a_rename_exposes_a_namesake_table() {
+        let mut app = places_model();
+        let table = rustgis_engine::data::Dataset::new("Rivers", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9001, table));
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Rivers".into());
+        let mark = app.session.notice_mark();
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Streams"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Rivers") && n.text.contains("standalone table")));
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Rivers"));
+
+        // Two renames while hidden. Rivers occurs in several snapshots.
+        app.mb.edit();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Lakes".into());
+        let lakes = rustgis_engine::data::Dataset::new("Lakes", GeometryType::Point, vec![]);
+        app.session.project.tables.push(rustgis_engine::project::Table::new(9002, lakes));
+        app.run("layer.rename", json!({"layer":"Streams","name":"Rivers"})).unwrap();
+        app.run("layer.rename", json!({"layer":"Lakes","name":"Ponds"})).unwrap();
+        let mark = app.session.notice_mark();
+        follow_layer_renames(&mut app);
+        let notices = app.session.notices_since(mark);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].text.contains("2 model input names"));
+    }
+
+    #[test]
+    fn project_undo_restores_removed_input_before_canvas_save() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("layer.remove", json!({"layer":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        assert!(save(&mut app));
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn canvas_undo_never_guesses_between_namesakes_after_map_removal() {
+        let mut app = places_model();
+        let mut second = app.session.map().clone();
+        second.name = "Second".into();
+        for layer in &mut second.layers {
+            layer.renew_instance_id();
+        }
+        app.session.project.maps.push(second);
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Countries".into());
+        assert!(save(&mut app));
+        app.session.project.active_map = 1;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        app.session.project.maps.remove(0);
+        app.session.project.active_map = 0;
+        follow_layer_renames(&mut app);
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn canvas_undo_keeps_an_unresolved_name_after_an_intermediate_refresh() {
+        let mut app = places_model();
+        let original = app.session.map().name.clone();
+        app.run("map.duplicate", json!({"name":"Copy"})).unwrap();
+        app.run("map.activate", json!({"name":original})).unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Countries".into());
+        assert!(save(&mut app));
+        app.run("map.remove", json!({"name":original})).unwrap();
+        follow_layer_renames(&mut app);
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn saving_after_map_replacement_keeps_the_saved_input_on_both_copies() {
+        let mut app = places_model();
+        app.session.project.models.last_mut().unwrap().graph.as_mut().unwrap().nodes[0].layer = Some(" Cities ".into());
+        let original = app.session.map().name.clone();
+        open(&mut app, Some("Places")).unwrap();
+        let original_x = app.mb.graph.nodes[0].x;
+        app.mb.edit();
+        app.mb.graph.nodes[0].x += 24.0;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        for name in ["First", "Second"] {
+            app.run("map.duplicate", json!({"name":name})).unwrap();
+        }
+        app.run("map.remove", json!({"name":original})).unwrap();
+        assert!(save(&mut app));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Towns"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].x, original_x);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+    }
+
+    #[test]
+    fn undoing_map_replacement_ignores_a_namesake_on_another_map() {
+        let mut app = places_model();
+        let original = app.session.map().name.clone();
+        app.run("map.duplicate", json!({"name":"Other"})).unwrap();
+        app.run("map.activate", json!({"name":"Other"})).unwrap();
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.run("layer.rename", json!({"layer":"Towns","name":"Elsewhere"})).unwrap();
+        app.session.project.active_map = 0;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        app.run("map.duplicate", json!({"name":"Copy"})).unwrap();
+        app.run("map.remove", json!({"name":original})).unwrap();
+        follow_layer_renames(&mut app);
+        for _ in 0..4 {
+            app.session.run("edit.undo", &Value::Null).unwrap();
+        }
+        app.session.project.active_map = 0;
+        assert!(save(&mut app));
+        assert_eq!(app.session.project.models.last().unwrap().graph.as_ref().unwrap().nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn canvas_history_follows_renames_across_saves() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Countries".into());
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        assert!(save(&mut app));
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        follow_layer_renames(&mut app);
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        app.mb.redo();
+        assert!(save(&mut app));
+        app.run("layer.rename", json!({"layer":"Cities","name":"Places layer"})).unwrap();
+        follow_layer_renames(&mut app);
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Places layer"));
+    }
+
+    #[test]
+    fn a_clean_canvas_follows_layer_rename_and_project_undo() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.status.insert("i".into(), Status::Done);
+        app.run("layer.rename", json!({"layer":"Rivers","name":"Streams"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.status.get("i"), Some(&Status::Done));
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        assert!(app.mb.status.is_empty());
+        assert!(!app.mb.dirty());
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+        assert!(!app.mb.dirty());
+    }
+
+    #[test]
+    fn undoing_a_model_save_does_not_rewrite_canvas_history() {
+        let mut app = places_model();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].layer = Some("Countries".into());
+        assert!(save(&mut app));
+        app.session.run("edit.undo", &Value::Null).unwrap();
+        follow_layer_renames(&mut app);
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Countries"));
+        app.session.run("edit.redo", &Value::Null).unwrap();
+        follow_layer_renames(&mut app);
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Cities"));
+    }
+
+    #[test]
+    fn saving_an_open_model_keeps_layer_renames_and_canvas_edits() {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name":"Places","graph":{
+                "nodes":[
+                    {"id":"a","kind":"input","x":0,"y":0,"layer":" Cities "},
+                    {"id":"b","kind":"input","x":0,"y":100,"layer":"Cities"}
+                ],"edges":[]
+            }}),
+        )
+        .unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        app.mb.edit();
+        app.mb.graph.nodes[0].x = 70.0;
+        app.mb.graph.nodes[0].layer = Some("CITIES".into());
+        app.mb.graph.nodes[1].layer = Some("Countries".into());
+        app.mb.active = false;
+        app.run("layer.rename", json!({"layer":"Cities","name":"Towns"})).unwrap();
+        open(&mut app, Some("Places")).unwrap();
+        assert!(save(&mut app));
+        let saved = app.session.project.models.iter().find(|m| m.name == "Places").unwrap().graph.as_ref().unwrap();
+        assert_eq!(saved.nodes[0].layer.as_deref(), Some("Towns"));
+        assert_eq!(saved.nodes[0].x, 70.0);
+        assert_eq!(saved.nodes[1].layer.as_deref(), Some("Countries"));
+        app.mb.undo();
+        assert_eq!(app.mb.graph.nodes[0].layer.as_deref(), Some("Towns"));
+        assert_eq!(app.mb.graph.nodes[1].layer.as_deref(), Some("Towns"));
+        app.mb.redo();
+        assert_eq!(app.mb.graph.nodes[1].layer.as_deref(), Some("Countries"));
     }
 
     #[test]
