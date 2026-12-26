@@ -2325,15 +2325,19 @@ fn trailing_script_sql(s: &Session, lines: &[(usize, String, Value)], from: usiz
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Prepares a native script's replayable prefix and any trailing `layer.addSql` queries. Grid
-/// queries and table writes must fit within the copy-ahead prefix; otherwise refuse before any
-/// line runs, so neither header reads nor table edits reach the UI thread. Restricted callers keep
-/// their existing authority and dispatch those operations individually (#4846).
-pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+struct ScriptPlan {
+    prefix_end: usize,
+    trailing_sql: Vec<(usize, super::layer::SqlSpec)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The file-free check used both before desktop dispatch and when preparing the worker.
+/// A malformed script is diagnosed by ordinary dispatch. The only refusals here are for
+/// queries or table writes that cannot be prepared.
+fn script_plan(s: &Session, p: &Value, native: bool) -> Result<Option<ScriptPlan>, String> {
     let Some(script) = ps(p, "script") else { return Ok(None) };
     let Ok(lines) = script_commands(script) else { return Ok(None) };
-    let table = |id: &str, p: &Value| super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null());
-    if lines.iter().any(|(_, id, p)| table(id, p) || id == "raster.imageGrid") {
+    if lines.iter().any(needs_prepared_script_line) {
         if !native {
             return Err(
                 "this script cannot prepare queries or table writes under its current permissions: run those commands directly".into()
@@ -2345,15 +2349,38 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
         return Ok(None);
     }
     let prefix_end = lines.iter().position(|(_, id, params)| !runs_on_a_copy(s, id, params)).unwrap_or(lines.len());
-    let trailing = trailing_script_sql(s, &lines, prefix_end);
+    let trailing_sql = trailing_script_sql(s, &lines, prefix_end);
+    Ok((prefix_end > 0 || !trailing_sql.is_empty()).then_some(ScriptPlan { prefix_end, trailing_sql }))
+}
+
+/// Whether a desktop ID call can start background work. A refusal here is determined before
+/// admission, so the ordinary inline command can run without repeating any work.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_has_worker(s: &Session, p: &Value) -> bool {
+    script_plan(s, p, true).is_ok_and(|plan| plan.is_some())
+}
+
+/// Whether a script contains grid queries or table writes that need the background worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_needs_worker(p: &Value) -> bool {
+    ps(p, "script").and_then(|script| script_commands(script).ok()).is_some_and(|lines| lines.iter().any(needs_prepared_script_line))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_prepared_script_line((_, id, p): &(usize, String, Value)) -> bool {
+    id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
+}
+
+/// Prepares a native script's replayable prefix and trailing queries (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+    let Some(ScriptPlan { prefix_end, trailing_sql }) = script_plan(s, p, native)? else { return Ok(None) };
     if prefix_end > 0 {
-        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing)))
-    } else if !trailing.is_empty() {
-        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
-            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing))
-        })))
+        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing_sql)))
     } else {
-        Ok(None)
+        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
+            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing_sql))
+        })))
     }
 }
 
@@ -2362,9 +2389,7 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
 /// model tool metadata too: their command id alone does not reveal file-producing or plugin steps.
 /// Recheck at landing, since a named model may have changed while the script worker ran.
 fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Result<(), String> {
-    let Some(last) = lines.iter().rposition(|(_, id, p)| {
-        id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
-    }) else {
+    let Some(last) = lines.iter().rposition(needs_prepared_script_line) else {
         return Ok(());
     };
     let recordable_tool = |id: &str| {
@@ -4656,6 +4681,13 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
     made_or_ran(s, p, "analysis.interpolate")
 }
 
+/// How [`super::select::streamed_checked`] words what a run read of `l`: its definition query
+/// filtering it or not.
+fn checked_rows(l: &rustgis_map::Layer) -> super::select::Checked {
+    let filtered = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset).is_ok_and(|query| query.is_filtered());
+    if filtered { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis }
+}
+
 /// What an IDW surface reads of the session, and the work that makes it.
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let id = s.layer_id(p)?;
@@ -4746,6 +4778,9 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
     let selection = layer.selection.clone();
     let definition_query = layer.definition_query.clone();
+    // The surface is made from the part of a layer read in place that was read for the view; a
+    // selection is of rows the layer holds, and says nothing.
+    let streamed = selection.is_empty().then(|| super::select::streamed_checked(layer, checked_rows(layer))).flatten();
     Ok(Box::new(move || {
         // Off the window's thread: filter rows, collect points, and make the grid in the system.
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -4861,12 +4896,16 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
             && cell_note.is_none()
             && clamped_power.is_none()
             && clamped_neighbors.is_none()
+            && streamed.is_none()
         {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
             if let Some(notice) = query_notice {
                 s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
+            if let Some(notice) = streamed {
+                s.notify_loss(rustgis_data::loss::LossCode::DroppedUnreadFeature, notice);
             }
             let mut why = Vec::new();
             if no_point > 0 {
@@ -5224,6 +5263,11 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     for note in outcome.join_notes {
         s.notify(format!("Network Analysis: {note}"), false);
     }
+    // The network of a layer read in place is the part read for the view, whatever is selected.
+    if let Some(l) = s.map().layer(input.layer_id) {
+        let what = checked_rows(l);
+        super::select::say_streamed_checked(s, input.layer_id, what);
+    }
     Ok(json!({"layer": nid, "lengthKm": outcome.length_m / 1000.0, "cost": outcome.cost, "segments": outcome.segments}))
 }
 
@@ -5247,9 +5291,18 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     let mut invalid = Vec::new();
     let mut query_errors = Vec::new();
     let mut query_error_count = 0;
+    let mut partly = Vec::new();
+    // The last partly-read layer a definition query filters.
+    let mut filtered = None;
     for l in s.map().layers.iter().filter(|l| s.map().shows(l) && !l.is_raster() && !l.graphics) {
         if only.as_ref().is_some_and(|o| !o.contains(&l.name.to_ascii_lowercase())) {
             continue;
+        }
+        if let Some(read) = super::select::partly_read(l) {
+            partly.push(read);
+            if matches!(checked_rows(l), super::select::Checked::FilteredAnalysis) {
+                filtered = Some(l.id);
+            }
         }
         let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
         if let Some(error) = resolved.query_error {
@@ -5299,6 +5352,11 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(notice) = crate::notice_text::NoticeText::unreadable_queries(query_error_count, query_errors) {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+    }
+    // One notice for them all. A filtered layer on its own isn't said as searched in every row read.
+    match filtered {
+        Some(id) if partly.len() == 1 => super::select::say_streamed_checked(s, id, super::select::Checked::FilteredAnalysis),
+        _ => super::select::say_searched(s, partly),
     }
     Ok(json!({"radiusKm": radius / 1000.0, "layers": out}))
 }
@@ -5669,10 +5727,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     // The polygons looked at are the part of a layer read in place that was read for the view, worded
     // as Exploratory Analysis words it; nothing for a selection.
     if input.layer.selection.is_empty() {
-        let has_query = rustgis_data::rows::Query::compile(input.layer.definition_query.as_deref(), &input.layer.dataset)
-            .is_ok_and(|query| query.is_filtered());
-        let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
-        super::select::say_streamed_checked(s, id, what);
+        super::select::say_streamed_checked(s, id, checked_rows(&input.layer));
     }
     // A capped `count` is a parameter held to its range, not a loss (#4849).
     let asked = input.count;

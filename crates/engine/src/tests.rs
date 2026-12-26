@@ -152,6 +152,9 @@ mod point_clusters;
 #[path = "tests/point_displacement.rs"]
 mod point_displacement;
 
+#[path = "tests/move_scan.rs"]
+mod move_scan;
+
 #[path = "tests/scan_gps.rs"]
 mod scan_gps;
 
@@ -19038,6 +19041,116 @@ fn grid_squares_fgb(name: &str, n: usize) -> std::path::PathBuf {
     p
 }
 
+/// Neighborhood Explorer, the Geostatistical Wizard and Network Analysis work on the part of a
+/// layer read in place that was read for the view, and say so (#5531); a layer read whole, and a
+/// surface from a selection, say nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn workflows_on_a_streamed_layer_say_how_much_they_looked_at() {
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    let points = grid_squares_fgb("streamedworkflows", 50);
+    let _points = scopeguard_remove(&points);
+    // Short road segments end to end: one network, far longer than the view.
+    let mut ds = Dataset::new("roads", GeometryType::Polyline, vec![Field::new("i", FieldType::Integer)]);
+    for i in 0..2000_u32 {
+        let x = -179.0 + 0.175 * f64::from(i);
+        ds.push(Some(Geometry::Line(vec![vec![Coord::new(x, 1.0), Coord::new(x + 0.175, 1.0)]])), vec![V::Int(i64::from(i))]);
+    }
+    let roads = std::env::temp_dir().join(format!("rustgis-engine-{}-streamedroads.fgb", std::process::id()));
+    rustgis_data::io::write_path(&ds, &roads).unwrap();
+    let _roads = scopeguard_remove(&roads);
+    let run = |s: &mut Session, command: &str, p: Value| {
+        let mark = s.notice_mark();
+        s.run(command, &p).unwrap();
+        s.notices_since(mark).iter().map(|n| n.text.clone()).filter(|t| t.contains("read for the view")).collect::<Vec<_>>()
+    };
+    let open = |path: &std::path::Path, stream: bool, e: [f64; 4]| {
+        let mut s = Session::new(Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": stream})).unwrap();
+        let id = s.map().layers[0].id;
+        let v = view_of(&mut s, rustgis_geom::Extent::new(e[0], e[1], e[2], e[3]));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        (s, id)
+    };
+
+    let view = [0.0, 0.0, 60.0, 40.0];
+    for stream in [true, false] {
+        let (mut s, id) = open(&points, stream, view);
+        let read = s.map().layer(id).unwrap().dataset.features.len();
+        assert_eq!(read < 2500, stream, "{read}");
+        for (command, p, words) in [
+            ("analysis.neighborhood", json!({"lon": 30, "lat": 20, "radius": 1_000_000}), "were searched"),
+            ("analysis.interpolate", json!({"layer": id, "field": "i", "cellSize": 2}), "were analyzed"),
+        ] {
+            let said = run(&mut s, command, p);
+            assert_eq!(said.len(), usize::from(stream), "{command}: {said:?}");
+            let said_of = |t: &String| t.contains("streamedworkflows") && t.contains(&format!("only {read} of its 2500"));
+            assert!(said.iter().all(|t| said_of(t) && t.contains(words)), "{command}: {said:?}");
+        }
+        // A definition query leaves rows read but not searched or analyzed.
+        s.map_mut().layer_mut(id).unwrap().definition_query = Some("i % 2 = 0".into());
+        for (command, p) in [
+            ("analysis.neighborhood", json!({"lon": 30, "lat": 20, "radius": 1_000_000})),
+            ("analysis.interpolate", json!({"layer": id, "field": "i", "cellSize": 2})),
+        ] {
+            let said = run(&mut s, command, p);
+            assert_eq!(said.len(), usize::from(stream), "{command}: {said:?}");
+            assert!(said.iter().all(|t| t.contains("were considered") && t.contains("definition query keeps")), "{command}: {said:?}");
+        }
+        // Several partly-read layers, filtered or not, are one notice.
+        s.run("layer.addData", &json!({"path": points.display().to_string(), "stream": stream})).unwrap();
+        let v = view_of(&mut s, rustgis_geom::Extent::new(view[0], view[1], view[2], view[3]));
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+        let said = run(&mut s, "analysis.neighborhood", json!({"lon": 30, "lat": 20, "radius": 1_000_000}));
+        assert_eq!(said.len(), usize::from(stream), "{said:?}");
+        assert!(said.iter().all(|t| t.starts_with("2 streamed layers were searched")), "{said:?}");
+        s.map_mut().layer_mut(id).unwrap().definition_query = None;
+        s.map_mut().layer_mut(id).unwrap().selection = vec![0, 1, 2, 60, 61, 62];
+        let said = run(&mut s, "analysis.interpolate", json!({"layer": id, "field": "i", "cellSize": 2}));
+        assert!(said.is_empty(), "a selection: {said:?}");
+
+        let (mut s, id) = open(&roads, stream, [0.0, -5.0, 10.0, 5.0]);
+        let read = s.map().layer(id).unwrap().dataset.features.len();
+        assert_eq!(read < 2000, stream, "{read}");
+        let said = run(&mut s, "analysis.route", json!({"layer": id, "from": [2, 1], "to": [6, 1]}));
+        assert_eq!(said.len(), usize::from(stream), "{said:?}");
+        assert!(said.iter().all(|t| t.contains(&format!("only {read} of its 2000")) && t.contains("were analyzed")), "{said:?}");
+    }
+}
+
+/// What a command says of a layer read in place that it looked at only in part is a loss, so
+/// `--strict`, Python and MCP see it (#5531); of the layer loaded whole it says none.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_streamed_layer_looked_at_in_part_is_a_coded_loss() {
+    use rustgis_data::loss::LossCode;
+    let path = grid_squares_fgb("streamedcoded", 50);
+    let _file = scopeguard_remove(&path);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    let layer = s.map().layers[0].id;
+    let commands = [
+        ("select.all", json!({"layer": layer})),
+        ("select.switch", json!({"layer": layer})),
+        ("select.byAttributes", json!({"layer": layer, "where": "i >= 0"})),
+        ("analysis.simulate", json!({"layer": layer, "count": 1})),
+        ("data.profile", json!({"layer": layer})),
+        ("analysis.neighborhood", json!({"lon": 0, "lat": 0, "radius": 1000})),
+    ];
+    for loaded in [false, true] {
+        if loaded {
+            s.run("layer.loadAll", &json!({"layer": layer})).unwrap();
+        }
+        for (command, p) in &commands {
+            s.map_mut().layer_mut(layer).unwrap().selection.clear();
+            let mark = s.notice_mark();
+            s.run(command, p).unwrap();
+            let coded = s.notices_since(mark).iter().filter(|n| n.loss == Some(LossCode::DroppedUnreadFeature)).count();
+            assert_eq!(coded, usize::from(!loaded), "{command}, loaded {loaded}");
+        }
+    }
+}
+
 /// Simulation makes its points in the polygons read for the view of a layer read in place, and
 /// says how many of the layer's that is, as the other Workflows answers do (#4940). A selection is
 /// of polygons the layer holds, so a run on one says nothing; nor does a layer read in full for
@@ -22294,7 +22407,7 @@ fn a_service_query_added_by_address_is_read_in_pages_without_the_app() {
     let blocks = "/arcgis/rest/services/B/MapServer/0";
     let page = |offset: u32| format!("{blocks}/query?{q}&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID");
     let square = json!({"type": "esriSMS", "style": "esriSMSSquare", "color": [230, 0, 0, 255], "size": 10});
-    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
         "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}], "drawingInfo": {"renderer": {"type": "simple", "symbol": square}}})
     .to_string();
     let server = Server::new(vec![
@@ -22345,7 +22458,7 @@ fn a_query_added_by_address_reads_every_page_when_asked_and_says_so_when_not() {
     let q = "where=1%3D1&outFields=*&returnGeometry=true&outSR=4326&f=geojson";
     let blocks = "/arcgis/rest/services/B/MapServer/0";
     let page = |offset: u32| format!("{blocks}/query?{q}&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID");
-    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
         "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
     .to_string();
     let server = Server::new(vec![
@@ -22479,7 +22592,7 @@ fn arcgis_layer_read_in_protocol_buffer_pages() {
         format!("{}/query?{q}&f=geojson&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID", layer(id))
     };
     let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "supportedQueryFormats": "JSON, geoJSON, PBF",
-        "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
+        "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
     .to_string();
     let server = Server::new(vec![
         Route::new(&layer(0), &described),
@@ -22549,7 +22662,7 @@ fn an_arcgis_layer_comes_in_with_its_services_symbology() {
     let layer = |id: u32| format!("/arcgis/rest/services/S/MapServer/{id}");
     let page = |id: u32| format!("{}/query?{q}&f=geojson&resultOffset=0&resultRecordCount=2&orderByFields=OBJECTID", layer(id));
     let described = |drawing: Value| {
-        json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+        json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
             "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}], "drawingInfo": drawing})
         .to_string()
     };
@@ -22660,7 +22773,7 @@ fn arcgis_description_past_its_cap_leaves_the_query_as_it_is() {
     use ogc_server::{Route, Server, arcgis_page};
     let layer = "/arcgis/rest/services/P/MapServer/1";
     // A layer that pages, padded past the cap: read, it would be asked for in pages.
-    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "advancedQueryCapabilities": {"supportsPagination": true},
+    let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true},
         "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}], "description": "x".repeat(rustgis_data::ogc::DESCRIPTION_MAX)})
     .to_string();
     let server = Server::new(vec![Route::new(&format!("{layer}/query"), &arcgis_page(&[0, 1], false)), Route::new(layer, &described)]);
@@ -27971,6 +28084,8 @@ fn cancel_stops_a_cogs_overview_after_tile_requests_start() {
     gate.1.notify_all();
     let error = rl.wait_for_overview().unwrap_err();
     assert!(error.contains("cancelled"), "{error}");
+    // The wait ends at the Cancel (#4777): the requests in flight finish after it.
+    crate::render::rustgis_tiles::cache::wait(std::time::Duration::from_secs(30));
     let tile_bytes = sent.load(Ordering::Relaxed);
     assert!(tile_bytes > 0, "in-flight tile requests should finish");
     // First batch is 256 tiles (262,144 bytes); the second batch (remaining 144 tiles, 409,600 total) must not be fetched.

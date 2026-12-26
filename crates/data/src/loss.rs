@@ -195,7 +195,7 @@ loss_codes! {
         "dropped.zm",
         Dropped,
         "Z (height) or M (measure) values were not kept.",
-        "Keep the source file where heights or measures matter: only those of a GeoPackage, and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, or GeoJSON for heights alone."
+        "Keep the source file where heights or measures matter: only those of a GeoPackage and ArcGIS layers (in protocol buffers; GeoJSON keeps heights only), and the heights of GeoJSON and TopoJSON, are kept so far. To export features with them, write a GeoPackage, or GeoJSON for heights alone."
     ),
     DroppedUnreadableZ => (
         "dropped.unreadable-z",
@@ -244,6 +244,12 @@ loss_codes! {
         Dropped,
         "Whole features, rows or items were left out because they could not be read, are not supported, or were replaced by a later GeoJSON \"features\" member.",
         "Correct those features in the source, or read the source in the way the notice suggests."
+    ),
+    DroppedUnreadFeature => (
+        "dropped.unread-feature",
+        Dropped,
+        "A layer read in place held only the features loaded for its view, so the command looked at those and not at the rest of the layer.",
+        "Load All Features on the layer (`layer.loadAll`), which clears its selection, then run the command again, first selecting again whatever it started from."
     ),
     DroppedGeometry => (
         "dropped.geometry",

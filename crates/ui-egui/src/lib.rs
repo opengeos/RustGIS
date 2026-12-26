@@ -66,6 +66,7 @@ mod geolibreui;
 mod geometrycalc;
 mod georefcrs;
 mod georefmarks;
+mod georefscan;
 mod globe_drape;
 mod graphicformat;
 mod holdwatch;
@@ -5512,6 +5513,11 @@ impl RustGisApp {
             if let Some(command) = ["layer.loadAll", "offline.keepRows"].into_iter().find(|command| *command == id) {
                 let params = if params.is_null() { json!({}) } else { params };
                 return readjob::run(self, command, params);
+            }
+            // A script with no worker plan keeps its synchronous dispatch. The plan check
+            // doesn't admit the command or run any of its lines.
+            if id == "script.run" && rustgis_engine::cmd::workflows::script_has_worker(&self.session, &params) {
+                return readjob::run(self, "script.run", params);
             }
             // The model worker prepares its tools on a copy. Service-account sign-in reads a
             // key and waits for a token. Browser sign-in still returns the URL synchronously.
