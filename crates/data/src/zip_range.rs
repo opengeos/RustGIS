@@ -281,7 +281,9 @@ impl Directory {
                 }
             }
             // As the zip reader names a member.
-            let name = String::from_utf8_lossy(name).into_owned();
+            let extra = bytes.get(p + 46 + name_len..p + 46 + name_len + extra_len).ok_or(damaged)?;
+            let flags = u16_at(&bytes, p + 8).ok_or(damaged)?;
+            let name = crate::zip::member_name(flags.into(), name, extra);
             found.push(Entry { name, record: p..end, local, compressed, expanded, wide });
             p = end;
         }
@@ -676,6 +678,17 @@ mod tests {
 
     fn chosen(names: &[&str], want: &str) -> Option<Vec<usize>> {
         choose(names.iter().copied(), want)
+    }
+
+    /// A member is named by its Unicode Path field here too, so what the directory picks is what
+    /// reading the archive names (#4529).
+    #[test]
+    fn a_directory_names_members_by_their_unicode_path() {
+        let archive = crate::zip::with_unicode_path("legacy.geojson", "legacy.geojson", "café.geojson");
+        let end = archive.len() - 22;
+        let central = u32::from_le_bytes(archive[end + 16..end + 20].try_into().unwrap()) as usize;
+        let directory = Directory::parse(archive[central..end].to_vec(), central as u64, 1).unwrap();
+        assert_eq!(directory.entries[0].name, "café.geojson");
     }
 
     #[test]

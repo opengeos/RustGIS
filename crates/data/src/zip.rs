@@ -561,6 +561,14 @@ fn effective_name<'a>(raw: &'a [u8], mut extra: &'a [u8]) -> Option<&'a [u8]> {
     Some(name)
 }
 
+/// A member's name as readers other than the spreadsheet one give it: its Unicode Path field's
+/// where the header's flags don't already call the name UTF-8 (bit 11) and the field's checksum is
+/// that of the name stored, else the name stored (#4529). A damaged extra field changes nothing.
+pub(crate) fn member_name(flags: usize, raw: &[u8], extra: &[u8]) -> String {
+    let name = if flags & 0x800 == 0 { effective_name(raw, extra).unwrap_or(raw) } else { raw };
+    String::from_utf8_lossy(name).into_owned()
+}
+
 /// Every member, including directory payloads (spreadsheet relationships may name any member),
 /// within `budget` inflated bytes in all. Cancel is looked at between members; inflating one
 /// member, up to [`MAX_ENTRY`], isn't interrupted.
@@ -651,11 +659,11 @@ fn read_within_detail(
         let raw = bytes.get(at(46)?..name_end).ok_or_else(bad)?;
         let name = if spreadsheet {
             let extra = bytes.get(name_end..add(&[name_end, xl]).ok_or_else(bad)?).ok_or_else(bad)?;
-            effective_name(raw, extra).ok_or_else(bad)?
+            String::from_utf8_lossy(effective_name(raw, extra).ok_or_else(bad)?).into_owned()
         } else {
-            raw
+            // An extra field that runs past the archive changes no name.
+            member_name(flags, raw, add(&[name_end, xl]).and_then(|end| bytes.get(name_end..end)).unwrap_or_default())
         };
-        let name = String::from_utf8_lossy(name).into_owned();
         p = add(&[p, 46, nl, xl, cl]).ok_or_else(bad)?;
         if !want(&name) {
             continue;
@@ -819,8 +827,10 @@ pub(crate) fn visit_entries(
         let (nl, xl, cl, local) = (field(28, false)?, field(30, false)?, field(32, false)?, field(42, true)?);
         let mut raw = vec![0; nl];
         dir.read_exact(&mut raw).map_err(|_| bad())?;
-        dir.seek_relative((xl + cl) as i64).map_err(|_| bad())?;
-        let name = String::from_utf8_lossy(&raw).into_owned();
+        let mut extra = vec![0; xl];
+        dir.read_exact(&mut extra).map_err(|_| bad())?;
+        dir.seek_relative(cl as i64).map_err(|_| bad())?;
+        let name = member_name(flags, &raw, &extra);
         if name.ends_with('/') || !want(&name) {
             continue;
         }
@@ -1195,6 +1205,27 @@ impl<R: std::io::Read + Seek> Seek for Member<R> {
     }
 }
 
+/// A one-member archive whose stored name is `raw`, with a Unicode Path field giving `name`
+/// for the name `of`.
+#[cfg(test)]
+pub(crate) fn with_unicode_path(raw: &str, of: &str, name: &str) -> Vec<u8> {
+    let mut archive = write(&[(raw.into(), b"hello".to_vec())]).unwrap();
+    let end = archive.len() - 22;
+    let central = u32_at(&archive, end + 16).unwrap();
+    let mut extra = 0x7075u16.to_le_bytes().to_vec();
+    extra.extend(((5 + name.len()) as u16).to_le_bytes());
+    extra.push(1);
+    extra.extend(crc32(of.as_bytes()).to_le_bytes());
+    extra.extend(name.as_bytes());
+    archive[central + 30..central + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
+    let size = (end - central + extra.len()) as u32;
+    archive[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
+    archive.splice(end..end, extra);
+    // Stored names other tools wrote aren't called UTF-8.
+    archive[central + 8..central + 10].copy_from_slice(&0u16.to_le_bytes());
+    archive
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1407,24 +1438,26 @@ mod tests {
         assert_eq!(check(Cursor::new(archive.as_slice()), &wrong, &mut budget), Err("t is damaged (checksum mismatch)".into()));
     }
 
+    /// Every way of reading a member gives its Unicode Path name (#4529); a field written for
+    /// another name, or beside a name flagged UTF-8, leaves the stored one.
     #[test]
-    fn spreadsheet_members_use_unicode_path_names() {
-        let raw = "legacy.txt";
-        let name = "café.txt";
-        let mut archive = write(&[(raw.into(), b"hello".to_vec())]).unwrap();
-        let end = archive.len() - 22;
-        let central = u32_at(&archive, end + 16).unwrap();
-        let mut extra = 0x7075u16.to_le_bytes().to_vec();
-        extra.extend(((5 + name.len()) as u16).to_le_bytes());
-        extra.push(1);
-        extra.extend(crc32(raw.as_bytes()).to_le_bytes());
-        extra.extend(name.as_bytes());
-        archive[central + 30..central + 32].copy_from_slice(&(extra.len() as u16).to_le_bytes());
-        let size = (end - central + extra.len()) as u32;
-        archive[end + 12..end + 16].copy_from_slice(&size.to_le_bytes());
-        archive.splice(end..end, extra);
+    fn members_use_unicode_path_names() {
+        let (raw, name) = ("legacy.txt", "café.txt");
+        let listed = |archive: &[u8]| {
+            let names = |e: Vec<Entry>| e.into_iter().map(|e| e.name).collect::<Vec<_>>();
+            (read(archive).unwrap()[0].0.clone(), names(entries(&mut std::io::Cursor::new(archive), |_| true).unwrap()))
+        };
+        let archive = with_unicode_path(raw, raw, name);
         assert!(matches!(read_all_within(&archive, 5), Ok(entries) if entries == [(name.into(), b"hello".to_vec())]));
-        assert_eq!(read(&archive).unwrap()[0].0, raw);
+        assert_eq!(listed(&archive), (name.to_string(), vec![name.to_string()]));
+
+        let stale = with_unicode_path(raw, "renamed.txt", name);
+        assert_eq!(listed(&stale), (raw.to_string(), vec![raw.to_string()]));
+
+        let mut utf8 = archive.clone();
+        let central = u32_at(&utf8, utf8.len() - 22 + 16).unwrap();
+        utf8[central + 8..central + 10].copy_from_slice(&0x800u16.to_le_bytes());
+        assert_eq!(listed(&utf8), (raw.to_string(), vec![raw.to_string()]));
     }
 
     #[test]
