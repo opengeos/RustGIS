@@ -426,6 +426,14 @@ See [Editing](editing.md) for field
 calculations and data-design rules. Streamed layers must first be loaded with **Load All
 Features**.
 
+**Codes for missing values.** Some published tables write a missing value as a number, such as
+-99997, which then counts in means, sums and class breaks. When a layer or table added from a file
+has a numeric field with -999, or a number of four digits or more that is all nines but the last,
+which isn't 0 (-9999, -99997, -999999), in three or more rows, and every other value not itself
+written this way is above a tenth of that number, a notice names the number, the field and the
+count. No value is changed, since a file doesn't say which numbers are codes: [Set Values To Null](analysis.md#geoprocessing-tools)
+makes them null. A layer read in place isn't checked.
+
 ## Formats through GDAL
 
 When [GDAL](https://gdal.org) is installed (its `ogr2ogr` and `ogrinfo` programs on the `PATH`,
@@ -1707,8 +1715,7 @@ of **Choose Layers**, starting at **Link to the file** if any table would be lin
 answer is untouched, a note says each table follows its own size (a large one is linked, a small
 one copied); clicking either answer sends it for every table. A GeoPackage table's size is the
 feature count GDAL keeps in `gpkg_ogr_contents`, when the file has one along with the triggers GDAL
-keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted
-(a table with Z or M on every geometry is always counted, as that also counts its geometries). A
+keeps it up to date by, so a large table isn't scanned to count it; otherwise its rows are counted. A
 linked layer shows "(linked)" after its name in Layers, and Package Project
 names the layers it leaves linked to files outside the package. LiDAR is always linked, and a `.json`
 file (which may be a city model) isn't asked about: it is linked or copied by the size rule above,
@@ -1800,9 +1807,11 @@ are read at once, up to 2 million features (500,000 in the web app; a source tha
 that, since a read that reaches the limit is refused). A source past its limit, memory or
 count, is refused rather than processed as a sample, and these limits also apply to a file added
 without streaming (`layer.addData` with `"stream": false`) or given to a geoprocessing tool as a
-file path (a Shapefile added with `"stream": false` goes through the whole-file Shapefile reader up
-to its file-size limit, `fileBytes`, and past it through its in-place reader, within the budget; a
-Shapefile path given directly to a tool keeps the file-size limit). An
+file path. A Shapefile, added with `"stream": false` or given to a tool, goes through the
+whole-file Shapefile reader up to its file-size limit, `fileBytes`. One whose `.shp` or `.dbf` is
+past that limit is read through its in-place reader instead, a part at a time within the budget and
+without the feature count limit, so a file that fits the budget needn't be split; a `.shx` alone
+past the limit still gets the file-size error. An
 incomplete read is an error, not a successful sample. In the web app, a GeoParquet or FlatGeobuf
 file read in place by its web address isn't read whole: download it to load it. A tool given a
 streamed layer with a selection uses the selected features read for the view.
