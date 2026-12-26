@@ -1389,6 +1389,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
+    // Service-account sign-ins share one process-wide generation.
+    static SERVICE_SIGN_IN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn surface_edits_land_through_app_frames_and_status_cancel_keeps_nothing() {
         use egui_kittest::kittest::Queryable;
@@ -2597,6 +2600,7 @@ mod tests {
 
     #[test]
     fn whole_run_by_id_lands_service_key_error() {
+        let _turn = SERVICE_SIGN_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("not-a-key.json");
         std::fs::write(&path, "invalid JSON").unwrap();
@@ -2618,6 +2622,7 @@ mod tests {
 
     #[test]
     fn whole_run_by_id_lands_service_key_requests_in_order() {
+        let _turn = SERVICE_SIGN_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let dir = tempfile::tempdir().unwrap();
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;

@@ -836,6 +836,16 @@ mod native {
         f.generation
     }
 
+    const STALE_SIGN_IN: &str = "the sign-in was cancelled or replaced. Nothing changed.";
+
+    /// Skips file and network I/O if the request became stale while it waited for its worker.
+    pub fn service_grant_if_current(path: &std::path::Path, generation: u64) -> Result<(String, Grant), String> {
+        if flow().generation != generation {
+            return Err(STALE_SIGN_IN.into());
+        }
+        service_grant(path)
+    }
+
     /// Keeps `grant`, the service account `email`'s, with its key file at `path` for renewals, as
     /// the sign-in for `project`, replacing the one kept before: a browser sign-in under way is
     /// cancelled, as signing in again does, and what was read before is forgotten, as in [`keep`].
@@ -847,7 +857,7 @@ mod native {
     ) -> Result<Info, String> {
         let mut f = flow();
         if f.generation != generation {
-            return Err("the sign-in was cancelled or replaced. Nothing changed.".into());
+            return Err(STALE_SIGN_IN.into());
         }
         let (email, grant) = grant?;
         cancel_pending(&mut f);

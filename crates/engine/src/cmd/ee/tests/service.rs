@@ -173,21 +173,31 @@ fn check_pending_service_sign_in(command: &str) {
     let ask = |s: &mut Session, project| {
         crate::cmd::reads::read_ahead(s, "ee.signIn", &json!({"project": project, "serviceAccountKey": path})).unwrap()
     };
-    let grant = |ahead: crate::cmd::reads::ReadAhead| {
-        let (base, asked) = earth_engine("200 OK", r#"{"access_token":"test-access","expires_in":3599}"#);
-        ee_maps::set_test_api(Some(&base));
-        let read = ahead.run(&crate::analysis::control::Control::stoppable()).unwrap();
+    let token_server = || earth_engine("200 OK", r#"{"access_token":"test-access","expires_in":3599}"#);
+    let run = |ahead: crate::cmd::reads::ReadAhead, base: &str| {
+        ee_maps::set_test_api(Some(base));
+        let result = ahead.run(&crate::analysis::control::Control::stoppable());
         ee_maps::set_test_api(None);
+        result.unwrap()
+    };
+    let expect_token = |asked: &std::sync::mpsc::Receiver<String>| {
         assert!(asked.recv_timeout(std::time::Duration::from_secs(5)).unwrap().starts_with("POST /token "));
-        read
     };
     s.run("ee.signOut", &json!({})).unwrap();
     let old = ask(&mut s, "old-ee-project");
     let queued = (command == "queued").then(|| ask(&mut s, "new-ee-project"));
-    let old = grant(old);
+    let (base, asked) = token_server();
+    let old = run(old, &base);
+    if queued.is_some() {
+        assert!(matches!(asked.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)), "the stale request must not ask for a token");
+    } else {
+        expect_token(&asked);
+    }
     match command {
         "newer" => {
-            let newer = grant(ask(&mut s, "new-ee-project"));
+            let (base, asked) = token_server();
+            let newer = run(ask(&mut s, "new-ee-project"), &base);
+            expect_token(&asked);
             crate::cmd::reads::read_land(&mut s, newer).unwrap();
         }
         "queued" => {}
@@ -207,7 +217,8 @@ fn check_pending_service_sign_in(command: &str) {
         assert_eq!(current.as_deref(), (command == "newer").then_some("new-ee-project"), "{command}");
     }
     if let Some(queued) = queued {
-        let newer = grant(queued);
+        let newer = run(queued, &base);
+        expect_token(&asked);
         crate::cmd::reads::read_land(&mut s, newer).unwrap();
         assert_eq!(ee_auth::signed_in().unwrap().project, "new-ee-project");
     }

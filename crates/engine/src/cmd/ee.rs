@@ -844,7 +844,10 @@ fn prepare_sign_in(_s: &mut Session, p: &Value, _: super::reads::ReadContext) ->
     let Some(path) = service_key_to_read(p) else { return Ok(None.into()) };
     let path = std::path::PathBuf::from(path);
     let generation = ee_auth::begin_service_sign_in();
-    Ok(Some(super::reads::ahead("Sign In to Earth Engine", "ee.signIn".into(), move || (generation, ee_auth::service_grant(&path)))).into())
+    Ok(Some(super::reads::ahead("Sign In to Earth Engine", "ee.signIn".into(), move || {
+        (generation, ee_auth::service_grant_if_current(&path, generation))
+    }))
+    .into())
 }
 
 fn sign_in(s: &mut Session, p: &Value) -> CmdResult {
