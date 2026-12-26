@@ -1161,6 +1161,20 @@ impl LayerPixels {
         }
     }
 
+    /// Updates metadata and gives the pixels an allocation of their own, so what is keyed by its address (tiles, textures)
+    /// is made again. The cells move when nothing else holds the pixels and are copied once when something does (an
+    /// Undo step): the caller checks the room first.
+    pub fn updated_anew<T>(self, _reason: &'static str, update: impl FnOnce(&mut Raster) -> T) -> (Self, T) {
+        let Self(PixelResolution::Whole(held) | PixelResolution::Preview(RasterPreview(held))) = self;
+        // A weak handle keeps the old allocation (and so its address) until the new one exists, when nothing else held it.
+        let old_allocation = Arc::downgrade(&held);
+        let mut raster = Arc::try_unwrap(held).unwrap_or_else(|shared| (*shared).clone());
+        let result = update(&mut raster);
+        let anew = Self::new(Arc::new(raster));
+        drop(old_allocation);
+        (anew, result)
+    }
+
     /// Updates metadata on either resolution, preserving sharing until the edit needs a copy.
     pub fn update<T>(&mut self, _reason: &'static str, update: impl FnOnce(&mut Raster) -> T) -> T {
         let raster = match &mut self.0 {
@@ -4099,6 +4113,31 @@ fn extent_of(transform: &GeoTransform, transformer: &Transformer, width: u32, he
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// #5876: `updated_anew` gives the pixels an allocation of their own, whether something else holds them or not, and
+    /// leaves what held them as it was.
+    #[test]
+    fn updated_anew_makes_a_new_allocation_and_leaves_the_old_pixels() {
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 1.0, pixel_height: -1.0 };
+        let raster = Raster::new("t", 2, 2, vec![vec![1.0, 2.0, 3.0, 4.0]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        for held_elsewhere in [false, true] {
+            let pixels = LayerPixels::new(Arc::new(raster.clone()));
+            let other = held_elsewhere.then(|| pixels.clone());
+            let before = Arc::as_ptr(pixels.preview_ok("test"));
+            let (anew, answer) = pixels.updated_anew("test", |r| {
+                r.transform.origin_x = 5.0;
+                7
+            });
+            let now = anew.preview_ok("test");
+            assert_eq!(answer, 7);
+            assert_ne!(Arc::as_ptr(now), before, "held elsewhere: {held_elsewhere}");
+            assert_eq!(now.transform.origin_x, 5.0);
+            assert_eq!(now.bands[0].data, [1.0, 2.0, 3.0, 4.0]);
+            if let Some(other) = other {
+                assert_eq!(other.preview_ok("test").transform.origin_x, 0.0, "what held the old pixels still sees them");
+            }
+        }
+    }
 
     /// A PNG overlay drawn within a budget gives its decoder only a share of it: a large colour
     /// profile (small compressed) past that share isn't kept beside the pixels, which still decode.
