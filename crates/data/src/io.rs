@@ -8499,7 +8499,7 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
     let entries = crate::zip::entries(&mut archive.reader(), wanted).map_err(archive_error)?;
     crate::progress::check()?;
     // Names in a code page, without a Unicode Path field to give them, read as UTF-8.
-    let garbled = entries.iter().filter(|e| e.name.contains('\u{FFFD}')).count();
+    let garbled = entries.iter().filter(|e| e.garbled).count();
     // Entries are taken out as they're used; only their places in the archive are held.
     let mut entries: Vec<Option<crate::zip::Entry>> = entries.into_iter().map(Some).collect();
     // What the members read whole may take, all together.
@@ -18027,6 +18027,9 @@ mod tests {
         let notes: Vec<_> = read.iter().flat_map(|(_, report)| report.messages.iter()).collect();
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert!(notes[0].contains("1 member name(s) aren't UTF-8"), "{notes:?}");
+        // A name that holds the replacement character itself lost nothing.
+        let own = crate::zip::write(&[("a\u{FFFD}.csv".into(), b"id,n\nA,12\n".to_vec())]).unwrap();
+        assert!(read_zip("map.zip", &own).unwrap()[0].1.messages.is_empty());
     }
 
     #[test]

@@ -283,7 +283,7 @@ impl Directory {
             // As the zip reader names a member.
             let extra = bytes.get(p + 46 + name_len..p + 46 + name_len + extra_len).ok_or(damaged)?;
             let flags = u16_at(&bytes, p + 8).ok_or(damaged)?;
-            let name = crate::zip::member_name(flags.into(), name, extra);
+            let (name, _) = crate::zip::member_name(flags.into(), name, extra);
             found.push(Entry { name, record: p..end, local, compressed, expanded, wide });
             p = end;
         }
