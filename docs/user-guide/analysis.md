@@ -2941,7 +2941,7 @@ commands described here aren't on the tab or part of the extension, and run whet
   file (`raster.georeference` with an `extent` makes a raster with coordinates of its own instead).
   Move Scan needs the Web Mercator map facing north and looking straight down (it is off on the globe, in another
   projection, on a turned map and on a tilted one, where a box on the screen is not a box in degrees) and chooses the
-  Explore tool, as a drag off the scan is a box with Select and another tool's with Measure, say.
+  Explore tool: a drag off the scan is a box with Select, and with Measure or another tool it is that tool's own.
   The mode ends when its button is pressed again, a tool or another layer or section is chosen, or **Pick on Map** or
   a row's **Edit** is started; a drag outside the scan pans the map as always. The phone interface doesn't show the
   pane.
