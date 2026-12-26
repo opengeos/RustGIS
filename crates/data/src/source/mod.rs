@@ -1879,8 +1879,8 @@ fn area_or_whole(area: DataError, whole: DataError) -> DataError {
 }
 
 /// What an area read past the whole-read budget says ([`read_budget::bytes`]), so
-/// [`area_or_whole`] can tell it from the other ways an area read fails.
-pub(crate) const AREA_OVER_BUDGET: &str = "the requested area exceeds the read budget";
+/// [`area_or_whole`] and the engine can tell it from the other ways an area read fails.
+pub const AREA_OVER_BUDGET: &str = "the requested area exceeds the read budget";
 
 /// What an area read refused for its size ([`materialize_extent`]) says to make smaller, after
 /// "use a smaller": the area Clip asked for. A tool that asks for another layer's area says what

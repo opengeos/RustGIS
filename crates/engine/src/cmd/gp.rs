@@ -674,10 +674,16 @@ struct IdRuns {
 }
 
 impl IdRuns {
-    /// Adds the ids of the read's next rows.
-    fn extend(&mut self, ids: impl Iterator<Item = u64>) {
+    /// Adds the ids of the read's next rows. Rows kept one id a row are refused past what
+    /// [`rustgis_data::memory::planned`] allows.
+    fn extend(&mut self, ids: impl Iterator<Item = u64>) -> Result<(), String> {
+        const TOO_MANY: &str =
+            "its rows are numbered out of order, and too many to keep their ids for a selection; filter it or clip it first";
         for id in ids {
             if let Some(all) = &mut self.ids {
+                if all.len() >= rustgis_data::memory::planned(1 << 20, usize::MAX, 8) || all.try_reserve(1).is_err() {
+                    return Err(TOO_MANY.into());
+                }
                 all.push(id);
             } else if let Some((row, first, len)) = self.runs.last_mut()
                 && *row + *len == self.rows
@@ -688,14 +694,19 @@ impl IdRuns {
                 self.runs.push((self.rows, id, 1));
                 // A run is three words, an id one.
                 if self.runs.len().saturating_mul(3) > self.rows.saturating_add(1) && self.rows >= 64 {
-                    let all: Vec<u64> =
-                        self.runs.iter().flat_map(|&(_, first, len)| (0..len as u64).map(move |k| first.wrapping_add(k))).collect();
+                    let rows = self.rows.saturating_add(1);
+                    let mut all: Vec<u64> = Vec::new();
+                    if rows > rustgis_data::memory::planned(1 << 20, usize::MAX, 8) || all.try_reserve_exact(rows).is_err() {
+                        return Err(TOO_MANY.into());
+                    }
+                    all.extend(self.runs.iter().flat_map(|&(_, first, len)| (0..len as u64).map(move |k| first.wrapping_add(k))));
                     self.runs = Vec::new();
                     self.ids = Some(all);
                 }
             }
             self.rows += 1;
         }
+        Ok(())
     }
 
     /// The id of the read's row `row`.
@@ -993,7 +1004,13 @@ impl ToolRun {
                     if let Err(e) = result.as_mut().map_or(Ok(()), |r| inputs.hold_results(r)) {
                         result = Err(hold_error(name, control, e));
                     }
-                    ToolDone { inputs: Vec::new(), result, full_ids: inputs.full_ids(), crs_converted: Vec::new(), crs_used: Vec::new() }
+                    ToolDone {
+                        inputs: Vec::new(),
+                        result,
+                        full_ids: inputs.take_full_ids(),
+                        crs_converted: Vec::new(),
+                        crs_used: Vec::new(),
+                    }
                 })
             })
         }))
@@ -1830,7 +1847,8 @@ struct MapInputs<'a> {
 
 impl MapInputs<'_> {
     /// Feature ids of streamed layers read whole or in pieces, for fitting selections to windows.
-    fn full_ids(&self) -> FullIds {
+    /// The ids of a layer read in pieces are moved out: a second call has none of them.
+    fn take_full_ids(&self) -> FullIds {
         let pieced_key = self.pieced.as_ref().map(|(p, _)| p.key.as_str());
         let mut ids: FullIds = self
             .loaded
@@ -3131,9 +3149,11 @@ fn too_large_to_load(l: &rustgis_map::Layer, converts: bool) -> bool {
 }
 
 /// Whether a whole or area read was refused for its size ([`rustgis_data::source::materialize`],
-/// [`area_read_of`]).
+/// [`area_read_of`]). Reads give their errors as text: these are the words their size refusals
+/// end with, a count past the most features read at once included.
 fn refused_for_size(error: &str) -> bool {
-    error.contains(rustgis_data::source::WHOLE_READ_ADVICE) || error.contains("read at once") || error.contains("exceeds the read budget")
+    use rustgis_data::source::{AREA_OVER_BUDGET, WHOLE_READ_ADVICE};
+    error.contains(WHOLE_READ_ADVICE) || error.contains(AREA_OVER_BUDGET) || error.contains("read at once")
 }
 
 /// A layer a tool can read whole in pieces when it couldn't hold it ([`Pieced`]): the one whose
@@ -3270,6 +3290,7 @@ fn streamed_inputs_with(
                         // as before.
                         Ok(None) if a.clip => area_read_of(l, a, &full, &mut loaded_mask, &mut area_attempted, &mut taken, spec, &whole)?,
                         Err(e) if a.clip => return Err(a.refusal(&rustgis_data::error::ErrorCode::with_context(&e, &l.name))),
+                        Err(e) if !refused_for_size(&e) => return Err(rustgis_data::error::ErrorCode::with_context(&e, &l.name)),
                         // Spatial Join's join features are read whole in pieces then, below.
                         _ => {
                             rustgis_data::progress::check().map_err(|e| e.to_string())?;
@@ -4385,12 +4406,12 @@ impl Inputs for MapInputs<'_> {
         // once all are read ([`inputs_in`], [`env_inputs`], [`narrow_to_queries`]).
         let mut inside = pieced.env_extent.is_none();
         let (mut unplaced, mut bent, mut bent_far) = (0usize, 0usize, 0.0f64);
-        let (mut queried, mut shown) = (0usize, 0usize);
+        let (mut queried, mut shown, mut read_rows) = (0usize, 0usize, 0usize);
         let work = self.work;
         let reads_edges = work != Crs::LonLat && pieced.reads_edges;
         let mut on_piece = |piece: Dataset| -> Result<(), String> {
             if let Some(ids) = ids.as_mut() {
-                ids.extend(piece.features.rows().map(|f| f.id()));
+                ids.extend(piece.features.rows().map(|f| f.id())).map_err(|e| format!("{}: {e}", l.name)).inspect_err(|_| failed = true)?;
             }
             // Pieces of an area are read in the system the run works in ([`streamed_inputs_with`]);
             // pieces of the whole layer are converted into it as the layer read whole would be.
@@ -4423,18 +4444,21 @@ impl Inputs for MapInputs<'_> {
                     }
                 }
             }
-            if pieced.filter_query {
+            // The rows the layer's definition query shows, as of the layer read whole: `@row_number`
+            // counts the rows of the pieces before. A query that doesn't compile shows every row, as
+            // [`rustgis_map::Layer::resolve_rows`] has it.
+            let offset = read_rows;
+            read_rows += piece.features.len();
+            let query = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &piece).ok().filter(|q| q.is_filtered());
+            if let Some(query) = query.filter(|_| pieced.filter_query) {
                 queried += piece.features.len();
-                let resolved = l.resolve_rows(&piece, rustgis_map::rows::Policy::Query, None).inspect_err(|_| failed = true)?;
-                if let rustgis_map::rows::Rows::Subset(keep) = resolved.rows {
-                    let mut keep = keep.into_iter().peekable();
-                    let mut row = 0usize;
-                    piece.features.retain_rows(|_| {
-                        let kept = keep.next_if_eq(&row).is_some();
-                        row += 1;
-                        kept
-                    });
-                }
+                let keep: Vec<bool> = (0..piece.features.len()).map(|r| query.matches_in_chunk(&piece, r, offset)).collect();
+                let mut row = 0usize;
+                piece.features.retain_rows(|_| {
+                    let kept = keep.get(row).copied().unwrap_or(true);
+                    row += 1;
+                    kept
+                });
                 shown += piece.features.len();
             }
             // A projected plane has no pole to loop around.
@@ -5792,7 +5816,7 @@ pub(crate) fn execute(
             if let Err(e) = held {
                 res = Err(if cancelled_here() { hold_error(spec.name, control, e) } else { e });
             }
-            let ids = inputs.full_ids();
+            let ids = inputs.take_full_ids();
             #[cfg(not(target_arch = "wasm32"))]
             let view = inputs.view.get().copied();
             drop(inputs);
@@ -12118,7 +12142,7 @@ mod large_select_tests {
     /// succeeds via pieced Select Layer By Location (fails without pieced streaming).
     #[test]
     fn pieced_select_by_location_succeeds_when_whole_read_is_refused_for_budget() {
-        struct BudgetRefusedWhole(Box<dyn FeatureSource>);
+        struct BudgetRefusedWhole(Box<dyn FeatureSource>, std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl FeatureSource for BudgetRefusedWhole {
             fn info(&self) -> &source::SourceInfo {
                 self.0.info()
@@ -12135,30 +12159,39 @@ mod large_select_tests {
                 bytes: usize,
                 visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> rustgis_data::Result<()>,
             ) -> rustgis_data::Result<source::Batch> {
+                // The pieces are the whole source in chunks of the forced piece size (1 byte).
+                if extent.is_some() || bytes > 1 {
+                    return Err(self.refuse());
+                }
                 self.0.visit_chunks(extent, bytes, visit)
             }
-            fn read(&self, req: &source::Request) -> rustgis_data::Result<source::Batch> {
-                if req.extent.is_none() {
-                    return Err(rustgis_data::DataError::Format(format!(
-                        "the whole-read budget is 256 MiB. {}.",
-                        source::WHOLE_READ_ADVICE
-                    )));
-                }
-                self.0.read(req)
+            // Every read but the pieces is refused for its size, an area read as a whole one.
+            fn read(&self, _: &source::Request) -> rustgis_data::Result<source::Batch> {
+                Err(self.refuse())
+            }
+        }
+        impl BudgetRefusedWhole {
+            fn refuse(&self) -> rustgis_data::DataError {
+                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+                rustgis_data::DataError::Format(format!("the whole-read budget is 256 MiB. {}.", source::WHOLE_READ_ADVICE))
             }
         }
 
-        let _reset = ResetPieced::force(1, 0);
+        // A budget the layer fits: it is read at once first, and that read is refused.
+        let _reset = ResetPieced::force(1, u64::MAX);
         let (input, select) = select_fixture();
         let bytes = source::parquet::write_in(&input, input.coord_crs()).unwrap();
         let raw = source::open_bytes("parcels.parquet", bytes, None).unwrap();
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut s = Session::new(crate::Project::default());
-        let sid = s.map_mut().add_streamed("Parcels", SourceLayer::from_path("parcels.parquet", None, Box::new(BudgetRefusedWhole(raw))));
+        let source = Box::new(BudgetRefusedWhole(raw, refused.clone()));
+        let sid = s.map_mut().add_streamed("Parcels", SourceLayer::from_path("parcels.parquet", None, source));
         s.map_mut().layer_mut(sid).unwrap().dataset = input.clone();
         s.map_mut().add_dataset(select);
 
         let p = json!({"input": "Parcels", "select": "Zones", "relationship": "Intersects", "mode": "new"});
         let out = s.run("gp.run", &json!({"tool": "selectByLocation", "params": p})).unwrap();
+        assert!(refused.load(std::sync::atomic::Ordering::Relaxed), "a read was tried and refused");
         assert_eq!(out, json!({"selected": 4}));
         assert_eq!(s.map().layer(sid).unwrap().selection, vec![0, 1, 2, 6]);
     }
@@ -12199,18 +12232,18 @@ mod large_select_tests {
         assert_eq!(bitmap.to_vec(), vec![0, 65_000_000, 129_999_999]);
 
         let mut runs = IdRuns::default();
-        runs.extend(1..=100_000u64);
-        runs.extend(100_001..=200_000u64);
+        runs.extend(1..=100_000u64).unwrap();
+        runs.extend(100_001..=200_000u64).unwrap();
         assert_eq!((runs.runs.len(), runs.ids.is_none()), (1, true));
         assert_eq!((runs.id(0), runs.id(199_999), runs.id(200_000)), (Some(1), Some(200_000), None));
 
         // Ids out of order keep a run each until runs would take more room than the ids.
         let mut few = IdRuns::default();
-        few.extend([50u64, 10, 11, 5].into_iter());
+        few.extend([50u64, 10, 11, 5].into_iter()).unwrap();
         assert_eq!(few.runs.len(), 3);
         assert_eq!([few.id(0), few.id(1), few.id(2), few.id(3), few.id(4)], [Some(50), Some(10), Some(11), Some(5), None]);
         let mut scattered = IdRuns::default();
-        scattered.extend((0..1000u64).map(|k| k * 7 % 1000 * 2));
+        scattered.extend((0..1000u64).map(|k| k * 7 % 1000 * 2)).unwrap();
         assert!(scattered.runs.is_empty() && scattered.ids.as_ref().is_some_and(|ids| ids.len() == 1000));
         assert_eq!((scattered.id(3), scattered.id(999), scattered.id(1000)), (Some(42), Some(1986), None));
     }
@@ -12292,7 +12325,7 @@ mod large_count_and_join_tests {
         let (zones, pts) = fixtures();
 
         // Count Points: default, definition query on points, cross-CRS (zones in UTM 31N).
-        for (def_q, use_utm) in [(None, false), (Some("val >= 20"), false), (None, true)] {
+        for (def_q, use_utm) in [(None, false), (Some("val >= 20"), false), (Some("@row_number <= 2"), false), (None, true)] {
             let mut z = zones.clone();
             if use_utm {
                 z.hold_in(Crs::from_epsg(32631).unwrap()).unwrap();
@@ -12364,11 +12397,11 @@ mod large_count_and_join_tests {
         }
     }
 
-    /// Count Points and Spatial Join succeed via pieced streaming when the large input's whole
-    /// read is refused for exceeding the read budget (fails without pieced streaming).
+    /// Count Points reads points over the budget in pieces, and Spatial Join reads its join
+    /// features in pieces when their whole read is refused for its size.
     #[test]
     fn pieced_count_points_and_spatial_join_succeed_when_whole_read_is_refused_for_budget() {
-        struct BudgetRefusedWhole(Box<dyn FeatureSource>);
+        struct BudgetRefusedWhole(Box<dyn FeatureSource>, std::sync::Arc<std::sync::atomic::AtomicBool>);
         impl FeatureSource for BudgetRefusedWhole {
             fn info(&self) -> &source::SourceInfo {
                 self.0.info()
@@ -12385,41 +12418,55 @@ mod large_count_and_join_tests {
                 bytes: usize,
                 visit: &mut dyn FnMut(Vec<rustgis_data::Feature>) -> rustgis_data::Result<()>,
             ) -> rustgis_data::Result<source::Batch> {
+                // The pieces are the whole source in chunks of the forced piece size (1 byte).
+                if extent.is_some() || bytes > 1 {
+                    return Err(self.refuse());
+                }
                 self.0.visit_chunks(extent, bytes, visit)
             }
-            fn read(&self, req: &source::Request) -> rustgis_data::Result<source::Batch> {
-                if req.extent.is_none() {
-                    return Err(rustgis_data::DataError::Format(format!(
-                        "the whole-read budget is 256 MiB. {}.",
-                        source::WHOLE_READ_ADVICE
-                    )));
-                }
-                self.0.read(req)
+            // Every read but the pieces is refused for its size, an area read as a whole one.
+            fn read(&self, _: &source::Request) -> rustgis_data::Result<source::Batch> {
+                Err(self.refuse())
+            }
+        }
+        impl BudgetRefusedWhole {
+            fn refuse(&self) -> rustgis_data::DataError {
+                self.1.store(true, std::sync::atomic::Ordering::Relaxed);
+                rustgis_data::DataError::Format(format!("the whole-read budget is 256 MiB. {}.", source::WHOLE_READ_ADVICE))
             }
         }
 
-        let _reset = ResetPieced::force(1, 0);
+        // Count Points reads only the zones' area of the points, so it reads in pieces when the
+        // points are over the budget.
+        let over = ResetPieced::force(1, 0);
         let (zones, pts) = fixtures();
         let bytes = source::parquet::write_in(&pts, pts.coord_crs()).unwrap();
         let raw = source::open_bytes("pts.parquet", bytes, None).unwrap();
+        let refused = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let mut s = Session::new(crate::Project::default());
         s.map_mut().add_dataset(zones);
-        s.map_mut().add_streamed("Pts", SourceLayer::from_path("pts.parquet", None, Box::new(BudgetRefusedWhole(raw))));
+        s.map_mut().add_streamed("Pts", SourceLayer::from_path("pts.parquet", None, Box::new(BudgetRefusedWhole(raw, refused.clone()))));
 
         s.run("gp.run", &json!({"tool": "countPoints", "params": {"polygons": "Zones", "points": "Pts", "output": "Counts"}})).unwrap();
+        drop(over);
         let counts = s.map().layer_by_name("Counts").unwrap();
         assert_eq!(counts.dataset.features.len(), 4);
         assert_eq!(counts.dataset.value(0, 1).to_value(), Attr::Int(2));
         assert_eq!(counts.dataset.value(1, 1).to_value(), Attr::Int(1));
 
+        // A budget the points fit: Spatial Join reads them at once first, and that read is refused.
+        let _reset = ResetPieced::force(1, u64::MAX);
+        refused.store(false, std::sync::atomic::Ordering::Relaxed);
         s.run(
             "gp.run",
-            &json!({"tool": "spatialJoin", "params": {"target": "Zones", "join": "Pts", "match": "Intersects", "output": "Joined"}}),
+            // Closest reads the join layer whole: Intersects would read only the zones' area.
+            &json!({"tool": "spatialJoin", "params": {"target": "Zones", "join": "Pts", "match": "Closest", "output": "Joined"}}),
         )
         .unwrap();
+        assert!(refused.load(std::sync::atomic::Ordering::Relaxed), "Spatial Join tried the whole read");
         let joined = s.map().layer_by_name("Joined").unwrap();
         assert_eq!(joined.dataset.features.len(), 4);
-        assert_eq!(joined.dataset.value(0, 1).to_value(), Attr::Int(2));
-        assert_eq!(joined.dataset.value(1, 1).to_value(), Attr::Int(1));
+        let counts: Vec<Attr> = (0..4).map(|r| joined.dataset.value(r, 1).to_value()).collect();
+        assert_eq!(counts, [Attr::Int(1), Attr::Int(1), Attr::Int(1), Attr::Int(0)]);
     }
 }

@@ -13089,9 +13089,12 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
             } else if keeps_each {
                 let values = values_of(from, jr);
                 if let Some(held) = held.as_deref_mut() {
+                    // The values, and the room the target's list grows by, doubling as a push would.
+                    let grow = if g.each.len() == g.each.capacity() { g.each.capacity().max(4) } else { 0 };
                     let bytes = values.iter().map(|v| std::mem::size_of::<Value>().saturating_add(value_text_bytes(v))).sum::<usize>();
-                    *held = held.saturating_add(bytes.saturating_add(std::mem::size_of::<(Option<f64>, Vec<Value>)>()));
-                    if *held > held_limit {
+                    *held =
+                        held.saturating_add(bytes).saturating_add(grow.saturating_mul(std::mem::size_of::<(Option<f64>, Vec<Value>)>()));
+                    if *held > held_limit || g.each.try_reserve_exact(grow).is_err() {
                         return Err(rustgis_data::error::ErrorCode::MemoryBudgetExceeded.message(
                             "Spatial Join: the matches to keep for each target don't fit in memory; filter or clip the join layer first",
                         ));
