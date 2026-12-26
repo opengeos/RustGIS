@@ -3,7 +3,7 @@
 //! box `[west, south, east, north]` in degrees, as `raster.moveScan` takes it, is made from it when the button comes up.
 
 use egui::{Pos2, Vec2};
-use rustgis_engine::geom::Coord;
+use rustgis_engine::geom::{Coord, MAX_LAT};
 
 /// A corner of the box, in the order of [`corners`]: south-west, south-east, north-east, north-west.
 pub(crate) type Corner = usize;
@@ -49,7 +49,8 @@ pub(crate) fn grab_at(quad: [Pos2; 4], at: Pos2) -> Option<Grab> {
 
 /// The box on the screen a drag makes: `quad` is the box when the press landed at `from`, and `now` is where the pointer is.
 /// A move carries it by the pointer's way. A corner scales it from the opposite corner, the box's shape kept, the corner
-/// following the pointer along its diagonal and never nearer the anchor than [`LEAST`]. `None` for numbers that are no place.
+/// going where it was plus the way the pointer went since the press (so a press a few points off the corner scales nothing
+/// until the pointer moves), along its diagonal and never nearer the anchor than [`LEAST`]. `None` for numbers that are no place.
 pub(crate) fn dragged_quad(grab: Grab, quad: [Pos2; 4], from: Pos2, now: Pos2) -> Option<[Pos2; 4]> {
     if !quad.iter().chain([from, now].iter()).all(|p| p.x.is_finite() && p.y.is_finite()) {
         return None;
@@ -66,8 +67,9 @@ pub(crate) fn dragged_quad(grab: Grab, quad: [Pos2; 4], from: Pos2, now: Pos2) -
             if length <= f32::EPSILON {
                 return None;
             }
-            // How far along the diagonal the pointer is, as a multiple of it.
-            let k = (((now - anchor).dot(diagonal)) / (length * length)).max(LEAST / length);
+            // How far along the diagonal the corner has been taken, as a multiple of it.
+            let taken = diagonal + (now - from);
+            let k = (taken.dot(diagonal) / (length * length)).max(LEAST / length);
             Some(quad.map(|q| anchor + (q - anchor) * k))
         }
     }
@@ -75,7 +77,8 @@ pub(crate) fn dragged_quad(grab: Grab, quad: [Pos2; 4], from: Pos2, now: Pos2) -
 
 /// The box in degrees of a quad on the screen (the order of [`corners`]): its south-west and north-east corners, taken to
 /// longitude and latitude by `to_lonlat`. `None` when a corner has no place, or the box is no box: an east that isn't past
-/// its west (a longitude across the antimeridian is taken past it), a north that isn't past its south, or a latitude beyond a pole.
+/// its west (a longitude across the antimeridian is taken past it), a north that isn't past its south, or a latitude beyond the
+/// map's own limit (past it the box would be drawn at the limit, not where the pointer left it).
 pub(crate) fn box_of(quad: [Pos2; 4], to_lonlat: impl Fn(Pos2) -> Option<Coord>) -> Option<[f64; 4]> {
     let (sw, ne) = (to_lonlat(quad[0])?, to_lonlat(quad[2])?);
     let mut east = ne.x;
@@ -84,7 +87,7 @@ pub(crate) fn box_of(quad: [Pos2; 4], to_lonlat: impl Fn(Pos2) -> Option<Coord>)
         east += 360.0 * ((sw.x - east) / 360.0).ceil();
     }
     let b = [sw.x, sw.y, east, ne.y];
-    (b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3] && b[1] >= -90.0 && b[3] <= 90.0).then_some(b)
+    (b.iter().all(|v| v.is_finite()) && b[0] < b[2] && b[1] < b[3] && b[1] >= -MAX_LAT && b[3] <= MAX_LAT).then_some(b)
 }
 
 /// Draws the scan's box with its four corner handles: white under a blue outline, thicker while a drag is making it.
@@ -124,17 +127,17 @@ mod tests {
     #[test]
     fn a_corner_scales_from_the_opposite_one_and_keeps_the_shape() {
         // North-east corner pulled out along its diagonal to twice: the south-west corner stays.
-        let ne = dragged_quad(Grab::Corner(2), QUAD, Pos2::ZERO, Pos2::new(500.0, 100.0)).unwrap();
+        let ne = dragged_quad(Grab::Corner(2), QUAD, QUAD[2], Pos2::new(500.0, 100.0)).unwrap();
         assert!(close(ne, [Pos2::new(100.0, 300.0), Pos2::new(500.0, 300.0), Pos2::new(500.0, 100.0), Pos2::new(100.0, 100.0)]), "{ne:?}");
         // South-west corner pulled in: the north-east corner stays.
-        let sw = dragged_quad(Grab::Corner(0), QUAD, Pos2::ZERO, Pos2::new(200.0, 250.0)).unwrap();
+        let sw = dragged_quad(Grab::Corner(0), QUAD, QUAD[0], Pos2::new(200.0, 250.0)).unwrap();
         assert_eq!(sw[2], Pos2::new(300.0, 200.0), "the anchor stays");
         for q in [ne, sw] {
             let (w, h) = (q[1].x - q[0].x, q[0].y - q[3].y);
             assert!((w / h - 2.0).abs() < 1e-4, "the shape is kept: {q:?}");
         }
         // A pointer off the diagonal still scales along it (its shadow on the diagonal sets the size).
-        let off = dragged_quad(Grab::Corner(2), QUAD, Pos2::ZERO, Pos2::new(300.0, 100.0)).unwrap();
+        let off = dragged_quad(Grab::Corner(2), QUAD, QUAD[2], Pos2::new(300.0, 100.0)).unwrap();
         assert!(off[2].x > 300.0 && off[2].y < 200.0, "{off:?}");
     }
 
@@ -142,7 +145,7 @@ mod tests {
     #[test]
     fn a_scale_never_takes_the_box_to_nothing() {
         for now in [Pos2::new(100.0, 300.0), Pos2::new(0.0, 400.0), Pos2::new(-500.0, 900.0)] {
-            let q = dragged_quad(Grab::Corner(2), QUAD, Pos2::ZERO, now).unwrap();
+            let q = dragged_quad(Grab::Corner(2), QUAD, QUAD[2], now).unwrap();
             assert_eq!(q[0], Pos2::new(100.0, 300.0), "the anchor stays");
             assert!(q[1].x - q[0].x >= 10.0, "a box is left: {q:?}");
         }
@@ -165,6 +168,31 @@ mod tests {
         assert_eq!(box_of(QUAD, |p| Some(Coord::new(f64::from(p.x) / 100.0, 300.0 - f64::from(p.y)))), None, "north past the pole");
         assert_eq!(box_of(QUAD, |_| None), None);
         assert_eq!(box_of(QUAD, |_| Some(Coord::new(1.0, 1.0))), None, "no size");
+    }
+
+    /// #5876: a press a few points off a corner still takes the handle, and the scale follows the pointer's way from there:
+    /// going away and coming back to the press scales nothing.
+    #[test]
+    fn a_press_off_the_corner_scales_by_the_pointers_way() {
+        let press = Pos2::new(305.0, 200.0);
+        let back = dragged_quad(Grab::Corner(2), QUAD, press, press).unwrap();
+        assert!(close(back, QUAD), "no way, no scale: {back:?}");
+        // The corner goes where it was plus the way the pointer went: 100 along the diagonal's shadow.
+        let out = dragged_quad(Grab::Corner(2), QUAD, press, press + Vec2::new(200.0, -100.0)).unwrap();
+        assert!(
+            close(out, [Pos2::new(100.0, 300.0), Pos2::new(500.0, 300.0), Pos2::new(500.0, 100.0), Pos2::new(100.0, 100.0)]),
+            "{out:?}"
+        );
+    }
+
+    /// #5876: the map's own limit in latitude, not the poles', bounds a box: past it the outline would be drawn at the limit.
+    #[test]
+    fn a_box_past_the_mercator_limit_is_refused() {
+        let at = |north: f64| move |p: Pos2| Some(Coord::new(f64::from(p.x) / 100.0, if p.y < 250.0 { north } else { 80.0 }));
+        assert!(box_of(QUAD, at(85.0)).is_some());
+        assert_eq!(box_of(QUAD, at(86.0)), None, "past the limit, short of the pole");
+        let south = |p: Pos2| Some(Coord::new(f64::from(p.x) / 100.0, if p.y < 250.0 { -80.0 } else { -86.0 }));
+        assert_eq!(box_of(QUAD, south), None);
     }
 
     /// #5876: a corner within reach is its handle, the rest of the box is the scan, and off it nothing is grabbed.

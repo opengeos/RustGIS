@@ -4236,7 +4236,12 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
     {
         let origin = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
         // The selected text, grabbed by its text, moves (#516); any other drag is as before.
-        let plain_grab = matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl;
+        // With the primary button only: another button's drag (Back, Forward) is not a grab, and its release lays nothing.
+        let plain_grab = matches!(tool, Tool::Explore | Tool::Select)
+            && !middle
+            && !shift
+            && !ctrl
+            && resp.drag_started_by(egui::PointerButton::Primary);
         // A touch has no other button to pan with: a shape covering the view would hold every drag.
         let touch = ui.input(|i| i.any_touches());
         let grabbed = plain_grab
@@ -4543,7 +4548,7 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         app.map.drag = None;
         let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
         // egui ends a drag on Esc with the button still down: that is a cancel, not a drop.
-        let released = !ui.input(|i| i.pointer.primary_down());
+        let released = resp.drag_stopped_by(egui::PointerButton::Primary) && !ui.input(|i| i.pointer.primary_down());
         if let Some(now) = at.filter(|_| released)
             && let Some(made) = crate::georefscan::dragged_quad(grab, quad, from, now)
         {
@@ -4551,7 +4556,8 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
                 Some(bbox) if bbox != start => crate::analysispane::georef_move_scan_to(app, layer, bbox),
                 Some(_) => {}
                 None => {
-                    app.workflow.error = Some(tl!("The scan can't be laid there: its box would be off the map or past a pole").to_string())
+                    app.workflow.error =
+                        Some(tl!("The scan can't be laid there: its box would be off the map or past its latitude limit").to_string())
                 }
             }
         }
@@ -9575,6 +9581,42 @@ mod tests {
         drag(&mut h, on, on + vec2(40.0, 0.0));
         assert_ne!(h.state().session.map().camera.center, center);
         assert_eq!(placement(&h), start);
+    }
+
+    /// #5876: only the primary button moves the scan: a drag with another button (Back, Forward) pans as before and never
+    /// lays the scan anywhere.
+    #[test]
+    fn move_scan_ignores_a_drag_of_another_button() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.025, pixel_height: -0.05 };
+        let mut r = Raster::new("page", 40, 20, vec![vec![0.0; 800]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.georeferenced = false;
+        r.place([0.0, 0.0, 4.0, 2.0]).unwrap();
+        let mut layer = rustgis_engine::map::RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([0.0, 0.0, 4.0, 2.0]);
+        let id = h.state_mut().session.map_mut().add_raster("page", layer);
+        h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let from = lonlat_to_screen(h.state(), rect, Coord::new(2.0, 1.0)).unwrap();
+        let back = egui::PointerButton::Extra1;
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: back, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(30.0, 0.0)));
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(60.0, 0.0)));
+        h.step();
+        assert!(!matches!(h.state().map.drag, Some((_, DragKind::MoveScan { .. }))), "not a scan drag");
+        h.event(egui::Event::PointerButton { pos: from + vec2(60.0, 0.0), button: back, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        let placed = h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap().placement.unwrap();
+        assert_eq!(placed, [0.0, 0.0, 4.0, 2.0], "nothing was laid anywhere");
     }
 
     /// #5493: an image mark of the Georeference table, grabbed and let go on another place of the scan, moves its row to
