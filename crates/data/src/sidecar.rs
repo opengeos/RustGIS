@@ -372,6 +372,30 @@ fn list(path: &Path, limit: usize) -> Result<Vec<std::ffi::OsString>, bool> {
     Ok(entries)
 }
 
+/// What a read says of a `.shx` that can't be followed (`why`), in place and whole alike: the
+/// shapes are paired with the rows in the order the `.shp` holds them.
+pub(crate) fn record_order_note(why: &str) -> crate::loss::Note {
+    crate::loss::Note::loss(
+        crate::loss::LossCode::AssumedShapefileOrder,
+        format!("the .shx {why}, so shapes are paired with the .dbf's rows in the order the .shp holds them"),
+    )
+}
+
+/// How many records a `.shx` of `size` bytes beginning `header` lists, checked as both readers
+/// check one (its file code, and a length its file holds); else why it can't be followed.
+pub(crate) fn shx_records(header: &[u8], size: u64) -> std::result::Result<u32, String> {
+    let be_i32 = |at: usize| header.get(at..at + 4).and_then(|w| w.try_into().ok()).map(i32::from_be_bytes);
+    if header.len() < 100 || be_i32(0) != Some(9994) {
+        return Err("isn't one".into());
+    }
+    let bytes = be_i32(24)
+        .and_then(|w| u64::try_from(w).ok())
+        .map(|w| w * 2)
+        .filter(|b| (100..=size).contains(b))
+        .ok_or_else(|| format!("gives a length its {size} bytes don't hold"))?;
+    u32::try_from((bytes - 100) / 8).map_err(|_| "lists more records than a .shp holds".into())
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;

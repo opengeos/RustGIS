@@ -1574,3 +1574,38 @@ fn shapefiles_gdal_grew_or_reordered_read_alike_in_place_whole_and_by_gdal() {
         assert_eq!(ours(in_place_as_whole(&path)), reordered);
     });
 }
+
+/// Without a saved index each read scans the records again: one that finds the `.shx` changed
+/// since opening (now not one, or listing another order) would pair shapes and rows unlike the
+/// layer as opened, and say nothing of it, so it is refused, saying to open the layer again.
+#[test]
+fn a_scan_that_finds_the_shx_changed_since_opening_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let len = std::fs::metadata(&shp).unwrap().len();
+    let opened = || {
+        let mut source = cache::with_index_dir(tmp.path().join("cache"), || ShpSource::open_path(&shp, "sq")).unwrap();
+        source.index = index::Index::scanning(&shp, len, &mut crate::loss::Notes::new()).unwrap();
+        assert!(!source.index.indexed());
+        source
+    };
+    let refused = |source: &ShpSource| {
+        for e in [source.read(&Request::all()).unwrap_err(), source.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap_err()] {
+            assert!(e.to_string().contains("changed since the layer was opened"), "{e}");
+        }
+    };
+    let source = opened();
+    assert_eq!(source.read(&Request::all()).unwrap().features.len(), 10, "as opened");
+    // Another order.
+    let entries = shx_entries(&shp);
+    set_shx(&shp, &entries.iter().rev().copied().collect::<Vec<_>>());
+    refused(&source);
+    // Not a `.shx` any more: read in file order now, where it was followed at opening.
+    set_shx(&shp, &entries);
+    let source = opened();
+    let mut bytes = std::fs::read(shp.with_extension("shx")).unwrap();
+    bytes[..4].fill(0);
+    std::fs::write(shp.with_extension("shx"), &bytes).unwrap();
+    refused(&source);
+}

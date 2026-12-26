@@ -7648,9 +7648,24 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
     }
     let mut notes = crate::loss::Notes::new();
     let shp = crate::provenance::read(path)?;
+    // A `.shx` that can't be followed is said, and the shapes read in file order, as in place.
     let shx = match shx {
-        Some(shx) => Some(crate::provenance::read(shx)?),
-        None => None,
+        Some(shx) => {
+            let shx = crate::provenance::read(shx)?;
+            match crate::sidecar::shx_records(&shx, shx.len() as u64) {
+                Ok(_) => Some(shx),
+                Err(why) => {
+                    notes.push(crate::sidecar::record_order_note(&why));
+                    None
+                }
+            }
+        }
+        None => {
+            if files.unreadable("shx").is_some() {
+                notes.push(crate::sidecar::record_order_note("isn't a file"));
+            }
+            None
+        }
     };
     let dbf = crate::provenance::read(dbf)?;
     // The `.dbf`'s language driver, for what an unreadable `.cpg` falls back to.
@@ -19216,7 +19231,24 @@ mod tests {
         //    corrupt index with an error rather than panicking or claiming `.shx` read the shapes.
         let corrupt_shx = five_points_with_header_words(dir.path(), "corrupt_shx", 50);
         std::fs::write(corrupt_shx.with_extension("shx"), [0u8; 10]).unwrap();
-        assert!(read_shapefile_in(&corrupt_shx, "corrupt_shx", None).is_err());
+        let (ds, report) = read_shapefile_in(&corrupt_shx, "corrupt_shx", None).unwrap();
+        assert_eq!(ds.features.len(), 5);
+        assert!(report.messages.iter().any(|m| m.loss == Some(crate::loss::LossCode::AssumedShapefileOrder)), "{:?}", report.messages);
+        assert!(report.messages.iter().all(|m| !m.contains("read by the .shx")), "{:?}", report.messages);
+        // A folder where the `.shx` would be: said too, not read silently in file order.
+        let folder = five_points_with_header_words(dir.path(), "folder_shx", 50);
+        std::fs::remove_file(folder.with_extension("shx")).unwrap();
+        std::fs::create_dir(folder.with_extension("shx")).unwrap();
+        let (ds, report) = read_shapefile_in(&folder, "folder_shx", None).unwrap();
+        assert_eq!(ds.features.len(), 5);
+        assert!(
+            report
+                .messages
+                .iter()
+                .any(|m| m.loss == Some(crate::loss::LossCode::AssumedShapefileOrder) && m.contains("the .shx isn't a file")),
+            "{:?}",
+            report.messages
+        );
     }
 
     #[test]

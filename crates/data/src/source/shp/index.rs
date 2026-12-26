@@ -499,7 +499,46 @@ pub(super) fn scanned(path: &Path, len: u64) -> Result<Scanned> {
 }
 enum Storage {
     Disk(DiskIndex),
-    Scan { path: std::path::PathBuf, len: u64 },
+    Scan { path: std::path::PathBuf, len: u64, opened: Opened },
+}
+
+/// What a scan found at opening: whether it followed the `.shx`, which `.shx` and its version,
+/// and what it said. A later scan that finds otherwise would pair shapes and rows unlike the
+/// layer as opened, and say nothing of it: refused instead ([`Opened::rescan`]).
+struct Opened {
+    by_shx: bool,
+    shx: Option<(std::path::PathBuf, String)>,
+    said: Vec<String>,
+}
+
+impl Opened {
+    /// The `.shx` beside `path` as it is now, with its version.
+    fn shx_now(path: &Path) -> Option<(std::path::PathBuf, String)> {
+        shx_path(path).map(|p| {
+            let stamp = file_stamp(&p).unwrap_or_default();
+            (p, stamp)
+        })
+    }
+
+    /// [`scan_for`] for a read after opening: refused when the `.shx` changed before or while it
+    /// was scanned, or the scan follows it, or says, otherwise than at opening.
+    fn rescan(&self, path: &Path, len: u64, by_area: bool, visit: impl FnMut(u32, Place, [f32; 4]) -> Result<()>) -> Result<u32> {
+        let changed =
+            || bad("the .shp or its .shx changed since the layer was opened, so its shapes may not match its rows: open the layer again");
+        // A `.shx` the guard refuses is refused as such, before it is compared.
+        if let Some(shx) = shx_path(path) {
+            crate::open_guard::check(&shx)?;
+        }
+        if Opened::shx_now(path) != self.shx {
+            return Err(changed());
+        }
+        let (count, by_shx, notes) = scan_for(path, len, by_area, visit)?;
+        let said: Vec<String> = notes.iter().map(|n| n.text.clone()).collect();
+        if by_shx != self.by_shx || said != self.said || Opened::shx_now(path) != self.shx {
+            return Err(changed());
+        }
+        Ok(count)
+    }
 }
 impl Index {
     pub fn open(path: &Path, len: u64, notes: &mut crate::loss::Notes) -> Result<Self> {
@@ -522,9 +561,11 @@ impl Index {
     }
     /// The index without a cache: the records' headers scanned now, and again for each read.
     pub(super) fn scanning(path: &Path, len: u64, notes: &mut crate::loss::Notes) -> Result<Self> {
+        let shx = Opened::shx_now(path);
         let Scanned { count, by_shx, notes: scan_notes, bounds, unboxed } = scanned(path, len)?;
+        let opened = Opened { by_shx, shx, said: scan_notes.iter().map(|n| n.text.clone()).collect() };
         notes.extend(scan_notes);
-        Ok(Self { count: u64::from(count), by_shx, bounds, unboxed, storage: Storage::Scan { path: path.to_path_buf(), len } })
+        Ok(Self { count: u64::from(count), by_shx, bounds, unboxed, storage: Storage::Scan { path: path.to_path_buf(), len, opened } })
     }
     /// Additional workspace for a whole read. The scan opens a new `.shp` file buffer and `.shx`
     /// buffer; the disk directory opens its own connection with an 8 MiB page cache and no mmap.
@@ -593,10 +634,10 @@ impl Index {
                 disk.visit_hits(&db, &hits, matched, visit)
             }
             // Without an index, the record headers are scanned and those numbered visited.
-            Storage::Scan { path, len } => {
+            Storage::Scan { path, len, opened } => {
                 crate::progress::begin(usize::try_from(matched).unwrap_or(usize::MAX));
                 let hit = |id: u32| usize::try_from(id / 64).ok().and_then(|w| hits.get(w)).is_some_and(|w| w & (1u64 << (id % 64)) != 0);
-                scan_for(path, *len, false, |id, place, _| if hit(id) { visit(id, place) } else { Ok(()) })?;
+                opened.rescan(path, *len, false, |id, place, _| if hit(id) { visit(id, place) } else { Ok(()) })?;
                 Ok((matched, true))
             }
         }
@@ -604,7 +645,7 @@ impl Index {
     pub fn visit(&self, extent: Option<[f32; 4]>, limit: usize, mut visit: impl FnMut(u32, Place) -> Result<()>) -> Result<(u64, bool)> {
         match &self.storage {
             Storage::Disk(disk) => disk.visit(extent, limit, visit),
-            Storage::Scan { path, len } => {
+            Storage::Scan { path, len, opened } => {
                 // By area, only a record whose box is one ([`usable`], after [`scan_boxed`] has put
                 // a backwards box right from its points), as the disk index's R-tree takes it.
                 let matches = |b: [f32; 4]| {
@@ -614,14 +655,14 @@ impl Index {
                     })
                 };
                 let mut matched = 0u64;
-                scan_for(path, *len, extent.is_some(), |_, _, b| {
+                opened.rescan(path, *len, extent.is_some(), |_, _, b| {
                     matched += u64::from(matches(b));
                     Ok(())
                 })?;
                 let step = crate::source::stride(matched, limit);
                 let mut ordinal = 0u64;
                 let mut kept = 0usize;
-                scan_for(path, *len, extent.is_some(), |id, place, b| {
+                opened.rescan(path, *len, extent.is_some(), |id, place, b| {
                     if matches(b) {
                         if ordinal.is_multiple_of(step) && kept < limit {
                             visit(id, place)?;
@@ -719,15 +760,17 @@ fn scan(path: &Path, len: u64, visit: impl FnMut(u32, Place, [f32; 4]) -> Result
     let (order, capacity) = match shx_order(path)? {
         Shx::None => (None, BUFFER),
         Shx::Unusable(note) => {
-            notes.push(crate::loss::Note::loss(crate::loss::LossCode::AssumedShapefileOrder, note));
+            notes.push(note);
             (None, BUFFER)
         }
         // Each place listed before the end of the one before it moves the read back, refilling the
-        // buffer: a smaller one where many do (floored at one 4 KiB page so small or multi-part
-        // headers do not add extra read syscalls per record).
+        // buffer: a smaller one where many do. Each move costs a read call whatever the buffer,
+        // so a small one costs little time and reads little: on a 448,126-record parcel layer
+        // (109 MB) with its .shx shuffled, 256 bytes read 1.05 times the file in 1.06 s, 4 KiB
+        // 16.8 times in 1.19 s, and 64 KiB 269 times in 4.3 s.
         Shx::Follow { order, back: 0 } => (Some(order), BUFFER),
         Shx::Follow { order, back } => {
-            let capacity = usize::try_from(len / back.saturating_mul(2)).unwrap_or(BUFFER).clamp(4096, BUFFER);
+            let capacity = usize::try_from(len / back.saturating_mul(2)).unwrap_or(BUFFER).clamp(256, BUFFER);
             (Some(order), capacity)
         }
     };
@@ -750,7 +793,7 @@ enum Shx {
     /// None there.
     None,
     /// One that can't be followed, and the note that says so.
-    Unusable(String),
+    Unusable(crate::loss::Note),
     /// Its places, and how many of them lie before the end of the record listed before.
     Follow { order: Order<std::fs::File>, back: u64 },
 }
@@ -760,9 +803,7 @@ enum Shx {
 fn shx_order(path: &Path) -> Result<Shx> {
     let Some(at) = shx_path(path) else { return Ok(Shx::None) };
     crate::open_guard::check(&at)?;
-    let unusable = |why: String| {
-        Ok(Shx::Unusable(format!("the .shx {why}, so shapes are paired with the .dbf's rows in the order the .shp holds them")))
-    };
+    let unusable = |why: String| Ok(Shx::Unusable(crate::sidecar::record_order_note(&why)));
     let size = match std::fs::metadata(&at) {
         Ok(m) if !m.is_file() => return unusable("isn't a file".into()),
         Ok(m) => m.len(),
@@ -774,13 +815,13 @@ fn shx_order(path: &Path) -> Result<Shx> {
         Err(e) => return unusable(format!("can't be read ({e})")),
     };
     let mut header = [0u8; 100];
-    if shx.read_exact(&mut header).is_err() || be_i32(&header, 0) != Some(9994) {
+    if shx.read_exact(&mut header).is_err() {
         return unusable("isn't one".into());
     }
-    let Some(bytes) = be_i32(&header, 24).and_then(|w| u64::try_from(w).ok()).map(|w| w * 2).filter(|b| (100..=size).contains(b)) else {
-        return unusable(format!("gives a length its {size} bytes don't hold"));
+    let left = match crate::sidecar::shx_records(&header, size) {
+        Ok(left) => left,
+        Err(why) => return unusable(why),
     };
-    let Ok(left) = u32::try_from((bytes - 100) / 8) else { return unusable("lists more records than a .shp holds".into()) };
     let (mut end, mut back, mut entry) = (0u64, 0u64, [0u8; 8]);
     for i in 0..left {
         if i.is_multiple_of(1 << 16) {
