@@ -114,12 +114,18 @@ impl<'a> Line<'a> {
 
     /// [`text::styled_advance`] of the line.
     pub(crate) fn advance(self, px: f32, face: text::Face, spacing: f32) -> f32 {
-        self.pieces(px, face, spacing).map(|p| text::styled_advance(p.text, px, p.face, spacing)).sum()
+        self.pieces(px, face, spacing).last().map_or(0.0, |p| p.pen + text::styled_advance(p.text, px, p.face, spacing))
     }
 
     /// [`text::styled_bounds`] of the line.
     pub(crate) fn bounds(self, px: f32, face: text::Face, spacing: f32) -> Option<Rect> {
+        self.bounds_of(px, face, spacing, |_| true)
+    }
+
+    /// [`Line::bounds`] of the parts whose own colour (none, the text's) `shows`.
+    pub(crate) fn bounds_of(self, px: f32, face: text::Face, spacing: f32, shows: impl Fn(Option<Rgba>) -> bool) -> Option<Rect> {
         self.pieces(px, face, spacing)
+            .filter(|p| shows(p.color))
             .filter_map(|p| {
                 let ink = text::styled_bounds(p.text, px, p.face, spacing)?;
                 Rect::from_ltrb(ink.left() + p.pen, ink.top() + p.down, ink.right() + p.pen, ink.bottom() + p.down)
@@ -174,10 +180,15 @@ pub(crate) fn drawn_text(
         }
     }
     let (mut s, mut looks) = (String::new(), Vec::new());
+    // Its case is the whole text's, as a letter's can hang on the ones round it (a word's last
+    // sigma), but it is as long whichever, so each part ends where its own case ends it.
+    let mut end = 0;
     for part in parts {
-        s.push_str(&case.kept().apply(part.text));
-        looks.push((s.len(), part.look));
+        s.push_str(&part.text);
+        end += case.kept().apply(part.text).len();
+        looks.push((end, part.look));
     }
+    let s = case.kept().apply(s);
     // The lines, as where their words are in `s`.
     let lines: Vec<(Vec<Range<usize>>, bool)> = if wrap {
         let (px, spacing) = wrap_px(size, style);

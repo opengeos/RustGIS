@@ -177,6 +177,11 @@ fn a_publication_scale_box_is_measured_without_its_marks() {
     // Bold: narrower at the size of a text that isn't, so only bold ink fills the box.
     let part = width(json!({"text": format!("**{t}**"), "size": near(t, true)}));
     assert!((part - plain).abs() < 0.01, "{plain} {part}");
+    // A token a mark breaks is drawn as typed, so it is measured as typed.
+    let broken = "Scale of the map {sca{color=#A8431F}le{/color}}";
+    width(json!({"text": "a"}));
+    let split = width(json!({"text": broken, "size": near("Scale of the map {scale}", false)}));
+    assert!((split - plain).abs() < 0.01, "{plain} {split}");
     // Its stars drawn, then taken out by `markup` alone.
     let starred = format!("*{t}*");
     let typed = width(json!({"text": starred, "markup": false, "size": near(&starred, false)}));

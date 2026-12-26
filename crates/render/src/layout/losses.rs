@@ -310,6 +310,13 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 ElementKind::Text { outline: Some(o), .. } if o.color.a() > 0 => o.in_range().width as f32 * 1.33 * ppp / 2.0,
                 _ => 0.0,
             };
+            // Whether a part of a marked text in a colour of its own (none, the text's) has ink.
+            let shows = |own: Option<Rgba>| match &e.kind {
+                ElementKind::Text { color, fill, outline, markup: true, .. } => {
+                    rustgis_map::layout::text_shows(own.unwrap_or(*color), *fill, *outline)
+                }
+                _ => true,
+            };
             let lines = s.lines();
             let (mut cut, mut left_out, mut below_box, mut past_limit, mut off_page) = (false, 0, false, false, false);
             for (i, line) in lines.enumerate() {
@@ -320,7 +327,8 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                 // A line not drawn is only looked at for a letter, as a wrapped text tells its
                 // ink ([`crate::report::wrap_lines`]): a long text isn't shaped past its box.
                 if !drawn {
-                    if line.chars().any(|c| !c.is_whitespace()) {
+                    let inked = |(part, look): (&str, rustgis_map::layout::MarkLook)| shows(look.color) && !part.trim().is_empty();
+                    if Line::new(line, looks.get(i)).parts().any(inked) {
                         (cut, left_out) = (true, left_out + 1);
                         if i < 200 {
                             below_box = true;
@@ -331,17 +339,20 @@ pub(super) fn losses(layout: &Layout, maps: &[Map], dpi: f64, info: &PageInfo, o
                     continue;
                 }
                 let line = Line::new(line, looks.get(i));
-                let ink = line.bounds(px, face, spacing * 1.33 * ppp);
+                let spaced = spacing * 1.33 * ppp;
+                let ink = line.bounds(px, face, spaced);
+                // What of it shows, which a part in a clear colour doesn't.
+                let seen = if looks.is_empty() { ink } else { line.bounds_of(px, face, spaced, shows) };
                 // A spread line's ink ends on its box's right edge.
-                let spreads = spread.get(i) == Some(&true) && spread_line(line, r.width(), px, face, spacing * 1.33 * ppp).is_some();
-                off_page |= ink.is_some_and(|ink| {
+                let spreads = spread.get(i) == Some(&true) && spread_line(line, r.width(), px, face, spaced).is_some();
+                off_page |= ink.zip(seen).is_some_and(|(ink, seen)| {
                     let left = match align {
                         TextAlign::Left => r.x(),
                         TextAlign::Center => r.x() + (r.width() - ink.width()) / 2.0 - ink.left(),
                         TextAlign::Right => r.right() - ink.width() - ink.left(),
                     };
-                    let right = if spreads { r.width() } else { ink.right() };
-                    let (l, rt, t, b) = (ink.left() - stroke, right + stroke, ink.top() - stroke, ink.bottom() + stroke);
+                    let right = if spreads { r.width() } else { seen.right() };
+                    let (l, rt, t, b) = (seen.left() - stroke, right + stroke, seen.top() - stroke, seen.bottom() + stroke);
                     let mut corners = [
                         tiny_skia::Point::from_xy(left + l, cy + t),
                         tiny_skia::Point::from_xy(left + rt, cy + t),

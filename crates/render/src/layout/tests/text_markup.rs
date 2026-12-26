@@ -252,3 +252,44 @@ fn a_recorded_marked_text_stays_text() {
     let share = differ.count() as f64 / png.pixels().len() as f64;
     assert!(share < 0.005, "{:.3}% of pixels differ", share * 100.0);
 }
+
+/// A part's letters are those the whole text has in its case: the last sigma of a word has its own.
+#[test]
+fn a_part_takes_its_case_within_its_word() {
+    let d = marked("Ο**Σ** ΟΔ*ΟΣ* Straß**ß**", false, TextCase::Lower, plain());
+    assert_eq!(d.s, "ΟΣ ΟΔΟΣ Straßß".to_lowercase());
+    let d = marked("Ο**Σ** ß**ß**a", false, TextCase::Upper, plain());
+    assert_eq!(d.s, "ΟΣ SSSSA");
+    assert_eq!(parts(&d)[0].iter().filter(|(_, l)| l == "b").map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["Σ", "SS"]);
+}
+
+/// A part in a clear colour takes its room and draws nothing: no halo alone, and no loss told.
+#[test]
+fn a_clear_part_draws_nothing_and_loses_nothing() {
+    let clear = format!("{{color=#00000000}}{}{{/color}}", "m".repeat(80));
+    let losses = |text: &str, set: fn(&mut ElementKind)| text_losses(&page(text, true, set), &[], 96.0, &PageInfo::default());
+    assert!(losses(&"m".repeat(80), |_| ())[0].off_page);
+    assert_eq!(losses(&clear, |_| ()), []);
+    assert_eq!(losses(&format!("a{clear}"), |_| ()), []);
+    assert!(losses(&format!("{clear}a"), |_| ())[0].off_page, "what follows it is still pushed off");
+    // Past its box, clear lines aren't missed; lines with ink are.
+    let tall = |mark: &str| format!("a\n{mark}{}{{/color}}", "b\n".repeat(40));
+    assert_eq!(losses(&tall("{color=#00000000}"), |_| ()), []);
+    assert!(losses(&tall("{color=#A8431F}"), |_| ())[0].below_box);
+    // An outline shows it whatever its colour.
+    let outlined = |k: &mut ElementKind| {
+        if let ElementKind::Text { outline, .. } = k {
+            *outline = Some(rustgis_map::layout::TextOutline { color: Rgba::rgb(0, 0, 0), width: 1.0, color_unread: false });
+        }
+    };
+    assert!(losses(&clear, outlined)[0].off_page);
+    let halo = |k: &mut ElementKind| {
+        if let ElementKind::Text { halo, .. } = k {
+            (halo.on, halo.color, halo.width) = (true, Some(Rgba::rgb(0, 0, 255)), 2.0);
+        }
+    };
+    let blue = |text: &str| drawn(&page(text, true, halo)).pixels().iter().filter(|p| p.red() < 100 && p.blue() > 200).count();
+    assert!(blue("{color=#A8431F}mm{/color}") > 100);
+    assert_eq!(blue("{color=#A8431F00}mm{/color}"), 0);
+    assert!(svg(&page("a{color=#A8431F00}mm{/color}", true, halo)).contains(r#"<tspan fill="none" stroke="none">mm</tspan>"#));
+}

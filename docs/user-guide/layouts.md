@@ -1283,7 +1283,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
     drawn as typed, and a backslash draws the star or backslash after it as it is (`\*`, `\\`).
     Dynamic text is filled in after the marks are read, so a star in a value it shows is
     drawn. Wrapping, justifying, case, outline and hatch work on the marked parts; a halo keeps the
-    text's one colour. Every part has the text's size: `{size=…}` isn't read, and
+    text's one colour. Every part has the text's size: `{size=…}` isn't read, nor any other word, and
     `layout.addElement` and `layout.update` say which marks in braces are drawn as typed. PDF and
     SVG keep each part as text. It is off by default. Scripts set `"markup": true`. A project with
     such a text needs this release or a later one to open.

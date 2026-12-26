@@ -269,7 +269,9 @@ fn elements(
                         paint("stroke", opaque),
                         num(2.0 * reach)
                     );
-                    element(&mut s, &stroked, &|_| String::new());
+                    // A part in a clear colour takes none, as a clear text doesn't.
+                    let own = |c: Rgba| if c.a() == 0 { r#" fill="none" stroke="none""#.to_string() } else { String::new() };
+                    element(&mut s, &stroked, &own);
                     s.push_str("</g>\n");
                 }
                 // Its outline (#3459): the text's own stroke, over its fill or alone, as a PDF writes

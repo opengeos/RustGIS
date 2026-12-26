@@ -131,15 +131,15 @@ pub(crate) fn wrap_ranges(s: &str, w: f64, width: impl Fn(&[Range<usize>]) -> f6
             out.push((line, broken));
         }
     };
-    // Where a piece of `s` is in it.
-    let at = |piece: &str| {
-        let start = piece.as_ptr() as usize - s.as_ptr() as usize;
-        start..start + piece.len()
-    };
     let mut out = Vec::new();
-    'text: for para in s.lines() {
+    // Where `piece`, which starts at `start`, is in `s`.
+    let at = |start: usize, piece: &str| start..start + piece.len();
+    let mut next = 0;
+    'text: for para in s.split_inclusive('\n') {
+        let from = next;
+        next += para.len();
         let mut line: Vec<Range<usize>> = Vec::new();
-        for word in words(para) {
+        for (offset, word) in words(para) {
             if past(&out) {
                 break 'text;
             }
@@ -147,17 +147,18 @@ pub(crate) fn wrap_ranges(s: &str, w: f64, width: impl Fn(&[Range<usize>]) -> f6
             // characters that fit, found by doubling then halving from its start, so a piece
             // costs a few measures of about its own length, not of the rest of the word (a long
             // word in a box narrower than a few letters stays cheap, #2346).
-            let mut word = word;
+            // Where what is left of it starts in `s`, and that.
+            let (mut start, mut word) = (from + offset, word);
             // Past the limit only ink is kept, so a blank start is skipped without measuring it.
             if out.len() >= max {
-                word = word.trim_start();
+                (start, word) = inked(start, word);
             }
             while word.chars().nth(1).is_some() && !past(&out) {
                 let prefix = |k: usize| word.char_indices().nth(k).map_or(word, |(i, _)| &word[..i]);
                 let (mut fits, mut probe) = (1, 2);
                 let mut over = loop {
                     let p = prefix(probe);
-                    if width(&[at(p)]) > w {
+                    if width(&[at(start, p)]) > w {
                         break probe;
                     }
                     if p.len() == word.len() {
@@ -170,7 +171,7 @@ pub(crate) fn wrap_ranges(s: &str, w: f64, width: impl Fn(&[Range<usize>]) -> f6
                 }
                 while over - fits > 1 {
                     let mid = (fits + over) / 2;
-                    if width(&[at(prefix(mid))]) > w {
+                    if width(&[at(start, prefix(mid))]) > w {
                         over = mid;
                     } else {
                         fits = mid;
@@ -180,20 +181,21 @@ pub(crate) fn wrap_ranges(s: &str, w: f64, width: impl Fn(&[Range<usize>]) -> f6
                     keep(&mut out, std::mem::take(&mut line), true);
                 }
                 let piece = prefix(fits);
-                keep(&mut out, vec![at(piece)], true);
-                word = &word[piece.len()..];
+                keep(&mut out, vec![at(start, piece)], true);
+                (start, word) = (start + piece.len(), &word[piece.len()..]);
                 if out.len() >= max {
-                    word = word.trim_start();
+                    (start, word) = inked(start, word);
                 }
             }
             if word.is_empty() {
                 continue;
             }
-            line.push(at(word));
+            let whole = at(start, word);
+            line.push(whole.clone());
             if line.len() > 1 && width(&line) > w {
                 line.pop();
                 keep(&mut out, std::mem::take(&mut line), true);
-                line.push(at(word));
+                line.push(whole);
             }
         }
         keep(&mut out, line, false);
@@ -205,10 +207,22 @@ pub(crate) fn wrap_ranges(s: &str, w: f64, width: impl Fn(&[Range<usize>]) -> f6
     out
 }
 
-/// The words of a line, split at its spaces: a no-break space (U+00A0, U+2007, U+202F) keeps the
+/// `word`, at `start`, without its blank start.
+fn inked(start: usize, word: &str) -> (usize, &str) {
+    let ink = word.trim_start();
+    (start + word.len() - ink.len(), ink)
+}
+
+/// The words of a line and where each starts in it, split at its spaces: a no-break space (U+00A0, U+2007, U+202F) keeps the
 /// words on either side together, as one, so `10 km` or `Fig. 1` written with one stays on a line.
-fn words(line: &str) -> impl Iterator<Item = &str> {
-    line.split(|c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}')).filter(|w| !w.is_empty())
+fn words(line: &str) -> impl Iterator<Item = (usize, &str)> {
+    let space = |c: char| c.is_whitespace() && !matches!(c, '\u{a0}' | '\u{2007}' | '\u{202f}');
+    let mut next = 0;
+    line.split_inclusive(space).filter_map(move |piece| {
+        let (at, word) = (next, piece.trim_end_matches(space));
+        next += piece.len();
+        (!word.is_empty()).then_some((at, word))
+    })
 }
 
 /// The size a picture is drawn at, in millimetres, within the content width and height.

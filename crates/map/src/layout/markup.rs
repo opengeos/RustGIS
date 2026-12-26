@@ -26,17 +26,12 @@ pub struct MarkedPart {
 pub struct Marked {
     pub parts: Vec<MarkedPart>,
     /// The marks in braces that aren't read, as written, in order: a colour that isn't
-    /// `#RRGGBB` or `#RRGGBBAA`, one never closed or never opened, and `{size=…}`. They stay in
-    /// `parts` as typed.
+    /// `#RRGGBB` or `#RRGGBBAA`, one never closed or never opened, and any other word (`{size=…}`).
+    /// They stay in `parts` as typed.
     pub unread: Vec<String>,
 }
 
 impl Marked {
-    /// The text without its marks.
-    pub fn plain(&self) -> String {
-        self.parts.iter().map(|p| p.text.as_str()).collect()
-    }
-
     /// The faces its parts draw in, each once, as (bold, italic), in a text `bold` and `italic` as
     /// a whole.
     pub fn faces(&self, bold: bool, italic: bool) -> Vec<(bool, bool)> {
@@ -189,23 +184,26 @@ fn mark_in_braces<'a>(raw: &'a str, inner: &str) -> Option<Item<'a>> {
     match (name.trim().to_ascii_lowercase().as_str(), value) {
         ("color", Some(v)) => Some(mark_color(v).map_or(Item::Unread(raw), |c| Item::Color { raw, color: Some(c), read: false })),
         ("/color", None) => Some(Item::Color { raw, color: None, read: false }),
-        ("size", Some(_)) | ("/size", None) => Some(Item::Unread(raw)),
-        _ => None,
+        // Written as a mark is (`{size=8}`, `{/size}`), which no token is: a token has a colon
+        // before any `=` it holds.
+        (name, value) => {
+            let word = if value.is_some() { Some(name) } else { name.strip_prefix('/') };
+            word.is_some_and(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_alphabetic())).then_some(Item::Unread(raw))
+        }
     }
 }
 
 /// Marks as read each colour that is ended, and what ends it.
 fn pair_colors(items: &mut [Item]) {
-    let mut open: Vec<usize> = Vec::new();
+    // One past the limit is kept as `None`: its end is its own, and neither is read.
+    let mut open: Vec<Option<usize>> = Vec::new();
     for i in 0..items.len() {
         let started = match items[i] {
             Item::Color { color: Some(_), .. } => {
-                if open.len() < MAX_OPEN_MARKS {
-                    open.push(i);
-                }
+                open.push((open.len() < MAX_OPEN_MARKS).then_some(i));
                 continue;
             }
-            Item::Color { color: None, .. } => open.pop(),
+            Item::Color { color: None, .. } => open.pop().flatten(),
             _ => continue,
         };
         let Some(started) = started else { continue };
@@ -324,7 +322,6 @@ mod tests {
         // Stars don't end what a colour's own marks opened outside it.
         is("**a {color=#000000}b** c{/color}", &[("**a ", ""), ("b** c", "#000000")]);
         assert!(read("").is_empty());
-        assert_eq!(read_markup("a **b**").plain(), "a b");
         assert_eq!(read_markup("a **b** *c* **d**").faces(false, false), [(false, false), (true, false), (false, true)]);
         is("***a *b** c*", &[("a *b", "bi"), (" c", "i")]);
     }
@@ -341,6 +338,8 @@ mod tests {
             "{/color}",
             "{size=8}",
             "{/size}",
+            "{weight=bold}",
+            "{/weight}",
         ] {
             let text = format!("a {mark}b");
             is(&text, &[(&text, "")]);
@@ -374,5 +373,10 @@ mod tests {
         assert_eq!(read_markup(&notes).parts.last().map(|p| (p.text.as_str(), p.look.bold)), Some(("Total", true)));
         let nested = format!("{}x{}", "{color=#000000}".repeat(MAX_OPEN_MARKS + 1), "{/color}".repeat(MAX_OPEN_MARKS + 1));
         assert_eq!(read_markup(&nested).unread, ["{color=#000000}", "{/color}"]);
+        // One past the limit takes its own end, not the end of the last one read.
+        let (outer, ends) = ("{color=#000000}".repeat(MAX_OPEN_MARKS - 1), "{/color}".repeat(MAX_OPEN_MARKS - 1));
+        let deep = read_markup(&format!("{outer}{{color=#112233}}{{color=#445566}}x{{/color}}y{{/color}}z{ends}"));
+        let colors: Vec<_> = deep.parts.iter().map(|p| (p.text.as_str(), p.look.color.map(|c| c.hex()).unwrap_or_default())).collect();
+        assert_eq!(colors, [("{color=#445566}x{/color}y", "#112233".to_string()), ("z", "#000000".to_string())]);
     }
 }
