@@ -6827,13 +6827,12 @@ fn add_source_prepared(
                         Origin::Path(path) => Some(*path),
                         _ => None,
                     };
-                    // The rows skipped while it was read, said as its other messages are.
-                    materialize_copy(src.as_ref(), p, path).map(|(ds, mut report)| {
-                        rustgis_data::source::say_skipped(src.as_ref(), &mut report);
-                        (ds, report)
-                    })
+                    materialize_copy(src.as_ref(), p, path)
                 })
                 .map_err(err)?;
+            // The rows skipped while it was read, said as its other messages are: read here, or
+            // ahead of the command (the desktop app's way), from the source opened with it.
+            source::say_skipped(src.as_ref(), &mut report);
             // The record of the file read, kept with the layer: by its whole path, as a relative one
             // would be taken from wherever RustGIS runs later.
             let synced = report.synced.take();

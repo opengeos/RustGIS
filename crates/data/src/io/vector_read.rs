@@ -450,10 +450,7 @@ pub(crate) fn shp_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<Laye
             // Its rows are read with the layout read at open: files replaced since are refused, as
             // the read itself refuses those replaced while it reads.
             if !crate::source::FeatureSource::same_as_opened(&src)? {
-                return Err(crate::DataError::Format(format!(
-                    "{}: the Shapefile changed on disk while it was read, so it wasn't read whole; try again once nothing is writing to it",
-                    path.display()
-                )));
+                return Err(crate::source::shp::changed_while_read(path));
             }
             crate::source::say_skipped(&src, &mut report);
             return Ok(plain([(ds, report)]));
