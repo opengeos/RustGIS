@@ -598,6 +598,7 @@ pub fn external_complete(s: &mut Session, id: u64, ran: ExternalOutput) -> Resul
             millis: now_ms().saturating_sub(t0),
             crs_converted: Vec::new(),
             crs_used: Vec::new(),
+            fitted: None,
         });
         if s.pending.len() > MAX_ASYNC_RUNS {
             s.pending.remove(0);
@@ -806,6 +807,13 @@ fn complete(
         full_ids.insert(now, ids);
     }
     let keeps = keeps_selection(&run.tool, &run.params);
+    let fitted = match Fitted::of(s, &result, &full_ids) {
+        Ok(fitted) => fitted,
+        Err(e) => {
+            result = Err(e);
+            None
+        }
+    };
     fit_to_windows(s, &mut result, &full_ids, keeps);
     s.pending.push(crate::PendingRun {
         inputs: Vec::new(),
@@ -819,6 +827,7 @@ fn complete(
         millis: now_ms().saturating_sub(run.t0),
         crs_converted: Vec::new(),
         crs_used: Vec::new(),
+        fitted,
     });
     if s.pending.len() > MAX_ASYNC_RUNS {
         s.pending.remove(0);
@@ -1560,6 +1569,68 @@ fn keeps_selection(tool: &str, params: &Value) -> bool {
     tool == "selectByLocation" && matches!(super::select::mode(params), super::select::Mode::Add | super::select::Mode::Remove)
 }
 
+/// A selection of a streamed layer's features that [`complete`] fits to the layer's window, for
+/// `gp.finish` to apply later, when the window may have moved: the layer, the window's rows it is
+/// fitted to (shared, not copied), and the ids of the features the run selected, those outside the
+/// window included. What fitting it says starts at `said_at` among the result's messages. A layer
+/// held whole needs none of this: its rows stay where they are.
+pub(crate) struct Fitted {
+    layer: u32,
+    instance: u64,
+    rows: rustgis_data::Features,
+    ids: Vec<u64>,
+    said_at: usize,
+}
+
+impl Fitted {
+    /// What a result selecting features of a streamed layer is about to be fitted to
+    /// ([`fit_to_windows`]): its rows' ids in the layer read whole (`full_ids`), or in the window
+    /// the run read. `None` for any other result. Refused when the ids of its features are more
+    /// than memory can keep until it is applied.
+    fn of(s: &Session, result: &Result<rustgis_analysis::ToolResult, String>, full_ids: &FullIds) -> Result<Option<Self>, String> {
+        let Ok(r) = result else { return Ok(None) };
+        let Output::Selection { layer, rows } = &r.output else { return Ok(None) };
+        let Some(l) = s.map().layer_by_name(layer).filter(|l| l.is_streamed()) else { return Ok(None) };
+        let full = full_ids.get(&layer.to_ascii_lowercase());
+        let most = rustgis_data::memory::planned(1 << 20, usize::MAX, std::mem::size_of::<u64>() as u64);
+        let mut ids: Vec<u64> = Vec::new();
+        if rows.len() > most || ids.try_reserve_exact(rows.len()).is_err() {
+            return Err(format!(
+                "{layer}: the {} features selected are too many to keep until the selection is applied; filter or clip the layer first",
+                rows.len()
+            ));
+        }
+        match full {
+            Some(full) => ids.extend(rows.iter().filter_map(|&r| full.get(r).copied())),
+            None => ids.extend(rows.iter().filter_map(|&r| l.dataset.features.row(r).map(|f| f.id()))),
+        }
+        let said_at = r.messages.len();
+        Ok(Some(Fitted { layer: l.id, instance: l.instance_id(), rows: l.dataset.features.clone(), ids, said_at }))
+    }
+
+    /// Fits the selection again to the layer as `gp.finish` finds it: under its name now, and
+    /// where its window moved since, its features found again by id, with what fitting says said
+    /// of the window now. A layer removed or replaced since gets no selection, and its run an
+    /// error saying so.
+    fn refit(self, s: &Session, result: &mut Result<rustgis_analysis::ToolResult, String>, tool: &str, keeps: bool) {
+        let Ok(r) = result else { return };
+        let Output::Selection { layer, rows } = &mut r.output else { return };
+        let Some(l) = s.map().layers.iter().find(|l| l.id == self.layer && l.instance_id() == self.instance) else {
+            *result = Err(format!("{layer} was removed or replaced after {tool} ran, so nothing is selected: run it again"));
+            return;
+        };
+        layer.clone_from(&l.name);
+        if l.dataset.features.shares(&self.rows) {
+            return;
+        }
+        // The features it selected by id, as for a streamed layer read whole ([`fit_to_windows`]).
+        *rows = (0..self.ids.len()).collect();
+        r.messages.truncate(self.said_at);
+        let full = FullIds::from([(l.name.to_ascii_lowercase(), self.ids)]);
+        fit_to_windows(s, result, &full, keeps);
+    }
+}
+
 /// Fits a tool's result to the map: a selection made on the complete streamed source becomes
 /// rows of the current window, and a selection leaves out the features the map doesn't draw at its
 /// scale (the layer's definition query, time window and display filters; the Select tools read the
@@ -1615,7 +1686,11 @@ fn finish(s: &mut Session, p: &Value) -> CmdResult {
     // Named once the caller owns the run, so a refusal names no layer of another caller's run.
     let (c, tool) = (s.pending[i].continuation.clone(), s.pending[i].tool.clone());
     s.name_landing(&c, &tool);
-    let r = s.pending.remove(i);
+    let mut r = s.pending.remove(i);
+    if let Some(fitted) = r.fitted.take() {
+        let keeps = keeps_selection(&r.tool_id, &r.params);
+        fitted.refit(s, &mut r.result, &r.tool, keeps);
+    }
     rustgis_data::provenance::record(r.inputs.clone());
     // What its thread converted through is this command's: said after it, as the loss of a
     // missing datum grid said before.
