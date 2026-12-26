@@ -90,6 +90,17 @@ impl Reads {
     pub(crate) fn cancel_info_chart(&mut self, request: u64) {
         self.cancel_where(|a| matches!(a.then, Some(Completion::InfoChart(id)) if id == request));
     }
+    /// The status bar's Cancel leaves what waits behind the run too, but not what is asked after it.
+    /// Called before a request is queued: those waiting when it was pressed are left now.
+    fn leave_cancelled(&mut self) {
+        if let Some(job) = &mut self.job
+            && job.cancel_waiting
+            && job.control.is_cancelled()
+        {
+            job.cancel_waiting = false;
+            self.cancelled.append(&mut self.waiting);
+        }
+    }
     fn cancel_where(&mut self, belongs: impl Fn(&Asked) -> bool) {
         if let Some(job) = &mut self.job
             && belongs(&job.asked)
@@ -134,6 +145,8 @@ struct Asked {
     then: Option<Completion>,
     /// A direct relay archive call owns its real completion, rather than a Native callback.
     relay: Option<rustgis_assistant::relay::Relay>,
+    /// The recording it was asked in, the only one its step goes to ([`RustGisApp::current_recording_gen`]).
+    recording: Option<u64>,
     /// Bounds automatic background retries when an image overview lands during shape fitting.
     #[cfg(not(target_arch = "wasm32"))]
     retried_overview: bool,
@@ -156,6 +169,8 @@ enum Completion {
     WorkflowSimilar(u64),
     WorkflowRoute(u64),
     WorkflowSimulation(u64),
+    /// Data Engineering or Exploratory Analysis, by its command.
+    WorkflowRows(&'static str, u64),
     WorkflowSight(u64),
     Profile(u64),
     WorkflowGeoref(u64),
@@ -181,6 +196,7 @@ impl Completion {
             Self::WorkflowSimilar(request) => crate::analysispane::similar_ran(app, request, result),
             Self::WorkflowRoute(request) => crate::analysispane::route_ran(app, request, result),
             Self::WorkflowSimulation(request) => crate::analysispane::simulation_ran(app, request, result),
+            Self::WorkflowRows(command, request) => crate::analysispane::rows_ran(app, command, request, result),
             Self::WorkflowSight(request) => crate::analysispane::sight_ran(app, request, result),
             Self::Profile(request) => crate::workspacepanes::profile_ran(app, request, result),
             Self::WorkflowGeoref(request) => crate::analysispane::georef_ran(app, request, result),
@@ -213,6 +229,18 @@ struct ReadJob {
     /// import itself starts ([`scan`]).
     #[cfg(not(target_arch = "wasm32"))]
     scan: Option<crate::Slot<Result<rustgis_engine::cmd::qgis::ImportScan, String>>>,
+}
+
+impl ReadJob {
+    /// What it was for went: it is cancelled. What waits goes on, unless the status bar's Cancel
+    /// was pressed before.
+    fn leave(&mut self, why: Gone) {
+        if !self.control.is_cancelled() {
+            self.cancel_waiting = false;
+        }
+        self.control.cancel();
+        self.gone = Some(why);
+    }
 }
 
 /// Runs Add Data, Load All, Repair/Reload Data, Convert To Annotation, archive reload/repair, model/script
@@ -253,6 +281,12 @@ pub(crate) fn run_workflow_route(app: &mut RustGisApp, p: Value, request: u64) -
 /// Gives the simulated points to the Simulation section request that asked for them.
 pub(crate) fn run_workflow_simulation(app: &mut RustGisApp, p: Value, request: u64) -> Result<Value, String> {
     run_presented(app, "analysis.simulate", p, Some(Completion::WorkflowSimulation(request)), None, None)
+}
+
+/// Gives a profile or an exploration of a layer (`command`, `data.profile` or `data.explore`) to the
+/// Workflows section request that asked for it.
+pub(crate) fn run_workflow_rows(app: &mut RustGisApp, command: &'static str, p: Value, request: u64) -> Result<Value, String> {
+    run_presented(app, command, p, Some(Completion::WorkflowRows(command, request)), None, None)
 }
 
 /// Gives a line of sight to the pane request that asked for it.
@@ -332,6 +366,10 @@ fn run_presented(
     if command == "layer.addData" && holds_after_open && presentation.is_none() && opening(app) {
         return hold_for_open_with(app, command, p, then);
     }
+    #[cfg(test)]
+    if let Some(answer) = app.probed_background_start(command) {
+        return answer;
+    }
     // A field edit given no layer or table works on the active layer: bound to it now, so
     // it lands on that layer and its recorded step names it, whichever layer is active by then.
     if matches!(command, "edit.convertField" | "edit.addField")
@@ -366,6 +404,8 @@ fn run_presented(
                 | "table.statistics"
                 | "info.chart"
                 | "data.similar"
+                | "data.profile"
+                | "data.explore"
                 | "raster.imageGrid"
                 | "raster.spectral"
                 | "raster.scaled"
@@ -417,14 +457,21 @@ fn run_presented(
     if let (Some(dataset), Some(ahead)) = (preview, ahead.as_mut()) {
         ahead.keep_preview(dataset);
     }
+    app.reads.leave_cancelled();
     // Load All asked again for a layer it is reading already.
     if command == "layer.loadAll"
         && let Some((instance, _)) = &layer
-        // (One whose map or project went never loads it: a new request waits behind it.)
-        && app.reads.job.iter().filter(|j| j.gone.is_none()).map(|j| &j.asked).chain(&app.reads.waiting)
-            .any(|a| a.command == command && a.layer == Some(*instance))
     {
-        return Ok(json!({"reading": instance}));
+        let recording = app.current_recording_gen();
+        // (One cancelled, or whose map or project went, never loads it: a new request waits behind it.)
+        let running = app.reads.job.iter_mut().filter(|j| j.gone.is_none() && !j.control.is_cancelled()).map(|j| &mut j.asked);
+        if let Some(asked) = running.chain(&mut app.reads.waiting).find(|a| a.command == command && a.layer == Some(*instance)) {
+            // Asked for in a recording now, so its step goes there.
+            if recording.is_some() {
+                asked.recording = recording;
+            }
+            return Ok(json!({"reading": instance}));
+        }
     }
     let archive = matches!(command, "map.reloadTiles" | "map.repairTiles").then(|| reads::archive_target(&app.session, &p)).flatten();
     if let Some((i, _)) = &archive
@@ -469,6 +516,7 @@ fn run_presented(
         origin,
         then,
         relay: None,
+        recording: app.current_recording_gen(),
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
         replaces: (command == "project.open").then(|| revision(app)),
@@ -498,8 +546,7 @@ fn run_presented(
 /// way is cancelled and those waiting are left, each said, so the last asked for opens.
 fn supersede_opens(app: &mut RustGisApp) {
     if let Some(job) = app.reads.job.as_mut().filter(|job| job.asked.command == "project.open" && job.gone.is_none()) {
-        job.control.cancel();
-        job.gone = Some(Gone::Superseded);
+        job.leave(Gone::Superseded);
     }
     let (opens, others): (VecDeque<Asked>, VecDeque<Asked>) =
         std::mem::take(&mut app.reads.waiting).into_iter().partition(|asked| asked.command == "project.open");
@@ -523,12 +570,19 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
     };
     let params = params.clone();
     let archive = matches!(command, "map.reloadTiles" | "map.repairTiles").then(|| reads::archive_target(&app.session, &params)).flatten();
-    let layer =
-        matches!(command, "table.statistics" | "info.chart" | "data.similar" | "layer.sizeBy" | "analysis.route" | "analysis.simulate")
-            .then(|| {
-                app.session.layer_id(&params).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone()))
-            })
-            .flatten();
+    let layer = matches!(
+        command,
+        "table.statistics"
+            | "info.chart"
+            | "data.similar"
+            | "data.profile"
+            | "data.explore"
+            | "layer.sizeBy"
+            | "analysis.route"
+            | "analysis.simulate"
+    )
+    .then(|| app.session.layer_id(&params).ok().and_then(|id| app.session.map().layer(id)).map(|l| (l.instance_id(), l.name.clone())))
+    .flatten();
     let what =
         layer.as_ref().map(|(_, name)| name.clone()).or_else(|| archive.as_ref().map(|(_, tile)| tile.name.clone())).unwrap_or_default();
     let asked = Asked {
@@ -545,10 +599,12 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
         origin: None,
         then: None,
         relay: Some(relay),
+        recording: app.current_recording_gen(),
         #[cfg(not(target_arch = "wasm32"))]
         retried_overview: false,
         replaces: None,
     };
+    app.reads.leave_cancelled();
     if busy(app) {
         app.reads.waiting.push_back(asked);
     } else {
@@ -558,6 +614,22 @@ pub fn admitted(app: &mut RustGisApp, ahead: reads::ReadAhead, relay: rustgis_as
             }
             Err(why) => not_run_asked(app, &asked, why.to_string()),
         }
+    }
+}
+
+/// Leaves every read still waiting, for the status bar's Cancel on the one that ran.
+fn leave_waiting(app: &mut RustGisApp) {
+    let waiting = std::mem::take(&mut app.reads.waiting);
+    let n = waiting.len();
+    let left_too = match n {
+        1 => tl!("The one waiting after it was left too").to_string(),
+        _ => crate::i18n::fmt("The {n} waiting after it were left too", &[("n", &n.to_string())]),
+    };
+    if n > 0 {
+        app.session.notify(left_too.clone(), false);
+    }
+    for asked in waiting {
+        not_run_asked(app, &asked, left_too.clone());
     }
 }
 
@@ -630,6 +702,8 @@ fn called<'a>(command: &str, what: &'a str) -> &'a str {
         (true, "table.statistics") => tl_raw!("Column Statistics"),
         (true, "info.chart") => tl_raw!("Chart a Layer"),
         (true, "data.similar") => tl_raw!("Find Similar"),
+        (true, "data.profile") => tl_raw!("Data Engineering"),
+        (true, "data.explore") => tl_raw!("Exploratory Analysis"),
         (true, "analysis.route") => tl_raw!("Network Analysis"),
         (true, "analysis.simulate") => tl_raw!("Simulation"),
         (true, "labels.report") => tl_raw!("Label Report"),
@@ -714,9 +788,10 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if asked.replaces.is_some_and(|then| then != revision(app)) {
         return Err(Gone::Edited);
     }
-    // A project's import makes a map of its own, and an open replaces them all: neither needs the
-    // map open when it was asked to stay active.
-    if !matches!(asked.command, "project.importQgis" | "project.open") && app.session.map().instance_id() != asked.map {
+    // Imports make maps, opens replace them, field-package rows are project-wide, and sign-in owns no map.
+    if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn")
+        && app.session.map().instance_id() != asked.map
+    {
         return Err(Gone::Map);
     }
     if let Some((i, original)) = &asked.archive
@@ -792,7 +867,12 @@ fn start(app: &mut RustGisApp, mut asked: Asked, p: Value) -> Result<Value, Stri
     let spawn = || if app.reads.fail_spawn { Err(std::io::Error::other("worker start refused for test")) } else { spawn() };
     let spawned = spawn();
     if let Err(e) = spawned {
-        if rustgis_engine::cmd::reads::refuses_without_thread(asked.command) {
+        let refuses_inline = if asked.command == "script.run" {
+            rustgis_engine::cmd::workflows::script_needs_worker(&p)
+        } else {
+            reads::refuses_without_thread(asked.command)
+        };
+        if refuses_inline {
             let why = crate::i18n::fmt("The background worker could not start ({error}). Retry the command.", &[("error", &e.to_string())]);
             app.session.notify(why.clone(), true);
             not_run_asked(app, &asked, why.clone());
@@ -955,7 +1035,9 @@ fn complete_here(app: &mut RustGisApp, asked: Asked, p: Value, done: Result<read
     let before = app.session.sources.changes();
     let was = app.session.opened;
     let file = added(&asked);
+    let outer = app.ui.landing_read_recording.replace(asked.recording);
     let r = app.run_read(asked.command, p, read, asked.frame_map, file, asked.layer);
+    app.ui.landing_read_recording = outer;
     // What was asked for after the open (data dropped with it, data named after it on the command
     // line, a file chosen from meanwhile) goes into the project it opened.
     if asked.command == "project.open" && r.is_ok() {
@@ -1013,8 +1095,7 @@ pub fn land(app: &mut RustGisApp) -> bool {
     // What it was for is gone: it is cancelled, and said with the rest below once it stops.
     let gone = app.reads.job.as_ref().filter(|j| j.gone.is_none()).and_then(|j| placed(app, &j.asked).err());
     if let (Some(why), Some(job)) = (gone, app.reads.job.as_mut()) {
-        job.control.cancel();
-        job.gone = Some(why);
+        job.leave(why);
     }
     #[cfg(not(target_arch = "wasm32"))]
     if scanned(app) {
@@ -1029,8 +1110,14 @@ pub fn land(app: &mut RustGisApp) -> bool {
         if job.asked.command == "project.open" && job.gone.is_none() {
             crate::graphicformat::commit_drafts(app);
         }
+        let waiting_left = job.cancel_waiting && job.control.is_cancelled();
         match (job.gone, placed(app, &job.asked)) {
-            (Some(why), _) | (None, Err(why)) => leave(app, &mut left, &job.asked, why),
+            (Some(why), _) | (None, Err(why)) => {
+                leave(app, &mut left, &job.asked, why);
+                if waiting_left {
+                    leave_waiting(app);
+                }
+            }
             (None, Ok(p)) => {
                 if job.control.is_cancelled() {
                     // Cancelled even after reading: add nothing. Only queue-wide cancellation also drops waiting reads.
@@ -1041,19 +1128,8 @@ pub fn land(app: &mut RustGisApp) -> bool {
                     };
                     app.session.notify(said.clone(), false);
                     not_run_asked(app, &job.asked, said);
-                    if job.cancel_waiting {
-                        let waiting = std::mem::take(&mut app.reads.waiting);
-                        let n = waiting.len();
-                        let left_too = match n {
-                            1 => tl!("The one waiting after it was left too").to_string(),
-                            _ => crate::i18n::fmt("The {n} waiting after it were left too", &[("n", &n.to_string())]),
-                        };
-                        if n > 0 {
-                            app.session.notify(left_too.clone(), false);
-                        }
-                        for asked in waiting {
-                            not_run_asked(app, &asked, left_too.clone());
-                        }
+                    if waiting_left {
+                        leave_waiting(app);
                     }
                 } else {
                     // What its file held as its read started is what this reload acknowledges.
@@ -1171,21 +1247,32 @@ pub(crate) fn under_way(app: &RustGisApp) -> Option<&'static str> {
     }
 }
 
+/// An Earth Engine request records on landing, so it must not cross into a new recording.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn earth_engine_pending(app: &RustGisApp) -> bool {
+    let records_on_landing = |asked: &Asked| matches!(asked.command, "ee.add" | "ee.composite" | "ee.renew");
+    app.reads.job.as_ref().is_some_and(|job| records_on_landing(&job.asked)) || app.reads.waiting.iter().any(records_on_landing)
+}
+
 /// Name of a queued or running background read/edit whose completion will append a step to the
 /// active task recording, if any.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
+    // One asked for before the recording started leaves no step in it, so isn't waited for.
+    let records = |asked: &Asked| {
+        asked.recording.is_some() && asked.recording == app.current_recording_gen() && app.records_command(asked.command, &asked.params)
+    };
     if let Some(job) = &app.reads.job
         && job.gone.is_none()
         && !job.control.is_cancelled()
-        && app.records_command(job.asked.command, &job.asked.params)
+        && records(&job.asked)
     {
         return Some(job.name);
     }
     // Always inspect queued edits until they are actually discarded (a gone/cancelled front job
     // may still allow later queued edits to run on landing).
     app.reads.waiting.iter().find_map(|asked| {
-        app.records_command(asked.command, &asked.params).then(|| {
+        records(asked).then(|| {
             asked
                 .ahead
                 .as_ref()
@@ -1326,6 +1413,9 @@ pub fn status(app: &RustGisApp, ui: &mut Ui, t: &Tokens) {
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    // Service-account sign-ins share one process-wide generation.
+    static SERVICE_SIGN_IN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn surface_edits_land_through_app_frames_and_status_cancel_keeps_nothing() {
@@ -2336,8 +2426,9 @@ mod tests {
         let path = dir.path().join("streamed.geojson");
         std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#)
             .unwrap();
-        let id = app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap()
-            as u32;
+        let id = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
         std::fs::remove_file(&path).unwrap();
         let mark = app.session.notice_mark();
         run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
@@ -2363,14 +2454,221 @@ mod tests {
         app.run("layer.remove", json!({"layer": id})).unwrap();
         let other = dir.path().join("other.geojson");
         std::fs::write(&other, r#"{"type":"FeatureCollection","features":[]}"#).unwrap();
-        app.run("layer.addData", json!({"path": other.display().to_string(), "stream": true})).unwrap();
+        app.session.run("layer.addData", &json!({"path": other.display().to_string(), "stream": true})).unwrap();
         shows(&mut app);
         assert_eq!(crate::diagnosticlog::failure_heading(&app.session, "layer.loadAll", &failed, ""), "Couldn't run Load All Features.");
         assert_eq!(crate::diagnosticlog::fix(&app.session, code, &failed), None);
     }
 
+    // Keep the real package's baseline files and the unpacked project inside a private directory.
+    fn with_field_rows(case: &str, check: impl FnOnce(&mut RustGisApp, &std::path::Path)) {
+        const TEST_ROOT: &str = "RUSTGIS_TEST_KEEP_FIELD_ROWS";
+        let Some(root) = std::env::var_os(TEST_ROOT) else {
+            let dir = tempfile::tempdir().unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("readjob::tests::{case}")])
+                .env(TEST_ROOT, dir.path())
+                .env(rustgis_engine::data::dirs::APP_DATA_ENV, dir.path())
+                .env("RUSTGIS_LANGUAGE", "en")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&output.stderr));
+            return;
+        };
+        let root = std::path::Path::new(&root);
+        let package = root.join("Survey.rgisfield");
+        let mut home = rustgis_engine::Session::new(rustgis_engine::Project::new("Home"));
+        home.path = Some(root.join("Home.rgis"));
+        home.run("layer.template", &json!({"template": "points", "name": "Sites"})).unwrap();
+        home.run("edit.enable", &json!({"on": true})).unwrap();
+        home.run("edit.addFeature", &json!({"layer": "Sites", "geometry": {"type": "Point", "coordinates": [10, 5]}})).unwrap();
+        home.run("offline.package", &json!({"path": package, "name": "Survey", "extent": [9, 4, 11, 6]})).unwrap();
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        // Open through the engine so the test controls when the automatic keep would be asked.
+        app.session.statistics_need_read_ahead(true);
+        app.session.run("project.open", &json!({"path": package})).unwrap();
+        assert!(app.session.field_rows_waiting());
+        assert_eq!(app.session.map().layers[0].dataset.features.len(), 1);
+        app.reads_off_frame = true;
+        check(&mut app, root);
+    }
+
+    fn field_rows_completion(app: &mut RustGisApp) -> crate::Slot<Landed> {
+        let job = app.reads.job.as_mut().unwrap();
+        assert_eq!(job.asked.command, "offline.keepRows");
+        let reply = crate::Slot::default();
+        job.asked.then = Some(Completion::Arrived(reply.clone()));
+        reply
+    }
+
+    fn field_rows_kept(app: &mut RustGisApp, reply: crate::Slot<Landed>) {
+        landed(app, 60);
+        let Some(Landed::Ran(Ok(answer))) = reply.lock().unwrap().take() else { panic!("the keep did not land successfully") };
+        assert_eq!(answer["kept"], true);
+        assert!(!app.session.field_rows_waiting());
+    }
+
     #[test]
-    fn load_all_reads_on_a_thread() {
+    fn desktop_field_rows_keep_when_worker_cannot_start() {
+        with_field_rows("desktop_field_rows_keep_when_worker_cannot_start", |app, _| {
+            app.reads.fail_spawn = true;
+            let mark = app.session.notice_mark();
+            let answer = app.run_by_user("offline.keepRows", Value::Null).expect("a refused worker should still keep the rows inline");
+            assert_eq!(answer["kept"], true);
+            assert!(!app.session.field_rows_waiting());
+            let notes = app.session.notices_since(mark);
+            assert!(!notes.iter().any(|notice| notice.error), "{notes:?}");
+        });
+    }
+
+    #[test]
+    fn desktop_field_rows_start_from_command_search() {
+        with_field_rows("desktop_field_rows_start_from_command_search", |app, _| {
+            let answer = app.run_by_user("offline.keepRows", Value::Null).unwrap();
+            assert_eq!(answer["started"], "Keep Field Package Rows");
+            let reply = field_rows_completion(app);
+            field_rows_kept(app, reply);
+        });
+    }
+
+    #[test]
+    fn desktop_field_rows_land_after_map_switch() {
+        with_field_rows("desktop_field_rows_land_after_map_switch", |app, _| {
+            run(app, "offline.keepRows", json!({})).unwrap();
+            let reply = field_rows_completion(app);
+            app.run("map.new", json!({"name": "Other"})).unwrap();
+            field_rows_kept(app, reply);
+        });
+    }
+
+    #[test]
+    fn add_data_by_id_lands_on_the_requested_map_as_one_undo_step() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("places.geojson");
+        publish_point(&path, 8.0);
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        app.run("map.new", json!({"name": "Imported sites"})).unwrap();
+        let depth = app.session.undo_depth();
+
+        app.run("layer.addData", json!({"path": path, "stream": false})).unwrap();
+        assert!(app.session.map().layer_by_name("places").is_none(), "the layer was installed before the read landed");
+        assert_eq!(app.session.undo_depth(), depth);
+        landed(&mut app, 60);
+
+        assert_eq!(app.session.map().name, "Imported sites");
+        let layer = app.session.map().layer_by_name("places").unwrap();
+        assert_eq!(layer.dataset.features.len(), 1);
+        assert!(app.session.project.maps[0].layer_by_name("places").is_none());
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert!(app.session.map().layer_by_name("places").is_none());
+    }
+
+    #[test]
+    fn georeference_by_id_lands_the_fit_and_raster_placement() {
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+        let added = app.session.run("layer.addDataBytes", &json!({"fileName": "grid.asc", "data": grid})).unwrap();
+        let id = added["layer"].as_u64().unwrap() as u32;
+        let extent = |app: &RustGisApp| app.session.map().layer(id).unwrap().extent();
+        let original = extent(&app);
+        let depth = app.session.undo_depth();
+        app.reads_off_frame = true;
+
+        let points = json!([[0, 0, 10, 20], [2, 0, 12, 20], [0, 2, 10, 22]]);
+        app.run("raster.gcpFit", json!({"points": points, "leaveOneOut": false})).unwrap();
+        let reply = crate::Slot::default();
+        app.reads.job.as_mut().expect("the fit should land through the read queue").asked.then = Some(Completion::Arrived(reply.clone()));
+        landed(&mut app, 60);
+        let Some(crate::Landed::Ran(Ok(fit))) = reply.lock().unwrap().take() else { panic!("the fit did not land successfully") };
+        assert_eq!(fit["transform"], "affine");
+        assert!(fit["rmse"]["map"].as_f64().unwrap() < 1e-9, "{fit}");
+        assert_eq!(app.session.undo_depth(), depth);
+
+        app.run("raster.georeference", json!({"layer": id, "extent": [10, 20, 12, 22]})).unwrap();
+        assert_eq!(extent(&app), original);
+        landed(&mut app, 60);
+        let placed = extent(&app);
+        assert_eq!([placed.min_x, placed.min_y, placed.max_x, placed.max_y], [10.0, 20.0, 12.0, 22.0]);
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert_eq!(extent(&app), original);
+    }
+
+    #[test]
+    fn whole_run_by_id_lands_model_with_one_undo_step() {
+        let mut app = RustGisApp::with_sample();
+        app.run(
+            "model.new",
+            json!({"name": "Buffer cities", "steps": [{"tool": "buffer", "params": {"input": "Cities", "distance": 100}}]}),
+        )
+        .unwrap();
+        let before: Vec<_> = app.session.map().layers.iter().map(|layer| layer.id).collect();
+        let depth = app.session.undo_depth();
+        app.reads_off_frame = true;
+
+        app.run("model.run", json!({"name": "Buffer cities"})).unwrap();
+        assert_eq!(app.session.map().layers.len(), before.len(), "the model added its output before landing");
+        assert_eq!(app.session.undo_depth(), depth);
+        landed(&mut app, 60);
+        assert_eq!(app.session.map().layers.len(), before.len() + 1);
+        let output = app.session.map().layers.iter().find(|layer| !before.contains(&layer.id)).unwrap();
+        assert_eq!(output.geometry_type(), rustgis_engine::data::GeometryType::Polygon);
+        assert!(!output.dataset.features.is_empty());
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert_eq!(app.session.map().layers.len(), before.len());
+    }
+
+    #[test]
+    fn whole_run_by_id_lands_service_key_error() {
+        let _turn = SERVICE_SIGN_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("not-a-key.json");
+        std::fs::write(&path, "invalid JSON").unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let depth = app.session.undo_depth();
+        let mark = app.session.notice_mark();
+
+        let started = app.run("ee.signIn", json!({"project": "read-job-test", "serviceAccountKey": path}));
+        assert!(started.is_ok(), "the service key was read on the window thread: {started:?}");
+        app.run("map.new", json!({"name": "Other"})).unwrap();
+        landed(&mut app, 60);
+        let failures: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
+        assert_eq!(failures.len(), 1, "the key failure must land after switching maps");
+        assert_eq!(failures[0].command(), Some("ee.signIn"));
+        assert!(failures[0].text.contains("not-a-key.json") && failures[0].text.ends_with("it isn't JSON"), "{failures:?}");
+        assert_eq!(app.session.undo_depth(), depth + 1);
+    }
+
+    #[test]
+    fn whole_run_by_id_lands_service_key_requests_in_order() {
+        let _turn = SERVICE_SIGN_IN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let mark = app.session.notice_mark();
+        for (name, receipt) in [("old-key.json", "started"), ("new-key.json", "waiting")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "invalid JSON").unwrap();
+            let result = app.run("ee.signIn", json!({"project": "read-job-test", "serviceAccountKey": path})).unwrap();
+            assert!(result.get(receipt).is_some(), "{result}");
+        }
+        landed(&mut app, 60);
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].command(), Some("ee.signIn"));
+        assert!(errors[0].text.contains("cancelled or replaced"), "the earlier queued request must be superseded: {errors:?}");
+        assert_eq!(errors[1].command(), Some("ee.signIn"));
+        assert!(errors[1].text.contains("new-key.json") && errors[1].text.ends_with("it isn't JSON"), "{errors:?}");
+    }
+
+    #[test]
+    fn desktop_background_load_all_reads_on_a_thread() {
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
         let dir = std::env::temp_dir().join(format!("rustgis-read-job-all-{}", std::process::id()));
@@ -2378,17 +2676,20 @@ mod tests {
         let path = dir.join("streamed.geojson");
         std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#)
             .unwrap();
-        let id = app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap()
-            as u32;
-        assert_eq!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap()["started"], "Load All Features");
+        let id = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
+        app.session.active_layer = Some(id);
+        assert_eq!(app.run_by_user("layer.loadAll", Value::Null).unwrap()["started"], "Load All Features");
         assert!(app.session.map().layer(id).unwrap().is_streamed());
         landed(&mut app, 60);
         let l = app.session.map().layer(id).unwrap();
         assert!(!l.is_streamed() && l.dataset.features.len() == 1);
 
         // Asked twice, it reads once; another map open when it lands leaves it, and says so.
-        let id = app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"].as_u64().unwrap()
-            as u32;
+        let id = app.session.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
         run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
         assert!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap().get("reading").is_some());
         assert_eq!(app.reads.waiting.len(), 0);
@@ -2714,8 +3015,9 @@ mod tests {
         std::fs::write(&path, json!({"type": "FeatureCollection", "features": [point("A", 8.0), point("B", 9.0)]}).to_string()).unwrap();
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
-        let id =
-            app.run("layer.addData", json!({"path": path, "stream": true, "name": "places"})).unwrap()["layer"].as_u64().unwrap() as u32;
+        let id = app.session.run("layer.addData", &json!({"path": path, "stream": true, "name": "places"})).unwrap()["layer"]
+            .as_u64()
+            .unwrap() as u32;
         assert!(app.session.map().layer(id).unwrap().dataset.features.is_empty(), "nothing read for a view yet");
         app.session.active_layer = Some(id);
         assert_eq!(app.run_by_user("labels.convert", Value::Null).unwrap()["started"], "Convert To Annotation");
@@ -2778,6 +3080,99 @@ mod tests {
             let kept = source::open_bytes("kept.fgb", source::fgb::write(&kept).ok()?, None).ok()?;
             Some(source::Narrowed { source: Box::new(Database(kept)), applied: source::Applied::Exactly })
         }
+    }
+
+    #[test]
+    fn desktop_background_dispatch_covers_declared_commands() {
+        use rustgis_engine::data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType};
+        use rustgis_engine::map::{Layer, design::Elevation, source::SourceLayer};
+
+        // These commands have no direct desktop route. An ID call can still hold the window
+        // (#5705), even if a pane or dialog has a worker for the same command.
+        const EXCEPTIONS: &[(&str, &str)] =
+            &[("share.analyzeGeoLens", "Runs inline by ID (#5705)"), ("share.publishGeoLens", "Runs inline by ID (#5705)")];
+
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        let mut sites = Dataset::new("sites", GeometryType::Point, vec![Field::new("site", FieldType::Integer)]);
+        sites.push(Some(Geometry::Point(Coord::new(0.0, 0.0))), vec![rustgis_engine::data::Value::Int(1)]);
+        let bytes = std::sync::Arc::new(rustgis_engine::data::source::fgb::write(&sites).unwrap());
+        let file = rustgis_engine::data::source::open_shared("sites.fgb", bytes.clone(), None).unwrap();
+        let source = SourceLayer::from_bytes("sites.fgb", bytes, None, Box::new(Database(file)));
+        app.session.map_mut().layers.push(Layer::new_streamed(1, source));
+        let s = &mut app.session;
+        s.run("layer.definitionQuery", &json!({"layer": 1, "where": "site = 1"})).unwrap();
+        s.run("layout.new", &json!({"name": "Page", "page": "a4", "template": "map"})).unwrap();
+        s.run("layout.activate", &json!({"layout": "Page"})).unwrap();
+        let grid = "bmNvbHMgMgpucm93cyAyCnhsbGNvcm5lciAwCnlsbGNvcm5lciAwCmNlbGxzaXplIDEKTk9EQVRBX3ZhbHVlIC05OTk5CjEgMgozIDQK";
+        let dem = s.run("layer.addDataBytes", &json!({"fileName": "grid.asc", "data": grid})).unwrap();
+        let dem_id = dem["layer"].as_u64().unwrap() as u32;
+        let dem = s.map_mut().layer_mut(dem_id).unwrap();
+        let dem_name = dem.name.clone();
+        let raster = dem.raster.as_mut().unwrap();
+        raster.tiled = true;
+        raster.path = Some("grid.tif".into());
+        s.map_mut().editing.settings.elevation = Elevation::Surface(dem_name);
+        s.run("task.new", &json!({"name": "SQL", "steps": [{"title": "Query", "command": "layer.addSql", "params": {"sql": "SELECT 1"}}]}))
+            .unwrap();
+
+        let mut polygon = Dataset::new("Polygon", GeometryType::Polygon, vec![]);
+        let ring = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 0.0)];
+        polygon.push(Some(Geometry::Polygon(vec![vec![ring.into_iter().map(|(x, y)| Coord::new(x, y)).collect()]])), vec![]);
+        let source_id = s.map_mut().add_dataset(polygon.clone());
+        s.run("style.new", &json!({"layer": source_id, "name": "Areas"})).unwrap();
+        s.project.styles[0].labels.default.by.text = Some("$area".into());
+        s.run("style.apply", &json!({"layer": source_id, "name": "Areas"})).unwrap();
+        s.run("layer.copySymbology", &json!({"layer": source_id})).unwrap();
+        let polygon_id = s.map_mut().add_dataset(polygon);
+
+        let mut transect = Dataset::new("Transect", GeometryType::Polyline, vec![]);
+        transect.push(Some(Geometry::Line(vec![vec![Coord::new(0.5, 0.5), Coord::new(1.5, 1.5)]])), vec![]);
+        let transect_id = s.map_mut().add_dataset(transect);
+        s.map_mut().layer_mut(transect_id).unwrap().selection = vec![0];
+
+        app.reads_off_frame = true;
+        app.probe_background_dispatch = true;
+        let mut missing = Vec::new();
+        for command in rustgis_engine::cmd::all().into_iter().filter(|c| c.declares_background_work()) {
+            let id = command.id;
+            // Exercise inputs that make each conditional route eligible.
+            let params = match id {
+                "analysis.lineOfSight" => json!({"layer": dem_id, "from": [0.5, 0.5], "to": [1.5, 1.5]}),
+                "data.convert" => json!({"path": "sites.geojson", "format": "geojson"}),
+                "ee.signIn" => json!({"project": "read-job-test", "serviceAccountKey": "missing.json"}),
+                "script.run" => json!({"script": "edit.addField {\"table\":\"records\",\"name\":\"result\"}"}),
+                "info.fileLayers" => json!({"path": "layers.lpk"}),
+                "layer.addDatabase" => json!({"database": "layers.duckdb"}),
+                "layer.addDataBytes" => json!({"fileName": "grid.asc"}),
+                "layer.addDataText" => json!({"fileName": "grid.asc", "text": "ncols 2"}),
+                "layer.pasteSymbology" => json!({"layer": polygon_id}),
+                "layer.zoomTo" | "layer.loadAll" => json!({"layer": 1}),
+                "layout.frameZoom" => json!({"to": "layer", "layer": 1}),
+                "profile.alongLine" | "profile.alongSelected" => json!({"layer": dem_id, "lines": "Transect"}),
+                "profile.autoComplete" | "profile.create" | "profile.crossSection" => {
+                    json!({"layer": dem_id, "points": [[0.5, 0.5], [1.5, 1.5]]})
+                }
+                "raster.spectral" => json!({"layer": dem_id}),
+                "style.apply" => json!({"layer": polygon_id, "name": "Areas"}),
+                _ => json!({}),
+            };
+            let mut answer = app.run_inner(id, params).unwrap();
+            if answer.is_null() {
+                // Standalone table edits require a table selector.
+                answer = app.run_inner(id, json!({"table": "Table"})).unwrap();
+            }
+            if answer.is_null() {
+                missing.push(id);
+            } else {
+                assert_eq!(answer, json!(id), "desktop dispatch routed the wrong command");
+            }
+        }
+        missing.sort_unstable();
+        assert_eq!(
+            missing,
+            EXCEPTIONS.iter().map(|&(id, _)| id).collect::<Vec<_>>(),
+            "route new background commands through the desktop dispatcher or document an exception, and remove exceptions for commands now routed"
+        );
     }
 
     /// Zoom To Layer on a database read in place with a definition query asks it for the extent
@@ -3398,6 +3793,72 @@ mod tests {
         assert!(app.session.notices.iter().any(|n| n.text.contains("table changed")));
     }
 
+    #[test]
+    fn script_by_id_runs_in_background_and_lands_once() {
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n\n1\n2\n"})).unwrap();
+        app.reads_off_frame = true;
+        let depth = app.session.undo_depth();
+        let params = json!({"script": "edit.addField {\"table\":\"records\",\"name\":\"result\",\"type\":\"long\"}"});
+        assert_eq!(app.run("script.run", params).unwrap()["started"], "Run Script", "by-ID script finished synchronously");
+        assert!(app.session.project.tables[0].dataset.field_index("result").is_none());
+        assert_eq!(app.session.undo_depth(), depth);
+        landed(&mut app, 60);
+        assert!(app.session.project.tables[0].dataset.field_index("result").is_some());
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        app.run("edit.undo", Value::Null).unwrap();
+        assert!(app.session.project.tables[0].dataset.field_index("result").is_none());
+        app.reads.fail_spawn = true;
+        let params = json!({"script": "edit.addField {\"table\":\"records\",\"name\":\"result\"}"});
+        assert!(app.run("script.run", params).unwrap_err().contains("worker could not start"));
+        assert!(app.session.project.tables[0].dataset.field_index("result").is_none());
+        let params = json!({"script": "gp.env {\"crs\":\"EPSG:3857\"}"});
+        assert_eq!(app.run("script.run", params).unwrap()["ran"][0]["command"], "gp.env");
+    }
+
+    #[test]
+    fn script_by_id_keeps_a_refused_prefix_inline() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("cities.geojson");
+        let mut app = RustGisApp::with_sample();
+        app.run("layer.addDataText", json!({"fileName": "records.csv", "text": "n\n1\n2\n"})).unwrap();
+        app.reads_off_frame = true;
+        let export = json!({"layer": "Cities", "path": output});
+        let params = json!({"script": format!("share.exportLayer {export}\nedit.addField {{\"table\":\"records\",\"name\":\"result\",\"type\":\"long\"}}")});
+        let depth = app.session.undo_depth();
+        let mark = app.session.notice_mark();
+        let before = app.session.log.entries().filter(|e| e.command == "script.run").count();
+        assert!(reads::read_ahead(&mut app.session, "script.run", &params).err().unwrap().contains("separate scripts"));
+        assert!(!output.exists());
+        let reply = app.run("script.run", params).unwrap();
+        let steps = reply["ran"].as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0]["command"], "share.exportLayer");
+        assert_eq!(steps[1]["command"], "edit.addField");
+        assert!(output.is_file());
+        assert!(app.session.project.tables[0].dataset.field_index("result").is_some());
+        assert_eq!(app.session.undo_depth(), depth + 1);
+        assert_eq!(app.session.log.entries().filter(|e| e.command == "script.run").count(), before + 1);
+        assert!(app.session.notices_since(mark).iter().all(|n| !n.error));
+    }
+
+    #[test]
+    fn script_by_id_reports_a_landed_failure_once() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let mark = app.session.notice_mark();
+        let depth = app.session.undo_depth();
+        // A recordable first line makes this eligible for a worker even though the script fails.
+        let params = json!({"script": "edit.addField {\"table\":\"missing-test-table\",\"name\":\"result\",\"type\":\"long\"}"});
+        assert_eq!(app.run("script.run", params).expect("by-ID script reported its failure synchronously")["started"], "Run Script");
+        landed(&mut app, 60);
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|n| n.error).collect();
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].command(), Some("script.run"));
+        assert!(errors[0].text.contains("missing-test-table"), "{errors:?}");
+        assert_eq!(app.session.undo_depth(), depth);
+    }
+
     /// The Script pane dispatch prepares table writes off frame and lands them as one undo step.
     #[test]
     fn a_table_script_runs_off_frame() {
@@ -3723,7 +4184,8 @@ mod tests {
                     &mut app,
                     "interpolate",
                     "analysis.interpolate",
-                    json!({"layer":"numbers","field":"n","cellSize":2}),
+                    // "numbers" has one feature selected, too few to interpolate from.
+                    json!({"layer":"other","field":"n","cellSize":2}),
                 );
                 assert!(app.workflow.job.is_some(), "the raster workflow is pending before Similar starts");
             }
@@ -3927,7 +4389,12 @@ mod tests {
         let said = "sign in to Earth Engine first (ee.signIn)";
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
+        let cannot_start = |app: &mut RustGisApp| {
+            assert!(app.run_by_user("ui.taskRecord", Value::Null).unwrap_err().contains("Earth Engine request"));
+            assert!(app.ws.recording.is_none());
+        };
         assert_eq!(app.run("ee.add", p.clone()).unwrap(), json!({"started": "Add Earth Engine Layer"}));
+        cannot_start(&mut app);
         landed(&mut app, 60);
         assert!(app.session.notices.iter().any(|n| n.error && n.text.contains(said)), "{:?}", app.session.notices);
 
@@ -3946,6 +4413,7 @@ mod tests {
         let mark = app.session.notice_mark();
         let composite = json!({"collection": "MODIS/061/MOD11A1", "start": "2026-06-01", "end": "2026-09-01"});
         assert_eq!(app.run_by_user("ee.composite", composite).unwrap(), json!({"started": "Add Earth Engine Composite"}));
+        cannot_start(&mut app);
         landed(&mut app, 60);
         assert!(app.session.notices_since(mark).iter().any(|n| n.error && n.text.contains(said)));
         // Command Search gives no parameters: the map's only layer is renewed.
@@ -3959,11 +4427,13 @@ mod tests {
         app.session.map_mut().tiles = vec![tile];
         let before = app.session.notices.iter().filter(|n| n.text.contains(said)).count();
         assert_eq!(app.run_by_user("ee.renew", Value::Null).unwrap(), json!({"started": "Renew Earth Engine Layer"}));
+        cannot_start(&mut app);
         landed(&mut app, 60);
         assert_eq!(app.session.notices.iter().filter(|n| n.text.contains(said)).count(), before + 1);
 
         app.reads.fail_spawn = true;
         assert!(app.run("ee.add", p).unwrap_err().contains("background worker could not start"));
+        assert_eq!(app.run_by_user("ui.taskRecord", Value::Null).unwrap()["recording"], true);
     }
 
     /// UI and direct relay routing requests run off the window thread, handle queued back-to-back
@@ -4173,8 +4643,8 @@ mod tests {
         let path = dir.path().join("streamed.geojson");
         publish_point(&path, 1.0);
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
-        app.reads_off_frame = true;
         let id = app.run("layer.addData", json!({"path": path, "stream": true})).unwrap()["layer"].as_u64().unwrap() as u32;
+        app.reads_off_frame = true;
         (dir, app, id, path)
     }
 
@@ -4675,6 +5145,113 @@ mod tests {
         assert_eq!(dataset.value(1, 0).to_string(), "not a date");
         assert_eq!(app.session.undo_depth(), depth);
         assert!(app.session.notices.iter().any(|n| n.text.contains("changed after its date preview")));
+    }
+
+    /// A read asked for before Record Task starts leaves no step in the new recording, running or
+    /// queued, and isn't waited for when the recording stops (#5764).
+    #[test]
+    fn a_read_asked_before_a_recording_leaves_no_step_in_it() {
+        let mut app = RustGisApp::with_sample();
+        app.reads_off_frame = true;
+        let add = |layer: &str| json!({"layer": layer, "name": "note", "type": "text"});
+        assert_eq!(run(&mut app, "edit.addField", add("Countries")).unwrap()["started"], "Add Field");
+        assert_eq!(run(&mut app, "edit.addField", add("Lakes")).unwrap()["waiting"], 1);
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert!(recorded_running_name(&app).is_none(), "neither is the recording's");
+        assert_eq!(run(&mut app, "edit.addField", add("Rivers")).unwrap()["waiting"], 2);
+        assert_eq!(recorded_running_name(&app), Some("Add Field"));
+        landed(&mut app, 60);
+        for name in ["Countries", "Lakes", "Rivers"] {
+            let layer = app.session.map().layers.iter().find(|l| l.name == name).unwrap();
+            assert!(layer.dataset.fields.iter().any(|f| f.name == "note"), "{name} has the field");
+        }
+        let steps = app.ws.recording.as_ref().unwrap();
+        assert_eq!(steps.iter().map(|s| s.params["layer"].as_str()).collect::<Vec<_>>(), [Some("Rivers")]);
+        // What is run after them is recorded as before.
+        app.run("layer.rename", json!({"layer": "Cities", "name": "Towns"})).unwrap();
+        assert_eq!(app.ws.recording.as_ref().unwrap().len(), 2);
+    }
+
+    /// Load All asked again in a recording, for a layer a read from before it is loading, is the
+    /// recording's; one asked again after a cancel reads the layer anew (#5807).
+    #[test]
+    fn load_all_asked_again_is_the_recordings_or_replaces_a_cancelled_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streamed.geojson");
+        std::fs::write(&path, r#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[8,47]}}]}"#)
+            .unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let add = |app: &mut RustGisApp| {
+            app.run("layer.addData", json!({"path": path.display().to_string(), "stream": true})).unwrap();
+            landed(app, 60);
+            app.session.active_layer.unwrap()
+        };
+        let id = add(&mut app);
+        assert!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap().get("started").is_some());
+        app.run("ui.taskRecord", json!({})).unwrap();
+        assert!(recorded_running_name(&app).is_none());
+        assert!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap().get("reading").is_some());
+        assert_eq!(recorded_running_name(&app), Some("Load All Features"));
+        landed(&mut app, 60);
+        let commands = |app: &RustGisApp| app.ws.recording.as_ref().unwrap().iter().map(|s| s.command.clone()).collect::<Vec<_>>();
+        assert_eq!(commands(&app), ["layer.loadAll"]);
+
+        // Cancel leaves the run and the one waiting, not the two asked after it.
+        let layers = [add(&mut app), add(&mut app)];
+        let before = commands(&app).len();
+        for id in layers {
+            run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
+        }
+        app.reads.cancel_for_tests();
+        for (id, waiting) in layers.into_iter().zip([1, 2]) {
+            assert_eq!(run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap()["waiting"], waiting);
+        }
+        landed(&mut app, 60);
+        for id in layers {
+            assert!(!app.session.map().layer(id).unwrap().is_streamed(), "{:?}", app.session.notices);
+        }
+        assert_eq!(commands(&app)[before..], ["layer.loadAll", "layer.loadAll"]);
+
+        // So it does when the layer of the run goes after it.
+        for asked_after in [false, true] {
+            let layers = [add(&mut app), add(&mut app)];
+            for id in layers {
+                run(&mut app, "layer.loadAll", json!({"layer": id})).unwrap();
+            }
+            app.reads.cancel_for_tests();
+            app.reads.job.as_mut().unwrap().leave(Gone::Layer);
+            if asked_after {
+                assert_eq!(run(&mut app, "layer.loadAll", json!({"layer": layers[1]})).unwrap()["waiting"], 1);
+            }
+            landed(&mut app, 60);
+            assert_eq!(!app.session.map().layer(layers[1]).unwrap().is_streamed(), asked_after);
+        }
+    }
+
+    /// Nor does it leave what an agent asks after it.
+    #[test]
+    fn a_relay_read_asked_after_cancel_runs() {
+        use std::io::{BufRead, BufReader};
+        let _turn = crate::fetching::turn();
+        let dir = tempfile::tempdir().unwrap();
+        let csv = dir.path().join("first.csv");
+        std::fs::write(&csv, "name,x,y\nA,8,47\n").unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        for _ in 0..2 {
+            run(&mut app, "layer.addData", json!({"path": csv})).unwrap();
+        }
+        app.reads.cancel_for_tests();
+        let p = json!({"expression": {"result": "0", "values": {"0": {"constantValue": 1}}}});
+        let (relay, _grant, client, ahead) = paused_relay(&mut app, relay_command(1, "ee.add", p));
+        admitted(&mut app, ahead, relay.clone());
+        landed(&mut app, 60);
+        assert!(app.session.map().layers.is_empty(), "the two before it were cancelled");
+        let mut text = String::new();
+        BufReader::new(client).read_line(&mut text).unwrap();
+        assert!(text.contains("sign in to Earth Engine first"), "{text}");
+        relay.stop();
     }
 
     /// Stopping Record Task (`ui.taskRecord`) is blocked while a recorded mutating readjob is

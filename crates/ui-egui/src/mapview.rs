@@ -91,6 +91,39 @@ enum DragKind {
         /// The scan it was grabbed on ([`crate::analysispane::georef_drag_target`]): another by the release ends the drag.
         target: Option<(u64, u64, bool, usize)>,
     },
+    /// Moving or scaling the scan Move Scan is on for (#5876): what was grabbed, the box it lay over and the place pressed,
+    /// and the scan ([`crate::analysispane::georef_drag_target`]), which another by the release ends the drag of. It ends on
+    /// release, which lays the scan over the box the drag made.
+    MoveScan {
+        grab: crate::georefscan::Grab,
+        /// The box it lay over, and where its corners were on the screen, when the press landed at `from`.
+        start: [f64; 4],
+        quad: [Pos2; 4],
+        from: Pos2,
+        /// The view it was grabbed in: the corners are on its screen, so another view (a wheel zoom, the arrow keys) drops the drag.
+        view: (rustgis_engine::map::Camera, Rect),
+        layer: u32,
+        target: Option<(u64, u64, bool, usize)>,
+    },
+}
+
+/// The corners of the box a scan lies over, on the screen: none when one can't be placed (off the globe's near side).
+fn scan_quad(app: &RustGisApp, rect: Rect, bbox: [f64; 4]) -> Option<[Pos2; 4]> {
+    let c = crate::georefscan::corners(bbox);
+    Some([
+        lonlat_to_screen(app, rect, c[0])?,
+        lonlat_to_screen(app, rect, c[1])?,
+        lonlat_to_screen(app, rect, c[2])?,
+        lonlat_to_screen(app, rect, c[3])?,
+    ])
+}
+
+/// What a press at `at` grabs of the scan Move Scan is on for (#5876): the scan, what of it, the box it lies over and where
+/// its corners are on the screen.
+fn scan_grab(app: &RustGisApp, rect: Rect, at: Pos2) -> Option<(u32, crate::georefscan::Grab, [f64; 4], [Pos2; 4])> {
+    let (layer, bbox) = crate::analysispane::georef_move_active(app)?;
+    let quad = scan_quad(app, rect, bbox)?;
+    Some((layer, crate::georefscan::grab_at(quad, at)?, bbox, quad))
 }
 
 /// Graphic shapes drawn by dragging rather than clicking.
@@ -126,6 +159,8 @@ pub struct Popup {
     since: web_time::Instant,
     pixel_read: Option<crate::Slot<Result<rustgis_engine::cmd::reads::Read, String>>>,
     pixel_control: std::sync::Arc<rustgis_engine::analysis::control::Control>,
+    /// The area it was last drawn in: another result is another area.
+    area: Option<egui::Id>,
 }
 
 /// Non-owning identity of a layer shown in an open Identify popup: `rows` is a `Weak` handle so
@@ -208,6 +243,7 @@ impl Popup {
             since: web_time::Instant::now(),
             pixel_read: None,
             pixel_control: rustgis_engine::analysis::control::Control::stoppable(),
+            area: None,
         }
     }
 
@@ -2387,6 +2423,12 @@ fn paint_map(app: &mut RustGisApp, ui: &mut Ui, rect: Rect, ppp: f32, time: f64)
                 for error in f.tile_errors.drain(..) {
                     say_tile_error(&mut app.map.tile_errors, &mut app.session, error);
                 }
+                // Only from a frame of this view of the map as it is: a scene standing in for a
+                // changed map, or placed for the camera or size it was drawn for, would count
+                // other layers or tiles, and the kind is said once.
+                if app.map.key.is_some_and(|k| (k.rev, k.map) == (key.rev, key.map)) && f.camera == cam && gf.size == [w, h] {
+                    say_once(&mut app.map.tile_errors, &mut app.session, f.elevation.drain(..));
+                }
                 // A layer no longer drawn live (its style turned out to draw more than raster
                 // tiles): the map is drawn again, as tiles arriving would draw it.
                 if declined && app.map.live_rev.take().is_some() {
@@ -2696,9 +2738,20 @@ pub(crate) fn say_tile_error(said: &mut std::collections::HashSet<String>, sessi
 /// seen: read after each frame it shows, with what its workers' frames handed over.
 fn say_approximations(app: &mut RustGisApp) {
     let relays = [&app.map.tilt_settle.relay, &app.map.motion_frame.relay, &app.map.tilt_drape.relay];
-    for (kind, e) in rustgis_engine::render::take_approximations(&relays) {
-        if app.map.tile_errors.insert(rustgis_engine::render::notice_key(&kind)) {
-            app.session.say_warning(e);
+    let said = rustgis_engine::render::take_approximations(&relays);
+    say_once(&mut app.map.tile_errors, &mut app.session, said);
+}
+
+/// Says each notice of a kind not said in this project yet; `said` is the map view's
+/// [`MapView::tile_errors`].
+fn say_once(
+    said: &mut std::collections::HashSet<String>,
+    session: &mut rustgis_engine::Session,
+    notices: impl IntoIterator<Item = (String, rustgis_engine::data::loss::Note)>,
+) {
+    for (kind, e) in notices {
+        if said.insert(rustgis_engine::render::notice_key(&kind)) {
+            session.say_warning(e);
         }
     }
 }
@@ -3650,8 +3703,13 @@ fn radius_panel(app: &mut RustGisApp, ui: &Ui, rect: Rect) {
 /// Clicks on the radius entry belong to its own area.
 fn selection_interact(app: &mut RustGisApp, ui: &Ui, resp: &egui::Response, rect: Rect) {
     let tool = app.session.tool;
-    // While a shortcut is being captured, Escape cancels the capture, not the sketch.
-    if !app.ui.shortcut_editor.capturing() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    // While a shortcut is being captured, Escape cancels the capture, not the sketch. In a text box
+    // it is the box's (#5376), unless a drag is under way, which would otherwise select on release.
+    let dragging = app.map.drag.is_some_and(|(_, kind)| matches!(kind, DragKind::SelectLasso | DragKind::SelectRadius));
+    if !app.ui.shortcut_editor.capturing()
+        && (dragging || !crate::widgets::text_box_has_escape(ui.ctx()))
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
         app.map.cancel_sketch();
         return;
     }
@@ -4135,10 +4193,26 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.camera_moved = true;
             app.map.last_interaction = time;
         }
+        // The view moves under the pointer: no mark is hovered (#5794).
+        if crate::analysispane::georef_set_hover(app, None) {
+            ui.ctx().request_repaint();
+        }
         cancel_changed_selection(app, rect);
         return;
     }
     cancel_changed_selection(app, rect);
+    // Move Scan ends with what it needs (#5876); its drag ends with the button (below), Esc, egui no longer holding it, or another
+    // scan's pixels (an Undo, another layer).
+    crate::analysispane::georef_move_settle(app);
+    if let Some((_, DragKind::MoveScan { target, layer, view, .. })) = app.map.drag
+        && (ui.input(|i| i.key_pressed(egui::Key::Escape))
+            || view != (app.session.map().camera, rect)
+            || !(resp.dragged() || resp.drag_started() || resp.drag_stopped())
+            || target != crate::analysispane::georef_drag_target(app)
+            || crate::analysispane::georef_move_active(app).is_none_or(|(id, _)| id != layer))
+    {
+        app.map.drag = None;
+    }
     // A mark's drag ends with the button (below). Esc, or egui no longer holding the drag (another tool took it), drops it.
     if let Some((_, DragKind::GeorefMark { target, .. })) = app.map.drag
         && (ui.input(|i| i.key_pressed(egui::Key::Escape))
@@ -4146,6 +4220,27 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             || target != crate::analysispane::georef_drag_target(app))
     {
         app.map.drag = None;
+    }
+    // The mark under the pointer is the row the Georeference table shows hovered (#5794); none while anything is dragged.
+    let over = if app.map.drag.is_none() { resp.hover_pos() } else { None };
+    let hit = over.and_then(|at| crate::analysispane::georef_mark_at(app, at, |c| lonlat_to_screen(app, rect, c)));
+    if crate::analysispane::georef_set_hover(app, hit) {
+        // The table drew before the map this frame: one more frame shows the row.
+        ui.ctx().request_repaint();
+    }
+    if matches!(app.map.drag, Some((_, DragKind::MoveScan { .. }))) {
+        ui.ctx().request_repaint();
+    }
+    // The pointer over the scan Move Scan is on for shows what a press would grab (#5876).
+    if app.map.drag.is_none()
+        && let Some(at) = resp.hover_pos()
+        && let Some((_, grab, _, _)) = scan_grab(app, rect, at)
+    {
+        ui.ctx().set_cursor_icon(match grab {
+            crate::georefscan::Grab::Body => egui::CursorIcon::Grab,
+            crate::georefscan::Grab::Corner(0 | 2) => egui::CursorIcon::ResizeNeSw,
+            crate::georefscan::Grab::Corner(_) => egui::CursorIcon::ResizeNwSe,
+        });
     }
     if selection_tool(tool) && !middle && !app.map.drag.is_some_and(|(_, k)| matches!(k, DragKind::Pan | DragKind::Turn)) {
         selection_interact(app, ui, resp, rect);
@@ -4203,6 +4298,22 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             .flatten()
         {
             DragKind::GeorefMark { row, map, target: crate::analysispane::georef_drag_target(app) }
+        // The scan Move Scan is on for, pressed on (a mark above is grabbed first), is moved or scaled: with the primary button
+        // only, as another button's drag (Back, Forward) lays nothing.
+        } else if let Some((layer, grab, start, quad)) =
+            (plain_grab && resp.drag_started_by(egui::PointerButton::Primary) && !touch && !crate::pluginpanel::picks_box(app))
+                .then(|| scan_grab(app, rect, origin))
+                .flatten()
+        {
+            DragKind::MoveScan {
+                grab,
+                start,
+                quad,
+                from: origin,
+                view: (app.session.map().camera, rect),
+                layer,
+                target: crate::analysispane::georef_drag_target(app),
+            }
         } else if middle {
             crate::boxedit::cancel(app);
             crate::circleedit::cancel(app);
@@ -4447,6 +4558,27 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
         return;
     }
     if resp.drag_stopped()
+        && let Some((_, DragKind::MoveScan { grab, start, quad, from, layer, .. })) = app.map.drag
+    {
+        app.map.drag = None;
+        let at = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()));
+        // egui ends a drag on Esc with the button still down: that is a cancel, not a drop.
+        let released = resp.drag_stopped_by(egui::PointerButton::Primary) && !ui.input(|i| i.pointer.primary_down());
+        if let Some(now) = at.filter(|_| released)
+            && let Some(made) = crate::georefscan::dragged_quad(grab, quad, from, now)
+        {
+            match crate::georefscan::box_of(made, |p| screen_to_lonlat(app, rect, p)) {
+                Some(bbox) if bbox != start => crate::analysispane::georef_move_scan_to(app, layer, bbox),
+                Some(_) => {}
+                None => {
+                    app.workflow.error =
+                        Some(tl!("The scan can't be laid there: its box would be off the map or past its latitude limit").to_string())
+                }
+            }
+        }
+        return;
+    }
+    if resp.drag_stopped()
         && let Some((_, DragKind::GeorefMark { row, map, .. })) = app.map.drag
     {
         app.map.drag = None;
@@ -4624,6 +4756,15 @@ fn interact(app: &mut RustGisApp, ui: &mut Ui, resp: &egui::Response, rect: Rect
             app.map.split_mode = false;
             let _ = app.run("edit.split", json!({"lon": c.x, "lat": c.y}));
             return;
+        }
+        // A click on a mark of the Georeference table's rows selects its row (#5794), as a drag of it moves it.
+        if matches!(tool, Tool::Explore | Tool::Select) && !middle && !shift && !ctrl {
+            let hit = crate::analysispane::georef_mark_at(app, p, |c| lonlat_to_screen(app, rect, c));
+            if crate::analysispane::georef_click_mark(app, hit) {
+                // The table drew before this click: one more frame shows the selected row.
+                ui.ctx().request_repaint();
+                return;
+            }
         }
         // A click anywhere on a text graphic's text selects it, not only on its anchor; on the
         // one already selected, it brings back the Format pane closed over it (#516). Shift and
@@ -5069,6 +5210,16 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
     crate::workspacepanes::paint_cursor(app, p, t, |c| lonlat_to_screen(app, rect, c));
     // The Georeference table's rows, each under its own number.
     crate::georefmarks::paint(app, p, |c| lonlat_to_screen(app, rect, c));
+    // The scan Move Scan is on for: the box it lies over, and the one a drag of it makes while the button is down (#5876).
+    if let Some((_, bbox)) = crate::analysispane::georef_move_active(app) {
+        let made = match (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
+            (Some((_, DragKind::MoveScan { grab, quad, from, .. })), Some(at)) => crate::georefscan::dragged_quad(grab, quad, from, at),
+            _ => None,
+        };
+        if let Some(quad) = made.or_else(|| scan_quad(app, rect, bbox)) {
+            crate::georefscan::paint(p, quad, made.is_some());
+        }
+    }
     // The point being dragged follows the pointer, in its own color.
     if let (Some((_, DragKind::GeorefMark { map, .. })), Some(at)) = (app.map.drag, p.ctx().input(|i| i.pointer.latest_pos())) {
         p.circle_stroke(at, 8.0, Stroke::new(2.0, if map { crate::georefmarks::MAP } else { crate::georefmarks::IMAGE }));
@@ -5252,9 +5403,14 @@ fn overlays(app: &mut RustGisApp, ui: &mut Ui, p: &egui::Painter, rect: Rect, t:
                         "Area cannot be measured: ring winds beyond one whole surface · Perimeter {perimeter}",
                         &[("perimeter", &crate::measure_units::distance(perimeter, app.ui.measurement_imperial))],
                     )
-                } else if !engineering && rustgis_engine::geom::ring_loop_is_refused(&ring) {
+                } else if !engineering && body.is_earth() && rustgis_engine::geom::ring_loop_is_refused(&ring) {
                     crate::i18n::fmt(
                         "Area cannot be measured: the ring goes around a pole with two sides each about half the Earth, or winds around it more than 16 times · Perimeter {perimeter}",
+                        &[("perimeter", &crate::measure_units::distance(perimeter, app.ui.measurement_imperial))],
+                    )
+                } else if !area.is_finite() {
+                    crate::i18n::fmt(
+                        "Area cannot be measured from these coordinates · Perimeter {perimeter}",
                         &[("perimeter", &crate::measure_units::distance(perimeter, app.ui.measurement_imperial))],
                     )
                 } else {
@@ -5849,7 +6005,26 @@ fn popup(app: &mut RustGisApp, ui: &mut Ui, rect: Rect) {
     // the next popup mustn't start from the last one's.
     let key = (&layer, &title, attrs.len());
     let mut drawn = None;
-    egui::Area::new(egui::Id::unique(("identify_popup", key))).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+    // In the windows' layer, not above it, so a dialog covers it, whichever opened first (#5850).
+    let area = egui::Id::unique(("identify_popup", key));
+    let last = app.map.popup.as_mut().and_then(|p| p.area.replace(area));
+    if let Some(which) = app.dialogs.open {
+        let layer = |id| egui::LayerId::new(egui::Order::Middle, id);
+        // A new area goes on top of egui's windows. The dialog is raised over it unless it takes
+        // the place of one the user had brought over the dialog.
+        let new = !ui.ctx().memory(|m| m.areas().visible_last_frame(&layer(area)));
+        let was_over = last.filter(|last| *last != area).is_some_and(|last| {
+            let dialog = crate::dialogs::window_layer(which);
+            ui.ctx().memory(|m| {
+                let at = |l| m.layer_ids().position(|x| x == l);
+                at(layer(last)) > at(dialog)
+            })
+        });
+        if new && !was_over {
+            app.dialogs.raise_in = 2;
+        }
+    }
+    egui::Area::new(area).fixed_pos(pos).order(egui::Order::Middle).show(ui.ctx(), |ui| {
         let frame = egui::Frame::NONE
             .fill(t.menu)
             .stroke(Stroke::new(1.0, t.border_strong))
@@ -8918,6 +9093,190 @@ mod tests {
         h.state().session.map().layer_by_name("Points").unwrap().selection.clone()
     }
 
+    /// #5850: a dialog opened after the feature pop-up is drawn over it.
+    #[test]
+    fn a_dialog_opened_after_the_pop_up_covers_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        let dialog = egui::Id::unique(("dialog", "goToXY"));
+        // Twice over, as a dialog opened before keeps its place among egui's windows.
+        for round in 0..2 {
+            h.state_mut().run("ui.identify", json!({"lon": 2.0, "lat": 2.0})).unwrap();
+            for _ in 0..4 {
+                h.step();
+            }
+            let close = h.get_by_label("×").rect().center();
+            let pop_up = h.ctx.layer_id_at(close).expect("the pop-up");
+            h.state_mut().dialogs.open = Some("goToXY");
+            for _ in 0..4 {
+                h.step();
+            }
+            let areas = |id| h.ctx.memory(|m| m.area_rect(id)).expect("shown");
+            let both = areas(pop_up.id).intersect(areas(dialog));
+            assert!(both.is_positive(), "round {round}: they overlap");
+            assert_eq!(h.ctx.layer_id_at(both.center()).map(|l| l.id), Some(dialog), "round {round}");
+            h.state_mut().dialogs.open = None;
+            h.state_mut().map.popup = None;
+            for _ in 0..4 {
+                h.step();
+            }
+        }
+    }
+
+    /// #5850, the other way round: a pop-up opened beside a dialog goes under it, and a click
+    /// on the pop-up still brings it forward.
+    #[test]
+    fn a_pop_up_opened_while_a_dialog_is_up_goes_under_it() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        let dialog = egui::Id::unique(("dialog", "goToXY"));
+        h.state_mut().dialogs.open = Some("goToXY");
+        for _ in 0..4 {
+            h.step();
+        }
+        h.state_mut().run("ui.identify", json!({"lon": 2.0, "lat": 2.0})).unwrap();
+        for _ in 0..6 {
+            h.step();
+        }
+        let close = h.get_all_by_label("×").map(|n| n.rect().center()).collect::<Vec<_>>();
+        let areas = |h: &egui_kittest::Harness<'_, RustGisApp>, id| h.ctx.memory(|m| m.area_rect(id)).expect("shown");
+        let pop_up = close
+            .iter()
+            .filter_map(|at| h.ctx.layer_id_at(*at))
+            .find(|l| l.id != dialog)
+            .expect("the pop-up's close button clear of the dialog");
+        let both = areas(&h, pop_up.id).intersect(areas(&h, dialog));
+        assert!(both.is_positive(), "they overlap");
+        assert_eq!(h.ctx.layer_id_at(both.center()).map(|l| l.id), Some(dialog));
+        // A click on a part of the pop-up the dialog doesn't cover.
+        let rect = areas(&h, pop_up.id);
+        let clear = pos2(rect.center().x, rect.max.y - 4.0);
+        assert!(!areas(&h, dialog).contains(clear), "{clear:?}");
+        selection_pointer(&mut h, clear, Some(true), egui::Modifiers::NONE);
+        selection_pointer(&mut h, clear, Some(false), egui::Modifiers::NONE);
+        h.step();
+        assert_eq!(h.ctx.layer_id_at(both.center()), Some(pop_up), "clicked, it comes forward and stays");
+    }
+
+    /// #5376: Escape in a text box is the box's: the outline being drawn on the map stays.
+    #[test]
+    fn escape_in_a_text_box_leaves_the_outline_being_drawn() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool": "selectPolygon"})).unwrap();
+        h.step();
+        for point in [[0., 0.], [3., 0.], [3., 3.]] {
+            selection_click(&mut h, point);
+        }
+        assert_eq!(h.state().map.sketch_len(), 3);
+        h.get_by_role_and_label(Role::TextInput, "Search the map").focus();
+        h.step();
+        h.event(egui::Event::Text("par".into()));
+        h.step();
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert_eq!(h.state().map.sketch_len(), 3, "the box's Escape");
+        h.step();
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert_eq!(h.state().map.sketch_len(), 0, "outside the box, Escape still drops the outline");
+
+        // A click on the map takes the focus from the box, so Escape is the map's again.
+        // That Escape also went back to Pan.
+        h.step();
+        h.state_mut().run("tool.set", json!({"tool": "selectPolygon"})).unwrap();
+        h.step();
+        selection_click(&mut h, [0., 0.]);
+        assert_eq!(h.state().map.sketch_len(), 1);
+        h.get_by_role_and_label(Role::TextInput, "Search the map").focus();
+        h.step();
+        selection_click(&mut h, [3., 0.]);
+        assert_eq!(h.state().map.sketch_len(), 2);
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert_eq!(h.state().map.sketch_len(), 0, "after a click on the map");
+    }
+
+    /// A drag under way keeps its Escape, whatever has the focus: letting go must select nothing.
+    #[test]
+    fn escape_drops_a_selection_drag_while_a_text_box_has_the_focus() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut h = selection_harness();
+        h.state_mut().run("tool.set", json!({"tool": "selectLasso"})).unwrap();
+        h.step();
+        let from = selection_screen(&h, [0., 0.]);
+        selection_pointer(&mut h, from, Some(true), egui::Modifiers::NONE);
+        for point in [[3., 0.], [3., 3.], [0., 3.]] {
+            let at = selection_screen(&h, point);
+            selection_pointer(&mut h, at, None, egui::Modifiers::NONE);
+        }
+        assert!(h.state().map.drag.is_some());
+        h.get_by_role_and_label(Role::TextInput, "Search the map").focus();
+        h.step();
+        h.key_press(egui::Key::Escape);
+        h.step();
+        assert!(h.state().map.drag.is_none(), "Escape drops the drag");
+        let at = selection_screen(&h, [0., 3.]);
+        selection_pointer(&mut h, at, Some(false), egui::Modifiers::NONE);
+        h.step();
+        assert!(selection_rows(&h).is_empty(), "{:?}", selection_rows(&h));
+    }
+
+    /// The dialogs with windows of their own are raised over a new pop-up too (#5850).
+    #[test]
+    fn a_pop_up_goes_under_the_dialogs_with_windows_of_their_own() {
+        for (which, window) in [("calculateGeometry", "geometry_calculator_compact"), ("publicationWizard", "publication_wizard")] {
+            let mut h = selection_harness();
+            let window = egui::Id::unique(window);
+            h.state_mut().run("ui.dialog", json!({"name": which})).unwrap();
+            for _ in 0..4 {
+                h.step();
+            }
+            assert_eq!(h.state().dialogs.open, Some(which), "{which} stays open");
+            h.state_mut().run("ui.identify", json!({"lon": 2.0, "lat": 2.0})).unwrap();
+            for _ in 0..6 {
+                h.step();
+            }
+            let layers: Vec<_> = h.ctx.memory(|m| m.layer_ids().collect());
+            let at = |id: egui::Id| layers.iter().position(|l| l.id == id);
+            let pop_up = layers.iter().rposition(|l| l.id == egui::Id::unique(("identify_popup", ("Points", "<Null>", 2usize))));
+            let dialog = at(window).unwrap_or_else(|| panic!("{which}: no window"));
+            assert!(pop_up.expect("the pop-up") < dialog, "{which}: {layers:?}");
+        }
+    }
+
+    /// Stepping to another result makes another area of the same pop-up: it stays on the side of
+    /// the dialog the pop-up was on.
+    #[test]
+    fn a_pop_up_keeps_its_side_of_a_dialog_from_result_to_result() {
+        let mut h = selection_harness();
+        let dialog = egui::LayerId::new(egui::Order::Middle, egui::Id::unique(("dialog", "goToXY")));
+        h.state_mut().dialogs.open = Some("goToXY");
+        let result = |name: &str| json!({"layer": name, "attributes": {"name": name}});
+        let info = json!({"results": [result("One"), result("Two"), result("Three")]});
+        let (map, opened) = (h.state().session.project.active_map, h.state().session.opened);
+        h.state_mut().map.popup = Some(Popup::new(info, Coord::new(2.0, 2.0), map, opened));
+        // Whether the pop-up, showing result `index`, is over the dialog.
+        let over = |h: &mut egui_kittest::Harness<'_, RustGisApp>, index: usize, layer: &str| {
+            h.state_mut().map.popup.as_mut().unwrap().index = index;
+            for _ in 0..5 {
+                h.step();
+            }
+            let layers: Vec<_> = h.ctx.memory(|m| m.layer_ids().collect());
+            let shown = h.state().map.popup.as_ref().unwrap().area.expect("drawn");
+            let at = |id| layers.iter().position(|l| l.id == id).unwrap_or_else(|| panic!("{layer}: {layers:?}"));
+            at(shown) > at(dialog.id)
+        };
+        assert!(!over(&mut h, 0, "One"), "opened beside the dialog");
+        assert!(!over(&mut h, 1, "Two"), "still under it");
+        let shown = h.state().map.popup.as_ref().unwrap().area.unwrap();
+        h.ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, shown));
+        h.step();
+        assert!(over(&mut h, 2, "Three"), "brought forward, it stays there");
+    }
+
     #[test]
     fn annotation_points_draw_select_reclassify_and_round_trip() {
         use egui_kittest::kittest::Queryable;
@@ -9047,6 +9406,232 @@ mod tests {
         app.run("edit.enable", json!({"on":false})).unwrap();
         assert!(app.map.sketch.is_empty());
         assert!(app.session.notices_since(mark).iter().any(|n| n.text.contains("Editing was turned off")));
+    }
+
+    /// #5794: the pointer over a mark of the Georeference table emphasises its row, a click on it selects the row (and stays
+    /// when the pointer leaves, or a click lands on nothing), and a click on another mark takes the selection.
+    #[test]
+    fn hovering_and_clicking_a_georeference_mark_emphasises_its_row() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: -1.0, origin_y: 5.0, pixel_width: 0.1, pixel_height: -0.1 };
+        let r = Raster::new("scan", 60, 60, vec![vec![0.0; 3600]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        let id = h.state_mut().session.map_mut().add_raster("scan", rustgis_engine::map::RasterLayer::from_path(r, "x.tif"));
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        h.state_mut().workflow.georef.push((true, ["20".into(), "30".into(), "1".into(), "2".into()]));
+        h.state_mut().workflow.georef.push((true, ["40".into(), "30".into(), "3".into(), "2".into()]));
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        let (first, second) = (screen(&h, Coord::new(1.05, 1.95)), screen(&h, Coord::new(3.05, 1.95)));
+        let nothing = screen(&h, Coord::new(2.05, 3.9));
+        let primary = egui::PointerButton::Primary;
+        let emphasis = |h: &egui_kittest::Harness<'_, RustGisApp>| crate::analysispane::georef_emphasis(h.state());
+        assert!(emphasis(&h).is_empty());
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "the pointer over a mark");
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert!(emphasis(&h).is_empty(), "and off it");
+        let click = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        click(&mut h, first);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [0], "a click on a mark selects its row, and it stays when the pointer leaves");
+        click(&mut h, nothing);
+        assert_eq!(emphasis(&h), [0], "a click on the empty map keeps it");
+        click(&mut h, second);
+        h.event(egui::Event::PointerMoved(nothing));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "another mark takes it");
+        // A right-button drag turns or pans the map: the hover ring of the mark it started on goes (the selection stays).
+        h.event(egui::Event::PointerMoved(first));
+        h.step();
+        assert_eq!(emphasis(&h), [0, 1]);
+        let secondary = egui::PointerButton::Secondary;
+        h.event(egui::Event::PointerButton { pos: first, button: secondary, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(30., -10.)));
+        h.step();
+        h.event(egui::Event::PointerMoved(first + vec2(60., -20.)));
+        h.step();
+        assert_eq!(emphasis(&h), [1], "no hover ring while the map is dragged");
+    }
+
+    /// #5876: with Move Scan on, a drag on the scan moves it, a drag on a corner scales it from the opposite one, Esc drops a drag
+    /// and Undo takes a move back; a drag off the scan pans the map as before. Each move is one `raster.moveScan`.
+    #[test]
+    fn move_scan_drags_the_scan_and_its_corners() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.025, pixel_height: -0.05 };
+        let mut r = Raster::new("page", 40, 20, vec![vec![0.0; 800]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.georeferenced = false;
+        r.place([0.0, 0.0, 4.0, 2.0]).unwrap();
+        let mut layer = rustgis_engine::map::RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([0.0, 0.0, 4.0, 2.0]);
+        let id = h.state_mut().session.map_mut().add_raster("page", layer);
+        // The Explore tool pans with a drag (the harness starts on a selection tool); choosing a tool ends Move Scan.
+        h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let screen = |h: &egui_kittest::Harness<'_, RustGisApp>, c| lonlat_to_screen(h.state(), rect, c).unwrap();
+        let placement = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap().placement.unwrap()
+        };
+        let primary = egui::PointerButton::Primary;
+        let press = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: true, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        let release = |h: &mut egui_kittest::Harness<'_, RustGisApp>, at: egui::Pos2| {
+            h.event(egui::Event::PointerMoved(at));
+            h.step();
+            h.event(egui::Event::PointerButton { pos: at, button: primary, pressed: false, modifiers: egui::Modifiers::NONE });
+            h.step();
+        };
+        let drag = |h: &mut egui_kittest::Harness<'_, RustGisApp>, from: egui::Pos2, to: egui::Pos2| {
+            press(h, from);
+            h.event(egui::Event::PointerMoved(from + (to - from) * 0.5));
+            h.step();
+            release(h, to);
+        };
+        let start = placement(&h);
+        assert_eq!(start, [0.0, 0.0, 4.0, 2.0]);
+
+        // The scan, grabbed by its middle, follows the pointer on the screen: each corner moves by what the pointer did.
+        let corners_on_screen = |h: &egui_kittest::Harness<'_, RustGisApp>| {
+            let b = placement(h);
+            crate::georefscan::corners(b).map(|c| screen(h, c))
+        };
+        let before = corners_on_screen(&h);
+        let (from, to) = (screen(&h, Coord::new(2.0, 1.0)), screen(&h, Coord::new(2.0, 1.0)) + vec2(60.0, -30.0));
+        drag(&mut h, from, to);
+        let moved = placement(&h);
+        assert!(h.state().map.drag.is_none());
+        for (was, now) in before.iter().zip(corners_on_screen(&h)) {
+            assert!((now - (*was + (to - from))).length() < 1.0, "{was:?} -> {now:?}");
+        }
+        assert_eq!(h.state().workflow.error, None);
+
+        // Its north-east corner, pulled out, scales it from the south-west corner, which stays, and keeps its look.
+        let at = corners_on_screen(&h);
+        drag(&mut h, at[2], at[2] + vec2(40.0, -20.0));
+        let scaled = placement(&h);
+        let now = corners_on_screen(&h);
+        assert!((now[0] - at[0]).length() < 1.0, "the opposite corner stays: {:?} {:?}", at[0], now[0]);
+        let (was, is) = ((at[2] - at[0]), (now[2] - now[0]));
+        assert!(is.length() > was.length(), "{scaled:?}");
+        assert!((is.x / is.y - was.x / was.y).abs() < 1e-3, "the shape is kept on the screen");
+
+        // One Undo step per drag.
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(placement(&h), moved);
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(placement(&h), start);
+
+        // The view changing under a drag (a wheel zoom) drops it: its corners were on another screen.
+        let from = screen(&h, Coord::new(2.0, 1.0));
+        press(&mut h, from);
+        h.event(egui::Event::PointerMoved(from + vec2(10.0, 0.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::MoveScan { .. }))));
+        h.state_mut().session.map_mut().camera.res *= 0.5;
+        h.step();
+        assert!(h.state().map.drag.is_none(), "the view changed");
+        release(&mut h, from + vec2(10.0, 0.0));
+        assert_eq!(placement(&h), start, "nothing was laid anywhere");
+        assert!(crate::analysispane::georef_move_active(h.state()).is_some(), "the mode stays");
+        h.state_mut().session.map_mut().camera.res *= 2.0;
+        h.step();
+
+        // Esc drops a drag under way: nothing is written when the button comes up.
+        let from = screen(&h, Coord::new(2.0, 1.0));
+        press(&mut h, from);
+        h.event(egui::Event::PointerMoved(from + vec2(50.0, 0.0)));
+        h.step();
+        assert!(matches!(h.state().map.drag, Some((_, DragKind::MoveScan { .. }))));
+        h.event(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        h.step();
+        assert!(h.state().map.drag.is_none(), "Esc drops the drag");
+        release(&mut h, from + vec2(50.0, 0.0));
+        assert_eq!(placement(&h), start);
+        // Esc is the Explore tool's key too, so it ends Move Scan with the drag.
+        assert!(crate::analysispane::georef_move_active(h.state()).is_none());
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        h.step();
+
+        // A drag off the scan pans the map and leaves the scan where it is.
+        let center = h.state().session.map().camera.center;
+        let off = screen(&h, Coord::new(-0.6, 3.5));
+        drag(&mut h, off, off + vec2(40.0, 0.0));
+        assert_ne!(h.state().session.map().camera.center, center, "the map pans");
+        assert_eq!(placement(&h), start);
+
+        // Turned off, a drag on the scan pans as well.
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        assert!(crate::analysispane::georef_move_active(h.state()).is_none());
+        let center = h.state().session.map().camera.center;
+        let on = screen(&h, Coord::new(2.0, 1.0));
+        drag(&mut h, on, on + vec2(40.0, 0.0));
+        assert_ne!(h.state().session.map().camera.center, center);
+        assert_eq!(placement(&h), start);
+    }
+
+    /// #5876: only the primary button moves the scan: a drag with another button (Back, Forward) pans as before and never
+    /// lays the scan anywhere.
+    #[test]
+    fn move_scan_ignores_a_drag_of_another_button() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let mut h = selection_harness();
+        let gt = GeoTransform { origin_x: 0.0, origin_y: 1.0, pixel_width: 0.025, pixel_height: -0.05 };
+        let mut r = Raster::new("page", 40, 20, vec![vec![0.0; 800]], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        r.georeferenced = false;
+        r.place([0.0, 0.0, 4.0, 2.0]).unwrap();
+        let mut layer = rustgis_engine::map::RasterLayer::from_path(r, "page.tif");
+        layer.placement = Some([0.0, 0.0, 4.0, 2.0]);
+        let id = h.state_mut().session.map_mut().add_raster("page", layer);
+        h.state_mut().run("tool.set", json!({"tool": "explore"})).unwrap();
+        h.state_mut().run_ui("ui.georeference", &json!({"layer": id})).unwrap();
+        crate::analysispane::georef_toggle_move(h.state_mut());
+        for _ in 0..6 {
+            h.step();
+        }
+        let rect = h.state().map.view_rect.unwrap().0;
+        let from = lonlat_to_screen(h.state(), rect, Coord::new(2.0, 1.0)).unwrap();
+        let back = egui::PointerButton::Extra1;
+        h.event(egui::Event::PointerMoved(from));
+        h.event(egui::Event::PointerButton { pos: from, button: back, pressed: true, modifiers: egui::Modifiers::NONE });
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(30.0, 0.0)));
+        h.step();
+        h.event(egui::Event::PointerMoved(from + vec2(60.0, 0.0)));
+        h.step();
+        assert!(!matches!(h.state().map.drag, Some((_, DragKind::MoveScan { .. }))), "not a scan drag");
+        h.event(egui::Event::PointerButton { pos: from + vec2(60.0, 0.0), button: back, pressed: false, modifiers: egui::Modifiers::NONE });
+        h.step();
+        let placed = h.state().session.map().layer(id).unwrap().raster.as_ref().unwrap().placement.unwrap();
+        assert_eq!(placed, [0.0, 0.0, 4.0, 2.0], "nothing was laid anywhere");
     }
 
     /// #5493: an image mark of the Georeference table, grabbed and let go on another place of the scan, moves its row to
@@ -11612,6 +12197,111 @@ mod tests {
         // Drawn here once the size holds.
         let drawn = (0..2).find_map(|_| frame(&mut here, 400.0)).expect("the resized frame drawn here");
         assert!(landed == drawn, "the worker's resized frame differs from the one drawn here");
+    }
+
+    /// Each change to a tilted map's terrain water (set, glint, shore, level, another layer, off,
+    /// Undo and Redo, and a project opened with water) is drawn off the UI thread, the frame on
+    /// screen standing in, and the frame that lands is of the map as it now is: never a picture of
+    /// the water before the change.
+    #[test]
+    fn a_change_to_terrain_water_settles_off_frame() {
+        use rustgis_engine::data::raster::{ColorHint, Crs, GeoTransform, Raster};
+        let ctx = egui::Context::default();
+        let time = std::cell::Cell::new(10.0);
+        // The map's picture when a frame drew one.
+        let frame = |app: &mut RustGisApp| {
+            time.set(time.get() + 1.0);
+            let input = egui::RawInput { time: Some(time.get()), ..Default::default() };
+            let before = app.map.last_render;
+            let mut output = ctx.run_ui(input, |ui| {
+                ui.set_max_size(vec2(300.0, 200.0));
+                main_view(app, ui, &Tokens::light());
+            });
+            let id = app.map.texture.as_ref().map(|t| t.id());
+            let image = id.and_then(|id| output.textures_delta.set.get(&id)).and_then(|deltas| {
+                let egui::ImageData::Color(image) = &deltas.last()?.image;
+                Some(image.pixels().to_vec())
+            });
+            output.textures_delta.clear();
+            (app.map.last_render != before).then_some(image).flatten()
+        };
+        // A frame the change is drawn in on the worker, and the frame it lands in.
+        let settle = |app: &mut RustGisApp, what: &str| {
+            let shown = app.map.key;
+            assert_eq!(frame(app), None, "{what}: the map was drawn on the UI thread");
+            assert_eq!(app.map.key, shown, "{what}: the frame on screen was replaced");
+            assert!(app.map.tilt_settle.busy(), "{what}: not drawn on the worker");
+            app.map.tilt_settle.wait_for_result().expect(what);
+            let landed = frame(app).expect("the worker's frame");
+            assert_eq!(app.map.key.map(|k| (k.rev, k.draft)), Some((app.session.revision, false)), "{what}: a stale frame");
+            landed
+        };
+        let mut app = RustGisApp::with_sample();
+        app.map.hide_overlays = true;
+        app.map.inline_frames = false;
+        app.session.map_mut().basemap = rustgis_engine::map::Basemap::Blank;
+        // A hill, and two lakes high on it, as two layers: in files, to be opened again. Each lake's
+        // levels lie above part of the ground inside it, so its water shows.
+        let dir = tempfile::tempdir().unwrap();
+        let n = 64usize;
+        let heights: Vec<f32> = (0..n * n)
+            .map(|i| {
+                let (x, y) = ((i % n) as f32 / n as f32 - 0.5, (i / n) as f32 / n as f32 - 0.5);
+                3000.0 * (-(x * x + y * y) * 20.0).exp()
+            })
+            .collect();
+        let gt = GeoTransform { origin_x: 9.0, origin_y: 49.0, pixel_width: 2.0 / n as f64, pixel_height: -2.0 / n as f64 };
+        let dem = Raster::new("dem", n as u32, n as u32, vec![heights], gt, Crs::LonLat, None, ColorHint::Gray, "Float32").unwrap();
+        std::fs::write(dir.path().join("dem.tif"), rustgis_engine::data::raster::geotiff::write(&dem, 0).unwrap()).unwrap();
+        for (name, x0, level, deep) in [("tarns", 9.8, 2500.0, 2700.0), ("ponds", 10.0, 2700.0, 2500.0)] {
+            let ring = json!([[[x0, 47.8], [x0 + 0.3, 47.8], [x0 + 0.3, 48.1], [x0, 48.1], [x0, 47.8]]]);
+            let fc = json!({"type": "FeatureCollection", "features": [
+                {"type": "Feature", "properties": {"level": level, "deep": deep}, "geometry": {"type": "Polygon", "coordinates": ring}}]});
+            std::fs::write(dir.path().join(format!("{name}.geojson")), fc.to_string()).unwrap();
+        }
+        for name in ["dem.tif", "tarns.geojson", "ponds.geojson"] {
+            let path = dir.path().join(name);
+            app.run("layer.addData", json!({"path": path.to_string_lossy(), "stream": false})).expect(name);
+        }
+        app.run("map.terrain", json!({"layer": "dem", "exaggeration": 2})).expect("terrain");
+        app.session.map_mut().camera =
+            Camera { center: rustgis_engine::geom::lonlat_to_merc(Coord::new(10.0, 47.4)), res: 600.0, bearing: 0.0, pitch: 60.0 };
+        app.run("map.setPitch", json!({"pitch": 60})).expect("tilt");
+        // The first frame, drawn on the worker as well.
+        let mut before = settle(&mut app, "the first frame");
+        let water = |w: Value| json!({"water": w});
+        let changes: [(&str, &str, Value); 6] = [
+            ("set", "map.terrain", water(json!({"layer": "tarns", "level": "level"}))),
+            ("glint", "map.terrain", water(json!({"layer": "tarns", "level": "level", "glint": 0.9}))),
+            ("shore", "map.terrain", water(json!({"layer": "tarns", "level": "level", "glint": 0.9, "shore": 0.9}))),
+            ("level", "map.terrain", water(json!({"layer": "tarns", "level": "deep", "glint": 0.9, "shore": 0.9}))),
+            ("layer", "map.terrain", water(json!({"layer": "ponds", "level": "deep", "glint": 0.9, "shore": 0.9}))),
+            ("off", "map.terrain", water(json!(false))),
+        ];
+        let mut pictures = vec![before.clone()];
+        for (what, command, params) in changes {
+            app.run(command, params).expect(what);
+            let landed = settle(&mut app, what);
+            assert!(landed != before, "{what}: the water looks as it did");
+            pictures.push(landed.clone());
+            before = landed;
+        }
+        // Undo takes the water back to the other layer's, Redo off again: the pictures from then.
+        app.run("edit.undo", json!({})).expect("undo");
+        assert!(settle(&mut app, "undo") == pictures[5], "undo: not the water before it was turned off");
+        app.run("edit.redo", json!({})).expect("redo");
+        assert!(settle(&mut app, "redo") == pictures[6], "redo: not the map with the water off");
+        // A project opened with water retires the frame before it and draws its own on the worker.
+        app.run("edit.undo", json!({})).expect("undo again");
+        let with_water = settle(&mut app, "undo again");
+        let (saved, _) = app.session.project.saved_text(None).expect("saved");
+        app.run("project.openText", json!({"text": saved})).expect("open");
+        assert_eq!(frame(&mut app), None, "open: the map was drawn on the UI thread");
+        assert!(app.map.tilt_settle.busy(), "open: not drawn on the worker");
+        app.map.tilt_settle.wait_for_result().expect("open");
+        let opened = frame(&mut app).expect("the opened project's frame");
+        assert_eq!(app.map.key.map(|k| (k.rev, k.draft)), Some((app.session.revision, false)), "open: a stale frame");
+        assert!(opened == with_water, "open: the water differs from the project saved");
     }
 
     /// Frames of a map on the CPU, one at a time.

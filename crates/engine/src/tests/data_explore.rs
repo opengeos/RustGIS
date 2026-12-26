@@ -385,3 +385,79 @@ fn hidden_rows_nulls_and_clean_values_are_not_reported_as_dropped() {
     explore(&mut s, json!({"layer": "hidden", "fields": ["v"]}));
     assert_eq!(said(&s, mark), [("hidden: the exploration of 'v' leaves out the 2 feature(s) its definition query hides".into(), None)]);
 }
+
+#[test]
+fn a_profile_counts_the_values_its_statistics_leave_out() {
+    let odd =
+        [V::Float(1.0), V::Float(f64::NAN), V::Float(f64::INFINITY), V::Text("abc".into()), V::Null, V::Text(" ".into()), V::Float(5.0)];
+    let filled: Vec<V> = (1..=7).map(|n| V::Float(f64::from(n))).collect();
+    let mut s = floats("odd", &[("v", odd.to_vec()), ("ok", filled)]);
+    let mark = s.notice_mark();
+    let res = s.run("data.profile", &json!({"layer": "odd"})).unwrap();
+    let v = &res["fields"][0];
+    assert_eq!((v["min"].clone(), v["max"].clone(), v["mean"].clone()), (json!(1.0), json!(5.0), json!(3.0)), "{res}");
+    assert_eq!(
+        said(&s, mark),
+        [dropped("odd: 3 value(s) in 'v' that aren't finite numbers (NaN, infinity or other text) left out of the min, max and mean")]
+    );
+    let stats = s.run("table.statistics", &json!({"layer": "odd", "field": "v"})).unwrap();
+    assert_eq!(stats["skipped"], 3, "the same rule as table.statistics");
+
+    let mut s = floats("two", &[("a", broken()), ("ok", clean()), ("b", broken())]);
+    let mark = s.notice_mark();
+    s.run("data.profile", &json!({"layer": "two"})).unwrap();
+    assert_eq!(
+        said(&s, mark),
+        [dropped("two: 4 value(s) in 'a', 'b' that aren't finite numbers (NaN, infinity or other text) left out of the min, max and mean")]
+    );
+}
+
+#[test]
+fn a_profile_of_clean_values_and_text_fields_says_nothing() {
+    let mut ds = Dataset::new(
+        "quiet",
+        rustgis_data::GeometryType::Point,
+        vec![Field::new("v", FieldType::Double), Field::new("name", FieldType::Text)],
+    );
+    for (r, v) in [V::Float(1.0), V::Null, V::Text("  ".into()), V::Float(3.0)].into_iter().enumerate() {
+        ds.push(Some(Geometry::Point(rustgis_geom::Coord::new(r as f64, 0.0))), vec![v, V::Text("abc".into())]);
+    }
+    let mut s = Session::new(Project::default());
+    crate::cmd::layer::add_dataset(&mut s, ds);
+    let mark = s.notice_mark();
+    let res = s.run("data.profile", &json!({"layer": "quiet"})).unwrap();
+    assert_eq!(res["fields"][0]["mean"], 2.0, "{res}");
+    assert!(said(&s, mark).is_empty(), "{:?}", said(&s, mark));
+}
+
+/// Read ahead on a thread of the desktop app's, a profile and an exploration answer and say what
+/// they do when read here; a layer changed meanwhile is asked for again (#5768).
+#[test]
+fn a_profile_and_an_exploration_read_ahead_land_as_read_here() {
+    let control = rustgis_analysis::control::Control::new;
+    for command in ["data.profile", "data.explore"] {
+        let mut s = floats("odd", &[("v", broken()), ("ok", clean())]);
+        let p = json!({"layer": "odd"});
+        let mark = s.notice_mark();
+        let here = s.run(command, &p).unwrap();
+        let told = said(&s, mark);
+        assert_eq!(told.len(), 1, "{told:?}");
+
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control()).unwrap();
+        let mark = s.notice_mark();
+        assert_eq!(crate::cmd::reads::read_land(&mut s, read).unwrap(), here);
+        assert_eq!(said(&s, mark), told);
+
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control()).unwrap();
+        s.run("edit.setValue", &json!({"layer": "odd", "row": 0, "field": "ok", "value": 9})).unwrap();
+        let mark = s.notice_mark();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+        assert_eq!(error, "odd: the layer changed while its values were read: ask again");
+        assert_eq!(said(&s, mark), [(error, None)]);
+
+        let read = crate::cmd::reads::read_ahead(&mut s, command, &p).unwrap().run(&control()).unwrap();
+        s.run("layer.defineProjection", &json!({"layer": "odd", "crs": "EPSG:3857"})).unwrap();
+        let error = crate::cmd::reads::read_land(&mut s, read).unwrap_err();
+        assert_eq!(error, "odd: the layer changed while its values were read: ask again");
+    }
+}

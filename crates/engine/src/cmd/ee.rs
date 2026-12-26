@@ -37,7 +37,7 @@ pub fn commands() -> Vec<C> {
             .view()
             .read_ahead("Sign In to Earth Engine", true, prepare_sign_in)
             .params(
-            r#"{"project": "the ID of your Google Cloud project registered for Earth Engine (such as my-ee-project); Earth Engine requests name it", "clientId"?: "the client ID of a Desktop app OAuth client in that project (Google Cloud console › APIs & Services › Credentials), ending in .apps.googleusercontent.com; a Desktop client's loopback redirect needs no registration. Required without serviceAccountKey", "clientSecret"?: "that Desktop client's secret, as Google Cloud shows it beside the client ID: give it only if Google answers that the client secret is missing. Kept in memory for the session; never in the project, the history or the result", "port"?: "the callback server's port (7291)", "serviceAccountKey"?: "instead of clientId, for scripts and the command line without a browser: the path of a Google service account's JSON key file, whose account has Earth Engine access in the project. RustGIS signs a request with its private key and trades it at Google's token endpoint for a read-only access token, renewed the same way; the file is read again for each token, never kept or shown"} → Google's sign-in page to open in the browser, asking for read-only access to Earth Engine; the session is kept in memory when the browser comes back (ee.status tells), never in the project. With serviceAccountKey, the session at once. Desktop and command line only"#,
+            r#"{"project": "the ID of your Google Cloud project registered for Earth Engine (such as my-ee-project); Earth Engine requests name it", "clientId"?: "the client ID of a Desktop app OAuth client in that project (Google Cloud console › APIs & Services › Credentials), ending in .apps.googleusercontent.com; a Desktop client's loopback redirect needs no registration. Required without serviceAccountKey", "clientSecret"?: "that Desktop client's secret, as Google Cloud shows it beside the client ID: give it only if Google answers that the client secret is missing. Kept in memory for the session; never in the project, the history or the result", "port"?: "the callback server's port (7291)", "serviceAccountKey"?: "instead of clientId for sign-in without a browser: the path of a Google service account's JSON key file, whose account has Earth Engine access in the project. RustGIS signs a request with its private key and trades it at Google's token endpoint for a read-only access token, renewed the same way; the file is read again for each token, never kept or shown"} → Google's sign-in page to open in the browser, asking for read-only access to Earth Engine; the session is kept in memory when the browser comes back (ee.status tells), never in the project. With serviceAccountKey, the command line waits for the session. The desktop can return started while the request runs. Use ee.status to see when it is signed in. Desktop and command line only"#,
         ),
         C::new("ee.signOut", "Sign Out of Earth Engine", "Command Search", sign_out).roles(&[]).effects(account).view(),
         C::new("ee.cancelSignIn", "Cancel Earth Engine Sign-In", "Command Search", |_s, _p| {
@@ -49,9 +49,12 @@ pub fn commands() -> Vec<C> {
         .effects(Effects::NONE.with(Effect::Reserved))
         .view(),
         C::new("ee.status", "Earth Engine Sign-In Status", "Command Search", |_s, _p| Ok(status())).roles(&[]).effects(Effects::NONE).view(),
+        // Commands that use request_account must also be listed in Session::earth_engine_sign_in.
         C::new("ee.add", "Add Earth Engine Layer", "Command Search", add)
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
+            .scoped_read(crate::ScopedRead::Native)
+            .inputs(add_inputs)
             .read_ahead("Add Earth Engine Layer", true, prepare_add)
             .params(
             r##"{"asset"?: "an Earth Engine image's asset ID, such as USGS/SRTMGL1_003 or projects/…/assets/… (this or expression)", "expression"?: "in place of asset, an image computed by Earth Engine: the JSON that image.serialize() gives in Earth Engine's Python library (text, or the object itself; the whole request is at most 10 MB), such as a cloud-masked median of a collection or an NDVI", "bands"?: [band] | [red, green, blue] (band names; absent: as Earth Engine draws the image; with bbox, required: the bands read, one or more), "min"?: number, "max"?: number (the values drawn from the palette's first colour, or black, to its last, or full colour: both or neither; with bbox, the raster's stretch), "palette"?: [colour] (hex colours such as "0000ff" or "#0000ff", for one band; not with bbox), "bbox"?: [west, south, east, north] in degrees | "view" (a box of the image read as a raster layer instead, with Earth Engine's getPixels, or computePixels for an expression, on a longitude/latitude grid of whole cells from the box's west and north edges; a box past one request's 32,768 cells a side or 48 MiB, counted at 8 bytes a value, is read in several requests, one after another, and put together; at most 64 million values, all bands together; when Earth Engine's answer gives no no-data value, cells it masks may come as 0, as the notice says), "cellSize"?: number (with bbox, required: the cells' size in degrees, such as 0.00025, about 28 m), "name"?: text (the asset ID's last part, or "Earth Engine image" for an expression)} → a tile layer of the image drawn by Earth Engine for the project signed in with ee.signIn; every tile is a request to Earth Engine, counted against that project's quota. A computation may take far more of it than an asset; Earth Engine's error is given when it can't compute one or takes too long. The project saves the layer's address and what it shows (the asset or expression, asset IDs and coordinates written in it included, with the bands, values and palette), never the sign-in; Earth Engine keeps the map for a limited time: after that, its tiles say the map has expired, and ee.renew makes it again (without a sign-in for its project, they say they are refused). With bbox, a raster layer whose cells the project keeps, with the asset or expression, bands, box and cell size they came from (never the sign-in), each request counted against the project's quota. Desktop app, command line and Python; not in the browser, which has no ee.signIn"##,
@@ -59,6 +62,8 @@ pub fn commands() -> Vec<C> {
         C::new("ee.composite", "Add Earth Engine Composite", "Command Search", add_composite)
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
+            .scoped_read(crate::ScopedRead::Native)
+            .inputs(add_inputs)
             .read_ahead("Add Earth Engine Composite", true, prepare_composite)
             .params(
             r#"{"collection": "an Earth Engine image collection's ID, such as COPERNICUS/S2_SR_HARMONIZED", "start": "YYYY-MM-DD, the first day", "end": "YYYY-MM-DD, the day after the last one taken, as in Earth Engine", "area"?: [west, south, east, north] in degrees | "view" (only images reaching into it are taken; absent: the bbox, else images from anywhere), "method"?: "median" | "mean" | "min" | "max" | "mosaic" (how the images become one, cell by cell; median), "maxCloud"?: number (only images with at most this percentage of clouds; Sentinel-2 and Landsat 4 to 9 Collection 2), "maskClouds"?: boolean (leave out cells marked as cloud, cloud shadow or cirrus in each image: Sentinel-2 surface reflectance and Landsat 4 to 9 Collection 2), "index"?: [first, second] (draw the normalized difference of two bands of the one image made, (first − second) / (first + second), such as ["B8", "B4"] for a Sentinel-2 NDVI; its band is nd, and Earth Engine leaves out cells where either is negative), "bands"?: [band] | [red, green, blue], "min"?: number, "max"?: number, "palette"?: [colour], "bbox"?: [west, south, east, north] | "view", "cellSize"?: number, "name"?: text (these seven as in ee.add)} → a layer of the image Earth Engine makes of the collection's images in those dates, as ee.add adds an expression's: tiles, or with bbox and cellSize a raster of the box. For any other computation, write it with Earth Engine's Python library and give ee.add its expression. Every request is counted against the quota of the project signed in with ee.signIn. Desktop app, command line and Python; not in the browser, which has no ee.signIn"#,
@@ -67,9 +72,10 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(Effects::NONE.with(Effect::Network))
             .inputs(renew_inputs)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Renew Earth Engine Layer", true, prepare_renew)
             .params(
-            r#"{"name"?: text | "index"?: number (0 = top) | "id"?: catalog id (a tile layer added by ee.add; absent: the one picked in the Layers pane, else the map's only one)} → makes the layer's Earth Engine map again from what the project keeps of it (its asset or expression, bands, values and palette), for when its tiles say the map has expired: in the project signed in with ee.signIn, with a request counted against that project's quota. The layer keeps its place and settings. Desktop app, command line and Python; not in the browser, which has no ee.signIn"#,
+            r#"{"name"?: unique name | "index"?: number (0 = top) | "id"?: unique catalog id (a tile layer added by ee.add; absent: the one picked in the Layers pane, else the map's only one)} → makes the layer's Earth Engine map again from what the project keeps of it (its asset or expression, bands, values and palette), for when its tiles say the map has expired: in the project signed in with ee.signIn, with a request counted against that project's quota. The layer keeps its place and settings. Desktop app, command line and Python; not in the browser, which has no ee.signIn"#,
         ),
     ]
 }
@@ -290,6 +296,21 @@ fn renewable(s: &impl super::InputSource, p: &Value) -> Result<(usize, Arc<Earth
     // One picked that an earlier RustGIS added is what is meant too: another isn't renewed for it.
     let shows = |i: &usize| tiles.get(*i).is_some_and(|t| t.earth_engine.is_some() || ee_maps::is_map(&t.url));
     let named = super::tiles::find(&context, p)?;
+    // A recorded selector can have become ambiguous. Match find's index/name/id precedence,
+    // but never renew the first of several matches just because it comes first now.
+    if let Some(first) = named
+        && super::f(p, "index").is_none()
+    {
+        let mut rest = tiles.iter().skip(first + 1);
+        let ambiguous = if let Some(name) = ps(p, "name") {
+            rest.any(|t| t.name.eq_ignore_ascii_case(name.trim()))
+        } else {
+            ps(p, "id").is_some_and(|id| rest.any(|t| t.id == id))
+        };
+        if ambiguous {
+            return Err(ErrorCode::InvalidParameter.message("several tile layers match: give a unique name or the layer's index"));
+        }
+    }
     // One that can't be read ("index": "first") isn't taken for none: that would renew another.
     if named.is_none() && ["name", "index", "id"].iter().any(|key| p.get(key).is_some_and(|v| !v.is_null())) {
         return Err(ErrorCode::InvalidParameter.message("name and id are text, and index is a whole number (0 = top)"));
@@ -363,6 +384,13 @@ fn hash_source(source: &EarthEngineSource, hasher: &mut impl std::hash::Hasher) 
     source.cell_size.map(f64::to_bits).hash(hasher);
 }
 
+/// Both add commands spend the signed-in project's quota, even for public images.
+fn add_inputs(_: &super::InputContext<'_>, _: &Value) -> Result<super::Inputs, String> {
+    let mut inputs = super::Inputs::layers([]);
+    inputs.state["earthEngineSignIn"] = sign_in_identity(ee_auth::SignIn::now().as_ref());
+    Ok(inputs)
+}
+
 /// Binds an approval to the layer, the image asked for, and the active Earth Engine sign-in.
 fn renew_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inputs, String> {
     use std::hash::{DefaultHasher, Hasher};
@@ -371,10 +399,31 @@ fn renew_inputs(input: &super::InputContext<'_>, p: &Value) -> Result<super::Inp
     let mut digest = DefaultHasher::new();
     hash_source(&c, &mut digest);
     inputs.state["earthEngine"] = json!(digest.finish());
-    if let Some(sign_in) = ee_auth::SignIn::now() {
-        inputs.state["earthEngineSignIn"] = json!({"project": sign_in.project(), "generation": sign_in.generation()});
-    }
+    inputs.state["earthEngineSignIn"] = sign_in_identity(ee_auth::SignIn::now().as_ref());
     Ok(inputs)
+}
+
+fn sign_in_identity(sign_in: Option<&ee_auth::SignIn>) -> Value {
+    sign_in.map_or(Value::Null, |s| json!({"project": s.project(), "generation": s.generation()}))
+}
+
+/// Dispatch rechecks the plan, but the process-wide session can change afterwards. Pass
+/// exactly the sign-in checked here to the request, including when it waits on a worker.
+#[cfg(not(target_arch = "wasm32"))]
+fn request_account(s: &Session) -> Result<Option<ee_auth::SignIn>, String> {
+    if s.policy_user() {
+        return Ok(ee_auth::SignIn::now());
+    }
+    checked_account(s.earth_engine_sign_in().ok_or(ee_maps::SIGN_IN_CHANGED)?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn checked_account(admitted: &Value) -> Result<Option<ee_auth::SignIn>, String> {
+    let sign_in = ee_auth::SignIn::now();
+    if *admitted != sign_in_identity(sign_in.as_ref()) {
+        return Err(ee_maps::SIGN_IN_CHANGED.into());
+    }
+    Ok(sign_in)
 }
 
 /// Hides saved asset IDs, expressions and palette strings from scoped callers when a stored
@@ -422,7 +471,7 @@ fn prepare_renew(s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Re
     let (i, source) = renewable(s, p)?;
     let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
     let (layer, url) = s.map().tiles.get(i).map(|t| (t.instance_id(), t.url.clone())).ok_or("no tile layer at that index")?;
-    let sign_in = ee_auth::SignIn::now();
+    let sign_in = request_account(s)?;
     let image = r.image.clone();
     let work = move || Renewed { layer, url, source, image, map: map_of(sign_in, r.image, &r.look) };
     Ok(Some(super::reads::ahead("Renew Earth Engine Layer", "ee.renew".into(), work)).into())
@@ -455,7 +504,7 @@ fn map_again(s: &mut Session, p: &Value) -> Result<(usize, Given, String), Strin
     let Some(made) = super::reads::take::<Renewed>(s, "ee.renew") else {
         let (i, source) = renewable(s, p)?;
         let r = request_again(&source).map_err(|e| scoped_record_error(e, user))?;
-        let map = map_of(ee_auth::SignIn::now(), r.image.clone(), &r.look).map_err(|e| scoped_renew_error(e, user))?.made()?;
+        let map = map_of(request_account(s)?, r.image.clone(), &r.look).map_err(|e| scoped_renew_error(e, user))?.made()?;
         return Ok((i, r.image, map));
     };
     let map = made.map.map_err(|e| scoped_renew_error(e, user))?.made()?;
@@ -519,7 +568,7 @@ impl<T> Asked<T> {
 fn work(s: &Session, p: &Value, r: &Request) -> Result<Box<dyn FnOnce() -> Result<Asked<Made>, String> + Send>, String> {
     use crate::render::rustgis_tiles::ee_pixels;
     let (image, look) = (r.image.clone(), r.look.clone());
-    let sign_in = ee_auth::SignIn::now();
+    let sign_in = request_account(s)?;
     let Some(cell) = r.cell else {
         return Ok(Box::new(move || {
             let image = image.image()?;
@@ -572,7 +621,9 @@ fn add_made(s: &mut Session, r: &Request, made: Made) -> CmdResult {
     };
     let tiles =
         json!({"url": ee_maps::tiles_url(&map), "kind": "raster", "name": r.name, "overlay": true, "attribution": "Google Earth Engine"});
-    let mut added = s.run_part("map.addTiles", &tiles)?;
+    // The approved operation includes placing its result. Dispatching another command
+    // here would require a second approval for a URL that only exists after the request.
+    let mut added = super::tiles::add(s, &tiles)?;
     let layer = added["index"].as_u64().and_then(|i| s.map_mut().tiles.get_mut(i as usize));
     layer.ok_or("the layer added isn't on the map")?.earth_engine = Some(source);
     name_cut(s, r);
@@ -599,7 +650,8 @@ fn add_box(s: &mut Session, r: &Request, read: BoxRead) -> CmdResult {
     let BoxRead { layer, columns, rows, cell, requests, unmarked } = read;
     let mut added = super::raster::add_file_raster(s, &r.name, layer, None, None)?;
     if let Some((min, max)) = r.look.range {
-        s.run_part("raster.stretch", &json!({"type": "custom", "min": min, "max": max}))?;
+        // Apply the approved range to the new raster as part of this same operation.
+        super::raster::stretch(s, &json!({"layer": added["layer"], "type": "custom", "min": min, "max": max}))?;
     }
     name_cut(s, r);
     s.notify_text(box_note(&r.name, (columns, rows, cell), requests, unmarked), false);
@@ -777,14 +829,26 @@ fn key_of(p: &Value) -> Result<Option<&str>, String> {
     Ok(Some(path))
 }
 
+/// The key file a valid service-account sign-in reads, if this call uses one.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn service_key_to_read(p: &Value) -> Option<&str> {
+    project_of(p).ok()?;
+    key_of(p).ok().flatten()
+}
+
 /// Reads the service account key and asks Google for an access token off the window's thread:
 /// one file read and one token request, which has no Cancel check inside it and is bounded by its
 /// timeout. A request the command refuses reads nothing.
 #[cfg(not(target_arch = "wasm32"))]
 fn prepare_sign_in(_s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
-    let (Ok(_), Ok(Some(path))) = (project_of(p), key_of(p)) else { return Ok(None.into()) };
+    let Some(path) = service_key_to_read(p) else { return Ok(None.into()) };
     let path = std::path::PathBuf::from(path);
-    Ok(Some(super::reads::ahead("Sign In to Earth Engine", "ee.signIn".into(), move || ee_auth::service_grant(&path))).into())
+    let request = ee_auth::begin_service_sign_in(project_of(p)?);
+    Ok(Some(super::reads::ahead("Sign In to Earth Engine", "ee.signIn".into(), move || {
+        let grant = ee_auth::service_grant_if_current(&path, &request);
+        (request, grant)
+    }))
+    .into())
 }
 
 fn sign_in(s: &mut Session, p: &Value) -> CmdResult {
@@ -836,11 +900,9 @@ fn start(_project: &str, _client_id: &str, _client_secret: Option<&str>, _port: 
 #[cfg(not(target_arch = "wasm32"))]
 fn sign_in_key(s: &mut Session, project: &str, path: &str) -> CmdResult {
     let path = std::path::Path::new(path);
-    let (email, grant) = match super::reads::take::<Result<_, String>>(s, "ee.signIn") {
-        Some(got) => got,
-        None => ee_auth::service_grant(path),
-    }?;
-    let info = ee_auth::sign_in_service(project, path, email, grant);
+    let (request, grant) = super::reads::take::<(ee_auth::ServiceSignIn, Result<_, String>)>(s, "ee.signIn")
+        .unwrap_or_else(|| (ee_auth::begin_service_sign_in(project), ee_auth::service_grant(path)));
+    let info = ee_auth::sign_in_service(project, path, &request, grant)?;
     Ok(json!({"project": project, "state": "signedIn", "session": session_of(info)}))
 }
 
@@ -850,12 +912,15 @@ fn sign_in_key(_s: &mut Session, _project: &str, _path: &str) -> CmdResult {
 }
 
 /// Cancels a sign-in under way first, so it can't keep a session after the sign-out, then forgets
-/// the session and revokes it at Google off the window's thread; `ee.status` tells how that went.
+/// the session and what was read with it, and revokes it at Google off the window's thread;
+/// `ee.status` tells how that went.
 fn sign_out(_s: &mut Session, _p: &Value) -> CmdResult {
     #[cfg(not(target_arch = "wasm32"))]
     ee_auth::cancel_sign_in();
     let revocation = ee_auth::sign_out_client();
     let signed_out = revocation.is_some();
+    // Always: a session that ended by itself (Google refused its renewal) left what it read cached.
+    crate::render::rustgis_tiles::cache::sign_out();
     #[cfg(not(target_arch = "wasm32"))]
     match revocation {
         Some((client_id, Some(r))) => ee_auth::revoke(client_id, r),
@@ -1115,6 +1180,17 @@ mod tests {
         assert_eq!(result.unwrap_err(), "sign in to Earth Engine first (ee.signIn)");
         assert!(!reached, "the window's thread asked Earth Engine");
         assert!(s.map().tiles.is_empty());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn assistant_scope() -> crate::policy::Scope {
+        struct Live;
+        impl crate::policy::Revocation for Live {
+            fn allows(&self, _: crate::policy::Effects) -> bool {
+                true
+            }
+        }
+        crate::policy::Scope::assistant(1, Arc::new(Live))
     }
 
     /// Earth Engine refusing the token, with nothing to renew it: said, and no layer is added.

@@ -405,7 +405,7 @@ jobs:
         with:
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-ndk
       # The platform the manifest targets (build-apk.sh refuses an older one).
@@ -434,7 +434,7 @@ jobs:
           # leaves room in the repository's 10 GB of caches for every platform's.
           shared-key: select
           save-if: false
-      - uses: taiki-e/install-action@796b71f44efba433c90f3fb578eeb2fc2e0c364c # v2
+      - uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2
         with:
           tool: cargo-deny,cargo-about@0.9.2
       - name: Cargo source replacements
@@ -480,6 +480,8 @@ jobs:
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # PostGIS restores the same dependencies with matching RUSTFLAGS and debug level.
+          shared-key: schema
           # Only main saves the cache (see test-rust.yml).
           save-if: ${{ github.ref == 'refs/heads/main' }}
       # The committed schema matches the types the project is saved from, and the fixture projects
@@ -524,6 +526,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # The schema example builds engine's dev-dependencies without the apps' extra
+          # features. Let Cargo rebuild any differences for the standalone integration test.
+          shared-key: schema
           save-if: false
       - name: Run live PostGIS integration tests
         env:

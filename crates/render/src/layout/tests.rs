@@ -2601,7 +2601,7 @@ fn row_kinds(rows: &[LegendRow]) -> Vec<String> {
             LegendRow::Plain(_, name, _) => format!("Plain({name})"),
             LegendRow::Head(..) => "Head".into(),
             LegendRow::Class(..) => "Class".into(),
-            LegendRow::Picture(_) => "Picture".into(),
+            LegendRow::Picture(..) => "Picture".into(),
             LegendRow::Sizes(..) => "Sizes".into(),
             LegendRow::Break | LegendRow::OneRow => "Break".into(),
             LegendRow::Under => "Under".into(),
@@ -3028,7 +3028,7 @@ fn a_legend_picture_is_measured_as_its_column_draws_it() {
     wait_for_tile_legends(&map, 1e6, &[], web_time::Instant::now() + LEGEND_WAIT).unwrap();
     let rows = legend_rows(&map, None, &opts(false));
     assert_eq!(row_kinds(&rows), ["Picture"]);
-    let LegendRow::Picture(p) = &rows[0] else { panic!("not a picture row") };
+    let LegendRow::Picture(p, _) = &rows[0] else { panic!("not a picture row") };
     let rustgis_tiles::cache::Payload::Image(pic) = &**p else { panic!("not a picture") };
     // The painter narrows it to its column: whole in 300 points, not in 100.
     let k = picture_scale(Rect::from_xywh(0.0, 0.0, 200.0, 300.0).unwrap(), pic, 1.0);
@@ -3142,7 +3142,7 @@ fn a_legends_rows_are_measured_once_a_size() {
     let map = rows_map(r);
     let rows = legend_rows(&map, None, &opts(true));
     assert_eq!(rows.len(), r);
-    assert!(!rows.iter().any(|row| matches!(row, LegendRow::Picture(_))), "every row has a text");
+    assert!(!rows.iter().any(|row| matches!(row, LegendRow::Picture(..))), "every row has a text");
     // Manual, in one column in a box ten rows tall at the default size. The drawing measures
     // the R rows' symbols once (`symbol_sides`) and their texts once (`RowSizes::of`), and
     // `legend_column` takes its swatch column and each row's height from those measures, so
@@ -3665,9 +3665,28 @@ fn a_page_says_why_a_frame_drew_no_cast_shadows() {
     assert!(said[0].starts_with("dem: ") && said[0].contains("read in place"), "{said:?}");
     assert_eq!(said[0].loss, Some(rustgis_data::loss::LossCode::DroppedReliefLight), "{said:?}");
     assert!(said[1].starts_with(undrawn), "{said:?}");
-    // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
     let camera = rustgis_map::Camera { center: rustgis_geom::lonlat_to_merc(Coord::new(0.5, 0.5)), res: 2000.0, bearing: 0.0, pitch: 0.0 };
-    crate::render(&mut map, &crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false });
+    let view = crate::View { width: 64.0, height: 64.0, pixels_per_point: 1.0, camera, sky: false };
+    // A draw that may still be discarded returns its relief-light notices to its caller.
+    let (attempt, ambient) = crate::shadows_said(|| {
+        crate::render_frame_attempt(
+            &mut map,
+            &view,
+            true,
+            crate::Backend::Cpu,
+            crate::Labels::Own,
+            false,
+            &mut None,
+            &crate::Env::default(),
+            &mut crate::LinkedProjectionReuse::Fresh,
+        )
+    });
+    assert!(attempt.frame.is_some());
+    assert_eq!(attempt.reports.shadow_notices, [said[0].text.clone()]);
+    assert!(ambient.notices.iter().all(|n| n.loss != Some(rustgis_data::loss::LossCode::DroppedReliefLight)));
+
+    // What the map view's frame said is not a page's: a clean page drawn after it says nothing.
+    crate::render(&mut map, &view);
     let clean = ramp_map(relief(0.0), rustgis_map::raster::Stretch::MinMax);
     let (_, said) = crate::shadows_said(|| colorbar_page(&clean, Orientation::Horizontal, false, ""));
     assert!(said.notices.is_empty(), "{said:?}");
@@ -4260,7 +4279,7 @@ fn a_legend_lists_a_classified_rasters_classes() {
                 LegendRow::Head(name, ..) => format!("[{name}]"),
                 LegendRow::Class(_, en, _) => en.label.clone(),
                 LegendRow::Plain(_, name, _) => format!("plain {name}"),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),
@@ -11050,7 +11069,7 @@ fn a_legend_lists_its_layers_in_its_own_order() {
             .iter()
             .map(|r| match r {
                 LegendRow::Plain(l, _, _) => l.name.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 _ => "other".into(),
             })
@@ -11138,7 +11157,7 @@ fn a_legend_counts_the_features_of_each_row() {
                 LegendRow::Head(n, ..) => n.to_string(),
                 LegendRow::Plain(_, n, _) => n.to_string(),
                 LegendRow::Class(_, e, _) => e.label.clone(),
-                LegendRow::Picture(_) => "picture".into(),
+                LegendRow::Picture(..) => "picture".into(),
                 LegendRow::Sizes(..) => "sizes".into(),
                 LegendRow::Break | LegendRow::OneRow => "break".into(),
                 LegendRow::Under => "under".into(),

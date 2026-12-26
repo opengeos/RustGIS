@@ -9,7 +9,7 @@ use rustgis_data::error::{ErrorCode, Fail};
 #[cfg(not(target_arch = "wasm32"))]
 use rustgis_data::raster::pam;
 use rustgis_data::raster::{Crs, Raster};
-use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr};
+use rustgis_data::{Dataset, Field, FieldType, Geometry, GeometryType, Value as Attr, ValueRef};
 use rustgis_geom::{Coord, Extent};
 use serde_json::{Value, json};
 
@@ -116,6 +116,7 @@ pub fn commands() -> Vec<C> {
             .roles(&[])
             .effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Network Analysis", true, |s, p, _| route_ahead(s, p).map(Into::into))
             .params(
                 r#"{"layer": line network, "from": [lon, lat], "to": [lon, lat], "costField"?: field, "connect"?: "Any vertex" (default) | "Line ends" (lines join only where both end), "levelField"?: field (each line's level, 0 when empty: lines at different levels join only where both end), "snapDistance"?: metres, "name"?: output}"#,
@@ -125,30 +126,26 @@ pub fn commands() -> Vec<C> {
             .params(r#"{"lon", "lat", "radius": metres, "layers"?: [names], "select"?: bool}"#),
         C::new("analysis.simulate", "Simulation", "Analyze › Workflows", simulate).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Simulation", true, |s, p, _| simulate_ahead(s, p).map(Into::into))
             .params(
             r#"{"layer": polygons, "count"?: points per polygon (default 100: above 100000 is capped at 100000, with a notice), "seed"?: number, "field"?: numeric field (count per polygon from it, scaled by "rate", also at most 100000), "rate"?: number, "name"?: output}"#,
         ),
-        C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| {
-            // All resident rows: completeness profiling is independent of map filters/selection.
-            let ds = feature_ds(s, p)?;
-            let id = s.layer_id(p)?;
-            let rows: Vec<Value> = network::profile_fields(ds)
-                .into_iter()
-                .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
-                .collect();
-            let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
-            // The features profiled are the part of a layer read in place that was read for the view.
-            super::select::say_streamed_checked(s, id, super::select::Checked::Analysis);
-            Ok(answer)
-        }).roles(&[]).effects(crate::policy::Effects::NONE)
+        C::new("data.profile", "Data Engineering", "Analyze › Workflows", |s, p| rows_read(s, "data.profile", p, profile_rows))
+        .scoped_read(crate::ScopedRead::Native)
+        .read_ahead("Data Engineering", true, |s, p, _| Ok(rows_ahead(s, "data.profile", "Data Engineering", p, profile_rows).into()))
+        .roles(&[]).effects(crate::policy::Effects::NONE)
         .view()
-        .params(r#"{"layer"?}"#),
-        C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", explore).roles(&[]).effects(crate::policy::Effects::NONE)
+        .params(r#"{"layer"?} → a notice when a numeric field's min, max and mean leave out values that aren't finite numbers: NaN, infinity, or text that isn't a number"#),
+        C::new("data.explore", "Exploratory Analysis", "Analyze › Workflows", |s, p| rows_read(s, "data.explore", p, explore_rows))
+            .scoped_read(crate::ScopedRead::Native)
+            .read_ahead("Exploratory Analysis", true, |s, p, _| Ok(rows_ahead(s, "data.explore", "Exploratory Analysis", p, explore_rows).into()))
+            .roles(&[]).effects(crate::policy::Effects::NONE)
             .view()
             .params(r#"{"layer"?, "fields"?: [numeric fields], "bins"?: number} → only the features the layer's definition query keeps, reporting rows, definitionQuery and hiddenByQuery (and a notice when rows are left out, or values that aren't finite numbers: NaN, infinity, or text that isn't a number)"#),
         C::new("data.similar", "Embeddings", "Analyze › Workflows", super::similar::run).roles(&[]).effects(crate::policy::Effects::NONE)
             .on_a_copy(OnACopy::UnlessItTouchesFiles)
+            .scoped_read(crate::ScopedRead::Native)
             .read_ahead("Find Similar", true, |s, p, _| Ok(super::similar::ahead(s, p).into()))
             .params(r#"{"layer"?, "row"?: number (zero-based whole number; selected feature when omitted or null), "fields"?: [numeric fields], "count"?: number (whole number 1 to 1000; default 10), "select"?: bool}"#),
         C::new("data.convert", "Data Interop", "Analyze › Workflows", convert).roles(&[]).effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
@@ -156,6 +153,115 @@ pub fn commands() -> Vec<C> {
             .view()
             .params(r#"{"layer"?, "format": "geojson"|"csv"|"kml"|"gpx"|"wkt", "path"?: file (the text is returned without one), "nameField"?: field}"#),
     ]
+}
+
+/// A value a numeric field's statistics leave out, by the rule of `table.statistics`' `skipped`:
+/// NaN, infinity or text that isn't a number. Blank text is empty, as null is. A profile counts by
+/// the same rule (`profile_fields` in the analysis crate): the two must stay the same.
+fn left_out(v: ValueRef<'_>) -> bool {
+    v.as_f64().is_none() && !v.is_null() && !super::table_stats::is_empty_text(v)
+}
+
+/// What Data Engineering or Exploratory Analysis found in a layer's rows, and what it says as it
+/// lands: each notice with the loss it reports, if any.
+struct RowsRead {
+    answer: Value,
+    notices: Vec<(Option<rustgis_data::loss::LossCode>, crate::notice_text::NoticeText)>,
+    /// How the features looked at are said of a layer read in place, which holds only a part.
+    checked: super::select::Checked,
+}
+
+/// Works out one of the two from a layer by itself, with progress and Cancel.
+type RowsWork = fn(&rustgis_map::Layer, &Value) -> Result<RowsRead, String>;
+
+/// One of the two made ahead: the layer it read, whose rows are shared with the map's, not copied,
+/// and what it was asked.
+struct RowsAhead {
+    layer: rustgis_map::Layer,
+    asked: Value,
+    read: Result<RowsRead, String>,
+    /// Keeps the rows in Undo's memory budget while the read holds them.
+    _retained: crate::undo_memory::ReadRows,
+}
+
+/// The feature layer `p` names.
+fn feature_layer<'a>(s: &'a Session, p: &Value) -> Result<&'a rustgis_map::Layer, String> {
+    let l = s.map().layer(s.layer_id(p)?).ok_or("no such layer")?;
+    if l.is_raster() { Err("this works on feature layers".into()) } else { Ok(l) }
+}
+
+/// The read `command` makes before it runs in the desktop app: on a thread of its own, with
+/// progress and Cancel. A request that is wrong gives nothing: the command says why.
+fn rows_ahead(s: &Session, command: &'static str, name: &'static str, p: &Value, work: RowsWork) -> Option<super::reads::ReadWork> {
+    let layer = feature_layer(s, p).ok()?.clone();
+    let retained = s.undo_memory.readers().retain(layer.dataset.features.pieces().collect());
+    let p = p.clone();
+    Some(super::reads::ahead(name, format!("{command}:{}", layer.id), move || {
+        let read = work(&layer, &p);
+        RowsAhead { layer, asked: p, read, _retained: retained }
+    }))
+}
+
+/// Answers `command` with the read made ahead ([`rows_ahead`]), which the pane, MCP and the
+/// Assistant ask for. Called any other way it reads the rows here, on the caller's thread: the
+/// command line and Python have no window, the browser no thread, and a task, a notebook or a plugin
+/// runs its commands in order (#5670).
+fn rows_read(s: &mut Session, command: &'static str, p: &Value, work: RowsWork) -> CmdResult {
+    let id = feature_layer(s, p)?.id;
+    let ahead = super::reads::take::<RowsAhead>(s, &format!("{command}:{id}"));
+    let l = feature_layer(s, p)?;
+    let read = match ahead {
+        Some(RowsAhead { layer: was, asked, read, .. })
+            if asked == *p
+                && was.name == l.name
+                && was.dataset.features.shares(&l.dataset.features)
+                && was.dataset.fields == l.dataset.fields
+                // Define Projection changes no row, but a definition query may measure lengths.
+                && was.dataset.coord_crs() == l.dataset.coord_crs()
+                && was.definition_query == l.definition_query =>
+        {
+            read?
+        }
+        // Reading again here would hold the window: the read made on its thread is dropped.
+        Some(RowsAhead { asked, .. }) if asked != *p => return Err(format!("{}: the read was asked for other values: ask again", l.name)),
+        Some(_) => return Err(format!("{}: the layer changed while its values were read: ask again", l.name)),
+        None => work(l, p)?,
+    };
+    for (loss, text) in read.notices {
+        match loss {
+            Some(code) => s.notify_loss(code, text),
+            None => s.notify_text(text, false),
+        }
+    }
+    super::select::say_streamed_checked(s, id, read.checked);
+    Ok(read.answer)
+}
+
+/// Data Engineering: every row the layer holds, whatever its query, filters and selection.
+fn profile_rows(l: &rustgis_map::Layer, _: &Value) -> Result<RowsRead, String> {
+    use crate::notice_text::NoticeText;
+    let ds = &l.dataset;
+    let fields = network::profile_fields(ds)?;
+    let affected: Vec<_> = fields.iter().filter(|f| f.left_out > 0).collect();
+    let notices = if affected.is_empty() {
+        Vec::new()
+    } else {
+        let count = affected.iter().map(|f| f.left_out).sum::<usize>().to_string();
+        let names = NoticeText::list_capped(affected.iter().map(|f| format!("'{}'", f.name).into()).collect());
+        vec![(
+            Some(rustgis_data::loss::LossCode::DroppedValue),
+            NoticeText::format(
+                "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the min, max and mean",
+                [("layer", l.name.clone().into()), ("count", count.into()), ("fields", names)],
+            ),
+        )]
+    };
+    let rows: Vec<Value> = fields
+        .into_iter()
+        .map(|f| json!({"field": f.name, "type": f.ty, "count": f.count, "nulls": f.nulls, "distinct": f.distinct, "truncated": f.truncated, "min": f.min, "max": f.max, "mean": f.mean, "top": f.top}))
+        .collect();
+    let answer = json!({"layer": ds.name, "features": ds.features.len(), "fields": rows});
+    Ok(RowsRead { answer, notices, checked: super::select::Checked::Analysis })
 }
 
 fn feature_ds<'a>(s: &'a Session, p: &Value) -> Result<&'a Dataset, String> {
@@ -1936,6 +2042,66 @@ fn run_model(s: &mut Session, p: &Value) -> CmdResult {
 const MODEL_AHEAD: &str = "model.run";
 
 #[cfg(not(target_arch = "wasm32"))]
+/// A saved project model and its trust bit captured before background work runs (#5877).
+#[derive(Clone, PartialEq)]
+pub(crate) struct PreparedModel {
+    model: Model,
+    trusted: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// A saved-model snapshot recorded when `model.run` ran on a worker copy (#5877).
+pub(crate) struct ModelAhead {
+    params: Value,
+    prepared: Option<PreparedModel>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Saved-model snapshots recorded on a copy of the session and verified in order at landing,
+/// independently of `tools_ahead` so an earlier tool's fallback does not drop the guard (#5877).
+pub(crate) enum ModelsAhead {
+    Recording(Vec<ModelAhead>),
+    Taking(std::collections::VecDeque<ModelAhead>),
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Resolves the saved project model targeted by `p` (ignoring inline `"graph"` runs).
+pub(crate) fn resolved_project_model(s: &Session, p: &Value) -> Option<PreparedModel> {
+    if p.get("graph").is_some_and(|g| !g.is_null()) {
+        return None;
+    }
+    let model = match ps(p, "name") {
+        Some(n) => s.project.models.iter().find(|m| m.name.eq_ignore_ascii_case(n))?,
+        None => s.project.models.last()?,
+    };
+    Some(PreparedModel { model: model.clone(), trusted: s.item_trusted("model", &model.name) })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Explains why a prepared saved-model run can no longer land or start (#5877).
+pub(crate) fn model_changed_error(prepared: Option<&PreparedModel>, live: Option<&PreparedModel>, models: &[Model]) -> String {
+    match (prepared, live) {
+        (Some(was), Some(now)) if !was.model.name.eq_ignore_ascii_case(&now.model.name) => {
+            if models.iter().any(|m| m.name.eq_ignore_ascii_case(&was.model.name)) {
+                format!(
+                    "another model ('{}') is now the last model while '{}' was running: run the model again",
+                    now.model.name, was.model.name
+                )
+            } else {
+                format!(
+                    "model '{}' is no longer the last model (now '{}') while its run was under way: run the model again",
+                    was.model.name, now.model.name
+                )
+            }
+        }
+        (Some(was), None) => format!("model '{}' was removed or renamed while its run was under way: run it again", was.model.name),
+        (Some(was), Some(_)) => format!("model '{}' changed while its run was under way: run it again", was.model.name),
+        (None, Some(now)) => format!("model '{}' was added while its run was under way: run it again", now.model.name),
+        (None, None) => "the model changed while its run was under way: run it again".into(),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// The key of a script's tools run ahead ([`ahead_on_copy`]).
 const SCRIPT_AHEAD: &str = "script.run";
 
@@ -2005,6 +2171,7 @@ fn ahead_on_copy_with_sql(
         copy.grids_ahead = Some(crate::image_grid::Ahead::Recording(Vec::new()));
         copy.zones_ahead = Some(super::imagery::ZonesAhead::Recording(Vec::new()));
         copy.points_ahead = Some(super::imagery::PointsAhead::Recording(Vec::new()));
+        copy.models_ahead = Some(ModelsAhead::Recording(Vec::new()));
         rustgis_data::source::duckdb::with_local_passwords(|| {
             let prefix = copy.run(command, &p);
             let mut ran = super::gp::ran_ahead(&mut copy);
@@ -2158,15 +2325,19 @@ fn trailing_script_sql(s: &Session, lines: &[(usize, String, Value)], from: usiz
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-/// Prepares a native script's replayable prefix and any trailing `layer.addSql` queries. Grid
-/// queries and table writes must fit within the copy-ahead prefix; otherwise refuse before any
-/// line runs, so neither header reads nor table edits reach the UI thread. Restricted callers keep
-/// their existing authority and dispatch those operations individually (#4846).
-pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+struct ScriptPlan {
+    prefix_end: usize,
+    trailing_sql: Vec<(usize, super::layer::SqlSpec)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// The file-free check used both before desktop dispatch and when preparing the worker.
+/// A malformed script is diagnosed by ordinary dispatch. The only refusals here are for
+/// queries or table writes that cannot be prepared.
+fn script_plan(s: &Session, p: &Value, native: bool) -> Result<Option<ScriptPlan>, String> {
     let Some(script) = ps(p, "script") else { return Ok(None) };
     let Ok(lines) = script_commands(script) else { return Ok(None) };
-    let table = |id: &str, p: &Value| super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null());
-    if lines.iter().any(|(_, id, p)| table(id, p) || id == "raster.imageGrid") {
+    if lines.iter().any(needs_prepared_script_line) {
         if !native {
             return Err(
                 "this script cannot prepare queries or table writes under its current permissions: run those commands directly".into()
@@ -2178,15 +2349,38 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
         return Ok(None);
     }
     let prefix_end = lines.iter().position(|(_, id, params)| !runs_on_a_copy(s, id, params)).unwrap_or(lines.len());
-    let trailing = trailing_script_sql(s, &lines, prefix_end);
+    let trailing_sql = trailing_script_sql(s, &lines, prefix_end);
+    Ok((prefix_end > 0 || !trailing_sql.is_empty()).then_some(ScriptPlan { prefix_end, trailing_sql }))
+}
+
+/// Whether a desktop ID call can start background work. A refusal here is determined before
+/// admission, so the ordinary inline command can run without repeating any work.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_has_worker(s: &Session, p: &Value) -> bool {
+    script_plan(s, p, true).is_ok_and(|plan| plan.is_some())
+}
+
+/// Whether a script contains grid queries or table writes that need the background worker.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn script_needs_worker(p: &Value) -> bool {
+    ps(p, "script").and_then(|script| script_commands(script).ok()).is_some_and(|lines| lines.iter().any(needs_prepared_script_line))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn needs_prepared_script_line((_, id, p): &(usize, String, Value)) -> bool {
+    id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
+}
+
+/// Prepares a native script's replayable prefix and trailing queries (#4846).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Option<super::reads::ReadWork>, String> {
+    let Some(ScriptPlan { prefix_end, trailing_sql }) = script_plan(s, p, native)? else { return Ok(None) };
     if prefix_end > 0 {
-        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing)))
-    } else if !trailing.is_empty() {
-        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
-            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing))
-        })))
+        Ok(Some(ahead_on_copy_with_sql(s, SCRIPT_AHEAD, p, trailing_sql)))
     } else {
-        Ok(None)
+        Ok(Some(super::reads::ahead("Run Script", SCRIPT_AHEAD.into(), move || {
+            super::gp::RanAheads::from_sql_steps(prepare_sql_steps(trailing_sql))
+        })))
     }
 }
 
@@ -2195,9 +2389,7 @@ pub(crate) fn script_ahead(s: &Session, p: &Value, native: bool) -> Result<Optio
 /// model tool metadata too: their command id alone does not reveal file-producing or plugin steps.
 /// Recheck at landing, since a named model may have changed while the script worker ran.
 fn check_prepared_prefix(s: &Session, lines: &[(usize, String, Value)]) -> Result<(), String> {
-    let Some(last) = lines.iter().rposition(|(_, id, p)| {
-        id == "raster.imageGrid" || (super::edit::table_edit_in_background(id).is_some() && p.get("table").is_some_and(|t| !t.is_null()))
-    }) else {
+    let Some(last) = lines.iter().rposition(needs_prepared_script_line) else {
         return Ok(());
     };
     let recordable_tool = |id: &str| {
@@ -2246,6 +2438,26 @@ fn runs_on_a_copy(s: &Session, id: &str, params: &Value) -> bool {
 }
 
 fn run_model_here(s: &mut Session, p: &Value) -> CmdResult {
+    #[cfg(not(target_arch = "wasm32"))]
+    if p.get("graph").is_none_or(Value::is_null) {
+        let current = resolved_project_model(s, p);
+        match &mut s.models_ahead {
+            Some(ModelsAhead::Recording(models)) => {
+                models.push(ModelAhead { params: p.clone(), prepared: current });
+            }
+            Some(ModelsAhead::Taking(models)) => {
+                if let Some(next) = models.pop_front() {
+                    if next.params != *p {
+                        return Err("the script's prepared model changed: run the script again".into());
+                    }
+                    if next.prepared != current {
+                        return Err(model_changed_error(next.prepared.as_ref(), current.as_ref(), &s.project.models));
+                    }
+                }
+            }
+            None => {}
+        }
+    }
     // A model saved as steps runs as steps: `%n` may stand anywhere in them, and inputs may be files.
     if p.get("graph").is_none_or(Value::is_null) {
         let model = match ps(p, "name") {
@@ -2424,7 +2636,7 @@ fn run_step_list(s: &mut Session, model: &Model, ignored: &mut Vec<String>) -> C
 fn wire(v: &mut Value, outputs: &[String], step: usize, depth: usize) -> Result<(), String> {
     match v {
         Value::String(t) => {
-            if let Some(n) = t.strip_prefix('%').and_then(|n| n.parse::<usize>().ok()) {
+            if let Some(n) = crate::model::step_reference(t) {
                 let out = outputs.get(n.wrapping_sub(1)).filter(|o| !o.is_empty());
                 *v = json!(out.ok_or_else(|| format!("step {} uses %{n}, but step {n} made no output layer", step + 1))?);
             }
@@ -4469,18 +4681,27 @@ fn interpolate(s: &mut Session, p: &Value) -> CmdResult {
     made_or_ran(s, p, "analysis.interpolate")
 }
 
+/// How [`super::select::streamed_checked`] words what a run read of `l`: its definition query
+/// filtering it or not.
+fn checked_rows(l: &rustgis_map::Layer) -> super::select::Checked {
+    let filtered = rustgis_data::rows::Query::compile(l.definition_query.as_deref(), &l.dataset).is_ok_and(|query| query.is_filtered());
+    if filtered { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis }
+}
+
 /// What an IDW surface reads of the session, and the work that makes it.
 fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
-    let ds = feature_ds(s, p)?;
+    let id = s.layer_id(p)?;
+    let layer = s.map().layer(id).ok_or("no such layer")?;
+    if layer.is_raster() {
+        return Err("this works on feature layers".into());
+    }
+    let ds = &layer.dataset;
     let field = ps(p, "field").ok_or("field is required")?;
     // Read once, not kept by name: the field named exactly, else the only one so named ignoring
     // case (an ambiguous name is refused).
     let fi =
         super::edit::field_in(&ds.fields, field)?.ok_or_else(|| ErrorCode::FieldNotFound.message(format!("no field named '{field}'")))?;
     let name = out_name(p, format!("{}_{field}_idw", ds.name))?;
-    // Features without a place or a number are left out, and said (by kind, with a count).
-    let (mut no_point, mut no_value) = (0usize, 0usize);
-    let mut pts: Vec<(Coord, f64)> = Vec::with_capacity(ds.features.len());
     // The run's system: the layer's own projected one it holds its coordinates in, as the
     // interpolation tools take it (`rustgis_analysis::works_in`), its places taken as they are; else
     // longitude/latitude, each place given there (one that can't be has no place). There a point
@@ -4488,27 +4709,7 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
     // centroid) is the one it has in longitude/latitude. A shape with a place that can't be
     // converted gives its label point in its own system, converted, as long as that converts.
     let work = Some(ds.coord_crs()).filter(|c| rustgis_analysis::works_in(*c)).unwrap_or(Crs::LonLat);
-    let to = if work == Crs::LonLat { Some(ds.lonlat_conversion()?) } else { None };
-    let place = |g: &Geometry| match (&to, g) {
-        (None, g) => g.label_point(),
-        (Some(to), Geometry::Point(c)) => to.point(*c),
-        (Some(to), g) => match Dataset::converted_to_lonlat(to, g) {
-            Some(g) => g.label_point(),
-            None => g.label_point().and_then(|c| to.point(c)),
-        },
-    };
-    for (r, ft) in ds.features.rows().enumerate() {
-        let Some(c) = ft.geometry().and_then(place).filter(|c| c.is_finite()) else {
-            no_point += 1;
-            continue;
-        };
-        let Some(v) = ds.value(r, fi).as_f64().filter(|v| v.is_finite()) else {
-            no_value += 1;
-            continue;
-        };
-        pts.push((c, v));
-    }
-    let (layer_name, field_name) = (ds.name.clone(), field.to_string());
+    let (layer_name, field_name) = (layer.name.clone(), field.to_string());
     // The system: the one given, else the environment's, else the projected one the layer holds its
     // coordinates in, else the one it was read in, else degrees.
     let env = &s.project.gp_env;
@@ -4571,8 +4772,74 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         }
         None => (12, None),
     };
+    // Share the layer's row storage with the worker so definition-query filtering and point
+    // collection run off the UI thread with Cancel checks (#5693).
+    let dataset = ds.clone();
+    let retained = s.undo_memory.readers().retain(dataset.features.pieces().collect());
+    let selection = layer.selection.clone();
+    let definition_query = layer.definition_query.clone();
+    // The surface is made from the part of a layer read in place that was read for the view; a
+    // selection is of rows the layer holds, and says nothing.
+    let streamed = selection.is_empty().then(|| super::select::streamed_checked(layer, checked_rows(layer))).flatten();
     Ok(Box::new(move || {
-        // Off the window's thread: the points, and the grid they set, in the system.
+        // Off the window's thread: filter rows, collect points, and make the grid in the system.
+        rustgis_data::progress::check().map_err(|e| e.to_string())?;
+        let to = if work == Crs::LonLat { Some(dataset.lonlat_conversion()?) } else { None };
+        let place = |g: &Geometry| match (&to, g) {
+            (None, g) => g.label_point(),
+            (Some(to), Geometry::Point(c)) => to.point(*c),
+            (Some(to), g) => match Dataset::converted_to_lonlat(to, g) {
+                Some(g) => g.label_point(),
+                None => g.label_point().and_then(|c| to.point(c)),
+            },
+        };
+        // The rows the tools read: the selection, else every row, cut by the definition query (#5693).
+        let (query, query_error) = match rustgis_data::rows::Query::compile(definition_query.as_deref(), &dataset) {
+            Ok(query) if query.is_filtered() => (Some(query), None),
+            Ok(_) => (None, None),
+            Err(error) => (None, Some(error)),
+        };
+        let query_notice = query_error.and_then(|error| {
+            use crate::notice_text::NoticeText;
+            let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
+            NoticeText::unreadable_queries(1, vec![detail])
+        });
+        // Features without a place or a number are left out, and said (by kind, with a count).
+        let (mut no_point, mut no_value) = (0usize, 0usize);
+        let total = dataset.features.len();
+        let mut pts: Vec<(Coord, f64)> = Vec::new();
+        let mut kept_any = false;
+        let query_env = rustgis_data::query::Env::default();
+        let candidates: Box<dyn Iterator<Item = usize>> =
+            if selection.is_empty() { Box::new(0..total) } else { Box::new(selection.into_iter()) };
+        for (i, r) in candidates.enumerate() {
+            if i.is_multiple_of(4096) {
+                rustgis_data::progress::check().map_err(|e| e.to_string())?;
+            }
+            if let Some(q) = &query
+                && r < total
+                && !q.matches(&dataset, r, &query_env)
+            {
+                continue;
+            }
+            kept_any = true;
+            let Some(ft) = dataset.features.row(r) else {
+                continue;
+            };
+            let Some(c) = ft.geometry().and_then(place).filter(|c| c.is_finite()) else {
+                no_point += 1;
+                continue;
+            };
+            let Some(v) = dataset.value(r, fi).as_f64().filter(|v| v.is_finite()) else {
+                no_value += 1;
+                continue;
+            };
+            pts.push((c, v));
+        }
+        drop((dataset, retained));
+        if query.is_some() && !kept_any && total > 0 {
+            return Err(format!("{layer_name}: its definition query hides every feature the tool would read"));
+        }
         let (pts, beyond_note) = rustgis_analysis::points_from(work, crs, pts)?;
         let e = match env_extent {
             Some(e) if crs == Crs::LonLat => e,
@@ -4621,17 +4888,25 @@ fn interpolate_work(s: &Session, p: &Value) -> Result<Work, String> {
         let mut r = rasterops::idw(&pts, &e, cell, power, neighbors, &name, crs).map_err(left_out)?;
         r.lost.extend(cut.map(|n| rustgis_data::loss::Note::loss(rustgis_data::loss::LossCode::DroppedCells, n)));
         let m = made(r, None)?;
-        if no_point == 0
+        if query_notice.is_none()
+            && no_point == 0
             && no_value == 0
             && beyond_note.is_none()
             && crs_note.is_none()
             && cell_note.is_none()
             && clamped_power.is_none()
             && clamped_neighbors.is_none()
+            && streamed.is_none()
         {
             return Ok(m);
         }
         let then: Then = Box::new(move |s: &mut Session, v: &mut Value| {
+            if let Some(notice) = query_notice {
+                s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            }
+            if let Some(notice) = streamed {
+                s.notify_text(notice, false);
+            }
             let mut why = Vec::new();
             if no_point > 0 {
                 why.push(format!("{no_point} with no geometry or no usable point"));
@@ -4988,6 +5263,11 @@ fn route(s: &mut Session, p: &Value) -> CmdResult {
     for note in outcome.join_notes {
         s.notify(format!("Network Analysis: {note}"), false);
     }
+    // The network of a layer read in place is the part read for the view, whatever is selected.
+    if let Some(l) = s.map().layer(input.layer_id) {
+        let what = checked_rows(l);
+        super::select::say_streamed_checked(s, input.layer_id, what);
+    }
     Ok(json!({"layer": nid, "lengthKm": outcome.length_m / 1000.0, "cost": outcome.cost, "segments": outcome.segments}))
 }
 
@@ -5011,9 +5291,18 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     let mut invalid = Vec::new();
     let mut query_errors = Vec::new();
     let mut query_error_count = 0;
+    let mut partly = Vec::new();
+    // The last partly-read layer a definition query filters.
+    let mut filtered = None;
     for l in s.map().layers.iter().filter(|l| s.map().shows(l) && !l.is_raster() && !l.graphics) {
         if only.as_ref().is_some_and(|o| !o.contains(&l.name.to_ascii_lowercase())) {
             continue;
+        }
+        if let Some(read) = super::select::partly_read(l) {
+            partly.push(read);
+            if matches!(checked_rows(l), super::select::Checked::FilteredAnalysis) {
+                filtered = Some(l.id);
+            }
         }
         let resolved = l.resolve_rows(&l.dataset, rustgis_map::rows::Policy::Query, None)?;
         if let Some(error) = resolved.query_error {
@@ -5063,6 +5352,11 @@ fn neighborhood(s: &mut Session, p: &Value) -> CmdResult {
     }
     if let Some(notice) = crate::notice_text::NoticeText::unreadable_queries(query_error_count, query_errors) {
         s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+    }
+    // One notice for them all. A filtered layer on its own isn't said as searched in every row read.
+    match filtered {
+        Some(id) if partly.len() == 1 => super::select::say_streamed_checked(s, id, super::select::Checked::FilteredAnalysis),
+        _ => super::select::say_searched(s, partly),
     }
     Ok(json!({"radiusKm": radius / 1000.0, "layers": out}))
 }
@@ -5433,10 +5727,7 @@ fn simulate(s: &mut Session, p: &Value) -> CmdResult {
     // The polygons looked at are the part of a layer read in place that was read for the view, worded
     // as Exploratory Analysis words it; nothing for a selection.
     if input.layer.selection.is_empty() {
-        let has_query = rustgis_data::rows::Query::compile(input.layer.definition_query.as_deref(), &input.layer.dataset)
-            .is_ok_and(|query| query.is_filtered());
-        let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
-        super::select::say_streamed_checked(s, id, what);
+        super::select::say_streamed_checked(s, id, checked_rows(&input.layer));
     }
     // A capped `count` is a parameter held to its range, not a loss (#4849).
     let asked = input.count;
@@ -5574,20 +5865,10 @@ pub(super) fn numeric_fields(ds: &Dataset, p: &Value) -> Result<Vec<usize>, Stri
 /// through `Layer::query_rows` as the map reads them. On a layer that holds all its rows this
 /// matches `table.statistics`; on a windowed layer a query on `@row_number` counts from the
 /// window's source offset here, as on the map, while `table.statistics` counts resident rows.
-fn explore(s: &mut Session, p: &Value) -> CmdResult {
-    let (id, has_query, answer) = explore_rows(s, p)?;
-    // The features explored are the part of a layer read in place that was read for the view.
-    let what = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
-    super::select::say_streamed_checked(s, id, what);
-    Ok(answer)
-}
-
-fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String> {
-    let id = s.layer_id(p)?;
-    let l = s.map().layer(id).ok_or("no such layer")?;
-    if l.is_raster() {
-        return Err("this works on feature layers".into());
-    }
+fn explore_rows(l: &rustgis_map::Layer, p: &Value) -> Result<RowsRead, String> {
+    use rustgis_data::progress;
+    let cancelled = |e: rustgis_data::DataError| e.to_string();
+    let mut notices = Vec::new();
     let ds = &l.dataset;
     let fields = numeric_fields(ds, p)?;
     if fields.is_empty() {
@@ -5599,11 +5880,18 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         Ok(query) => (query.is_filtered(), None),
         Err(error) => (false, Some(error)),
     };
+    // Usually found already: the map keeps the rows it drew the layer by, which this copy of it
+    // shares. When it has to be worked out here, Cancel is looked at only once that is done.
     let kept = if has_query { l.query_rows(ds) } else { None };
+    progress::check().map_err(cancelled)?;
     let mut hidden = 0usize;
     let mut cols: Vec<Vec<Option<f64>>> = fields.iter().map(|_| Vec::new()).collect();
     let mut skipped = vec![0usize; fields.len()];
+    progress::begin(total_rows);
     for r in 0..total_rows {
+        if r % 1024 == 0 {
+            progress::step((total_rows - r).min(1024)).map_err(cancelled)?;
+        }
         if !kept.as_deref().is_none_or(|k| k.get(r).copied().unwrap_or(false)) {
             hidden += 1;
             continue;
@@ -5611,8 +5899,7 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         for ((fi, col), skipped) in fields.iter().zip(&mut cols).zip(&mut skipped) {
             let v = ds.value(r, *fi);
             let x = v.as_f64().filter(|v| v.is_finite());
-            // Counted by the rule of `table.statistics`' `skipped`: blank text is empty, as null is.
-            if x.is_none() && !v.is_null() && !super::table_stats::is_empty_text(v) {
+            if left_out(v) {
                 *skipped += 1;
             }
             col.push(x);
@@ -5624,6 +5911,7 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         .iter()
         .zip(&cols)
         .map(|(fi, c)| {
+            progress::check().map_err(cancelled)?;
             let v: Vec<f64> = c.iter().flatten().copied().collect();
             let (lo, hi) = v.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| (a.min(*x), b.max(*x)));
             let mut counts = vec![0usize; bins];
@@ -5633,9 +5921,9 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
                     *c += 1;
                 }
             }
-            json!({"field": ds.fields.get(*fi).map(|f| f.name.clone()), "min": lo, "max": hi, "counts": counts})
+            Ok(json!({"field": ds.fields.get(*fi).map(|f| f.name.clone()), "min": lo, "max": hi, "counts": counts}))
         })
-        .collect();
+        .collect::<Result<_, String>>()?;
     let corr = |a: &[Option<f64>], b: &[Option<f64>]| -> Option<f64> {
         let pairs: Vec<(f64, f64)> = a.iter().zip(b).filter_map(|(x, y)| Some(((*x)?, (*y)?))).collect();
         let n = pairs.len() as f64;
@@ -5647,7 +5935,13 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
             pairs.iter().fold((0.0, 0.0, 0.0), |(a, b, c), (x, y)| (a + (x - mx) * (y - my), b + (x - mx).powi(2), c + (y - my).powi(2)));
         (sxx > 0.0 && syy > 0.0).then(|| sxy / (sxx * syy).sqrt())
     };
-    let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| corr(a, b)).collect()).collect();
+    // Cancel is looked at between two fields: one pair is a single pass over the rows.
+    progress::begin(cols.len().saturating_mul(cols.len()));
+    let pair = |a: &[Option<f64>], b: &[Option<f64>]| -> Result<Option<f64>, String> {
+        progress::step(1).map_err(cancelled)?;
+        Ok(corr(a, b))
+    };
+    let matrix: Vec<Vec<Option<f64>>> = cols.iter().map(|a| cols.iter().map(|b| pair(a, b)).collect()).collect::<Result<_, _>>()?;
     let layer_name = l.name.clone();
     // A field asked for twice is counted once.
     let counted = fields.iter().zip(field_names.iter().zip(&skipped)).enumerate();
@@ -5659,19 +5953,19 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
         use crate::notice_text::NoticeText;
         let count = affected.iter().map(|(_, n)| n).sum::<usize>().to_string();
         let names = NoticeText::list_capped(affected.iter().map(|(name, _)| format!("'{name}'").into()).collect());
-        s.notify_loss(
-            rustgis_data::loss::LossCode::DroppedValue,
+        notices.push((
+            Some(rustgis_data::loss::LossCode::DroppedValue),
             NoticeText::format(
                 "{layer}: {count} value(s) in {fields} that aren't finite numbers (NaN, infinity or other text) left out of the exploration",
                 [("layer", layer_name.clone().into()), ("count", count.into()), ("fields", names)],
             ),
-        );
+        ));
     }
     if let Some(error) = query_error {
         use crate::notice_text::NoticeText;
         let detail = NoticeText::format("{layer}: {error}", [("layer", layer_name.clone().into()), ("error", error.into())]);
         if let Some(notice) = NoticeText::unreadable_queries(1, vec![detail]) {
-            s.notify_loss(rustgis_data::loss::LossCode::AssumedNoQuery, notice);
+            notices.push((Some(rustgis_data::loss::LossCode::AssumedNoQuery), notice));
         }
     }
     if hidden > 0 {
@@ -5687,26 +5981,24 @@ fn explore_rows(s: &mut Session, p: &Value) -> Result<(u32, bool, Value), String
                 field_names.len().to_string(),
             )
         };
-        s.notify_text(
+        notices.push((
+            None,
             NoticeText::format(
                 template,
                 [("layer", layer_name.into()), ("fields", fields_arg.into()), ("count", hidden.to_string().into())],
             ),
-            false,
-        );
+        ));
     }
-    Ok((
-        id,
-        has_query,
-        json!({
-            "histograms": hist,
-            "fields": field_names,
-            "correlation": matrix,
-            "rows": kept_rows,
-            "definitionQuery": has_query,
-            "hiddenByQuery": hidden,
-        }),
-    ))
+    let answer = json!({
+        "histograms": hist,
+        "fields": field_names,
+        "correlation": matrix,
+        "rows": kept_rows,
+        "definitionQuery": has_query,
+        "hiddenByQuery": hidden,
+    });
+    let checked = if has_query { super::select::Checked::FilteredAnalysis } else { super::select::Checked::Analysis };
+    Ok(RowsRead { answer, notices, checked })
 }
 
 /// Converts text on the caller's thread for scripts and browser downloads. A streamed layer
@@ -5774,8 +6066,12 @@ pub(crate) fn convert_work(s: &Session, p: &Value) -> Result<super::exports::Wor
                 query,
             )
             .map_err(|e| e.to_string())?;
-            let mut notes: rustgis_data::loss::Notes =
-                rustgis_data::export_notes([(&ds, layer.extent())], &path, rustgis_data::raster::Crs::LonLat);
+            let mut notes: rustgis_data::loss::Notes = rustgis_data::export_notes_holding(
+                [(&ds, layer.extent())],
+                &path,
+                rustgis_data::raster::Crs::LonLat,
+                rustgis_data::ZmHeld::of(format),
+            );
             if format == "csv" {
                 notes.extend(result.csv.notes(&ds.fields, &path));
                 notes.extend(result.csv.coordinates_note(&ds.fields, &path));
@@ -5893,7 +6189,8 @@ fn converted(ds: &Dataset, p: &Value, download: Option<super::exports::Room>) ->
     };
     let target = ps(p, "path").unwrap_or(&ds.name);
     let lonlat = ds.lonlat_extent_checked().map_err(|e| e.to_string())?;
-    let mut notes = rustgis_data::export_notes([(ds, lonlat)], target, rustgis_data::raster::Crs::LonLat);
+    let mut notes =
+        rustgis_data::export_notes_holding([(ds, lonlat)], target, rustgis_data::raster::Crs::LonLat, rustgis_data::ZmHeld::of(format));
     notes.extend(rustgis_data::unplaced_note(target, &ds.name, made.unplaced));
     // CSV holds a point a row, GPX a name for each feature and no areas; reading text back, CSV reads blanks as null and KML and GPX trim it.
     notes.extend(rustgis_data::io::export_losses_notes_in_lonlat(ds, format, name_field, target).map_err(|e| e.to_string())?);
