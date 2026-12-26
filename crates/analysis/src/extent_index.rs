@@ -27,8 +27,9 @@ const NODE: usize = 16;
 /// Peak memory per feature while building the index: the collected 32-byte extent with its
 /// 16-byte local box, 8-byte sort key and 4-byte id; later the same box, key and id beside the
 /// radix sort's 8-byte scratch, or beside the 20 bytes of the packed leaf. What the index keeps is
-/// that leaf and about a fifteenth of it again in internal nodes. Strays come on top, at most
-/// [`ExtentIndex::MAX_ALL_STRAYS`] of 40 bytes.
+/// that leaf and about a fifteenth of it again in internal nodes. A build may use this much for
+/// each feature it is allowed: the extents' spare capacity and the strays count against the same
+/// allowance, and a build that would go past it gives no tree.
 const BUILD_BYTES: usize = 60;
 
 /// Minimum feature count an index may cover even when physical memory is unknown (browser/wasm32):
@@ -624,7 +625,7 @@ impl ExtentIndex {
             queried_planned = true;
         }
         if lo > Self::MAX_LINEAR_FEATURES && lo <= max_features {
-            let _ = collected.try_reserve(lo);
+            let _ = collected.try_reserve_exact(lo);
         }
 
         for extent in extents {
@@ -639,7 +640,12 @@ impl ExtentIndex {
                     max_features = planned();
                     queried_planned = true;
                 }
-                if len > max_features || collected.try_reserve(1).is_err() {
+                // Grows by doubling, but never past `max_features`, so the spare capacity stays
+                // within the allowance.
+                let full = collected.len() == collected.capacity();
+                let want = collected.capacity().saturating_mul(2).max(16).min(max_features);
+                if len > max_features || (full && (want <= collected.len() || collected.try_reserve_exact(want - collected.len()).is_err()))
+                {
                     collected.clear();
                     collected.shrink_to_fit();
                     over_budget = true;
@@ -653,20 +659,27 @@ impl ExtentIndex {
             return Ok(Self::unindexed(total, len));
         }
 
-        Self::pack_collected(total, finite_total, collected, strays_apart, &mut check)
+        let allowance = max_features.saturating_mul(BUILD_BYTES);
+        Self::pack_collected(total, finite_total, collected, strays_apart, allowance, &mut check)
     }
 
     /// Packs `collected` into a [`PackedTree`], computing outward-rounded `f32` boxes once and
     /// dropping `collected` before sorting and scattering. Falls back to [`Self::unindexed`] on
-    /// allocation failure.
+    /// allocation failure, or where what it holds beside `collected` would pass `allowance` bytes.
     fn pack_collected<E>(
         total: Extent,
         finite_total: Extent,
         collected: Vec<Extent>,
         strays_apart: bool,
+        allowance: usize,
         check: &mut impl FnMut() -> Result<(), E>,
     ) -> Result<Self, E> {
         let len = collected.len();
+        // What sorting and scattering add later fits in what dropping `collected` frees.
+        let fixed = held_bytes(&collected).saturating_add(len.saturating_mul(16 + 8));
+        if fixed > allowance {
+            return Ok(Self::unindexed(total, len));
+        }
         let mut fence = if strays_apart { Self::fence(&finite_total, &collected) } else { None };
         let mut fence_strays = 0usize;
         let mut held = Extent::EMPTY;
@@ -719,7 +732,9 @@ impl ExtentIndex {
             }
             if e.is_empty() {
                 if !shifted {
-                    if raw_ids.try_reserve_exact(len).is_err() {
+                    if fixed.saturating_add(len.saturating_mul(4)).saturating_add(held_bytes(&strays)) > allowance
+                        || raw_ids.try_reserve_exact(len).is_err()
+                    {
                         return Ok(Self::unindexed(total, len));
                     }
                     raw_ids.extend(0..raw_boxes.len() as u32);
@@ -731,13 +746,16 @@ impl ExtentIndex {
             let local = if outside_fence || !is_finite_extent(e) { None } else { local_f32_box(e, origin.0, origin.1) };
             let Some(b) = local else {
                 if !shifted {
-                    if raw_ids.try_reserve_exact(len).is_err() {
+                    if fixed.saturating_add(len.saturating_mul(4)).saturating_add(held_bytes(&strays)) > allowance
+                        || raw_ids.try_reserve_exact(len).is_err()
+                    {
                         return Ok(Self::unindexed(total, len));
                     }
                     raw_ids.extend(0..raw_boxes.len() as u32);
                     shifted = true;
                 }
-                if strays.len() >= Self::MAX_ALL_STRAYS || strays.try_reserve(1).is_err() {
+                let others = held_bytes(&collected).saturating_add(held_bytes(&raw_boxes)).saturating_add(held_bytes(&keys));
+                if !room_for_stray(&mut strays, others.saturating_add(held_bytes(&raw_ids)), allowance) {
                     return Ok(Self::unindexed(total, len));
                 }
                 strays.push((i, *e));
@@ -919,8 +937,9 @@ impl ExtentIndex {
 
 /// Incremental construction for browser reads (`rasterops::ZonalSetup`). Each step processes at
 /// most 128 extents while scanning or quantizing; the last sorts and packs them at once, as many
-/// as `bytes` holds at [`BUILD_BYTES`] each (about 280,000 at the browser's 16 MiB). An index
-/// that would hold more falls back to exact linear queries without allocating a tree.
+/// as `bytes` holds at [`BUILD_BYTES`] each (about 280,000 at the browser's 16 MiB), with its
+/// strays counted in the same `bytes`. An index that would hold more falls back to exact linear
+/// queries without allocating a tree.
 pub(crate) struct ExtentIndexBuilder {
     pub(crate) index: ExtentIndex,
     pub(crate) part: usize,
@@ -933,6 +952,8 @@ pub(crate) struct ExtentIndexBuilder {
     raw_boxes: Vec<[f32; 4]>,
     raw_ids: Vec<u32>,
     keys: Vec<(u32, u32)>,
+    /// The bytes the build may hold.
+    bytes: usize,
     done: bool,
 }
 
@@ -961,6 +982,7 @@ impl ExtentIndexBuilder {
             raw_boxes: Vec::new(),
             raw_ids: Vec::new(),
             keys: Vec::new(),
+            bytes,
             done: !fits,
         }
     }
@@ -1012,7 +1034,7 @@ impl ExtentIndexBuilder {
                         continue;
                     }
                     if !is_finite_extent(e) {
-                        if self.strays.len() >= ExtentIndex::MAX_ALL_STRAYS || self.strays.try_reserve(1).is_err() {
+                        if !room_for_stray(&mut self.strays, self.index.len.saturating_mul(BUILD_BYTES), self.bytes) {
                             self.done = true;
                             return true;
                         }
@@ -1020,7 +1042,7 @@ impl ExtentIndexBuilder {
                         continue;
                     }
                     let Some(b) = local_f32_box(e, self.origin.0, self.origin.1) else {
-                        if self.strays.len() >= ExtentIndex::MAX_ALL_STRAYS || self.strays.try_reserve(1).is_err() {
+                        if !room_for_stray(&mut self.strays, self.index.len.saturating_mul(BUILD_BYTES), self.bytes) {
                             self.done = true;
                             return true;
                         }
@@ -1066,6 +1088,28 @@ impl ExtentIndexBuilder {
     pub(crate) fn finish(self) -> ExtentIndex {
         self.index
     }
+}
+
+/// The bytes `v` has allocated.
+fn held_bytes<T>(v: &Vec<T>) -> usize {
+    v.capacity().saturating_mul(std::mem::size_of::<T>())
+}
+
+/// Makes room in `strays` for one more, growing it by exact steps up to
+/// [`ExtentIndex::MAX_ALL_STRAYS`], when the bytes it then holds beside `others` stay within
+/// `allowance`. False when they wouldn't, past the cap, or when the allocation fails.
+fn room_for_stray(strays: &mut Vec<(usize, Extent)>, others: usize, allowance: usize) -> bool {
+    if strays.len() >= ExtentIndex::MAX_ALL_STRAYS {
+        return false;
+    }
+    if strays.len() == strays.capacity() {
+        let want = strays.capacity().saturating_mul(2).clamp(4, ExtentIndex::MAX_ALL_STRAYS);
+        let after = want.saturating_mul(std::mem::size_of::<(usize, Extent)>());
+        if others.saturating_add(after) > allowance || strays.try_reserve_exact(want - strays.len()).is_err() {
+            return false;
+        }
+    }
+    true
 }
 
 #[inline]
@@ -1122,7 +1166,6 @@ mod tests {
 
         let index = ExtentIndex::new(boxes.iter().copied());
         assert!(index.cell_size().is_some(), "huge + tiny layer must stay indexed without a reference cap");
-        assert!(index.cell_size().is_some());
         assert!(
             index.storage_bytes() < boxes.len() * 48,
             "storage {} bytes should scale linearly with {} features",
@@ -1201,6 +1244,49 @@ mod tests {
         assert!(index.any_candidate(&q, |i| boxes[i].intersects(&q)));
     }
 
+    /// 100 boxes, one of them infinite, so a stray.
+    fn with_one_stray() -> Vec<Extent> {
+        let mut boxes: Vec<Extent> = (0..100).map(|i| Extent::new(f64::from(i), 0.0, f64::from(i) + 0.5, 0.5)).collect();
+        boxes[50] = Extent::new(f64::NEG_INFINITY, 0.0, f64::INFINITY, 0.5);
+        boxes
+    }
+
+    /// The bytes 100 features take at [`BUILD_BYTES`] and the stray store's first four places.
+    fn with_one_stray_bytes() -> usize {
+        100 * BUILD_BYTES + 4 * std::mem::size_of::<(usize, Extent)>()
+    }
+
+    /// A stray counts against the allowance: a build whose features use all of it and whose strays
+    /// would take more gives no tree.
+    #[test]
+    fn strays_count_against_the_whole_layer_allowance() {
+        let boxes = with_one_stray();
+        let within = |limit: usize| ExtentIndex::build_within(boxes.iter().copied(), true, || Ok::<(), ()>(()), limit, || limit).unwrap();
+        let edge = with_one_stray_bytes().div_ceil(BUILD_BYTES);
+        let index = within(edge);
+        assert!(index.cell_size().is_some());
+        assert_eq!(index.candidates(&Extent::new(10.1, 0.1, 10.2, 0.2)), [10, 50]);
+        let index = within(edge - 1);
+        assert!(index.cell_size().is_none());
+        assert_eq!(index.candidates(&Extent::new(10.1, 0.1, 10.2, 0.2)).len(), 100);
+    }
+
+    #[test]
+    fn strays_count_against_the_incremental_allowance() {
+        let built = |boxes: &[Extent], bytes: usize| {
+            let total = boxes.iter().fold(Extent::EMPTY, |t, e| t.union(e));
+            let mut builder = ExtentIndexBuilder::new(total, boxes.len(), bytes);
+            while !builder.step(boxes) {}
+            builder.finish().cell_size().is_some()
+        };
+        let boxes = with_one_stray();
+        assert!(built(&boxes, with_one_stray_bytes()));
+        assert!(!built(&boxes, with_one_stray_bytes() - 1));
+        let clean: Vec<Extent> = (0..100).map(|i| Extent::new(f64::from(i), 0.0, f64::from(i) + 0.5, 0.5)).collect();
+        assert!(built(&clean, 100 * BUILD_BYTES));
+        assert!(!built(&clean, 100 * BUILD_BYTES - 1));
+    }
+
     /// Building a large index (> RADIX_THRESHOLD) looks at Cancel during both collection and
     /// subsequent sort/pack phases.
     #[test]
@@ -1239,9 +1325,31 @@ mod tests {
         let mut seen = std::collections::HashSet::new();
         for x in 0..64u16 {
             for y in 0..64u16 {
-                let d = hilbert_15(x * 512, y * 512);
+                let d = hilbert_15(x * 512 + 511, y * 512 + 511);
                 assert!(d < (1u32 << 30));
                 assert!(seen.insert(d), "collision at ({x}, {y})");
+            }
+        }
+    }
+
+    /// Every entry of [`HILBERT_STEP`] is used by the curve on a small grid in the corner (its
+    /// leading bits zero), at both of the states the levels above leave it in: the curve there
+    /// visits each cell once, and each step moves to a cell beside the last.
+    #[test]
+    fn hilbert_15_steps_to_a_neighbour() {
+        for order in [5u32, 6] {
+            let side = 1u16 << order;
+            let mut at = vec![None; usize::from(side) * usize::from(side)];
+            for x in 0..side {
+                for y in 0..side {
+                    let d = hilbert_15(x, y) as usize;
+                    let place = at.get_mut(d).unwrap_or_else(|| panic!("({x}, {y}) is past the grid at order {order}"));
+                    assert!(place.replace((x, y)).is_none(), "two cells at {d}, order {order}");
+                }
+            }
+            for pair in at.windows(2) {
+                let (Some((x0, y0)), Some((x1, y1))) = (pair[0], pair[1]) else { panic!("a gap in the curve at order {order}") };
+                assert_eq!(x0.abs_diff(x1) + y0.abs_diff(y1), 1, "({x0}, {y0}) to ({x1}, {y1}) at order {order}");
             }
         }
     }

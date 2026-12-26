@@ -7741,8 +7741,8 @@ fn select_by_location_with_work_limit(inp: &dyn Inputs, p: &Json, limit: usize, 
         // Charge the index's temporary extent array before building it and what it keeps before
         // selection.
         storage.charge(selectors.len().saturating_mul(std::mem::size_of::<Extent>()))?;
-        // Strays stay in the tree: apart, they would give the candidates in another order, and the
-        // run's count of selector checks could then go past its limit where it didn't before.
+        // Outliers stay in the tree: kept apart, each would be a candidate of every input feature,
+        // and the run's limit counts selector checks, so far fewer runs would fit within it.
         let index = ExtentIndex::build(selectors.iter().map(|(_, ext, _)| *ext), false, crate::control::check)?;
         // The selectors reaching each pole, where they meet whatever else reaches it (#1033).
         let at_poles = AtPoles::new(selectors.iter().map(|(_, _, at)| *at));
