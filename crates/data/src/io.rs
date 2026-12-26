@@ -7643,7 +7643,7 @@ pub fn read_shapefile_with_encoding(path: &Path, name: &str, crs: Option<Crs>, e
         return Err(DataError::Format(format!("Shapefile: {} is missing", dbf.display())));
     }
     check_size_with(&dbf, shapefile_too_large)?;
-    let shx = crate::sidecar::shx_at(path)?;
+    let shx = crate::sidecar::shx_kind(crate::sidecar::shx_entry(&files))?;
     if let crate::sidecar::ShxFound::File(shx) = &shx {
         check_size_with(shx, shapefile_too_large)?;
     }
@@ -8641,20 +8641,10 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             skipped.push(format!("{n} ({})", rows.refusal(&name)));
             continue;
         }
-        // A `.shx` damaged in the archive is one that can't be followed, as a loose one that can't
-        // be read is; one past the limits, or memory, still stops the read.
-        let shx = match shx {
-            Some(e) => {
-                let mut left = inflated.get();
-                let bytes = crate::zip::inflate_or_damage(archive.reader(), &e, &mut left).map_err(archive_error)?;
-                inflated.set(left);
-                Some(bytes.map_err(|why| format!("can't be inflated ({why})")).and_then(crate::sidecar::followable_shx))
-            }
-            None => None,
-        };
         let mut advisory = crate::loss::Notes::new();
-        // A `.shx` that can't be followed is said, and the shapes read in file order, as loose.
-        let shx = match shx {
+        // A `.shx` damaged in the archive stops the read, as any damaged member does. One that
+        // inflates whole but can't be followed is said, and the shapes read in file order, as loose.
+        let shx = match shx.map(|e| inflate(&e)).transpose()?.map(crate::sidecar::followable_shx) {
             Some(Err(why)) => {
                 advisory.push(crate::sidecar::record_order_note(&why));
                 None

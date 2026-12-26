@@ -1827,9 +1827,15 @@ fn every_shapefile_reader_takes_a_shx_alike() {
             false,
         ),
     ];
-    let first_x = |ds: &Dataset| match ds.features.row(0).and_then(|f| f.geometry()) {
-        Some(Geometry::Point(c)) => c.x,
-        other => panic!("{other:?}"),
+    // Every row's x: the index lists the shapes backwards, so paired as it says they run 4 to 0,
+    // in file order 0 to 4.
+    let xs = |ds: &Dataset| -> Vec<f64> {
+        (0..ds.features.len())
+            .map(|r| match ds.features.row(r).and_then(|f| f.geometry()) {
+                Some(Geometry::Point(c)) => c.x,
+                other => panic!("{other:?}"),
+            })
+            .collect()
     };
     let order_note = |report: &crate::ReadReport| report.messages.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder));
     for (i, (case, make, followed)) in cases.into_iter().enumerate() {
@@ -1846,14 +1852,14 @@ fn every_shapefile_reader_takes_a_shx_alike() {
             continue;
         }
         // Paired as the `.shx` says, or in file order.
-        let want = if followed { 4.0 } else { 0.0 };
+        let want: Vec<f64> = if followed { vec![4.0, 3.0, 2.0, 1.0, 0.0] } else { vec![0.0, 1.0, 2.0, 3.0, 4.0] };
         let name = format!("pts{i}");
         let (whole, report) = crate::io::read_shapefile_in(&shp, &name, None).unwrap();
-        assert_eq!((first_x(&whole), order_note(&report)), (want, !followed), "{case}, whole: {:?}", report.messages);
+        assert_eq!((xs(&whole), order_note(&report)), (want.clone(), !followed), "{case}, whole: {:?}", report.messages);
         let source = cache::with_index_dir(tmp.path().join(format!("cache{i}")), || ShpSource::open_path(&shp, &name)).unwrap();
         let said = source.info().notes.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder));
         let (placed, _) = crate::source::materialize(&source).unwrap();
-        assert_eq!((first_x(&placed), said), (want, !followed), "{case}, in place: {:?}", source.info().notes);
+        assert_eq!((xs(&placed), said), (want.clone(), !followed), "{case}, in place: {:?}", source.info().notes);
         // From bytes, as a read-back reads them: the `.shx` the readers take, when it is a file.
         let original = match crate::sidecar::shx_at(&shp).unwrap() {
             crate::sidecar::ShxFound::File(at) => std::fs::read(at).ok(),
@@ -1872,18 +1878,18 @@ fn every_shapefile_reader_takes_a_shx_alike() {
             false,
         )
         .unwrap();
-        assert_eq!(first_x(&sliced), want, "{case}, from bytes");
+        assert_eq!(xs(&sliced), want, "{case}, from bytes");
         // Zipped, with the `.shx` when it is a file.
         let mut parts = vec![(format!("{name}.shp"), shp_bytes), (format!("{name}.dbf"), dbf_bytes)];
         parts.extend(original.map(|b| (format!("{name}.shx"), b)));
         let zip = crate::zip::write(&parts).unwrap();
         let (zipped, report) = crate::io::read_bytes(&format!("{name}.zip"), &zip).unwrap();
-        assert_eq!(first_x(&zipped), want, "{case}, zipped: {:?}", report.messages);
+        assert_eq!(xs(&zipped), want, "{case}, zipped: {:?}", report.messages);
         assert_eq!(order_note(&report), !followed && parts.len() == 3, "{case}, zipped: {:?}", report.messages);
     }
 
-    // Zipped, its `.shx` damaged in the archive (its compressed bytes): read in file order and
-    // said, as a loose one that can't be read is, not the layer left out.
+    // Zipped, its `.shx` damaged in the archive (its compressed bytes): the archive's damage stops
+    // the read, as any damaged member does, where a loose `.shx` that can't be read is read past.
     let shp = tmp.path().join("damaged.shp");
     crate::io::write_path(&ds, &shp).unwrap();
     let parts: Vec<(String, Vec<u8>)> =
@@ -1896,13 +1902,18 @@ fn every_shapefile_reader_takes_a_shx_alike() {
     let csize = u32::from_le_bytes(zip[header + 18..header + 22].try_into().unwrap()) as usize;
     let data = header + 30 + word(&zip, header + 26) + word(&zip, header + 28);
     zip[data..data + csize].iter_mut().for_each(|b| *b ^= 0x5A);
-    let (zipped, report) = crate::io::read_bytes("damaged.zip", &zip).unwrap();
-    assert_eq!(zipped.features.len(), 5, "{:?}", report.messages);
-    assert!(
-        report.messages.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder) && m.text.contains("can't be inflated")),
-        "{:?}",
-        report.messages
-    );
+    let e = crate::io::read_bytes("damaged.zip", &zip).err().expect("refused").to_string();
+    assert!(e.contains("damaged.shx"), "{e}");
+    // So is a `.shx` packed in a way it isn't read in.
+    let mut zip = crate::zip::write(&parts).unwrap();
+    for (sig, method_at, name_len_at, name_at) in [(*b"PK\x03\x04", 8, 26, 30), (*b"PK\x01\x02", 10, 28, 46)] {
+        let at = (0..zip.len() - name_at)
+            .find(|&o| zip[o..o + 4] == sig && zip[o + name_at..o + name_at + word(&zip, o + name_len_at)].ends_with(b".shx"))
+            .unwrap();
+        zip[at + method_at..at + method_at + 2].copy_from_slice(&12u16.to_le_bytes());
+    }
+    let e = crate::io::read_bytes("damaged.zip", &zip).err().expect("refused").to_string();
+    assert!(e.contains("unsupported compression"), "{e}");
 }
 
 /// A `.shx` read whole goes in the run's record of what it read with its bytes' digest, as the

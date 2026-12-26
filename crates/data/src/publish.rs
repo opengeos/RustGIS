@@ -213,7 +213,7 @@ impl Original {
         // Its `.shx` as every reader takes it. A reader reads past one it can't follow, pairing
         // shapes and rows in file order, but publishing would write a new `.shx` over it: refused,
         // before anything is written. A folder or a link there is refused before this is read.
-        let found = crate::sidecar::shx_at(path)?;
+        let found = crate::sidecar::shx_kind(crate::sidecar::shx_entry(files))?;
         if let crate::sidecar::ShxFound::File(at) = &found {
             crate::io::check_size_with(at, crate::io::shapefile_too_large)?;
         }

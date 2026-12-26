@@ -437,7 +437,8 @@ pub(crate) enum ShxFound {
 
 /// The `.shx` beside the `.shp` at `shp`, in any case its folder spells it: a file to follow, or
 /// one there that isn't a file, said and read in file order. One the open guard refuses is an
-/// error. Every Shapefile reader takes its `.shx` through this, so they pair shapes with rows alike.
+/// error. Every Shapefile reader takes its `.shx` through this, or through [`shx_kind`] of
+/// [`shx_entry`] where its folder is listed already, so they pair shapes with rows alike.
 pub(crate) fn shx_at(shp: &Path) -> crate::Result<ShxFound> {
     shx_kind(shx_entry(&Sidecars::shapefile(shp)))
 }
