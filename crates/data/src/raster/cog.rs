@@ -1012,7 +1012,7 @@ fn decode_chunk<R: Read + Seek>(
     layout: &Layout,
     l: &Level,
     index: u32,
-    table: &mut super::lerc::Table,
+    table: &mut super::lerc::Table<'_>,
     scalings: &[Option<super::pam::Scaling>],
 ) -> Result<Tile> {
     let (buf, gaps) = super::geotiff::read_chunk_within(dec, index, table, MAX_TILE_BYTES)?;

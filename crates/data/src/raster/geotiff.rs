@@ -1168,7 +1168,7 @@ fn webp_frame_holds<R: Read + Seek>(
 pub(crate) fn read_chunk<R: Read + Seek>(
     dec: &mut Decoder<R>,
     index: u32,
-    table: &mut super::lerc::Table,
+    table: &mut super::lerc::Table<'_>,
 ) -> Result<(DecodingResult, Option<Vec<bool>>)> {
     read_chunk_within(dec, index, table, webp_budget())
 }
@@ -1178,7 +1178,7 @@ pub(crate) fn read_chunk<R: Read + Seek>(
 pub(crate) fn read_chunk_within<R: Read + Seek>(
     dec: &mut Decoder<R>,
     index: u32,
-    table: &mut super::lerc::Table,
+    table: &mut super::lerc::Table<'_>,
     webp_limit: usize,
 ) -> Result<(DecodingResult, Option<Vec<bool>>)> {
     if super::lerc::is_lerc(dec) {
@@ -2135,7 +2135,7 @@ fn decimate_parallel(
     open: Opener<'_>,
     image: usize,
     limits: Limits,
-    table: &super::lerc::Table,
+    table: &super::lerc::Table<'_>,
     fill: &[f32],
 ) -> Result<(Vec<Vec<f32>>, &'static str, Vec<u64>)> {
     use std::sync::Mutex;
