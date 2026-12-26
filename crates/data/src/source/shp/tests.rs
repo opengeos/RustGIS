@@ -1902,7 +1902,7 @@ fn every_shapefile_reader_takes_a_shx_alike() {
     let csize = u32::from_le_bytes(zip[header + 18..header + 22].try_into().unwrap()) as usize;
     let data = header + 30 + word(&zip, header + 26) + word(&zip, header + 28);
     zip[data..data + csize].iter_mut().for_each(|b| *b ^= 0x5A);
-    let e = crate::io::read_bytes("damaged.zip", &zip).err().expect("refused").to_string();
+    let e = crate::io::read_bytes("damaged.zip", &zip).expect_err("refused").to_string();
     assert!(e.contains("damaged.shx"), "{e}");
     // So is a `.shx` packed in a way it isn't read in.
     let mut zip = crate::zip::write(&parts).unwrap();
@@ -1912,7 +1912,7 @@ fn every_shapefile_reader_takes_a_shx_alike() {
             .unwrap();
         zip[at + method_at..at + method_at + 2].copy_from_slice(&12u16.to_le_bytes());
     }
-    let e = crate::io::read_bytes("damaged.zip", &zip).err().expect("refused").to_string();
+    let e = crate::io::read_bytes("damaged.zip", &zip).expect_err("refused").to_string();
     assert!(e.contains("unsupported compression"), "{e}");
 }
 

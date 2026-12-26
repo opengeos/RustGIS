@@ -18633,7 +18633,7 @@ mod tests {
                 .unwrap();
             zip[at + crc_at] ^= 0xFF;
         }
-        let e = read_bytes("pts.zip", &zip).err().expect("a damaged .dbf is refused").to_string();
+        let e = read_bytes("pts.zip", &zip).expect_err("a damaged .dbf is refused").to_string();
         assert!(e.contains("pts.dbf") && e.contains("damaged"), "{e}");
     }
 
