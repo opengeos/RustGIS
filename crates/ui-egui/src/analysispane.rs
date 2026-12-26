@@ -1209,8 +1209,9 @@ pub(crate) fn georef_click_mark(app: &mut RustGisApp, hit: Option<(usize, bool)>
     true
 }
 
-/// The one place the table's layer changes (#5794): a selection belongs to the layer the table was typed for, so another layer, or
-/// none, ends it. The same one keeps it, and so does a table that had none (its rows are the same when one is chosen).
+/// Where the layer of a table that keeps its rows changes (#5794): a selection belongs to the layer the table was typed for, so
+/// another layer, or none, ends it. The same one keeps it, and so does a table that had none (its rows are the same when one is
+/// chosen). Emptying the table (`forget_other_projects_points`, `georef_claim`) clears the selection itself.
 fn georef_set_owner(w: &mut Workflow, owner: Option<(u64, u64)>) {
     if w.georef_owner.is_some() && w.georef_owner != owner {
         w.georef_selected = None;
@@ -1272,7 +1273,7 @@ fn georef_edit_after_removal(w: &mut Workflow, removed: Option<usize>) {
 
 /// Ends the edit of a row (and its pick) and the selection of one (#5794) from outside the pane: Esc and the tools are taken by
 /// the shortcuts before it draws.
-pub(crate) fn georef_cancel_edit(w: &mut Workflow) {
+pub(crate) fn georef_end_edit_and_selection(w: &mut Workflow) {
     georef_end_edit(w);
     w.georef_selected = None;
 }
@@ -5713,7 +5714,7 @@ mod tests {
         georef_selected_after_removal(w, Some(1));
         assert_eq!(w.georef_selected, None, "its own row's removal ends it");
         w.georef_selected = Some(0);
-        georef_cancel_edit(w);
+        georef_end_edit_and_selection(w);
         assert_eq!(w.georef_selected, None, "Esc ends it");
     }
 
