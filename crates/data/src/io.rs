@@ -5015,7 +5015,6 @@ fn finish_geojson<'a>(
                     return Err(refuse());
                 }
                 builder.push(id, Some(other), attrs.clone(), available, refuse)?;
-                kept_bytes.set(builder.held_bytes());
             }
         }
         builder.push(id, geom, attrs, row_limit, refuse)?;

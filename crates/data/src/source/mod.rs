@@ -2152,8 +2152,18 @@ fn read_chunks(src: &dyn FeatureSource, budget: u64, refusal: Option<&str>) -> R
         let decoded = features.decoded_tail_bytes() as u64;
         let estimate = kept.saturating_add(widened).saturating_add(rows).saturating_add(decoded);
         if estimate > budget {
-            let read = (features.len() as u64).saturating_add(chunk.len() as u64);
-            refused.set(Some(Need::Judged { held: estimate, fixed: 0, read, of: info.count.unwrap_or(0) }));
+            // Only the columns grow with the layer: the chunk's rows and the part decoded beside
+            // them are freed before the next, so they count once. Before any row is kept, the
+            // refused chunk is all there is to judge from; once it holds the last rows, every row
+            // is in hand and nothing is judged from a part.
+            let read = features.len() as u64;
+            let with_chunk = read.saturating_add(chunk.len() as u64);
+            let of = info.count.unwrap_or(0);
+            refused.set(Some(if read == 0 || with_chunk >= of {
+                Need::Judged { held: estimate, fixed: 0, read: with_chunk, of }
+            } else {
+                Need::Judged { held: kept.saturating_add(widened), fixed: rows.saturating_add(decoded), read, of }
+            }));
             return Err(too_large());
         }
         // Typing a part's numbers needs their buffers while its values are still held.
