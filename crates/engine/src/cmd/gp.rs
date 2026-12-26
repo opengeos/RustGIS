@@ -796,9 +796,18 @@ fn complete(
         ));
     }
     // A selection's rows of a streamed layer read whole are found by the name it was read under,
-    // whatever the layer is called now.
+    // whatever the layer is called now. Capture `Fitted` before `fit_to_changes` rewrites a
+    // window-read selection to the completion-time window, so features that left while the tool ran
+    // are kept if the window returns before `gp.finish`.
     let read_as = output_layer(&result);
     let mut full_ids = full_ids.unwrap_or(run.full_ids);
+    let fitted = match Fitted::of(s, &result, &run.read, &full_ids) {
+        Ok(fitted) => fitted,
+        Err(e) => {
+            result = Err(e);
+            None
+        }
+    };
     fit_to_changes(s, &mut result, &run.name, &run.read, &full_ids);
     if let (Some(was), Some(now)) = (read_as, output_layer(&result))
         && was != now
@@ -807,13 +816,6 @@ fn complete(
         full_ids.insert(now, ids);
     }
     let keeps = keeps_selection(&run.tool, &run.params);
-    let fitted = match Fitted::of(s, &result, &full_ids) {
-        Ok(fitted) => fitted,
-        Err(e) => {
-            result = Err(e);
-            None
-        }
-    };
     fit_to_windows(s, &mut result, &full_ids, keeps);
     s.pending.push(crate::PendingRun {
         inputs: Vec::new(),
@@ -1570,64 +1572,130 @@ fn keeps_selection(tool: &str, params: &Value) -> bool {
 }
 
 /// A selection of a streamed layer's features that [`complete`] fits to the layer's window, for
-/// `gp.finish` to apply later, when the window may have moved: the layer, the window's rows it is
-/// fitted to (shared, not copied), and the ids of the features the run selected, those outside the
-/// window included. What fitting it says starts at `said_at` among the result's messages. A layer
-/// held whole needs none of this: its rows stay where they are.
+/// `gp.finish` to apply later, when the window may have moved: the layer (by id, live instance and
+/// replacement revision), a non-owning key for the window's rows it is fitted to, and the ids of
+/// the features the run selected, those outside the window included. What fitting it says starts at
+/// `said_at` among the result's messages. A layer held whole needs none of this: its rows stay
+/// where they are.
 pub(crate) struct Fitted {
     layer: u32,
     instance: u64,
-    rows: rustgis_data::Features,
+    replacement: u64,
+    rows: std::sync::Weak<rustgis_data::Table>,
     ids: Vec<u64>,
     said_at: usize,
+    /// Keeps the allocated `ids` capacity counted in [`rustgis_data::memory::held`] until applied
+    /// or evicted.
+    _held: rustgis_data::memory::Holding,
 }
 
 impl Fitted {
     /// What a result selecting features of a streamed layer is about to be fitted to
-    /// ([`fit_to_windows`]): its rows' ids in the layer read whole (`full_ids`), or in the window
-    /// the run read. `None` for any other result. Refused when the ids of its features are more
-    /// than memory can keep until it is applied.
-    fn of(s: &Session, result: &Result<rustgis_analysis::ToolResult, String>, full_ids: &FullIds) -> Result<Option<Self>, String> {
+    /// ([`fit_to_changes`] and [`fit_to_windows`]): its rows' ids in the layer read whole
+    /// (`full_ids`), or in the window the run read (`read`). `None` for any other result. Refused
+    /// when the ids of its features are more than memory can keep until it is applied.
+    fn of(
+        s: &Session,
+        result: &Result<rustgis_analysis::ToolResult, String>,
+        read: &std::collections::HashMap<String, Read>,
+        full_ids: &FullIds,
+    ) -> Result<Option<Self>, String> {
         let Ok(r) = result else { return Ok(None) };
         let Output::Selection { layer, rows } = &r.output else { return Ok(None) };
-        let Some(l) = s.map().layer_by_name(layer).filter(|l| l.is_streamed()) else { return Ok(None) };
-        let full = full_ids.get(&layer.to_ascii_lowercase());
+        let key = layer.to_ascii_lowercase();
+        let was = read.get(&key);
+        let l = match was {
+            Some(was) => s.map().layer(was.id).filter(|now| {
+                now.instance_id() == was.instance && now.dataset.source == was.source && now.linked_table() == was.table.as_deref()
+            }),
+            None => s.map().layer_by_name(layer),
+        };
+        let Some(l) = l.filter(|l| l.is_streamed()) else { return Ok(None) };
+        let full = full_ids.get(&key);
         let most = rustgis_data::memory::planned(1 << 20, usize::MAX, std::mem::size_of::<u64>() as u64);
         let mut ids: Vec<u64> = Vec::new();
         if rows.len() > most || ids.try_reserve_exact(rows.len()).is_err() {
             return Err(format!(
-                "{layer}: the {} features selected are too many to keep until the selection is applied; filter or clip the layer first",
+                "{}: the {} features selected are too many to keep until the selection is applied; filter or clip the layer first",
+                l.name,
                 rows.len()
             ));
         }
         match full {
             Some(full) => ids.extend(rows.iter().filter_map(|&r| full.get(r).copied())),
-            None => ids.extend(rows.iter().filter_map(|&r| l.dataset.features.row(r).map(|f| f.id()))),
+            None => {
+                let features = was.map_or(&l.dataset.features, |was| &was.dataset.features);
+                ids.extend(rows.iter().filter_map(|&r| features.row(r).map(|f| f.id())));
+            }
         }
+        let held = rustgis_data::memory::Holding::of((ids.capacity() as u64).saturating_mul(std::mem::size_of::<u64>() as u64));
         let said_at = r.messages.len();
-        Ok(Some(Fitted { layer: l.id, instance: l.instance_id(), rows: l.dataset.features.clone(), ids, said_at }))
+        Ok(Some(Fitted {
+            layer: l.id,
+            instance: l.instance_id(),
+            replacement: l.replacement_revision(),
+            rows: l.dataset.features.allocation_key(),
+            ids,
+            said_at,
+            _held: held,
+        }))
     }
 
     /// Fits the selection again to the layer as `gp.finish` finds it: under its name now, and
     /// where its window moved since, its features found again by id, with what fitting says said
-    /// of the window now. A layer removed or replaced since gets no selection, and its run an
-    /// error saying so.
-    fn refit(self, s: &Session, result: &mut Result<rustgis_analysis::ToolResult, String>, tool: &str, keeps: bool) {
+    /// of the window now. A layer removed, replaced or renumbered since gets no selection, and its
+    /// run an error saying so.
+    fn refit(mut self, s: &Session, result: &mut Result<rustgis_analysis::ToolResult, String>, tool: &str, keeps: bool) {
         let Ok(r) = result else { return };
         let Output::Selection { layer, rows } = &mut r.output else { return };
-        let Some(l) = s.map().layers.iter().find(|l| l.id == self.layer && l.instance_id() == self.instance) else {
+        let Some(l) = s
+            .map()
+            .layers
+            .iter()
+            .find(|l| l.id == self.layer && l.instance_id() == self.instance && l.replacement_revision() == self.replacement)
+        else {
             *result = Err(format!("{layer} was removed or replaced after {tool} ran, so nothing is selected: run it again"));
             return;
         };
         layer.clone_from(&l.name);
-        if l.dataset.features.shares(&self.rows) {
+        if self.rows.ptr_eq(&l.dataset.features.allocation_key()) {
             return;
         }
-        // The features it selected by id, as for a streamed layer read whole ([`fit_to_windows`]).
-        *rows = (0..self.ids.len()).collect();
         r.messages.truncate(self.said_at);
-        let full = FullIds::from([(l.name.to_ascii_lowercase(), self.ids)]);
-        fit_to_windows(s, result, &full, keeps);
+        // Sort and deduplicate in place so refitting allocates no hash set or index vector proportional
+        // to the full selection: only the window rows that match.
+        self.ids.sort_unstable();
+        self.ids.dedup();
+        *rows = l.dataset.features.rows().enumerate().filter(|(_, f)| self.ids.binary_search(&f.id()).is_ok()).map(|(i, _)| i).collect();
+        say_missing_selected(l, layer, self.ids.len(), rows.len(), keeps, &mut r.messages);
+        keep_drawn_selected(s.scale(), l, layer, rows, keeps, &mut r.messages);
+    }
+}
+
+/// Reports selected features that aren't in `l`'s current rows (outside a streamed window, or
+/// deleted while the tool ran).
+fn say_missing_selected(l: &rustgis_map::Layer, layer: &str, wanted: usize, matched: usize, keeps: bool, messages: &mut Vec<String>) {
+    let gone = wanted.saturating_sub(matched);
+    if gone > 0 {
+        // Still streamed: outside the window. Loaded whole since: deleted meanwhile.
+        let place = if l.is_streamed() { "are outside the part of it read for the view" } else { "were deleted while it ran" };
+        // With Add or Remove they keep the selection they had, so they are left as they were (#4595).
+        let outcome = if keeps && l.is_streamed() { "so they are left as they were" } else { "and aren't selected" };
+        messages.push(format!("{gone} of the features selected in {layer} {place}, {outcome}"));
+    }
+}
+
+/// Drops rows from a selection that `l` doesn't draw at `scale` and reports how many were left out.
+fn keep_drawn_selected(scale: f64, l: &rustgis_map::Layer, layer: &str, rows: &mut Vec<usize>, keeps: bool, messages: &mut Vec<String>) {
+    let drawn = l.drawn_rows(scale);
+    let before = rows.len();
+    rows.retain(|row| drawn.get(*row).is_none_or(|d| *d));
+    let hidden = before - rows.len();
+    if hidden > 0 {
+        let outcome = if keeps { "so they are left as they were" } else { "and aren't selected" };
+        messages.push(format!(
+            "{hidden} of the features selected in {layer} aren't drawn (its definition query, time window or display filters hide them), {outcome}"
+        ));
     }
 }
 
@@ -1644,29 +1712,13 @@ fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, St
     {
         let ids: std::collections::HashSet<u64> = rows.iter().filter_map(|r| full.get(*r)).copied().collect();
         *rows = l.dataset.features.rows().enumerate().filter(|(_, f)| ids.contains(&f.id())).map(|(i, _)| i).collect();
-        let gone = ids.len().saturating_sub(rows.len());
-        if gone > 0 {
-            // Still streamed: outside the window. Loaded whole since: deleted meanwhile.
-            let place = if l.is_streamed() { "are outside the part of it read for the view" } else { "were deleted while it ran" };
-            // With Add or Remove they keep the selection they had, so they are left as they were (#4595).
-            let outcome = if keeps && l.is_streamed() { "so they are left as they were" } else { "and aren't selected" };
-            r.messages.push(format!("{gone} of the features selected in {layer} {place}, {outcome}"));
-        }
+        say_missing_selected(l, layer, ids.len(), rows.len(), keeps, &mut r.messages);
     }
     if let Ok(r) = res
         && let Output::Selection { layer, rows } = &mut r.output
         && let Some(l) = s.map().layer_by_name(layer)
     {
-        let drawn = l.drawn_rows(s.scale());
-        let before = rows.len();
-        rows.retain(|row| drawn.get(*row).is_none_or(|d| *d));
-        let hidden = before - rows.len();
-        if hidden > 0 {
-            let outcome = if keeps { "so they are left as they were" } else { "and aren't selected" };
-            r.messages.push(format!(
-                "{hidden} of the features selected in {layer} aren't drawn (its definition query, time window or display filters hide them), {outcome}"
-            ));
-        }
+        keep_drawn_selected(s.scale(), l, layer, rows, keeps, &mut r.messages);
     }
     if let Ok(r) = res
         && let Output::Update { layer, .. } = &r.output

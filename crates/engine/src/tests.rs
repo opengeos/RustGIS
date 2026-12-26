@@ -43784,7 +43784,41 @@ fn a_background_selection_follows_a_window_moved_before_it_is_finished() {
     assert!(!expected.is_empty());
     assert_eq!(ids_of(&s, &selection), expected);
 
-    // The layer removed and another added under its name before the finish: no selection there.
+    // Window-read selection (layer already has a selection, so it reads the window rather than the
+    // whole source): panned away before `tool_complete` and back before `gp.finish` still selects
+    // the features it chose, without a stale "no longer there" message.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let expected_corner = inside(&s);
+    assert!(!expected_corner.is_empty());
+    let bg_id = s.map().layer_by_name("bgmoved").unwrap().id;
+    let l = s.map_mut().layer_mut(bg_id).unwrap();
+    l.selection = (0..l.dataset.features.len()).collect();
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    render(&mut s, rustgis_geom::Extent::new(-170.0, -70.0, -100.0, -10.0));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let selection = s.map().layer_by_name("bgmoved").unwrap().selection.clone();
+    assert_eq!(ids_of(&s, &selection), expected_corner);
+    let said = &s.project.gp_history.last().unwrap().messages;
+    assert!(!said.iter().any(|m| m.contains("no longer there")), "{said:?}");
+    s.map_mut().layer_mut(bg_id).unwrap().selection.clear();
+
+    // The layer's contents replaced or renumbered before the finish (same id and instance, newer
+    // replacement revision): `gp.finish` refuses with the replacement error and selects nothing.
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    s.map_mut().layer_mut(bg_id).unwrap().touch_replacement();
+    let finished = s.run("gp.finish", &json!({"id": id}));
+    assert!(finished.as_ref().is_err_and(|e| e.contains("removed or replaced")), "{finished:?}");
+    let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
+    assert_eq!(selected, 0, "{finished:?}");
+
+    // The layer removed and another added under its name before the finish: refused and no
+    // selection there.
     let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
     let (id, done) = (run.id, run.run(&Control::new()));
     tool_complete(&mut s, id, done).unwrap();
@@ -43792,6 +43826,7 @@ fn a_background_selection_follows_a_window_moved_before_it_is_finished() {
     s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
     render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
     let finished = s.run("gp.finish", &json!({"id": id}));
+    assert!(finished.is_err(), "{finished:?}");
     let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
     assert_eq!(selected, 0, "{finished:?}");
     let _ = std::fs::remove_file(path);
