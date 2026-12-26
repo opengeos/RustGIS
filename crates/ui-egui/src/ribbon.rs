@@ -138,7 +138,9 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
             let tips = [tl!("Scroll the ribbon left"), tl!("Scroll the ribbon right")];
             // Each tab keeps its own place: one scrolled partway doesn't open the others there (#5941).
             let area = egui::ScrollArea::horizontal().id_salt(("ribbon_groups", &app.ui.tab));
-            arrow_scroll_area(ui, &t, "ribbon_groups", area, tips, |ui| {
+            // Named for the tab too: an arrow click's offset still pending is that tab's.
+            let name = format!("ribbon_groups {}", app.ui.tab);
+            arrow_scroll_area(ui, &t, &name, area, tips, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
                     let tab = app.ui.tab.clone();
