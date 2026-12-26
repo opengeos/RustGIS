@@ -223,20 +223,22 @@ impl Chart {
                         // slice holds what lies on its side of both (for one past half the turn,
                         // what its complement doesn't), so a slice thinner than a pixel takes its
                         // width, and two slices sharing an edge add up to the whole pixel.
-                        // (Within a pixel of the centre, from the edge's whole line: the slice is
-                        // what lies on its side of both lines, which a pixel there straddles.)
-                        let e0 = if a0 <= 0.0 && d >= 1.0 { d } else { c0.abs() * inv0 };
-                        let e1 = if a1 <= 0.0 && d >= 1.0 { d } else { c1.abs() * inv1 };
-                        // The sides measured from: the slice's, or for a wide one its complement's.
+                        // Behind one ray while ahead of the other, only the ray ahead cuts the
+                        // pixel (so a 180-degree slice does not flip sign along its straight cut).
                         let (in0, in1) = if s.wide { (!i0, !i1) } else { (i0, i1) };
-                        let h0 = least(most_of(0.5 + if in0 { e0 } else { -e0 }, 0.0), 1.0);
-                        let h1 = least(most_of(0.5 + if in1 { e1 } else { -e1 }, 0.0), 1.0);
+                        let (s0, s1) = if s.wide { (-c0, -c1) } else { (c0, c1) };
+                        let e0 = if a0 <= 0.0 { if a1 > 0.0 || in0 { d } else { -d } } else { s0 * inv0 };
+                        let e1 = if a1 <= 0.0 { if a0 > 0.0 || in1 { d } else { -d } } else { s1 * inv1 };
+                        let h0 = least(most_of(0.5 + e0, 0.0), 1.0);
+                        let h1 = least(most_of(0.5 + e1, 0.0), 1.0);
                         let both = most_of(h0 + h1 - 1.0, 0.0);
                         // At the centre, where both edges cross the pixel, the two sides take
                         // less than the slice holds (none at all with the centre on the pixel's
-                        // middle): there it holds at least its share of the turn, fading out a
-                        // pixel away.
-                        let share = most_of(if s.wide { 1.0 - both } else { both }, s.turn * most_of(1.0 - d, 0.0));
+                        // middle): inside the pixel holding the centre, it holds at least its
+                        // share of the turn, fading to zero at the pixel's border so it never
+                        // spills into a neighbouring pixel on the far side of the apex.
+                        let at_centre = most_of(1.0 - 2.0 * most_of(x.abs(), py.abs()), 0.0);
+                        let share = most_of(if s.wide { 1.0 - both } else { both }, s.turn * at_centre);
                         *fill = disc * share;
                         // The outline: the arc between the edges, and both edges as far as the rim.
                         let arc = if inside { (d - r).abs() * slant(x / d, py / d) } else { f32::INFINITY };

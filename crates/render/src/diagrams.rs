@@ -1552,6 +1552,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pie_slice_does_not_spill_across_the_centre_into_a_neighbouring_pixel() {
+        // With the centre on a pixel corner or edge, neighbouring pixels that lie wholly inside
+        // one slice must match the paths exactly (no centre-floor spill from the opposite slice),
+        // and pixels split along the straight cut stay within rounding of the paths.
+        let values = categories(&[1.0, 1.0]);
+        for start in [0.0, 90.0, 180.0, 270.0] {
+            let d = DiagramSettings { start_angle: start, stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..settings(DiagramKind::Pie) };
+            let vertical = start == 0.0 || start == 180.0;
+            for (x, y, check, exact) in [
+                (24.0, 24.0, &[(23u32, 23u32), (24, 23), (23, 24), (24, 24)][..], true),
+                (24.0, 24.5, &[(23, 24), (24, 24)][..], vertical),
+                (24.5, 24.0, &[(24, 23), (24, 24)][..], !vertical),
+            ] {
+                let (paths, pixels) = paths_and_pixels(&d, &values, 2.0, 8.0, x, y, 1.0);
+                for &(col, row) in check {
+                    let at = (row as usize * 48 + col as usize) * 4;
+                    let (p, q) = (&paths.pixmap().data()[at..at + 4], &pixels.pixmap().data()[at..at + 4]);
+                    let most = p.iter().zip(q).map(|(u, v)| u.abs_diff(*v)).max().unwrap();
+                    let limit = if exact { 0 } else { 2 };
+                    assert!(
+                        most <= limit,
+                        "start {start} at ({x}, {y}), pixel ({col}, {row}): paths {p:?}, pixels {q:?} (diff {most} > {limit})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_pixel_the_cover_holds_keeps_no_trace_of_what_was_under_the_chart() {
         // Drawn over black and over white, a chart on the pixels leaves every pixel its cover
         // marks the same: its own opaque fill, nothing of the ground through it.
