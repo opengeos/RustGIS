@@ -691,6 +691,32 @@ fn prepare_convert(s: &mut Session, p: &Value, ctx: super::reads::ReadContext) -
     Ok(super::reads::Preparation { work, source: layer.source.clone(), ..Default::default() })
 }
 
+/// The streamed layers of `map` with labels drawn at `camera`'s scale that read the view's rows.
+pub fn labelled_sources<'a>(
+    map: &'a rustgis_map::Map,
+    camera: &rustgis_map::Camera,
+) -> impl Iterator<Item = (&'a Layer, &'a rustgis_map::source::SourceLayer)> {
+    let scale = map.ground_res_at(camera) / rustgis_geom::PIXEL_M;
+    map.layers
+        .iter()
+        .filter(move |l| map.draws_at(l, scale))
+        .filter(|l| l.labels.enabled && (l.labels.default.visible || l.labels.classes.iter().any(|c| c.visible)))
+        .filter_map(|l| l.source.as_ref().filter(|s| s.chunk_source().is_none()).map(|s| (l, s)))
+}
+
+/// The labelled layers of `drawn`, drawn at `camera`'s scale, that lacked rows: the rows read for
+/// the view still on their way, their read failed, or a sample of the view. A lock taken from it has
+/// no label for the rows they bring later. (A layer drawn from its whole file is never a sample
+/// while its labels are drawn.) Judged on the copy as it was drawn, not the live map, which may
+/// have moved on.
+/// (A label class's own range isn't judged: at worst the notice names a layer that lost none.)
+pub fn labels_still_loading(drawn: &rustgis_map::Map, camera: &rustgis_map::Camera) -> Vec<String> {
+    labelled_sources(drawn, camera)
+        .filter(|(_, s)| s.is_pending() || s.error.is_some() || s.has_failed_window() || s.sampled().is_some())
+        .map(|(l, _)| l.name.clone())
+        .collect()
+}
+
 /// Registers undoable label styling, placement and manual moves, plus map display controls.
 pub fn commands() -> Vec<C> {
     vec![

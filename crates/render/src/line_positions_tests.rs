@@ -656,6 +656,21 @@ fn an_invalid_locked_straight_slot_never_invents_a_middle_preview() {
     assert_eq!(map.label_lock_line_anchors, anchors);
 }
 
+/// #5115: a lock keeps a label that tries other places along its line by its anchor on the map, which
+/// an unlocked frame doesn't work out: such a frame offers no lock, or its labels would vanish.
+#[test]
+fn an_unlocked_frame_offers_no_lock_that_needs_anchors() {
+    for other_positions in [false, true] {
+        let (mut map, id, view) = map_with_line(false);
+        map.layer_mut(id).unwrap().labels.default.other_positions = other_positions;
+        let candidate = render(&mut map, &view).unwrap().take_lock_candidate();
+        assert_eq!(candidate.is_some(), !other_positions, "other positions {other_positions}");
+        map.label_display.locked = true;
+        map.label_lock = candidate.map(|c| c.keys);
+        assert!(!render(&mut map, &view).unwrap().labels.is_empty(), "other positions {other_positions}: the label vanished");
+    }
+}
+
 #[test]
 fn a_locked_line_without_its_saved_anchor_does_not_slide() {
     let (mut map, id, view) = map_with_line(false);
