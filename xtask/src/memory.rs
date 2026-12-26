@@ -435,23 +435,31 @@ fn past_limit(measured: &[(String, f64)], limits: &[(String, f64)]) -> Vec<Strin
 }
 
 /// Whether the scenario named `scenario` is run again for the values `names`: those it gives, the
-/// load every other value subtracts, and both edit runs the growth compares.
+/// load every other value subtracts, both edit runs the growth compares, and every scenario when
+/// the load itself is over its limit (since every added value subtracted that first load).
 fn runs_again(scenario: &str, names: &[String]) -> bool {
+    let load = names.iter().any(|n| n == LOAD);
     let growth = names.iter().any(|n| n == GROWTH) && matches!(scenario, "edits_24" | "edits_32");
-    scenario == "load" || growth || names.contains(&key(scenario))
+    scenario == "load" || load || growth || names.contains(&key(scenario))
 }
 
-/// Puts in `measured`, for the values `names`, the middle of each one's first reading and its
-/// `rounds`, and returns what to say of each.
+/// Puts in `measured`, for the values `names` (and every added value when the load itself is in
+/// `names`), the middle of each one's first reading and its `rounds`, and returns what to say of
+/// each.
 fn settle(measured: &mut [(String, f64)], names: &[String], rounds: &[Vec<(String, f64)>]) -> Vec<String> {
+    let load = names.iter().any(|n| n == LOAD);
     let mut said = Vec::new();
-    for (name, value) in measured.iter_mut().filter(|(n, _)| names.contains(n)) {
+    for (name, value) in measured.iter_mut().filter(|(n, _)| names.contains(n) || (load && n != GROWTH)) {
         let again = rounds.iter().filter_map(|round| round.iter().find(|(n, _)| n == name).map(|(_, v)| *v));
         let mut values: Vec<f64> = std::iter::once(*value).chain(again).collect();
         let all = values.iter().map(|v| format!("{v:.1}")).collect::<Vec<_>>().join(", ");
         values.sort_by(f64::total_cmp);
         *value = values.get(values.len() / 2).copied().unwrap_or(*value);
-        said.push(format!("{name}: over its limit at first, so measured {} times: {all} MiB; {value:.1} is checked", values.len()));
+        if names.contains(name) {
+            said.push(format!("{name}: over its limit at first, so measured {} times: {all} MiB; {value:.1} is checked", values.len()));
+        } else {
+            said.push(format!("{name}: measured {} times with {LOAD}: {all} MiB; {value:.1} is checked", values.len()));
+        }
     }
     said
 }
@@ -863,7 +871,32 @@ mod tests {
         };
         assert_eq!(ran(&["vpc_added_mib"]), ["load", "vpc"]);
         assert_eq!(ran(&[GROWTH]), ["load", "edits_24", "edits_32"]);
-        assert_eq!(ran(&[LOAD]), ["load"]);
+        let all: Vec<&str> = scenarios(Path::new("/x")).iter().map(|s| s.name).collect();
+        assert_eq!(ran(&[LOAD]), all);
+    }
+
+    #[test]
+    fn remeasuring_load_also_settles_added_values() {
+        let v = |load: f64, vpc: f64, growth: f64| {
+            vec![(LOAD.to_string(), load), ("vpc_added_mib".to_string(), vpc), (GROWTH.to_string(), growth)]
+        };
+        let limits = [(LOAD.to_string(), 125.0), ("vpc_added_mib".to_string(), 65.0), (GROWTH.to_string(), 10.0)];
+        // A high first load reading lowers every added value computed against it; rerunning load
+        // alone would let a real regression in vpc_added_mib pass once load settles down.
+        let mut measured = v(126.0, 55.0, 0.1);
+        let names = past_limit(&measured, &limits);
+        assert_eq!(names, [LOAD]);
+        let said = settle(&mut measured, &names, &[v(110.0, 71.0, 40.0), v(110.0, 71.0, 40.0)]);
+        assert_eq!(measured, v(110.0, 71.0, 0.1), "added values settle with load; edits_growth_mib keeps its first reading");
+        assert_eq!(
+            said,
+            [
+                "load_mib: over its limit at first, so measured 3 times: 126.0, 110.0, 110.0 MiB; 110.0 is checked",
+                "vpc_added_mib: measured 3 times with load_mib: 55.0, 71.0, 71.0 MiB; 71.0 is checked",
+            ]
+        );
+        let (over, _) = compare(&measured, &limits);
+        assert_eq!(over, ["vpc_added_mib: 71.0 MiB, over its limit of 65.0 MiB by 6.0 MiB"]);
     }
 
     #[test]
