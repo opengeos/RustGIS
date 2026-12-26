@@ -509,6 +509,8 @@ mod native {
         cancel: Option<Arc<AtomicBool>>,
         /// How many sign-ins were started: a sign-in tells its outcome only while it is the latest.
         pub(super) started: u64,
+        /// Invalidates a service-account grant requested before cancellation or a newer sign-in.
+        generation: u64,
         /// What cancelled sign-ins said of tokens they left valid at Google, one per client: said
         /// until a sign-out of that client is confirmed revoked (Google then revokes the account's
         /// whole grant to it).
@@ -520,8 +522,15 @@ mod native {
     }
 
     pub(super) fn flow() -> std::sync::MutexGuard<'static, Flow> {
-        static F: Mutex<Flow> =
-            Mutex::new(Flow { progress: Progress::Idle, cancel: None, started: 0, unrevoked: Vec::new(), revoked: None, revocations: 0 });
+        static F: Mutex<Flow> = Mutex::new(Flow {
+            progress: Progress::Idle,
+            cancel: None,
+            started: 0,
+            generation: 0,
+            unrevoked: Vec::new(),
+            revoked: None,
+            revocations: 0,
+        });
         F.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -547,9 +556,13 @@ mod native {
         flow().revoked.clone()
     }
 
-    /// Stops a sign-in under way.
+    /// Stops sign-ins under way, including service-account grants requested off-thread.
     pub fn cancel_sign_in() {
-        let mut f = flow();
+        cancel_pending(&mut flow());
+    }
+
+    fn cancel_pending(f: &mut Flow) {
+        f.generation = f.generation.wrapping_add(1);
         if let Some(c) = f.cancel.take() {
             c.store(true, Ordering::SeqCst);
         }
@@ -619,6 +632,7 @@ mod native {
     pub(super) fn install(project: &str, cancel: Arc<AtomicBool>) -> u64 {
         let mut f = flow();
         f.started += 1;
+        f.generation = f.generation.wrapping_add(1);
         f.progress = Progress::Pending { project: project.to_string() };
         if let Some(replaced) = f.cancel.replace(cancel) {
             replaced.store(true, Ordering::SeqCst);
@@ -815,12 +829,28 @@ mod native {
         super::service::grant_using(path, |url, body| post_form_to("Google", &super::token_endpoint(url), body))
     }
 
+    /// Reserves the newest service-account request before its worker reads the key.
+    pub fn begin_service_sign_in() -> u64 {
+        let mut f = flow();
+        f.generation = f.generation.wrapping_add(1);
+        f.generation
+    }
+
     /// Keeps `grant`, the service account `email`'s, with its key file at `path` for renewals, as
     /// the sign-in for `project`, replacing the one kept before: a browser sign-in under way is
     /// cancelled, as signing in again does, and what was read before is forgotten, as in [`keep`].
-    pub fn sign_in_service(project: &str, path: &std::path::Path, email: String, grant: Grant) -> Info {
-        cancel_sign_in();
+    pub fn sign_in_service(
+        project: &str,
+        path: &std::path::Path,
+        generation: u64,
+        grant: Result<(String, Grant), String>,
+    ) -> Result<Info, String> {
         let mut f = flow();
+        if f.generation != generation {
+            return Err("the sign-in was cancelled or replaced. Nothing changed.".into());
+        }
+        let (email, grant) = grant?;
+        cancel_pending(&mut f);
         f.started += 1;
         // What an earlier sign-out's revocation said belongs to a sign-in no longer shown.
         f.revoked = None;
@@ -829,7 +859,7 @@ mod native {
         let info = super::keep_session(project, "", None, Some(service), grant);
         crate::cache::sign_out();
         f.progress = Progress::Done(info.clone());
-        info
+        Ok(info)
     }
 
     /// Like [`authorization`](super::authorization), renewing the access token first when it is

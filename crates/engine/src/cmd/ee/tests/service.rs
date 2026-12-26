@@ -163,3 +163,79 @@ fn the_status_says_why_a_renewal_failed() {
     assert_eq!(session_of(info(Some(why)))["renewalError"], why);
     assert!(session_of(info(None)).get("renewalError").is_none());
 }
+
+/// Hold the prepared result until the intervening command has run, just as the UI does.
+fn check_pending_service_sign_in(command: &str) {
+    let _turn = one_at_a_time();
+    let _ = ee_auth::sign_out();
+    let path = written("pending", &key_file().0);
+    let mut s = Session::new(crate::Project::default());
+    let ask = |s: &mut Session, project| {
+        crate::cmd::reads::read_ahead(s, "ee.signIn", &json!({"project": project, "serviceAccountKey": path})).unwrap()
+    };
+    let grant = |ahead: crate::cmd::reads::ReadAhead| {
+        let (base, asked) = earth_engine("200 OK", r#"{"access_token":"test-access","expires_in":3599}"#);
+        ee_maps::set_test_api(Some(&base));
+        let read = ahead.run(&crate::analysis::control::Control::stoppable()).unwrap();
+        ee_maps::set_test_api(None);
+        assert!(asked.recv_timeout(std::time::Duration::from_secs(5)).unwrap().starts_with("POST /token "));
+        read
+    };
+    s.run("ee.signOut", &json!({})).unwrap();
+    let old = ask(&mut s, "old-ee-project");
+    let queued = (command == "queued").then(|| ask(&mut s, "new-ee-project"));
+    let old = grant(old);
+    match command {
+        "newer" => {
+            let newer = grant(ask(&mut s, "new-ee-project"));
+            crate::cmd::reads::read_land(&mut s, newer).unwrap();
+        }
+        "queued" => {}
+        "map.new" => {
+            s.run(command, &json!({"name": "Other"})).unwrap();
+        }
+        _ => {
+            s.run(command, &json!({})).unwrap();
+        }
+    }
+    let old = crate::cmd::reads::read_land(&mut s, old);
+    if command == "map.new" {
+        assert_eq!(old.unwrap()["project"], "old-ee-project");
+    } else {
+        assert!(old.unwrap_err().contains("cancelled or replaced"), "{command}");
+        let current = ee_auth::signed_in().map(|info| info.project);
+        assert_eq!(current.as_deref(), (command == "newer").then_some("new-ee-project"), "{command}");
+    }
+    if let Some(queued) = queued {
+        let newer = grant(queued);
+        crate::cmd::reads::read_land(&mut s, newer).unwrap();
+        assert_eq!(ee_auth::signed_in().unwrap().project, "new-ee-project");
+    }
+    s.run("ee.signOut", &json!({})).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn pending_service_sign_in_sign_out() {
+    check_pending_service_sign_in("ee.signOut");
+}
+
+#[test]
+fn pending_service_sign_in_cancel() {
+    check_pending_service_sign_in("ee.cancelSignIn");
+}
+
+#[test]
+fn pending_service_sign_in_newer() {
+    check_pending_service_sign_in("newer");
+}
+
+#[test]
+fn pending_service_sign_in_queued() {
+    check_pending_service_sign_in("queued");
+}
+
+#[test]
+fn pending_service_sign_in_map_switch() {
+    check_pending_service_sign_in("map.new");
+}

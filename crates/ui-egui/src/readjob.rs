@@ -768,8 +768,9 @@ fn placed(app: &RustGisApp, asked: &Asked) -> Result<Value, Gone> {
     if asked.replaces.is_some_and(|then| then != revision(app)) {
         return Err(Gone::Edited);
     }
-    // An import makes a map, an open replaces them, and keeping field-package rows is project-wide.
-    if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows") && app.session.map().instance_id() != asked.map
+    // Imports make maps, opens replace them, field-package rows are project-wide, and sign-in owns no map.
+    if !matches!(asked.command, "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn")
+        && app.session.map().instance_id() != asked.map
     {
         return Err(Gone::Map);
     }
@@ -2577,21 +2578,21 @@ mod tests {
             json!({"name": "Buffer cities", "steps": [{"tool": "buffer", "params": {"input": "Cities", "distance": 100}}]}),
         )
         .unwrap();
-        let layers = app.session.map().layers.len();
+        let before: Vec<_> = app.session.map().layers.iter().map(|layer| layer.id).collect();
         let depth = app.session.undo_depth();
         app.reads_off_frame = true;
 
         app.run("model.run", json!({"name": "Buffer cities"})).unwrap();
-        assert_eq!(app.session.map().layers.len(), layers, "the model added its output before landing");
+        assert_eq!(app.session.map().layers.len(), before.len(), "the model added its output before landing");
         assert_eq!(app.session.undo_depth(), depth);
         landed(&mut app, 60);
-        assert_eq!(app.session.map().layers.len(), layers + 1);
-        let output = app.session.map().layers.last().unwrap();
+        assert_eq!(app.session.map().layers.len(), before.len() + 1);
+        let output = app.session.map().layers.iter().find(|layer| !before.contains(&layer.id)).unwrap();
         assert_eq!(output.geometry_type(), rustgis_engine::data::GeometryType::Polygon);
         assert!(!output.dataset.features.is_empty());
         assert_eq!(app.session.undo_depth(), depth + 1);
         app.run("edit.undo", Value::Null).unwrap();
-        assert_eq!(app.session.map().layers.len(), layers);
+        assert_eq!(app.session.map().layers.len(), before.len());
     }
 
     #[test]
@@ -2601,16 +2602,39 @@ mod tests {
         std::fs::write(&path, "invalid JSON").unwrap();
         let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
         app.reads_off_frame = true;
+        let depth = app.session.undo_depth();
         let mark = app.session.notice_mark();
 
         let started = app.run("ee.signIn", json!({"project": "read-job-test", "serviceAccountKey": path}));
         assert!(started.is_ok(), "the service key was read on the window thread: {started:?}");
+        app.run("map.new", json!({"name": "Other"})).unwrap();
         landed(&mut app, 60);
         let failures: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
-        assert_eq!(failures.len(), 1);
+        assert_eq!(failures.len(), 1, "the key failure must land after switching maps");
         assert_eq!(failures[0].command(), Some("ee.signIn"));
         assert!(failures[0].text.contains("not-a-key.json") && failures[0].text.ends_with("it isn't JSON"), "{failures:?}");
-        assert_eq!(app.session.undo_depth(), 0);
+        assert_eq!(app.session.undo_depth(), depth + 1);
+    }
+
+    #[test]
+    fn whole_run_by_id_lands_service_key_requests_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RustGisApp::new(rustgis_engine::Session::new(rustgis_engine::Project::default()));
+        app.reads_off_frame = true;
+        let mark = app.session.notice_mark();
+        for (name, receipt) in [("old-key.json", "started"), ("new-key.json", "waiting")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, "invalid JSON").unwrap();
+            let result = app.run("ee.signIn", json!({"project": "read-job-test", "serviceAccountKey": path})).unwrap();
+            assert!(result.get(receipt).is_some(), "{result}");
+        }
+        landed(&mut app, 60);
+        let errors: Vec<_> = app.session.notices_since(mark).iter().filter(|notice| notice.error).collect();
+        assert_eq!(errors.len(), 2);
+        assert_eq!(errors[0].command(), Some("ee.signIn"));
+        assert!(errors[0].text.contains("cancelled or replaced"), "the earlier queued request must be superseded: {errors:?}");
+        assert_eq!(errors[1].command(), Some("ee.signIn"));
+        assert!(errors[1].text.contains("new-key.json") && errors[1].text.ends_with("it isn't JSON"), "{errors:?}");
     }
 
     #[test]
