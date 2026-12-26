@@ -585,7 +585,7 @@ Layouts open as tabs next to the maps; while one is open, its groups lead the Pu
   square is named where all of its label fits in it, clear of the edge labels: a frame too small
   for one names none. A frame centred north of 84° N or south of 80° S, where MGRS leaves UTM
   for the polar grids (UPS), is drawn in the UPS grid of that pole, unless a UTM zone is typed or
-  the map is in one, and its squares are named by their half's letter and their own, such as
+  the map is in one, and its squares are named by the half's letter and their own letters, such as
   `Z AH`. Across the Equator, the squares on the other side are named as MGRS names
   them there. On a frame across a zone's edge, only the zone the grid is in has its squares named,
   as the lines past its edge are that zone's eastings and northings carried on, not the next

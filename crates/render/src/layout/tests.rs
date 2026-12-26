@@ -7117,9 +7117,15 @@ fn mgrs_labels_name_the_polar_squares() {
         let named = Grid { crs: Some("EPSG:32633".into()), ..g.clone() };
         assert_eq!(measured_crs(&named, map, center).map(|c| c.epsg()), Some(32633));
     }
+    // UPS from 84° N on and south of 80° S, UTM up to those; a map in a UTM zone keeps it.
+    let web = Map::new("w");
+    let at = |m: &Map, lat: f64| measured_crs(&g, m, Coord::new(10.0, lat)).map(|c| c.epsg());
+    assert_eq!([84.0, 83.9, -80.0, -80.1].map(|lat| at(&web, lat)), [Some(32661), Some(32633), Some(32732), Some(32761)]);
+    let mut utm = Map::new("u");
+    utm.projection = rustgis_map::Projection::Custom("EPSG:32633".into());
+    assert_eq!(at(&utm, 87.0), Some(32633));
     // Without MGRS labels a measured grid stays in a UTM zone, as before.
     let plain = Grid { mgrs: false, ..g };
-    let web = Map::new("w");
     assert_eq!(measured_crs(&plain, &web, Coord::new(10.0, 85.0)).map(|c| c.epsg()), Some(32632));
 }
 
