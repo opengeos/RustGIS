@@ -101,6 +101,10 @@ const MOST_BYTES: usize = 4 << 20;
 /// The longest line a `.cmd` file may have (cmd reads 8191 characters of one), with room to spare.
 const CMD_LINE: usize = 6000;
 
+/// What ends each line that writes the body of a Windows script: a write that fails removes the file
+/// begun and stops the script, so no body is left behind and none is posted.
+const CMD_FAIL: &str = " || (del \"%BODY%\" 2>nul & exit /b 1)";
+
 /// The request a search makes: where, and with what body.
 struct Request {
     /// The API's address, the root its search is found from.
@@ -160,29 +164,7 @@ fn export(s: &mut Session, p: &Value) -> CmdResult {
         }
     }
     let (search, _) = stac::search_with_area(s, p)?;
-    // What the request itself cuts, said here: a script is the one place the user never sees it.
-    let kept = search.collections.iter().map(|c| c.trim()).filter(|c| !c.is_empty()).take(tiles::MOST_COLLECTIONS).count();
-    let named = search.collections.iter().filter(|c| !c.trim().is_empty()).count();
-    s.notify_counted(
-        Some(rustgis_data::loss::LossCode::DroppedOverLimit),
-        "{n} collection(s) past the first 50 are left out of the script (a search asks at most 50)",
-        u32::try_from(named.saturating_sub(kept)).unwrap_or(u32::MAX),
-    );
-    // What the request itself changes without cutting data: a bound moved to the nearest one it takes.
-    if let Some(limit) = crate::cmd::f(p, "limit").filter(|l| *l < 1.0) {
-        s.warn(format!("limit {limit} is below 1: the script asks for 1"));
-    }
-    if let Some(cloud) = crate::cmd::f(p, "maxCloud").filter(|c| !(0.0..=100.0).contains(c)) {
-        s.warn(format!("maxCloud {cloud} is outside 0 to 100: the script asks for the nearest of them"));
-    }
-    let asked_limit = crate::cmd::f(p, "limit").unwrap_or(0.0);
-    if asked_limit > tiles::MAX_ITEMS as f64 {
-        s.notify_counted(
-            Some(rustgis_data::loss::LossCode::DroppedOverLimit),
-            "{n} item(s) past the most a search returns (200) are left out of the script's limit",
-            u32::try_from((asked_limit - tiles::MAX_ITEMS as f64) as u64).unwrap_or(u32::MAX),
-        );
-    }
+    stac::say_cuts(s, p, &search);
     let body = tiles::search_body(&search)?;
     let request = Request { post: tiles::search_post_url(&api), api, body };
     let text = render(kind, &request)?;
@@ -224,9 +206,11 @@ fn pretty(body: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(body).map_err(|e| format!("the search can't be written as JSON: {e}"))
 }
 
-/// `t` on one line, for a comment in any of the languages.
+/// `t` on one line, for a comment in any of the languages: cut where `history::line` cuts it (300
+/// characters), and saying so, so a comment never names a shorter address than the request posts to.
 fn comment_text(t: &str) -> String {
-    super::history::line(t)
+    let line = super::history::line(t);
+    if t.chars().count() > line.chars().count() { format!("{line}... (cut)") } else { line }
 }
 
 /// The keys of a search body the scripts know how to carry.
@@ -403,7 +387,7 @@ fn cmd(r: &Request) -> Result<String, String> {
     let mut json = String::new();
     cmd_json(&r.body, &mut json);
     let lines = lines_of(&json, CMD_LINE);
-    // A line is cut by cmd past 8191 characters, with its `>>"%BODY%" echo ` and ` || exit /b 1`
+    // A line is cut by cmd past 8191 characters, with its `>>"%BODY%" echo ` and ` || (del ...)` (CMD_FAIL)
     // around it: no line may pass `CMD_LINE`, which leaves them room.
     if lines.iter().any(|l| l.len() > CMD_LINE) {
         return Err("a value in the search is too long for a Windows cmd script (a line holds 8191 characters)".into());
@@ -416,7 +400,7 @@ fn cmd(r: &Request) -> Result<String, String> {
     for (i, l) in lines.iter().enumerate() {
         // The redirection first, so a line's last digit is not read as a handle; a write that fails stops the script.
         let redirect = if i == 0 { ">" } else { ">>" };
-        out.push_str(&format!("{redirect}\"%BODY%\" echo {l} || exit /b 1\r\n"));
+        out.push_str(&format!("{redirect}\"%BODY%\" echo {l}{CMD_FAIL}\r\n"));
     }
     let curl = format!(
         "curl --silent --show-error --fail-with-body --request POST {} --header \"Content-Type: application/json\" --header \"Accept: application/geo+json\" --data-binary \"@%BODY%\"\r\nset \"CODE=%ERRORLEVEL%\"\r\ndel \"%BODY%\"\r\nexit /b %CODE%\r\n",
@@ -534,7 +518,7 @@ mod tests {
         for line in text.split("\r\n") {
             if let Some(rest) = line.strip_prefix(">\"%BODY%\" echo ").or_else(|| line.strip_prefix(">>\"%BODY%\" echo ")) {
                 echoed += 1;
-                let rest = rest.strip_suffix(" || exit /b 1").expect("a write that fails stops the script");
+                let rest = rest.strip_suffix(CMD_FAIL).expect("a write that fails stops the script");
                 // What follows `echo` holds none of what a batch file reads as more than text.
                 assert!(rest.chars().all(|c| c.is_ascii_alphanumeric() || " ._:/,+-{}[]\"\\".contains(c)), "{rest}");
                 json.push_str(rest);
@@ -554,7 +538,7 @@ mod tests {
         let lines: Vec<&str> = text.split("\r\n").filter(|l| l.contains("echo ")).collect();
         assert!(lines.len() > 5, "{} lines", lines.len());
         assert!(lines.iter().all(|l| l.len() < 8000), "a line passes what cmd reads");
-        let json: String = lines.iter().filter_map(|l| l.split_once(" echo ").map(|(_, r)| r.trim_end_matches(" || exit /b 1"))).collect();
+        let json: String = lines.iter().filter_map(|l| l.split_once(" echo ").map(|(_, r)| r.trim_end_matches(CMD_FAIL))).collect();
         assert_eq!(serde_json::from_str::<Value>(&json).unwrap(), r.body);
     }
 
@@ -742,7 +726,7 @@ mod tests {
         let (set, del, first) =
             (text.find("set \"BODY=").unwrap(), text.find("del \"%BODY%\" 2>nul").unwrap(), text.find(">\"%BODY%\" echo").unwrap());
         assert!(set < del && del < first, "the file is named, cleared, then written");
-        assert!(text.split("\r\n").filter(|l| l.contains("\"%BODY%\" echo")).all(|l| l.ends_with(" || exit /b 1")));
+        assert!(text.split("\r\n").filter(|l| l.contains("\"%BODY%\" echo")).all(|l| l.ends_with(CMD_FAIL)));
         assert!(text.contains("del \"%BODY%\"\r\nexit /b %CODE%"));
     }
 
@@ -899,5 +883,39 @@ mod tests {
         assert!(err.contains("a login is saved"), "{err}");
         // `anonymous` asks the search to send no login: nothing to refuse.
         assert!(s.run("stac.exportScript", &json!({"url": origin, "collections": ["x"], "anonymous": true})).is_ok());
+    }
+
+    /// An address past the 300 characters a comment holds is cut and says so, in the header of a
+    /// script and in the notebook's intro; the request itself keeps the whole address.
+    #[test]
+    fn a_long_address_in_a_comment_says_it_was_cut() {
+        let mut r = request(&["x"]);
+        r.api = format!("https://example.test/{}", "a".repeat(400));
+        r.post = format!("{}/search", r.api);
+        for text in [python(&r).unwrap(), notebook(&r).unwrap(), bash(&r).unwrap(), cmd(&r).unwrap()] {
+            assert!(text.contains("... (cut)"), "{text}");
+        }
+        assert!(bash(&r).unwrap().contains(&r.post), "the request keeps the whole address");
+        let short = request(&["x"]);
+        assert!(!python(&short).unwrap().contains("(cut)"));
+    }
+
+    /// The search command says the same cuts as the export, from one helper.
+    #[test]
+    fn the_shared_helper_says_what_a_search_cuts_for_stac_search_too() {
+        let mut s = Session::new(crate::Project::default());
+        let many: Vec<String> = (0..60).map(|i| format!("c{i}")).collect();
+        let p = json!({"collections": many, "limit": 500});
+        let search = stac::search_params(&s, &p).unwrap();
+        let mark = s.notice_mark();
+        stac::say_cuts(&mut s, &p, &search);
+        let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+        assert!(said.iter().any(|m| m.contains("10 collection(s) past the first 50")), "{said:?}");
+        assert!(said.iter().any(|m| m.contains("300 item(s) past the most")), "{said:?}");
+        let clean = json!({"collections": ["a"], "limit": 20});
+        let search = stac::search_params(&s, &clean).unwrap();
+        let mark = s.notice_mark();
+        stac::say_cuts(&mut s, &clean, &search);
+        assert!(s.notices_since(mark).is_empty());
     }
 }
