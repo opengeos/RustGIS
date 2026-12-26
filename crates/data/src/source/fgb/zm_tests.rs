@@ -109,6 +109,16 @@ fn a_geometry_without_the_heights_its_file_says_has_none() {
     assert_eq!(read(bytes), [(flat, None), (tall, heights)]);
 }
 
+/// The browser's writer counts the values a file has for a feature without any.
+#[test]
+fn filled_values_are_counted() {
+    let both = Dims { z: true, m: true };
+    let (tall, measured) = (zm(Some(&[1.0, 2.0]), None), zm(Some(&[1.0, 2.0]), Some(&[3.0, 4.0])));
+    let counted = [None, tall.as_ref(), measured.as_ref()].map(|zm| filled_bytes(zm, both, 2));
+    assert_eq!(counted, [32, 16, 0]);
+    assert_eq!(filled_bytes(None, Dims::default(), 2), 0);
+}
+
 /// An infinite height is read as missing, and each read says how many features had one.
 #[test]
 fn infinite_heights_are_said() {
@@ -123,7 +133,29 @@ fn infinite_heights_are_said() {
     assert_eq!(whole.features.iter().filter(|f| f.as_row().zm().is_none()).count(), 1);
     let near = src.read(&Request { extent: Some(Extent::new(0.5, 0.5, 1.5, 1.5)), limit: 10, own: None }).unwrap();
     let chunks = src.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap();
-    for notes in [whole.notes, near.notes, chunks.notes] {
+    // Without its index, an extent is sampled as it is read: a feature the sample leaves out again
+    // isn't counted.
+    let sampled = |infinite: [bool; 3]| {
+        let rows = infinite.map(|_| (point(1.0), zm(Some(&[1234.5]), None)));
+        let mut bytes = Vec::new();
+        let options = flatgeobuf::FgbWriterOptions { has_z: true, write_index: false, ..Default::default() };
+        let mut w = flatgeobuf::FgbWriter::create_with_options("t", GeometryKind::Point, options).unwrap();
+        for (geometry, zm) in &rows {
+            w.add_feature_geom(geozero::wkb::Wkb(wkb::encode_with(geometry, zm.as_ref())), |_| {}).unwrap();
+        }
+        w.write(&mut bytes).unwrap();
+        let places: Vec<usize> = (0..bytes.len() - 7).filter(|&i| bytes[i..i + 8] == 1234.5f64.to_le_bytes()).collect();
+        assert_eq!(places.len(), 3);
+        for (at, _) in places.into_iter().zip(infinite).filter(|(_, infinite)| *infinite) {
+            bytes[at..at + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+        }
+        let src = open_shared("t.fgb", Arc::new(bytes), None).unwrap();
+        let read = src.read(&Request { extent: Some(Extent::new(0.5, 0.5, 1.5, 1.5)), limit: 1, own: None }).unwrap();
+        assert_eq!((read.features.len(), read.matched), (1, 3));
+        read.notes
+    };
+    assert!(sampled([false, true, false]).is_empty());
+    for notes in [whole.notes, near.notes, chunks.notes, sampled([true, true, false])] {
         assert_eq!(notes.len(), 1, "{notes:?}");
         assert_eq!(notes[0].loss, Some(crate::loss::LossCode::DroppedZm));
         assert!(notes[0].starts_with("1 feature had infinite Z or M values"), "{notes:?}");

@@ -461,14 +461,11 @@ impl FgbSource {
             }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
-            out.notes.count_infinite_zm(infinite.into());
-            sample.keep((Feature::with_shape(id, Some(shape(geometry, zm)?), props.values), part));
+            sample.keep((Feature::with_shape(id, Some(shape(geometry, zm)?), props.values), Lost { part, infinite }));
         }
         out.matched = if late || matched == 0 { sample.seen() } else { matched };
         out.complete = sample.complete();
-        let (features, parts) = sample.features();
-        out.features = features;
-        out.notes.extend(parts);
+        take_sample(sample, &mut out);
         Ok(out)
     }
 
@@ -924,7 +921,6 @@ impl FgbSource {
             }
             super::add_unread_dates(&mut out.unread_dates, &props.unread_dates);
             super::add_unread_dates(&mut out.rounded_dates, &props.rounded_dates);
-            out.notes.count_infinite_zm(infinite.into());
             if let Some(budget) = budget {
                 held_bytes = held_bytes.saturating_add(super::memory::feature_bytes(&feature) as u64);
                 let slots = (out.features.len() + 1).saturating_mul(2 * std::mem::size_of::<Feature>()) as u64;
@@ -933,9 +929,10 @@ impl FgbSource {
                 }
             }
             if sample_after_geometry {
-                sample.keep((feature, part));
+                sample.keep((feature, Lost { part, infinite }));
             } else {
                 part_kept += usize::from(part);
+                out.notes.count_infinite_zm(infinite.into());
                 out.features.push(feature);
                 if !complete && out.features.len() >= limit {
                     break;
@@ -945,9 +942,7 @@ impl FgbSource {
         if sample_after_geometry {
             out.matched = sample.seen();
             out.complete = sample.complete();
-            let (features, parts) = sample.features();
-            out.features = features;
-            out.notes.extend(parts);
+            take_sample(sample, &mut out);
         } else {
             out.matched = if complete { out.features.len() as u64 } else { (n as u64).saturating_mul(hits.thin) };
             out.complete = step == 1 && hits.thin == 1;
@@ -1244,6 +1239,19 @@ struct Lost {
     infinite: bool,
 }
 
+/// Gives `out` the features a sample kept, and says what those lost: none it left out again.
+fn take_sample(sample: Sampler<(Feature, Lost)>, out: &mut Batch) {
+    let (mut part_kept, mut infinite) = (0usize, 0u64);
+    let kept = sample.items.into_iter().map(|(feature, lost)| {
+        part_kept += usize::from(lost.part);
+        infinite += u64::from(lost.infinite);
+        feature
+    });
+    out.features = kept.collect();
+    out.notes.extend(super::part_kept_note(part_kept));
+    out.notes.count_infinite_zm(infinite);
+}
+
 /// A feature's geometry as a read takes it, with its heights and measures, and what it lost, or
 /// `None` when it can't be read: also when it doesn't hold what the reader indexes
 /// ([`geometry_fits`]). `kind` is the file's geometry type and `dims` what its geometries have, from
@@ -1532,6 +1540,14 @@ fn filled(zm: Option<&Zm>, dims: Dims, n: usize) -> Option<Zm> {
     Zm::new(list(dims.z, zm.and_then(Zm::z)), list(dims.m, zm.and_then(Zm::m))).ok()
 }
 
+/// What [`filled`] adds to a row whose own values are `zm`: a number for each of its `n` vertices in
+/// each list the file has and the row doesn't.
+#[cfg(any(target_arch = "wasm32", test))]
+fn filled_bytes(zm: Option<&Zm>, dims: Dims, n: usize) -> usize {
+    let lists = usize::from(dims.z && zm.and_then(Zm::z).is_none()) + usize::from(dims.m && zm.and_then(Zm::m).is_none());
+    n.saturating_mul(lists).saturating_mul(size_of::<f64>())
+}
+
 /// One run of [`write_features`] of a file that `holds` what is known so far: how many were left
 /// out, or, when the features turned out to need more, what the file holds then. With
 /// `mixed_points`, a point layer's geometry of another kind (a line, a polygon) is refused: a
@@ -1619,7 +1635,8 @@ fn write_run(
             #[cfg(target_arch = "wasm32")]
             {
                 let row_bytes = crate::Features::held_bytes_for_rows(std::slice::from_ref(feat));
-                staging = stage_row(staging, row_bytes)?;
+                let filled = filled_bytes(feat.as_row().zm(), dims, g.coord_count());
+                staging = stage_row(staging, row_bytes.saturating_add(filled))?;
             }
             // Refuse an invalid date before writing its native column: otherwise another reader
             // could replace it with null, while this writer reported a successful, lossless export.

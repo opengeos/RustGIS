@@ -69,7 +69,7 @@ fn shape_of(geometry: Geometry, values: Geometry) -> Option<Shape> {
         values.for_each_coord(|v| list.push(v.y));
     }
     drop(values);
-    Shape::with_zm(geometry, Zm::of_list(list, has_z, has_m)?).ok()
+    Shape::try_with_zm(geometry, Zm::of_list(list, has_z, has_m)?).ok().flatten()
 }
 
 /// [`decode_workspace`] of a decode and of the heights and measures [`shape`] then reads: the

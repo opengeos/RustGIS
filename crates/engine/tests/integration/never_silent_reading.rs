@@ -1051,6 +1051,20 @@ pub(super) fn raised() -> rustgis_engine::data::Dataset {
     ds
 }
 
+/// The FlatGeobuf case GDAL wrote says nothing as its height is kept, value for value.
+#[test]
+fn the_flatgeobuf_case_keeps_its_height() {
+    let root = std::env::temp_dir().join(format!("rustgis-fgb-height-{}", std::process::id()));
+    let all = cases(&root.join("fixtures"));
+    let case = all.iter().find(|c| c.name == "FlatGeobuf: a height").unwrap();
+    let mut kept = None;
+    read_keeping(&root.join("case"), case.file, &case.lossy, &case.beside[1], &mut kept).unwrap().unwrap();
+    let held =
+        |ds: &rustgis_engine::data::Dataset| ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().cloned())).collect::<Vec<_>>();
+    assert_eq!(held(&kept.unwrap()), held(&raised()));
+    let _ = std::fs::remove_dir_all(root);
+}
+
 /// An independently encoded ISO WKB point in a minimal GeoPackage. Do not use the 2D
 /// RustGIS exporter: it cannot produce the height whose loss this pair exercises.
 fn gpkg(dir: &std::path::Path, z: bool) -> Vec<u8> {
