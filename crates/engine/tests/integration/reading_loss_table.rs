@@ -90,7 +90,7 @@ const TABLE: &[(&str, &str, Does, Check)] = &[
     ("FileGDB", "date-times past the microsecond", Loses(ChangedRounded), Unchecked(INVALID)),
     ("FileGDB", "a vertical coordinate system", Loses(DroppedVerticalCrs), Gdal(&["FileGDB: a vertical coordinate system"])),
     ("FileGDB", "features with no place in longitude/latitude", Loses(DroppedGeometry), Gdal(&["FileGDB: a feature with no place in longitude/latitude"])),
-    ("GeoParquet", "heights or measures", Loses(DroppedZm), Cases(&["GeoParquet: a height"])),
+    ("GeoParquet", "heights or measures", Keeps, Cases(&["GeoParquet: a height"])),
     ("GeoParquet", "edges that follow the Earth's curve", Loses(ApproximatedCurve), Unchecked(PARQUET)),
     ("GeoParquet", "a coordinate epoch", Loses(DroppedEpoch), Unchecked(PARQUET)),
     ("GeoParquet", "a coordinate system RustGIS can't read, or none known", Loses(AssumedCrs), Unchecked(PARQUET)),
@@ -160,7 +160,7 @@ const SOURCES: &[(&str, (&str, &str), &[&str])] = &[
     ("FileGDB", data_src!("raster/wkt.rs"), &["vertical_note"]),
     ("GeoParquet", data_src!("source/parquet/declared.rs"), &[]),
     ("GeoParquet", data_src!("source/parquet.rs"), &["new_chosen", "rounded_decimals_note"]),
-    ("GeoParquet", data_src!("source/mod.rs"), &["drop_zm", "columns_note", "part_kept_note", "unlocated_area_note", "epsg_system", "from_crs", "unread_dates_note", "rounded_note"]),
+    ("GeoParquet", data_src!("source/mod.rs"), &["columns_note", "part_kept_note", "unlocated_area_note", "epsg_system", "from_crs", "unread_dates_note", "rounded_note"]),
     ("GeoParquet", data_src!("source/split.rs"), &["lost_note"]),
     ("GeoPackage", data_src!("source/gpkg_mem.rs"), &[]),
     ("GeoPackage", data_src!("source/mod.rs"), &["gpkg_reproject", "part_kept_note", "columns_note", "unread_dates_note", "rounded_note", "not_utf8_note"]),
@@ -175,6 +175,7 @@ const SOURCES: &[(&str, (&str, &str), &[&str])] = &[
 const KEPT: &[(&str, fn() -> rustgis_engine::data::Dataset)] = &[
     ("GeoPackage: a height", raised),
     ("GeoPackage: a row without geometry", || rows(true)),
+    ("GeoParquet: a height", raised),
     ("GeoParquet: a row without geometry", || rows(true)),
 ];
 
