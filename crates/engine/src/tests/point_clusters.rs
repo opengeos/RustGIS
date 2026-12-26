@@ -220,6 +220,10 @@ fn classes_switched_off_read_back_and_are_required() {
         renderer,
         labels,
         transparency: 0.0,
+        fill_layers: Vec::new(),
+        line_strokes: Vec::new(),
+        stroke_levels: false,
+        fill_outline_level: None,
         stroke_repairs: Default::default(),
         levels_unread: 0,
     };
@@ -252,7 +256,7 @@ fn fill_levels_read_back_and_are_required() {
         std::fs::write(&path, text.replace(r#""level":2"#, &format!(r#""level":{level}"#))).unwrap();
         for (id, params, said) in [
             ("project.open", json!({"path": path.display().to_string()}), said),
-            ("style.import", json!({"path": path.display().to_string()}), false),
+            ("style.import", json!({"path": path.display().to_string()}), said),
         ] {
             let mut s = Session::new(Project::default());
             let mark = s.notice_mark();
@@ -350,11 +354,11 @@ fn fill_levels_read_otherwise_are_said_where_kept() {
         s.run("layer.addLayerFile", &json!({"text": clean.to_string()})).unwrap();
         assert_eq!(said(&s, mark).len(), expected, "partial: {partial}");
     }
-    // Taken as a style: the class's alone.
+    // Taken as a style: the class's fill and the layer's stacked fills/outline are kept.
     let mark = s.notice_mark();
     s.run("style.import", &json!({"text": layer})).unwrap();
     let levels = said(&s, mark);
-    assert!(levels.len() == 1 && levels[0].starts_with("1 fill or outline level(s) in 'Countries'"), "{levels:?}");
+    assert!(levels.len() == 1 && levels[0].starts_with("2 fill or outline level(s) in 'Countries'"), "{levels:?}");
     // A project whose only such level is in a saved style: said when it is opened, naming the
     // style, and not when only its maps are imported.
     let layer: Value = serde_json::from_str(&layer).unwrap();

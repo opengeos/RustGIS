@@ -9260,6 +9260,10 @@ fn a_kept_class_order_requires_a_reader_that_keeps_it() {
         renderer: s.map().layer_by_name("Countries").unwrap().renderer.clone(),
         labels: s.map().layer_by_name("Countries").unwrap().labels.clone(),
         transparency: 0.0,
+        fill_layers: Vec::new(),
+        line_strokes: Vec::new(),
+        stroke_levels: false,
+        fill_outline_level: None,
         stroke_repairs: Default::default(),
         levels_unread: 0,
     };

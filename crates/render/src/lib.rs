@@ -1896,6 +1896,25 @@ impl Ctx<'_> {
                 self.line(pm, parts, &cyan, s.stroke_width + 3.0);
                 self.line(pm, parts, &paint(s.stroke, 1.0), s.stroke_width);
             }
+            Geometry::Polygon(polys) if !strokes.is_empty() => {
+                self.polygon(pm, polys, Some(paint(SELECTION.with_alpha(40), 1.0)), None);
+                let halo: Vec<LineStroke> = strokes
+                    .iter()
+                    .map(|stroke| {
+                        let hollow = stroke.markers.is_some() && stroke.resolve(s).0.a() == 0;
+                        LineStroke {
+                            color: Some(if hollow { Rgba::new(0, 0, 0, 0) } else { SELECTION }),
+                            width: Some(stroke.resolve(s).1.max(0.0) + 3.0),
+                            markers: stroke.markers.map(|m| rustgis_map::LineMarkers { outline: Some(SELECTION), ..m }),
+                            arrow: None,
+                            ..*stroke
+                        }
+                    })
+                    .collect();
+                let mut paths = stroke_paths::Paths::default();
+                paths.draw_polygon_halo(self, pm, polys, s, &halo);
+                paths.draw_polygon(self, pm, polys, s, strokes);
+            }
             Geometry::Polygon(polys) => self.polygon(pm, polys, Some(paint(SELECTION.with_alpha(40), 1.0)), Some((cyan, 2.0))),
         }
     }
@@ -8393,17 +8412,22 @@ fn draw_frame_attempt(
                         // A point's marks, shifted from it, or a tall image may show while the point is
                         // off the view; a line's stacked strokes, shifted sideways, or its markers too.
                         let marked_in = || {
-                            if globe.is_some() || matches!(g, Geometry::Polygon(_)) {
+                            if globe.is_some() {
                                 return false;
                             }
-                            // (A line layer with no stacked strokes isn't styled for it.)
+                            if matches!(g, Geometry::Polygon(_)) && !has_strokes {
+                                return false;
+                            }
                             if matches!(g, Geometry::Line(_)) && !has_strokes {
                                 return false;
                             }
                             let (sym, strokes) = styler.style(row);
                             let reach = match g {
                                 Geometry::Line(_) if strokes.is_empty() => return false,
-                                Geometry::Line(_) => line_markers::reach(strokes, sym.stroke_width),
+                                Geometry::Line(_) | Geometry::Polygon(_) if !strokes.is_empty() => {
+                                    line_markers::reach(strokes, sym.stroke_width)
+                                }
+                                Geometry::Polygon(_) => return false,
                                 _ => {
                                     let marks = styler.marks(row, strokes);
                                     match sym.marker {
@@ -8501,7 +8525,11 @@ fn draw_frame_attempt(
                             if let Geometry::Polygon(_) = g {
                                 let (fills_at, outline) = polygon_levels(fills, layer.fill_outline_level);
                                 its.extend(fills_at);
-                                its.push(outline);
+                                if strokes.is_empty() {
+                                    its.push(outline);
+                                } else {
+                                    its.extend(strokes.iter().enumerate().map(|(i, stroke)| stroke.level_at(i)));
+                                }
                             } else {
                                 its.extend(marks.iter().enumerate().map(|(i, s)| s.level_at(i)));
                             }
@@ -8527,7 +8555,24 @@ fn draw_frame_attempt(
                             }
                             // (One past the room, in a layer drawing fills in levels, still stacks its
                             // own fills by level, as the block's walls show them.)
-                            Geometry::Polygon(polys) if !fills.is_empty() => ctx.filled(dest, polys, &sym, &layer.fills_as_drawn(fills)),
+                            Geometry::Polygon(polys) if !fills.is_empty() => {
+                                let fill_symbol = if strokes.is_empty() {
+                                    sym
+                                } else {
+                                    Symbol { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..sym }
+                                };
+                                ctx.filled(dest, polys, &fill_symbol, &layer.fills_as_drawn(fills));
+                                if !strokes.is_empty() && stroke_paths.draw_polygon(ctx, dest, polys, &sym, strokes) && marks_show(row) {
+                                    approximations::marks_capped();
+                                }
+                            }
+                            Geometry::Polygon(polys) if !strokes.is_empty() => {
+                                let bare = Symbol { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..sym };
+                                ctx.feature(dest, g, &bare);
+                                if stroke_paths.draw_polygon(ctx, dest, polys, &sym, strokes) && marks_show(row) {
+                                    approximations::marks_capped();
+                                }
+                            }
                             _ => ctx.feature(dest, g, &sym),
                         }
                     }
@@ -8571,8 +8616,11 @@ fn draw_frame_attempt(
                         // A polygon's fills at this level, then its outline if it is at it; one
                         // under a pixel across as the coverage each would have (see `splat`).
                         if let Geometry::Polygon(polys) = g {
-                            let (sym, _, fills) =
-                                if has_fills { styler.style_and_fills(*row) } else { (styler.style(*row).0, &[] as &[_], &[] as &[_]) };
+                            let (sym, strokes, fills) = if has_fills || has_strokes {
+                                styler.style_and_fills(*row)
+                            } else {
+                                (styler.style(*row).0, &[] as &[_], &[] as &[_])
+                            };
                             let (_, outline) = polygon_levels(fills, layer.fill_outline_level);
                             let bare = Symbol { stroke: Rgba::new(0, 0, 0, 0), stroke_width: 0.0, ..sym };
                             if fills.is_empty() {
@@ -8587,9 +8635,23 @@ fn draw_frame_attempt(
                                     ctx.filled(dest, polys, &bare, &here);
                                 }
                             }
-                            let rim = Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym };
-                            if level == outline && sym.stroke.a() > 0 && !splat(ctx, dest, &rim) {
-                                ctx.feature(dest, g, &rim);
+                            if strokes.is_empty() {
+                                let rim = Symbol { fill: Rgba::new(0, 0, 0, 0), ..sym };
+                                if level == outline && sym.stroke.a() > 0 && !splat(ctx, dest, &rim) {
+                                    ctx.feature(dest, g, &rim);
+                                }
+                            } else {
+                                one.clear();
+                                one.extend(
+                                    strokes
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, stroke)| stroke.level_at(*i) == level)
+                                        .map(|(_, stroke)| *stroke),
+                                );
+                                if !one.is_empty() && stroke_paths.draw_polygon(ctx, dest, polys, &sym, &one) {
+                                    *capped = true;
+                                }
                             }
                             continue;
                         }
