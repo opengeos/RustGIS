@@ -42,6 +42,7 @@ pub mod planetary;
 mod read_by_gdal;
 pub mod reproject;
 pub mod texture;
+mod webp;
 pub mod wkt;
 pub mod world;
 pub mod zarr;

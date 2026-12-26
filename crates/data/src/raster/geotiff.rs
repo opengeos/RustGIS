@@ -1008,6 +1008,9 @@ pub(crate) fn read_chunk<R: Read + Seek>(
     }
     // Refused before decoding, which may fail first with a less telling error (read in place).
     refuse_sub_byte(dec)?;
+    if super::webp::is_webp(dec) {
+        super::webp::check(dec, index, table)?;
+    }
     let v = match dec.read_chunk(index) {
         Ok(v) => v,
         Err(e) if lzw(dec) => super::lzw::chunk(dec, index).map_err(|l| err(format!("{e}; {l}")))?,
@@ -2722,10 +2725,12 @@ fn read_image(
     // The decoder has no LERC codec: such an image is read a chunk at a time, every chunk decoded
     // by [`super::lerc`] (#1818).
     let lerc = super::lerc::is_lerc(&mut dec);
+    // WebP's too: [`read_chunk`] checks each chunk's own size before the decoder allocates for it.
+    let webp = super::webp::is_webp(&mut dec);
     // A sparse file's chunks aren't there to decode: the decoder fails on them, or reads another
     // part of the file. Read a chunk at a time, they hold the file's no-data value, or 0, as they
     // do in place and as GDAL reads them.
-    let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || span.is_some();
+    let by_chunk = decimate_by > 1 || extra_samples || planar_tiles || chunked || lerc || webp || span.is_some();
     refuse_sub_byte(&mut dec)?;
     let (_, absent) = super::lerc::Table::default().chunks(&mut dec);
     let sparse = !by_chunk && absent > 0;
