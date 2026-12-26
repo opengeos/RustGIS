@@ -97,6 +97,10 @@ mod model_script;
 mod said_not_silent;
 
 #[cfg(not(target_arch = "wasm32"))]
+#[path = "tests/missing_codes.rs"]
+mod missing_codes;
+
+#[cfg(not(target_arch = "wasm32"))]
 #[path = "tests/cancellation.rs"]
 mod cancellation;
 #[path = "tests/change_notices.rs"]
@@ -33636,6 +33640,98 @@ fn remove_shp(p: &std::path::Path) {
 }
 
 #[test]
+fn a_shapefile_copied_past_the_whole_readers_cap_says_a_record_it_skips() {
+    // A record longer than the in-place reader reads is skipped (#1055); copied, the layer says
+    // the row it left out, with its code, and a clean copy says none.
+    use rustgis_data::loss::LossCode;
+    let p = line_of_points_shp("copied-skips", 2);
+    // Removed however the test ends.
+    struct Gone<'a>(&'a std::path::Path);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            remove_shp(self.0);
+        }
+    }
+    let _gone = Gone(&p);
+    let path = p.display().to_string();
+    let copy = |s: &mut Session| {
+        rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
+            s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap()
+        })
+    };
+    let left = |s: &Session| s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).count();
+    // Past the cap by its .dbf, every record read.
+    let dbf = p.with_extension("dbf");
+    let rows = std::fs::metadata(&dbf).unwrap().len();
+    std::fs::OpenOptions::new().write(true).open(&dbf).unwrap().set_len(rustgis_data::io::BYTES_FLOOR + 1).unwrap();
+    let mut s = Session::new(Project::default());
+    let r = copy(&mut s);
+    assert_eq!(r["features"], 2, "{r}");
+    assert_eq!(left(&s), 0, "{:?}", s.notices);
+    std::fs::OpenOptions::new().write(true).open(&dbf).unwrap().set_len(rows).unwrap();
+    // The second record's header is at 100 + 28; its length (16-bit words) at +4: past what is read.
+    let bytes = rustgis_data::io::BYTES_FLOOR + 2;
+    let mut shp = std::fs::read(&p).unwrap();
+    shp.splice(132..136, i32::try_from(bytes / 2).unwrap().to_be_bytes());
+    std::fs::write(&p, &shp).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(136 + bytes).unwrap();
+    let mut s = Session::new(Project::default());
+    let r = copy(&mut s);
+    assert_eq!(r["features"], 1, "{r}");
+    let layer = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
+    assert!(!layer.is_streamed() && layer.dataset.features.len() == 1, "copied: {r}");
+    let first = layer.name.clone();
+    assert_eq!(left(&s), 1, "{:?}", s.notices);
+    // Copied again beside it, the notice names the new layer, not the one there already.
+    let r = copy(&mut s);
+    let named = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().name.clone();
+    assert_ne!(named, first, "{r}");
+    let said: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].starts_with(&format!("{named}: 1 row couldn't be read")), "{said:?}");
+    // Read ahead of the command, as the desktop app reads it: said the same.
+    use rustgis_analysis::control::Control;
+    let mut s = Session::new(Project::default());
+    let p = json!({"path": path, "stream": false});
+    rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
+        let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &p).unwrap();
+        assert!(ahead.reads(), "read ahead");
+        let read = ahead.run(&Control::new()).unwrap();
+        crate::cmd::reads::read_land(&mut s, read).unwrap();
+    });
+    assert_eq!(left(&s), 1, "read ahead: {:?}", s.notices);
+}
+
+#[test]
+fn a_geojson_copy_says_its_unreadable_geometry_once() {
+    // The reader says the feature it skips; the copy doesn't say it again.
+    use rustgis_data::loss::LossCode;
+    // Removed however the test ends.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("rustgis-engine-{}-unreadable-sites.geojson", std::process::id()));
+    let _gone = Gone(path.clone());
+    std::fs::write(
+        &path,
+        r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[1,2]}},
+            {"type":"Feature","properties":{"n":2},"geometry":{"type":"Point","coordinates":["x",2]}}]}"#,
+    )
+    .unwrap();
+    for stream in [json!(false), json!(null)] {
+        let mut s = Session::new(Project::default());
+        let r = s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": stream})).unwrap();
+        assert_eq!(r["features"], 1, "{r}");
+        let said: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{stream}: {said:?}");
+    }
+}
+
+#[test]
 fn shapefiles_too_large_to_load_whole_still_open() {
     // Few records, but a .shp or .dbf past what the whole-file reader takes (#1055): opened and
     // kept in place, so it never has to fit in memory whole, rather than refused as too large;
@@ -43621,6 +43717,228 @@ fn shapefile_exports_say_which_vertices_they_leave_out() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// A table without a key numbers its features as it reads them, so another definition query gives
+/// the same ids to other features. A background selection of such a layer renumbered while the tool
+/// ran, or after it, before it is finished, selects nothing and says why, whether the run read the
+/// window or the whole layer.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_selection_of_a_layer_renumbered_meanwhile_selects_nothing() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    use rustgis_data::source::{Applied, Batch, FeatureSource, Narrowed, Request, SourceInfo};
+    use rustgis_data::{Coord, Dataset, Field, FieldType, Geometry, GeometryType, Value as V};
+    fn weeks(keep: impl Fn(i64) -> bool) -> Box<dyn FeatureSource> {
+        let mut ds = Dataset::new("weeks", GeometryType::Point, vec![Field::new("week", FieldType::Integer)]);
+        for i in (0..400).filter(|i| keep(i % 4)) {
+            ds.push(Some(Geometry::Point(Coord::new(i as f64 * 0.01, 0.0))), vec![V::Int(i % 4)]);
+        }
+        rustgis_data::source::open_bytes("weeks.fgb", rustgis_data::io::write_bytes(&ds, "fgb").unwrap().0, None).unwrap()
+    }
+    /// A table without a key that applies `week = n` as it reads, numbering what it keeps anew.
+    struct Numbered(Box<dyn FeatureSource>);
+    impl FeatureSource for Numbered {
+        fn info(&self) -> &SourceInfo {
+            self.0.info()
+        }
+        fn read(&self, req: &Request) -> rustgis_data::Result<Batch> {
+            self.0.read(req)
+        }
+        fn narrowed(&self, query: &rustgis_data::query::Expr, _: &[Field]) -> Option<Narrowed> {
+            let rustgis_data::query::Expr::Cmp { lit: V::Int(week), .. } = *query else { return None };
+            Some(Narrowed { source: weeks(move |w| w == week), applied: Applied::Exactly })
+        }
+        fn numbers_rows(&self) -> bool {
+            true
+        }
+    }
+    let mut s = Session::new(Project::default());
+    let id = s
+        .map_mut()
+        .add_streamed("weeks", rustgis_map::source::SourceLayer::from_path("weeks.fgb", None, Box::new(Numbered(weeks(|_| true)))));
+    let mut area = Dataset::new("Area", GeometryType::Polygon, Vec::new());
+    let ring = vec![Coord::new(-0.5, -0.5), Coord::new(4.5, -0.5), Coord::new(4.5, 0.5), Coord::new(-0.5, 0.5), Coord::new(-0.5, -0.5)];
+    area.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+    crate::cmd::layer::add_dataset(&mut s, area);
+    let render_at = |s: &mut Session, e: rustgis_geom::Extent| {
+        let v = view_of(s, e);
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+    };
+    let render = |s: &mut Session| render_at(s, rustgis_geom::Extent::new(-1.0, -1.0, 5.0, 1.0));
+    let params = json!({"input": "weeks", "select": "Area", "relationship": "Intersects", "mode": "new"});
+    // Renumbered while it ran, then the window moved after it ended, before it is finished: the
+    // ids it read still aren't the features with those ids under the new numbering.
+    for (selected, after) in [(true, false), (false, false), (true, true)] {
+        let query = if after { "week = 1" } else { "week = 2" };
+        let l = s.map_mut().layer_mut(id).unwrap();
+        l.definition_query = after.then(|| "week = 3".to_string());
+        render(&mut s);
+        // A selection keeps the run in the window; without one it reads the whole layer.
+        s.map_mut().layer_mut(id).unwrap().selection = if selected { vec![0] } else { Vec::new() };
+        let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+        let (run_id, done) = (run.id, run.run(&Control::new()));
+        let renumber = |s: &mut Session| {
+            s.map_mut().layer_mut(id).unwrap().definition_query = Some(query.to_string());
+            render(s);
+        };
+        if !after {
+            renumber(&mut s);
+        }
+        tool_complete(&mut s, run_id, done).unwrap();
+        if after {
+            renumber(&mut s);
+        } else {
+            render_at(&mut s, rustgis_geom::Extent::new(1.0, -1.0, 3.0, 1.0));
+        }
+        let finished = s.run("gp.finish", &json!({"id": run_id}));
+        let when = if after { "removed or replaced after" } else { "removed or replaced while" };
+        assert!(finished.as_ref().is_err_and(|e| e.contains(when)), "{selected} {after}: {finished:?}");
+        assert!(s.map().layer(id).unwrap().selection.is_empty(), "{selected} {after}");
+    }
+}
+
+/// A background selection on a streamed layer whose window moved between the run's end and
+/// `gp.finish` lands on the features it chose, where they are in the window then: not on the rows
+/// they had in the window it ended with. Those outside the new window are said; a layer replaced
+/// meanwhile gets no selection, and that is said too.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_background_selection_follows_a_window_moved_before_it_is_finished() {
+    use crate::cmd::gp::{tool_complete, tool_start};
+    use rustgis_analysis::control::Control;
+    use rustgis_data::{Coord, Dataset, Geometry, GeometryType};
+    let path = grid_fgb("bgmoved", 50);
+    let mut s = Session::new(Project::default());
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    // The area it selects with: a box over x 0..40, y 0..40.
+    let mut area = Dataset::new("Area", GeometryType::Polygon, Vec::new());
+    area.crs = Some(rustgis_data::raster::Crs::LonLat);
+    let ring = vec![Coord::new(0.0, 0.0), Coord::new(40.0, 0.0), Coord::new(40.0, 40.0), Coord::new(0.0, 40.0), Coord::new(0.0, 0.0)];
+    area.push(Some(Geometry::Polygon(vec![vec![ring]])), Vec::new());
+    crate::cmd::layer::add_dataset(&mut s, area);
+    let render = |s: &mut Session, e: rustgis_geom::Extent| {
+        let v = view_of(s, e);
+        crate::render::render_png(s.map_mut(), &v).unwrap();
+    };
+    let ids_of = |s: &Session, rows: &[usize]| -> Vec<u64> {
+        let l = s.map().layer_by_name("bgmoved").unwrap();
+        let mut ids: Vec<u64> = rows.iter().map(|&r| l.dataset.features[r].id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let inside = |s: &Session| -> Vec<u64> {
+        let l = s.map().layer_by_name("bgmoved").unwrap();
+        let p = |f: &rustgis_data::Feature| match &f.geometry {
+            Some(Geometry::Point(c)) => (0.0..=40.0).contains(&c.x) && (0.0..=40.0).contains(&c.y),
+            _ => false,
+        };
+        let mut ids: Vec<u64> = l.dataset.features.iter().filter(|f| p(f)).map(|f| f.id).collect();
+        ids.sort_unstable();
+        ids
+    };
+    let params = json!({"input": "bgmoved", "select": "Area", "relationship": "Intersects", "mode": "new"});
+
+    // The window holds the area's corner when the run ends, and the far side of the world, which
+    // the area doesn't reach, by the time it is finished.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-170.0, -70.0, -100.0, -10.0));
+    assert!(inside(&s).is_empty(), "the area's features are out of this window");
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let l = s.map().layer_by_name("bgmoved").unwrap();
+    assert!(l.selection.is_empty(), "selected {:?}, none of which the run chose", ids_of(&s, &l.selection.clone()));
+    let said = &s.project.gp_history.last().unwrap().messages;
+    assert!(said.iter().any(|m| m.contains("outside the part of it read for the view")), "{said:?}");
+
+    // Moved to take in the whole area: every feature it chose is selected where it now is.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let expected = inside(&s);
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let selection = s.map().layer_by_name("bgmoved").unwrap().selection.clone();
+    assert!(!expected.is_empty());
+    assert_eq!(ids_of(&s, &selection), expected);
+
+    // Window-read selection (layer already has a selection, so it reads the window rather than the
+    // whole source): panned away before `tool_complete` and back before `gp.finish` still selects
+    // the features it chose, without a stale "no longer there" message.
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let expected_corner = inside(&s);
+    assert!(!expected_corner.is_empty());
+    let bg_id = s.map().layer_by_name("bgmoved").unwrap().id;
+    let l = s.map_mut().layer_mut(bg_id).unwrap();
+    l.selection = (0..l.dataset.features.len()).collect();
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    render(&mut s, rustgis_geom::Extent::new(-170.0, -70.0, -100.0, -10.0));
+    tool_complete(&mut s, id, done).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    s.run("gp.finish", &json!({"id": id})).unwrap();
+    let selection = s.map().layer_by_name("bgmoved").unwrap().selection.clone();
+    assert_eq!(ids_of(&s, &selection), expected_corner);
+    let said = &s.project.gp_history.last().unwrap().messages;
+    assert!(!said.iter().any(|m| m.contains("no longer there")), "{said:?}");
+    s.map_mut().layer_mut(bg_id).unwrap().selection.clear();
+
+    // The layer's contents replaced or renumbered before the finish (same id and instance, newer
+    // replacement revision): `gp.finish` refuses with the replacement error and selects nothing.
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    s.map_mut().layer_mut(bg_id).unwrap().touch_replacement();
+    let finished = s.run("gp.finish", &json!({"id": id}));
+    assert!(finished.as_ref().is_err_and(|e| e.contains("removed or replaced")), "{finished:?}");
+    let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
+    assert_eq!(selected, 0, "{finished:?}");
+
+    // The layer removed and another added under its name before the finish: refused and no
+    // selection there.
+    let run = tool_start(&mut s, "selectByLocation", &params).unwrap();
+    let (id, done) = (run.id, run.run(&Control::new()));
+    tool_complete(&mut s, id, done).unwrap();
+    s.run("layer.remove", &json!({"layer": "bgmoved"})).unwrap();
+    s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true})).unwrap();
+    render(&mut s, rustgis_geom::Extent::new(-10.0, -10.0, 60.0, 60.0));
+    let finished = s.run("gp.finish", &json!({"id": id}));
+    assert!(finished.as_ref().is_err_and(|e| e.contains("removed or replaced after")), "{finished:?}");
+    let selected = s.map().layer_by_name("bgmoved").map_or(0, |l| l.selection.len());
+    assert_eq!(selected, 0, "{finished:?}");
+
+    // A plugin's selection is completed the same way. The test plugin selects rows 0 and 2 of
+    // "Cities", read whole: the file's first features, found here by their field `i`, finished in
+    // a window around them.
+    let bg_id = s.map().layer_by_name("bgmoved").unwrap().id;
+    let (whole, _) = rustgis_data::io::read_path(&path).unwrap();
+    let first: Vec<_> = [0, 2].iter().map(|&r| (whole.features.value(r, 0), whole.features[r].geometry.clone())).collect();
+    let mut around = rustgis_geom::Extent::EMPTY;
+    for (_, g) in &first {
+        around = around.union(&g.as_ref().unwrap().extent());
+    }
+    s.map_mut().layer_mut(bg_id).unwrap().selection.clear();
+    s.map_mut().layer_mut(bg_id).unwrap().name = "Cities".into();
+    plugin("eng-bgmoved", &[]);
+    render(&mut s, rustgis_geom::Extent::new(0.0, 0.0, 30.0, 30.0));
+    let run = crate::cmd::gp::plugin_start(&mut s, "plugin:eng-bgmoved/x", &json!({"input": "Cities"})).unwrap();
+    let done = run.run(&rustgis_plugins::tools::Control::default());
+    crate::cmd::gp::plugin_complete(&mut s, run.id, done).unwrap();
+    render(&mut s, around.padded(0.1, 2.0));
+    s.run("gp.finish", &json!({"id": run.id})).unwrap();
+    let l = s.map().layer(bg_id).unwrap();
+    let mut selected: Vec<String> = l.selection.iter().map(|&r| format!("{:?}", l.dataset.features.value(r, 0))).collect();
+    let mut chosen: Vec<String> = first.iter().map(|(i, _)| format!("{i:?}")).collect();
+    selected.sort();
+    chosen.sort();
+    assert_eq!(selected, chosen);
+    rustgis_plugins::unload("eng-bgmoved");
+    let _ = std::fs::remove_file(path);
+}
+
 /// A background selection on a streamed layer renamed while it ran selects the features it chose
 /// where they are in the layer's window; a run whose map moved (one before it was deleted) still
 /// lands on it.
@@ -48041,6 +48359,161 @@ fn the_thread_setting_is_the_whole_process() {
     assert!(!s.dirty() && !s.can_undo(), "nothing to undo, nothing to save");
 }
 
+/// A saved model edited, replaced, removed, renamed or superseded (for an unnamed run) while its
+/// prepared run is waiting or under way is refused instead of running the newer definition on the
+/// window's thread (#5877).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_model_changed_while_running_is_refused_instead_of_running_on_the_window_thread() {
+    use crate::cmd::reads::{read_ahead, read_land};
+    use rustgis_analysis::control::Control;
+
+    let session = || {
+        let mut s = Session::new(Project::default());
+        let p = Some(rustgis_data::Geometry::Point(rustgis_geom::Coord::new(10.0, 45.0)));
+        s.map_mut().add_dataset(rustgis_data::Dataset::new("Points", rustgis_data::GeometryType::Point, Vec::new()));
+        s.map_mut().layers[0].dataset.push_next(p, Vec::new());
+        s
+    };
+    let graph = |distance: i64, output: &str| {
+        json!({"nodes": [
+            {"id": "points", "kind": "input", "layer": "Points"},
+            {"id": "buf", "kind": "tool", "tool": "buffer", "params": {"distance": distance}},
+            {"id": "out", "kind": "output", "name": output}
+        ], "edges": [
+            {"from": "points", "fromPort": "out", "to": "buf", "toPort": "input"},
+            {"from": "buf", "fromPort": "out", "to": "out", "toPort": "in"}
+        ]})
+    };
+
+    // 1. Named graph model saved again with a different parameter while read_ahead ran.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "Rings")})).unwrap();
+    let depth = s.undo_depth();
+    let read = read_ahead(&mut s, "model.run", &json!({"name": "Pipe"})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.save", &json!({"name": "Pipe", "graph": graph(5000, "Rings")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("changed while its run was under way"), "{err}");
+    assert_eq!(s.tools_taken, 0);
+    assert!(s.map().layer_by_name("Rings").is_none());
+    assert!(s.project.gp_history.is_empty());
+    assert_eq!(s.undo_depth(), depth + 1, "only model.save added an Undo step");
+
+    // 2. Queued ReadAhead whose saved model changes before the worker starts.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "Rings")})).unwrap();
+    let ahead = read_ahead(&mut s, "model.run", &json!({"name": "Pipe"})).unwrap();
+    s.run("model.save", &json!({"name": "Pipe", "graph": graph(3000, "Rings")})).unwrap();
+    let err = ahead.refresh_table_input(&mut s).err().unwrap();
+    assert!(err.contains("changed while its run was under way"), "{err}");
+
+    // 2b. Queued ReadAhead whose saved model is unchanged still passes refresh_table_input and lands.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "Rings")})).unwrap();
+    let ahead = read_ahead(&mut s, "model.run", &json!({"name": "Pipe"})).unwrap();
+    let ahead = ahead.refresh_table_input(&mut s).unwrap();
+    let read = ahead.run(&Control::stoppable()).unwrap();
+    read_land(&mut s, read).unwrap();
+    assert!(s.tools_taken > 0);
+    assert!(s.map().layer_by_name("Rings").is_some());
+
+    // 3. Named steps model replaced while running.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Steps", "steps": [{"tool": "buffer", "params": {"input": "Points", "distance": 1000}}]})).unwrap();
+    let read = read_ahead(&mut s, "model.run", &json!({"name": "Steps"})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.save", &json!({"name": "Steps", "graph": graph(2000, "Rings")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("changed while its run was under way"), "{err}");
+    assert_eq!(s.tools_taken, 0);
+    assert!(s.map().layer_by_name("Rings").is_none());
+
+    // 4. Named model removed or renamed while running.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Gone", "graph": graph(1000, "Rings")})).unwrap();
+    let read = read_ahead(&mut s, "model.run", &json!({"name": "Gone"})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.remove", &json!({"name": "Gone"})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("removed or renamed"), "{err}");
+    assert_eq!(s.tools_taken, 0);
+
+    // 5. Unnamed model.run (targeting last model) when another model is added while running.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "First", "graph": graph(1000, "FirstOut")})).unwrap();
+    let read = read_ahead(&mut s, "model.run", &json!({})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.new", &json!({"name": "Second", "graph": graph(2000, "SecondOut")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("now the last model"), "{err}");
+    assert_eq!(s.tools_taken, 0);
+    assert!(s.map().layer_by_name("FirstOut").is_none() && s.map().layer_by_name("SecondOut").is_none());
+
+    // 5b. Unnamed model.run when the targeted last model is renamed while running.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "First", "graph": graph(1000, "FirstOut")})).unwrap();
+    let read = read_ahead(&mut s, "model.run", &json!({})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.save", &json!({"name": "First", "rename": "Renamed", "graph": graph(1000, "FirstOut")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("is no longer the last model"), "{err}");
+    assert_eq!(s.tools_taken, 0);
+    assert!(s.map().layer_by_name("FirstOut").is_none());
+
+    // 6. Named model replaced with an imported (untrusted) model of identical graph.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Trust", "graph": graph(1000, "Rings")})).unwrap();
+    let read = read_ahead(&mut s, "model.run", &json!({"name": "Trust"})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.save", &json!({"name": "Trust", "graph": graph(1000, "Rings"), "imported": true})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("changed while its run was under way"), "{err}");
+    assert_eq!(s.tools_taken, 0);
+
+    // 7. Inline graph run is unaffected when a project model is added or edited.
+    let mut s = session();
+    let read = read_ahead(&mut s, "model.run", &json!({"graph": graph(1000, "InlineOut")})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.new", &json!({"name": "Other", "graph": graph(2000, "OtherOut")})).unwrap();
+    read_land(&mut s, read).unwrap();
+    assert!(s.tools_taken > 0);
+    assert!(s.map().layer_by_name("InlineOut").is_some());
+
+    // 8. script.run containing gp.run followed by model.run rolls back cleanly on model change.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "PipeOut")})).unwrap();
+    let script = format!(
+        "gp.run {}\nmodel.run {}",
+        json!({"tool": "buffer", "params": {"input": "Points", "distance": 500, "output": "PreBuf"}}),
+        json!({"name": "Pipe"})
+    );
+    let read = read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("model.save", &json!({"name": "Pipe", "graph": graph(4000, "PipeOut")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("changed while its run was under way"), "{err}");
+    assert!(s.map().layer_by_name("PreBuf").is_none(), "earlier gp.run step must roll back");
+    assert!(s.map().layer_by_name("PipeOut").is_none());
+    assert!(s.project.gp_history.is_empty());
+
+    // 9. script.run still refuses a changed nested model after an earlier tool falls back due to
+    // a selection change, rolling back the live tool's output too.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "PipeOut")})).unwrap();
+    let read = read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("select.all", &json!({"layer": "Points"})).unwrap();
+    s.run("model.save", &json!({"name": "Pipe", "graph": graph(4000, "PipeOut")})).unwrap();
+    let err = read_land(&mut s, read).unwrap_err();
+    assert!(err.contains("changed while its run was under way"), "{err}");
+    assert_eq!(s.tools_taken, 0, "selection change forced the earlier tool to fall back");
+    assert!(s.map().layer_by_name("PreBuf").is_none(), "earlier live gp.run step must roll back");
+    assert!(s.map().layer_by_name("PipeOut").is_none());
+    assert!(s.project.gp_history.is_empty());
+
+    // 10. script.run still preserves selection-change fallback when the nested model did not change.
+    let mut s = session();
+    s.run("model.new", &json!({"name": "Pipe", "graph": graph(1000, "PipeOut")})).unwrap();
+    let read = read_ahead(&mut s, "script.run", &json!({"script": script})).unwrap().run(&Control::stoppable()).unwrap();
+    s.run("select.all", &json!({"layer": "Points"})).unwrap();
+    read_land(&mut s, read).unwrap();
+    assert_eq!(s.tools_taken, 0, "selection change forced tools to run live");
+    assert!(s.map().layer_by_name("PreBuf").is_some());
+    assert!(s.map().layer_by_name("PipeOut").is_some());
+}
+
 /// A long command stops when it is cancelled while it runs (#1562): every command the app runs
 /// on another thread (its exports and the commands that make a raster) and the long-running tools
 /// look at the Cancel flag in their work, not only before it starts. Their control is cancelled
@@ -50127,6 +50600,10 @@ fn lists_past_their_limit_are_refused_or_said() {
     let out = s.run("profile.alongSelected", &json!({"layer": dem, "lines": "Trails"})).unwrap();
     assert_eq!(out.as_array().map(Vec::len), Some(50));
     assert_eq!(said(&s, mark, "Profile Along Selected Lines"), ["Profile Along Selected Lines: the first 50 of the 51 lines are profiled"]);
+    assert!(s.notices_since(mark).iter().any(|n| {
+        n.loss() == Some(rustgis_data::loss::LossCode::DroppedOverLimit)
+            && n.text == "Profile Along Selected Lines: the first 50 of the 51 lines are profiled"
+    }));
     s.run("layer.template", &json!({"template": "lines", "name": "Fifty"})).unwrap();
     for i in 0..50 {
         let y = 45.002 + i as f64 * 0.0005;
@@ -50137,6 +50614,7 @@ fn lists_past_their_limit_are_refused_or_said() {
     let mark = s.notice_mark();
     assert_eq!(s.run("profile.alongSelected", &json!({"layer": dem, "lines": "Fifty"})).unwrap().as_array().map(Vec::len), Some(50));
     assert!(said(&s, mark, "Profile Along").is_empty());
+    assert!(s.notices_since(mark).iter().all(|n| n.loss() != Some(rustgis_data::loss::LossCode::DroppedOverLimit)));
     // A route of 201 steps: the answer lists 200 and says so; the steps layer has 201.
     let step = r#"{"geometry":"g~idcBwjpoXl@InGo@","name":"Main St","distance":10.0,"duration":2.0,"maneuver":{"instruction":"Go on.","type":"continue","location":[13.378236,52.51634]}}"#;
     let route = |n: usize| {

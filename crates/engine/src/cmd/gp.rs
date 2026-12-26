@@ -598,6 +598,7 @@ pub fn external_complete(s: &mut Session, id: u64, ran: ExternalOutput) -> Resul
             millis: now_ms().saturating_sub(t0),
             crs_converted: Vec::new(),
             crs_used: Vec::new(),
+            fitted: None,
         });
         if s.pending.len() > MAX_ASYNC_RUNS {
             s.pending.remove(0);
@@ -733,13 +734,13 @@ impl LayerIds {
 
 /// The feature ids of the streamed layers a tool read whole or in pieces, by lowercase name: what
 /// its selections' rows are.
-type FullIds = std::collections::HashMap<String, LayerIds>;
+type FullIds = std::collections::HashMap<String, std::sync::Arc<LayerIds>>;
 
 fn full_ids(full: &std::collections::HashMap<String, Dataset>) -> FullIds {
     // (Not the standalone tables converted for a run, [`table_key`]: no layer is updated from them.)
     full.iter()
         .filter(|(k, _)| !k.starts_with('\0'))
-        .map(|(k, d)| (k.clone(), LayerIds::Full(d.features.rows().map(|f| f.id()).collect())))
+        .map(|(k, d)| (k.clone(), std::sync::Arc::new(LayerIds::Full(d.features.rows().map(|f| f.id()).collect()))))
         .collect()
 }
 
@@ -869,9 +870,18 @@ fn complete(
         ));
     }
     // A selection's rows of a streamed layer read whole are found by the name it was read under,
-    // whatever the layer is called now.
+    // whatever the layer is called now. Capture `Fitted` before `fit_to_changes` rewrites a
+    // window-read selection to the completion-time window, so features that left while the tool ran
+    // are kept if the window returns before `gp.finish`.
     let read_as = output_layer(&result);
     let mut full_ids = full_ids.unwrap_or(run.full_ids);
+    let fitted = match Fitted::of(s, &result, &run.read, &full_ids) {
+        Ok(fitted) => fitted,
+        Err(e) => {
+            result = Err(e);
+            None
+        }
+    };
     fit_to_changes(s, &mut result, &run.name, &run.read, &full_ids);
     if let (Some(was), Some(now)) = (read_as, output_layer(&result))
         && was != now
@@ -893,6 +903,7 @@ fn complete(
         millis: now_ms().saturating_sub(run.t0),
         crs_converted: Vec::new(),
         crs_used: Vec::new(),
+        fitted,
     });
     if s.pending.len() > MAX_ASYNC_RUNS {
         s.pending.remove(0);
@@ -1280,6 +1291,7 @@ pub(crate) struct RanAheads {
     files: Vec<FileAhead>,
     zones: Vec<super::imagery::ZoneMeans>,
     points: Vec<super::imagery::PointRead>,
+    models: Vec<super::workflows::ModelAhead>,
     // The copy's initial project can outlive history while queued or waiting to replay.
     pub(crate) retained: Option<crate::undo_memory::ReadRows>,
     /// Selection effects and inner reads keep the parent admission through live replay.
@@ -1300,6 +1312,7 @@ impl RanAheads {
             files: Vec::new(),
             zones: Vec::new(),
             points: Vec::new(),
+            models: Vec::new(),
             retained: None,
             selection_admission: None,
             grids: Vec::new(),
@@ -1331,12 +1344,14 @@ pub(crate) fn taking<T>(s: &mut Session, ran: RanAheads, run: impl FnOnce(&mut S
     s.grids_ahead = Some(crate::image_grid::Ahead::taking(ran.grids));
     s.zones_ahead = Some(super::imagery::ZonesAhead::Taking(ran.zones.into()));
     s.points_ahead = Some(super::imagery::PointsAhead::Taking(ran.points.into()));
+    s.models_ahead = Some(super::workflows::ModelsAhead::Taking(ran.models.into()));
     s.sql_ahead = ran.sql_steps;
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(s)));
     s.tools_ahead = None;
     s.files_ahead = None;
     s.zones_ahead = None;
     s.points_ahead = None;
+    s.models_ahead = None;
     s.sql_ahead.clear();
     s.selection_admission = previous_admission;
     s.grids_ahead = None;
@@ -1374,6 +1389,10 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         Some(super::imagery::PointsAhead::Recording(read)) => read,
         _ => Vec::new(),
     };
+    let models = match s.models_ahead.take() {
+        Some(super::workflows::ModelsAhead::Recording(models)) => models,
+        _ => Vec::new(),
+    };
     let grids = match s.grids_ahead.take() {
         Some(crate::image_grid::Ahead::Recording(read)) => read,
         _ => Vec::new(),
@@ -1384,6 +1403,7 @@ pub(crate) fn ran_ahead(s: &mut Session) -> RanAheads {
         files,
         zones,
         points,
+        models,
         grids,
         retained: None,
         selection_admission: s.selection_admission.clone(),
@@ -1516,9 +1536,14 @@ fn fit_to_changes(
         *res = Err(format!("{layer} was removed while {tool} ran"));
         return;
     };
-    // Another layer with its id (on a map that took the name of the one it ran on), or the layer
-    // relinked to another table of its file, isn't it.
-    if now.instance_id() != was.instance || now.dataset.source != was.source || now.linked_table() != was.table.as_deref() {
+    // Another layer with its id (on a map that took the name of the one it ran on), the layer
+    // relinked to another table of its file, or its features numbered anew (the ids it read can be
+    // other features' now), isn't it.
+    if now.instance_id() != was.instance
+        || now.dataset.source != was.source
+        || now.linked_table() != was.table.as_deref()
+        || now.replacement_revision() != was.replacement
+    {
         *res = Err(format!("{layer} was removed or replaced while {tool} ran"));
         return;
     }
@@ -1582,6 +1607,9 @@ pub(crate) struct Read {
     source: Option<String>,
     /// The table of that file it reads: a repair can relink it to another.
     table: Option<String>,
+    /// Its contents' replacement revision: a source replaced or reopened, or a table without a key
+    /// numbered anew by another definition query, gives the same ids to other features.
+    replacement: u64,
 }
 
 impl Read {
@@ -1603,6 +1631,7 @@ impl Read {
             streamed: l.is_streamed(),
             source: l.dataset.source.clone(),
             table: l.linked_table().map(String::from),
+            replacement: l.replacement_revision(),
         }
     }
 
@@ -1646,33 +1675,160 @@ fn fit_to_read(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, Strin
         }
         return;
     };
-    // The rows of the window now by id; then each row selected found there by its id. What is held
-    // is the window's size, not the selection's or the source's.
+    let (rows, wanted, gone) = match &r.output {
+        Output::Selection { rows, .. } => rows_by_id(l, rows.iter().map(|&row| full.id(row))),
+        Output::SelectionBitmap { rows, .. } => rows_by_id(l, rows.iter_ones().map(|row| full.id(row))),
+        _ => return,
+    };
+    let layer = layer.clone();
+    say_missing_selected(l, &layer, wanted, wanted - gone, keeps, &mut r.messages);
+    r.output = Output::Selection { layer, rows };
+}
+
+/// The rows of `l`'s window now that hold the features `ids` names (`None`: a row without one),
+/// how many ids it was given, and how many of those the window doesn't hold. What is held is the
+/// window's size, not the selection's or the source's.
+fn rows_by_id(l: &rustgis_map::Layer, ids: impl Iterator<Item = Option<u64>>) -> (Vec<usize>, usize, usize) {
     let mut window: std::collections::HashMap<u64, Vec<usize>> = std::collections::HashMap::new();
     for (i, f) in l.dataset.features.rows().enumerate() {
         window.entry(f.id()).or_default().push(i);
     }
     let mut kept = vec![false; l.dataset.features.len()];
-    let mut gone = 0usize;
-    let mut fit = |row: usize| match full.id(row).and_then(|id| window.get(&id)) {
-        Some(rows) => rows.iter().for_each(|&w| kept.get_mut(w).into_iter().for_each(|k| *k = true)),
-        None => gone += 1,
-    };
-    match &r.output {
-        Output::Selection { rows, .. } => rows.iter().copied().for_each(&mut fit),
-        Output::SelectionBitmap { rows, .. } => rows.iter_ones().for_each(&mut fit),
-        _ => return,
+    let (mut wanted, mut gone) = (0usize, 0usize);
+    for id in ids {
+        wanted += 1;
+        match id.and_then(|id| window.get(&id)) {
+            Some(rows) => rows.iter().for_each(|&w| kept.get_mut(w).into_iter().for_each(|k| *k = true)),
+            None => gone += 1,
+        }
     }
-    let rows: Vec<usize> = kept.iter().enumerate().filter_map(|(i, k)| k.then_some(i)).collect();
-    let layer = layer.clone();
+    (kept.iter().enumerate().filter_map(|(i, k)| k.then_some(i)).collect(), wanted, gone)
+}
+
+/// A selection of a streamed layer's features that [`complete`] fits to the layer's window, for
+/// `gp.finish` to apply later, when the window may have moved: the layer (by id, live instance and
+/// replacement revision when the run read it), a non-owning key for the window's rows it is fitted
+/// to, and the ids of the features the run selected, those outside the window included, in the
+/// order of its rows and in runs where they are numbered in order ([`IdRuns`]). What fitting it
+/// says starts at `said_at` among the result's messages. A layer held whole needs none of this:
+/// its rows stay where they are.
+pub(crate) struct Fitted {
+    layer: u32,
+    instance: u64,
+    replacement: u64,
+    rows: std::sync::Weak<rustgis_data::Table>,
+    ids: IdRuns,
+    said_at: usize,
+    /// Keeps what `ids` holds counted in [`rustgis_data::memory::held`] until applied or evicted.
+    _held: rustgis_data::memory::Holding,
+}
+
+impl Fitted {
+    /// What a result selecting features of a streamed layer is about to be fitted to
+    /// ([`fit_to_changes`] and [`fit_to_windows`]): its rows' ids in the layer read whole or in
+    /// pieces (`full_ids`), or in the window the run read (`read`). `None` for any other result.
+    /// Refused when the ids of its features are more than a budget planned now holds.
+    fn of(
+        s: &Session,
+        result: &Result<rustgis_analysis::ToolResult, String>,
+        read: &std::collections::HashMap<String, Read>,
+        full_ids: &FullIds,
+    ) -> Result<Option<Self>, String> {
+        let Ok(r) = result else { return Ok(None) };
+        let (Output::Selection { layer, .. } | Output::SelectionBitmap { layer, .. }) = &r.output else { return Ok(None) };
+        let key = layer.to_ascii_lowercase();
+        let was = read.get(&key);
+        let l = match was {
+            Some(was) => s.map().layer(was.id).filter(|now| {
+                now.instance_id() == was.instance && now.dataset.source == was.source && now.linked_table() == was.table.as_deref()
+            }),
+            None => s.map().layer_by_name(layer),
+        };
+        let Some(l) = l.filter(|l| l.is_streamed()) else { return Ok(None) };
+        let full = full_ids.get(&key);
+        let features = was.map_or(&l.dataset.features, |was| &was.dataset.features);
+        let id_of = |row: usize| match full {
+            Some(full) => full.id(row),
+            None => features.row(row).map(|f| f.id()),
+        };
+        // Kept until it is applied, within what memory has room for now.
+        let kept = rustgis_data::memory::Kept::new();
+        let mut ids = IdRuns::default();
+        let extended = match &r.output {
+            Output::Selection { rows, .. } => ids.extend(rows.iter().filter_map(|&row| id_of(row)), &kept),
+            Output::SelectionBitmap { rows, .. } => ids.extend(rows.iter_ones().filter_map(id_of), &kept),
+            _ => return Ok(None),
+        };
+        extended.map_err(|e| format!("{}: {e}", l.name))?;
+        let held = rustgis_data::memory::Holding::of(kept.held() as u64);
+        let said_at = r.messages.len();
+        Ok(Some(Fitted {
+            layer: l.id,
+            instance: l.instance_id(),
+            // As the run read it: a renumbering while it ran is refused by `fit_to_changes`.
+            replacement: was.map_or_else(|| l.replacement_revision(), |was| was.replacement),
+            rows: l.dataset.features.allocation_key(),
+            ids,
+            said_at,
+            _held: held,
+        }))
+    }
+
+    /// Fits the selection again to the layer as `gp.finish` finds it: under its name now, and
+    /// where its window moved since, its features found again by id, with what fitting says said
+    /// of the window now. A layer removed, replaced or renumbered since gets no selection, and its
+    /// run an error saying so.
+    fn refit(self, s: &Session, result: &mut Result<rustgis_analysis::ToolResult, String>, tool: &str, keeps: bool) {
+        let Ok(r) = result else { return };
+        let Output::Selection { layer, rows } = &mut r.output else { return };
+        let Some(l) = s
+            .map()
+            .layers
+            .iter()
+            .find(|l| l.id == self.layer && l.instance_id() == self.instance && l.replacement_revision() == self.replacement)
+        else {
+            *result = Err(format!("{layer} was removed or replaced after {tool} ran, so nothing is selected: run it again"));
+            return;
+        };
+        layer.clone_from(&l.name);
+        if self.rows.ptr_eq(&l.dataset.features.allocation_key()) {
+            return;
+        }
+        r.messages.truncate(self.said_at);
+        // Each row of the window now whose feature it selected: its `k`th id is its `k`th row
+        // selected. What this holds is the window's size, not the selection's.
+        let (found, wanted, gone) = rows_by_id(l, (0..self.ids.rows).map(|k| self.ids.id(k)));
+        *rows = found;
+        say_missing_selected(l, layer, wanted, wanted - gone, keeps, &mut r.messages);
+        keep_drawn_selected(s.scale(), l, layer, rows, keeps, &mut r.messages);
+    }
+}
+
+/// Reports selected features that aren't in `l`'s current rows (outside a streamed window, or
+/// deleted while the tool ran).
+fn say_missing_selected(l: &rustgis_map::Layer, layer: &str, wanted: usize, matched: usize, keeps: bool, messages: &mut Vec<String>) {
+    let gone = wanted.saturating_sub(matched);
     if gone > 0 {
         // Still streamed: outside the window. Loaded whole since: deleted meanwhile.
         let place = if l.is_streamed() { "are outside the part of it read for the view" } else { "were deleted while it ran" };
         // With Add or Remove they keep the selection they had, so they are left as they were (#4595).
         let outcome = if keeps && l.is_streamed() { "so they are left as they were" } else { "and aren't selected" };
-        r.messages.push(format!("{gone} of the features selected in {layer} {place}, {outcome}"));
+        messages.push(format!("{gone} of the features selected in {layer} {place}, {outcome}"));
     }
-    r.output = Output::Selection { layer, rows };
+}
+
+/// Drops rows from a selection that `l` doesn't draw at `scale` and reports how many were left out.
+fn keep_drawn_selected(scale: f64, l: &rustgis_map::Layer, layer: &str, rows: &mut Vec<usize>, keeps: bool, messages: &mut Vec<String>) {
+    let drawn = l.drawn_rows(scale);
+    let before = rows.len();
+    rows.retain(|row| drawn.get(*row).is_none_or(|d| *d));
+    let hidden = before - rows.len();
+    if hidden > 0 {
+        let outcome = if keeps { "so they are left as they were" } else { "and aren't selected" };
+        messages.push(format!(
+            "{hidden} of the features selected in {layer} aren't drawn (its definition query, time window or display filters hide them), {outcome}"
+        ));
+    }
 }
 
 /// Fits a tool's result to the map: a selection made on the complete streamed source becomes
@@ -1686,16 +1842,7 @@ fn fit_to_windows(s: &Session, res: &mut Result<rustgis_analysis::ToolResult, St
         && let Output::Selection { layer, rows } = &mut r.output
         && let Some(l) = s.map().layer_by_name(layer)
     {
-        let drawn = l.drawn_rows(s.scale());
-        let before = rows.len();
-        rows.retain(|row| drawn.get(*row).is_none_or(|d| *d));
-        let hidden = before - rows.len();
-        if hidden > 0 {
-            let outcome = if keeps { "so they are left as they were" } else { "and aren't selected" };
-            r.messages.push(format!(
-                "{hidden} of the features selected in {layer} aren't drawn (its definition query, time window or display filters hide them), {outcome}"
-            ));
-        }
+        keep_drawn_selected(s.scale(), l, layer, rows, keeps, &mut r.messages);
     }
     if let Ok(r) = res
         && let Output::Update { layer, .. } = &r.output
@@ -1715,7 +1862,11 @@ fn finish(s: &mut Session, p: &Value) -> CmdResult {
     // Named once the caller owns the run, so a refusal names no layer of another caller's run.
     let (c, tool) = (s.pending[i].continuation.clone(), s.pending[i].tool.clone());
     s.name_landing(&c, &tool);
-    let r = s.pending.remove(i);
+    let mut r = s.pending.remove(i);
+    if let Some(fitted) = r.fitted.take() {
+        let keeps = keeps_selection(&r.tool_id, &r.params);
+        fitted.refit(s, &mut r.result, &r.tool, keeps);
+    }
     rustgis_data::provenance::record(r.inputs.clone());
     // What its thread converted through is this command's: said after it, as the loss of a
     // missing datum grid said before.
@@ -1857,12 +2008,12 @@ impl MapInputs<'_> {
             .loaded
             .iter()
             .filter(|(k, _)| !k.starts_with('\0') && pieced_key != Some(k.as_str()))
-            .map(|(k, d)| (k.clone(), LayerIds::Full(d.features.rows().map(|f| f.id()).collect())))
+            .map(|(k, d)| (k.clone(), std::sync::Arc::new(LayerIds::Full(d.features.rows().map(|f| f.id()).collect()))))
             .collect();
         if let Some(key) = pieced_key
             && let Some(runs) = self.pieced_ids.take()
         {
-            ids.insert(key.to_string(), LayerIds::Runs(runs));
+            ids.insert(key.to_string(), std::sync::Arc::new(LayerIds::Runs(runs)));
         }
         ids
     }
@@ -12295,6 +12446,81 @@ mod large_select_tests {
         let refused = gaps.extend((0..100_000u64).filter(|k| k % 5 != 4), &tight).unwrap_err();
         assert!(refused.contains("filter it or clip it first"), "{refused}");
         assert!(gaps.ids.is_none() && tight.held() <= 4096);
+    }
+
+    /// A background Select Layer By Location that reads its streamed input in pieces, finished
+    /// after the window moved, selects the features it chose where they are in the window then:
+    /// none, with the notice, when the window holds none of them; exactly them when it holds them
+    /// all.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_pieced_background_selection_follows_a_window_moved_before_it_is_finished() {
+        use rustgis_analysis::control::Control;
+        let _reset = ResetPieced::force(1, 0);
+        let mut grid = Dataset::new("Grid", GeometryType::Point, vec![Field::new("i", FieldType::Integer)]);
+        for i in 0..50 {
+            for j in 0..50 {
+                let c = Coord::new(-179.0 + 358.0 * f64::from(i) / 49.0, -80.0 + 160.0 * f64::from(j) / 49.0);
+                grid.push(Some(Geometry::Point(c)), vec![Attr::Int(i64::from(i * 50 + j))]);
+            }
+        }
+        let path = std::env::temp_dir().join(format!("rustgis-gp-{}-pieced-moved.fgb", std::process::id()));
+        rustgis_data::io::write_path(&grid, &path).unwrap();
+        let mut s = Session::new(crate::Project::default());
+        s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": true, "name": "Grid"})).unwrap();
+        let mut area = Dataset::new("Area", GeometryType::Polygon, Vec::new());
+        area.crs = Some(Crs::LonLat);
+        area.push(Some(rect(0.0, 0.0, 40.0, 40.0)), Vec::new());
+        super::super::layer::add_dataset(&mut s, area);
+        let render = |s: &mut Session, e: Extent| {
+            s.view_size = (800.0, 600.0);
+            s.zoom_to(&e);
+            let v = crate::render::View { width: 800.0, height: 600.0, pixels_per_point: 1.0, camera: s.map().camera, sky: false };
+            crate::render::render_png(s.map_mut(), &v).unwrap();
+        };
+        let sorted_ids = |s: &Session, rows: &mut dyn Iterator<Item = usize>| -> Vec<u64> {
+            let l = s.map().layer_by_name("Grid").unwrap();
+            let mut ids: Vec<u64> = rows.filter_map(|r| l.dataset.features.row(r).map(|f| f.id())).collect();
+            ids.sort_unstable();
+            ids
+        };
+        let inside = |s: &Session| -> Vec<u64> {
+            let l = s.map().layer_by_name("Grid").unwrap();
+            let within =
+                |g: Option<&Geometry>| matches!(g, Some(Geometry::Point(c)) if (0.0..=40.0).contains(&c.x) && (0.0..=40.0).contains(&c.y));
+            sorted_ids(s, &mut (0..l.dataset.features.len()).filter(|&r| within(l.dataset.features.geometry(r))))
+        };
+        let params = json!({"input": "Grid", "select": "Area", "relationship": "Intersects", "mode": "new"});
+        let run_until_finish = |s: &mut Session, then: Extent| {
+            render(s, Extent::new(0.0, 0.0, 30.0, 30.0));
+            let run = tool_start(s, "selectByLocation", &params).unwrap();
+            let (id, done) = (run.id, run.run(&Control::new()));
+            assert!(
+                matches!(&done.result, Ok(r) if matches!(r.output, Output::SelectionBitmap { .. })),
+                "the run reads its input in pieces"
+            );
+            tool_complete(s, id, done).unwrap();
+            render(s, then);
+            id
+        };
+
+        // The window moved to where the area isn't: nothing is selected, and that is said.
+        let id = run_until_finish(&mut s, Extent::new(-170.0, -70.0, -100.0, -10.0));
+        assert!(inside(&s).is_empty());
+        s.run("gp.finish", &json!({"id": id})).unwrap();
+        let l = s.map().layer_by_name("Grid").unwrap();
+        assert!(l.selection.is_empty(), "selected {:?}", sorted_ids(&s, &mut l.selection.clone().into_iter()));
+        let said = &s.project.gp_history.last().unwrap().messages;
+        assert!(said.iter().any(|m| m.contains("outside the part of it read for the view")), "{said:?}");
+
+        // Moved to take in the whole area: exactly the features it chose.
+        let id = run_until_finish(&mut s, Extent::new(-10.0, -10.0, 60.0, 60.0));
+        let expected = inside(&s);
+        s.run("gp.finish", &json!({"id": id})).unwrap();
+        let selection = s.map().layer_by_name("Grid").unwrap().selection.clone();
+        assert!(!expected.is_empty());
+        assert_eq!(sorted_ids(&s, &mut selection.into_iter()), expected);
+        let _ = std::fs::remove_file(path);
     }
 }
 
