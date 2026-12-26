@@ -440,6 +440,7 @@ impl ShpSource {
         let mut row = vec![0u8; self.table.row_len];
         let counter_bytes = |n: usize| block(n.saturating_mul(size_of::<usize>()));
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
+        let mut infinite_zm = 0u64;
         let mut nonfinite = Vec::new();
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
@@ -526,7 +527,7 @@ impl ShpSource {
             {
                 shape(super::memory::geometry_bytes(&p.geometry).saturating_add(values_workspace(&buf)))?;
             }
-            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf)).transpose() else {
+            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf, &mut infinite_zm)).transpose() else {
                 skipped += 1;
                 return Ok(());
             };
@@ -575,8 +576,9 @@ impl ShpSource {
                 unread_dates,
                 rounded_dates: Vec::new(),
                 null_text,
-                notes: boxed_off_note(boxed_off, !complete, late)
+                notes: infinite_zm_note(infinite_zm)
                     .into_iter()
+                    .chain(boxed_off_note(boxed_off, !complete, late))
                     .chain(kept_no_number_note(kept_no_number, kept_boxed, !complete))
                     .chain(deleted_note(deleted, !complete).map(crate::loss::Note::from))
                     .chain(nonfinite_note(&self.info.fields, &nonfinite, !complete))
@@ -643,6 +645,7 @@ impl FeatureSource for ShpSource {
         let mut row = vec![0u8; self.table.row_len];
         let mut features = Vec::new();
         let (mut skipped, mut unread_dates, mut null_text, mut boxed_off, mut not_utf8) = (0, Vec::new(), Vec::new(), 0u64, Vec::new());
+        let mut infinite_zm = 0u64;
         let mut nonfinite = Vec::new();
         let mut deleted = 0usize;
         // Shapes whose coordinates aren't numbers given without geometry, and of them those under
@@ -701,7 +704,7 @@ impl FeatureSource for ShpSource {
                 return Ok(());
             }
             // Its places are kept in the file's order, so each vertex keeps its height and measure.
-            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf)).transpose() else {
+            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf, &mut infinite_zm)).transpose() else {
                 skipped += 1;
                 return Ok(());
             };
@@ -756,8 +759,9 @@ impl FeatureSource for ShpSource {
             null_text,
             // A sampled read visits only some of the matches, so its count is of those; a late one
             // visits the whole layer, so its count is of the layer.
-            notes: boxed_off_note(boxed_off, !late && !complete, late)
+            notes: infinite_zm_note(infinite_zm)
                 .into_iter()
+                .chain(boxed_off_note(boxed_off, !late && !complete, late))
                 .chain(kept_no_number_note(kept_no_number, kept_boxed, !late && !complete))
                 .chain(deleted_note(deleted, !late && !complete).map(crate::loss::Note::from))
                 // The values a late read decodes are of the records its sample keeps (geometry checks
@@ -908,6 +912,13 @@ fn boxed_off_note(n: u64, sampled: bool, late: bool) -> Vec<crate::loss::Note> {
             "{what} have a coordinate that isn't a number under a bounding box that is one: they have no geometry, so the read leaves them out, but the layer's extent and its index still take in their stored boxes"
         ),
     )]
+}
+
+/// Says that `n` shapes read had an infinite height or measure ([`crate::loss::Notes::count_infinite_zm`]).
+fn infinite_zm_note(n: u64) -> crate::loss::Notes {
+    let mut notes = crate::loss::Notes::new();
+    notes.count_infinite_zm(n);
+    notes
 }
 
 /// Says how many shapes with a coordinate that isn't a number a read gave without geometry,
@@ -1135,25 +1146,26 @@ fn values_at(c: &[u8]) -> std::result::Result<Option<ValuesAt>, ()> {
 }
 
 /// `geometry`, which [`parse_shape`] read from record `c`, with the heights and measures `c` gives its
-/// vertices ([`crate::io::shapefile_zm`]). `Err` for a record too short for them, or no memory.
-fn with_values(geometry: Geometry, c: &[u8]) -> std::result::Result<Shape, ()> {
+/// vertices ([`crate::io::shapefile_zm`]); `infinite` counts one with an infinite value. `Err` for a
+/// record too short for them, or no memory.
+fn with_values(geometry: Geometry, c: &[u8], infinite: &mut u64) -> std::result::Result<Shape, ()> {
     let Some(ValuesAt { n, z, m }) = values_at(c)? else { return Ok(Shape::flat(geometry)) };
     let value = |list: Option<usize>, i: usize| list.and_then(|at| le_f64(c, at + i * 8)).unwrap_or(f64::NAN);
-    match crate::io::shapefile_zm(n, || (0..n).map(|i| (value(z, i), value(m, i)))).map_err(|_| ())? {
+    let (zm, any_infinite) = crate::io::shapefile_zm(n, || (0..n).map(|i| (value(z, i), value(m, i)))).map_err(|_| ())?;
+    *infinite += u64::from(any_infinite);
+    match zm {
         Some(zm) => Shape::with_zm(geometry, zm).map_err(|_| ()),
         None => Ok(Shape::flat(geometry)),
     }
 }
 
-/// The most [`with_values`] allocates for record `c`: a list each of heights and measures, and with
-/// both, the one the two are joined in.
+/// The most [`with_values`] allocates for record `c`: one list of its heights and measures.
 fn values_workspace(c: &[u8]) -> usize {
     use crate::memory::allocation_block as block;
     let Ok(Some(ValuesAt { n, z, m })) = values_at(c) else { return 0 };
-    let list = block(n.saturating_mul(8));
-    let lists = if z.is_some() && m.is_some() { list.saturating_mul(4) } else { list };
+    let list = block(n.saturating_mul(8 * (usize::from(z.is_some()) + usize::from(m.is_some()))));
     // The entry a shape with them is kept in.
-    lists.saturating_add(block(128))
+    list.saturating_add(block(128))
 }
 
 /// The outer error stops a budgeted read. A malformed shape still follows the

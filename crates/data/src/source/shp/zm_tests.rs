@@ -164,7 +164,7 @@ fn a_record_without_the_heights_its_type_says_is_counted() {
         values.iter().for_each(|v| c.extend(v.to_le_bytes()));
         c
     };
-    let values = |c: &[u8]| with_values(parse_shape(c).unwrap().unwrap(), c).map(|s| s.zm().cloned());
+    let values = |c: &[u8]| with_values(parse_shape(c).unwrap().unwrap(), c, &mut 0).map(|s| s.zm().cloned());
     assert_eq!(values(&record(11, &[1.0, 2.0])), Err(()));
     assert_eq!(values(&record(11, &[1.0, 2.0, 3.0])), Ok(zm(Some(&[3.0]), None)));
     assert_eq!(values(&record(11, &[1.0, 2.0, f64::INFINITY, -1e39])), Ok(None));
@@ -209,4 +209,34 @@ fn a_record_without_the_heights_its_type_says_is_counted() {
         words(bytes, 108, 128 / 2);
     });
     assert_eq!(read(&path), (rows[1..].to_vec(), 1));
+}
+
+/// An infinite height is read as missing and said, whichever way the file is read; the format's own
+/// "no data" (below -1e38) isn't.
+#[test]
+fn infinite_heights_are_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.shp");
+    let point = |x: f64| Geometry::Point(c(x, 1.0));
+    let rows = [(point(1.0), zm(Some(&[1234.5]), None)), (point(2.0), zm(Some(&[2.0]), None))];
+    crate::io::write_path(&layer(GeometryType::Point, &rows), &path).unwrap();
+    let written = std::fs::read(&path).unwrap();
+    // The second match, if any, is the header's range; the record's own is after it.
+    let at = 100 + written[100..].windows(8).position(|w| w == 1234.5f64.to_le_bytes()).unwrap();
+    for (value, said) in [(f64::INFINITY, 1), (-1e39, 0)] {
+        let mut bytes = written.clone();
+        bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        std::fs::write(&path, bytes).unwrap();
+        let (whole, report) = crate::io::read_path(&path).unwrap();
+        assert_eq!(whole.features.rows().filter(|f| f.zm().is_none()).count(), 1);
+        let src = ShpSource::open_path(&path, "t").unwrap();
+        let read = src.read(&Request { extent: None, limit: usize::MAX, own: None }).unwrap();
+        let near = src.read(&Request { extent: Some(Extent::new(0.5, 0.5, 1.5, 1.5)), limit: 10, own: None }).unwrap();
+        let chunks = src.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap();
+        for notes in [report.messages, read.notes, near.notes, chunks.notes] {
+            let notes: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+            assert_eq!(notes.len(), said, "{value}: {notes:?}");
+            assert!(notes.iter().all(|n| n.starts_with("1 feature had infinite Z or M values")), "{notes:?}");
+        }
+    }
 }

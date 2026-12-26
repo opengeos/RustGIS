@@ -10200,8 +10200,8 @@ pub(crate) fn read_shapefile_parts_with_encoding(
     )
 }
 
-/// The heights and measures of `shape`'s vertices, in the order it holds them.
-fn shapefile_shape_zm(shape: &shapefile::Shape) -> std::result::Result<Option<crate::Zm>, std::collections::TryReserveError> {
+/// The heights and measures of `shape`'s vertices, in the order it holds them, as [`shapefile_zm`].
+fn shapefile_shape_zm(shape: &shapefile::Shape) -> std::result::Result<(Option<crate::Zm>, bool), std::collections::TryReserveError> {
     use shapefile::{PointM, PointZ, Shape};
     let z = |p: &PointZ| (p.z, p.m);
     let m = |p: &PointM| (f64::NAN, p.m);
@@ -10214,7 +10214,7 @@ fn shapefile_shape_zm(shape: &shapefile::Shape) -> std::result::Result<Option<cr
         Shape::PolylineM(s) => shapefile_zm(s.total_point_count(), || s.parts().iter().flatten().map(m)),
         Shape::PolygonZ(s) => shapefile_zm(s.total_point_count(), || s.rings().iter().flat_map(|r| r.points()).map(z)),
         Shape::PolygonM(s) => shapefile_zm(s.total_point_count(), || s.rings().iter().flat_map(|r| r.points()).map(m)),
-        _ => Ok(None),
+        _ => Ok((None, false)),
     }
 }
 
@@ -10286,7 +10286,7 @@ where
             t
         }),
     };
-    let mut not_numbers = 0usize;
+    let (mut not_numbers, mut infinite_zm) = (0usize, 0u64);
     // The datum grids the read began with, for the layer's box in longitude/latitude.
     let generation = crate::raster::crs::grid_generation();
     let mut counts = DbfCounts::new(ds.fields.len(), not_utf8, encoding);
@@ -10362,7 +10362,8 @@ where
             }
             continue;
         };
-        let zm = shapefile_shape_zm(&shape).map_err(|_| too_large())?;
+        let (zm, infinite) = shapefile_shape_zm(&shape).map_err(|_| too_large())?;
+        infinite_zm += u64::from(infinite);
         let geom = match shape {
             Shape::NullShape => None,
             Shape::Point(p) => Some(Geometry::Point(pt(p.x, p.y))),
@@ -10430,6 +10431,7 @@ where
         _ => None,
     };
     let places = counted.as_ref();
+    report.messages.count_infinite_zm(infinite_zm);
     report.messages.extend(deleted_records_note(name, left_out, true));
     if extra_shapes > 0 {
         let unreadable = match (extra_unreadable, lost_extra) {
@@ -12590,22 +12592,28 @@ fn is_outer<P>(r: &shapefile::PolygonRing<P>) -> bool {
 
 /// The heights and measures of a Shapefile shape's `n` vertices, in order, from what `values` gives
 /// for each: none for a list no vertex has a value in. The format takes a number below -1e38 as no
-/// data, and one that isn't finite is none either.
+/// data. An infinite one is no value either, and the second part says so, as it may have been one.
 pub(crate) fn shapefile_zm<I: Iterator<Item = (f64, f64)>>(
     n: usize,
     values: impl Fn() -> I,
-) -> std::result::Result<Option<crate::Zm>, std::collections::TryReserveError> {
+) -> std::result::Result<(Option<crate::Zm>, bool), std::collections::TryReserveError> {
     let known = |v: f64| if v.is_finite() && v >= -1e38 { v } else { f64::NAN };
-    let has = values().fold((false, false), |has, (z, m)| (has.0 || !known(z).is_nan(), has.1 || !known(m).is_nan()));
-    let list = |has: bool, of: fn((f64, f64)) -> f64| -> std::result::Result<Option<Vec<f64>>, std::collections::TryReserveError> {
-        let mut list = Vec::new();
-        if has {
-            list.try_reserve_exact(n)?;
-            list.extend(values().map(|v| known(of(v))));
-        }
-        Ok(has.then_some(list))
-    };
-    Ok(crate::Zm::new(list(has.0, |v| v.0)?, list(has.1, |v| v.1)?).ok())
+    let (mut has_z, mut has_m, mut infinite) = (false, false, false);
+    for (z, m) in values() {
+        has_z |= !known(z).is_nan();
+        has_m |= !known(m).is_nan();
+        infinite |= z == f64::INFINITY || m == f64::INFINITY;
+    }
+    // Both in one list, as they are kept.
+    let mut list = Vec::new();
+    list.try_reserve_exact(n.saturating_mul(usize::from(has_z) + usize::from(has_m)))?;
+    if has_z {
+        list.extend(values().map(|(z, _)| known(z)));
+    }
+    if has_m {
+        list.extend(values().map(|(_, m)| known(m)));
+    }
+    Ok((crate::Zm::of_list(list, has_z, has_m), infinite))
 }
 
 /// Groups a flat list of rings (outer flag) into polygons: each hole joins the preceding outer ring.
