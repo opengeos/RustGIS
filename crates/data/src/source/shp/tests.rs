@@ -1881,4 +1881,41 @@ fn every_shapefile_reader_takes_a_shx_alike() {
         assert_eq!(first_x(&zipped), want, "{case}, zipped: {:?}", report.messages);
         assert_eq!(order_note(&report), !followed && parts.len() == 3, "{case}, zipped: {:?}", report.messages);
     }
+
+    // Zipped, its `.shx` damaged in the archive (its compressed bytes): read in file order and
+    // said, as a loose one that can't be read is, not the layer left out.
+    let shp = tmp.path().join("damaged.shp");
+    crate::io::write_path(&ds, &shp).unwrap();
+    let parts: Vec<(String, Vec<u8>)> =
+        ["shp", "shx", "dbf"].iter().map(|e| (format!("damaged.{e}"), std::fs::read(shp.with_extension(e)).unwrap())).collect();
+    let mut zip = crate::zip::write(&parts).unwrap();
+    let word = |zip: &[u8], at: usize| usize::from(u16::from_le_bytes([zip[at], zip[at + 1]]));
+    let header = (0..zip.len() - 30)
+        .find(|&o| zip[o..o + 4] == *b"PK\x03\x04" && zip[o + 30..o + 30 + word(&zip, o + 26)].ends_with(b".shx"))
+        .unwrap();
+    let csize = u32::from_le_bytes(zip[header + 18..header + 22].try_into().unwrap()) as usize;
+    let data = header + 30 + word(&zip, header + 26) + word(&zip, header + 28);
+    zip[data..data + csize].iter_mut().for_each(|b| *b ^= 0x5A);
+    let (zipped, report) = crate::io::read_bytes("damaged.zip", &zip).unwrap();
+    assert_eq!(zipped.features.len(), 5, "{:?}", report.messages);
+    assert!(
+        report.messages.iter().any(|m| m.loss == Some(LossCode::AssumedShapefileOrder) && m.text.contains("can't be inflated")),
+        "{:?}",
+        report.messages
+    );
+}
+
+/// A `.shx` read whole goes in the run's record of what it read with its bytes' digest, as the
+/// other parts of a Shapefile read whole do ([`crate::io::shx_whole`], which Publish reads the
+/// original's through too).
+#[test]
+fn a_shx_read_whole_is_recorded_with_its_digest() {
+    let tmp = tempfile::tempdir().unwrap();
+    let shp = tmp.path().join("sq.shp");
+    squares(&shp);
+    let capture = crate::provenance::Capture::start();
+    crate::io::read_shapefile_in(&shp, "sq", None).unwrap();
+    let shx: Vec<_> = capture.inputs().into_iter().filter(|i| i.path.ends_with(".shx")).collect();
+    assert_eq!(shx.len(), 1, "{shx:?}");
+    assert!(shx[0].sha256.is_some(), "{shx:?}");
 }

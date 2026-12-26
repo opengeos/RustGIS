@@ -859,21 +859,36 @@ pub(crate) fn entries(src: &mut (impl std::io::Read + Seek), want: impl FnMut(&s
 /// taken through a [`Member`], a window at a time, so only what it expands to is held. Cancel isn't
 /// looked at while the member inflates (up to [`MAX_ENTRY`]), as [`read_all_within`] says.
 pub(crate) fn inflate(src: impl std::io::Read + Seek, entry: &Entry, budget: &mut usize) -> Result<Vec<u8>, String> {
+    inflate_or_damage(src, entry, budget)?
+}
+
+/// [`inflate`], what is wrong with the member itself (its method or sizes, its compressed bytes,
+/// its checksum: the inner `Err`) told apart from a refusal for the limits or memory (the outer).
+pub(crate) fn inflate_or_damage(
+    src: impl std::io::Read + Seek,
+    entry: &Entry,
+    budget: &mut usize,
+) -> Result<Result<Vec<u8>, String>, String> {
     use std::io::Read;
     let size = usize::try_from(entry.size).unwrap_or(usize::MAX);
     check_expands(entry, size, *budget)?;
-    let mut member = Member::new(src, entry.clone())?;
     let mut data = Vec::new();
     // Reserved no larger than the compressed bytes could expand to, not what the directory claims;
     // `read_to_end` grows it if need be.
     let could = usize::try_from(could_expand_to(entry)).unwrap_or(usize::MAX);
     data.try_reserve_exact(size.min(could)).map_err(|_| format!("{} is too large to read (not enough memory)", entry.name))?;
+    let mut member = match Member::new(src, entry.clone()) {
+        Ok(member) => member,
+        Err(why) => return Ok(Err(why)),
+    };
     if let Err(e) = member.read_to_end(&mut data) {
-        return Err(member.fault().map_or_else(|| format!("{}: {e}", entry.name), str::to_string));
+        return Ok(Err(member.fault().map_or_else(|| format!("{}: {e}", entry.name), str::to_string)));
     }
-    member.finish()?;
+    if let Err(why) = member.finish() {
+        return Ok(Err(why));
+    }
     *budget -= size;
-    Ok(data)
+    Ok(Ok(data))
 }
 
 /// Checks `entry` of `src` is whole (its size and checksum) without holding it, a window at a time:

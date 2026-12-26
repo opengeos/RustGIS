@@ -7699,8 +7699,13 @@ pub(crate) fn shx_whole(found: crate::sidecar::ShxFound) -> Result<std::result::
     // Within the size checked before it was opened: one grown since is cut there, and is then
     // one whose header gives a length the bytes read don't hold.
     let mut shx = Vec::new();
-    if let Err(e) = file.take(max_bytes()).read_to_end(&mut shx) {
+    if let Err(e) = (&file).take(max_bytes()).read_to_end(&mut shx) {
         return Ok(Err(format!("can't be read ({e})")));
+    }
+    // Read whole, its bytes go in the run's record of what it read, as `provenance::read` puts
+    // them; one cut short isn't the file.
+    if (shx.len() as u64) < max_bytes() {
+        crate::provenance::buffer(&at, &file, &shx);
     }
     Ok(crate::sidecar::followable_shx(shx).map(Some))
 }
@@ -8636,10 +8641,20 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
             skipped.push(format!("{n} ({})", rows.refusal(&name)));
             continue;
         }
-        let shx = shx.map(|e| inflate(&e)).transpose()?;
+        // A `.shx` damaged in the archive is one that can't be followed, as a loose one that can't
+        // be read is; one past the limits, or memory, still stops the read.
+        let shx = match shx {
+            Some(e) => {
+                let mut left = inflated.get();
+                let bytes = crate::zip::inflate_or_damage(archive.reader(), &e, &mut left).map_err(archive_error)?;
+                inflated.set(left);
+                Some(bytes.map_err(|why| format!("can't be inflated ({why})")).and_then(crate::sidecar::followable_shx))
+            }
+            None => None,
+        };
         let mut advisory = crate::loss::Notes::new();
         // A `.shx` that can't be followed is said, and the shapes read in file order, as loose.
-        let shx = match shx.map(crate::sidecar::followable_shx) {
+        let shx = match shx {
             Some(Err(why)) => {
                 advisory.push(crate::sidecar::record_order_note(&why));
                 None

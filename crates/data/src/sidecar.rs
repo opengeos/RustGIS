@@ -459,13 +459,21 @@ pub(crate) fn shx_entry(files: &Sidecars) -> Option<PathBuf> {
     files.existing("shx").or_else(|| files.unreadable("shx")).or_else(|| files.spellings("shx").into_iter().next()).map(Path::to_path_buf)
 }
 
-/// Opens the `.shx` file [`shx_at`] found: one that can't be opened, for its rights or otherwise,
-/// gives why, to say and read in file order; one the open guard refuses is an error.
+/// Opens the `.shx` file [`shx_at`] found, as a regular file without waiting on what isn't one (a
+/// pipe put there since it was looked at), and records it as read: one that can't be opened, for
+/// its rights or otherwise, or isn't a file once opened, gives why, to say and read in file order.
+/// One the open guard refuses is an error, and so is Cancel while it waits on a lease.
 pub(crate) fn open_shx(at: &Path) -> crate::Result<std::result::Result<std::fs::File, String>> {
-    match crate::provenance::open(at) {
-        Ok(f) => Ok(Ok(f)),
-        Err(e) if crate::open_guard::refusal(&e) => Err(e.into()),
-        Err(e) => Ok(Err(format!("can't be read ({e})"))),
+    crate::open_guard::check(at)?;
+    match crate::dbf::open_regular_file(at).map_err(crate::DataError::from) {
+        Ok(Some(file)) => {
+            crate::provenance::opened(at, &file);
+            Ok(Ok(file))
+        }
+        Ok(None) => Ok(Err("isn't a file".into())),
+        Err(crate::DataError::Io(e)) if crate::open_guard::refusal(&e) => Err(crate::DataError::Io(e)),
+        Err(crate::DataError::Io(e)) => Ok(Err(format!("can't be read ({e})"))),
+        Err(e) => Err(e),
     }
 }
 
@@ -500,6 +508,29 @@ pub(crate) mod tests {
         let ignores = dir.join("PROBE.TXT").exists();
         std::fs::remove_file(dir.join("probe.txt")).unwrap();
         ignores
+    }
+
+    /// A named pipe at the `.shx` (put there after it was found) is never opened, whose open
+    /// would wait for a writer that Cancel can't stop: it isn't a file, read in file order; a
+    /// regular one opens.
+    #[cfg(unix)]
+    #[test]
+    fn a_shx_that_is_a_pipe_is_no_file_without_waiting_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("roads.shx");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::Builder::new()
+            .spawn(move || {
+                let _ = done.send(open_shx(&fifo).map(|opened| opened.map(|_| ())).map_err(|e| e.to_string()));
+            })
+            .unwrap();
+        // An open that waited on the pipe would never finish: the deadline makes that a failure, not a hang.
+        let opened = finished.recv_timeout(std::time::Duration::from_secs(60)).expect("opening a named pipe must not wait on it");
+        assert_eq!(opened, Ok(Err("isn't a file".to_string())));
+        let file = dir.path().join("parcels.shx");
+        std::fs::write(&file, [0u8; 100]).unwrap();
+        assert!(matches!(open_shx(&file), Ok(Ok(_))));
     }
 
     #[test]
