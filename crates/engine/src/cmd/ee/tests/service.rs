@@ -250,3 +250,46 @@ fn pending_service_sign_in_queued() {
 fn pending_service_sign_in_map_switch() {
     check_pending_service_sign_in("map.new");
 }
+
+/// `ee.status` tells of a key's sign-in from when it is asked for, beside the session still kept:
+/// under way, failed with why, or cancelled when its work is dropped before it ran.
+#[test]
+fn the_status_tells_of_a_service_sign_in_under_way() {
+    let _turn = one_at_a_time();
+    let _ = ee_auth::sign_out();
+    let path = written("status", &key_file().0);
+    let mut s = Session::new(crate::Project::default());
+    let ask = |s: &mut Session, project: &str, path: &std::path::Path| {
+        crate::cmd::reads::read_ahead(s, "ee.signIn", &json!({"project": project, "serviceAccountKey": path})).unwrap()
+    };
+    let run = |ahead: crate::cmd::reads::ReadAhead| ahead.run(&crate::analysis::control::Control::stoppable()).unwrap();
+    let told = || (status()["signIn"].clone(), status()["session"]["project"].clone());
+
+    let first = ask(&mut s, "first-ee-project", &path);
+    assert_eq!(told(), (json!({"state": "pending", "project": "first-ee-project"}), Value::Null));
+    let (base, _asked) = earth_engine("200 OK", r#"{"access_token":"test-access","expires_in":3599}"#);
+    ee_maps::set_test_api(Some(&base));
+    let first = run(first);
+    ee_maps::set_test_api(None);
+    crate::cmd::reads::read_land(&mut s, first).unwrap();
+    assert_eq!(told(), (json!({"state": "signedIn", "project": "first-ee-project"}), json!("first-ee-project")));
+
+    let missing = path.with_extension("missing");
+    let failing = ask(&mut s, "other-ee-project", &missing);
+    assert_eq!(told(), (json!({"state": "pending", "project": "other-ee-project"}), json!("first-ee-project")));
+    let failing = run(failing);
+    let why = crate::cmd::reads::read_land(&mut s, failing).unwrap_err();
+    assert_eq!(told(), (json!({"state": "failed", "error": why}), json!("first-ee-project")));
+
+    drop(ask(&mut s, "other-ee-project", &path));
+    assert_eq!(told(), (json!({"state": "failed", "error": "the sign-in was cancelled"}), json!("first-ee-project")));
+
+    // One replaced by a newer one says nothing of its own.
+    let old = ask(&mut s, "old-ee-project", &path);
+    let newer = ask(&mut s, "new-ee-project", &path);
+    drop(old);
+    assert_eq!(told().0, json!({"state": "pending", "project": "new-ee-project"}));
+    drop(newer);
+    s.run("ee.signOut", &json!({})).unwrap();
+    std::fs::remove_file(path).unwrap();
+}

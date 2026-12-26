@@ -843,9 +843,10 @@ pub fn service_key_to_read(p: &Value) -> Option<&str> {
 fn prepare_sign_in(_s: &mut Session, p: &Value, _: super::reads::ReadContext) -> Result<super::reads::Preparation, String> {
     let Some(path) = service_key_to_read(p) else { return Ok(None.into()) };
     let path = std::path::PathBuf::from(path);
-    let generation = ee_auth::begin_service_sign_in();
+    let request = ee_auth::begin_service_sign_in(project_of(p)?);
     Ok(Some(super::reads::ahead("Sign In to Earth Engine", "ee.signIn".into(), move || {
-        (generation, ee_auth::service_grant_if_current(&path, generation))
+        let grant = ee_auth::service_grant_if_current(&path, &request);
+        (request, grant)
     }))
     .into())
 }
@@ -899,9 +900,9 @@ fn start(_project: &str, _client_id: &str, _client_secret: Option<&str>, _port: 
 #[cfg(not(target_arch = "wasm32"))]
 fn sign_in_key(s: &mut Session, project: &str, path: &str) -> CmdResult {
     let path = std::path::Path::new(path);
-    let (generation, grant) = super::reads::take::<(u64, Result<_, String>)>(s, "ee.signIn")
-        .unwrap_or_else(|| (ee_auth::begin_service_sign_in(), ee_auth::service_grant(path)));
-    let info = ee_auth::sign_in_service(project, path, generation, grant)?;
+    let (request, grant) = super::reads::take::<(ee_auth::ServiceSignIn, Result<_, String>)>(s, "ee.signIn")
+        .unwrap_or_else(|| (ee_auth::begin_service_sign_in(project), ee_auth::service_grant(path)));
+    let info = ee_auth::sign_in_service(project, path, &request, grant)?;
     Ok(json!({"project": project, "state": "signedIn", "session": session_of(info)}))
 }
 
