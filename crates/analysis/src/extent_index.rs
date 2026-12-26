@@ -24,7 +24,8 @@ use rustgis_geom::Extent;
 /// lines per node).
 const NODE: usize = 16;
 
-/// A box that meets nothing.
+/// A box that meets no finite query. An infinite query on all four sides still meets it, so
+/// lookups past a node's data must also find nothing (`leaf_ids.get`, `node`).
 const EMPTY_BOX: [f32; 4] = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
 
 /// Peak memory per feature while building the index: the collected 32-byte extent with its
@@ -253,7 +254,7 @@ impl Occupancy {
         (((f64::from(v) - lo) * inv) as usize).min(127)
     }
 
-    fn build<E>(root: &[f32; 4], leaves: &[[f32; 4]], check: &mut impl FnMut() -> Result<(), E>) -> Result<Option<Self>, E> {
+    fn build<E>(root: &[f32; 4], leaves: &[Node], count: usize, check: &mut impl FnMut() -> Result<(), E>) -> Result<Option<Self>, E> {
         let rx0 = f64::from(root[0]);
         let ry0 = f64::from(root[1]);
         let rw = f64::from(root[2]) - rx0;
@@ -264,34 +265,40 @@ impl Occupancy {
         let inv_w = 128.0 / rw;
         let inv_h = 128.0 / rh;
         let mut rows = Box::new([[0u64; 2]; 128]);
-        for (i, b) in leaves.iter().enumerate() {
-            // A leaf can set every one of the 128 rows.
-            if i.is_multiple_of(CHECK_EVERY / 128) {
+        let mut rem = count;
+        for (ni, node) in leaves.iter().enumerate() {
+            // A leaf can set every one of the 128 rows; each node holds up to NODE leaves.
+            if ni.is_multiple_of((CHECK_EVERY / 128 / NODE).max(1)) {
                 check()?;
             }
-            let x0 = Self::cell(b[0], rx0, inv_w);
-            let x1 = Self::cell(b[2], rx0, inv_w);
-            let y0 = Self::cell(b[1], ry0, inv_h);
-            let y1 = Self::cell(b[3], ry0, inv_h);
-            let lo_mask = if x0 < 64 {
-                let hi = x1.min(63);
-                let width = hi - x0 + 1;
-                (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << x0
-            } else {
-                0
-            };
-            let hi_mask = if x1 >= 64 {
-                let lo = x0.saturating_sub(64);
-                let hi = x1 - 64;
-                let width = hi - lo + 1;
-                (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << lo
-            } else {
-                0
-            };
-            if let Some(slice) = rows.get_mut(y0..=y1) {
-                for row in slice {
-                    row[0] |= lo_mask;
-                    row[1] |= hi_mask;
+            let take = rem.min(NODE);
+            rem -= take;
+            let places = node.min_x.iter().zip(&node.min_y).zip(&node.max_x).zip(&node.max_y);
+            for (((&bx0, &by0), &bx1), &by1) in places.take(take) {
+                let x0 = Self::cell(bx0, rx0, inv_w);
+                let x1 = Self::cell(bx1, rx0, inv_w);
+                let y0 = Self::cell(by0, ry0, inv_h);
+                let y1 = Self::cell(by1, ry0, inv_h);
+                let lo_mask = if x0 < 64 {
+                    let hi = x1.min(63);
+                    let width = hi - x0 + 1;
+                    (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << x0
+                } else {
+                    0
+                };
+                let hi_mask = if x1 >= 64 {
+                    let lo = x0.saturating_sub(64);
+                    let hi = x1 - 64;
+                    let width = hi - lo + 1;
+                    (if width == 64 { u64::MAX } else { (1u64 << width) - 1 }) << lo
+                } else {
+                    0
+                };
+                if let Some(slice) = rows.get_mut(y0..=y1) {
+                    for row in slice {
+                        row[0] |= lo_mask;
+                        row[1] |= hi_mask;
+                    }
                 }
             }
         }
@@ -321,7 +328,8 @@ impl Occupancy {
 
 /// The boxes of one node, [`NODE`] of them, by coordinate rather than box by box, so that testing
 /// them all against a query is a few four-wide comparisons the compiler can make without
-/// branching. A place past the boxes it has holds an empty box, which meets nothing.
+/// branching. A place past the boxes it has holds [`EMPTY_BOX`], which meets no finite query;
+/// lookups past the node's data guard whole-plane infinite queries.
 #[derive(Clone, Copy)]
 struct Node {
     min_x: [f32; NODE],
@@ -378,8 +386,8 @@ struct PackedTree {
     leaf_ids: Vec<u32>,
     /// Internal levels from the bottom: node `j` of `levels[0]` holds the boxes of leaf nodes
     /// `NODE * j..`, node `j` of `levels[k]` those of nodes `NODE * j..` of `levels[k - 1]`, up to
-    /// a level of one node. Empty when there is one leaf node or none. Height is at most 8 for up
-    /// to `u32::MAX` leaves (`16^8 > 2^32`).
+    /// a level of one node. Empty when there is one leaf node or none. Height is at most 8 levels
+    /// (at most 7 internal levels) for up to `u32::MAX` leaves (`u32::MAX < 16^8`).
     levels: Vec<Vec<Node>>,
     /// The box around every leaf.
     root: [f32; 4],
@@ -419,6 +427,7 @@ impl PackedTree {
             Ok(Some(out))
         };
         let Some(leaves) = nodes(&mut leaf_boxes.iter().copied())? else { return Ok(None) };
+        drop(leaf_boxes);
         let mut levels: Vec<Vec<Node>> = Vec::new();
         let mut top = &leaves;
         while top.len() > 1 {
@@ -428,8 +437,7 @@ impl PackedTree {
             top = last;
         }
         let root = top.first().map_or(EMPTY_BOX, Node::around);
-        let occupancy = Occupancy::build(&root, &leaf_boxes, check)?;
-        drop(leaf_boxes);
+        let occupancy = Occupancy::build(&root, &leaves, leaf_ids.len(), check)?;
         Ok(Some(Self { origin, leaves, leaf_ids, levels, root, occupancy }))
     }
 
@@ -1222,6 +1230,7 @@ mod tests {
             Extent::new(179.6, 10.1, 180.1, 10.2),
             Extent::new(1e299, -1e301, 1e301, -1e299),
             Extent::new(f64::NEG_INFINITY, 45.5, -1000.0, 45.6),
+            Extent::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY),
         ];
         // Tiny point queries in cities and open ocean, plus random medium/huge queries.
         for &(cx, cy) in &cities {
