@@ -1,5 +1,5 @@
 //! WebP-compressed TIFF strips and tiles (Compression 50001), checked before the `tiff` crate
-//! decodes them: it allocates what a chunk's WebP header claims, up to 16,383 pixels a side (1 GiB),
+//! decodes them: it allocates what a chunk's WebP header claims, up to 16,384 pixels a side (1 GiB),
 //! whatever the tile's own size and the decoder's limits.
 
 use std::io::{Read, Seek, SeekFrom};
