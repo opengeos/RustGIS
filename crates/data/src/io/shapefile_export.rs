@@ -202,7 +202,7 @@ impl Plan<'_> {
                 crate::progress::check()?;
             }
             let start = piece.shp.len();
-            let (geometry, unplaced) = self.placing.place(row.id(), row.geometry(), &mut piece.placed)?;
+            let (geometry, unplaced) = self.placing.place(row.id(), row.geometry(), row.zm(), &mut piece.placed)?;
             piece.unplaced += usize::from(unplaced);
             let shape = encode_shape(&mut piece.shp, (geometry.as_deref(), row.zm()), self.gt, self.multi_points, self.has)?;
             if let Some(measured) = &self.measured {

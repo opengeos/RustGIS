@@ -551,7 +551,7 @@ pub fn project(ds: &Dataset, crs: Crs) -> Result<Dataset> {
     }
     ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
-    let to = from.to(crs).map_err(DataError::Format)?;
+    let to = ds.conversion_to(crs).map_err(DataError::Format)?;
     out.features.with_geometry_rows(|rows| project_features(rows, &to))?;
     out.held_in = crs;
     Ok(out)
@@ -581,7 +581,7 @@ fn project_leaving_out_placed(ds: &Dataset, crs: Crs) -> Result<(Dataset, usize,
     // A local engineering drawing is written only in its own metres (#1971).
     ds.engineering_line(crs).map_err(DataError::Format)?;
     let mut out = ds.clone();
-    let to = from.to(crs).map_err(DataError::Format)?;
+    let to = ds.conversion_to(crs).map_err(DataError::Format)?;
     crate::progress::begin(out.features.len());
     let (unplaced, placed) = out.features.with_geometry_rows(|rows| project_each_leaving_out(rows, &to, true))?;
     out.held_in = crs;
@@ -726,7 +726,11 @@ impl<'a> Placing<'a> {
                         .map(|i| {
                             row(i).map_or_else(
                                 || crate::Feature::new(0, None, Vec::new()),
-                                |r| crate::Feature::new(r.id(), r.geometry().cloned(), Vec::new()),
+                                |r| {
+                                    let mut f = crate::Feature::new(r.id(), r.geometry().cloned(), Vec::new());
+                                    f.zm = r.zm().filter(|_| to.heights().is_some()).cloned().map(Box::new);
+                                    f
+                                },
                             )
                         })
                         .collect();
@@ -757,12 +761,13 @@ impl<'a> Placing<'a> {
         &self,
         id: u64,
         g: Option<&'g Geometry>,
+        zm: Option<&Zm>,
         placed: &mut rustgis_geom::Extent,
     ) -> Result<(Option<std::borrow::Cow<'g, Geometry>>, bool)> {
         use std::borrow::Cow;
         let (Some(g), Some(to)) = (g, self.to) else { return Ok((g.map(Cow::Borrowed), false)) };
         if !self.leaving_out {
-            let Some(p) = to.whole_geometry(g) else {
+            let Some((p, _)) = place_whole(g, zm, to) else {
                 return Err(DataError::Format(format!("feature {id} can't be placed in {}", to.target().label())));
             };
             return Ok((Some(Cow::Owned(p)), false));
@@ -771,7 +776,7 @@ impl<'a> Placing<'a> {
             return Ok((Some(Cow::Borrowed(g)), false));
         }
         let mut g = g.clone();
-        if project_geometry(&mut g, to, placed) { Ok((None, true)) } else { Ok((Some(Cow::Owned(g)), false)) }
+        if project_shape(&mut g, zm, to, placed).0 { Ok((None, true)) } else { Ok((Some(Cow::Owned(g)), false)) }
     }
 
     /// Whether the rows are converted.
@@ -802,7 +807,7 @@ impl<'a> Placing<'a> {
             went += 1;
             let Some(g) = row.geometry() else { continue };
             let mut placed = rustgis_geom::Extent::EMPTY;
-            project_geometry(&mut g.clone(), to, &mut placed);
+            project_shape(&mut g.clone(), row.zm(), to, &mut placed);
             if !placed.is_empty() {
                 break;
             }
@@ -1000,22 +1005,44 @@ fn project_pieces_leaving_out(
 /// place converted, as [`project_each_leaving_out`] says.
 fn leave_out_unplaced(f: &mut crate::Feature, to: &crate::raster::Reprojection, placed: &mut rustgis_geom::Extent) -> bool {
     let Some(g) = f.geometry.as_mut() else { return false };
-    let lost = project_geometry(g, to, placed);
+    let (lost, zm) = project_shape(g, f.zm.as_deref(), to, placed);
     if lost {
         f.geometry = None;
+    } else if let Some(zm) = zm {
+        f.zm = Some(Box::new(zm));
     }
     lost
 }
 
-/// Converts `g` with `to` as [`leave_out_unplaced`] does, returning whether a place of it has none
-/// in the target, when `g` is to be left out.
-fn project_geometry(g: &mut Geometry, to: &crate::raster::Reprojection, placed: &mut rustgis_geom::Extent) -> bool {
+/// Converts `g`, with the heights and measures `zm`, with `to` as [`leave_out_unplaced`] does,
+/// returning whether a place of it has none in the target, when `g` is to be left out, and its
+/// heights and measures when they change with it (above the ellipsoid of another datum).
+fn project_shape(
+    g: &mut Geometry,
+    zm: Option<&Zm>,
+    to: &crate::raster::Reprojection,
+    placed: &mut rustgis_geom::Extent,
+) -> (bool, Option<Zm>) {
     if to.is_identity() {
-        return false;
+        return (false, None);
     }
+    let at = to.heights().zip(zm.and_then(Zm::z));
+    let mut heights = Vec::with_capacity(at.filter(|(to, _)| to.moves_heights()).map_or(0, |(_, z)| z.len()));
+    let mut vertex = 0usize;
     let mut lost = false;
     g.for_each_coord_mut(|c| {
-        let p = to.point(*c);
+        let p = match at {
+            Some((to, z)) => {
+                let z = z.get(vertex).copied().unwrap_or(f64::NAN);
+                vertex += 1;
+                let p = to.point(*c, z).ok();
+                if to.moves_heights() {
+                    heights.push(p.map_or(z, |(_, z)| z));
+                }
+                p.map(|(p, _)| p)
+            }
+            None => to.point(*c),
+        };
         if let Some(p) = p {
             placed.expand(p);
         }
@@ -1027,7 +1054,8 @@ fn project_geometry(g: &mut Geometry, to: &crate::raster::Reprojection, placed: 
             lost |= !c.is_finite();
         }
     });
-    lost
+    let moved = at.filter(|(to, _)| to.moves_heights() && !lost).and(zm).and_then(|zm| zm.with_heights(heights));
+    (lost, moved)
 }
 
 /// What an export to `target` says of the `n` features of `layer` with a place `crs` can't hold
@@ -1041,6 +1069,20 @@ pub fn unplaced_export_note(target: &str, layer: &str, n: usize, crs: Crs) -> Op
     .map(|t| crate::loss::Note::loss(crate::loss::LossCode::DroppedGeometry, t))
 }
 
+/// `g`, with the heights and measures `zm`, converted with `to`, and those when they change with it
+/// ([`project_shape`]); `None` when a place of it, a missing one included, has none in the target.
+fn place_whole(g: &Geometry, zm: Option<&Zm>, to: &crate::raster::Reprojection) -> Option<(Geometry, Option<Zm>)> {
+    if to.heights().is_none() || zm.and_then(Zm::z).is_none() {
+        return to.whole_geometry(g).map(|g| (g, None));
+    }
+    let mut g = g.clone();
+    let mut placed = rustgis_geom::Extent::EMPTY;
+    let (lost, moved) = project_shape(&mut g, zm, to, &mut placed);
+    let mut whole = !lost;
+    g.for_each_coord(|c| whole &= c.is_finite());
+    whole.then_some((g, moved))
+}
+
 /// [`project_features`] without a step of its own: it counts each feature in the step under way
 /// when `count` is set, and otherwise only stops once the run is cancelled.
 pub(crate) fn project_each(features: &mut [crate::Feature], to: &crate::raster::Reprojection, count: bool) -> Result<()> {
@@ -1051,10 +1093,13 @@ pub(crate) fn project_each(features: &mut [crate::Feature], to: &crate::raster::
             crate::progress::check()?;
         }
         if let Some(g) = f.geometry.take() {
-            let Some(p) = to.whole_geometry(&g) else {
-                return Err(DataError::Format(format!("feature {} can't be placed in {}", f.id, to.target().label())));
-            };
-            f.geometry = Some(p);
+            let refused = || DataError::Format(format!("feature {} can't be placed in {}", f.id, to.target().label()));
+            f.geometry = Some(place_whole(&g, f.zm.as_deref(), to).ok_or_else(refused)?).map(|(g, zm)| {
+                if let Some(zm) = zm {
+                    f.zm = Some(Box::new(zm));
+                }
+                g
+            });
         }
     }
     Ok(())
@@ -1189,8 +1234,11 @@ pub fn write_bytes_noted_within(
     // A local engineering drawing is written only in its own metres (#1971).
     ds.engineering_line(crs).map_err(DataError::Format)?;
     if limit.bounded() {
-        if let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes) {
-            let to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
+        // Converted as it is written, but for heights that change with it, which a copy holds.
+        if !ds.heights_move_to(crs)
+            && let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes)
+        {
+            let to = ds.conversion_to(crs).map_err(DataError::Format)?;
             // A layer of no features never looks at Cancel as it is written.
             crate::progress::check()?;
             let tally = Cell::default();
@@ -1390,7 +1438,7 @@ impl<'a> Walk<'a> {
                 (Some(g), None) => Some(Cow::Borrowed(g)),
                 (Some(g), Some((to, Convert::Export))) => {
                     let mut g = g.clone();
-                    (!project_geometry(&mut g, to, &mut placed)).then_some(Cow::Owned(g))
+                    (!project_shape(&mut g, f.zm(), to, &mut placed).0).then_some(Cow::Owned(g))
                 }
                 (Some(g), Some((to, Convert::LonLat))) => crate::lonlat_or_left_out(g, to).map(Cow::Owned),
             };
@@ -1675,12 +1723,15 @@ fn write_path_as(
     // a point row left out can change its shape type and with it every record's size; so does an
     // archive, as converting again for its passes costs more.
     let in_writer = cfg!(not(target_arch = "wasm32")) && matches!(writer, PathWriter::Shapefile) && ds.geometry_type != GeometryType::Point;
+    // Heights that change with the conversion go into a copy, as these writers read them where the
+    // layer keeps them.
+    let heights_move = ds.heights_move_to(crs);
     let ds = if crs == ds.coord_crs() {
         ds
-    } else if fed.is_some() || in_writer {
+    } else if (fed.is_some() || in_writer) && !heights_move {
         // A local engineering drawing is written only in its own metres (#1971).
         ds.engineering_line(crs).map_err(DataError::Format)?;
-        to = ds.coord_crs().to(crs).map_err(DataError::Format)?;
+        to = ds.conversion_to(crs).map_err(DataError::Format)?;
         placing = Some(Placing::converting(&to, leaving_out));
         ds
     } else {
@@ -1690,7 +1741,8 @@ fn write_path_as(
     // Compute any fallback extent before writing so Cancel never discards a committed file or
     // replaced GeoPackage table. When a fed writer converts into longitude/latitude on the fly,
     // `placing.placed()` produces the extent during the write without a second pass.
-    let fed_gives_lonlat = (fed.is_some() || in_writer) && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
+    let fed_gives_lonlat =
+        (fed.is_some() || in_writer) && !heights_move && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
     let pre_lonlat = if want_lonlat && !fed_gives_lonlat { Some(lonlat_extent_placed(src, crs, placed)?) } else { None };
     let target = path.to_string_lossy();
     let notes = |unplaced| {
@@ -1708,7 +1760,7 @@ fn write_path_as(
         (PathWriter::Special(write), _, _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?,
         (PathWriter::Shapefile, _, _) => {
             let written = vector_write::shapefile(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?;
-            if in_writer {
+            if in_writer && !heights_move {
                 (unplaced, placed) = (placing.unplaced, placing.placed());
             }
             written
@@ -1716,7 +1768,9 @@ fn write_path_as(
         (_, _, Some(write)) => {
             crate::progress::begin(ds.features.len());
             let left_out = write_atomic_with(path, |file| write(ds, crs, layout, &mut placing, file))?;
-            (unplaced, placed) = (placing.unplaced, placing.placed());
+            if !heights_move {
+                (unplaced, placed) = (placing.unplaced, placing.placed());
+            }
             PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
         }
         // On the desktop, a zipped Shapefile's parts are encoded straight into the archive's entries.

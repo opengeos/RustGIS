@@ -10,13 +10,14 @@
 //!
 //! A place's x and y are those [`Reprojection`] gives, moved by what its height does to a datum
 //! shift, as PROJ takes it: 4 cm at 2,000 m between DHDN and ETRS89. With the same vertical system
-//! at both ends a height keeps its number exactly. A missing height (NaN) stays missing, its place
+//! at both ends a height keeps its number exactly; one above the ellipsoid is above the ellipsoid of
+//! the target's datum then. A missing height (NaN) stays missing, its place
 //! converted as one without heights.
 
 use super::crs::Crs;
 use super::reproject::Reprojection;
 use crate::crs_block::CrsBlock;
-use crate::{Dataset, Geometry};
+use crate::{Dataset, Geometry, Zm};
 use rustgis_geom::Coord;
 
 /// How far, in metres, a height may move a place from where the conversion of x and y alone puts
@@ -117,6 +118,11 @@ impl HeightConversion {
             },
         };
         Ok(Self { flat, keeps, op, in_source, turn, slack })
+    }
+
+    /// Whether heights change their numbers with it.
+    pub fn moves_heights(&self) -> bool {
+        !self.keeps
     }
 
     /// Its horizontal conversion.
@@ -237,22 +243,52 @@ impl Dataset {
         Ok(())
     }
 
-    /// The conversion of its places into `crs` at their heights, which move a datum shift by
-    /// centimetres: `None` when it has no heights, or none in a vertical system it names. Its
-    /// heights keep their numbers.
-    pub(crate) fn conversion_at_heights(&self, crs: Crs) -> Option<HeightConversion> {
-        let block = self.crs_block.as_ref().filter(|b| !b.is_unknown() && !b.is_ellipsoidal())?;
-        if !self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some())) {
-            return None;
+    /// The conversion of its rows into `crs` ([`Crs::to`]), their places at their heights when it
+    /// says what those are in: a datum shift moves by centimetres with the height. Heights in a
+    /// vertical system keep their numbers. Those above the ellipsoid are above the ellipsoid of
+    /// `crs`'s datum then, as PROJ converts them: tens of metres apart between two datums. Refused
+    /// when these can't be, as the datums have no transformation between them.
+    pub(crate) fn conversion_to(&self, crs: Crs) -> Result<Reprojection, String> {
+        Ok(self.held_in.to(crs)?.at_heights(self.height_conversion_to(crs)?))
+    }
+
+    /// The part of [`Dataset::conversion_to`] that takes heights: `None` when it has none, or
+    /// doesn't say what they are in, or they and `crs` are as they are.
+    pub(crate) fn height_conversion_to(&self, crs: Crs) -> Result<Option<HeightConversion>, String> {
+        let Some(block) = self.crs_block.as_ref().filter(|b| !b.is_unknown()) else { return Ok(None) };
+        if crs == self.held_in || !self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some())) {
+            return Ok(None);
         }
-        HeightConversion::new(self.held_in, block, crs, block).ok()
+        match HeightConversion::new(self.held_in, block, crs, block) {
+            Ok(to) => Ok(Some(to)),
+            // The heights keep their numbers either way: x and y are converted alone.
+            Err(_) if !block.is_ellipsoidal() => Ok(None),
+            Err(e) => Err(format!("{}: {e}", self.name)),
+        }
+    }
+
+    /// Whether converting it to `crs` changes its heights' numbers: only those above the ellipsoid.
+    pub(crate) fn heights_move_to(&self, crs: Crs) -> bool {
+        crs != self.held_in
+            && self.crs_block.as_ref().is_some_and(CrsBlock::is_ellipsoidal)
+            && self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some()))
+    }
+}
+
+impl HeightConversion {
+    /// The heights and measures `zm` of `g`, in the source's systems, as they are in the target's:
+    /// for a geometry whose x and y are converted without them. `None` when they stay as they are.
+    pub(crate) fn heights_of(&self, g: &Geometry, zm: Option<&Zm>) -> Result<Option<Zm>, HeightFault> {
+        let Some((zm, z)) = zm.filter(|_| !self.keeps).and_then(|zm| Some((zm, zm.z()?))) else { return Ok(None) };
+        let (_, z) = self.geometry(g, z)?;
+        zm.with_heights(z).map(Some).ok_or(HeightFault::Height)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Shape, Zm, ZmDrops};
+    use crate::{Shape, ZmDrops};
 
     fn vertical(code: u32) -> CrsBlock {
         CrsBlock::vertical(&terrio_crs::SpatialRef::from_epsg(code).unwrap().to_projjson().unwrap()).unwrap()
@@ -451,5 +487,89 @@ mod tests {
             ds.hold_in(Crs::Epsg(4269)).unwrap();
             assert_eq!(first(&ds), flat);
         }
+    }
+
+    /// Heights above the ellipsoid are above that of the datum a layer is converted to, whatever
+    /// converts it: held there, copied into longitude/latitude, exported; and back as they were.
+    /// PROJ 9.9.1, network off: `cs2cs --3d -d 6 EPSG:4326 EPSG:2056 <<< "46.951082877 7.438632495 600"`
+    /// (WGS 84 to LV95, both with heights above their ellipsoids): 550.377863.
+    #[test]
+    fn heights_above_the_ellipsoid_move_with_the_datum() {
+        let bern = Geometry::Point(Coord::new(7.438_632_495, 46.951_082_877));
+        let layer = |z: f64| {
+            let mut ds = Dataset::new("gps", crate::GeometryType::Point, vec![]);
+            ds.crs_block = Some(CrsBlock::ellipsoidal());
+            ds.push(Some(bern.clone()), vec![]);
+            let zm = Zm::new(Some(vec![z]), Some(vec![4.0])).unwrap();
+            ds.features.set_shape(0, Some(Shape::with_zm(bern.clone(), zm).unwrap()), &mut ZmDrops::default());
+            ds
+        };
+        let z = |ds: &Dataset| ds.features.row(0).unwrap().zm().unwrap().z().unwrap()[0];
+        let gps = layer(600.0);
+        let lv95 = Crs::Epsg(2056);
+        let mut held = gps.clone();
+        held.hold_in(lv95).unwrap();
+        let want = 550.377863;
+        assert!((z(&held) - want).abs() < 1e-5, "{}", z(&held));
+        assert_eq!(held.features.row(0).unwrap().zm().unwrap().m(), Some(&[4.0][..]));
+        assert_eq!(held.crs_block, Some(CrsBlock::ellipsoidal()));
+        for out in [crate::io::project(&gps, lv95).unwrap(), crate::io::project_leaving_out(&gps, lv95).unwrap().0] {
+            assert!((z(&out) - want).abs() < 1e-5, "{}", z(&out));
+        }
+        let lonlat = held.in_lonlat().unwrap().into_owned();
+        assert!((z(&lonlat) - 600.0).abs() < 1e-5 && (z(&held.in_lonlat_leaving_out().unwrap().0) - 600.0).abs() < 1e-5);
+        // An export as text: GeoJSON's heights are above WGS 84's ellipsoid.
+        let text = String::from_utf8(crate::io::write_bytes(&held, "geojson").unwrap().0).unwrap();
+        assert!(text.contains(",600") || text.contains(",599.99"), "{text}");
+        // Written back untouched, to the bit; changed, converted.
+        assert_eq!(held.results_from_lonlat(lonlat.clone()).unwrap().features.row(0).unwrap().zm(), held.features.row(0).unwrap().zm());
+        let mut raised = lonlat;
+        let zm = Zm::new(Some(vec![z(&raised) + 10.0]), Some(vec![4.0])).unwrap();
+        let shape = Shape::with_zm(raised.features.geometry(0).unwrap().clone(), zm).unwrap();
+        raised.features.set_shape(0, Some(shape), &mut ZmDrops::default());
+        for back in [held.results_from_lonlat(raised.clone()).unwrap(), held.merged_from_lonlat(raised, &[1].into()).unwrap()] {
+            assert!((z(&back) - want - 10.0).abs() < 1e-3, "{}", z(&back));
+        }
+        // On one datum they keep their numbers, to a rounding.
+        for same in [Crs::WebMercator, Crs::Epsg(32632)] {
+            let mut ds = gps.clone();
+            ds.hold_in(same).unwrap();
+            assert!((z(&ds) - 600.0).abs() < 1e-9, "{same:?} {}", z(&ds));
+        }
+        // An unknown vertical system, or none said, keeps them on any datum.
+        for block in [None, Some(CrsBlock::unknown()), Some(vertical(5703))] {
+            let mut ds = gps.clone();
+            ds.crs_block = block;
+            assert_eq!(z(&crate::io::project(&ds, lv95).unwrap()), 600.0);
+            ds.hold_in(lv95).unwrap();
+            assert_eq!(z(&ds), 600.0);
+        }
+    }
+
+    /// An export takes a datum shift at the heights, as holding the layer there does, in every way it
+    /// is written: a copy, and rows converted as they are written.
+    #[test]
+    fn an_export_takes_a_datum_shift_at_the_heights() {
+        let mut ds = tall_layer(Crs::Epsg(4267), Some(vertical(5703)));
+        ds.features.set_geometry(1, None, &mut ZmDrops::default());
+        let first = |ds: &Dataset| match ds.features.geometry(0) {
+            Some(Geometry::Line(l)) => l[0][0],
+            g => panic!("{g:?}"),
+        };
+        let nad83 = Crs::Epsg(4269);
+        let (copy, lost) = crate::io::project_leaving_out(&ds, nad83).unwrap();
+        let mut held = ds.clone();
+        held.hold_in(nad83).unwrap();
+        assert_eq!((first(&copy), lost), (first(&held), 0));
+        assert!((first(&copy).x + 120.000_983_552).abs() < 1e-9);
+        let to = ds.conversion_to(nad83).unwrap();
+        let mut seen = Vec::new();
+        crate::io::Placing::converting(&to, true)
+            .visit(&ds, &mut |rows| {
+                seen.extend(rows.iter().map(|f| f.geometry.clone()));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(format!("{:?}", seen[0]), format!("{:?}", copy.features.geometry(0)));
     }
 }
