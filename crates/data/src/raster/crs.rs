@@ -2272,14 +2272,23 @@ impl Terrio {
                 // kilometres or a world away.
                 let unit = if p.to_meter > 0.0 { p.to_meter } else { 1.0 };
                 let slack = 5.0 / unit + 1e-7 * c.x.abs().max(c.y.abs());
-                // Van der Grinten's own formula loses its digits near the centre, PROJ's too (6 m
-                // off 50 km out, 900 m at 10 km), where its inverse doesn't: no edge is near there.
-                let (e0, n0) = (self.lon_sign * p.x_0 / unit, self.lat_sign * p.y_0 / unit);
-                let (cx, cy) = if self.lat_first { (n0, e0) } else { (e0, n0) };
-                let centred = p.method == "vandg" && (c.x - cx).hypot(c.y - cy) * unit < 0.02 * p.a;
-                let lands = |(fx, fy): (f64, f64)| (fx - c.x).abs() <= slack && (fy - c.y).abs() <= slack;
-                if !centred && !forward.transform(x, y).is_ok_and(lands) {
-                    return None;
+                // Van der Grinten's own formula loses its digits near the centre and central
+                // meridian (in PROJ too), while its map outline is the circle around the
+                // projection centre through the pole, so check that circle directly.
+                if p.method == "vandg" {
+                    let (e0, n0) = (self.lon_sign * p.x_0 / unit, self.lat_sign * p.y_0 / unit);
+                    let (cx, cy) = if self.lat_first { (n0, e0) } else { (e0, n0) };
+                    let lon0 = p.lon_0 + p.prime_meridian;
+                    let radius =
+                        forward.transform(lon0, 90.0).map_or(std::f64::consts::PI * p.a / unit, |(px, py)| (px - cx).hypot(py - cy));
+                    if (c.x - cx).hypot(c.y - cy) > radius + slack {
+                        return None;
+                    }
+                } else {
+                    let lands = |(fx, fy): (f64, f64)| (fx - c.x).abs() <= slack && (fy - c.y).abs() <= slack;
+                    if !forward.transform(x, y).is_ok_and(lands) {
+                        return None;
+                    }
                 }
             }
             Some(Coord::new(x, y))
@@ -4312,9 +4321,14 @@ mod tests {
             }
         }
         let t = |def: &str| Crs::parse(def).unwrap().transformer().unwrap();
-        let p = t("+proj=vandg +R=6371000 +units=m +no_defs").to_lonlat(Coord::new(1000.0, 1000.0)).unwrap();
+        let vandg = t("+proj=vandg +R=6371000 +units=m +no_defs");
+        let p = vandg.to_lonlat(Coord::new(1000.0, 1000.0)).unwrap();
         assert!((p.x - 0.008993216).abs() < 1e-8 && (p.y - 0.008993216).abs() < 1e-8, "{p:?}");
-        // Reversed and north-first axes with unequal false offsets measure the centre exemption in
+        // Near the central meridian beyond 127 km, where Van der Grinten's forward formula still
+        // loses more than 5 m of precision, valid interior points still come back.
+        let p_mid = vandg.to_lonlat(Coord::new(-204.0, 130_000.0)).unwrap();
+        assert!((p_mid.x + 0.00183).abs() < 1e-4 && (p_mid.y - 1.16907).abs() < 1e-4, "{p_mid:?}");
+        // Reversed and north-first axes with unequal false offsets measure the outline circle in
         // native axes.
         let p_wsu = t("+proj=vandg +R=6371000 +units=m +axis=wsu +x_0=1000000 +y_0=2000000 +no_defs")
             .to_lonlat(Coord::new(-1001000.0, -2001000.0))

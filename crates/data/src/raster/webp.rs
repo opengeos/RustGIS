@@ -15,9 +15,6 @@ const COMPRESSION: u16 = 50001;
 /// The bytes that give a WebP picture's size: the RIFF header, and its first chunk's.
 const HEADER_BYTES: u64 = 30;
 
-/// Cap on RIFF sub-chunks scanned in an extended (`VP8X`) WebP stream.
-const MAX_SUBCHUNKS: usize = 256;
-
 /// Whether the decoder's current image is WebP-compressed.
 pub(crate) fn is_webp<R: Read + Seek>(dec: &mut Decoder<R>) -> bool {
     dec.find_tag_unsigned::<u16>(Tag::Compression).ok().flatten() == Some(COMPRESSION)
@@ -52,8 +49,7 @@ pub(crate) fn check<R: Read + Seek>(dec: &mut Decoder<R>, index: u32, table: &mu
             if let Some(vp8x_len) = u32_le(&head, 16).map(u64::from)
                 && let Some(start) = offset.checked_add(20).and_then(|n| n.checked_add(vp8x_len)).and_then(|n| n.checked_add(vp8x_len & 1))
             {
-                let mut seen = 0usize;
-                check_extended(r, start, end, cw, ch, &mut seen)?;
+                check_extended(r, start, end, cw, ch)?;
             }
         }
     }
@@ -72,13 +68,9 @@ fn check_fit(pw: u32, ph: u32, cw: u32, ch: u32) -> Result<()> {
 
 /// Walks RIFF chunks after `VP8X` in `start..end`, refusing nested `VP8 `, `VP8L` or `ANMF`
 /// frames larger than `(cw, ch)` before the decoder allocates for them.
-fn check_extended<R: Read + Seek>(r: &mut R, start: u64, end: u64, cw: u32, ch: u32, seen: &mut usize) -> Result<()> {
+fn check_extended<R: Read + Seek>(r: &mut R, start: u64, end: u64, cw: u32, ch: u32) -> Result<()> {
     let mut pos = start;
     while pos.saturating_add(8) <= end {
-        if *seen >= MAX_SUBCHUNKS {
-            return Err(DataError::Format("GeoTIFF: a WebP picture has too many chunks to check: the file is damaged".into()));
-        }
-        *seen += 1;
         let Some((fourcc, len)) = read_chunk_header(r, pos)? else {
             break;
         };
@@ -87,7 +79,7 @@ fn check_extended<R: Read + Seek>(r: &mut R, start: u64, end: u64, cw: u32, ch: 
         match &fourcc {
             b"VP8 " => check_vp8_at(r, pstart, pend, cw, ch)?,
             b"VP8L" => check_vp8l_at(r, pstart, pend, cw, ch)?,
-            b"ANMF" => check_anmf(r, pstart, pend, cw, ch, seen)?,
+            b"ANMF" => check_anmf(r, pstart, pend, cw, ch)?,
             _ => {}
         }
         let Some(next) = pstart.checked_add(len).and_then(|n| n.checked_add(len & 1)) else {
@@ -99,8 +91,9 @@ fn check_extended<R: Read + Seek>(r: &mut R, start: u64, end: u64, cw: u32, ch: 
 }
 
 /// Checks an `ANMF` animation frame's header dimensions and nested bitstream chunks (`VP8 `,
-/// `VP8L`, and any chunk following `ALPH`, which `image-webp` decodes as `VP8 `).
-fn check_anmf<R: Read + Seek>(r: &mut R, pstart: u64, pend: u64, cw: u32, ch: u32, seen: &mut usize) -> Result<()> {
+/// `VP8L`, and any chunk following `ALPH`, which `image-webp` decodes as `VP8 ` regardless of its
+/// FourCC).
+fn check_anmf<R: Read + Seek>(r: &mut R, pstart: u64, pend: u64, cw: u32, ch: u32) -> Result<()> {
     if pend < pstart.saturating_add(16) {
         return Ok(());
     }
@@ -111,27 +104,21 @@ fn check_anmf<R: Read + Seek>(r: &mut R, pstart: u64, pend: u64, cw: u32, ch: u3
     let mut pos = pstart + 16;
     let mut after_alph = false;
     while pos.saturating_add(8) <= pend {
-        if *seen >= MAX_SUBCHUNKS {
-            return Err(DataError::Format("GeoTIFF: a WebP picture has too many chunks to check: the file is damaged".into()));
-        }
-        *seen += 1;
         let Some((fourcc, len)) = read_chunk_header(r, pos)? else {
             break;
         };
         let sub_start = pos + 8;
         let sub_end = sub_start.saturating_add(len).min(pend);
-        match &fourcc {
-            b"ALPH" => after_alph = true,
-            b"VP8 " => {
-                check_vp8_at(r, sub_start, sub_end, cw, ch)?;
-                after_alph = false;
+        if after_alph {
+            check_vp8_at(r, sub_start, sub_end, cw, ch)?;
+            after_alph = false;
+        } else {
+            match &fourcc {
+                b"ALPH" => after_alph = true,
+                b"VP8 " => check_vp8_at(r, sub_start, sub_end, cw, ch)?,
+                b"VP8L" => check_vp8l_at(r, sub_start, sub_end, cw, ch)?,
+                _ => {}
             }
-            b"VP8L" if !after_alph => check_vp8l_at(r, sub_start, sub_end, cw, ch)?,
-            _ if after_alph => {
-                check_vp8_at(r, sub_start, sub_end, cw, ch)?;
-                after_alph = false;
-            }
-            _ => {}
         }
         let Some(next) = sub_start.checked_add(len).and_then(|n| n.checked_add(len & 1)) else {
             break;
@@ -262,9 +249,8 @@ mod tests {
 
         // Top-level VP8 inside VP8X.
         let stream = riff(&[(b"VP8X", &vp8x_16x16), (b"VP8 ", &huge_vp8)]);
-        let mut seen = 0;
         let mut cur = std::io::Cursor::new(&stream);
-        let e = check_extended(&mut cur, 30, stream.len() as u64, 16, 16, &mut seen).unwrap_err().to_string();
+        let e = check_extended(&mut cur, 30, stream.len() as u64, 16, 16).unwrap_err().to_string();
         assert!(e.contains("16383 × 16383"), "{e}");
 
         // Nested VP8 inside ANMF (with a 16 × 16 ANMF header).
@@ -273,31 +259,41 @@ mod tests {
         anmf.extend_from_slice(&(huge_vp8.len() as u32).to_le_bytes());
         anmf.extend_from_slice(&huge_vp8);
         let animated = riff(&[(b"VP8X", &vp8x_16x16), (b"ANMF", &anmf)]);
-        let mut seen = 0;
         let mut cur = std::io::Cursor::new(&animated);
-        let e = check_extended(&mut cur, 30, animated.len() as u64, 16, 16, &mut seen).unwrap_err().to_string();
+        let e = check_extended(&mut cur, 30, animated.len() as u64, 16, 16).unwrap_err().to_string();
         assert!(e.contains("16383 × 16383"), "{e}");
 
-        // Nested VP8 following ALPH inside ANMF (even under a non-VP8 FourCC).
-        let mut anmf_alph = vec![0, 0, 0, 0, 0, 0, 15, 0, 0, 15, 0, 0, 0, 0, 0, 0];
-        anmf_alph.extend_from_slice(b"ALPH");
-        anmf_alph.extend_from_slice(&1u32.to_le_bytes());
-        anmf_alph.extend_from_slice(&[0, 0]);
-        anmf_alph.extend_from_slice(b"JUNK");
-        anmf_alph.extend_from_slice(&(huge_vp8.len() as u32).to_le_bytes());
-        anmf_alph.extend_from_slice(&huge_vp8);
-        let animated_alph = riff(&[(b"VP8X", &vp8x_16x16), (b"ANMF", &anmf_alph)]);
-        let mut seen = 0;
-        let mut cur = std::io::Cursor::new(&animated_alph);
-        let e = check_extended(&mut cur, 30, animated_alph.len() as u64, 16, 16, &mut seen).unwrap_err().to_string();
-        assert!(e.contains("16383 × 16383"), "{e}");
+        // Nested VP8 following ALPH inside ANMF (under a non-VP8 FourCC and under a second ALPH).
+        for second in [b"JUNK", b"ALPH"] {
+            let mut anmf_alph = vec![0, 0, 0, 0, 0, 0, 15, 0, 0, 15, 0, 0, 0, 0, 0, 0];
+            anmf_alph.extend_from_slice(b"ALPH");
+            anmf_alph.extend_from_slice(&1u32.to_le_bytes());
+            anmf_alph.extend_from_slice(&[0, 0]);
+            anmf_alph.extend_from_slice(second);
+            anmf_alph.extend_from_slice(&(huge_vp8.len() as u32).to_le_bytes());
+            anmf_alph.extend_from_slice(&huge_vp8);
+            let animated_alph = riff(&[(b"VP8X", &vp8x_16x16), (b"ANMF", &anmf_alph)]);
+            let mut cur = std::io::Cursor::new(&animated_alph);
+            let e = check_extended(&mut cur, 30, animated_alph.len() as u64, 16, 16).unwrap_err().to_string();
+            assert!(e.contains("16383 × 16383"), "{e}");
+        }
 
-        // A well-sized nested VP8 passes.
+        // A well-sized nested VP8 passes, even after more than 256 unknown subchunks; an oversized
+        // one past 256 subchunks is still refused.
         let small_vp8 = [0, 0, 0, 0x9D, 0x01, 0x2A, 16, 0, 16, 0];
-        let ok = riff(&[(b"VP8X", &vp8x_16x16), (b"VP8 ", &small_vp8)]);
-        let mut seen = 0;
+        let mut many_ok: Vec<(&[u8; 4], &[u8])> = vec![(b"VP8X", &vp8x_16x16)];
+        many_ok.extend((0..300).map(|_| (b"JUNK" as &[u8; 4], &[][..])));
+        many_ok.push((b"VP8 ", &small_vp8));
+        let ok = riff(&many_ok);
         let mut cur = std::io::Cursor::new(&ok);
-        check_extended(&mut cur, 30, ok.len() as u64, 16, 16, &mut seen).unwrap();
+        check_extended(&mut cur, 30, ok.len() as u64, 16, 16).unwrap();
+
+        let mut many_bad = many_ok;
+        *many_bad.last_mut().unwrap() = (b"VP8 ", &huge_vp8);
+        let bad = riff(&many_bad);
+        let mut cur = std::io::Cursor::new(&bad);
+        let e = check_extended(&mut cur, 30, bad.len() as u64, 16, 16).unwrap_err().to_string();
+        assert!(e.contains("16383 × 16383"), "{e}");
     }
 
     /// The three kinds of header, as `cwebp` writes them, and bytes that are none.
