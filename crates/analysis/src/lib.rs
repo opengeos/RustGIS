@@ -153,7 +153,7 @@ pub struct ParamSpec {
     pub help: &'static str,
 }
 
-/// The rows a tool selects, a bit a row: 16.25 MiB for 130 million rows, where their numbers
+/// The rows a tool selects, a bit a row: about 15.5 MiB for 130 million rows, where their numbers
 /// would take 1 GiB.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RowBitmap {

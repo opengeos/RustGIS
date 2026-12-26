@@ -3154,10 +3154,11 @@ fn too_large_to_load(l: &rustgis_map::Layer, converts: bool) -> bool {
 
 /// Whether a whole or area read was refused for its size ([`rustgis_data::source::materialize`],
 /// [`area_read_of`]). Reads give their errors as text: these are the words their size refusals
-/// end with, a count past the most features read at once included.
+/// hold, the budget's and the feature counts' (past the most read at once, or the most an area's
+/// request may ask for).
 fn refused_for_size(error: &str) -> bool {
-    use rustgis_data::source::{AREA_OVER_BUDGET, READ_AT_ONCE, WHOLE_READ_ADVICE};
-    error.contains(WHOLE_READ_ADVICE) || error.contains(AREA_OVER_BUDGET) || error.contains(READ_AT_ONCE)
+    use rustgis_data::source::{AREA_OVER_BUDGET, FEATURE_READ_LIMIT, READ_AT_ONCE, WHOLE_READ_ADVICE};
+    [WHOLE_READ_ADVICE, AREA_OVER_BUDGET, READ_AT_ONCE, FEATURE_READ_LIMIT].iter().any(|words| error.contains(words))
 }
 
 /// A layer a tool can read whole in pieces when it couldn't hold it ([`Pieced`]): the one whose
@@ -3416,11 +3417,7 @@ fn area_read_of(
         // refusal says more; any other failure, a Cancel among them, is its own.
         Err(e) if !a.clip => {
             rustgis_data::progress::check().map_err(|e| e.to_string())?;
-            Ok(Some(whole(l).map_err(|w| {
-                let advice = rustgis_data::source::WHOLE_READ_ADVICE;
-                let too_large = w.contains(advice) || w.contains(rustgis_data::source::READ_AT_ONCE);
-                if too_large && rustgis_data::progress::check().is_ok() { refusal(&e) } else { w }
-            })?))
+            Ok(Some(whole(l).map_err(|w| if refused_for_size(&w) && rustgis_data::progress::check().is_ok() { refusal(&e) } else { w })?))
         }
         Err(e) => Err(refusal(&e)),
     }
@@ -4426,11 +4423,6 @@ impl Inputs for MapInputs<'_> {
         let work = self.work;
         let reads_edges = work != Crs::LonLat && pieced.reads_edges;
         let mut on_piece = |piece: Dataset| -> Result<(), String> {
-            if let Some(ids) = ids.as_mut() {
-                ids.extend(piece.features.rows().map(|f| f.id()), self.kept_now())
-                    .map_err(|e| format!("{}: {e}", l.name))
-                    .inspect_err(|_| failed = true)?;
-            }
             // Pieces of an area are read in the system the run works in ([`streamed_inputs_with`]);
             // pieces of the whole layer are converted into it as the layer read whole would be.
             let mut piece = if in_work(&piece, work) || piece.coord_crs() == Crs::Engineering {
@@ -4483,6 +4475,13 @@ impl Inputs for MapInputs<'_> {
             if work == Crs::LonLat {
                 let (r, f) = rustgis_data::pole_loop_count((0..piece.features.len()).filter_map(|i| piece.features.geometry(i)));
                 (rings, features) = (rings + r, features + f);
+            }
+            // The ids of the rows the tool is given, after the definition query, which its
+            // selection's row numbers count.
+            if let Some(ids) = ids.as_mut() {
+                ids.extend(piece.features.rows().map(|f| f.id()), self.kept_now())
+                    .map_err(|e| format!("{}: {e}", l.name))
+                    .inspect_err(|_| failed = true)?;
             }
             let done = visit(&piece);
             failed = done.is_err();
@@ -12238,6 +12237,25 @@ mod large_select_tests {
             let res = s.run("gp.finish", &json!({"id": id}));
             assert!(res.is_err(), "expected cancellation error at look {look}");
             assert!(s.map().layer(sid).unwrap().selection.is_empty(), "selection changed on cancel at look {look}");
+        }
+    }
+
+    /// The refusals readers give for size read as such, so a tool reads in pieces; a Cancel or a
+    /// broken file doesn't. An area past the feature read limit is one (an area read refused so
+    /// while the whole read is past the budget too).
+    #[test]
+    fn size_refusals_read_as_refused_for_size() {
+        for refused in [
+            "parcels: the whole-read budget is 256 MiB. Clip or filter it first, or change the cap in Options.",
+            "GeoParquet: the requested area exceeds the read budget; use a smaller clip area",
+            "GeoParquet: the requested area exceeds the 10000000 feature read limit; use a smaller clip area",
+            "FlatGeobuf: 12 index matches exceed the 10 feature read limit; use a smaller box",
+            "parcels: the layer has 20000000 features, more than the 10000000 read at once",
+        ] {
+            assert!(refused_for_size(refused), "{refused}");
+        }
+        for other in ["cancelled", "parcels: the file is not a FlatGeobuf file", "GeoParquet: a row group is damaged"] {
+            assert!(!refused_for_size(other), "{other}");
         }
     }
 

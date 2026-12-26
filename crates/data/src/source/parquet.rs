@@ -1579,7 +1579,8 @@ impl ParquetSource {
                     }
                     if complete_extent && sample.items.len() == limit {
                         return Err(DataError::Format(format!(
-                            "GeoParquet: the requested area exceeds the {limit} feature read limit; use a smaller {smaller}"
+                            "GeoParquet: the requested area exceeds the {limit} {}; use a smaller {smaller}",
+                            super::FEATURE_READ_LIMIT
                         )));
                     }
                     super::add_unread_dates(&mut unread_dates, &unread);

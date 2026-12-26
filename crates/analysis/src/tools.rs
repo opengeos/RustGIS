@@ -13188,8 +13188,9 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         }
         Ok(())
     };
-    // Writes a target's row, or rows, from what its matches came to.
-    let mut emit = |tf: rustgis_data::RowRef<'_>, g: Gathered| -> Result<(), String> {
+    // Writes a target's row, or rows, from what its matches came to. Text the merge rules build
+    // from kept matches is charged to `kept` as it grows, and released as it goes into the row.
+    let mut emit = |tf: rustgis_data::RowRef<'_>, g: Gathered, kept: Option<&rustgis_data::memory::Kept>| -> Result<(), String> {
         let mut push_row = |count: usize, joined: Option<Vec<Value>>, metres: Option<f64>| {
             let mut attrs = Vec::with_capacity(out.fields.len());
             for i in 0..target_fields_len {
@@ -13232,16 +13233,28 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
         }
         let Some((score, mut values)) = lead.or_else(|| each.first().cloned()) else { return Ok(()) };
         // The merge rules not fed as the matches came, fed the kept matches now.
+        let mut built = 0usize;
         if merged.is_empty() && !merges.is_empty() {
-            let kept: Vec<&Vec<Value>> = if each.is_empty() { vec![&values] } else { each.iter().map(|(_, v)| v).collect() };
+            let matched: Vec<&Vec<Value>> = if each.is_empty() { vec![&values] } else { each.iter().map(|(_, v)| v).collect() };
             for m in merges.iter() {
                 let mut acc = crate::join::MergeAcc::new(m, join.fields.get(m.field).map_or(FieldType::Text, |f| f.ty));
-                let slot = join_field_indices.iter().position(|&ji| ji == m.field);
-                for v in &kept {
-                    acc.push(slot.and_then(|k| v.get(k)).map_or(ValueRef::Null, ValueRef::from));
+                if let Some(kept) = kept {
+                    kept.charge(acc.held_bytes(), KEEP_WAY_OUT)?;
                 }
+                let slot = join_field_indices.iter().position(|&ji| ji == m.field);
+                for v in &matched {
+                    let v = slot.and_then(|k| v.get(k)).map_or(ValueRef::Null, ValueRef::from);
+                    match kept {
+                        Some(kept) => acc.push_kept(v, kept, KEEP_WAY_OUT)?,
+                        None => acc.push(v),
+                    }
+                }
+                built = built.saturating_add(acc.held_bytes());
                 merged.push(acc);
             }
+        }
+        if let Some(kept) = kept {
+            kept.release(built);
         }
         for (k, (m, acc)) in merges.iter().zip(merged).enumerate() {
             let (value, lost) = acc.finish();
@@ -13284,7 +13297,10 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 }
             }
             if gathered.is_empty() {
-                kept.reserve(&mut gathered, target_rows.len(), KEEP_WAY_OUT)?;
+                // Its size follows the targets, so the way out is fewer of them.
+                let too_many =
+                    format!("Spatial Join: {} has too many rows to keep what each matches; filter or clip it first", target.name);
+                kept.reserve(&mut gathered, target_rows.len(), &too_many)?;
                 gathered.resize_with(target_rows.len(), Gathered::default);
             }
             let (all, base) = ((0..len).collect::<Vec<usize>>(), read);
@@ -13311,7 +13327,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                 }
                 let g = gathered.next().unwrap_or_default();
                 if let Some(tf) = target.features.row(tr) {
-                    emit(tf, g)?;
+                    emit(tf, g, inp.kept().or(own_kept.get()))?;
                 }
             }
         }
@@ -13323,7 +13339,7 @@ fn spatial_join_on(inp: &dyn Inputs, p: &Json, threads: Option<usize>) -> Result
                     let Some(matches) = matches? else { continue };
                     let mut g = Gathered::default();
                     gather(&mut g, join, matches, None)?;
-                    emit(tf, g)?;
+                    emit(tf, g, None)?;
                 }
                 Ok(())
             })?;
@@ -26413,7 +26429,9 @@ mod tests {
 
     /// What a pieced Spatial Join keeps across pieces is charged to the run's budget in each way it
     /// keeps matches: Closest's lead, the text a one to one `join` merge builds, and one to many's
-    /// matches. Past the budget the run is refused with the way out.
+    /// matches, and the text Within a distance merges from its kept matches at the end. Past the
+    /// budget the run is refused with the way out, and text a merge rule doesn't keep isn't
+    /// charged.
     #[test]
     fn pieced_spatial_join_keeps_what_it_gathers_within_the_run_budget() {
         struct Budgeted {
@@ -26470,7 +26488,9 @@ mod tests {
                 serde_json::json!({"target": "polys", "join": "pts", "match": "Intersects", "merge": [{"field": "tag", "rule": "join", "delimiter": ","}]}),
                 2000,
             ),
-            (serde_json::json!({"target": "polys", "join": "pts", "match": "Closest"}), std::mem::size_of::<Gathered>() + 40),
+            // Room for the four `Gathered` the targets' list starts with, so the refusal is the
+            // lead's.
+            (serde_json::json!({"target": "polys", "join": "pts", "match": "Closest"}), 4 * std::mem::size_of::<Gathered>() + 40),
             (serde_json::json!({"target": "polys", "join": "pts", "match": "Intersects", "operation": "Join one to many"}), 2000),
         ];
         for (p, limit) in &cases {
@@ -26478,6 +26498,28 @@ mod tests {
             let refused = run(p, *limit).unwrap_err();
             assert!(refused.contains("filter or clip the join layer first"), "{p}: {refused}");
         }
+        // Rules that don't keep a match's text charge none of it: the 30 matches' 3 KB of text
+        // would be past this budget, which holds the target and its lead.
+        for rule in ["count", "first", "min"] {
+            let p = serde_json::json!({"target": "polys", "join": "pts", "match": "Intersects", "merge": [{"field": "tag", "rule": rule}]});
+            run(&p, 4 * std::mem::size_of::<Gathered>() + 1000).unwrap_or_else(|e| panic!("{rule}: {e}"));
+        }
+        // Within a distance keeps its matches and builds the merged text from them at the end:
+        // that text is charged too, so the least budget a `join` merge fits in is the 30 matches'
+        // text joined (3,029 bytes) above a `count`'s, which keeps the same matches.
+        let least = |rule: &str| {
+            let p = serde_json::json!({"target": "polys", "join": "pts", "match": "Within a distance", "distance": 1.0,
+                "merge": [{"field": "tag", "rule": rule, "delimiter": ","}]});
+            let (mut lo, mut hi) = (0usize, 1usize << 20);
+            run(&p, hi).unwrap();
+            while lo + 1 < hi {
+                let mid = lo + (hi - lo) / 2;
+                if run(&p, mid).is_ok() { hi = mid } else { lo = mid }
+            }
+            hi
+        };
+        let (joined, counted) = (least("join"), least("count"));
+        assert!(joined >= counted + 3029, "join {joined}, count {counted}");
     }
 
     /// Pieced Count Points and Spatial Join match the loaded path bit-for-bit on 1 thread and on

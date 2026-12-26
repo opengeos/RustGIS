@@ -1913,7 +1913,7 @@ fn materialize_bounded_extent(src: &std::sync::Arc<dyn FeatureSource>, req: &Req
 /// when they aren't (the box drawn, or the area clipped to).
 fn finish_extent(src: &dyn FeatureSource, batch: Batch, budget: u64, smaller: &str) -> Result<(Dataset, ReadReport)> {
     if !batch.complete || batch.features.len() > MAX_LIMIT {
-        return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)));
+        return Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} {FEATURE_READ_LIMIT}", src.info().name)));
     }
     let estimate = chunk_memory::features_bytes(&batch.features).max(crate::Features::held_bytes_for_rows(&batch.features)) as u64;
     if estimate > budget {
@@ -1980,7 +1980,7 @@ pub fn visit_extent(
         // A read that thinned what it matched (past the feature limit) gave its visitor only part
         // of the area: refused, as the whole read refuses it ([`finish_extent`]).
         Some(Ok(batch)) if !batch.complete => {
-            Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} feature read limit", src.info().name)))
+            Err(DataError::Format(format!("{}: the requested area exceeds the {MAX_LIMIT} {FEATURE_READ_LIMIT}", src.info().name)))
         }
         Some(Ok(batch)) => {
             let mut report = batch_report(src.as_ref(), batch);
@@ -2260,6 +2260,11 @@ fn whole_read_budget_error(info: &SourceInfo, budget: u64, refusal: Option<&str>
 /// What a refused whole read advises ([`whole_read_refusal`]), so a caller that is already clipping
 /// can say instead what would let it read less.
 pub const WHOLE_READ_ADVICE: &str = "Clip or filter it first";
+
+/// The words a reader's refusal of an area holding more features than a request may ask for ends
+/// a count with ("exceeds the 10,000,000 feature read limit"), so a caller can tell a refusal for
+/// size from other errors.
+pub const FEATURE_READ_LIMIT: &str = "feature read limit";
 
 /// The words a reader's refusal of more than it reads at once ends a count with ("more than the
 /// 10,000,000 read at once"), so a caller can tell a refusal for size from other errors.
