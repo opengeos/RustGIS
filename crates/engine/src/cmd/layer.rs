@@ -6866,6 +6866,7 @@ fn add_source_prepared(
                         l.synced = synced.take();
                     }
                 }
+                say_missing_codes(s, Some(id));
                 named.push((format!("{read_as}: "), s.map().layer(id).map_or(read_as, |l| l.name.clone())));
                 ids.push(id);
                 landed.push(s.project.active_map);
@@ -9166,7 +9167,7 @@ pub(crate) fn add_layer_text(s: &mut Session, text: &str) -> CmdResult {
 /// [`add_layer_text`] for a layer file whose addresses reach no wider than `reach`
 /// ([`Session::file_reach`]).
 pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::render::rustgis_tiles::address::Reach) -> CmdResult {
-    crate::project::check_format(text, "layer file")?;
+    let names_columns = crate::project::requires(text, "layer file", crate::project::PARQUET_GEOMETRY_COLUMN)?;
     if super::group_file::holds_group(text) {
         return super::group_file::add_within(s, text, reach, &Value::Null);
     }
@@ -9174,6 +9175,9 @@ pub(crate) fn add_layer_text_within(s: &mut Session, text: &str, reach: crate::r
         crate::project::parsed(text, "layer file")?.map_err(|e| format!("not a RustGIS layer file: {e}"))?;
     if layer.dataset.source.as_deref().is_some_and(|source| source.starts_with("geolibre-pending:")) {
         return Err("a layer file cannot contain runtime GeoLibre download reservations".into());
+    }
+    if !names_columns {
+        crate::project::clear_legacy_parquet_tables([&mut layer]);
     }
     for notice in crate::project::label_losses::layer_notices(text, &layer, true, false) {
         s.say_read(notice);
@@ -13412,6 +13416,7 @@ pub(crate) fn add_read(
             ds.name = rustgis_data::source::split::layer_name(&name, ds.geometry_type);
             features = features.saturating_add(ds.features.len());
             ids.push(add_dataset(s, ds));
+            say_missing_codes(s, ids.last().copied());
         }
         if zoom.unwrap_or(empty_before) {
             s.zoom_to_layers(&ids, rustgis_map::ExtentOf::All);
@@ -13421,6 +13426,9 @@ pub(crate) fn add_read(
     if ds.geometry_type == GeometryType::None {
         let name = ds.name.clone();
         let id = s.project.add_table(ds);
+        if let Some(text) = s.project.table(id).and_then(|t| super::missing_codes::note(&t.name, &t.dataset)) {
+            s.notify_text(text, false);
+        }
         return Ok(json!({"table": name, "id": id}));
     }
     let n = ds.features.len();
@@ -13433,10 +13441,19 @@ pub(crate) fn add_read(
             stand(l, &x);
         }
     }
+    say_missing_codes(s, Some(id));
     if zoom.unwrap_or(empty_before) {
         s.zoom_to_layers(&[id], rustgis_map::ExtentOf::All);
     }
     Ok(json!({"layer": id, "features": n}))
+}
+
+/// Says what codes for missing values the layer `id` just added holds ([`super::missing_codes`]).
+fn say_missing_codes(s: &mut Session, id: Option<u32>) {
+    let layer = id.and_then(|id| s.map().layer(id));
+    if let Some(text) = layer.and_then(|l| super::missing_codes::note(&l.name, &l.dataset)) {
+        s.notify_text(text, false);
+    }
 }
 
 /// Extrudes a layer just added as its reader suggests (a city model's buildings and bridges): by
