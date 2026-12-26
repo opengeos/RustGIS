@@ -602,9 +602,9 @@ fn extent_of(t: &TileLayer) -> Result<Option<rustgis_geom::Extent>, String> {
     use rustgis_render::rustgis_tiles::{mbtiles, pmtiles};
     let bounds = match (t.bounds, t.kind) {
         (Some(bounds), _) => Some(bounds),
-        (None, TileKind::PmTiles) => pmtiles::info(&t.url)?.map(|i| i.bounds),
+        (None, TileKind::PmTiles) => pmtiles::info(&crate::service_logins::fetch_url(t.anonymous, &t.url))?.map(|i| i.bounds),
         (None, TileKind::MbTiles) => mbtiles::info_ready(&t.url, web_time::Duration::ZERO)?.map(|i| i.bounds),
-        (None, TileKind::Cog) => cog::info(&t.url)?.map(|i| i.bounds),
+        (None, TileKind::Cog) => cog::info(&crate::service_logins::fetch_url(t.anonymous, &t.url))?.map(|i| i.bounds),
         // A raster TileJSON address (#3760): its document's `bounds`.
         (None, TileKind::Raster) if coverage_in_tilejson(t) => {
             // Read as the layer's own addresses are: an anonymous layer's document is an anonymous

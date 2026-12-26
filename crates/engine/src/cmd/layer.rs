@@ -11690,7 +11690,7 @@ fn add_in_place(
     #[cfg(target_arch = "wasm32")]
     let info = {
         let _ = probed;
-        cog::info(file)
+        cog::info(&crate::service_logins::fetch_url(anonymous, file))
     };
     // Its header couldn't be read (a failure recorded and not tried again yet, or now): the view
     // stays where it was, and the answer says why (the layer says so too, once its read fails).

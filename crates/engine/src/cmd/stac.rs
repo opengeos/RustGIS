@@ -894,8 +894,11 @@ static REGION_PROBE: std::sync::Mutex<Option<BucketProbe>> = std::sync::Mutex::n
 #[cfg(not(target_arch = "wasm32"))]
 fn probe_bucket(url: &str) -> Result<(), crate::render::rustgis_tiles::failure::Failure> {
     #[cfg(test)]
-    if let Some(f) = REGION_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
-        return f(url);
+    {
+        let probe = REGION_PROBE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(f) = probe {
+            return f(url);
+        }
     }
     crate::render::rustgis_tiles::cache::probe_blocking(url)
 }
@@ -2757,11 +2760,35 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 "{collection}: {coded} file(s) mark failed retrievals with codes, which the map draws as values (inside its range or stretch); Trend Analysis and cube summaries skip them"
             ));
         }
-        // Refused before anything is read for a range. A tile layer per grid tile, each reading its
-        // first file's header, within the map's room for tile layers: a catalog without grid tiles
-        // (keyed by footprint) could make hundreds.
+        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
+        let base = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| format!("{collection} {asset}"), str::to_string);
+        let many = tiles.len() > 1;
+        // Partition a tile only when it mixes public `s3://` dates with non-public dates, so public
+        // dates stay anonymous without stripping credentials from private dates (#5906).
+        let mut tile_groups: Vec<(String, bool, Vec<(i64, &String)>)> = Vec::with_capacity(tiles.len());
+        for (tile, by_day) in &tiles {
+            let name = if many { format!("{base} {tile}") } else { base.clone() };
+            if anonymous {
+                tile_groups.push((name, true, by_day.iter().map(|(d, u)| (*d, u)).collect()));
+            } else {
+                let (pub_dates, other_dates): (Vec<_>, Vec<_>) =
+                    by_day.iter().map(|(d, u)| (*d, u)).partition(|(_, u)| public_s3.contains(u.as_str()));
+                if pub_dates.is_empty() {
+                    tile_groups.push((name, false, other_dates));
+                } else if other_dates.is_empty() {
+                    tile_groups.push((name, true, pub_dates));
+                } else {
+                    tile_groups.push((format!("{name} (public)"), true, pub_dates));
+                    tile_groups.push((name, false, other_dates));
+                }
+            }
+        }
+        // Refused before anything is read for a range. A tile layer per grid tile (or auth group
+        // when a tile mixes public `s3://` and credentialed dates), each reading its first file's
+        // header, within the map's room for tile layers: a catalog without grid tiles (keyed by
+        // footprint) could make hundreds.
         let room = rustgis_map::tiles::MAX_TILE_LAYERS.saturating_sub(s.map().tiles.len());
-        if tiles.len() > room {
+        if tile_groups.len() > room {
             // Items naming no grid tile are told apart by footprint, which can differ scene by scene.
             let why = if !named_tiles {
                 format!("{collection}'s items name no grid tile, so each footprint counts as one")
@@ -2770,7 +2797,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             };
             return Err(format!(
                 "{} grid tiles, and the map has room for {room} more tile layers (at most {}): {why}",
-                tiles.len(),
+                tile_groups.len(),
                 rustgis_map::tiles::MAX_TILE_LAYERS
             ));
         }
@@ -2808,7 +2835,6 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 ));
             }
         }
-        let anonymous = s.web_logins.is_anonymous() || b(p, "anonymous") == Some(true);
         // A range from the files themselves: one for every date and tile, as a range given is.
         let mut sampled = None;
         let range = if !auto {
@@ -2867,8 +2893,6 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             (Some((lo, hi)), None) => format!("#range={lo},{hi}"),
             (None, _) => String::new(),
         };
-        let base = ps(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| format!("{collection} {asset}"), str::to_string);
-        let many = tiles.len() > 1;
         let mut added = Vec::new();
         // What the map had: a cube that can't be added whole puts its tile layers back as they
         // were (those it replaced, the same cube added before, included) and takes out the layers
@@ -2881,7 +2905,7 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
             m.tiles = tiles_before.clone();
             m.layers.retain(|l| layers_before.contains(&l.id));
         };
-        for (tile, by_day) in &tiles {
+        for (name, tile_anonymous, by_day) in tile_groups {
             // Each date's file keeps the cube's look, and says it is a data cube's: the map draws
             // it in place in strips too (#2592), at every date the slider shows.
             let urls: Vec<(f64, String)> = by_day
@@ -2894,11 +2918,8 @@ fn add_cube(s: &mut Session, p: &Value) -> CmdResult {
                 })
                 .collect();
             let Some((_, first)) = urls.first() else { continue };
-            let name = if many { format!("{base} {tile}") } else { base.clone() };
             // Public `s3://` cube assets keep clean https:// URLs on the tile layer while staying
             // anonymous when probed and drawn (#5906).
-            let tile_anonymous = anonymous
-                || (by_day.values().any(|u| public_s3.contains(u)) && !by_day.values().any(|u| rustgis_data::login_address::is_wrapper(u)));
             let mut add = json!({"url": first, "name": name, "cube": true});
             if tile_anonymous {
                 add["anonymous"] = json!(true);
@@ -3302,20 +3323,22 @@ mod tests {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let api = format!("http://{}/v1", listener.local_addr().unwrap());
         let reply_body = search_body.clone();
-        let server = std::thread::spawn(move || {
-            use std::io::{Read, Write};
-            for _ in 0..2 {
-                let Ok((mut stream, _)) = listener.accept() else { break };
-                let mut buf = [0u8; 4096];
-                let _ = stream.read(&mut buf);
-                let resp = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    reply_body.len(),
-                    reply_body
-                );
-                let _ = stream.write_all(resp.as_bytes());
-            }
-        });
+        let server = std::thread::Builder::new()
+            .spawn(move || {
+                use std::io::{Read, Write};
+                for _ in 0..2 {
+                    let Ok((mut stream, _)) = listener.accept() else { break };
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        reply_body.len(),
+                        reply_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            })
+            .unwrap();
 
         let bucket_reads = Arc::new(Mutex::new(Vec::<(String, bool)>::new()));
         let seen_reads = bucket_reads.clone();
@@ -3376,9 +3399,86 @@ mod tests {
         let prepared = s3::prepare(&spec.url).unwrap();
         assert!(!prepared.signed && prepared.anonymous, "render tile_spec must stay unsigned: {spec:?}");
 
+        // Zoom To Tile Layer hits the same anonymous COG header cache key without issuing a signed read.
+        let zoom = reopened.run("map.zoomToTiles", &serde_json::json!({"index": 0})).unwrap();
+        assert!(zoom.get("bounds").is_some(), "extent_of must find the cached anonymous header: {zoom}");
+
         let add_cube_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
         assert!(!add_cube_reads.is_empty(), "stac.addCube must read bucket files during sample/probe");
         assert!(add_cube_reads.iter().all(|(_, signed)| !*signed), "addCube reads must be unsigned: {add_cube_reads:?}");
+
+        // A tile mixing a public `s3://` date with a credentialed HTTPS date splits so the public
+        // date stays anonymous while the private date retains bucket credentials.
+        let mixed_body = serde_json::json!({
+            "type": "FeatureCollection",
+            "features": [
+                {
+                    "type": "Feature",
+                    "id": "m1",
+                    "collection": "mixed",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "geometry": null,
+                    "properties": {"datetime": "2024-06-01T00:00:00Z", "bdc:tiles": ["T1"]},
+                    "assets": {"B04": {"href": format!("s3://{bucket}/pub.tif")}}
+                },
+                {
+                    "type": "Feature",
+                    "id": "m2",
+                    "collection": "mixed",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "geometry": null,
+                    "properties": {"datetime": "2024-06-02T00:00:00Z", "bdc:tiles": ["T1"]},
+                    "assets": {"B04": {"href": format!("https://{bucket}.s3.us-east-1.amazonaws.com/priv.tif")}}
+                }
+            ]
+        })
+        .to_string();
+        let mixed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed_api = format!("http://{}/v1", mixed_listener.local_addr().unwrap());
+        let mixed_server = std::thread::Builder::new()
+            .spawn(move || {
+                use std::io::{Read, Write};
+                if let Ok((mut stream, _)) = mixed_listener.accept() {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf);
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        mixed_body.len(),
+                        mixed_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+            })
+            .unwrap();
+        let mut mixed_session = crate::Session::new(crate::Project::default());
+        let mixed_added = mixed_session
+            .run(
+                "stac.addCube",
+                &serde_json::json!({
+                    "url": mixed_api,
+                    "collection": "mixed",
+                    "asset": "B04",
+                    "bbox": [10.0, 45.0, 11.0, 46.0],
+                    "start": "2024-06-01",
+                    "end": "2024-06-03"
+                }),
+            )
+            .unwrap();
+        mixed_server.join().unwrap();
+        assert_eq!(mixed_added["layers"], 2, "{mixed_added}");
+        let pub_layer = mixed_session.map().tiles.iter().find(|t| t.url.contains("/pub.tif")).expect("public layer");
+        let priv_layer = mixed_session.map().tiles.iter().find(|t| t.url.contains("/priv.tif")).expect("private layer");
+        assert!(pub_layer.anonymous, "public s3:// date layer must be anonymous");
+        assert!(!priv_layer.anonymous, "private https:// date layer must keep credentials");
+        let mixed_reads = std::mem::take(&mut *bucket_reads.lock().unwrap());
+        assert!(
+            mixed_reads.iter().any(|(u, signed)| u.contains("/pub.tif") && !*signed),
+            "public date read must be unsigned: {mixed_reads:?}"
+        );
+        assert!(
+            mixed_reads.iter().any(|(u, signed)| u.contains("/priv.tif") && *signed),
+            "private date read must keep signing: {mixed_reads:?}"
+        );
 
         // Analytical cube reads (blocking and callbacks, band and mask) must also stay unsigned.
         let trend_p = serde_json::json!({

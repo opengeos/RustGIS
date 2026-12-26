@@ -3005,13 +3005,29 @@ pub(crate) mod tests {
     }
 
     /// #5906: an anonymous tile layer keeps its stored URL plain while `spec` marks web fetches
-    /// anonymous and leaves local archive paths untouched.
+    /// anonymous across tile kinds and leaves local archive paths untouched.
     #[test]
     fn anonymous_tile_layer_spec_wraps_web_urls_only() {
         let mut cog = TileLayer::new("Cube", TileKind::Cog, "https://b.s3.af-south-1.amazonaws.com/a.tif#cube=1");
         assert_eq!(super::spec(&cog).url, cog.url);
         cog.anonymous = true;
         assert_eq!(super::spec(&cog).url, "rustgis-anonymous:https://b.s3.af-south-1.amazonaws.com/a.tif#cube=1");
+
+        let mut pmtiles = TileLayer::new("WebArchive", TileKind::PmTiles, "https://example.org/a.pmtiles");
+        pmtiles.anonymous = true;
+        let pm_spec = super::spec(&pmtiles);
+        assert_eq!(pm_spec.url, "rustgis-anonymous:https://example.org/a.pmtiles");
+        assert!(!rustgis_tiles::pmtiles::is_local(&pm_spec.url));
+
+        let mut style = TileLayer::new("WebStyle", TileKind::Style, "https://example.org/style.json");
+        style.anonymous = true;
+        let st_spec = super::spec(&style);
+        assert_eq!(st_spec.url, "rustgis-anonymous:https://example.org/style.json");
+        assert!(!rustgis_tiles::source::is_local_style(&st_spec.url));
+
+        let mut raster = TileLayer::new("WebRaster", TileKind::Raster, "https://example.org/{z}/{x}/{y}.png");
+        raster.anonymous = true;
+        assert_eq!(super::spec(&raster).url, "rustgis-anonymous:https://example.org/{z}/{x}/{y}.png");
 
         let mut local = TileLayer::new("Local", TileKind::PmTiles, "/data/a.pmtiles");
         local.anonymous = true;
