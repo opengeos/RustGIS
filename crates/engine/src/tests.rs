@@ -33561,6 +33561,43 @@ fn remove_shp(p: &std::path::Path) {
 }
 
 #[test]
+fn a_shapefile_copied_past_the_whole_readers_cap_says_a_record_it_skips() {
+    // A record longer than the in-place reader reads is skipped (#1055); copied, the layer says
+    // the row it left out, with its code, and a clean copy says none.
+    use rustgis_data::loss::LossCode;
+    let p = line_of_points_shp("copied-skips", 2);
+    let path = p.display().to_string();
+    let copy = |s: &mut Session| {
+        rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
+            s.run("layer.addData", &json!({"path": path, "stream": false})).unwrap()
+        })
+    };
+    let left = |s: &Session| s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).count();
+    // Past the cap by its .dbf, every record read.
+    let dbf = p.with_extension("dbf");
+    let rows = std::fs::metadata(&dbf).unwrap().len();
+    std::fs::OpenOptions::new().write(true).open(&dbf).unwrap().set_len(rustgis_data::io::BYTES_FLOOR + 1).unwrap();
+    let mut s = Session::new(Project::default());
+    let r = copy(&mut s);
+    assert_eq!(r["features"], 2, "{r}");
+    assert_eq!(left(&s), 0, "{:?}", s.notices);
+    std::fs::OpenOptions::new().write(true).open(&dbf).unwrap().set_len(rows).unwrap();
+    // The second record's header is at 100 + 28; its length (16-bit words) at +4: past what is read.
+    let bytes = rustgis_data::io::BYTES_FLOOR + 2;
+    let mut shp = std::fs::read(&p).unwrap();
+    shp.splice(132..136, i32::try_from(bytes / 2).unwrap().to_be_bytes());
+    std::fs::write(&p, &shp).unwrap();
+    std::fs::OpenOptions::new().write(true).open(&p).unwrap().set_len(136 + bytes).unwrap();
+    let mut s = Session::new(Project::default());
+    let r = copy(&mut s);
+    assert_eq!(r["features"], 1, "{r}");
+    let layer = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
+    assert!(!layer.is_streamed() && layer.dataset.features.len() == 1, "copied: {r}");
+    assert_eq!(left(&s), 1, "{:?}", s.notices);
+    remove_shp(&p);
+}
+
+#[test]
 fn shapefiles_too_large_to_load_whole_still_open() {
     // Few records, but a .shp or .dbf past what the whole-file reader takes (#1055): opened and
     // kept in place, so it never has to fit in memory whole, rather than refused as too large;
