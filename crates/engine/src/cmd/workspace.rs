@@ -285,13 +285,15 @@ pub fn commands() -> Vec<C> {
         C::new("offline.bringBack", "Bring Back Edits", "Data › Offline", super::field::bring_back)
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
-            .params(r#"{"path"?: "*.rgisfield", "data"?: base64 of one, "legacyArea"?: "native User only: explicitly verified home offline area for an entirely ID-less legacy return; cannot override any present or incomplete identity"}"#),
+            .params(r#"{"path"?: "*.rgisfield", "data"?: base64 of one, "legacyArea"?: "native User only: explicitly verified home offline area for an entirely ID-less legacy return; cannot override any present or incomplete identity"}"#)
+            // Writes layer by layer, so one refused at a later layer has written those before.
+            .atomic(),
         C::new("offline.keepRows", "Keep Field Package Rows", "Data › Offline", super::field_changes::keep_rows)
             .read_ahead("Keep Field Package Rows", false, |s, _, _| Ok(super::field_changes::keep_ahead(s).into()))
             .roles(&[])
             .effects(crate::policy::Effects::NONE.with(crate::policy::Effect::Files))
             .view(),
-        C::new("offline.sync", "Sync", "Data › Offline", offline_sync).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": offline area}"#),
+        C::new("offline.sync", "Sync", "Data › Offline", offline_sync).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"name": offline area}"#).atomic(),
         C::new("offline.remove", "Remove", "Data › Offline", |s, p| {
             let n = ps(p, "name").ok_or("name is required")?;
             let ai = s.project.offline_areas.iter().position(|a| a.name.eq_ignore_ascii_case(n)).ok_or_else(|| format!("no offline area '{n}'"))?;
@@ -1216,10 +1218,10 @@ fn same_shape(a: rustgis_data::RowRef<'_>, b: rustgis_data::RowRef<'_>) -> bool 
 }
 
 /// Copies edits made to an offline area (in its offline map, if open) back to its source map by
-/// feature id: changed and new features update the source, deleted ones are removed from it.
-/// A feature changed in the source too since the last sync takes the area's version (or its
-/// deletion), and is reported with a warning, as is an offline edit to a feature since deleted
-/// from the source.
+/// feature id: the values and shapes changed there and new features update the source, deleted ones
+/// are removed from it. A value or shape changed in the source too since the last sync takes the
+/// area's version (or its deletion), and is reported with a warning, as is an offline edit to a
+/// feature since deleted from the source.
 /// Then the area is refreshed from the source.
 fn offline_sync(s: &mut Session, p: &Value) -> CmdResult {
     let n = ps(p, "name").ok_or("name is required")?;
@@ -1251,17 +1253,16 @@ pub(crate) fn sync_error(layer: &str, e: String) -> String {
 /// field package that brought `edited` (empty for a sync).
 pub(crate) fn sync_area(s: &mut Session, ai: usize, edited: &rustgis_map::Map, package: &str) -> CmdResult {
     // The features that lost their heights and measures to a shape from the area without any, and
-    // the versions that lost. Said and kept however the sync ends: run by a plugin, one that fails
-    // on a later layer keeps what it wrote to the layers before.
+    // the versions that lost. A sync that fails is undone whole, so it has none to say or keep.
     let mut drops = rustgis_data::ZmDrops::default();
     let mut lost = Vec::new();
-    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
-    let done = sync_area_counting(s, ai, edited, package, &mut drops, &mut lost);
-    keep_conflicts(s, ai, synced, lost);
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = sync_area_counting(s, ai, edited, package, &mut drops, &mut lost)?;
+    keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
-    done
+    Ok(done)
 }
 
 /// [`sync_area`], counting into `drops` the features whose heights and measures it dropped, and
@@ -1471,21 +1472,29 @@ fn sync_area_counting(
                             // map's own, changed there since.
                             let writes_shape = base.get(&fid).is_none_or(|b| !same_shape(*b, f))
                                 && sl.dataset.features.row(r).is_some_and(|x| !same_shape(x, f));
-                            let at_home =
-                                |x: &rustgis_data::RowRef<'_>| values_changed_at_home(*x) || (writes_shape && shape_changed_at_home(*x));
-                            if let Some(x) = sl.dataset.features.row(r).filter(at_home) {
-                                // The map's values the area's version replaces, and its shape when that
-                                // changes too.
-                                let values: Vec<_> = to_source
+                            // Likewise for values: only those changed offline are written, each with
+                            // whether the map changed it too (which makes it a conflict).
+                            let given = base.get(&fid);
+                            let writes: Vec<(usize, usize, bool)> = to_source
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, j)| {
+                                    let (j, x) = ((*j)?, sl.dataset.features.row(r)?);
+                                    let was = given
+                                        .and_then(|b| to_base.get(i).copied().flatten().map(|k| b.value(k)))
+                                        .unwrap_or(rustgis_data::ValueRef::Null);
+                                    (f.value(i) != was && x.value(j) != f.value(i)).then(|| (i, j, x.value(j) != was))
+                                })
+                                .collect();
+                            if let Some(x) = sl.dataset.features.row(r) {
+                                // The map's own changes the area's version replaces. A value or shape
+                                // the map left as it was synced isn't lost: the area changed it.
+                                let values: Vec<_> = writes
                                     .iter()
-                                    .enumerate()
-                                    .filter_map(|(i, j)| j.map(|j| (j, f.value(i))))
-                                    .filter(|(j, new)| x.value(*j) != *new)
-                                    .filter_map(|(j, _)| sl.dataset.fields.get(j).map(|h| (h.name.clone(), x.value(j).to_value())))
+                                    .filter(|(.., at_home)| *at_home)
+                                    .filter_map(|(_, j, _)| sl.dataset.fields.get(*j).map(|h| (h.name.clone(), x.value(*j).to_value())))
                                     .collect();
-                                // One the map left as it was synced isn't lost: the area moved it.
                                 let shape = (writes_shape && shape_changed_at_home(x)).then(|| x.shape());
-                                // Changed alike in both, no change made on the map was replaced.
                                 if !values.is_empty() || shape.is_some() {
                                     conflicts.push(tag(&lname, fid));
                                     lost.push(conflict(package, sl_id, &lname, fid, ConflictKind::Replaced, values, shape));
@@ -1494,18 +1503,12 @@ fn sync_area_counting(
                             if writes_shape {
                                 sl.dataset.features.set_shape(r, f.shape(), drops);
                             }
-                            let mut wrote = writes_shape;
-                            for (i, j) in to_source.iter().enumerate() {
-                                if let Some(j) = *j
-                                    && sl.dataset.features.row(r).is_some_and(|x| x.value(j) != f.value(i))
-                                {
-                                    sl.dataset.features.set_value(r, j, f.value(i).to_value());
-                                    wrote = true;
-                                }
+                            for &(i, j, _) in &writes {
+                                sl.dataset.features.set_value(r, j, f.value(i).to_value());
                             }
-                            // Its values may already be the area's, and only its place on the map
-                            // another.
-                            if wrote {
+                            // Counted only when the sync changes the map: a value or shape it already
+                            // has isn't written.
+                            if writes_shape || !writes.is_empty() {
                                 written.insert(fid);
                                 updated += 1;
                             }
@@ -1677,30 +1680,10 @@ pub(crate) fn conflict(
 
 /// Keeps `found`, the versions a sync or a Bring Back of offline area `ai` replaced or left out,
 /// on the area after those kept before, so they can be looked at after the notice has gone (the
-/// command's Undo takes them away again, with its changes). `synced` is the area's sync time as
-/// they were looked for: a version kept since then was found by a try that failed, so the same one
-/// found again isn't kept twice.
-pub(crate) fn keep_conflicts(s: &mut Session, ai: usize, synced: f64, found: Vec<AreaConflict>) {
-    if found.is_empty() {
-        return;
-    }
-    let Some(a) = s.project.offline_areas.get_mut(ai) else { return };
-    let mut tried: std::collections::HashMap<(u32, u64), Vec<std::sync::Arc<AreaConflict>>> = std::collections::HashMap::new();
-    for c in a.conflicts.iter().filter(|c| c.at >= synced) {
-        tried.entry((c.layer, c.feature)).or_default().push(c.clone());
-    }
-    for mut c in found {
-        let at = c.at;
-        let again = tried.get(&(c.layer, c.feature)).is_some_and(|before| {
-            before.iter().any(|b| {
-                c.at = b.at;
-                **b == c
-            })
-        });
-        if !again {
-            c.at = at;
-            a.conflicts.push(std::sync::Arc::new(c));
-        }
+/// command's Undo takes them away again, with its changes).
+pub(crate) fn keep_conflicts(s: &mut Session, ai: usize, found: Vec<AreaConflict>) {
+    if let Some(a) = s.project.offline_areas.get_mut(ai) {
+        a.conflicts.extend(found.into_iter().map(std::sync::Arc::new));
     }
 }
 

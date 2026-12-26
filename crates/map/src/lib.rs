@@ -2836,7 +2836,8 @@ impl Layer {
     /// selected and no failed read on either side. A layer with a selection is read again, as before Undo kept rows:
     /// what it selects after Undo is left to the read. `live` is left emptied
     /// ([`Layer::empty_read_rows`]), as an Undo step holds it. Returns whether the rows were taken;
-    /// otherwise the view is read again. A different definition query, projection or datum grid
+    /// otherwise the view is read again, and a source of the same opening takes `live`'s count, which
+    /// Save Edits may have changed since. A different definition query, projection or datum grid
     /// is taken from here as when it is changed, by reading again where that needs it.
     pub fn take_read_rows(&mut self, live: &mut Layer) -> bool {
         let reads_as = match (&self.source, &live.source) {
@@ -2862,6 +2863,13 @@ impl Layer {
             || failed(self)
             || failed(live)
         {
+            // The rows aren't taken, but the file has the rows it had just before.
+            if self.replacement_rev == live.replacement_rev
+                && let (Some(restored), Some(read)) = (&mut self.source, &live.source)
+                && restored.same_opening(read)
+            {
+                restored.take_counts(read);
+            }
             return false;
         }
         std::mem::swap(&mut self.source, &mut live.source);
@@ -3174,7 +3182,12 @@ impl Layer {
             let strokes = entries.first().map(|e| e.strokes.as_slice()).filter(|s| !s.is_empty()).unwrap_or(&self.line_strokes);
             entries.extend(s.legend(like, strokes));
         }
-        // Proportional Symbols' rows draw the layer's marks at each size, as the map does.
+        self.with_row_marks(entries)
+    }
+
+    /// Proportional Symbols' own rows with the layer's marks at each row's size, as the map draws
+    /// them; other `entries` as they are.
+    pub fn with_row_marks(&self, mut entries: Vec<symbology::LegendEntry>) -> Vec<symbology::LegendEntry> {
         if let Renderer::Proportional { base, .. } = &self.renderer
             && !self.graphics
             && !self.line_strokes.is_empty()

@@ -36,10 +36,10 @@ pub(crate) fn busy(app: &RustGisApp) -> bool {
     !app.surface_reads.pending.is_empty()
 }
 /// The name of a surface edit asked in the active recording and still to land. One cancelled
-/// won't add its step.
+/// won't add its step, nor does a paste of this session's clipboard.
 pub(crate) fn recorded_running_name(app: &RustGisApp) -> Option<&'static str> {
     let current = app.current_recording_gen()?;
-    let records = |p: &Pending| p.recording == Some(current) && !p.control.is_cancelled();
+    let records = |p: &Pending| p.recording == Some(current) && !p.control.is_cancelled() && app.records_command(p.command, &p.params);
     app.surface_reads.pending.iter().any(records).then_some("Read Surface Elevation")
 }
 pub(crate) fn start(app: &mut RustGisApp, command: &'static str, params: Value) -> Result<Value, String> {
@@ -222,6 +222,13 @@ mod tests {
         // Not for one cancelled, which adds no step.
         start(&mut app, "edit.addPoint", add(10.005)).unwrap();
         app.surface_reads.pending[0].control.cancel();
+        assert_eq!(recorded_running_name(&app), None);
+        // Nor for a paste of the session's clipboard, which adds none either.
+        app.surface_reads.pending.clear();
+        start(&mut app, "edit.addPoint", add(10.005)).unwrap();
+        assert!(recorded_running_name(&app).is_some());
+        app.surface_reads.pending[0].command = "edit.paste";
+        app.surface_reads.pending[0].params = json!({"layer": "Survey"});
         assert_eq!(recorded_running_name(&app), None);
     }
 

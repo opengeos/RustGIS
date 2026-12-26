@@ -30,8 +30,11 @@ functions and variables); layers that share a name are numbered under **Input Ro
 top of the drawing order, as in *Roads (1 of 2)*;
 **Select By Location** picks features that touch another layer's features or lie
 within a search distance of them (or, inverted, those that don't). Selected features draw in
-cyan and are highlighted in the attribute table, and the selection is synced both ways. Switch,
-clear or zoom to the selection, or make a new layer from it (**Make Layer From Selected
+cyan and are highlighted in the attribute table, and the selection is synced both ways. **All** and
+**Switch** on the Data tab also leave out features hidden by a definition query, time window or
+display filter, so **Delete** after them removes none of those (they still act on the active layer
+when the layer itself is hidden or not selectable). Clear or zoom to the selection, or make a new
+layer from it (**Make Layer From Selected
 Features**, `select.layerFromSelection`).
 
 **Standalone tables.** `select.byAttributes` and `layer.definitionQuery` also take a standalone
@@ -2575,7 +2578,7 @@ too, so a file that opened earlier in the session can be refused later.
 | `threadScratchBytes`: working memory a tool's threads take together, beyond one thread's | 256 MiB | a sixteenth of memory, on top of the quarter | 4 GiB |
 | `undoBytes`: estimated Undo and Redo step records, allocation keys, copied payloads such as embedded pictures, and the feature and raster data the steps alone retain | 256 MiB | the bytes themselves | 4 GiB |
 | `projectBytes`: the largest project file saved or opened (see [Projects](workspace.md#projects)) | 512 MiB | 3 bytes for each byte of the file (about 1.3 GiB for every 16 GB) | 4 GiB |
-| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF and the like; LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; a GeoJSON FeatureCollection, KML or KMZ past it is read from its file within the whole-read budget instead; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
+| `fileBytes`: the largest file read into memory whole (CityGML, CityJSON, zips, DXF and the like; LandXML, RSS, Atom and GeoRSS stay at 256 MiB, as does every file on a phone; a GeoJSON FeatureCollection, KML, KMZ or Shapefile past it is read from its file within the whole-read budget instead; see [Data formats](data-formats.md)) | 256 MiB | 8 bytes for each byte of the file (about 512 MiB for every 16 GiB) | 4 GiB |
 
 RustGIS keeps up to 200 Undo and Redo steps combined, within the `undoBytes` memory budget.
 To stay within these limits, RustGIS drops the oldest Undo steps first, then the farthest Redo steps.
@@ -2936,8 +2939,15 @@ commands described here aren't on the tab or part of the extension, and run whet
   mark of a row can be dragged (Esc drops the drag) to move that point: letting go writes the column and row of
   the file's pixel under it, and Apply fits again. The blue square, the row's place on the map, is dragged the same
   way and writes its x and y. A row's **Edit** button takes its two points again with two clicks on the map (the
-  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. A fit saved
-  before RustGIS kept the file's own size can be picked and drawn only on a square scan; the pane says why
+  image point, then the map point) without adding a row; Esc, another tool or the button again ends it. Hovering a
+  row of the table rings its two marks and thickens its residual line, and hovering a mark highlights its row; a
+  click on a mark selects its row, which stays emphasised until another mark is clicked, Esc is pressed (not
+  inside a table cell, where it is the cell's) or another tool is chosen, the selected row is removed (removing
+  an earlier row moves the selection up with its row), or the table is emptied, replaced or changes layer or
+  project (a click on the empty map keeps it). A click on a mark selects its row and does nothing else there,
+  so a feature under the mark is not selected by that click. While a pick or a row's Edit waits for its clicks,
+  a click places the point and selects nothing. A fit saved before RustGIS kept the file's own size can be
+  picked and drawn only on a square scan; the pane says why
   when it draws no image points, and **Load Fit's Points** (shown while nothing is typed in the table) puts the
   points it was fitted with back in it, with their system and transformation, so Apply makes the fit anew. Apply
   sends no output system, cell size or resampling, so a transformation that warps puts the output in the points'
