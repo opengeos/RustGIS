@@ -691,11 +691,12 @@ mod tests {
             records[8..10].copy_from_slice(&flags.to_le_bytes());
             Directory::parse(records, central as u64, 1).unwrap().entries[0].name.clone()
         };
-        let archive = crate::zip::with_unicode_path("legacy.geojson", "legacy.geojson", "café.geojson");
+        let (raw, lossy) = (&b"\xA4\xA4.geojson"[..], "\u{FFFD}\u{FFFD}.geojson");
+        let archive = crate::zip::with_unicode_path(raw, raw, "café.geojson");
         assert_eq!(named(&archive, 0), "café.geojson");
-        assert_eq!(named(&archive, 0x800), "legacy.geojson");
-        let stale = crate::zip::with_unicode_path("legacy.geojson", "renamed.geojson", "café.geojson");
-        assert_eq!(named(&stale, 0), "legacy.geojson");
+        assert_eq!(named(&archive, 0x800), lossy);
+        let stale = crate::zip::with_unicode_path(raw, b"renamed.geojson", "café.geojson");
+        assert_eq!(named(&stale, 0), lossy);
     }
 
     #[test]
