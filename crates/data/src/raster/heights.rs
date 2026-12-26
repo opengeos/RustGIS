@@ -25,6 +25,9 @@ use rustgis_geom::Coord;
 /// read the compound system otherwise than the horizontal one, and what it gives isn't taken.
 const HEIGHT_MOVES: f64 = 5.0;
 
+/// Two heights above the ellipsoid closer than this, in metres, are one that no datum shift moved.
+const SAME_HEIGHT: f64 = 1e-7;
+
 /// Why a place with a height couldn't be converted.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeightFault {
@@ -39,6 +42,8 @@ pub struct HeightConversion {
     flat: Reprojection,
     /// Whether both ends have the same vertical system, so a height keeps its number.
     keeps: bool,
+    /// Whether both ends' heights are above an ellipsoid.
+    ellipsoidal: bool,
     /// `None` where nothing is left for it to do: the same systems at both ends, or, with the same
     /// vertical system, horizontal systems terrio-crs has no transformation between but a ballpark.
     op: Option<terrio_crs::Transformer>,
@@ -90,11 +95,12 @@ impl HeightConversion {
         let flat = source.to(target)?;
         let keeps = from.same_system(to) && !from.is_unknown() && (!from.is_ellipsoidal() || flat.is_identity());
         let (a, b) = (with_heights(source, from)?, with_heights(target, to)?);
+        let ellipsoidal = from.is_ellipsoidal() && to.is_ellipsoidal();
         let turn = target.turn();
         // Web Mercator's metres are up to 12 to one on the ground, at 85.05°.
         let slack = if target == Crs::WebMercator { 12.0 } else { 1.0 } * HEIGHT_MOVES / target.metres_per_unit();
         if keeps && flat.is_identity() {
-            return Ok(Self { flat, keeps, op: None, in_source: false, turn, slack });
+            return Ok(Self { flat, keeps, ellipsoidal, op: None, in_source: false, turn, slack });
         }
         let options = terrio_crs::TransformOptions {
             allow_ballpark: Some(false),
@@ -117,7 +123,7 @@ impl HeightConversion {
                 None => return Err(format!("{} can't be converted to {}: {e}", from.label(), to.label())),
             },
         };
-        Ok(Self { flat, keeps, op, in_source, turn, slack })
+        Ok(Self { flat, keeps, ellipsoidal, op, in_source, turn, slack })
     }
 
     /// Whether heights change their numbers with it.
@@ -151,6 +157,9 @@ impl HeightConversion {
         // Somewhere else than the place it is: terrio-crs took the compound system's coordinates
         // otherwise, and the height is another place's.
         let place = place.filter(|_| height.is_finite()).ok_or(HeightFault::Height)?;
+        // Above one ellipsoid at both ends, as when only the projection changes, it comes back
+        // within a rounding: the number it was.
+        let height = if self.ellipsoidal && (height - z).abs() < SAME_HEIGHT { z } else { height };
         Ok((if same { via } else { place }, height))
     }
 
@@ -530,11 +539,11 @@ mod tests {
         for back in [held.results_from_lonlat(raised.clone()).unwrap(), held.merged_from_lonlat(raised, &[1].into()).unwrap()] {
             assert!((z(&back) - want - 10.0).abs() < 1e-3, "{}", z(&back));
         }
-        // On one datum they keep their numbers, to a rounding.
+        // On one datum they keep their numbers, to the bit.
         for same in [Crs::WebMercator, Crs::Epsg(32632)] {
             let mut ds = gps.clone();
             ds.hold_in(same).unwrap();
-            assert!((z(&ds) - 600.0).abs() < 1e-9, "{same:?} {}", z(&ds));
+            assert_eq!(z(&ds), 600.0, "{same:?}");
         }
         // An unknown vertical system, or none said, keeps them on any datum.
         for block in [None, Some(CrsBlock::unknown()), Some(vertical(5703))] {
