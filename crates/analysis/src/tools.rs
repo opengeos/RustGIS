@@ -2346,7 +2346,7 @@ const BUFFER_BYTES_CEILING: usize = 8 << 30;
 /// Drain results regularly instead of keeping a second whole-layer result array.
 const BUFFER_BATCH: usize = 256;
 /// Bound actual candidate checks across all targets for large distance-selector sets, with
-/// or without a grid. Small sets keep their bounded-width linear scan.
+/// or without an index. Small sets keep their bounded-width linear scan.
 const MAX_SELECTOR_CHECKS: usize = 50_000_000;
 const BUFFER_STORAGE_ERROR: &str = "Buffer output or distance selectors exceed their memory budget; select fewer features";
 
@@ -3186,11 +3186,11 @@ enum Place {
 /// ([`line_kept_whole`]).
 const KEEP_WHOLE_COORDS: usize = 10_000;
 
-/// A clip mask's edges, on a grid, so that the edges near a feature are found without going
-/// through all of them. It holds the grid's references (one for each cell an edge's box meets)
-/// and a table of the mask's rings, not a second copy of its coordinates: an edge's ends are read
-/// from the mask it was made for, which is passed to [`MaskEdges::near`]. Making it holds each
-/// edge's box until the grid is built.
+/// A clip mask's edges in an [`ExtentIndex`], so that the edges near a feature are found without
+/// going through all of them. It holds the index (one leaf entry for each edge's box) and a table
+/// of the mask's rings, not a second copy of its coordinates: an edge's ends are read from the
+/// mask it was made for, which is passed to [`MaskEdges::near`]. Making it holds each edge's box
+/// until the index is built.
 struct MaskEdges {
     /// Each ring's first edge's number (edges are numbered through the rings in order), its
     /// polygon, and which of the polygon's rings it is: 0 for the outside, then the holes.
@@ -12583,10 +12583,10 @@ impl Nearby<'_, '_> {
     /// The feature nearest a target, within `limit` metres when there is one, and its distance;
     /// of equally near features, the first. The feature in row `exclude` is left out.
     ///
-    /// Searches widen from about a grid cell, doubling until one finds a feature within its
-    /// distance (no nearer one can lie outside it), up to the limit. Without an index, one search
-    /// of everything. (A grid of coincident features has cells of no size: the first search reaches
-    /// at least `MIN_REACH_M`.)
+    /// Searches widen from the index's cell size (the features' extent over the square root of
+    /// their count), doubling until one finds a feature within its distance (no nearer one can lie
+    /// outside it), up to the limit. Without an index, one search of everything. (Coincident
+    /// features give a cell of no size: the first search reaches at least `MIN_REACH_M`.)
     fn closest(
         &self,
         t: &Geometry,
