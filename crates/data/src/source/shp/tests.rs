@@ -995,8 +995,7 @@ fn reads_by_area_find_every_shape_once_a_whole_read_has_seen_the_boxes_hold() {
     });
 }
 
-/// A Shapefile says whether it is as it was opened (#1065): yes until it is written again (on Unix
-/// at the same size and time too), and a read's error once it is gone.
+/// A whole read refuses a Shapefile replaced while its rows are read, rather than mixing the two files.
 #[test]
 fn a_whole_read_refuses_a_shapefile_replaced_while_it_is_read() {
     // A whole read (a copy, Load All) reads the rows a part at a time: a .shp or .dbf replaced
@@ -1037,6 +1036,8 @@ fn a_whole_read_refuses_a_shapefile_replaced_while_it_is_read() {
     });
 }
 
+/// A Shapefile says whether it is as it was opened (#1065): yes until it is written again (on Unix
+/// at the same size and time too), and a read's error once it is gone.
 #[test]
 fn a_shapefile_says_whether_it_is_as_it_was_opened() {
     let tmp = tempfile::tempdir().unwrap();

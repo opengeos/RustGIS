@@ -33566,6 +33566,14 @@ fn a_shapefile_copied_past_the_whole_readers_cap_says_a_record_it_skips() {
     // the row it left out, with its code, and a clean copy says none.
     use rustgis_data::loss::LossCode;
     let p = line_of_points_shp("copied-skips", 2);
+    // Removed however the test ends.
+    struct Gone<'a>(&'a std::path::Path);
+    impl Drop for Gone<'_> {
+        fn drop(&mut self) {
+            remove_shp(self.0);
+        }
+    }
+    let _gone = Gone(&p);
     let path = p.display().to_string();
     let copy = |s: &mut Session| {
         rustgis_data::io::with_max_bytes(rustgis_data::io::BYTES_FLOOR, || {
@@ -33593,8 +33601,44 @@ fn a_shapefile_copied_past_the_whole_readers_cap_says_a_record_it_skips() {
     assert_eq!(r["features"], 1, "{r}");
     let layer = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap();
     assert!(!layer.is_streamed() && layer.dataset.features.len() == 1, "copied: {r}");
+    let first = layer.name.clone();
     assert_eq!(left(&s), 1, "{:?}", s.notices);
-    remove_shp(&p);
+    // Copied again beside it, the notice names the new layer, not the one there already.
+    let r = copy(&mut s);
+    let named = s.map().layer(r["layer"].as_u64().unwrap() as u32).unwrap().name.clone();
+    assert_ne!(named, first, "{r}");
+    let said: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).map(|n| n.text.clone()).collect();
+    assert_eq!(said.len(), 2, "{said:?}");
+    assert!(said[1].starts_with(&format!("{named}: 1 row couldn't be read")), "{said:?}");
+}
+
+#[test]
+fn a_geojson_copy_says_its_unreadable_geometry_once() {
+    // The reader says the feature it skips; the copy doesn't say it again.
+    use rustgis_data::loss::LossCode;
+    // Removed however the test ends.
+    struct Gone(std::path::PathBuf);
+    impl Drop for Gone {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let path = std::env::temp_dir().join(format!("rustgis-engine-{}-unreadable-sites.geojson", std::process::id()));
+    let _gone = Gone(path.clone());
+    std::fs::write(
+        &path,
+        r#"{"type":"FeatureCollection","features":[
+            {"type":"Feature","properties":{"n":1},"geometry":{"type":"Point","coordinates":[1,2]}},
+            {"type":"Feature","properties":{"n":2},"geometry":{"type":"Point","coordinates":["x",2]}}]}"#,
+    )
+    .unwrap();
+    for stream in [json!(false), json!(null)] {
+        let mut s = Session::new(Project::default());
+        let r = s.run("layer.addData", &json!({"path": path.display().to_string(), "stream": stream})).unwrap();
+        assert_eq!(r["features"], 1, "{r}");
+        let said: Vec<_> = s.notices.iter().filter(|n| n.loss() == Some(LossCode::DroppedFeature)).map(|n| n.text.clone()).collect();
+        assert_eq!(said.len(), 1, "{stream}: {said:?}");
+    }
 }
 
 #[test]

@@ -445,7 +445,18 @@ pub(crate) fn shp_path(path: &Path, options: ReadOptions<'_>) -> Result<Vec<Laye
         let past = |f: &Path| std::fs::metadata(f).is_ok_and(|m| m.len() > super::max_bytes());
         if past(path) || past(&super::dbf_sidecar(path)) {
             let src = crate::source::shp::ShpSource::open_path_with_encoding(path, name, options.csv.crs, options.encoding)?;
-            return Ok(plain([crate::source::materialize(&src)?]));
+            // A tool reads only the messages: the records skipped are said there.
+            let (ds, mut report) = crate::source::materialize(&src)?;
+            // Its rows are read with the layout read at open: files replaced since are refused, as
+            // the read itself refuses those replaced while it reads.
+            if !crate::source::FeatureSource::same_as_opened(&src)? {
+                return Err(crate::DataError::Format(format!(
+                    "{}: the Shapefile changed on disk while it was read, so it wasn't read whole; try again once nothing is writing to it",
+                    path.display()
+                )));
+            }
+            crate::source::say_skipped(&src, &mut report);
+            return Ok(plain([(ds, report)]));
         }
     }
     Ok(plain([super::read_shapefile_with_encoding(path, name, options.csv.crs, options.encoding)?]))

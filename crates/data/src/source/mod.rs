@@ -2042,6 +2042,19 @@ fn batch_dataset(
     Ok(ds)
 }
 
+/// Says in `report` the rows a whole read of `src` left out that nothing has said yet: those it
+/// skipped while it read, not those it left out at open, which its notes at open say already
+/// (a GeoJSON file's unreadable geometry). A caller that hands a read on as it is, rather than as
+/// Load All Features says it, calls this so the rows aren't left out silently.
+pub fn say_skipped(src: &dyn FeatureSource, report: &mut ReadReport) {
+    let text = match report.skipped.saturating_sub(src.skipped_at_open()) {
+        0 => return,
+        1 => "1 row couldn't be read and was left out".to_string(),
+        n => format!("{n} rows couldn't be read and were left out"),
+    };
+    report.messages.push(crate::loss::Note::loss(crate::loss::LossCode::DroppedFeature, text).prefixed(&src.info().name));
+}
+
 /// What a read says beside its features: rows skipped, values unread or rounded, the source's
 /// notes and the batch's.
 fn batch_report(src: &dyn FeatureSource, batch: Batch) -> ReadReport {

@@ -6816,7 +6816,11 @@ fn add_source_prepared(
                         Origin::Path(path) => Some(*path),
                         _ => None,
                     };
-                    materialize_copy(src.as_ref(), p, path)
+                    // The rows skipped while it was read, said as its other messages are.
+                    materialize_copy(src.as_ref(), p, path).map(|(ds, mut report)| {
+                        rustgis_data::source::say_skipped(src.as_ref(), &mut report);
+                        (ds, report)
+                    })
                 })
                 .map_err(err)?;
             // The record of the file read, kept with the layer: by its whole path, as a relative one
@@ -6858,10 +6862,6 @@ fn add_source_prepared(
             }
             // The source names itself by its file (a DuckDB result's cache file); the layer has the
             // name the user knows. Layers split by type are said by the name they share.
-            // The rows the read skipped, as Load All Features says them ([`super::whole::Unread`]).
-            if report.skipped > 0 {
-                s.say(super::whole::unread_note(&name, report.skipped));
-            }
             if split {
                 named.push((format!("{}: ", info.name), name));
             }
