@@ -35,6 +35,8 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         return;
     }
     assistant::open(app, ui.ctx());
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::assistantstart::drop_held(app, ui);
     let ctx = ui.ctx().clone();
     let busy = app.assistant.busy();
     #[cfg(not(target_arch = "wasm32"))]
@@ -1071,11 +1073,6 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     let focused = ui.memory(|m| m.has_focus(id));
     crate::assistantpictures::poll(app, ui, focused);
     let mut submit = false;
-    if focused {
-        // One still held, as from the button that led here, isn't for this message: it neither sends
-        // it nor, during a reply, adds lines to it.
-        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: true, .. })));
-    }
     if focused && !busy {
         submit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         // Up and Down step through earlier messages while the box holds one of them (or nothing).
@@ -4703,13 +4700,27 @@ pub(crate) mod tests {
         }
     }
 
-    /// An Enter still held from **Start chatting** doesn't send the message that waits in the box, nor
-    /// adds lines to it during a reply.
+    /// Holds `key` for a while, as the keyboard repeats it, and lets it go.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn hold_key(h: &mut egui_kittest::Harness<'static, RustGisApp>, key: egui::Key) {
+        for _ in 0..8 {
+            h.key_down(key);
+            if key == egui::Key::Space {
+                h.event(egui::Event::Text(" ".into()));
+            }
+            h.run_steps(1);
+        }
+        h.key_up(key);
+        h.run_steps(2);
+    }
+
+    /// A key still held from **Start chatting** neither sends the message that waits in the box nor
+    /// adds to it, during a reply too; pressed again, it is the message's.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn enter_held_from_start_chatting_leaves_the_message() {
+    fn a_key_held_from_start_chatting_leaves_the_message() {
         use egui_kittest::kittest::Queryable;
-        for busy in [false, true] {
+        for (key, busy) in [(egui::Key::Enter, false), (egui::Key::Enter, true), (egui::Key::Space, false)] {
             let mut h = chat(Vec::new(), "m");
             let ctx = h.ctx.clone();
             let app = h.state_mut();
@@ -4727,15 +4738,41 @@ pub(crate) mod tests {
             }
             h.get_by_label("Start chatting").focus();
             h.run_steps(2);
-            for _ in 0..4 {
-                h.key_down(egui::Key::Enter);
+            hold_key(&mut h, key);
+            let case = format!("{key:?}, busy: {busy}");
+            assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("assistant_input"))), "{case}");
+            assert_eq!(h.state().assistant.input, "Zoom to", "still being written, {case}");
+            assert_eq!((h.state().assistant.messages().len(), h.state().assistant.busy()), (sent, busy), "nothing was sent, {case}");
+            if busy {
+                // Held in the box itself, it adds lines as before.
+                hold_key(&mut h, key);
+                assert_eq!(h.state().assistant.input.matches('\n').count(), 8, "{case}");
+            } else if key == egui::Key::Enter {
+                h.key_press(key);
                 h.run_steps(2);
+                assert!(h.state().assistant.busy() && h.state().assistant.input.is_empty(), "sent, {case}");
             }
-            h.key_up(egui::Key::Enter);
-            h.run_steps(2);
-            assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("assistant_input"))), "busy: {busy}");
-            assert_eq!(h.state().assistant.input, "Zoom to", "still being written, busy: {busy}");
-            assert_eq!((h.state().assistant.messages().len(), h.state().assistant.busy()), (sent, busy), "nothing was sent");
+        }
+    }
+
+    /// A key held on a button that opens another page doesn't press the one that takes the focus there.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_key_held_from_one_page_presses_nothing_on_the_next() {
+        use egui_kittest::kittest::Queryable;
+        if !in_isolated_settings("assistantpane::tests::a_key_held_from_one_page_presses_nothing_on_the_next") {
+            return;
+        }
+        for key in [egui::Key::Enter, egui::Key::Space] {
+            let (mut h, _) = window_with_settings(&[]);
+            h.get_by_label("Assistant settings").click();
+            h.run_steps(4);
+            for (control, page) in [("Back to choices", "choices"), ("Connect my agent", "connect")] {
+                h.get_by_label(control).focus();
+                h.run_steps(2);
+                hold_key(&mut h, key);
+                assert_eq!(h.state().assistant.start.drawn, page, "{control}, {key:?}");
+            }
         }
     }
 

@@ -31,6 +31,8 @@ pub(crate) struct Start {
     focused: bool,
     /// The first choice takes the keyboard focus.
     focus_first: bool,
+    /// The key that pressed the control another page opened from, while it is held.
+    held: Option<egui::Key>,
 }
 
 /// What the open settings show.
@@ -371,6 +373,32 @@ fn way_back(app: &RustGisApp) -> Option<Way> {
     })
 }
 
+/// Another page has the keyboard: what is held down since before isn't for it.
+fn hold(app: &mut RustGisApp, ui: &Ui) {
+    app.assistant.start.held = ui.input(|i| [egui::Key::Enter, egui::Key::Space].into_iter().find(|key| i.key_down(*key)));
+}
+
+/// Drops the repeats of a key held since before its page opened, until it is released or pressed
+/// again: they would press the page's own button, or go into the message.
+pub(crate) fn drop_held(app: &mut RustGisApp, ui: &Ui) {
+    use egui::{Event, Key};
+    let Some(held) = app.assistant.start.held else { return };
+    let still = ui.input_mut(|i| {
+        if i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, .. } if *key == held)) {
+            return false;
+        }
+        i.events.retain(|e| match e {
+            Event::Key { key, pressed: true, .. } => *key != held,
+            Event::Text(text) => held != Key::Space || text != " ",
+            _ => true,
+        });
+        i.key_down(held)
+    });
+    if !still {
+        app.assistant.start.held = None;
+    }
+}
+
 /// The way back, over the page and always in view.
 pub(crate) fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     // The control that opened the page may be gone with the focus, and Tab would start over at the
@@ -380,6 +408,7 @@ pub(crate) fn bar(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
     let page = shown(app);
     if std::mem::replace(&mut app.assistant.start.drawn, page) != page {
         app.assistant.start.focused = focus;
+        hold(app, ui);
         ui.ctx().request_repaint();
     }
     let Some(way) = way_back(app) else {
@@ -578,6 +607,7 @@ fn provider_page(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens) {
         app.assistant.unsaved = true;
         to_conversation(app);
         // The button is gone, and what comes next is a message.
+        hold(app, ui);
         ui.memory_mut(|m| m.request_focus(egui::Id::unique("assistant_input")));
     }
 }
