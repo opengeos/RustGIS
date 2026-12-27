@@ -34,8 +34,8 @@ Map operations are commands you can script from the command line, Python or the 
     Geodatabases and live PostGIS, MySQL, MariaDB and SQL Server; STAC catalogs, Google Earth
     Engine, Overture Maps and open-data portals; saved connections and QGIS projects. Each layer
     keeps its own coordinate system, site plans in local engineering metres get a map of their
-    own, vertices keep their heights and measures, and whatever a read leaves out or assumes is
-    said with a [loss code](user-guide/loss-codes.md).
+    own, vertices keep their heights and measures where [the format's support](user-guide/data-formats.md)
+    allows, and whatever a read leaves out or assumes is said with a [loss code](user-guide/loss-codes.md).
     [Data](user-guide/data.md) · [Web Data](user-guide/web-data.md) · [Formats](user-guide/data-formats.md)
 
 -   **Cartography and 3D**
