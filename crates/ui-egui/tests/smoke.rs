@@ -2010,6 +2010,33 @@ fn every_tab_pane_and_dialog_renders() {
 /// Plugins are loaded for the whole process, so the tests that look at them take turns.
 static PLUGINS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Scrolling one tab leaves the others at their first group, and keeps its own place (#5941).
+#[test]
+fn each_ribbon_tab_keeps_its_own_scroll_position() {
+    let _turn = PLUGINS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut h = harness();
+    h.set_size(egui::vec2(900.0, 600.0));
+    let open = |h: &mut egui_kittest::Harness<'_, RustGisApp>, tab: &str| {
+        h.state_mut().ui.tab = tab.into();
+        for _ in 0..4 {
+            h.step();
+        }
+    };
+    open(&mut h, "View");
+    h.get_by_label("Scroll the ribbon right").click();
+    for _ in 0..4 {
+        h.step();
+    }
+    let _ = h.get_by_label("Scroll the ribbon left");
+    open(&mut h, "Analyze");
+    let _ = h.get_by_label("Scroll the ribbon right");
+    assert!(h.query_by_label("Scroll the ribbon left").is_none(), "Analyze was never scrolled");
+    // A tab that fits doesn't lose the place of one that doesn't.
+    open(&mut h, "Help");
+    open(&mut h, "View");
+    let _ = h.get_by_label("Scroll the ribbon left");
+}
+
 #[test]
 fn a_ribbon_wider_than_the_window_scrolls_with_arrow_buttons() {
     // A plugin's tab, added or removed by a test running alongside, would change the tab strip.
@@ -4771,7 +4798,7 @@ fn service_features_are_read_in_protocol_buffer_pages() {
         format!("{layer}/query?where=1%3D1&outFields=*&resultOffset={offset}&resultRecordCount=2&orderByFields=OBJECTID&f=pbf")
     };
     let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "supportedQueryFormats": "JSON, geoJSON, PBF",
-        "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
+        "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}]})
     .to_string();
     let server = Server::new(vec![
         Route::new(layer, &described),
@@ -4804,7 +4831,7 @@ fn a_service_layer_from_the_app_comes_in_with_its_services_symbology() {
     use rustgis_ui_egui::rustgis_engine::map::{Renderer, Rgba, symbology::Marker};
     let layer = "/arcgis/rest/services/P/FeatureServer/0";
     let described = json!({"currentVersion": 11.5, "maxRecordCount": 2, "supportedQueryFormats": "JSON, geoJSON, PBF",
-        "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}],
+        "hasZ": false, "hasM": false, "advancedQueryCapabilities": {"supportsPagination": true}, "fields": [{"name": "OBJECTID", "type": "esriFieldTypeOID"}],
         "drawingInfo": {"renderer": {"type": "simple", "symbol": {"type": "esriSMS", "style": "esriSMSTriangle", "color": [0, 112, 255, 255], "size": 12}},
             "transparency": 40}})
     .to_string();

@@ -20,6 +20,7 @@ pub mod control;
 pub mod convert;
 pub mod density;
 pub mod dggs;
+pub(crate) mod extent_index;
 pub mod findings;
 pub mod geodesic;
 pub mod georef;
@@ -152,6 +153,84 @@ pub struct ParamSpec {
     pub help: &'static str,
 }
 
+/// The rows a tool selects, a bit a row: about 15.5 MiB for 130 million rows, where their numbers
+/// would take 1 GiB.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RowBitmap {
+    words: Vec<u64>,
+    selected: usize,
+}
+
+impl RowBitmap {
+    /// No rows.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Room for rows `0..new_len`, its growth charged to `kept` when it is kept across a run's
+    /// pieces, or an error when the memory isn't there.
+    pub fn try_grow(&mut self, new_len: usize, kept: Option<&rustgis_data::memory::Kept>) -> Result<(), String> {
+        const NO_ROOM: &str = "not enough memory to hold the selection bitmap; filter or clip the layer first";
+        let need = new_len.div_ceil(64);
+        if let Some(extra) = need.checked_sub(self.words.len()).filter(|&e| e > 0) {
+            match kept {
+                Some(kept) => kept.reserve(&mut self.words, extra, NO_ROOM)?,
+                None => self.words.try_reserve(extra).map_err(|_| NO_ROOM.to_string())?,
+            }
+            self.words.resize(need, 0);
+        }
+        Ok(())
+    }
+
+    /// Selects `row`, which [`Self::try_grow`] made room for (a row past that is ignored).
+    #[inline]
+    pub fn set(&mut self, row: usize) {
+        let word = row >> 6;
+        let mask = 1u64 << (row & 63);
+        if let Some(slot) = self.words.get_mut(word)
+            && (*slot & mask) == 0
+        {
+            *slot |= mask;
+            self.selected += 1;
+        }
+    }
+
+    /// How many rows are selected.
+    #[inline]
+    pub fn count_ones(&self) -> usize {
+        self.selected
+    }
+
+    /// The bytes it holds.
+    #[inline]
+    pub fn storage_bytes(&self) -> usize {
+        self.words.len().saturating_mul(std::mem::size_of::<u64>())
+    }
+
+    /// The selected rows, ascending.
+    pub fn iter_ones(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(wi, &word)| {
+            let mut w = word;
+            let base = wi << 6;
+            std::iter::from_fn(move || {
+                if w == 0 {
+                    return None;
+                }
+                let tz = w.trailing_zeros() as usize;
+                w &= w - 1;
+                Some(base + tz)
+            })
+        })
+    }
+
+    /// The selected rows' numbers, ascending.
+    pub fn to_vec(&self) -> Vec<usize> {
+        let mut out = Vec::with_capacity(self.selected);
+        out.extend(self.iter_ones());
+        out
+    }
+}
+
 /// What a tool produced.
 #[derive(Clone, Debug)]
 pub enum Output {
@@ -159,6 +238,9 @@ pub enum Output {
     Layer(Dataset),
     /// Rows to select in an existing layer.
     Selection { layer: String, rows: Vec<usize> },
+    /// Rows to select in an existing layer read in pieces, a bit a row: such a layer can have
+    /// more rows than their numbers would fit in memory.
+    SelectionBitmap { layer: String, rows: RowBitmap },
     /// An existing layer's dataset replaced (e.g. new fields).
     Update { layer: String, dataset: Dataset },
     /// A standalone table.
@@ -226,6 +308,11 @@ pub trait Inputs {
     fn project_crs(&self) -> Option<rustgis_data::raster::Crs> {
         None
     }
+    /// The standalone tables' names. A table output of one of these names replaces that table, so a
+    /// tool naming tables of its own keeps off them.
+    fn table_names(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// A standalone table by its id: an input given as a number, which no name is taken for.
     fn table(&self, _id: u32) -> Option<&Dataset> {
         None
@@ -237,6 +324,19 @@ pub trait Inputs {
     /// The rows of a layer a tool reads: its selection, and the features its definition query
     /// keeps. Empty means every row.
     fn selection(&self, layer: &str) -> &[usize];
+    /// Whether `layer` has a row restriction that admits no rows (such as one input of Merge
+    /// lying wholly outside the environment's extent), so an empty [`Inputs::selection`] means
+    /// no rows rather than every row.
+    fn is_empty_selection(&self, _layer: &str) -> bool {
+        false
+    }
+    /// The rows of `layer` inside the environment's extent, for an input they are kept apart from
+    /// [`Inputs::selection`] for: one read whatever is selected or queried (`countPoints`'s
+    /// `polygons`), or Tabulate Intersection's zones where the same layer is its classes, which stay
+    /// whole. Empty means no environment extent restricts the layer.
+    fn extent_rows(&self, _layer: &str) -> &[usize] {
+        &[]
+    }
     /// The rows of a layer a tool told to read every feature whatever is selected reads (Check
     /// Geometry's `selectedOnly: false`): those its definition query keeps. Empty means every row,
     /// as where there is no definition query.
@@ -249,6 +349,12 @@ pub trait Inputs {
     /// gives the layer with no features, its fields and system as whole. `None` where the layer
     /// is read whole, as by default. An error of `visit`'s ends the read and is returned.
     fn pieces(&self, _layer: &str, _visit: &mut dyn FnMut(&Dataset) -> Result<(), String>) -> Option<Result<(), String>> {
+        None
+    }
+    /// The one budget a run reading a layer in pieces ([`Inputs::pieces`]) charges what it keeps
+    /// across them to, shared with what the inputs keep of the pieces themselves (the read rows'
+    /// ids). `None` where nothing is read in pieces; a tool then plans its own.
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
         None
     }
     /// The rings that loop around a pole in the pieces [`Inputs::pieces`] gave of `layer`, and the
@@ -350,6 +456,7 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "joinField",
     "selectByAttributes",
     "exportFeatures",
+    "setValuesToNull",
     "polygonToLine",
     "splitLineAtVertices",
     "featureEnvelopeToPolygon",
@@ -379,6 +486,8 @@ const OWN_SYSTEM_TOOLS: &[&str] = &[
     "simplify",
     "pointsAlongLines",
     "near",
+    // Arcs drawn in the system's own plane, their height flat there.
+    "bendLines",
     // Grids and zones on rasters, from the system's own coordinates (#2032 C2e-4).
     "lidarGrid",
     "idwInterpolation",
@@ -980,7 +1089,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
                 OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
             })
             .collect(),
-        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
     if made.is_empty() {
         return Ok(r);
@@ -1012,7 +1121,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
     let mut seen_rows = 0usize;
     for ds in &made {
         for row in ds.features.rows() {
-            if seen_rows > 0 && seen_rows % 4096 == 0 {
+            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                 control::check()?;
             }
             seen_rows += 1;
@@ -1021,7 +1130,7 @@ fn with_zm_note(result: Result<ToolResult, String>, spec: &ToolSpec, inputs: &Lo
                 r.losses.extend(as_areas);
                 return Ok(r);
             }
-            shaped |= row.geometry().is_some();
+            shaped |= row.has_geometry();
         }
     }
     if !shaped {
@@ -1084,7 +1193,7 @@ fn with_vertical_system(
                 OutputLayer::Raster { .. } | OutputLayer::Table(_) => None,
             })
             .collect(),
-        Output::Selection { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
+        Output::Selection { .. } | Output::SelectionBitmap { .. } | Output::Table(_) | Output::File { .. } => Vec::new(),
     };
     let mut recorded = false;
     for ds in made {
@@ -1223,33 +1332,43 @@ impl<'a> LoopsRead<'a> {
     fn contributing(&self, spec: &ToolSpec, p: &Value) -> Vec<Contributing<'a>> {
         let mut reads: Vec<Contributing<'a>> = Vec::new();
         let ignored_selection = spec.id == "checkGeometry" && p.get("selectedOnly").and_then(Value::as_bool) == Some(false);
-        let mut push = |key: SourceKey, ds: Option<&'a Dataset>, selected: &'a [usize], all_rows: bool| {
-            let these = (!selected.is_empty() && !all_rows).then_some(selected);
-            match reads.iter_mut().find(|read| read.key == key) {
+        let mut push =
+            |key: SourceKey, ds: Option<&'a Dataset>, these: Option<&'a [usize]>| match reads.iter_mut().find(|read| read.key == key) {
                 Some(read) => match (read.rows.as_mut(), these) {
                     (Some(rows), Some(these)) => rows.to_mut().extend_from_slice(these),
                     (Some(_), None) => read.rows = None,
                     (None, _) => {}
                 },
                 None => reads.push(Contributing { key, ds, rows: these.map(Into::into) }),
+            };
+        let some = |rows: &'a [usize]| (!rows.is_empty()).then_some(rows);
+        let rows_of = |name: &str, all_rows: bool| {
+            if all_rows {
+                some(self.inner.extent_rows(name))
+            } else if ignored_selection {
+                some(self.inner.query_rows(name))
+            } else if self.inner.is_empty_selection(name) {
+                Some(&[][..])
+            } else {
+                some(self.inner.selection(name))
             }
         };
-        let rows_of = |name: &str| if ignored_selection { self.inner.query_rows(name) } else { self.inner.selection(name) };
         for param in spec.params.iter().filter(|param| contributes_geometry(spec, param.name, p)) {
             let Some(val) = p.get(param.name) else { continue };
             let all_rows = reads_all_rows(spec.id, param.name);
             match param.kind {
                 ParamKind::Layer | ParamKind::PolygonLayer | ParamKind::PointLayer | ParamKind::LineLayer | ParamKind::VectorLayer => {
                     if let Some(name) = val.as_str() {
-                        push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name), all_rows);
+                        push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name, all_rows));
                     } else if let Some(id) = val.as_u64().and_then(|id| u32::try_from(id).ok()) {
-                        push(SourceKey::Table(id), self.inner.table(id), self.inner.table_selection(id), all_rows);
+                        let these = if all_rows { None } else { some(self.inner.table_selection(id)) };
+                        push(SourceKey::Table(id), self.inner.table(id), these);
                     }
                 }
                 ParamKind::VectorLayers => {
                     if let Ok(names) = layer_list(val) {
                         for name in names {
-                            push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name), all_rows);
+                            push(SourceKey::Layer(name.to_ascii_lowercase()), self.inner.dataset(name), rows_of(name, all_rows));
                         }
                     }
                 }
@@ -1302,7 +1421,7 @@ impl<'a> LoopsRead<'a> {
                 match rows {
                     None => {
                         for row in 0..ds.features.len() {
-                            if seen_rows > 0 && seen_rows % 4096 == 0 {
+                            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                                 control::check()?;
                             }
                             seen_rows += 1;
@@ -1314,7 +1433,7 @@ impl<'a> LoopsRead<'a> {
                         rows.sort_unstable();
                         rows.dedup();
                         for row in rows {
-                            if seen_rows > 0 && seen_rows % 4096 == 0 {
+                            if seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                                 control::check()?;
                             }
                             seen_rows += 1;
@@ -1346,6 +1465,9 @@ impl Inputs for LoopsRead<'_> {
     fn project_crs(&self) -> Option<rustgis_data::raster::Crs> {
         self.inner.project_crs()
     }
+    fn table_names(&self) -> Vec<String> {
+        self.inner.table_names()
+    }
     fn table(&self, id: u32) -> Option<&Dataset> {
         self.inner.table(id)
     }
@@ -1354,6 +1476,12 @@ impl Inputs for LoopsRead<'_> {
     }
     fn selection(&self, layer: &str) -> &[usize] {
         self.inner.selection(layer)
+    }
+    fn is_empty_selection(&self, layer: &str) -> bool {
+        self.inner.is_empty_selection(layer)
+    }
+    fn extent_rows(&self, layer: &str) -> &[usize] {
+        self.inner.extent_rows(layer)
     }
     fn query_rows(&self, layer: &str) -> &[usize] {
         self.inner.query_rows(layer)
@@ -1365,7 +1493,7 @@ impl Inputs for LoopsRead<'_> {
         // as other areas.
         let count_piece = |piece: &Dataset, given: Option<&Dataset>, zm: &mut ZmRows, seen_rows: &mut usize| -> Result<(), String> {
             for (i, row) in piece.features.rows().enumerate() {
-                if *seen_rows > 0 && *seen_rows % 4096 == 0 {
+                if *seen_rows > 0 && seen_rows.is_multiple_of(4096) {
                     control::check()?;
                 }
                 *seen_rows += 1;
@@ -1410,6 +1538,9 @@ impl Inputs for LoopsRead<'_> {
             counts.push((key, (rings, features)));
         }
         done
+    }
+    fn kept(&self) -> Option<&rustgis_data::memory::Kept> {
+        self.inner.kept()
     }
     fn pieces_pole_loops(&self, layer: &str) -> Option<(usize, usize)> {
         // What the pieces this read left around a pole; the inputs' own count, of the pieces as
@@ -1547,8 +1678,12 @@ fn pole_loop_note(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value, read: impl Fn
         if !read(&ds.name) {
             continue;
         }
-        let selected = inputs.selection(name);
-        let these = if selected.is_empty() || reads_all_rows(spec.id, param.name) { None } else { Some(selected.to_vec()) };
+        let all_rows = reads_all_rows(spec.id, param.name);
+        if !all_rows && inputs.is_empty_selection(name) {
+            continue;
+        }
+        let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+        let these = if selected.is_empty() { None } else { Some(selected.to_vec()) };
         match reads.iter_mut().find(|(s, ..)| std::ptr::eq(*s, ds)) {
             Some((_, rows, _)) => match (rows.as_mut(), these) {
                 (Some(rows), Some(these)) => rows.extend(these),
@@ -1608,8 +1743,12 @@ fn validate_pole_inputs(spec: &ToolSpec, inputs: &dyn Inputs, p: &Value) -> Resu
             if let Some(name) = p.get(param.name).and_then(Value::as_str)
                 && let Some(ds) = inputs.dataset(name)
             {
-                let selected = inputs.selection(name);
-                if selected.is_empty() || reads_all_rows(spec.id, param.name) {
+                let all_rows = reads_all_rows(spec.id, param.name);
+                if !all_rows && inputs.is_empty_selection(name) {
+                    continue;
+                }
+                let selected = if all_rows { inputs.extent_rows(name) } else { inputs.selection(name) };
+                if selected.is_empty() {
                     validate_latitudes(ds, 0..ds.features.len())?;
                 } else {
                     validate_latitudes(ds, selected.iter().copied())?;
@@ -1630,8 +1769,8 @@ fn latitudes_past(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Item = usi
     rows.into_iter()
         .filter(|&row| {
             let mut invalid = false;
-            if let Some(g) = ds.features.geometry(row) {
-                g.for_each_coord(|c| invalid |= c.y.abs() > 90.0);
+            if let Some(f) = ds.features.row(row) {
+                f.for_each_coord(|c| invalid |= c.y.abs() > 90.0);
             }
             invalid
         })

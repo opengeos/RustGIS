@@ -796,17 +796,16 @@ pub(crate) fn list(map: &rustgis_map::Map, package: &str) -> Result<Option<Chang
 /// source and of the package's map, the rest as large as the changes.
 pub(crate) fn apply(s: &mut Session, ai: usize, edited: &rustgis_map::Map, changes: &Changes) -> Result<serde_json::Value, String> {
     // The features that lost their heights and measures to a shape from the field without any, and
-    // the versions that lost. Said and kept however it ends, as what was written before a failure
-    // may be kept.
+    // the versions that lost. A return that fails is undone whole, so it has none to say or keep.
     let mut drops = rustgis_data::ZmDrops::default();
     let mut lost = Vec::new();
-    let (name, synced) = s.project.offline_areas.get(ai).map(|a| (a.name.clone(), a.synced)).unwrap_or_default();
-    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost);
-    super::workspace::keep_conflicts(s, ai, synced, lost);
+    let name = s.project.offline_areas.get(ai).map(|a| a.name.clone()).unwrap_or_default();
+    let done = apply_counting(s, ai, edited, changes, &mut drops, &mut lost)?;
+    super::workspace::keep_conflicts(s, ai, lost);
     if let Some(said) = drops.note(&format!("Offline area '{name}'")) {
         s.say(said);
     }
-    done
+    Ok(done)
 }
 
 /// [`apply`], counting into `drops` the features whose heights and measures it dropped, and adding
@@ -987,7 +986,7 @@ fn apply_counting(
             };
             let (mut changed, mut values, mut shape) = (false, Vec::new(), None);
             // Home's shape is made ready to keep before anything of the feature is written, as one
-            // that can't be kept refuses the return, and a plugin's isn't undone.
+            // that can't be kept refuses the return.
             let mut moved = None;
             if let Some(was) = g.shape()? {
                 let new = theirs.features.row(p).and_then(RowRef::shape);
@@ -1036,7 +1035,7 @@ fn apply_counting(
             let Some(row) = at.get(&g.id).and_then(|r| sl.dataset.features.row(*r)) else { continue };
             let same_place = g.shape()?.is_none_or(|was| match was {
                 Some(was) => row.geometry() == Some(was.geometry()) && row.zm() == was.zm(),
-                None => row.geometry().is_none(),
+                None => !row.has_geometry(),
             });
             let same_values =
                 g.values.iter().all(|(field, was)| home_fields.get(&field.to_ascii_lowercase()).is_none_or(|j| row.value(*j) == was));
@@ -1103,11 +1102,7 @@ fn apply_counting(
 /// Refuses, naming it, a feature `touched` names whose shape `own` holds but its conversion to
 /// longitude/latitude, `lonlat` (row for row), left out: one of its places can't be given there.
 fn unplaced_touched(own: &rustgis_data::Dataset, lonlat: &rustgis_data::Dataset, touched: &HashSet<u64>) -> Result<(), String> {
-    match own
-        .features
-        .rows()
-        .zip(lonlat.features.rows())
-        .find(|(o, l)| touched.contains(&o.id()) && o.geometry().is_some() && l.geometry().is_none())
+    match own.features.rows().zip(lonlat.features.rows()).find(|(o, l)| touched.contains(&o.id()) && o.has_geometry() && !l.has_geometry())
     {
         Some((o, _)) => {
             Err(format!("feature {} has a place in {} that can't be given in longitude/latitude", o.id(), own.coord_crs().label()))

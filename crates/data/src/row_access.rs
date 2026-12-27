@@ -48,6 +48,15 @@ fn same_places(a: &Geometry, b: &Geometry) -> bool {
     same && at.next().is_none()
 }
 
+/// What became of a layer row's heights and measures in a save ([`Feature::take_left_out_zm`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftOutZm {
+    /// Some are gone from the row, or others are in their place.
+    pub lost: bool,
+    /// Some the table wasn't given stay in the layer's row.
+    pub stays: bool,
+}
+
 impl Feature {
     /// A standalone row of id `id`, `geometry` and the values `attrs` in field order: a row a
     /// tool builds for its output, before [`Features::push_row`] stores it.
@@ -74,32 +83,35 @@ impl Feature {
         (self.geometry, self.zm) = Shape::into_feature(shape);
     }
 
-    /// Gives the feature the heights `row` has and the feature lacks, and the same of measures: for
-    /// a row read back from a table that holds none, beside the layer's own, which the table's lack
-    /// of them doesn't change. Only when each vertex is where `row` has it, to the rounding of a
-    /// conversion into the table's system and back: a trigger can have moved them or put them in
-    /// another order. Whether a value of `row`'s was left out, for the caller to say.
+    /// For a row read back from a table after a save of the layer's `row`: gives it the heights of
+    /// `row` where the first of `left_out` says the table was given none, and the measures where the
+    /// second does, as the table's lack of them doesn't change the layer's. Only when `as_saved`,
+    /// its stored geometry being the one the save wrote or left: any other is taken as the table has
+    /// it. Each vertex must still be where `row` has it, to the rounding of a conversion into the
+    /// table's system and back, as another program can have changed a row the save didn't write.
+    /// Returns what became of `row`'s values, found by comparing the two, whatever did it.
     #[must_use]
-    pub fn take_missing_zm(&mut self, row: RowRef<'_>) -> bool {
-        let Some(had) = row.zm() else { return false };
+    pub fn take_left_out_zm(&mut self, row: RowRef<'_>, left_out: (bool, bool), as_saved: bool) -> LeftOutZm {
+        fn valued(list: &&[f64]) -> bool {
+            list.iter().any(|v| !v.is_nan())
+        }
+        let Some(had) = row.zm() else { return LeftOutZm::default() };
+        let same = as_saved && matches!((&self.geometry, row.geometry()), (Some(own), Some(before)) if same_places(own, before));
         let own = self.zm();
         let (own_z, own_m) = (own.and_then(Zm::z), own.and_then(Zm::m));
-        let missing = |own: Option<&[f64]>, had: Option<&[f64]>| own.is_none() && had.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
-        if !missing(own_z, had.z()) && !missing(own_m, had.m()) {
-            return false;
-        }
-        let shape = match (&self.geometry, row.geometry()) {
-            (Some(geometry), Some(before)) if same_places(geometry, before) => {
-                let list = |own: Option<&[f64]>, had: Option<&[f64]>| own.or(had).map(<[f64]>::to_vec);
-                Zm::new(list(own_z, had.z()), list(own_m, had.m())).and_then(|zm| Shape::with_zm(geometry.clone(), zm)).ok()
+        let z = had.z().filter(|z| same && left_out.0 && own_z.is_none() && valued(z));
+        let m = had.m().filter(|m| same && left_out.1 && own_m.is_none() && valued(m));
+        let mut stays = false;
+        if z.is_some() || m.is_some() {
+            let list = |own: Option<&[f64]>, taken: Option<&[f64]>| own.or(taken).map(<[f64]>::to_vec);
+            let zm = Zm::new(list(own_z, z), list(own_m, m)).ok();
+            let shape = self.geometry.clone().zip(zm).and_then(|(g, zm)| Shape::with_zm(g, zm).ok());
+            stays = shape.is_some();
+            if stays {
+                self.set_shape(shape);
             }
-            _ => None,
-        };
-        let lost = shape.is_none();
-        if let Some(shape) = shape {
-            self.set_shape(Some(shape));
         }
-        lost
+        LeftOutZm { lost: had.lost_in(self.zm()), stays }
     }
 
     /// Borrows a standalone feature as a row, for callers reading a source batch.
@@ -151,6 +163,57 @@ impl<'a> RowRef<'a> {
         match self.at {
             At::Row(f) => f.zm(),
             At::Part(p, i) => p.geoms.get(i).and_then(Option::as_ref).and_then(Shape::zm),
+        }
+    }
+
+    // What a whole-layer pass reads of a row's geometry without needing the geometry itself: a
+    // layer can keep its geometry in a form these read in place (#3903), where a `&Geometry`
+    // would have to be built for each row.
+
+    /// Whether the row has a geometry.
+    #[inline]
+    pub fn has_geometry(self) -> bool {
+        match self.at {
+            At::Row(f) => f.geometry.is_some(),
+            At::Part(p, i) => p.geoms.get(i).is_some_and(Option::is_some),
+        }
+    }
+
+    /// Whether the row's geometry has heights or measures.
+    #[inline]
+    pub fn has_zm(self) -> bool {
+        self.zm().is_some()
+    }
+
+    /// The kind of the row's geometry, `None` without one ([`Geometry::kind`]).
+    #[inline]
+    pub fn kind(self) -> Option<crate::GeometryType> {
+        self.geometry().map(Geometry::kind)
+    }
+
+    /// Whether the row's geometry is a multipoint, which a point layer's writers store apart.
+    #[inline]
+    pub fn is_multi_point(self) -> bool {
+        matches!(self.geometry(), Some(Geometry::MultiPoint(_)))
+    }
+
+    /// The box around the row's vertices, empty without a geometry ([`Geometry::extent`]).
+    #[inline]
+    pub fn extent(self) -> rustgis_geom::Extent {
+        self.geometry().map_or(rustgis_geom::Extent::EMPTY, Geometry::extent)
+    }
+
+    /// How many vertices the row's geometry has, 0 without one.
+    #[inline]
+    pub fn coord_count(self) -> usize {
+        self.geometry().map_or(0, Geometry::coord_count)
+    }
+
+    /// Calls `f` with each vertex of the row's geometry, in [`Geometry::for_each_coord`]'s order.
+    #[inline]
+    pub fn for_each_coord(self, f: impl FnMut(crate::Coord)) {
+        if let Some(g) = self.geometry() {
+            g.for_each_coord(f);
         }
     }
 
@@ -525,6 +588,12 @@ impl Features {
         self.row(row).and_then(RowRef::geometry)
     }
 
+    /// Whether row `row` exists and has a geometry, without reading the geometry.
+    #[inline]
+    pub fn has_geometry(&self, row: usize) -> bool {
+        self.row(row).is_some_and(RowRef::has_geometry)
+    }
+
     /// Field `field`'s value in every row, in order (Null where a row has none): what a whole-column
     /// read (a statistic, a renderer's classes) gets without visiting other fields.
     pub fn column(&self, field: usize) -> impl ExactSizeIterator<Item = ValueRef<'_>> + DoubleEndedIterator + Clone + '_ {
@@ -556,7 +625,7 @@ impl Features {
 
     /// Whether any row's geometry has heights or measures.
     pub fn any_zm(&self) -> bool {
-        self.rows().any(|row| row.zm().is_some())
+        self.rows().any(RowRef::has_zm)
     }
 
     /// Sets row `row`'s geometry in x and y, returning the one it replaced; `None`, and nothing
@@ -1458,6 +1527,48 @@ mod tests {
         assert_eq!(f.column(0).map(|v| v.to_string()).collect::<Vec<_>>(), ["a", "b", "c"]);
         assert_eq!(f.rows().rev().map(|r| r.id()).collect::<Vec<_>>(), [3, 2, 1]);
         assert_eq!(f.to_rows(), ds.features.to_vec());
+    }
+
+    #[test]
+    fn shape_readers_match_the_geometry_in_both_kinds_of_row() {
+        let c = rustgis_geom::Coord::new;
+        let shapes = [
+            None,
+            Some(Geometry::Point(c(1.0, 2.0))),
+            Some(Geometry::MultiPoint(vec![c(0.0, 0.0), c(-3.0, 5.0)])),
+            Some(Geometry::Line(vec![vec![c(0.0, 0.0), c(2.0, 1.0)], vec![c(4.0, -1.0), c(5.0, 0.0), c(6.0, 6.0)]])),
+            Some(Geometry::Polygon(vec![vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(1.0, 1.0), c(0.0, 0.0)]]])),
+            Some(Geometry::Line(Vec::new())),
+        ];
+        let mut ds = Dataset::new("t", GeometryType::Polyline, Vec::new());
+        for g in &shapes {
+            ds.push(g.clone(), Vec::new());
+        }
+        // The polygon has heights, a row beside it hasn't: each reads as its own.
+        let tall = crate::Zm::new(Some(vec![1.0, 2.0, 3.0, 1.0]), None).unwrap();
+        let polygon = crate::Shape::with_zm(shapes[4].clone().unwrap(), tall).unwrap();
+        ds.features.set_shape(4, Some(polygon), &mut crate::ZmDrops::default()).unwrap();
+        let rows = ds.features.to_rows();
+        for (r, g) in shapes.iter().enumerate() {
+            let in_part = ds.features.row(r).unwrap();
+            let own = rows[r].as_row();
+            for row in [in_part, own] {
+                assert_eq!(row.has_geometry(), g.is_some(), "row {r}");
+                assert_eq!(ds.features.has_geometry(r), g.is_some(), "row {r}");
+                assert_eq!(row.kind(), g.as_ref().map(Geometry::kind), "row {r}");
+                assert_eq!(row.is_multi_point(), matches!(g, Some(Geometry::MultiPoint(_))), "row {r}");
+                assert_eq!(row.extent(), g.as_ref().map_or(rustgis_geom::Extent::EMPTY, Geometry::extent), "row {r}");
+                assert_eq!(row.coord_count(), g.as_ref().map_or(0, Geometry::coord_count), "row {r}");
+                let (mut walked, mut want) = (Vec::new(), Vec::new());
+                row.for_each_coord(|p| walked.push(p));
+                if let Some(g) = g {
+                    g.for_each_coord(|p| want.push(p));
+                }
+                assert_eq!(walked, want, "row {r}");
+                assert_eq!((row.has_zm(), row.zm().is_some()), (r == 4, r == 4), "row {r}");
+            }
+        }
+        assert!(!ds.features.has_geometry(shapes.len()), "past the end");
     }
 
     #[test]

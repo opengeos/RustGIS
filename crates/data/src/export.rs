@@ -203,6 +203,7 @@ impl<'a> DatasetChunkSource<'a> {
             indexed: false,
             notes: crate::loss::Notes::new(),
             zm_dropped: false,
+            crs_block: None,
         };
         Self { ds, info, order: None }
     }
@@ -421,10 +422,12 @@ fn write_chunks_as(
     let mut beyond_web_mercator = 0usize;
     let mut unplaced = 0usize;
     let mut null_numbers = 0usize;
-    let zm_held = crate::ZmHeld::of(ext);
+    let zm_held = if matches!(ext, "parquet" | "geoparquet") { layout.zm_held() } else { crate::ZmHeld::of(ext) };
     // Features whose heights or measures the format leaves out, and those with heights at some of
     // their vertices only.
     let (mut zm_left_out, mut in_part) = (0usize, 0usize);
+    // Whether any had a height, whose vertical system the file may have no place for.
+    let mut heights = false;
     let mut csv = crate::io::CsvLosses::default();
     let mut text = crate::io::TextLosses::default();
     let mut unread_dates = Vec::new();
@@ -459,7 +462,7 @@ fn write_chunks_as(
         beyond_web_mercator = 0;
         unplaced = 0;
         null_numbers = 0;
-        (zm_left_out, in_part) = (0, 0);
+        (zm_left_out, in_part, heights) = (0, 0, false);
         csv = crate::io::CsvLosses::default();
         text = crate::io::TextLosses::default();
         utc_dates.clear();
@@ -542,6 +545,7 @@ fn write_chunks_as(
             }
             // Of the geometries that are written.
             in_part = in_part.saturating_add(zm_held.heights_in_part(chunk.iter().map(Feature::as_row)));
+            heights = heights || (zm_held != crate::ZmHeld::Neither && chunk.iter().map(Feature::as_row).any(crate::has_height));
             total = total.saturating_add(chunk.len());
             null_numbers = null_numbers.saturating_add(numbers_written_as_null(chunk.iter().map(Feature::as_row), &layer.fields, ext));
             if ext == "csv" {
@@ -593,6 +597,7 @@ fn write_chunks_as(
     };
     let mut feed = |add: &mut dyn FnMut(&[Feature]) -> Result<()>| feed_owned(true, &mut |chunk| add(&chunk));
     let mut table = None;
+    let file_crs = crate::file_crs::FileCrs::of(layer, crs);
     let mut unfit = Vec::new();
     let mut date_messages = Vec::new();
     let (mut format_notes, mut declaration_changes) = (crate::loss::Notes::new(), crate::io::DeclarationChanges::Unchanged);
@@ -614,7 +619,8 @@ fn write_chunks_as(
         #[cfg(not(target_arch = "wasm32"))]
         "gpkg" => {
             // Every feature is written: one of another kind makes the column GEOMETRY.
-            table = Some(crate::source::gpkg::write_features_in(&layer.name, geometry_type, &layer.fields, path, crs, gpkg, &mut feed)?);
+            table =
+                Some(crate::source::gpkg::write_features_in(&layer.name, geometry_type, &layer.fields, path, &file_crs, gpkg, &mut feed)?);
             0
         }
         #[cfg(target_arch = "wasm32")]
@@ -635,11 +641,11 @@ fn write_chunks_as(
             Ok::<_, DataError>(0)
         })?,
         "fgb" => write_atomic_with(path, |out| {
-            crate::source::fgb::write_features(&layer.name, geometry_type, &layer.fields, crs, out, &mut feed)
+            crate::source::fgb::write_features(&layer.name, geometry_type, &layer.fields, file_crs.clone(), out, &mut feed)
         })?,
         _ => write_atomic_with(path, |out| {
             let (_, counts, messages) =
-                crate::source::parquet::write_features_laid(layout, geometry_type, &layer.fields, crs, out, &mut feed)?;
+                crate::source::parquet::write_features_laid(layout, geometry_type, &layer.fields, file_crs.clone(), out, &mut feed)?;
             unfit = counts;
             date_messages = messages;
             Ok::<_, DataError>(0)
@@ -653,6 +659,7 @@ fn write_chunks_as(
     }
     format_notes.extend(crate::zm_left_out_of(&layer.name, zm_left_out, &path.to_string_lossy(), zm_held));
     format_notes.extend(crate::heights_in_part_of(&layer.name, in_part, &path.to_string_lossy()));
+    format_notes.extend(crate::vertical_left_out_of(layer, usize::from(heights), &path.to_string_lossy(), crs, zm_held));
     Ok((
         Exported {
             written,

@@ -249,6 +249,8 @@ impl Session {
                 | "table.statistics"
                 | "info.chart"
                 | "data.similar"
+                | "data.profile"
+                | "data.explore"
                 | "raster.imageGrid"
                 | "raster.spectral"
                 | "raster.scaled"
@@ -347,8 +349,9 @@ impl Session {
         };
         // A project's import makes a map of its own: the user's own lands whichever map is shown by
         // then, as a tool's project-wide output does, with every other check of its owner (#3120).
-        // An open replaces every map, and keeping field-package rows belongs to the whole project.
-        let project_wide = matches!(command, "project.importQgis" | "project.open" | "offline.keepRows") && owner.native_tool_owner();
+        // An open replaces every map, field-package rows are project-wide, and sign-in owns no map.
+        let project_wide =
+            matches!(command, "project.importQgis" | "project.open" | "offline.keepRows" | "ee.signIn") && owner.native_tool_owner();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.with_deferred_downloads(|s| {
                 s.command_epilogue(command, &params, |s| {
@@ -1049,6 +1052,23 @@ impl Session {
                         };
                         if !matches {
                             return Err("the planned dataset was not produced by its approved tool".into());
+                        }
+                    }
+                    Target::MadeDataset { map, name } => {
+                        let layer = self
+                            .project
+                            .maps
+                            .iter()
+                            .find(|m| m.instance_id() == *map)
+                            .and_then(|m| m.layer_by_name(name).map(|l| LayerKey::of(m, l)));
+                        let made = match layer {
+                            Some(key) => cursor.made_layers.contains(&key),
+                            None => crate::project::find_table(&self.project.tables, name)
+                                .and_then(|i| self.project.tables.get(i))
+                                .is_some_and(|t| t.id > cursor.plan.last_table && cursor.made_tables.contains(&t.id)),
+                        };
+                        if !made {
+                            return Err("the planned dataset was not made by this run".into());
                         }
                     }
                     Target::MadeTable(name) => {
