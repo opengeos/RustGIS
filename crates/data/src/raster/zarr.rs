@@ -358,6 +358,18 @@ fn unsupported(codecs: &[Codec]) -> Option<String> {
     })
 }
 
+/// Whether what `codec` decodes to isn't sized by what it encodes: a compressor, or a shard.
+fn varies(codec: &Codec) -> bool {
+    !matches!(codec, Codec::Bytes { .. } | Codec::Shuffle(_) | Codec::Crc32c | Codec::FixedScaleOffset { .. })
+}
+
+/// Whether undoing `codecs` can hold a stage larger than the chunk, up to [`MAX_CHUNK_FILE`]: with
+/// one compressor inside another, only the inner one's output is sized by the chunk.
+fn unsized_stage(codecs: &[Codec]) -> bool {
+    codecs.iter().filter(|c| varies(c)).count() > 1
+        || codecs.iter().any(|c| matches!(c, Codec::Sharding { codecs, .. } if unsized_stage(codecs)))
+}
+
 /// Undoes `codecs` on a chunk of `shape` values of type `dtype`: its values' bytes (as many as
 /// the shape holds, never more) and their byte order. `fill` stands for a shard's missing chunks.
 /// Size-preserving steps, CRC32C's four bytes and a fixed scale and offset (its `astype` for its
@@ -375,8 +387,7 @@ fn decode_chunk(codecs: &[Codec], bytes: &[u8], shape: &[u64], dtype: DType, fil
     // In encoding order, the fixed-size prefix gives the first variable codec's output size
     // when decoded. Each checksum is part of that output until its own decoder removes it, and
     // a fixed scale and offset stores the same number of values as `astype`.
-    let first_variable =
-        codecs.iter().position(|c| !matches!(c, Codec::Bytes { .. } | Codec::Shuffle(_) | Codec::Crc32c | Codec::FixedScaleOffset { .. }));
+    let first_variable = codecs.iter().position(varies);
     let known_limit = codecs.iter().take(first_variable.unwrap_or(codecs.len())).try_fold(want, |limit, c| match c {
         Codec::Crc32c => limit.checked_add(4).ok_or_else(too_large),
         Codec::FixedScaleOffset { astype, out, .. } => (limit / out.size).checked_mul(astype.size).ok_or_else(too_large),
@@ -2122,7 +2133,12 @@ fn cells_of(a: &Array, plan: &Plan, chunks: &HashMap<String, Vec<u8>>) -> Result
     // a chunk of it decoded; those left over share a chunk's rows.
     let bands = win.y0 / cy..win.y1.div_ceil(cy);
     let chunk_bytes = unit.iter().fold(a.dtype.size as u64, |n, c| n.saturating_mul(*c));
-    let affordable = 1 + crate::memory::thread_scratch() / usize::try_from(chunk_bytes.saturating_mul(2)).unwrap_or(usize::MAX).max(1);
+    // One at a time where decoding may take far more than the chunk's own size, not known until then.
+    let affordable = if unsized_stage(inner.map_or(&a.codecs, |(_, codecs, _)| codecs)) {
+        1
+    } else {
+        1 + crate::memory::thread_scratch() / usize::try_from(chunk_bytes.saturating_mul(2)).unwrap_or(usize::MAX).max(1)
+    };
     let most = super::threads_for(w.saturating_mul(h));
     let threads = most.min(usize::try_from(bands.end.saturating_sub(bands.start)).unwrap_or(most)).min(affordable).max(1);
     let within = (most / threads).max(1);
@@ -2139,6 +2155,7 @@ fn cells_of(a: &Array, plan: &Plan, chunks: &HashMap<String, Vec<u8>>) -> Result
     let made = cells::each(strips.into_iter(), threads, |(gy, strip)| {
         let (mut found, mut rounded) = (0usize, 0u64);
         for gx in win.x0 / cx..win.x1.div_ceil(cx) {
+            crate::progress::check()?;
             let idx: Vec<u64> = (0..nd)
                 .map(|d| match d {
                     d if d == plan.y => gy,
@@ -4415,6 +4432,16 @@ mod tests {
         assert_eq!(to_f16(1.0), 0x3c00);
         assert_eq!(f16(to_f16(-2.5)), -2.5);
         assert_eq!(DType::parse_v2(">i2").unwrap().encode(-2.0, false), vec![0xff, 0xfe]);
+    }
+
+    /// A chain whose middle stage can be far larger than the chunk is decoded one chunk at a time.
+    #[test]
+    fn only_a_compressor_inside_another_has_an_unsized_stage() {
+        let little = || Codec::Bytes { little: true };
+        assert!(!unsized_stage(&[]) && !unsized_stage(&[little(), Codec::Shuffle(4), Codec::Zstd, Codec::Crc32c]));
+        assert!(unsized_stage(&[little(), Codec::Gzip, Codec::Zlib]) && unsized_stage(&[Codec::Blosc, Codec::Crc32c, Codec::Lz4]));
+        let shard = |codecs: Vec<Codec>| [Codec::Sharding { inner: vec![1], codecs, index: vec![], index_at_end: true }];
+        assert!(!unsized_stage(&shard(vec![little(), Codec::Zstd])) && unsized_stage(&shard(vec![little(), Codec::Gzip, Codec::Zstd])));
     }
 
     /// An intermediate gzip member can be one byte larger than its final chunk. The outer

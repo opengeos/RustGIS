@@ -11,8 +11,9 @@
 //! [`LONG`] cells: its ends, middle and quarters. The cells between are placed on the curve of the
 //! fourth degree through the five. Where the parabola through the ends and the middle is off by more
 //! than [`TOLERANCE`] image pixels at a quarter, the stretch is halved, and one of [`STEP`] cells
-//! computed exactly. The curve is nearer than that parabola, so a cell is placed within [`TOLERANCE`]
-//! of its exact position, and mostly far nearer.
+//! computed exactly. Only the quarters are compared with the parabola, so this bounds the cells
+//! between no further than the way back is smooth: on the maps the tests compare cell by cell, none
+//! lies more than [`TOLERANCE`] off its exact position.
 
 use std::collections::HashMap;
 
@@ -25,7 +26,7 @@ use crate::georef::Fit;
 const STEP: usize = 8;
 /// The most cells between two exact transforms, where the way back bends little.
 const LONG: usize = 256;
-/// The most, in image pixels, a cell may be placed off its exact position. Straight lines within
+/// The most, in image pixels, a stretch's parabola may be off the exact position at its quarters. Straight lines within
 /// 0.125, as GDAL's default, gave 2.7 % of the cells of a UTM map the pixel beside theirs.
 const TOLERANCE: f64 = 0.0005;
 /// Points along each side of the image when its footprint is measured.

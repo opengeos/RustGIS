@@ -13,8 +13,9 @@
 //! keep `miniz_oxide`'s match search at its default level.
 //!
 //! Code lengths are Huffman's, or, where one would pass 15 bits, limited by package-merge (Larmore
-//! and Hirschberg, "A fast algorithm for optimal length-limited Huffman codes", JACM 37(3), 1990). The output depends only
-//! on the bytes and their layout: not on the CPU, the thread count or the run.
+//! and Hirschberg, "A fast algorithm for optimal length-limited Huffman codes", JACM 37(3), 1990).
+//! The output depends only on the bytes and their layout: not on the CPU, the thread count or the
+//! run.
 
 /// Code-length alphabet order (RFC 1951 §3.2.7).
 const CL_ORDER: [usize; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];

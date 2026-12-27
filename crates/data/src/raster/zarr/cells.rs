@@ -124,8 +124,8 @@ impl Unpack {
                 let f = if dt.little { f32::from_le_bytes(*v) } else { f32::from_be_bytes(*v) };
                 let v = f64::from(f);
                 let gone = missing.iter().fold(v.is_nan(), |gone, m| gone | (*m == v));
-                // Adding 0 makes a -0 a 0, as scaling by 1 does.
-                *o = if gone { f32::NAN } else { f + 0.0 };
+                // The offset is 0 or -0 here: adding it gives -0 the sign scaling by 1 does.
+                *o = if gone { f32::NAN } else { f + self.offset as f32 };
             }
             return n;
         }
@@ -221,7 +221,8 @@ mod tests {
     /// Scales, offsets, and missing values, MODIS's among them.
     fn unpacks() -> Vec<Unpack> {
         let mut all = Vec::new();
-        for (scale, offset) in [(1.0, 0.0), (0.0001, 0.0), (0.02, 0.0), (1e-9, 273.15), (1e36, 0.0), (1e-44, 0.0), (0.0, 5.0), (-2.5, 1e6)]
+        for (scale, offset) in
+            [(1.0, 0.0), (1.0, -0.0), (0.0001, 0.0), (0.02, 0.0), (1e-9, 273.15), (1e36, 0.0), (1e-44, 0.0), (0.0, 5.0), (-2.5, 1e6)]
         {
             for missing in [vec![], vec![Exact::Whole(-3000)], vec![Exact::Float(255.0), Exact::Whole(65535), Exact::Float(0.5)]] {
                 all.push(Unpack { missing, scale, offset });
