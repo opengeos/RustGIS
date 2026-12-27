@@ -348,7 +348,7 @@ impl ShpSource {
             indexed: index.indexed(),
             notes,
             zm_dropped: false,
-            crs_block: None,
+            crs_block: reproject.vertical(),
         };
         // Points too: each record's own type is read, whatever the header says.
         let boxes = AtomicU8::new(BOXES_UNKNOWN);
@@ -1485,9 +1485,12 @@ fn value(c: &Column, b: &[u8], encoding: &dyn shapefile::dbase::Encoding, nonfin
 /// body's system that can't be read is an error, as when the file is read whole.
 fn shp_reproject(prj: Option<&str>, notes: &mut crate::loss::Notes) -> Result<Reproject> {
     use crate::raster::planetary;
+    let mut vertical = None;
     let crs = match prj.map(|p| (p, crate::raster::wkt::read_wkt_noted(p))) {
         None => crate::raster::Crs::LonLat,
-        Some((_, Ok((c, said)))) => {
+        Some((p, Ok((c, said)))) => {
+            let mut said = crate::loss::Notes::from(said);
+            vertical = crate::raster::wkt::vertical_recorded(p, &mut said);
             for n in said {
                 notes.push(n.prefixed("the .prj file"));
             }
@@ -1504,7 +1507,7 @@ fn shp_reproject(prj: Option<&str>, notes: &mut crate::loss::Notes) -> Result<Re
             crate::raster::Crs::LonLat
         }
     };
-    Ok(Reproject::from_crs(crs, notes))
+    Ok(Reproject::from_crs(crs, notes).with_vertical(vertical))
 }
 
 #[cfg(test)]

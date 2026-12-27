@@ -240,6 +240,9 @@ fn an_export_says_the_vertical_system_it_leaves_out() {
         (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::Both, 0),
         (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::HeightsOrNan, 0),
         (of(Some(0.0), nap.clone()), Crs::from_epsg(28992).unwrap(), ZmHeld::Both, 0),
+        // A Shapefile's `.prj` names one system.
+        (of(Some(0.0), nap.clone()), Crs::from_epsg(28992).unwrap(), ZmHeld::of("shp"), 1),
+        (of(Some(0.0), nap.clone()), rd_nap, ZmHeld::of("shp"), 0),
         // A local system has no place on the Earth for one.
         (of(Some(0.0), nap.clone()), Crs::Engineering, ZmHeld::Both, 1),
         (of(Some(0.0), nap.clone()), Crs::LonLat, ZmHeld::Heights, 1),

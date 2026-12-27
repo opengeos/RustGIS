@@ -240,3 +240,41 @@ fn infinite_heights_are_said() {
         }
     }
 }
+
+/// The vertical system in the `.prj`, after its system as Esri writes it or in a compound one, is
+/// recorded beside the heights, read whole and in place (#726). Heights without one are marked as in
+/// an unknown one; measures and plain shapes need none.
+#[test]
+fn the_vertical_system_of_the_prj_is_recorded() {
+    let dir = tempfile::tempdir().unwrap();
+    let point = || vec![(Geometry::Point(c(500_000.0, 1.0)), zm(Some(&[7.0]), None))];
+    let measured = || vec![(Geometry::Point(c(500_000.0, 1.0)), zm(None, Some(&[7.0])))];
+    let flat = || vec![(Geometry::Point(c(500_000.0, 1.0)), None)];
+    let utm = crate::raster::wkt::to_wkt(crate::raster::Crs::from_epsg(32615).unwrap()).unwrap();
+    let after = r#"VERTCS["NAVD88_height_(ftUS)",VDATUM["North_American_Vertical_Datum_1988"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["US survey foot",0.304800609601219],AUTHORITY["EPSG","6360"]]"#;
+    let compound = r#"VERT_CS["NAVD88 height (ftUS)",VERT_DATUM["North American Vertical Datum 1988",2005],UNIT["US survey foot",0.304800609601219],AUTHORITY["EPSG","6360"]]"#;
+    let local = r#"VERTCS["Site",VDATUM["Site"],PARAMETER["Vertical_Shift",0.0],PARAMETER["Direction",1.0],UNIT["Meter",1.0]]"#;
+    let (feet, unknown) = (crate::crs_block::CrsBlock::of_epsg(6360), Some(crate::crs_block::CrsBlock::unknown()));
+    assert!(feet.is_some());
+    for (i, (rows, prj, block, lost)) in [
+        (point(), format!("{utm},{after}"), &feet, 0),
+        (point(), format!(r#"COMPD_CS["both",{utm},{compound}]"#), &feet, 0),
+        (point(), format!("{utm},{local}"), &unknown, 1),
+        (point(), utm.clone(), &unknown, 0),
+        (measured(), utm.clone(), &None, 0),
+        (flat(), utm.clone(), &None, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let path = dir.path().join(format!("{i}.shp"));
+        crate::io::write_path(&layer(GeometryType::Point, &rows), &path).unwrap();
+        std::fs::write(path.with_extension("prj"), prj).unwrap();
+        let src = ShpSource::open_path(&path, "t").unwrap();
+        for (read, report) in [crate::io::read_path(&path).unwrap(), crate::source::materialize(&src).unwrap()] {
+            assert_eq!(&read.crs_block, block, "{i}: {:?}", report.messages);
+            let said = report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+            assert_eq!(said, lost, "{i}: {:?}", report.messages);
+        }
+    }
+}

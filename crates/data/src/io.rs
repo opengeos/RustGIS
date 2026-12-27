@@ -10286,6 +10286,7 @@ where
             t
         }),
     };
+    let vertical = prj.filter(|_| crs.is_none()).and_then(|prj| crate::raster::wkt::vertical_recorded(prj, &mut report.messages));
     let (mut not_numbers, mut infinite_zm) = (0usize, 0u64);
     // The datum grids the read began with, for the layer's box in longitude/latitude.
     let generation = crate::raster::crs::grid_generation();
@@ -10502,6 +10503,7 @@ where
     if let Some(c) = ds.crs.filter(|_| to_lonlat.is_some()) {
         report.messages.extend(places.and_then(|p| kept_unplaced_note("shapes", p.unplaced, p.placed == 0, c)));
     }
+    ds.record_vertical(vertical);
     Ok((ds, report))
 }
 
