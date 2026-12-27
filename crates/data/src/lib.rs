@@ -1669,8 +1669,8 @@ enum HeightsIn {
     /// They are above the ellipsoid of a geographic 3D system (`EPSG:4979`), given by its code.
     Ellipsoid(u32),
     /// They are above the ellipsoid of a layer's own datum ([`crs_block::CrsBlock::ellipsoidal`]),
-    /// not known to be the one of a geographic 3D system.
-    OwnEllipsoid,
+    /// not known to be the one of WGS 84, with that datum's 2D geographic EPSG code when known.
+    OwnEllipsoid(Option<u32>),
 }
 
 impl HeightsIn {
@@ -1683,14 +1683,22 @@ impl HeightsIn {
 
     /// Above the ellipsoid of the datum of `held`: the one of EPSG:4979 where that is WGS 84.
     fn above_ellipsoid_of(held: raster::Crs) -> Self {
-        let datum = terrio_crs::SpatialRef::from_epsg(u32::from(held.epsg())).ok().and_then(|system| system.geographic_code());
-        if datum == Some(4326) { HeightsIn::Ellipsoid(4979) } else { HeightsIn::OwnEllipsoid }
+        match held.geographic_code() {
+            Some(4326) => HeightsIn::Ellipsoid(4979),
+            datum => HeightsIn::OwnEllipsoid(datum),
+        }
     }
 
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
             (HeightsIn::System(a), HeightsIn::System(b)) => a.same_system(b),
             (HeightsIn::Ellipsoid(a), HeightsIn::Ellipsoid(b)) => a == b,
+            (HeightsIn::OwnEllipsoid(Some(datum)), HeightsIn::Ellipsoid(code))
+            | (HeightsIn::Ellipsoid(code), HeightsIn::OwnEllipsoid(Some(datum))) => terrio_crs::SpatialRef::from_epsg(*code)
+                .ok()
+                .is_some_and(|system| !system.is_geocentric() && system.geographic_code() == Some(*datum)),
+            // `OwnEllipsoid` comes only from `own`, never from `named`, so two `OwnEllipsoid`
+            // values aren't compared here.
             _ => false,
         }
     }
@@ -1703,7 +1711,7 @@ impl HeightsIn {
                 None => "one this version can't read".into(),
             },
             HeightsIn::Ellipsoid(code) => format!("heights above the ellipsoid of EPSG:{code}"),
-            HeightsIn::OwnEllipsoid => "heights above the ellipsoid of its own datum".into(),
+            HeightsIn::OwnEllipsoid(_) => "heights above the ellipsoid of its own datum".into(),
         }
     }
 }

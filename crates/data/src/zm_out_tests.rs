@@ -293,15 +293,22 @@ fn an_export_says_heights_above_the_layers_own_ellipsoid() {
         crate::vertical_left_out_of(&ds, 1, "out", crs, held).map(|n| n.text)
     };
     let wgs84_3d = Crs::Epsg(4979);
-    // WGS 84 in degrees and in UTM 32N.
-    for held_in in [Crs::LonLat, Crs::Epsg(32632)] {
+    // WGS 84 in degrees, in UTM 32N, and as a custom PROJ definition.
+    let custom_wgs84 = Crs::parse("+proj=utm +zone=32 +datum=WGS84 +units=m +no_defs").unwrap();
+    for held_in in [Crs::LonLat, Crs::Epsg(32632), custom_wgs84] {
         assert_eq!(written(held_in, wgs84_3d, ZmHeld::Both), None);
         assert_eq!(written(held_in, Crs::LonLat, ZmHeld::Heights), None);
         let said = written(held_in, Crs::LonLat, ZmHeld::Both).unwrap();
         assert!(said.contains("(heights above the ellipsoid of EPSG:4979) isn't written"), "{said}");
     }
-    // ETRS89 in UTM 32N.
-    let etrs89 = Crs::Epsg(25832);
+    // ETRS89 in UTM 32N and in geographic 3D (EPSG:4937): unchanged when exported to EPSG:4937,
+    // not when exported to geocentric ETRS89 (EPSG:4936) or to WGS 84 (EPSG:4979).
+    let (etrs89, etrs89_3d, etrs89_geocent) = (Crs::Epsg(25832), Crs::Epsg(4937), Crs::Epsg(4936));
+    for held_in in [etrs89, etrs89_3d] {
+        assert_eq!(written(held_in, etrs89_3d, ZmHeld::Both), None);
+        let said = written(held_in, etrs89_geocent, ZmHeld::Both).unwrap();
+        assert!(said.contains("is heights above the ellipsoid of its own datum, and the one of EPSG:4936"), "{said}");
+    }
     for (crs, held) in [(Crs::LonLat, ZmHeld::Heights), (etrs89, ZmHeld::Both)] {
         let said = written(etrs89, crs, held).unwrap();
         assert!(said.contains("(heights above the ellipsoid of its own datum) isn't written"), "{said}");
