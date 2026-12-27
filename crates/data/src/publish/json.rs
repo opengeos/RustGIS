@@ -43,6 +43,16 @@ fn refuse_measures(ds: &Dataset, path: &Path) -> Result<()> {
     ))
 }
 
+/// Counts rows with heights at some vertices and none at others, checking Cancel as it goes.
+fn heights_in_part(ds: &Dataset) -> Result<usize> {
+    let (mut n, mut pace) = (0usize, crate::sync::Pace::default());
+    for row in ds.features.rows() {
+        pace.row(row)?;
+        n += usize::from(row.zm().is_some_and(|zm| crate::ZmHeld::Heights.is_height_in_part(zm)));
+    }
+    Ok(n)
+}
+
 /// [`geojson`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     refuse_measures(ds, path)?;
@@ -162,7 +172,7 @@ fn geojson_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate
         )]
     };
     let mut notes = crate::loss::Notes::from(notes);
-    let in_part = crate::ZmHeld::Heights.heights_in_part(ds.features.rows());
+    let in_part = heights_in_part(ds)?;
     notes.extend(crate::heights_in_part_of(&ds.name, in_part, &path.display().to_string()));
     let targets = vec![(path.to_path_buf(), written)];
     // The file as it will be, hashed while the rows read back are, unless they are the layer's.

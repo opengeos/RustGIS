@@ -129,3 +129,54 @@ fn values_are_compared_as_the_file_holds_them() {
         assert_eq!(compared((3.0, 4.0), other).as_deref(), Some("1 shapes would change (the first, record 1)"), "{other:?}");
     }
 }
+
+/// Deleting the last vertex that carried a height leaves an all-NaN Z list on the shape: writing
+/// drops the empty dimension instead of emitting an all-missing PolylineZ, so the next publish
+/// (even an attribute-only edit) still succeeds. Measures with values are kept when Z becomes all
+/// NaN.
+#[test]
+fn all_nan_dimensions_do_not_lock_out_the_next_publish() {
+    let dir = tempfile::tempdir().unwrap();
+    let c = Coord::new;
+    let line = Geometry::Line(vec![vec![c(0.0, 0.0), c(1.0, 0.0), c(2.0, 0.0)]]);
+
+    // Deleting vertex 0 from [1.0, NaN, NaN] keeps an all-NaN Z list via GeometryZ::into_shape.
+    let path = dir.path().join("line.shp");
+    let (mut ds, sync) = file(&path, GeometryType::Polyline, &[(line.clone(), zm(Some(&[1.0, f64::NAN, f64::NAN]), None))]);
+    let shape = Shape::with_zm(ds.features.geometry(0).unwrap().clone(), ds.features.zm(0).unwrap().clone()).unwrap();
+    let edited = crate::GeometryZ::of(&shape).delete_vertex(crate::VertexId::new(0, 0, 0)).unwrap().into_shape().unwrap();
+    assert!(edited.zm().and_then(Zm::z).is_some_and(|z| z.iter().all(|v| v.is_nan())));
+    ds.features.set_shape(0, Some(edited), &mut ZmDrops::default());
+    let published = shapefile(&ds, &path, &sync).unwrap();
+    assert!(
+        published.notes.iter().any(|n| n.as_str().ends_with("its shapes are now Polyline, as the layer's are, and were PolylineZ")),
+        "{:?}",
+        published.notes
+    );
+    // A subsequent attribute-only publish on the rewritten file succeeds.
+    let (mut ds, sync) = read(&path);
+    assert!(ds.features.zm(0).is_none());
+    ds.features.set_value(0, 0, Value::Int(99));
+    let second = shapefile(&ds, &path, &sync).unwrap();
+    assert!(second.notes.is_empty(), "{:?}", second.notes);
+    assert_eq!(read(&path).0.features.value(0, 0).to_value(), Value::Int(99));
+
+    // All-NaN Z alongside finite M downgrades PolylineZ to PolylineM while keeping the measures.
+    let path_m = dir.path().join("line_m.shp");
+    let (mut ds, sync) = file(&path_m, GeometryType::Polyline, &[(line, zm(Some(&[1.0, f64::NAN, f64::NAN]), Some(&[10.0, 20.0, 30.0])))]);
+    let shape = Shape::with_zm(ds.features.geometry(0).unwrap().clone(), ds.features.zm(0).unwrap().clone()).unwrap();
+    let edited = crate::GeometryZ::of(&shape).delete_vertex(crate::VertexId::new(0, 0, 0)).unwrap().into_shape().unwrap();
+    ds.features.set_shape(0, Some(edited), &mut ZmDrops::default());
+    let published = shapefile(&ds, &path_m, &sync).unwrap();
+    assert!(
+        published.notes.iter().any(|n| n.as_str().ends_with("its shapes are now PolylineM, as the layer's are, and were PolylineZ")),
+        "{:?}",
+        published.notes
+    );
+    let (mut ds, sync) = read(&path_m);
+    assert_eq!(ds.features.zm(0), zm(None, Some(&[20.0, 30.0])).as_ref());
+    ds.features.set_value(0, 0, Value::Int(42));
+    let second = shapefile(&ds, &path_m, &sync).unwrap();
+    assert!(second.notes.is_empty(), "{:?}", second.notes);
+    assert_eq!(read(&path_m).0.features.zm(0), zm(None, Some(&[20.0, 30.0])).as_ref());
+}
