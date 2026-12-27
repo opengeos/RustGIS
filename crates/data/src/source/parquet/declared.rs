@@ -1400,10 +1400,16 @@ mod tests {
         unreadable["components"][1] = json!({"type": "VerticalCRS", "name": "x"});
         let nap = CrsBlock::of_epsg(5709);
         assert!(nap.is_some());
-        for (crs, block, lost) in [(compound, nap, 0), (unreadable, Some(CrsBlock::unknown()), 1), (projjson(28992), None, 0)] {
+        // Without a code of its own, it is placed by its horizontal part's.
+        let mut uncoded = compound.clone();
+        uncoded.as_object_mut().unwrap().remove("id");
+        uncoded["components"][0] = projjson(28992);
+        let given = [(compound, nap.clone(), 0), (uncoded, nap, 0), (unreadable, Some(CrsBlock::unknown()), 1), (projjson(28992), None, 0)];
+        for (crs, block, lost) in given {
             let bytes = file(&[("geometry", None)], Coord::new(155_000.0, 463_000.0), &[geo("1.1.0", json!({"crs": crs}))]);
             let s = ParquetSource::open_bytes(bytes, "t").unwrap();
             assert_eq!(s.info().crs_block, block, "{crs}");
+            assert!(matches!(s.coord_crs().epsg(), 7415 | 28992), "{crs}");
             assert_eq!(notes(&s).iter().filter(|(code, _)| *code == Some(LossCode::DroppedVerticalCrs)).count(), lost, "{crs}");
         }
     }

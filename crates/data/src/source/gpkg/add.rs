@@ -2,8 +2,8 @@
 //! tables replaced, in a single transaction that leaves the file's other tables as they were.
 
 use super::{FEATURE_METADATA, GpkgWritten, Redo, WGS84_WKT, create_table, err, fill, plan, quote, register};
+use crate::file_crs::FileCrs;
 use crate::io::GpkgDropped;
-use crate::raster::Crs;
 use crate::{DataError, Field, GeometryType, Result};
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -21,7 +21,7 @@ pub(super) fn write_features(
     name: &str,
     geometry_type: GeometryType,
     fields: &[Field],
-    crs: Crs,
+    crs: &FileCrs,
     replace: bool,
     pinned: Option<i64>,
     feed: &mut dyn FnMut(&mut dyn FnMut(&[crate::Feature]) -> Result<()>) -> Result<()>,
@@ -130,9 +130,9 @@ fn object(conn: &Connection, name: &str) -> Result<Option<String>> {
 /// The GeoPackage's id for `crs`: an entry it has for the EPSG code, or with the same definition
 /// for a system without one; else one added, numbered by its EPSG code where that is free and
 /// otherwise from 100000 up, as a new file's custom system is.
-fn srs_id(conn: &Connection, crs: Crs) -> Result<i32> {
+fn srs_id(conn: &Connection, crs: &FileCrs) -> Result<i32> {
     let epsg = crs.epsg();
-    let wkt = if epsg == 4326 { Some(WGS84_WKT.to_string()) } else { crate::raster::wkt::to_wkt(crs) };
+    let wkt = if epsg == 4326 { Some(WGS84_WKT.to_string()) } else { crs.wkt() };
     let found: Option<i64> = if epsg > 0 {
         conn.query_row(
             "SELECT srs_id FROM gpkg_spatial_ref_sys WHERE upper(organization) = 'EPSG' AND organization_coordsys_id = ?1 ORDER BY srs_id LIMIT 1",
