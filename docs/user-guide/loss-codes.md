@@ -1368,7 +1368,7 @@ A date-time field with a time zone set holds clock times that aren't one moment 
 
 **Where you see it:** setting a field's time zone (`edit.fieldTimeZone`), saving edits or exporting a layer to a PostGIS `timestamptz` column, and the Merge tool.
 
-**What to do:** Check those times where the hour matters: write them with their offset from UTC (2026-11-01T01:30:00-06:00), which is kept, or correct them. For merged layers, set the same time zone on the field in each first.
+**What to do:** Check those times where the hour matters: write them with their offset from UTC (2026-11-01T01:30:00-06:00) so the intended moment is kept (PostGIS stores `timestamptz` values in UTC without keeping the original offset), or correct them. For merged layers whose values were recorded in the same zone, set that time zone on the field in each first; if the layers hold values from different local zones, write explicit UTC offsets before merging.
 
 ### `assumed.colour-depth` { #assumed.colour-depth }
 
