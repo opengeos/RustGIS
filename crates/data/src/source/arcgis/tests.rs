@@ -409,6 +409,38 @@ fn heights_are_asked_for_and_kept_by_views_and_visits() {
     assert!(b.features.len() == 16 && !b.features.iter().any(high));
 }
 
+/// The vertical system the layer's description names goes with its heights into a copy of it (#726);
+/// one EPSG doesn't have is said once.
+#[test]
+fn the_vertical_system_of_the_description_is_recorded() {
+    let layer = |says: &str| -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"name":"Points","objectIdField":"OBJECTID","maxRecordCount":30,"supportedQueryFormats":"JSON, PBF","geometryType":"esriGeometryPoint","useStandardizedQueries":true,"advancedQueryCapabilities":{{"supportsPagination":true}}{says}}}"#
+            )
+            .into_boxed_str(),
+        )
+    };
+    let nap = crate::crs_block::CrsBlock::of_epsg(5709);
+    let unknown = Some(crate::crs_block::CrsBlock::unknown());
+    let cases = [
+        (r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":5709}"#, true, nap.clone(), nap, 0),
+        (r#","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, true, unknown.clone(), unknown.clone(), 1),
+        (r#","hasZ":true"#, true, None, unknown, 0),
+        (r#","hasZ":false,"sourceSpatialReference":{"wkid":4326,"vcsWkid":115700}"#, false, None, None, 0),
+    ];
+    for (i, (says, z, given, recorded, said)) in cases.into_iter().enumerate() {
+        let opts = Opts { z, description: Some(layer(says)), ..Opts::default() };
+        let (query, _) = service_with(&format!("arcgis-vertical-{i}.test"), opts);
+        let src = open_blocking(&query).unwrap();
+        assert_eq!(src.info().crs_block, given, "{says}");
+        let (ds, report) = crate::source::materialize(&src).unwrap();
+        assert_eq!(ds.crs_block, recorded, "{says}");
+        let losses = report.messages.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)).count();
+        assert_eq!(losses, said, "{says}: {:?}", report.messages);
+    }
+}
+
 #[test]
 fn what_pages_lose_is_said_by_each_read_and_none_when_nothing_is() {
     // Values each page loses: said by each read, a view's counted in its pages.

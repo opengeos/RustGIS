@@ -4054,6 +4054,52 @@ pub(crate) fn with_heights(query: &str, z: bool, m: bool) -> String {
         .fold(query.to_string(), |q, (key, _)| if given(&q, key).is_some() { q } else { with_query_value(&q, key, "true") })
 }
 
+/// The vertical system an ArcGIS layer's description says its heights are in.
+#[derive(Debug)]
+pub(crate) struct ArcgisVertical {
+    pub(crate) block: crate::crs_block::CrsBlock,
+    /// The loss to say for heights in one that can't be recorded (EPSG doesn't have it), which
+    /// `block` has as unknown.
+    pub(crate) dropped: Option<crate::loss::Note>,
+    /// Whether the description says the layer has heights. A map service's may not say.
+    pub(crate) has_z: bool,
+}
+
+/// What `layer`'s description says of the vertical system of its heights; its answers name none.
+/// `None` when the description names none, or says the layer has no heights, and for a `query` that
+/// asks for no heights or for a vertical system of its own (`outSR`). A server asked for another
+/// horizontal system leaves the heights as they are.
+pub(crate) fn arcgis_vertical(layer: &serde_json::Value, query: &str) -> Option<ArcgisVertical> {
+    use crate::crs_block::CrsBlock;
+    let off = |key: &str| given(query, key).is_some_and(|v| v.eq_ignore_ascii_case("false"));
+    let own = given(query, "outSR").is_some_and(|v| {
+        let system = crate::address::percent_decode(v).to_ascii_uppercase();
+        ["VCS", "VERT"].iter().any(|k| system.contains(k))
+    });
+    let has_z = layer.get("hasZ").and_then(serde_json::Value::as_bool);
+    if has_z == Some(false) || off("returnZ") || off("returnGeometry") || own {
+        return None;
+    }
+    let has_z = has_z == Some(true);
+    // How the layer is stored, then the system its extent is given in.
+    [layer.get("sourceSpatialReference"), layer.pointer("/extent/spatialReference")].into_iter().flatten().find_map(|reference| {
+        let code =
+            |key: &str| reference.get(key).and_then(serde_json::Value::as_u64).and_then(|c| u32::try_from(c).ok()).filter(|c| *c != 0);
+        let codes = [code("latestVcsWkid"), code("vcsWkid")];
+        if let Some(block) = codes.into_iter().flatten().find_map(CrsBlock::of_epsg) {
+            return Some(ArcgisVertical { block, dropped: None, has_z });
+        }
+        if let Some(code) = codes.into_iter().flatten().next() {
+            let dropped = crate::raster::wkt::vertical_dropped(&format!("code {code}"));
+            return Some(ArcgisVertical { block: CrsBlock::unknown(), dropped: Some(dropped), has_z });
+        }
+        let wkt = reference.get("wkt")?.as_str()?;
+        let mut notes: crate::loss::Notes = crate::raster::wkt::vertical_note(wkt).into_iter().collect();
+        let block = crate::raster::wkt::vertical_recorded(wkt, &mut notes)?;
+        Some(ArcgisVertical { block, dropped: notes.into_iter().next(), has_z })
+    })
+}
+
 /// The note of an ArcGIS layer with measures read in GeoJSON, which its server writes without them
 /// even when asked.
 fn measures_left_out() -> crate::loss::Note {
@@ -4607,6 +4653,8 @@ pub struct Pages {
     sort_dropped: Option<String>,
     /// Whether an ArcGIS layer read in GeoJSON would lack measures it has ([`measures_left_out`]).
     measures: bool,
+    /// The vertical system an ArcGIS layer's description gives its heights ([`arcgis_vertical`]).
+    vertical: Option<ArcgisVertical>,
     /// How an ArcGIS layer's description says it is drawn (its `drawingInfo`, an object), or what
     /// says why it couldn't be read, until taken ([`Pages::take_drawing_info`]).
     drawing_info: Option<Result<serde_json::Value, String>>,
@@ -4828,6 +4876,7 @@ fn start(url: &str, max: usize, pbf: bool) -> Step {
         paging_failed: None,
         sort_dropped: None,
         measures: false,
+        vertical: None,
         // A query asking for a window of its own skips the description that says how it is drawn.
         drawing_info: (arcgis && !paged).then(|| Err(WINDOW_DRAWING.to_string())),
     }))
@@ -4903,6 +4952,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
         paging_failed: None,
         sort_dropped: None,
         measures: false,
+        vertical: None,
         drawing_info: None,
     };
     pages.advance()
@@ -4961,17 +5011,35 @@ impl Pages {
     /// Takes the answer to [`next_url`](Self::next_url) (or why it couldn't be fetched): the next
     /// address to fetch, or the collection as read. A layer read in GeoJSON because its protocol
     /// buffer pages couldn't be read says so in its note.
-    pub fn land(self, answer: Result<Vec<u8>, String>) -> Step {
+    pub fn land(mut self, answer: Result<Vec<u8>, String>) -> Step {
         let measures = self.measures;
+        let vertical = self.vertical.take();
         match self.land_noted(answer) {
             // Carried to the next page, whichever reading goes on with it.
             Step::Fetch(mut pages) => {
                 pages.measures |= measures;
+                pages.vertical = pages.vertical.or(vertical);
                 Step::Fetch(pages)
             }
-            // Protocol buffers asked for by the query itself hold them.
-            Step::Done(bytes, mut notes) if measures && bytes.trim_ascii_start().starts_with(b"{") => {
-                notes.push(measures_left_out());
+            Step::Decoded(mut ds, mut report, note) => {
+                let (block, dropped) = vertical.map(|v| (v.block, v.dropped)).unzip();
+                if ds.features.rows().any(crate::has_height) {
+                    report.messages.extend(dropped.flatten());
+                }
+                // Heights without one are in an unknown one.
+                ds.record_vertical(block);
+                Step::Decoded(ds, report, note)
+            }
+            // Protocol buffers asked for by the query itself hold the measures.
+            Step::Done(bytes, mut notes) if bytes.trim_ascii_start().starts_with(b"{") => {
+                if measures {
+                    notes.push(measures_left_out());
+                }
+                // GeoJSON has no place for the vertical system.
+                if let Some(vertical) = vertical.filter(|v| v.has_z) {
+                    let named = vertical.block.name().map(crate::raster::wkt::vertical_dropped);
+                    notes.extend(vertical.dropped.or(named));
+                }
                 Step::Done(bytes, notes)
             }
             step => step,
@@ -5292,6 +5360,7 @@ impl Pages {
             let has = |key: &str| layer.as_ref().and_then(|l| l.get(key)).and_then(serde_json::Value::as_bool);
             let (z, m) = (has("hasZ"), has("hasM"));
             self.url = with_heights(&self.url, z != Some(false), m != Some(false));
+            self.vertical = layer.as_ref().and_then(|l| arcgis_vertical(l, &self.url));
             // A query that turned them down, or gives none of the geometry, loses none.
             let off = |key: &str| given(&self.url, key).is_some_and(|v| v.eq_ignore_ascii_case("false"));
             self.measures = m == Some(true)
@@ -10308,6 +10377,74 @@ mod tests {
         assert!(notes[0].contains("so it is read in GeoJSON") && notes[1].contains("measures"), "{notes:?}");
     }
 
+    /// The vertical system only a layer's description names is recorded with the heights its pages
+    /// give (#726), and said where it can't be: one EPSG doesn't have, or a layer read in GeoJSON.
+    #[test]
+    fn an_arcgis_layer_records_the_vertical_system_its_description_names() {
+        use crate::esripbf::tests::{page as flat, page_with_z as tall};
+        use crate::loss::LossCode::DroppedVerticalCrs;
+        let base = "https://x.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&outFields=*&f=geojson";
+        // The vertical system recorded, and the losses of it said.
+        let read = |query: &str, says: &str, pbf: Option<bool>| {
+            let mut step = begin_with_pbf(query, 100);
+            loop {
+                let answer = match step {
+                    Step::Fetch(ref pages) if !pages.next_url().contains("/query") => format!(
+                        r#"{{"objectIdField":"OBJECTID","maxRecordCount":2,"supportedQueryFormats":"JSON{}","advancedQueryCapabilities":{{"supportsPagination":true}}{says}}}"#,
+                        if pbf.is_some() { ", PBF" } else { "" }
+                    )
+                    .into_bytes(),
+                    Step::Fetch(ref pages) => {
+                        let first = query_value(pages.next_url(), "resultOffset") == Some("0");
+                        let ids: &[u64] = if first { &[1, 2] } else { &[3] };
+                        match pbf {
+                            Some(true) => tall(ids, first, "OBJECTID"),
+                            Some(false) => flat(ids, first, "OBJECTID"),
+                            None => br#"{"type":"FeatureCollection","features":[{"type":"Feature","id":1,"properties":{},"geometry":{"type":"Point","coordinates":[1,2,3]}}]}"#.to_vec(),
+                        }
+                    }
+                    Step::Decoded(ds, report, _) => {
+                        assert_eq!(ds.features.len(), 3);
+                        return (ds.crs_block, report.messages.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count());
+                    }
+                    Step::Done(_, notes) => return (None, notes.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count()),
+                    Step::Failed(e) => panic!("{e}"),
+                };
+                let Step::Fetch(pages) = step else { unreachable!() };
+                step = (*pages).land(Ok(answer));
+            }
+        };
+        let system = |vertical: &str| format!(r#","hasZ":true,"sourceSpatialReference":{{"wkid":4326{vertical}}}"#);
+        let block = CrsBlock::of_epsg;
+        use crate::crs_block::CrsBlock;
+        let unknown = || Some(CrsBlock::unknown());
+        // The newer code first, then the older one where the newer isn't known.
+        assert_eq!(read(base, &system(r#","vcsWkid":5714,"latestVcsWkid":5714"#), Some(true)), (block(5714), 0));
+        assert_eq!(read(base, &system(r#","vcsWkid":105703,"latestVcsWkid":6360"#), Some(true)), (block(6360), 0));
+        assert_eq!(read(base, &system(r#","vcsWkid":5703,"latestVcsWkid":999999"#), Some(true)), (block(5703), 0));
+        // A description that doesn't say it has heights, whose answers do.
+        assert_eq!(read(base, r#","sourceSpatialReference":{"vcsWkid":5703}"#, Some(true)), (block(5703), 0));
+        assert_eq!(read(base, r#","hasZ":true,"extent":{"spatialReference":{"vcsWkid":5703}}"#, Some(true)), (block(5703), 0));
+        let wkt = r#","wkt":"GEOGCS[\"GCS_WGS_1984\",DATUM[\"D_WGS_1984\",SPHEROID[\"WGS_1984\",6378137.0,298.257223563]],PRIMEM[\"Greenwich\",0.0],UNIT[\"Degree\",0.0174532925199433]],VERTCS[\"NAVD_1988\",VDATUM[\"North_American_Vertical_Datum_1988\"],PARAMETER[\"Vertical_Shift\",0.0],PARAMETER[\"Direction\",1.0],UNIT[\"Meter\",1.0]]""#;
+        let (named, said) = read(base, &format!(r#","hasZ":true,"sourceSpatialReference":{{{}}}"#, &wkt[1..]), Some(true));
+        assert!(named.is_some_and(|b| b.same_system(&block(5703).unwrap())) && said == 0);
+        // The ellipsoid's, which EPSG has no code for: unknown, and said.
+        assert_eq!(read(base, &system(r#","vcsWkid":115700,"latestVcsWkid":115700"#), Some(true)), (unknown(), 1));
+        // None named, or the query asked for another.
+        assert_eq!(read(base, &system(""), Some(true)), (unknown(), 0));
+        let asked = format!("{base}&outSR=%7B%22wkid%22%3A4326%2C%22vcsWkid%22%3A5773%7D");
+        assert_eq!(read(&asked, &system(r#","vcsWkid":5703"#), Some(true)), (unknown(), 0));
+        // Pages without heights have no vertical system to record or say.
+        assert_eq!(read(base, &system(r#","vcsWkid":5703"#), Some(false)), (None, 0));
+        assert_eq!(read(base, &system(r#","vcsWkid":115700"#), Some(false)), (None, 0));
+        // GeoJSON has no place for one.
+        assert_eq!(read(base, &system(r#","vcsWkid":5703"#), None), (None, 1));
+        assert_eq!(read(base, &system(r#","vcsWkid":115700"#), None), (None, 1));
+        assert_eq!(read(base, &system(""), None), (None, 0));
+        assert_eq!(read(base, r#","hasZ":false,"sourceSpatialReference":{"vcsWkid":5703}"#, None), (None, 0));
+        assert_eq!(read(&format!("{base}&returnZ=false"), &system(r#","vcsWkid":5703"#), None), (None, 0));
+    }
+
     /// An ArcGIS layer whose description lists protocol buffers is read in `f=pbf` pages, in the
     /// order of its object ids, into one layer (#1326); [`begin`] keeps reading it in GeoJSON. A
     /// first page that can't be fetched, or comes but can't be read as one, has the layer read in
@@ -10511,6 +10648,7 @@ mod tests {
             paging_failed: None,
             sort_dropped: None,
             measures: false,
+            vertical: None,
             drawing_info: None,
         };
         // A page in another coordinate system, or of another geometry type, isn't joined; one

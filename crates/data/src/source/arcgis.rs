@@ -191,6 +191,8 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
     if oid_at.is_none() && first.as_ref().is_some_and(|p| !p.dataset.features.is_empty()) {
         return Err(refuse("its answers hold no object ids"));
     }
+    // The answers name no vertical system.
+    let vertical = crate::ogc::arcgis_vertical(&d, &query);
     let mut info = SourceInfo {
         name,
         format: FORMAT,
@@ -202,8 +204,10 @@ pub fn open_now(remote: Arc<Remote>) -> Result<ArcgisSource> {
         indexed: true,
         notes: Default::default(),
         zm_dropped: false,
-        crs_block: None,
+        crs_block: vertical.as_ref().map(|v| v.block.clone()),
     };
+    // One that can't be recorded, said for a layer that has heights.
+    info.notes.extend(vertical.filter(|v| v.has_z).and_then(|v| v.dropped));
     // What the first answer left out of the layer's fields; each read says what its own features
     // lost ([`Batch::notes`]).
     info.notes.extend(first.iter().flat_map(|p| p.report.messages.iter().cloned()));
