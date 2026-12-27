@@ -24,10 +24,11 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
 | background raster command | `.raster(...)` |
 | read-ahead command | `.read_ahead(...)` |
 | background table edit | `.table_edit(...)` |
-| replay can take the recorded results, or the command changes only state that replay compares by value | `.on_a_copy(...)` |
+| command whose recorded results replay can take, or that changes only state replay compares by value | `.on_a_copy(...)` |
 
 - Models and scripts go through the copy (`workflows::ahead_on_copy`). Layer edits make their own rows
-  on each run; a standalone table edit can run on the copy.
+  on each run; a standalone table edit can run on the copy, because replay takes its
+  recorded rows.
 - Add a new background raster command or export, or a tool whose work grows with its input, to
   `long_commands` (`src/tests/cancellation.rs`). Passing shows the work looks at Cancel, not that it
   looks often.

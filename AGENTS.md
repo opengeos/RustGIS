@@ -51,7 +51,7 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
   rasters of a billion cells. Running out of memory counts as a crash.
 - An Undo step, version, sync base or cache holds only the changed rows or shares storage. Never add
   a second full copy of a layer or raster.
-- Work in pieces, or size the limit with `memory::planned` and refuse past it with a way out.
+- Work in pieces that you don't keep, or size the limit with `memory::planned` and refuse past it with a way out.
 - A change that stores, copies or compares layer data gives its cost in the pull request as a
   multiple of the layer (`cargo xtask memory`).
 
@@ -72,8 +72,8 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
 - **Everything is a command**: a `CommandSpec` in `crates/engine/src/cmd/*.rs`, or a `ui.*` command in
   `crates/ui-egui/src/uicmds.rs`. Commands never open dialogs.
 - **Only native user actions are trusted**: every other caller of `Session::run` (Assistant, MCP,
-  plugins, imported items) carries its policy scope. Web message handlers also follow the
-  [embedding-page limitations](SECURITY.md#embedding-page-command-boundary).
+  plugins, imported items, continuations) carries its policy scope. Web message handlers also follow
+  the [embedding-page limitations](SECURITY.md#embedding-page-command-boundary).
 - **Never break wasm**: use `web_time`, not `std::time`; on the web, files go through `Services`. Put
   desktop-only code behind `#[cfg(not(target_arch = "wasm32"))]`. The local checks don't build it,
   so run

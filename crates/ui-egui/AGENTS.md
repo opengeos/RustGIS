@@ -26,5 +26,6 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
 - After changing the interface, render it and look at the PNG:
   `cargo run --release -p rustgis-ui-egui --example ui_shot -- script.jsonl` (see the example's
   header).
-- The pull request shows screenshots: before and after for changed UI, after only for new UI
+- A visible change includes screenshots in the pull request: before and after for changed UI, after
+  only for new UI
   ([attachments](../../docs/contributing.md#documentation)).

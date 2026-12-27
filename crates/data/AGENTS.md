@@ -15,7 +15,8 @@ These rules add to the root [AGENTS.md](../../AGENTS.md).
   - vector formats in `src/export/other_programs.rs` (a new format goes in `READ_BY`);
   - GeoTIFFs and COGs in `src/raster/read_by_gdal.rs`;
   - files Publish to Source rewrites in `src/publish/other_programs.rs` (a new kind of source gets a
-    test).
+    test): a file the other program wrote, once published to, must read as the one that program writes
+    with the edits made.
 
   `held` takes only a limit of the format that the export or the guide states, or a change the other
   program makes itself, never one our writer could avoid.
