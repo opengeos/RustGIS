@@ -5567,14 +5567,21 @@ fn add_picked_zip(
                     o.remove("name");
                 }
             }
-            Err(e) => failed.push(format!("{name}: {e}")),
+            Err(e) => {
+                // Cancel stops the rest; it is not this layer's failure to say.
+                rustgis_data::progress::check().map_err(|c| c.to_string())?;
+                failed.push(format!("{name}: {e}"));
+            }
         }
     }
     if !whole.is_empty() {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         match add_reads(s, &q, file_name, whole, Vec::new(), zoom) {
             Ok(r) => results.push((r, s.project.active_map)),
-            Err(e) => failed.push(e),
+            Err(e) => {
+                rustgis_data::progress::check().map_err(|c| c.to_string())?;
+                failed.push(e);
+            }
         }
     }
     if results.is_empty() {

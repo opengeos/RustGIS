@@ -2904,7 +2904,10 @@ impl SourceLayer {
                     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
                     ParquetSource::open_converted_path(path, name, original, None).map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else if lower_p.ends_with(".zip") {
-                    // Only the member saved is unpacked again, never the whole zip.
+                    // Only the member saved is unpacked again, never the whole zip. On the desktop,
+                    // `project.open` (`open_ahead`), `layer.reloadData` (`reload_ahead`) and
+                    // `layer.repairSource` (`repair_ahead`) reach this on their read-ahead worker
+                    // threads with Cancel checked every 64 KiB chunk.
                     match self.table.as_deref() {
                         Some(member) => rustgis_data::source::shp::ShpSource::open_zip_member(
                             std::path::Path::new(p),

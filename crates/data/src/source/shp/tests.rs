@@ -2195,23 +2195,28 @@ fn a_zipped_prj_counts_once_and_a_system_given_replaces_it() {
         let stream_opts = crate::io::ZipStreamOptions { stream: Some(true), stream_above: 100_000 };
         crate::io::read_zip_layers_file_in_place(zip, &file, &opts, None, stream_opts)
     };
-    let streamed = |read: crate::Result<Vec<crate::io::ZipLayerRead>>| {
-        read.is_ok_and(|layers| matches!(layers.first(), Some(crate::io::ZipLayerRead::Streamed(_))))
-    };
     let wgs84 = br#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
     let local = br#"LOCAL_CS["site",LOCAL_DATUM["site",0],UNIT["metre",1],AXIS["X",EAST],AXIS["Y",NORTH]]"#;
     cache::with_index_dir(idx, || {
         let (zip, total) = zip_with(wgs84);
         let within = |budget: usize| crate::io::ZIP_BUDGET.with(|b| b.replace(budget));
         let before = within(total);
-        assert!(streamed(read(&zip, None)), "the whole budget");
+        assert!(matches!(read(&zip, None).unwrap().as_slice(), [crate::io::ZipLayerRead::Streamed(_)]), "the whole budget");
         within(total - 1);
-        assert!(!streamed(read(&zip, None)), "past it");
+        assert!(read(&zip, None).is_err(), "past it");
         within(before);
         let (zip, _) = zip_with(local);
-        assert!(!streamed(read(&zip, None)), "an engineering drawing");
-        assert!(streamed(read(&zip, Some("EPSG:4326"))), "a system given");
-        assert!(!streamed(read(&zip, Some("ENGINEERING"))), "engineering given");
+        assert!(matches!(read(&zip, None).unwrap().as_slice(), [crate::io::ZipLayerRead::Whole(_)]), "an engineering drawing");
+        let given = read(&zip, Some("EPSG:4326")).unwrap();
+        assert!(
+            matches!(
+                given.as_slice(),
+                [crate::io::ZipLayerRead::Streamed(layer)]
+                    if crate::raster::Crs::parse(&layer.source.info().crs).ok() == Some(crate::raster::Crs::LonLat)
+            ),
+            "a system given"
+        );
+        assert!(matches!(read(&zip, Some("ENGINEERING")).unwrap().as_slice(), [crate::io::ZipLayerRead::Whole(_)]), "engineering given");
     });
 }
 
