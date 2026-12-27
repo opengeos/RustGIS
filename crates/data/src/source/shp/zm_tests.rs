@@ -88,18 +88,32 @@ fn heights_and_measures_come_back() {
     for (i, (kind, rows, says, heightless)) in cases.into_iter().enumerate() {
         let ds = layer(kind, &rows);
         let path = dir.path().join(format!("t{i}.shp"));
-        crate::io::write_path(&ds, &path).unwrap();
+        let shp_written = crate::io::write_path_compared(&ds, &path, crate::raster::Crs::LonLat, &Default::default()).unwrap();
         assert_eq!(types(&path), (says, vec![says; rows.len()]), "{rows:?}");
         assert_eq!(read(&path), (rows.clone(), 0));
         let zipped = dir.path().join(format!("t{i}.zip"));
-        crate::io::write_path(&ds, &zipped).unwrap();
+        let zip_written = crate::io::write_path_compared(&ds, &zipped, crate::raster::Crs::LonLat, &Default::default()).unwrap();
         let (back, _) = crate::io::read_path(&zipped).unwrap();
         let back: Rows = back.features.rows().map(|r| (r.geometry().unwrap().clone(), r.zm().cloned())).collect();
         assert_eq!(back, rows);
-        let notes = crate::io::shapefile_geometry_notes(&ds, "t.shp", crate::raster::Crs::LonLat);
-        let expected = format!("t.shp: {heightless} feature(s) have vertices without a height");
-        assert_eq!(notes.len(), usize::from(heightless > 0), "{notes:?}");
-        assert!(notes.iter().all(|n| n.loss.is_none() && n.text.starts_with(&expected)), "{notes:?}");
+        let (_, _, bytes_notes, _) = crate::io::write_bytes_noted_within(
+            &ds,
+            "zip",
+            crate::raster::Crs::LonLat,
+            "t.zip",
+            Default::default(),
+            &crate::capped::Limit::none(),
+        )
+        .unwrap();
+        for (target, notes) in [
+            (path.to_string_lossy().into_owned(), shp_written.notes),
+            (zipped.to_string_lossy().into_owned(), zip_written.notes),
+            ("t.zip".to_string(), bytes_notes),
+        ] {
+            let expected = format!("{target}: {heightless} feature(s) have vertices without a height");
+            assert_eq!(notes.len(), usize::from(heightless > 0), "{notes:?}");
+            assert!(notes.iter().all(|n| n.loss.is_none() && n.text.starts_with(&expected)), "{notes:?}");
+        }
     }
 }
 
@@ -244,6 +258,7 @@ fn infinite_heights_are_said() {
 /// A missing height of a vertex, part or ring that isn't written isn't said.
 #[test]
 fn heights_are_missing_only_where_a_vertex_is_written() {
+    let dir = tempfile::tempdir().unwrap();
     let nan = f64::NAN;
     let ring = |x: f64| vec![c(x, 0.0), c(x, 1.0), c(x + 1.0, 1.0), c(x, 0.0)];
     let two = || vec![c(1.0, 1.0), c(2.0, 2.0)];
@@ -253,17 +268,19 @@ fn heights_are_missing_only_where_a_vertex_is_written() {
         (GeometryType::Polyline, Geometry::Line(vec![vec![c(1.0, 1.0), bad, c(2.0, 2.0)]]), vec![1.0, nan, 2.0]),
         (GeometryType::Polygon, Geometry::Polygon(vec![vec![ring(0.0), two()]]), vec![1.0, 2.0, 3.0, 1.0, nan, 5.0]),
     ];
-    for (kind, g, z) in cases {
-        for (z, said) in [(z.clone(), 0), ([nan].into_iter().chain(z.into_iter().skip(1)).collect(), 1)] {
+    for (i, (kind, g, z)) in cases.into_iter().enumerate() {
+        for (j, (z, said)) in [(z.clone(), 0), ([nan].into_iter().chain(z.into_iter().skip(1)).collect(), 1)].into_iter().enumerate() {
             let ds = layer(kind, &[(g.clone(), zm(Some(&z), None))]);
-            let notes = crate::io::shapefile_geometry_notes(&ds, "t.shp", crate::raster::Crs::LonLat);
-            assert_eq!(notes.iter().filter(|n| n.contains("without a height")).count(), said, "{g:?} {z:?}: {notes:?}");
+            let path = dir.path().join(format!("m{i}_{j}.shp"));
+            let written = crate::io::write_path_compared(&ds, &path, crate::raster::Crs::LonLat, &Default::default()).unwrap();
+            assert_eq!(written.notes.iter().filter(|n| n.contains("without a height")).count(), said, "{g:?} {z:?}: {:?}", written.notes);
         }
     }
 }
 
 /// A height or measure the format reads as no data (below -1e38) is written as missing, and said,
-/// with the count of features; the lowest the format holds is kept.
+/// with the count of features; the lowest the format holds is kept. A too-low height is not also
+/// counted as a missing height.
 #[test]
 fn heights_too_low_for_the_format_are_said() {
     let dir = tempfile::tempdir().unwrap();
@@ -271,40 +288,82 @@ fn heights_too_low_for_the_format_are_said() {
     let point = |x: f64| Geometry::Point(c(x, 1.0));
     let pair = |x: f64| Geometry::MultiPoint(vec![c(x, 0.0), c(x, 1.0)]);
     let bad = |x: f64| Geometry::MultiPoint(vec![c(x, 0.0), c(f64::NAN, 1.0)]);
-    let cases: [(Rows, Rows, usize); 4] = [
+    let cases: [(Rows, Rows, usize, usize); 4] = [
         (
             vec![(point(1.0), zm(Some(&[-2e38]), Some(&[1.0]))), (point(2.0), zm(Some(&[2.0]), Some(&[-2e38])))],
             vec![(point(1.0), zm(None, Some(&[1.0]))), (point(2.0), zm(Some(&[2.0]), None))],
             2,
+            0,
         ),
         (
             vec![(pair(1.0), zm(Some(&[-2e38, 5.0]), None)), (pair(2.0), None)],
             vec![(pair(1.0), zm(Some(&[f64::NAN, 5.0]), None)), (pair(2.0), None)],
             1,
+            1,
         ),
         // Of a vertex that isn't written, nothing is said.
-        (vec![(bad(1.0), zm(Some(&[3.0, -2e38]), None))], vec![(Geometry::MultiPoint(vec![c(1.0, 0.0)]), zm(Some(&[3.0]), None))], 0),
-        (vec![(point(1.0), zm(Some(&[-1e38]), None))], vec![(point(1.0), zm(Some(&[-1e38]), None))], 0),
+        (vec![(bad(1.0), zm(Some(&[3.0, -2e38]), None))], vec![(Geometry::MultiPoint(vec![c(1.0, 0.0)]), zm(Some(&[3.0]), None))], 0, 0),
+        (vec![(point(1.0), zm(Some(&[-1e38]), None))], vec![(point(1.0), zm(Some(&[-1e38]), None))], 0, 0),
     ];
-    for (rows, back, n) in cases {
+    for (rows, back, n, heightless) in cases {
         let ds = layer(GeometryType::Point, &rows);
-        crate::io::write_path(&ds, &path).unwrap();
+        let lonlat = crate::raster::Crs::LonLat;
+        let written_shp = crate::io::write_path_compared(&ds, &path, lonlat, &Default::default()).unwrap();
         assert_eq!(read(&path), (back, 0));
-        let notes = crate::io::shapefile_geometry_notes(&ds, "t.shp", crate::raster::Crs::LonLat);
-        let lost: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
-        assert_eq!(lost.len(), usize::from(n > 0), "{notes:?}");
+        let zip_path = dir.path().join("t.zip");
+        let written_zip = crate::io::write_path_compared(&ds, &zip_path, lonlat, &Default::default()).unwrap();
         // The same from an export that writes a chunk at a time.
         let chunked = dir.path().join("chunked.shp");
         let all = ds.features.clone().into_vec();
-        let lonlat = crate::raster::Crs::LonLat;
-        let written =
+        let written_chunk =
             crate::io::write_shapefile_chunks(&ds, GeometryType::Point, &chunked, lonlat, None, false, &mut |_, add| add(all.clone()))
                 .unwrap();
         assert_eq!(std::fs::read(&chunked).unwrap(), std::fs::read(&path).unwrap());
-        assert_eq!(written.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).count(), usize::from(n > 0));
+        for (target, notes) in [
+            (path.to_string_lossy().into_owned(), written_shp.notes),
+            (zip_path.to_string_lossy().into_owned(), written_zip.notes),
+            (chunked.to_string_lossy().into_owned(), written_chunk.notes),
+        ] {
+            let lost: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+            assert_eq!(lost.len(), usize::from(n > 0), "{target}: {notes:?}");
+            assert!(
+                lost.iter().all(|note| note.text.starts_with(&format!("{target}: {n} feature(s) have heights or measures below"))),
+                "{target}: {notes:?}"
+            );
+            let missing: Vec<_> = notes.iter().filter(|n| n.text.contains("without a height")).collect();
+            assert_eq!(missing.len(), usize::from(heightless > 0), "{target}: {notes:?}");
+            assert!(
+                missing
+                    .iter()
+                    .all(|note| note.text.starts_with(&format!("{target}: {heightless} feature(s) have vertices without a height"))),
+                "{target}: {notes:?}"
+            );
+        }
+    }
+}
+
+/// A feature left out because the target CRS cannot place it is not counted as heightless or too
+/// low in the written file.
+#[test]
+fn unplaced_features_are_not_counted_as_heightless_or_too_low() {
+    let dir = tempfile::tempdir().unwrap();
+    // EPSG:3413 (NSIDC Sea Ice Polar Stereographic North) cannot place the South Pole (-90°).
+    let north = crate::raster::Crs::from_epsg(3413).unwrap();
+    let line = |lat: f64| Geometry::Line(vec![vec![c(0.0, lat), c(1.0, lat)]]);
+    let rows = vec![
+        (line(75.0), zm(Some(&[10.0, 20.0]), None)),
+        // Unplaceable in EPSG:3413: has both a missing height and a too-low height.
+        (line(-90.0), zm(Some(&[f64::NAN, -2e38]), None)),
+    ];
+    let ds = layer(GeometryType::Polyline, &rows);
+    for ext in ["shp", "zip"] {
+        let path = dir.path().join(format!("north.{ext}"));
+        let written = crate::io::write_path_compared(&ds, &path, north, &Default::default()).unwrap();
+        assert_eq!(written.left_out, 1, "{ext}: {:?}", written.notes);
         assert!(
-            lost.iter().all(|note| note.text.starts_with(&format!("t.shp: {n} feature(s) have heights or measures below"))),
-            "{notes:?}"
+            !written.notes.iter().any(|n| n.text.contains("without a height") || n.loss == Some(crate::loss::LossCode::DroppedZm)),
+            "{ext}: {:?}",
+            written.notes
         );
     }
 }

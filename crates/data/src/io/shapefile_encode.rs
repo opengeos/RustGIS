@@ -193,7 +193,7 @@ impl Unheld {
         let v = values.and_then(|v| v.get(i)).copied().unwrap_or(f64::NAN);
         let too_low = is_no_data(v);
         self.too_low |= too_low;
-        self.height |= is_height && (too_low || v.is_nan());
+        self.height |= is_height && !too_low && v.is_nan();
         if too_low { f64::NAN } else { v }
     }
 }
@@ -509,15 +509,17 @@ pub(super) fn dbf_header(names: &[String], specs: &[Spec], style: Option<&DbfSty
     Ok(header)
 }
 
-/// What the rows written lose in each field.
+/// What the rows written lose in each field, plus Z/M values not held by the format.
 pub(super) struct RowLosses {
     pub(super) dbf: Vec<DbfLosses>,
     pub(super) text: Vec<FieldText>,
+    pub(super) heightless: usize,
+    pub(super) too_low: usize,
 }
 
 impl RowLosses {
     pub(super) fn new(fields: &[Field]) -> Self {
-        Self { dbf: vec![DbfLosses::default(); fields.len()], text: vec![FieldText::default(); fields.len()] }
+        Self { dbf: vec![DbfLosses::default(); fields.len()], text: vec![FieldText::default(); fields.len()], heightless: 0, too_low: 0 }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -533,6 +535,8 @@ impl RowLosses {
             to.blank += from.blank;
             to.markers += from.markers;
         }
+        self.heightless += other.heightless;
+        self.too_low += other.too_low;
     }
 }
 

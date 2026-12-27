@@ -12490,9 +12490,9 @@ fn shapefile_geometry_losses(g: Option<&Geometry>, gt: GeometryType, drawable: f
 /// ([`Dataset::coord_crs`]), the export writes the projected copy and
 /// refuses a coordinate that doesn't project to a finite one ([`project`]), so every vertex it
 /// writes is drawable (an infinite latitude in Web Mercator is written at 85.05°), and only parts
-/// too short to draw are left out. Also says how many features have a vertex without a height in a
-/// file with heights, and how many a height or measure too low for the format. `target` names what
-/// was written; line breaks and other control characters in it show as spaces.
+/// too short to draw are left out. Missing heights and out-of-range Z/M values are counted directly
+/// in the writer's own pass. `target` names what was written; line breaks and other control
+/// characters in it show as spaces.
 pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<crate::loss::Note> {
     // Written as held when `crs` is the system the layer holds its coordinates in; otherwise a
     // converted copy, which refused every vertex that isn't a place.
@@ -12503,25 +12503,7 @@ pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<cra
         vertices += v;
         parts += p;
     }
-    let mut notes = shape_loss_notes(ds.geometry_type, vertices, parts, target);
-    let has = shapefile_has_zm(ds);
-    if has.z || has.m {
-        // As its shapes are written: only the vertices kept count.
-        let multi_points = ds.features.rows().any(crate::RowRef::is_multi_point);
-        let (mut shape, mut heightless, mut too_low) = (Vec::new(), 0usize, 0usize);
-        for f in ds.features.rows() {
-            shape.clear();
-            // One that can't be written fails the export, which says why.
-            let encoded = shapefile_encode::encode_shape(&mut shape, (f.geometry(), f.zm()), ds.geometry_type, multi_points, has);
-            if let Ok(Some(encoded)) = encoded {
-                heightless += usize::from(encoded.unheld.height);
-                too_low += usize::from(encoded.unheld.too_low);
-            }
-        }
-        notes.extend(heightless_note(heightless, target));
-        notes.extend(too_low_note(too_low, target));
-    }
-    notes
+    shape_loss_notes(ds.geometry_type, vertices, parts, target)
 }
 
 /// Whether the features of `ds` a Shapefile keeps have heights, or measures.
@@ -12776,6 +12758,10 @@ fn shapefile_parts_within(
             left_out += 1;
             continue;
         };
+        if let Some(losses) = losses.as_deref_mut() {
+            losses.heightless += usize::from(encoded.unheld.height);
+            losses.too_low += usize::from(encoded.unheld.too_low);
+        }
         written += 1;
         encode::number_record(&mut shape, 0, written)?;
         shx.write_all(&encode::words(shp_bytes as u64)?.to_be_bytes())?;

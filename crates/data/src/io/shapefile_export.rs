@@ -582,7 +582,11 @@ pub(crate) fn write_dataset(
     let (mut written, counted) = write_dataset_counted(ds, path, crs, leaving_out, compare, placing)?;
     placing.counted(counted.unplaced, counted.placed);
     if leaving_out {
-        written.notes.splice(..0, dbf_loss_notes(&ds.fields, &counted.losses.dbf, &path.to_string_lossy()));
+        let target = path.to_string_lossy();
+        let mut notes = dbf_loss_notes(&ds.fields, &counted.losses.dbf, &target);
+        notes.extend(heightless_note(counted.heightless, &target));
+        notes.extend(too_low_note(counted.too_low, &target));
+        written.notes.splice(..0, notes);
     }
     Ok(written)
 }
@@ -636,7 +640,14 @@ pub(crate) fn write_zipped(
         // Owner-only while written, as encoding the parts takes a while.
         super::write_atomic_private_while_written_with(path, |out| crate::zip::write_streamed(entries, out))
     })?;
-    let notes = loss_target.map(|target| dbf_loss_notes(&ds.fields, &counted.losses.dbf, target)).unwrap_or_default();
+    let notes = loss_target
+        .map(|target| {
+            let mut notes = dbf_loss_notes(&ds.fields, &counted.losses.dbf, target);
+            notes.extend(heightless_note(counted.heightless, target));
+            notes.extend(too_low_note(counted.too_low, target));
+            notes
+        })
+        .unwrap_or_default();
     Ok((left_out, notes))
 }
 
