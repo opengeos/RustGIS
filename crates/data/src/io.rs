@@ -10688,11 +10688,12 @@ where
         // The vertices are taken in the file's order, so each value is still its own.
         let geom = geom
             .map(|g| match zm {
-                Some(zm) => crate::Shape::with_zm(g, zm),
+                Some(zm) => crate::Shape::try_with_zm(g, zm)
+                    .map_err(|_| too_large())?
+                    .ok_or_else(|| DataError::Format(format!("{name}: a shape's heights and measures aren't one for each vertex"))),
                 None => Ok(crate::Shape::flat(g)),
             })
-            .transpose()
-            .map_err(|e| DataError::Format(format!("{name}: {e}")))?;
+            .transpose()?;
         let attrs = dbf_attrs(&mut record, &ds.fields, &mut counts, &take_text)?;
         drop(record);
         builder.push_next_shape(geom, attrs, left, too_large)?;
