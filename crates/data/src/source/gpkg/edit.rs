@@ -389,7 +389,14 @@ impl EditTable {
             let zm = self.storable(given, held.as_ref())?;
             // Without any, as a layer saved by a RustGIS that read none has them, the row's own stay
             // as they are while its places do.
-            let geometry_changed = stored != f.geometry || zm.is_some() && zm.as_deref() != held.as_ref();
+            let mut geometry_changed = stored != f.geometry || zm.is_some() && zm.as_deref() != held.as_ref();
+            // Placed by a RustGIS that converted x and y without the height, centimetres off: not an edit.
+            if geometry_changed
+                && how.heights.is_some()
+                && let Ok((Some(flat), ..)) = self.geometry_by(old, how, false)
+            {
+                geometry_changed = Some(flat.geometry()) != f.geometry.as_ref() || flat.zm() != zm.as_deref();
+            }
             spatial_changed |= geometry_changed;
             if let Some(kinds) = crate::source::edits::left_out(given, zm.as_deref()) {
                 zm_left_out.insert(f.id, kinds);
@@ -764,6 +771,12 @@ impl EditTable {
     // system. With whether it kept only some of its parts ([`wkb::drops_members`]), and whether it
     // had an infinite height or measure, read as missing.
     fn geometry(&self, v: ValueRef<'_>, how: &Held) -> std::result::Result<(Option<Shape>, bool, bool), Unread> {
+        self.geometry_by(v, how, true)
+    }
+
+    /// [`Self::geometry`], its places taken at their heights or (not `at_heights`) by x and y alone,
+    /// the heights then the table's.
+    fn geometry_by(&self, v: ValueRef<'_>, how: &Held, at_heights: bool) -> std::result::Result<(Option<Shape>, bool, bool), Unread> {
         match v {
             ValueRef::Null => Ok((None, false, false)),
             ValueRef::Blob(b) if is_empty_blob(b) => Ok((None, false, false)),
@@ -772,7 +785,7 @@ impl EditTable {
                 let (g, part) = wkb::decode_parts(body).ok_or(Unread::Unreadable)?;
                 let (shape, infinite) = wkb::shape(g, body).map_err(|_| Unread::NoMemory)?;
                 let (g, zm) = shape.into_parts();
-                if let Some(both) = how.heights.as_ref().and_then(|heights| heights.to_held(&g, zm.as_ref())) {
+                if let Some(both) = how.heights.as_ref().filter(|_| at_heights).and_then(|heights| heights.to_held(&g, zm.as_ref())) {
                     let (g, zm) = both.map_err(|fault| match fault {
                         HeightFault::Place => Unread::Unconverted,
                         HeightFault::Height => Unread::Height,
@@ -851,6 +864,8 @@ impl EditTable {
                 subject()
             )));
         }
+        // By what the table keeps: a place without a height is read back, and converted, without one, so
+        // one the table has no place for isn't used, or each save would move the place by its shift.
         let at_heights = how.heights.as_ref().and_then(|heights| heights.to_table(g, zm)).transpose().map_err(|fault| match fault {
             HeightFault::Place => unconverted(),
             HeightFault::Height => DataError::Format(format!(
@@ -1842,6 +1857,25 @@ mod tests {
             let stored = height(&table.read_editable(MAX_EDITABLE).unwrap().features[1]);
             assert!((stored - stored_z).abs() < 1e-5, "{stored}");
         }
+    }
+
+    /// A row an older RustGIS placed by x and y alone, centimetres from where its height puts it, isn't
+    /// taken as moved: an attribute edit leaves the stored geometry, byte for byte.
+    #[test]
+    fn gpkg_a_row_placed_without_its_height_isnt_an_edit() {
+        let navd = crate::crs_block::CrsBlock::of_epsg(5703).unwrap();
+        let (_dir, path, table) = high(Crs::Epsg(4267), navd.clone(), (-120.0, 38.0), 3000.0);
+        let read = table.read_editable(MAX_EDITABLE).unwrap();
+        let before = blob_at(&path, 1);
+        let mut row = read.features[0].clone();
+        let nad83 = Crs::Epsg(4269);
+        row.geometry = row.geometry.as_ref().and_then(|g| Crs::Epsg(4267).to(nad83).unwrap().whole_geometry(g));
+        row.attrs[0] = Value::Text("two".into());
+        let edits = Edits { updates: vec![(row, read.versions[0].1)], ..Default::default() };
+        let held = HeldIn { crs: nad83, heights: Some(&navd) };
+        let saved = table.save(&edits, &table.info().fields, [1].into_iter(), &read.revision, held).unwrap().unwrap();
+        assert_eq!(saved.changes.updated, 1);
+        assert_eq!(blob_at(&path, 1), before);
     }
 
     /// Heights that can't be given in the table's system refuse the save, which names the row and

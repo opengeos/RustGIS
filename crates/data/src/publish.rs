@@ -673,7 +673,7 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<&Dataset>) -> 
         return Ok(std::borrow::Cow::Borrowed(ds));
     }
     let t = ds.conversion_to(c).map_err(DataError::Format)?;
-    let heights = ds.heights_to(c).map_err(DataError::Format)?;
+    let heights = ds.heights_to(c);
     // The file as read is matched by its longitude/latitude: only a layer held in them is.
     let as_held = as_held.filter(|_| from == Crs::LonLat);
     // The file as read, in longitude/latitude as the layer reads it (converted from the file's
@@ -750,8 +750,8 @@ fn in_file<'a>(ds: &'a Dataset, crs: Option<Crs>, as_held: Option<&Dataset>) -> 
                 // Its heights are the layer's, given above the ellipsoid of the file's datum where they
                 // are above one.
                 if let Some(g) = f.geometry() {
-                    let refused = || DataError::Format(format!("feature {} has a height that can't be given in {}", f.id(), c.label()));
-                    if let Some(zm) = heights.of(g, f.zm()).ok_or_else(refused)? {
+                    let refused = |e| DataError::Format(format!("feature {}: {e}", f.id()));
+                    if let Some(zm) = heights.of(g, f.zm()).map_err(refused)? {
                         row.zm = Some(Box::new(zm));
                     }
                 }

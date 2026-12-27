@@ -344,7 +344,7 @@ impl Engine {
             // it did when each geometry was converted on its own.
             // A geometry with a place that can't be given there is left out, and counted.
             let to = found.dataset.lonlat_conversion();
-            let heights = found.dataset.heights_to(rustgis_engine::data::raster::Crs::LonLat)?;
+            let heights = found.dataset.heights_to(rustgis_engine::data::raster::Crs::LonLat);
             let (mut unplaced, mut measured, mut high) = (0usize, 0usize, 0usize);
             for r in found.selection.iter().filter_map(|&i| found.dataset.features.row(i)) {
                 // Of the row in the layer: one left out without its geometry loses its measures too.

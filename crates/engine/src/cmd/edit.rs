@@ -371,7 +371,7 @@ fn add_shape(s: &mut Session, id: u32, p: &Json, shape: Shape) -> CmdResult {
     // Its places are only put in the layer's coordinates, so each vertex keeps its height, given
     // above the ellipsoid of the layer's datum where the layer's are.
     let mut drops = rustgis_data::ZmDrops::default();
-    let heights = s.map().layer(id).ok_or("no layer")?.dataset.heights_from_lonlat()?;
+    let heights = s.map().layer(id).ok_or("no layer")?.dataset.heights_from_lonlat();
     let shape = heights.moved_by(shape, |g| stored_geometry(s, id, g), &mut drops)?;
     let done = insert(s, id, p, shape)?;
     say_zm_drops(s, &drops, "Create Feature");

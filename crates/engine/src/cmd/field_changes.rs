@@ -1119,7 +1119,7 @@ fn to_lonlat(ds: &rustgis_data::Dataset, crs: Crs) -> Result<ToLonLat, String> {
     use rustgis_data::raster::heights::HeightsTo;
     let ellipsoidal = ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::is_ellipsoidal);
     // The same system at both ends leaves heights as they are.
-    let heights = HeightsTo::above_ellipsoids(if ellipsoidal { crs } else { Crs::LonLat }, Crs::LonLat)?;
+    let heights = HeightsTo::above_ellipsoids(if ellipsoidal { crs } else { Crs::LonLat }, Crs::LonLat);
     Ok((crs.to(Crs::LonLat)?, heights))
 }
 
@@ -1128,7 +1128,11 @@ fn to_lonlat(ds: &rustgis_data::Dataset, crs: Crs) -> Result<ToLonLat, String> {
 /// places can't be, or its heights couldn't stay with it (a conversion only moves vertices, so none
 /// can lose its own).
 fn converted((to, heights): &ToLonLat, shape: Shape) -> Option<Shape> {
-    let moved = |g: Geometry| rustgis_data::Dataset::converted_to_lonlat(to, &g).map(std::borrow::Cow::into_owned).ok_or_else(String::new);
+    let moved = |g: Geometry| {
+        rustgis_data::Dataset::converted_to_lonlat(to, &g)
+            .map(std::borrow::Cow::into_owned)
+            .ok_or_else(|| "a place of it can't be converted".to_string())
+    };
     let mut drops = rustgis_data::ZmDrops::default();
     heights.moved_by(shape, moved, &mut drops).ok().filter(|_| drops.rows() == 0)
 }

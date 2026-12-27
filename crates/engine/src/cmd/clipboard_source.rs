@@ -157,8 +157,8 @@ pub(super) fn ellipsoidal(ds: &Dataset) -> bool {
 /// What pasting `src` in a layer held in `own` does to its heights: above the ellipsoid in both
 /// (`ellipsoidal` says the layer's), they are above that of the layer's datum then. `None` where
 /// they keep their numbers.
-pub(super) fn heights(src: &Dataset, own: Crs, ellipsoidal: bool) -> Result<Option<HeightsTo>, String> {
-    ellipsoidal.then(|| src.heights_to(own).map_err(|e| format!("Paste: {e}"))).transpose()
+pub(super) fn heights(src: &Dataset, own: Crs, ellipsoidal: bool) -> Option<HeightsTo> {
+    ellipsoidal.then(|| src.heights_to(own))
 }
 /// `shape` with its places by `steps` and its heights by `heights`.
 pub(super) fn placed(
@@ -215,7 +215,7 @@ impl Preparing {
                 return Ok(false);
             }
             self.steps = operations(self.pasted.src.coord_crs(), self.own)?;
-            self.heights = heights(&self.pasted.src, self.own, self.ellipsoidal)?;
+            self.heights = heights(&self.pasted.src, self.own, self.ellipsoidal);
             let features = std::mem::take(&mut self.pasted.src.features);
             let output = self.pasted.src.clone();
             let mut input = std::mem::replace(&mut self.pasted.src, output);

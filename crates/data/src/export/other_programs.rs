@@ -681,7 +681,18 @@ fn an_export_writes_heights_above_the_files_own_ellipsoid() {
     let shape = crate::Shape::with_zm(bern, crate::Zm::new(Some(vec![600.0]), None).unwrap()).unwrap();
     ds.features.set_shape(0, Some(shape), &mut crate::ZmDrops::default());
     ds.crs_block = Some(crate::crs_block::CrsBlock::ellipsoidal());
-    for file in ["gpkg", "fgb", "parquet"].into_iter().flat_map(|ext| export(&ds, ext, Crs::Epsg(2056), dir.path())) {
+    let mut files: Vec<_> = ["gpkg", "fgb", "parquet"].into_iter().flat_map(|ext| export(&ds, ext, Crs::Epsg(2056), dir.path())).collect();
+    // A Shapefile of lines converts each row as it writes it.
+    let ends = Geometry::Line(vec![vec![Coord::new(7.438_632_495, 46.951_082_877), Coord::new(7.439, 46.951)]]);
+    let shape = crate::Shape::with_zm(ends.clone(), crate::Zm::new(Some(vec![600.0, 600.0]), None).unwrap()).unwrap();
+    let mut lines = Dataset::new("raised", GeometryType::Polyline, vec![Field::new("name", FieldType::Text)]);
+    lines.crs_block.clone_from(&ds.crs_block);
+    lines.push_next(Some(ends), vec![Value::Text("N1".into())]);
+    lines.features.set_shape(0, Some(shape), &mut crate::ZmDrops::default());
+    let shp = dir.path().join("lines.shp");
+    crate::io::write_path_in(&lines, &shp, Crs::Epsg(2056)).unwrap();
+    files.push(shp);
+    for file in files {
         let src = crate::source::open_path(&file, None).unwrap();
         let (read, _) = crate::source::materialize(src.as_ref()).unwrap();
         let z = read.features.zm(0).and_then(crate::Zm::z).unwrap()[0];

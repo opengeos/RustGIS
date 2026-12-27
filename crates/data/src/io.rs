@@ -707,7 +707,8 @@ impl<'a> Placing<'a> {
         let size = |i: usize, g: Option<&Geometry>| row(i).map_or(0, |r| group_row_bytes(r, g, &text, width));
         let held = |i: usize| size(i, row(i).and_then(|r| r.geometry()));
         let mut group = Vec::with_capacity(WRITE_GROUP_ROWS.min(len));
-        // The converted geometry of the rows from `start` on, ahead of the cut.
+        // The converted geometry of the rows from `start` on, with their heights and measures when
+        // they change with it, ahead of the cut.
         let mut ahead = std::collections::VecDeque::new();
         let mut start = 0;
         while start < len {
@@ -716,7 +717,7 @@ impl<'a> Placing<'a> {
                 None => group_end(start, len, held),
                 Some(to) => loop {
                     let known = start + ahead.len();
-                    let end = group_end(start, known, |i| size(i, ahead.get(i - start).and_then(Option::as_ref)));
+                    let end = group_end(start, known, |i| size(i, ahead.get(i - start).and_then(|(g, _): &Placed| g.as_ref())));
                     if end < known || known == len || end - start == WRITE_GROUP_ROWS {
                         break end;
                     }
@@ -735,7 +736,8 @@ impl<'a> Placing<'a> {
                         })
                         .collect();
                     self.convert(&mut run, to)?;
-                    ahead.extend(run.into_iter().map(|f| f.into_parts().1));
+                    let moves = to.heights().is_some_and(crate::raster::heights::HeightConversion::moves_heights);
+                    ahead.extend(run.into_iter().map(|f| (f.geometry, f.zm.filter(|_| moves).map(|zm| *zm))));
                 },
             };
             group.clear();
@@ -746,7 +748,7 @@ impl<'a> Placing<'a> {
                 None => None,
             };
             start = end;
-            add(&LayerRows { rows: &group, geometry: converted })?;
+            add(&LayerRows { rows: &group, placed: converted })?;
         }
         Ok(())
     }
@@ -754,8 +756,9 @@ impl<'a> Placing<'a> {
     /// `g`, the geometry of feature `id`, converted as [`project`] converts it (or, `leaving_out`,
     /// [`project_leaving_out`]): as it is when nothing is to be converted, and with `leaving_out`
     /// `None` when a place of it has none in the target, which the second value says. `placed`
-    /// takes in the places converted, as [`project_each_leaving_out`] says. Counts nothing: the
-    /// caller counts what is left out, once.
+    /// takes in the places converted, as [`project_each_leaving_out`] says. The last value is its
+    /// heights and measures where they change with it, else `None`. Counts nothing: the caller
+    /// counts what is left out, once.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn place<'g>(
         &self,
@@ -763,20 +766,21 @@ impl<'a> Placing<'a> {
         g: Option<&'g Geometry>,
         zm: Option<&Zm>,
         placed: &mut rustgis_geom::Extent,
-    ) -> Result<(Option<std::borrow::Cow<'g, Geometry>>, bool)> {
+    ) -> Result<(Option<std::borrow::Cow<'g, Geometry>>, bool, Option<Zm>)> {
         use std::borrow::Cow;
-        let (Some(g), Some(to)) = (g, self.to) else { return Ok((g.map(Cow::Borrowed), false)) };
+        let (Some(g), Some(to)) = (g, self.to) else { return Ok((g.map(Cow::Borrowed), false, None)) };
         if !self.leaving_out {
-            let Some((p, _)) = place_whole(g, zm, to) else {
+            let Some((p, moved)) = place_whole(g, zm, to) else {
                 return Err(DataError::Format(format!("feature {id} can't be placed in {}", to.target().label())));
             };
-            return Ok((Some(Cow::Owned(p)), false));
+            return Ok((Some(Cow::Owned(p)), false, moved));
         }
         if to.is_identity() {
-            return Ok((Some(Cow::Borrowed(g)), false));
+            return Ok((Some(Cow::Borrowed(g)), false, None));
         }
         let mut g = g.clone();
-        if project_shape(&mut g, zm, to, placed).0 { Ok((None, true)) } else { Ok((Some(Cow::Owned(g)), false)) }
+        let (lost, moved) = project_shape(&mut g, zm, to, placed);
+        if lost { Ok((None, true, None)) } else { Ok((Some(Cow::Owned(g)), false, moved)) }
     }
 
     /// Whether the rows are converted.
@@ -835,12 +839,15 @@ impl<'a> Placing<'a> {
 }
 
 /// Rows of a layer in memory as a GeoParquet row group is encoded from them: read where the layer
-/// keeps them, with their geometry converted for the file when it is (`geometry`, one a row; none
+/// keeps them, with their geometry converted for the file when it is (`placed`, one a row; none
 /// at all for a pass without geometry).
 pub(crate) struct LayerRows<'a> {
     rows: &'a [crate::RowRef<'a>],
-    geometry: Option<Vec<Option<Geometry>>>,
+    placed: Option<Vec<Placed>>,
 }
+
+/// A row's converted geometry, and its heights and measures when they change with it.
+type Placed = (Option<Geometry>, Option<Zm>);
 
 impl crate::source::parquet::GroupRows for LayerRows<'_> {
     fn len(&self) -> usize {
@@ -852,10 +859,15 @@ impl crate::source::parquet::GroupRows for LayerRows<'_> {
     }
 
     fn geometry(&self, i: usize) -> Option<&Geometry> {
-        match &self.geometry {
-            Some(converted) => converted.get(i).and_then(Option::as_ref),
+        match &self.placed {
+            Some(converted) => converted.get(i).and_then(|(g, _)| g.as_ref()),
             None => self.rows.get(i).and_then(|row| row.geometry()),
         }
+    }
+
+    fn held_zm(&self, i: usize) -> Option<&Zm> {
+        let moved = self.placed.as_ref().and_then(|placed| placed.get(i)?.1.as_ref());
+        moved.or_else(|| self.rows.get(i)?.zm())
     }
 }
 
@@ -1094,12 +1106,11 @@ pub(crate) fn project_each(features: &mut [crate::Feature], to: &crate::raster::
         }
         if let Some(g) = f.geometry.take() {
             let refused = || DataError::Format(format!("feature {} can't be placed in {}", f.id, to.target().label()));
-            f.geometry = Some(place_whole(&g, f.zm.as_deref(), to).ok_or_else(refused)?).map(|(g, zm)| {
-                if let Some(zm) = zm {
-                    f.zm = Some(Box::new(zm));
-                }
-                g
-            });
+            let (g, moved) = place_whole(&g, f.zm.as_deref(), to).ok_or_else(refused)?;
+            f.geometry = Some(g);
+            if let Some(zm) = moved {
+                f.zm = Some(Box::new(zm));
+            }
         }
     }
     Ok(())
@@ -1234,10 +1245,7 @@ pub fn write_bytes_noted_within(
     // A local engineering drawing is written only in its own metres (#1971).
     ds.engineering_line(crs).map_err(DataError::Format)?;
     if limit.bounded() {
-        // Converted as it is written, but for heights that change with it, which a copy holds.
-        if !ds.heights_move_to(crs)
-            && let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes)
-        {
+        if let Some(ByteWriter::Text(writer)) = write_spec(&ext).map(|write| write.bytes) {
             let to = ds.conversion_to(crs).map_err(DataError::Format)?;
             // A layer of no features never looks at Cancel as it is written.
             crate::progress::check()?;
@@ -1453,13 +1461,13 @@ impl<'a> Walk<'a> {
                     moved = zm;
                     (!lost).then_some(Cow::Owned(g))
                 }
-                (Some(g), Some((to, Convert::LonLat))) => match self.heights.map_or(Some(None), |heights| heights.of(g, f.zm())) {
-                    Some(zm) => {
+                (Some(g), Some((to, Convert::LonLat))) => match self.heights.map_or(Ok(None), |heights| heights.of(g, f.zm())) {
+                    Ok(zm) => {
                         moved = zm;
                         crate::lonlat_or_left_out(g, to).map(Cow::Owned)
                     }
                     // Left out as a place that can't be converted is.
-                    None => None,
+                    Err(_) => None,
                 },
             };
             if let Some(tally) = tally {
@@ -1513,7 +1521,7 @@ pub struct LonLatText {
 /// copy is never held.
 pub fn text_bytes_in_lonlat_within(ds: &Dataset, format: &str, name_field: Option<usize>, limit: &Limit) -> Result<LonLatText> {
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
-    let heights = ds.heights_to(Crs::LonLat).map_err(DataError::of_conversion)?;
+    let heights = ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
     let mut out = limit.buffer();
@@ -1744,12 +1752,9 @@ fn write_path_as(
     // a point row left out can change its shape type and with it every record's size; so does an
     // archive, as converting again for its passes costs more.
     let in_writer = cfg!(not(target_arch = "wasm32")) && matches!(writer, PathWriter::Shapefile) && ds.geometry_type != GeometryType::Point;
-    // Heights that change with the conversion go into a copy, as these writers read them where the
-    // layer keeps them.
-    let heights_move = ds.heights_move_to(crs);
     let ds = if crs == ds.coord_crs() {
         ds
-    } else if (fed.is_some() || in_writer) && !heights_move {
+    } else if fed.is_some() || in_writer {
         // A local engineering drawing is written only in its own metres (#1971).
         ds.engineering_line(crs).map_err(DataError::Format)?;
         to = ds.conversion_to(crs).map_err(DataError::Format)?;
@@ -1762,8 +1767,7 @@ fn write_path_as(
     // Compute any fallback extent before writing so Cancel never discards a committed file or
     // replaced GeoPackage table. When a fed writer converts into longitude/latitude on the fly,
     // `placing.placed()` produces the extent during the write without a second pass.
-    let fed_gives_lonlat =
-        (fed.is_some() || in_writer) && !heights_move && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
+    let fed_gives_lonlat = (fed.is_some() || in_writer) && crs == Crs::LonLat && placing.as_ref().is_some_and(|p| p.placed().is_some());
     let pre_lonlat = if want_lonlat && !fed_gives_lonlat { Some(lonlat_extent_placed(src, crs, placed)?) } else { None };
     let target = path.to_string_lossy();
     let notes = |unplaced| {
@@ -1781,7 +1785,7 @@ fn write_path_as(
         (PathWriter::Special(write), _, _) => write(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?,
         (PathWriter::Shapefile, _, _) => {
             let written = vector_write::shapefile(PathInput { ds, path, crs, gpkg, leaving_out, compare, placing: &mut placing })?;
-            if in_writer && !heights_move {
+            if in_writer {
                 (unplaced, placed) = (placing.unplaced, placing.placed());
             }
             written
@@ -1789,9 +1793,7 @@ fn write_path_as(
         (_, _, Some(write)) => {
             crate::progress::begin(ds.features.len());
             let left_out = write_atomic_with(path, |file| write(ds, crs, layout, &mut placing, file))?;
-            if !heights_move {
-                (unplaced, placed) = (placing.unplaced, placing.placed());
-            }
+            (unplaced, placed) = (placing.unplaced, placing.placed());
             PathWritten { left_out, table: None, notes: Vec::new(), declaration_changes: DeclarationChanges::Unchanged }
         }
         // On the desktop, a zipped Shapefile's parts are encoded straight into the archive's entries.
@@ -5339,7 +5341,7 @@ pub fn write_geojson_items_in_lonlat(ds: &Dataset, out: &mut (impl std::io::Writ
 
 fn geojson_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
-    let heights = ds.heights_to(Crs::LonLat).map_err(DataError::of_conversion)?;
+    let heights = ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
     write_geojson_of(ds, Walk::in_lonlat(ds, &to, &heights).rows(Some(&tally)), items, None, out)?;
@@ -12215,7 +12217,7 @@ fn csv_notes(losses: &CsvLosses, fields: &[Field], target: &str, crs: Crs) -> Ve
 fn csv_losses_in_lonlat(ds: &Dataset, to: &crate::raster::Reprojection) -> Result<(CsvLosses, usize)> {
     let mut losses = CsvLosses::none_yet(ds.geometry_type, &ds.fields);
     let tally = Cell::default();
-    let heights = ds.heights_to(Crs::LonLat).map_err(DataError::of_conversion)?;
+    let heights = ds.heights_to(Crs::LonLat).checked().map_err(DataError::of_conversion)?;
     for feature in Walk::in_lonlat(ds, to, &heights).rows(Some(&tally)) {
         crate::progress::check()?;
         losses.count(&feature, ds.geometry_type, &Some);

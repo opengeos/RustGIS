@@ -2846,7 +2846,13 @@ impl PostgisSource {
                     // edit's is written.
                     let has = has_zm(f.as_row().zm());
                     let at_heights = f.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, f.as_row().zm()));
+                    let mut flat = None;
                     if let Some(both) = at_heights {
+                        let placed = f.geometry.as_ref().and_then(|g| match &to_held {
+                            Some(to) => to.whole_geometry(g),
+                            None => Some(g.clone()),
+                        });
+                        flat = placed.map(|g| (g, f.zm.take()));
                         // What it holds can't be told from the edit's, so nothing is written over it.
                         let (g, zm) = both.map_err(|_| {
                             DataError::Format(format!(
@@ -2860,7 +2866,7 @@ impl PostgisSource {
                     } else if let Some(to) = &to_held {
                         f.geometry = f.geometry.as_ref().and_then(|g| to.whole_geometry(g));
                     }
-                    Ok((f.id, Stored { row: f, part: lost.part, has }))
+                    Ok((f.id, Stored { row: f, flat, part: lost.part, has }))
                 })
                 .collect();
             let current = match current {
@@ -2888,8 +2894,12 @@ impl PostgisSource {
                 // Without any, as a layer saved by a RustGIS that read none has them, the row's own
                 // stay as they are while its places do. An edit that took them away looks the same,
                 // so the save counts both.
-                let reshaped = f.geometry.as_ref().is_some_and(|g| was.and_then(|w| w.row.geometry.as_ref()) != Some(g))
-                    || zm.is_some() && was.and_then(|w| w.row.as_row().zm()) != zm.as_deref();
+                let as_flat = was
+                    .and_then(|w| w.flat.as_ref())
+                    .is_some_and(|(g, held)| f.geometry.as_ref() == Some(g) && held.as_deref() == zm.as_deref());
+                let reshaped = !as_flat
+                    && (f.geometry.as_ref().is_some_and(|g| was.and_then(|w| w.row.geometry.as_ref()) != Some(g))
+                        || zm.is_some() && was.and_then(|w| w.row.as_row().zm()) != zm.as_deref());
                 if f.geometry.is_some() && !reshaped && given.is_none() && stored != (false, false) {
                     saved.zm_kept += 1;
                 }
@@ -3084,6 +3094,9 @@ struct Lost {
 struct Stored {
     /// In the system the edits are in; without geometry when it can't be converted there.
     row: Feature,
+    /// Its places by x and y alone, with the table's heights and measures, where `row` has them taken
+    /// at their heights: how a RustGIS from before that holds the row, which isn't an edit.
+    flat: Option<(crate::Geometry, Option<Box<Zm>>)>,
     /// Read with only some of its parts.
     part: bool,
     /// Whether it has heights, and whether it has measures.
@@ -4797,11 +4810,18 @@ mod tests {
             // One it can't convert refuses the save.
             let egm2008 = navd(3855);
             let edits = Edits { updates: vec![(row, version())], ..Edits::default() };
-            if held == src.coord_crs() {
-                let given = HeldIn { crs: held, heights: Some(&egm2008) };
-                let e = src.save(&edits, &[], given).map(|_| ()).unwrap_err().to_string();
-                assert!(e.contains("row 1: it has a height that can't be converted"), "{e}");
-            }
+            let given = HeldIn { crs: held, heights: Some(&egm2008) };
+            let e = src.save(&edits, &[], given).map(|_| ()).unwrap_err().to_string();
+            // The row's height, or in the second, between two datums, every height.
+            assert!(e.contains("height") && e.contains("can't be converted"), "{e}");
+            // A new feature's heights are converted too.
+            let mut added = layer.features.iter().next().unwrap().clone();
+            added.id = 2;
+            src.save(&Edits { inserts: vec![added], ..Edits::default() }, &[], HeldIn::of(&layer))
+                .unwrap_or_else(|e| panic!("{e}"))
+                .unwrap();
+            let new = src.read_editable(None, 10).unwrap().features.into_iter().find(|f| f.id == 2).unwrap();
+            assert!((height(&new) - z).abs() < 1e-5, "{}", height(&new));
         }
     }
 
