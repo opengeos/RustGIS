@@ -114,7 +114,12 @@ pub fn commands() -> Vec<C> {
             ds.polygon_on_left = l.dataset.polygon_on_left;
             for r in &l.selection {
                 if let Some(f) = l.dataset.features.row(*r) {
-                    ds.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
+                    // With the heights and measures of its vertices.
+                    let shape = match (f.geometry().cloned(), f.zm()) {
+                        (Some(g), Some(zm)) => Some(rustgis_data::Shape::with_zm(g, zm.clone()).map_err(|e| e.to_string())?),
+                        (g, _) => g.map(rustgis_data::Shape::flat),
+                    };
+                    ds.push_next_shape(shape, f.values().map(|v| v.to_value()).collect());
                 }
             }
             let nid = super::layer::add_dataset(s, ds);

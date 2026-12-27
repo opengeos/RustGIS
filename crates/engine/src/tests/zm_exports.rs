@@ -1013,6 +1013,23 @@ fn user_deleted_row_with_heights_is_not_counted_as_trigger_removed() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A layer made from selected features has their heights and measures, row for row in the order they
+/// were selected.
+#[test]
+fn a_layer_made_from_a_selection_keeps_heights_and_measures() {
+    let mut s = session();
+    let of = |ds: &Dataset| ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().cloned())).collect::<Vec<_>>();
+    let l = &mut s.map_mut().layers[0];
+    let all = of(&l.dataset);
+    assert_eq!(all.iter().filter(|(_, zm)| zm.is_some()).count(), 2);
+    l.selection = (0..all.len()).rev().collect();
+    let id = l.id;
+    let made = s.run("select.layerFromSelection", &json!({"layer": id})).unwrap()["layer"].as_u64().unwrap() as u32;
+    let made = &s.map().layer(made).unwrap().dataset;
+    assert_eq!(of(made), all.into_iter().rev().collect::<Vec<_>>());
+    assert_eq!(made.features.rows().map(|r| r.id()).collect::<Vec<_>>(), (1..=made.features.len() as u64).collect::<Vec<_>>());
+}
+
 /// Exported to a GeoPackage and added again, whole or in place, the features have what they had; a
 /// GeoJSON file made from the layer read in place says the measures it leaves out, as one made from
 /// the rows does.
