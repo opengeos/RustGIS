@@ -1072,7 +1072,12 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     crate::assistantpictures::poll(app, ui, focused);
     let mut submit = false;
     if focused && !busy {
-        submit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
+        submit = ui.input_mut(|i| {
+            // One still held, as from the button that led here, isn't for this message.
+            let pressed =
+                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
+            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) && pressed
+        });
         // Up and Down step through earlier messages while the box holds one of them (or nothing).
         let shown = app.assistant.history_pos.and_then(|p| app.assistant.history.get(p)).is_some_and(|h| *h == app.assistant.input);
         if app.assistant.input.is_empty() || shown {
@@ -4696,6 +4701,30 @@ pub(crate) mod tests {
                 assert_eq!(h.state().assistant.input, "Zoom to Tokyo", "{last}");
             }
         }
+    }
+
+    /// An Enter still held from **Start chatting** doesn't send the message that waits in the box.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn enter_held_from_start_chatting_sends_nothing() {
+        use egui_kittest::kittest::Queryable;
+        let mut h = chat(Vec::new(), "m");
+        h.state_mut().assistant.input = "Zoom to".into();
+        for control in ["Assistant settings", "Change the AI", "Use Ollama"] {
+            h.get_by_label(control).click();
+            h.run_steps(4);
+        }
+        h.get_by_label("Start chatting").focus();
+        h.run_steps(2);
+        for _ in 0..4 {
+            h.key_down(egui::Key::Enter);
+            h.run_steps(2);
+        }
+        h.key_up(egui::Key::Enter);
+        h.run_steps(2);
+        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("assistant_input"))));
+        assert_eq!(h.state().assistant.input, "Zoom to", "still being written");
+        assert!(h.state().assistant.messages().is_empty() && !h.state().assistant.busy(), "nothing was sent");
     }
 
     /// A sign-out OpenAI didn't confirm is said wherever the user is by then, once.
