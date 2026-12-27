@@ -3307,7 +3307,7 @@ impl Dataset {
                 }
             }
         }
-        let heights = HeightsBack::of(self, |_| true);
+        let heights = HeightsBack::of(self, |_| true)?;
         // Before the rows are copied out of what shares them.
         stop_when_asked(0)?;
         // The stored rows put back, by position: their values are set after the geometry.
@@ -3377,7 +3377,7 @@ impl Dataset {
                 Self::hold_places_by(&read, g, None, &mut held);
             }
         }
-        let heights = HeightsBack::of(self, is_changed);
+        let heights = HeightsBack::of(self, is_changed)?;
         // Before the rows are copied out of what shares them.
         stop_when_asked(0)?;
         merged.features.with_geometry_rows(|rows| {
@@ -3619,10 +3619,18 @@ impl<'a> HeightsBack<'a> {
     /// `None` for a layer whose heights are the same in both. One that has none yet can be given some
     /// by what is written back.
     /// Holds a row of the layer for each of those with heights that `written` says are.
-    fn of(ds: &'a Dataset, written: impl Fn(u64) -> bool) -> Option<Self> {
-        ds.crs_block.as_ref().filter(|block| block.is_ellipsoidal() && ds.held_in != raster::Crs::LonLat)?;
-        let stored = ds.features.rows().filter(|f| f.zm().is_some() && written(f.id())).map(|f| (f.id(), f)).collect();
-        Some(Self { ds, to: ds.heights_from_lonlat(), stored })
+    fn of(ds: &'a Dataset, written: impl Fn(u64) -> bool) -> std::result::Result<Option<Self>, String> {
+        if ds.crs_block.as_ref().is_none_or(|block| !block.is_ellipsoidal() || ds.held_in == raster::Crs::LonLat) {
+            return Ok(None);
+        }
+        let mut stored = std::collections::HashMap::new();
+        for (i, f) in ds.features.rows().enumerate() {
+            stop_when_asked(i)?;
+            if f.zm().is_some() && written(f.id()) {
+                stored.insert(f.id(), f);
+            }
+        }
+        Ok(Some(Self { ds, to: ds.heights_from_lonlat(), stored }))
     }
 
     /// The heights and measures of feature `id`, whose geometry is still `lonlat`, above the

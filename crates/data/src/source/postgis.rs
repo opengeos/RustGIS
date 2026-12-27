@@ -2685,17 +2685,7 @@ impl PostgisSource {
                         what(n, update, f)
                     )));
                 }
-                let at_heights = heights.as_ref().and_then(|heights| heights.to_table(g, f.as_row().zm()));
-                if matches!(at_heights, Some(Err(HeightFault::Height))) {
-                    return Err(DataError::Format(format!(
-                        "{}: it has a height that can't be converted to those of {}: no transformation or geoid model RustGIS has applies there",
-                        what(n, update, f),
-                        self.table.label()
-                    )));
-                }
-                if at_heights.as_ref().is_some_and(std::result::Result::is_err)
-                    || at_heights.is_none() && to_table.as_ref().is_some_and(|to| to.whole_geometry(g).is_none())
-                {
+                if to_table.as_ref().is_some_and(|to| to.whole_geometry(g).is_none()) {
                     return Err(DataError::Format(format!(
                         "{}: its geometry can't be converted to {}",
                         what(n, update, f),
@@ -2835,6 +2825,11 @@ impl PostgisSource {
                 .enumerate()
                 .map(|(i, e)| if i == 1 && !own { format!("{} AS c{i}", self.lonlat_wkb) } else { format!("{e} AS c{i}") })
                 .collect();
+            // What of a row's heights and measures the column has a place for.
+            fn storable(zm: Option<&Zm>, (z, m): (bool, bool)) -> std::result::Result<Option<std::borrow::Cow<'_, Zm>>, String> {
+                zm.map_or(Ok(None), |zm| zm.only(z, m)).map_err(|_| wkb::no_memory_for_zm().to_string())
+            }
+            let edited: std::collections::HashMap<u64, &Feature> = edits.updates.iter().map(|(f, _)| (f.id, f)).collect();
             let current: Result<std::collections::HashMap<u64, Stored>> = t
                 .query(format!("SELECT {} FROM {from} WHERE {k} = ANY($1::int8[])", cols.join(", ")).as_str(), &[&ids])?
                 .iter()
@@ -2845,16 +2840,8 @@ impl PostgisSource {
                     // edit's is written.
                     let has = has_zm(f.as_row().zm());
                     let at_heights = f.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, f.as_row().zm()));
-                    let mut flat = None;
+                    let mut as_flat = false;
                     if let Some(both) = at_heights {
-                        let placed = f.geometry.as_ref().and_then(|g| match &to_held {
-                            Some(to) => to.whole_geometry(g),
-                            None => Some(g.clone()),
-                        });
-                        // Only where a height has one number in both, or one edited to the table's
-                        // would pass for it.
-                        let keeps = heights.as_ref().is_some_and(|heights| !heights.moves_heights());
-                        flat = placed.filter(|_| keeps).map(|g| (g, f.zm.take()));
                         // What it holds can't be told from the edit's, so nothing is written over it.
                         let (g, zm) = both.map_err(|_| {
                             DataError::Format(format!(
@@ -2864,20 +2851,63 @@ impl PostgisSource {
                                 held.label()
                             ))
                         })?;
+                        // Only where a height has one number in both, and only when the edited
+                        // shape differs from the height-aware placement, check whether it matches
+                        // the legacy x/y-only placement without storing a second copy of the geometry.
+                        if heights.as_ref().is_some_and(|heights| !heights.moves_heights())
+                            && let Some(edit) = edited.get(&f.id)
+                        {
+                            let given = edit.as_row().zm();
+                            let edit_zm =
+                                storable(given, holds.of(has, given).unwrap_or((true, true))).map_err(DataError::Format)?;
+                            let differs = edit.geometry.as_ref().is_some_and(|eg| eg != &g)
+                                || edit_zm.is_some() && edit_zm.as_deref() != Some(&zm);
+                            if differs
+                                && let Some(placed) = f.geometry.as_ref().and_then(|raw| match &to_held {
+                                    Some(to) => to.whole_geometry(raw),
+                                    None => Some(raw.clone()),
+                                })
+                            {
+                                as_flat = edit.geometry.as_ref() == Some(&placed)
+                                    && (edit_zm.is_none() || f.as_row().zm() == edit_zm.as_deref());
+                            }
+                        }
                         (f.geometry, f.zm) = (Some(g), Some(Box::new(zm)));
                     } else if let Some(to) = &to_held {
                         f.geometry = f.geometry.as_ref().and_then(|g| to.whole_geometry(g));
                     }
-                    Ok((f.id, Stored { row: f, flat, part: lost.part, has }))
+                    Ok((f.id, Stored { row: f, as_flat, part: lost.part, has }))
                 })
                 .collect();
             let current = match current {
                 Ok(current) => current,
                 Err(e) => return Ok(Err(e.to_string())),
             };
-            // What of a row's heights and measures the column has a place for.
-            fn storable(zm: Option<&Zm>, (z, m): (bool, bool)) -> std::result::Result<Option<std::borrow::Cow<'_, Zm>>, String> {
-                zm.map_or(Ok(None), |zm| zm.only(z, m)).map_err(|_| wkb::no_memory_for_zm().to_string())
+            // Validate heights that the column will actually store, before any write runs.
+            if let Some(heights) = &heights {
+                let updates = edits.updates.iter().map(|(f, _)| f).enumerate().map(|(n, f)| (true, n, f));
+                for (update, n, f) in updates.chain(edits.inserts.iter().enumerate().map(|(n, f)| (false, n, f))) {
+                    if let Err(e) = crate::progress::check() {
+                        return Ok(Err(e.to_string()));
+                    }
+                    let Some(g) = &f.geometry else { continue };
+                    let stored = if update { current.get(&f.id).map_or((false, false), |w| w.has) } else { (false, false) };
+                    let dims = holds.of(stored, f.as_row().zm());
+                    let zm = match storable(f.as_row().zm(), dims.unwrap_or((true, true))) {
+                        Ok(zm) => zm,
+                        Err(e) => return Ok(Err(e)),
+                    };
+                    if let Some(Err(fault)) = heights.to_table(g, zm.as_deref()) {
+                        return Ok(Err(match fault {
+                            HeightFault::Height => format!(
+                                "{}: it has a height that can't be converted to those of {}: no transformation or geoid model RustGIS has applies there",
+                                what(n, update, f),
+                                self.table.label()
+                            ),
+                            HeightFault::Place => format!("{}: its geometry can't be converted to {}", what(n, update, f), self.held.label()),
+                        }));
+                    }
+                }
             }
             let mut zm_left_out = 0usize;
             // The server's conversion of a vertex whose height isn't a number gives it no place.
@@ -2896,9 +2926,7 @@ impl PostgisSource {
                 // Without any, as a layer saved by a RustGIS that read none has them, the row's own
                 // stay as they are while its places do. An edit that took them away looks the same,
                 // so the save counts both.
-                let as_flat = was
-                    .and_then(|w| w.flat.as_ref())
-                    .is_some_and(|(g, held)| f.geometry.as_ref() == Some(g) && (zm.is_none() || held.as_deref() == zm.as_deref()));
+                let as_flat = was.is_some_and(|w| w.as_flat);
                 let reshaped = !as_flat
                     && (f.geometry.as_ref().is_some_and(|g| was.and_then(|w| w.row.geometry.as_ref()) != Some(g))
                         || zm.is_some() && was.and_then(|w| w.row.as_row().zm()) != zm.as_deref());
@@ -3096,9 +3124,9 @@ struct Lost {
 struct Stored {
     /// In the system the edits are in; without geometry when it can't be converted there.
     row: Feature,
-    /// Its places by x and y alone, with the table's heights and measures, where `row` has them taken
-    /// at their heights: how a RustGIS from before that holds the row, which isn't an edit.
-    flat: Option<(crate::Geometry, Option<Box<Zm>>)>,
+    /// Whether the edited shape matches the row's legacy x/y-only placement (without height),
+    /// computed on demand without holding a second copy of the geometry.
+    as_flat: bool,
     /// Read with only some of its parts.
     part: bool,
     /// Whether it has heights, and whether it has measures.
