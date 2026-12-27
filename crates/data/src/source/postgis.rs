@@ -130,10 +130,11 @@ pub(super) fn server_identity_on<C: postgres::GenericClient>(c: &mut C) -> std::
 }
 
 use super::client_pool::{Lease, Pool};
-use super::edits::{Conflict, Edits, Saved};
+use super::edits::{Conflict, Edits, HeldIn, Saved};
 use super::pg_where::{self, Kind, Where};
 use super::{Applied, Batch, Family, FeatureSource, Narrowed, Reproject, Request, SourceInfo, clamp_limit, in_request, stride};
 use crate::raster::Crs;
+use crate::raster::heights::{HeightFault, TableHeights};
 use crate::{DataError, Feature, Field, FieldType, GeometryType, Result, Value, Zm, wkb};
 use postgres::types::{ToSql, Type};
 use rustgis_geom::Extent;
@@ -2633,12 +2634,25 @@ impl PostgisSource {
     /// RustGIS kept a table's own coordinates holds it, which the server converts; or another (a
     /// table whose column was given another SRID since the layer was loaded), converted here
     /// straight to the one the table is read in. A geometry is written only when it differs from
-    /// the stored one in `held`, so an attribute edit leaves it as stored. It is written with its
+    /// the stored one in `held`, so an attribute edit leaves it as stored. Its heights are converted
+    /// with it when the layer and the table say they are in two vertical systems, or above the
+    /// ellipsoids of two datums; otherwise they keep their numbers. It is written with its
     /// heights and measures: those the column has no place for are left out and counted
     /// ([`Saved::zm_left_out`]), and one without those the column needs, or the stored shape has,
     /// refuses the save ([`Self::heights_refused`]). Needs a connection from [`connect_writable`].
-    pub fn save(&self, edits: &Edits, fields: &[Field], held: Crs) -> Result<std::result::Result<Saved, Vec<Conflict>>> {
-        let other = held != self.held && held != Crs::LonLat;
+    pub fn save<'h>(
+        &self,
+        edits: &Edits,
+        fields: &[Field],
+        held: impl Into<HeldIn<'h>>,
+    ) -> Result<std::result::Result<Saved, Vec<Conflict>>> {
+        let given = held.into();
+        let held = given.crs;
+        let table_heights = self.info.crs_block.clone().or_else(|| crate::crs_block::CrsBlock::of_epsg(u32::from(self.held.epsg())));
+        let heights = TableHeights::between(given, self.held, table_heights.as_ref())
+            .map_err(|e| DataError::Format(format!("{}: the heights of the edits: {e}", self.table.label())))?;
+        // Heights that change with it aren't left to the server, which knows only x and y's system.
+        let other = held != self.held && (held != Crs::LonLat || heights.is_some());
         // Read and written as the table is read: in its own system, or in another converted here.
         let own = held == self.held || other;
         let failed = |e: String| {
@@ -2672,8 +2686,16 @@ impl PostgisSource {
                         what(n, update, f)
                     )));
                 }
-                if let Some(to) = &to_table
-                    && to.whole_geometry(g).is_none()
+                let at_heights = heights.as_ref().and_then(|heights| heights.to_table(g, f.as_row().zm()));
+                if matches!(at_heights, Some(Err(HeightFault::Height))) {
+                    return Err(DataError::Format(format!(
+                        "{}: it has a height that can't be converted to those of {}: no transformation or geoid model RustGIS has applies there",
+                        what(n, update, f),
+                        self.table.label()
+                    )));
+                }
+                if at_heights.as_ref().is_some_and(std::result::Result::is_err)
+                    || at_heights.is_none() && to_table.as_ref().is_some_and(|to| to.whole_geometry(g).is_none())
                 {
                     return Err(DataError::Format(format!(
                         "{}: its geometry can't be converted to {}",
@@ -2795,6 +2817,10 @@ impl PostgisSource {
             // As checked above, so it converts; were it not to, nothing is saved (rolled back),
             // the row given as a conflict, rather than writing it unconverted.
             let encode = |g: &crate::Geometry, zm: Option<&Zm>| {
+                if let Some(both) = heights.as_ref().and_then(|heights| heights.to_table(g, zm)) {
+                    let (g, zm) = both.ok()?;
+                    return Some(wkb::encode_with(&g, Some(&zm)));
+                }
                 let placed = match &to_table {
                     Some(to) => std::borrow::Cow::Owned(to.whole_geometry(g)?),
                     None => std::borrow::Cow::Borrowed(g),
@@ -2819,7 +2845,11 @@ impl PostgisSource {
                     // In the edits' system; one that can't be converted there differs, and the
                     // edit's is written.
                     let has = has_zm(f.as_row().zm());
-                    if let Some(to) = &to_held {
+                    let at_heights = f.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, f.as_row().zm()));
+                    if let Some(both) = at_heights {
+                        let (g, zm) = both.ok().unzip();
+                        (f.geometry, f.zm) = (g, zm.map(Box::new));
+                    } else if let Some(to) = &to_held {
                         f.geometry = f.geometry.as_ref().and_then(|g| to.whole_geometry(g));
                     }
                     Ok((f.id, Stored { row: f, part: lost.part, has }))
@@ -4691,6 +4721,80 @@ mod tests {
         server.save(&edits, &[], Crs::LonLat).unwrap_or_else(|e| panic!("{e}")).unwrap();
         let text = stored("server", 1);
         assert!(text.starts_with("POINT Z (500000 49") && text.ends_with(" 12.5)"), "{text}");
+    }
+
+    /// A layer whose heights are in another vertical system than its table's, or above another
+    /// datum's ellipsoid, is saved in the table's, in longitude/latitude too, where the server
+    /// would keep the number; an attribute edit writes no geometry. The heights are PROJ 9.9.1's
+    /// (`raster::heights::tests`).
+    #[test]
+    #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+    fn postgis_live_heights_held_in_another_system_are_saved_in_the_tables() {
+        use crate::{Geometry, Shape, crs_block::CrsBlock};
+        let Ok(dsn) = std::env::var("RUSTGIS_TEST_POSTGIS") else { return };
+        let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
+        let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
+        let name = format!("{SCRATCH}held_heights_{}", std::process::id());
+        struct Dropped<'a>(&'a Conn, &'a str);
+        impl Drop for Dropped<'_> {
+            fn drop(&mut self) {
+                // A failed drop leaves the table behind, which the next run replaces.
+                let _ = self.0.with(|c| c.batch_execute(&format!("DROP TABLE IF EXISTS {}", self.1)));
+            }
+        }
+        let _dropped = Dropped(&writer, &name);
+        let navd = |code| CrsBlock::of_epsg(code).unwrap();
+        let at = |x: f64, y: f64, z: f64| {
+            let g = Geometry::Point(rustgis_geom::Coord::new(x, y));
+            Feature::with_shape(1, Some(Shape::with_zm(g, Zm::new(Some(vec![z]), None).unwrap()).unwrap()), Vec::new())
+        };
+        for (srid, place, z, theirs, held, own, held_z, up) in [
+            (4269, (-120.0, 38.0), 3000.0, navd(5703), Crs::Epsg(4269), navd(6360), 9842.5, 3937.0 / 1200.0),
+            (2056, (2_600_000.0, 1_200_000.0), 550.377863, CrsBlock::ellipsoidal(), Crs::LonLat, CrsBlock::ellipsoidal(), 600.0, 1.0),
+        ] {
+            let setup = format!(
+                "DROP TABLE IF EXISTS {name}; CREATE TABLE {name} (id integer PRIMARY KEY, geom geometry(PointZ, {srid})); \
+                 INSERT INTO {name} VALUES (1, ST_SetSRID(ST_MakePoint({}, {}, {z}), {srid}));",
+                place.0, place.1
+            );
+            writer.with(|c| c.batch_execute(&setup)).unwrap_or_else(|e| panic!("{e}"));
+            let table = find_table(&writer, &name).unwrap_or_else(|e| panic!("{e}"));
+            let mut src = PostgisSource::open_for_editing(writer.clone(), table, None, None).unwrap_or_else(|e| panic!("{e}"));
+            // Its own SRID doesn't say them, and no reader records heights above the ellipsoid yet.
+            src.info.crs_block = Some(theirs.clone());
+            let version = || -> i64 {
+                let sql = format!("SELECT xmin::text::int8 FROM {name}");
+                writer.with(|c| c.query_one(sql.as_str(), &[])?.try_get(0)).unwrap_or_else(|e| panic!("{e}"))
+            };
+            let mut layer = crate::Dataset::new("wells", GeometryType::Point, vec![]);
+            (layer.held_in, layer.crs_block) = (src.coord_crs(), Some(theirs));
+            layer.features = src.read_editable(None, 10).unwrap().features.into();
+            if held == layer.held_in {
+                layer.convert_heights(&own).unwrap()
+            } else {
+                layer.hold_in(held).unwrap()
+            }
+            let row = layer.features.iter().next().unwrap().clone();
+            let height = |f: &Feature| f.as_row().zm().unwrap().z().unwrap()[0];
+            assert!((height(&row) - held_z).abs() < 1e-5, "{}", height(&row));
+            let save = |f: Feature| {
+                let edits = Edits { updates: vec![(f, version())], ..Edits::default() };
+                src.save(&edits, &[], HeldIn::of(&layer)).unwrap_or_else(|e| panic!("{e}")).unwrap()
+            };
+            assert_eq!(save(row.clone()).unchanged, 1);
+            let Some(Geometry::Point(c)) = row.geometry else { panic!() };
+            assert_eq!(save(at(c.x, c.y, height(&row) + 10.0)).updated, 1);
+            let stored = height(&src.read_editable(None, 10).unwrap().features[0]);
+            assert!((stored - z - 10.0 / up).abs() < 1e-3, "{stored}");
+            // One it can't convert refuses the save.
+            let egm2008 = navd(3855);
+            let edits = Edits { updates: vec![(row, version())], ..Edits::default() };
+            if held == src.coord_crs() {
+                let given = HeldIn { crs: held, heights: Some(&egm2008) };
+                let e = src.save(&edits, &[], given).map(|_| ()).unwrap_err().to_string();
+                assert!(e.contains("row 1: it has a height that can't be converted"), "{e}");
+            }
+        }
     }
 
     /// A layer exported to a new table keeps its heights and measures: a column declared with them

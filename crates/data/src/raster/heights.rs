@@ -66,7 +66,12 @@ impl std::fmt::Debug for HeightConversion {
 /// the ellipsoid, `crs` itself, whose heights [`terrio_crs::TransformOptions::promote_to_3d`] then
 /// takes as such.
 fn with_heights(crs: Crs, heights: &CrsBlock) -> Result<terrio_crs::SpatialRef, String> {
-    let horizontal = crs.spatial_ref()?;
+    let mut horizontal = crs.spatial_ref()?;
+    // A compound system (`EPSG:7415`) by its horizontal part: its heights are in what `heights` says.
+    if horizontal.vertical_axis().is_some() {
+        let part = horizontal.compound_parts().and_then(|(code, _)| terrio_crs::SpatialRef::from_epsg(code).ok());
+        horizontal = part.ok_or_else(|| format!("{}: its horizontal part can't be told apart", crs.label()))?;
+    }
     if !horizontal.is_earth() {
         return Err(format!("{}: heights are converted only on the Earth", crs.label()));
     }
@@ -264,16 +269,41 @@ impl Dataset {
     /// The part of [`Dataset::conversion_to`] that takes heights: `None` when it has none, or
     /// doesn't say what they are in, or they and `crs` are as they are.
     pub(crate) fn height_conversion_to(&self, crs: Crs) -> Result<Option<HeightConversion>, String> {
-        let Some(block) = self.crs_block.as_ref().filter(|b| !b.is_unknown()) else { return Ok(None) };
-        if crs == self.held_in || !self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some())) {
+        if !self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some())) {
             return Ok(None);
         }
+        self.height_conversion_of_rows(crs)
+    }
+
+    /// [`Dataset::height_conversion_to`] for rows it says the systems of but doesn't hold: those of a
+    /// source exported in pieces, whether or not any has a height.
+    pub(crate) fn height_conversion_of_rows(&self, crs: Crs) -> Result<Option<HeightConversion>, String> {
+        let Some(block) = self.crs_block.as_ref().filter(|b| !b.is_unknown() && crs != self.held_in) else { return Ok(None) };
         match HeightConversion::new(self.held_in, block, crs, block) {
             Ok(to) => Ok(Some(to)),
             // The heights keep their numbers either way: x and y are converted alone.
             Err(_) if !block.is_ellipsoidal() => Ok(None),
             Err(e) => Err(format!("{}: {e}", self.name)),
         }
+    }
+
+    /// What converting its places to `crs` does to its heights, for a caller that converts x and y
+    /// shape by shape: those above the ellipsoid of its datum are above that of `crs`'s then, the
+    /// others stay as they are.
+    pub fn heights_to(&self, crs: Crs) -> Result<HeightsTo, String> {
+        if !self.heights_move_to(crs) {
+            return Ok(HeightsTo(None));
+        }
+        HeightsTo::above_ellipsoids(self.held_in, crs).map_err(|e| format!("{}: {e}", self.name))
+    }
+
+    /// [`Dataset::heights_to`] for a shape given in longitude/latitude to be written in its own
+    /// system, its heights above WGS 84's ellipsoid where the layer's are above its datum's.
+    pub fn heights_from_lonlat(&self) -> Result<HeightsTo, String> {
+        if !self.crs_block.as_ref().is_some_and(CrsBlock::is_ellipsoidal) {
+            return Ok(HeightsTo(None));
+        }
+        HeightsTo::above_ellipsoids(Crs::LonLat, self.held_in).map_err(|e| format!("{}: {e}", self.name))
     }
 
     /// Whether converting it to `crs` changes its heights' numbers: only those above the ellipsoid.
@@ -291,6 +321,105 @@ impl HeightConversion {
         let Some((zm, z)) = zm.filter(|_| !self.keeps).and_then(|zm| Some((zm, zm.z()?))) else { return Ok(None) };
         let (_, z) = self.geometry(g, z)?;
         zm.with_heights(z).map(Some).ok_or(HeightFault::Height)
+    }
+}
+
+/// The heights of shapes given places in another system by a conversion of x and y alone: those above
+/// the ellipsoid of one datum are above the other's then ([`Dataset::heights_to`]).
+pub struct HeightsTo(Option<HeightConversion>);
+
+impl HeightsTo {
+    /// For heights above the ellipsoid of `from`'s datum, given above that of `to`'s. Refused when
+    /// the datums have no transformation between them.
+    pub fn above_ellipsoids(from: Crs, to: Crs) -> Result<Self, String> {
+        let block = CrsBlock::ellipsoidal();
+        Ok(Self(if from == to { None } else { Some(HeightConversion::new(from, &block, to, &block)?) }))
+    }
+
+    /// The heights and measures `zm` of `g`, in the first system, as they are in the second:
+    /// `Some(None)` where they stay as they are, `None` when one can't be converted.
+    pub(crate) fn of(&self, g: &Geometry, zm: Option<&Zm>) -> Option<Option<Zm>> {
+        self.0.as_ref().map_or(Some(None), |to| to.heights_of(g, zm).ok())
+    }
+
+    /// [`crate::Shape::moved_by`] for a `by` that gives its places in the second system: its heights
+    /// are given there too. Fails as `by` does, or when a height can't be converted.
+    pub fn moved_by(
+        &self,
+        shape: crate::Shape,
+        by: impl FnOnce(Geometry) -> Result<Geometry, String>,
+        drops: &mut crate::ZmDrops,
+    ) -> Result<crate::Shape, String> {
+        let zm = self
+            .of(shape.geometry(), shape.zm())
+            .ok_or("it has a height that can't be converted between the ellipsoids of the two coordinate systems")?;
+        let moved = shape.moved_by(by, drops)?;
+        match zm {
+            Some(zm) => crate::Shape::with_zm(moved.into_parts().0, zm).map_err(|e| e.to_string()),
+            None => Ok(moved),
+        }
+    }
+}
+
+/// Between a layer's rows and those of the table they are saved to, each with its heights
+/// ([`crate::source::edits::HeldIn`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct TableHeights {
+    to_held: HeightConversion,
+    to_table: HeightConversion,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TableHeights {
+    /// `None` where heights keep their numbers and don't move a place: the same systems in both, or
+    /// one that doesn't say what its heights are in. Refused when they are in two systems, or above
+    /// the ellipsoids of two datums, with no transformation between them.
+    pub(crate) fn between(
+        held: crate::source::edits::HeldIn<'_>,
+        table: Crs,
+        table_heights: Option<&CrsBlock>,
+    ) -> Result<Option<Self>, String> {
+        let (Some(own), Some(theirs)) = (held.heights.filter(|b| !b.is_unknown()), table_heights.filter(|b| !b.is_unknown())) else {
+            return Ok(None);
+        };
+        let same = own.same_system(theirs);
+        if same && held.crs == table {
+            return Ok(None);
+        }
+        let both = HeightConversion::new(table, theirs, held.crs, own)
+            .and_then(|to_held| Ok(Self { to_held, to_table: HeightConversion::new(held.crs, own, table, theirs)? }));
+        match both {
+            Ok(both) => Ok(Some(both)),
+            // The heights keep their numbers either way: x and y are converted alone.
+            Err(_) if same && !own.is_ellipsoidal() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// A stored geometry in the layer's systems: `None` for one without heights, converted as
+    /// without this, and an error for one with a place or a height that can't be given there.
+    pub(crate) fn to_held(&self, g: &Geometry, zm: Option<&Zm>) -> Option<Result<(Geometry, Zm), HeightFault>> {
+        self.to_held.whole_shape(g, zm)
+    }
+
+    /// An edited geometry in the table's systems, as [`Self::to_held`].
+    pub(crate) fn to_table(&self, g: &Geometry, zm: Option<&Zm>) -> Option<Result<(Geometry, Zm), HeightFault>> {
+        self.to_table.whole_shape(g, zm)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl HeightConversion {
+    fn whole_shape(&self, g: &Geometry, zm: Option<&Zm>) -> Option<Result<(Geometry, Zm), HeightFault>> {
+        let (zm, z) = zm.and_then(|zm| Some((zm, zm.z()?)))?;
+        Some(self.geometry(g, z).and_then(|(out, z)| {
+            let mut finite = true;
+            out.for_each_coord(|c| finite &= c.is_finite());
+            if !finite && !self.flat.is_identity() {
+                return Err(HeightFault::Place);
+            }
+            Ok((out, zm.with_heights(z).ok_or(HeightFault::Height)?))
+        }))
     }
 }
 
@@ -426,6 +555,22 @@ mod tests {
         }
     }
 
+    /// A layer held in a compound code (`EPSG:7415`, RD New with NAP heights) is converted by its
+    /// horizontal part, as one held in that (`EPSG:28992`) is.
+    #[test]
+    fn a_compound_code_is_its_horizontal_part() {
+        let nap = CrsBlock::of_epsg(7415).unwrap();
+        let place = |code: u16| convert((code, &nap), (25832, &nap), (155_000.0, 463_000.0), 300.0).unwrap();
+        assert_eq!(place(7415), place(28992));
+        let flat = Crs::Epsg(28992).to(Crs::Epsg(25832)).unwrap().point(Coord::new(155_000.0, 463_000.0)).unwrap();
+        assert_ne!(place(7415).0, flat, "the datum shift is taken at the height");
+        let own = CrsBlock::of_epsg(5709).unwrap();
+        assert!(own.same_system(&nap));
+        let mut ds = Dataset::new("t", crate::GeometryType::Point, vec![]);
+        (ds.held_in, ds.crs_block) = (Crs::Epsg(7415), Some(nap));
+        assert!(HeightConversion::new(ds.held_in, ds.crs_block.as_ref().unwrap(), Crs::Epsg(28992), &own).is_ok());
+    }
+
     fn tall_layer(crs: Crs, block: Option<CrsBlock>) -> Dataset {
         let line = Geometry::Line(vec![
             vec![Coord::new(-120.0, 38.0), Coord::new(-119.0, 38.0)],
@@ -530,6 +675,21 @@ mod tests {
         // An export as text: GeoJSON's heights are above WGS 84's ellipsoid.
         let text = String::from_utf8(crate::io::write_bytes(&held, "geojson").unwrap().0).unwrap();
         assert!(text.contains(",600") || text.contains(",599.99"), "{text}");
+        // And written without a copy of the layer, or for a plugin, in the system it asks for.
+        let first = |text: &[u8]| {
+            let json: serde_json::Value = serde_json::from_slice(text).unwrap();
+            json["features"][0]["geometry"]["coordinates"][2].as_f64().unwrap()
+        };
+        let walked = crate::io::text_bytes_in_lonlat_within(&held, "geojson", None, &crate::capped::Limit::new(1 << 20)).unwrap().bytes;
+        let mut items = Vec::new();
+        crate::io::write_geojson_in_lonlat(&held, &mut items).unwrap();
+        for text in [&walked, &items] {
+            assert!((first(text) - 600.0).abs() < 1e-5, "{}", first(text));
+        }
+        for (asked, z_there) in [(None, 600.0), (Some(Crs::Epsg(32632)), 600.0), (Some(lv95), z(&held))] {
+            let given = crate::asked_crs::features_in(&held, &[0], asked).unwrap().0;
+            assert!((z(&given) - z_there).abs() < 1e-5, "{asked:?}: {}", z(&given));
+        }
         // Written back untouched, to the bit; changed, converted.
         assert_eq!(held.results_from_lonlat(lonlat.clone()).unwrap().features.row(0).unwrap().zm(), held.features.row(0).unwrap().zm());
         let mut raised = lonlat;

@@ -1314,8 +1314,8 @@ pub struct Dataset {
     /// The vertical coordinate system of its heights, that they are above the ellipsoid of the
     /// datum of [`Dataset::held_in`], or that it has heights in a system the file didn't give
     /// ([`crs_block::CrsBlock`]). Changed with the heights by [`Dataset::convert_heights`]. Its
-    /// horizontal system is [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too (which a source
-    /// read again doesn't give back), and requires `crs-block`.
+    /// horizontal system is [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too
+    /// (which a source read again doesn't give back), and requires `crs-block`.
     #[serde(default)]
     pub crs_block: Option<crs_block::CrsBlock>,
     /// The system of the map it is shown on, when that map draws it straight into its own system
@@ -1516,10 +1516,11 @@ impl Dataset {
     /// Converts its geometry into `crs` and holds it there ([`Dataset::held_in`]); a missing
     /// coordinate (NaN, infinite) stays as it is. Its heights in a vertical system keep
     /// their numbers, and those above the ellipsoid are above the ellipsoid of `crs`'s datum then;
-    /// a datum shift takes each place at a height it says the system of ([`Dataset::crs_block`]). Refused, naming the first feature, when its
-    /// system can't be converted to `crs` or one of its places can't be held there (in Web
-    /// Mercator, one past 85.05°, which it would hold at 85.05°); and for a window onto a source
-    /// read in place, whose rows are read again in longitude/latitude. Nothing changes then.
+    /// a datum shift takes each place at a height it says the system of ([`Dataset::crs_block`]).
+    /// Refused, naming the first feature, when its system can't be converted to `crs` or one of its
+    /// places can't be held there (in Web Mercator, one past 85.05°, which it would hold at 85.05°); and
+    /// for a window onto a source read in place, whose rows are read again in longitude/latitude.
+    /// Nothing changes then.
     pub fn hold_in(&mut self, crs: raster::Crs) -> std::result::Result<(), String> {
         if self.windowed && crs != self.held_in {
             return Err(format!("{}: a layer read in place is held as its source is read", self.name));
@@ -1995,9 +1996,9 @@ impl HeightsIn {
         })
     }
 
-    /// Above the ellipsoid of the datum of `held`: the one of EPSG:4979 where that is WGS 84.
-    fn above_ellipsoid_of(held: raster::Crs) -> Self {
-        match held.geographic_code() {
+    /// Above the ellipsoid of the datum of `crs`: the one of EPSG:4979 where that is WGS 84.
+    fn above_ellipsoid_of(crs: raster::Crs) -> Self {
+        match crs.geographic_code() {
             Some(4326) => HeightsIn::Ellipsoid(4979),
             datum => HeightsIn::OwnEllipsoid(datum),
         }
@@ -2031,11 +2032,12 @@ impl HeightsIn {
 }
 
 /// What writing `n` features of `layer` with heights to `target`, in `crs`, says of their vertical
-/// system. No height is converted. A format that can hold a vertical system (`held`) is written with
-/// the layer's own beside `crs`, so nothing is lost. It is lost, and said, in GeoJSON and in a system
-/// it can't be written beside, unless `crs` gives the same. Where `crs` gives another, or the layer
-/// doesn't know its own, the heights written aren't in the one the file names. `None` without
-/// heights written, and where neither says anything of them.
+/// system. Heights in a vertical system aren't converted; those above the ellipsoid are above that
+/// of `crs`'s datum by then ([`Dataset::heights_to`]). A format that can hold a vertical system (`held`)
+/// is written with the layer's own beside `crs`, so nothing is lost. It is lost, and said, in GeoJSON
+/// and in a system it can't be written beside, unless `crs` gives the same. Where `crs` gives another,
+/// or the layer doesn't know its own, the heights written aren't in the one the file names. `None`
+/// without heights written, and where neither says anything of them.
 pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
     match held {
         ZmHeld::Neither => None,
@@ -2068,7 +2070,7 @@ fn vertical_lost(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, plac
     }
     let own = match &layer.crs_block {
         Some(block) if *block == crs_block::CrsBlock::unknown() => None,
-        Some(block) if block.is_ellipsoidal() => Some(HeightsIn::above_ellipsoid_of(layer.held_in)),
+        Some(block) if block.is_ellipsoidal() => Some(HeightsIn::above_ellipsoid_of(crs)),
         Some(block) => Some(HeightsIn::System(block.clone())),
         None => HeightsIn::of_epsg(u32::from(layer.crs.unwrap_or(layer.held_in).epsg())),
     };

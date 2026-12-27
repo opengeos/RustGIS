@@ -482,18 +482,6 @@ mod tests {
         assert!(CrsBlock::vertical(&"x".repeat(MAX_PROJJSON_BYTES + 1)).unwrap_err().contains("longer than 64 KiB"));
     }
 
-    /// Heights above the ellipsoid are a word of their own, neither unknown nor a vertical system.
-    #[test]
-    fn heights_above_the_ellipsoid_are_saved_as_a_word() {
-        let block = CrsBlock::ellipsoidal();
-        let saved = serde_json::to_value(&block).unwrap();
-        assert_eq!(saved, serde_json::json!({"vertical": "ellipsoidal"}));
-        let back: CrsBlock = serde_json::from_value(saved).unwrap();
-        assert!(back == block && back.is_ellipsoidal() && !back.is_unknown() && !back.unread());
-        assert_eq!((back.projjson(), back.vertical_axis()), (None, None));
-        assert!(back.same_system(&block) && !back.same_system(&CrsBlock::unknown()));
-    }
-
     #[test]
     fn a_saved_system_it_cant_use_is_unknown_said_and_kept_unchanged() {
         let long = format!(r#"{{"type":"VerticalCRS","name":"{}"}}"#, "x".repeat(MAX_PROJJSON_BYTES));

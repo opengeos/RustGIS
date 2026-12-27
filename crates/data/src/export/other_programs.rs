@@ -623,7 +623,10 @@ fn an_export_is_read_back_in_the_vertical_system_of_its_heights() {
     let dir = tempfile::tempdir().unwrap();
     for (vertical, crs, code) in VERTICAL {
         let ds = raised(Some(vertical));
-        let at = crs.transformer().unwrap().from_lonlat(Coord::new(5.387, 52.155)).unwrap();
+        // A datum shift is taken at the height: 0.1 mm at 7.5 m from WGS 84 to RD New (PROJ 9.9.1).
+        let mut there = ds.clone();
+        there.hold_in(crs).unwrap();
+        let Some(&Geometry::Point(at)) = there.features.geometry(0) else { panic!("{crs:?}") };
         let mut files: Vec<_> = ["gpkg", "fgb", "parquet"].into_iter().flat_map(|ext| export(&ds, ext, crs, dir.path())).collect();
         let native = dir.path().join(format!("native-{vertical}-{}.parquet", crs.epsg()));
         let layout = ParquetLayout { version: GeoParquetVersion::V2_0, ..Default::default() };
@@ -665,6 +668,24 @@ fn an_export_is_read_back_in_the_vertical_system_of_its_heights() {
             let (want, by) = if read.held_in == Crs::LonLat { (Coord::new(5.387, 52.155), 1e-9) } else { (at, 1e-6) };
             assert!((p.x - want.x).abs() < by && (p.y - want.y).abs() < by, "{what}: {p:?}, not {want:?} (held in {:?})", read.held_in);
         }
+    }
+}
+
+/// Heights above the ellipsoid are written above that of the file's datum, whole and in chunks: 600 m
+/// above WGS 84's at Bern are 550.377863 m above LV95's (PROJ 9.9.1, `raster::heights`).
+#[test]
+fn an_export_writes_heights_above_the_files_own_ellipsoid() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ds = raised(None);
+    let bern = Geometry::Point(Coord::new(7.438_632_495, 46.951_082_877));
+    let shape = crate::Shape::with_zm(bern, crate::Zm::new(Some(vec![600.0]), None).unwrap()).unwrap();
+    ds.features.set_shape(0, Some(shape), &mut crate::ZmDrops::default());
+    ds.crs_block = Some(crate::crs_block::CrsBlock::ellipsoidal());
+    for file in ["gpkg", "fgb", "parquet"].into_iter().flat_map(|ext| export(&ds, ext, Crs::Epsg(2056), dir.path())) {
+        let src = crate::source::open_path(&file, None).unwrap();
+        let (read, _) = crate::source::materialize(src.as_ref()).unwrap();
+        let z = read.features.zm(0).and_then(crate::Zm::z).unwrap()[0];
+        assert!((z - 550.377863).abs() < 1e-5, "{}: {z}", file.display());
     }
 }
 

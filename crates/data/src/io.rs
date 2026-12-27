@@ -1359,11 +1359,18 @@ pub(crate) struct Row<'a> {
     pub(crate) geometry: Option<Cow<'a, Geometry>>,
     /// The row its values are read from.
     pub(crate) row: crate::RowRef<'a>,
+    /// Its heights and measures where the conversion changes them, else those of `row`.
+    moved: Option<Zm>,
 }
 
 impl<'a> Row<'a> {
     pub(crate) fn held(f: crate::RowRef<'a>) -> Self {
-        Row { id: f.id(), geometry: f.geometry().map(Cow::Borrowed), row: f }
+        Row { id: f.id(), geometry: f.geometry().map(Cow::Borrowed), row: f, moved: None }
+    }
+
+    /// The heights and measures of its vertices.
+    pub(crate) fn zm(&self) -> Option<&Zm> {
+        self.moved.as_ref().or(self.row.zm())
     }
 
     /// Its value in field `field`, or Null where it has none.
@@ -1383,6 +1390,8 @@ impl<'a> Row<'a> {
 pub(crate) struct Walk<'a> {
     features: &'a crate::Features,
     convert: Option<(&'a crate::raster::Reprojection, Convert)>,
+    /// What the conversion to longitude/latitude does to heights.
+    heights: Option<&'a crate::raster::heights::HeightsTo>,
 }
 
 /// Which conversion a walk makes: that of the copy it stands in for, so both leave out the same.
@@ -1415,17 +1424,18 @@ impl Default for Tally {
 
 impl<'a> Walk<'a> {
     pub(crate) fn held(ds: &'a Dataset) -> Self {
-        Walk { features: &ds.features, convert: None }
+        Walk { features: &ds.features, convert: None, heights: None }
     }
 
     /// Converted by `to` as an export in another system is.
     fn for_export(ds: &'a Dataset, to: &'a crate::raster::Reprojection) -> Self {
-        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::Export)) }
+        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::Export)), heights: None }
     }
 
-    /// Converted by `to`, its [`Dataset::lonlat_conversion`], as its copy in longitude/latitude is.
-    fn in_lonlat(ds: &'a Dataset, to: &'a crate::raster::Reprojection) -> Self {
-        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::LonLat)) }
+    /// Converted by `to`, its [`Dataset::lonlat_conversion`], and `heights`, its
+    /// [`Dataset::heights_to`] there, as its copy in longitude/latitude is.
+    fn in_lonlat(ds: &'a Dataset, to: &'a crate::raster::Reprojection, heights: &'a crate::raster::heights::HeightsTo) -> Self {
+        Walk { features: &ds.features, convert: (!to.is_identity()).then_some((to, Convert::LonLat)), heights: Some(heights) }
     }
 
     /// Each feature's row in turn, counted in `tally` when there is one. Only a converted one's
@@ -1433,6 +1443,7 @@ impl<'a> Walk<'a> {
     pub(crate) fn rows(self, tally: Option<&'a Cell<Tally>>) -> impl Iterator<Item = Row<'a>> {
         self.features.rows().map(move |f| {
             let mut placed = rustgis_geom::Extent::EMPTY;
+            let mut moved = None;
             let geometry = match (f.geometry(), self.convert) {
                 (None, _) => None,
                 (Some(g), None) => Some(Cow::Borrowed(g)),
@@ -1440,7 +1451,14 @@ impl<'a> Walk<'a> {
                     let mut g = g.clone();
                     (!project_shape(&mut g, f.zm(), to, &mut placed).0).then_some(Cow::Owned(g))
                 }
-                (Some(g), Some((to, Convert::LonLat))) => crate::lonlat_or_left_out(g, to).map(Cow::Owned),
+                (Some(g), Some((to, Convert::LonLat))) => match self.heights.map_or(Some(None), |heights| heights.of(g, f.zm())) {
+                    Some(zm) => {
+                        moved = zm;
+                        crate::lonlat_or_left_out(g, to).map(Cow::Owned)
+                    }
+                    // Left out as a place that can't be converted is.
+                    None => None,
+                },
             };
             if let Some(tally) = tally {
                 let mut t = tally.get();
@@ -1450,7 +1468,7 @@ impl<'a> Walk<'a> {
                 t.placed = t.placed.union(&placed);
                 tally.set(t);
             }
-            Row { id: f.id(), geometry, row: f }
+            Row { id: f.id(), geometry, row: f, moved }
         })
     }
 }
@@ -1493,10 +1511,11 @@ pub struct LonLatText {
 /// copy is never held.
 pub fn text_bytes_in_lonlat_within(ds: &Dataset, format: &str, name_field: Option<usize>, limit: &Limit) -> Result<LonLatText> {
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    let heights = ds.heights_to(Crs::LonLat).map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
     let mut out = limit.buffer();
-    let input = TextInput { ds, walk: Walk::in_lonlat(ds, &to), tally: &tally, name_field, crs: Crs::LonLat };
+    let input = TextInput { ds, walk: Walk::in_lonlat(ds, &to, &heights), tally: &tally, name_field, crs: Crs::LonLat };
     let made = text_format(format).write(input, &mut out);
     let Tally { unplaced, without_geometry, gpx_left_out, .. } = tally.get();
     limit.whole(made.map(|_| LonLatText { bytes: out.into_inner(), unplaced, without_geometry, gpx_left_out }))
@@ -5318,9 +5337,10 @@ pub fn write_geojson_items_in_lonlat(ds: &Dataset, out: &mut (impl std::io::Writ
 
 fn geojson_in_lonlat(ds: &Dataset, items: bool, out: &mut (impl std::io::Write + ?Sized)) -> Result<usize> {
     let to = ds.lonlat_conversion().map_err(DataError::of_conversion)?;
+    let heights = ds.heights_to(Crs::LonLat).map_err(DataError::of_conversion)?;
     crate::progress::check()?;
     let tally = Cell::default();
-    write_geojson_of(ds, Walk::in_lonlat(ds, &to).rows(Some(&tally)), items, None, out)?;
+    write_geojson_of(ds, Walk::in_lonlat(ds, &to, &heights).rows(Some(&tally)), items, None, out)?;
     Ok(tally.get().unplaced)
 }
 
@@ -5389,7 +5409,7 @@ impl Serialize for GeoJsonFeature<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
         let f = self.row;
         let mut object = s.serialize_map(Some(4))?;
-        object.serialize_entry("geometry", &f.geometry.as_deref().map(|g| GeoJsonGeometry(g, f.row.zm().and_then(Zm::z))))?;
+        object.serialize_entry("geometry", &f.geometry.as_deref().map(|g| GeoJsonGeometry(g, f.zm().and_then(Zm::z))))?;
         object.serialize_entry("id", &f.id)?;
         object.serialize_entry("properties", &Properties { names: self.names, row: f })?;
         object.serialize_entry("type", "Feature")?;
@@ -12193,7 +12213,8 @@ fn csv_notes(losses: &CsvLosses, fields: &[Field], target: &str, crs: Crs) -> Ve
 fn csv_losses_in_lonlat(ds: &Dataset, to: &crate::raster::Reprojection) -> Result<(CsvLosses, usize)> {
     let mut losses = CsvLosses::none_yet(ds.geometry_type, &ds.fields);
     let tally = Cell::default();
-    for feature in Walk::in_lonlat(ds, to).rows(Some(&tally)) {
+    let heights = ds.heights_to(Crs::LonLat).map_err(DataError::of_conversion)?;
+    for feature in Walk::in_lonlat(ds, to, &heights).rows(Some(&tally)) {
         crate::progress::check()?;
         losses.count(&feature, ds.geometry_type, &Some);
     }
@@ -12248,7 +12269,7 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
         }
         let mut placed: Vec<crate::Feature> = run.iter().map(|f| crate::Feature::new(f.id(), f.geometry().cloned(), Vec::new())).collect();
         project_each_leaving_out(&mut placed, &to, false)?;
-        let rows = run.iter().zip(placed).map(|(f, p)| Row { id: f.id(), geometry: p.geometry.map(Cow::Owned), row: *f });
+        let rows = run.iter().zip(placed).map(|(f, p)| Row { id: f.id(), geometry: p.geometry.map(Cow::Owned), row: *f, moved: None });
         losses += TextLosses::of_rows(rows, &ds.fields, ds.geometry_type, ext, name_field);
     }
     Ok(losses)
