@@ -150,11 +150,11 @@ pub fn refuse_whole_read_before_open(shp: &Path, name: &str) -> Result<()> {
 
 impl Stamp {
     pub(crate) fn of(path: &Path) -> Option<Stamp> {
-        Self::from(&std::fs::metadata(path).ok()?)
+        Self::of_metadata(&std::fs::metadata(path).ok()?)
     }
 
     /// The version of the file a handle has open, whatever its path names now.
-    pub(crate) fn from(m: &std::fs::Metadata) -> Option<Stamp> {
+    pub(crate) fn of_metadata(m: &std::fs::Metadata) -> Option<Stamp> {
         #[cfg(unix)]
         use std::os::unix::fs::MetadataExt;
         Some(Stamp {
@@ -209,12 +209,12 @@ impl ShpSource {
         Self::open_at(path, name, crs, override_name, None)
     }
 
-    /// Opens the Shapefile `member` of the archive at `zip_path` (else its first) in place,
+    /// Opens the Shapefile `member` of the archive at `zip_path` in place,
     /// unpacking it once into a private folder ([`crate::io::open_zip_shapefile_member_in_place`]),
     /// with optional CRS and dBASE encoding overrides.
     pub fn open_zip_member(
         zip_path: &Path,
-        member: Option<&str>,
+        member: &str,
         crs: Option<crate::raster::Crs>,
         override_name: Option<&str>,
     ) -> Result<ShpSource> {

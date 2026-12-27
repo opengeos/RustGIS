@@ -98,6 +98,8 @@ struct Swept {
     held: u64,
     /// The planned bytes not on disk yet: still to be written by unpacks under way.
     coming: u64,
+    /// Whether every folder was looked at, none past [`SWEEP_CAP`].
+    complete: bool,
 }
 
 /// The bytes a folder was made for, from its name (`zip-shp-{bytes}-…`).
@@ -109,14 +111,13 @@ fn planned(name: &str) -> u64 {
 /// ended making it), whatever its marker holds. The caller holds the folder's lock, so no
 /// creator is between making a folder and locking it.
 fn sweep_locked(root: &Path) -> Swept {
-    let mut swept = Swept { removed: 0, held: 0, coming: 0 };
+    let mut swept = Swept { removed: 0, held: 0, coming: 0, complete: true };
     let Ok(entries) = std::fs::read_dir(root) else { return swept };
-    for entry in entries.take(SWEEP_CAP).flatten() {
+    // Never follow a link.
+    let mut folders =
+        entries.flatten().filter(|e| e.file_name().to_string_lossy().starts_with(DIR_PREFIX) && e.file_type().is_ok_and(|t| t.is_dir()));
+    for entry in folders.by_ref().take(SWEEP_CAP) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        // Never follow a link.
-        if !name.starts_with(DIR_PREFIX) || !entry.file_type().is_ok_and(|t| t.is_dir()) {
-            continue;
-        }
         let path = entry.path();
         let ended = match lease_file(&path.join(OWNER_LOCK), false) {
             Err(e) => e.kind() == io::ErrorKind::NotFound,
@@ -133,6 +134,7 @@ fn sweep_locked(root: &Path) -> Swept {
         swept.held = swept.held.saturating_add(on_disk.max(planned));
         swept.coming = swept.coming.saturating_add(planned.saturating_sub(on_disk));
     }
+    swept.complete = folders.next().is_none();
     swept
 }
 
@@ -166,6 +168,10 @@ fn create_workspace(need: u64) -> Result<Arc<UnpackWorkspace>, UnpackError> {
     let directory = directory_lock(&root).map_err(|e| fallback(format!("{} can't be used ({e})", root.display())))?;
     let at = directory.root.display();
     let swept = sweep_locked(&directory.root);
+    // What the folders past the count hold is unknown: none is made beside them.
+    if !swept.complete {
+        return Err(fallback(format!("{at} holds more than {SWEEP_CAP} unpacked copies to count")));
+    }
     if swept.held.saturating_add(need) > cache_limit() {
         return Err(fallback(format!(
             "the unpacked copies in {at} would hold {} of a limit of {}",
@@ -206,6 +212,18 @@ pub(crate) struct UnpackedParts<'a> {
     pub cpg: Option<&'a crate::zip::Entry>,
 }
 
+/// The records the layer's index will hold: as many as the `.shx` lists when its header holds,
+/// since the scan follows it; else (none, cut short, not one) as many as the `.shp` could hold, a
+/// record taking 12 bytes at least, since the scan then reads it in file order.
+fn index_records<S: crate::zip::Source + ?Sized>(archive: &S, parts: &UnpackedParts<'_>) -> u64 {
+    let listed = parts.shx.and_then(|entry| {
+        let mut header = [0u8; 100];
+        crate::zip::Member::new(archive.reader(), entry.clone()).ok()?.read_exact(&mut header).ok()?;
+        crate::sidecar::shx_records(&header, entry.size).ok()
+    });
+    listed.map_or(parts.shp.size.saturating_sub(100) / 12, u64::from)
+}
+
 /// Unpacks a zipped Shapefile's parts into a new private folder, with the zip's checks: each
 /// member within `MAX_ENTRY` and the archive's remaining `budget`, its exact size and checksum,
 /// and Cancel between chunks. On any failure the folder is removed before this returns.
@@ -223,8 +241,7 @@ pub(crate) fn unpack_shapefile<S: crate::zip::Source + ?Sized>(
         need = need.saturating_add(entry.size);
     }
     // The spatial index the layer builds next to it takes about 112 bytes a record.
-    let records = parts.shx.and_then(|e| e.size.checked_sub(100)).map_or(0, |n| n / 8);
-    let need = need.saturating_add(records.saturating_mul(112).max(1 << 20));
+    let need = need.saturating_add(index_records(archive, parts).saturating_mul(112).max(1 << 20));
 
     let workspace = create_workspace(need)?;
     let failed = |e: io::Error| UnpackError::Fallback(format!("writing the unpacked copy in {} failed ({e})", workspace.path().display()));

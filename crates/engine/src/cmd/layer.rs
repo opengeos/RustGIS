@@ -4158,7 +4158,13 @@ fn read_zip_layers_path(p: &Value, path: &str) -> ZipLayersRead {
     let large = std::fs::metadata(path).is_ok_and(|m| m.len() > rustgis_data::provenance::DIGEST_MAX as u64);
     let stream = b(p, "stream");
     if !large || stream == Some(false) {
-        let (full, reads) = read_layers_file(p, path)?;
+        let (full, mut reads) = read_layers_file(p, path)?;
+        // Said once, on the first layer: what a zip says of itself goes with whichever is added.
+        if stream == Some(true)
+            && let Some(first) = reads.first_mut()
+        {
+            first.report.messages.push(rustgis_data::loss::Note::plain(format!("{full}: read whole, not linked: it is 8 MiB or less")));
+        }
         return Ok((full, reads.into_iter().map(|r| rustgis_data::io::ZipLayerRead::Whole(Box::new(r))).collect()));
     }
     let crs = ps(p, "crs").map(str::trim).filter(|c| !c.is_empty()).map(rustgis_data::raster::Crs::parse_coded).transpose()?;
@@ -5499,7 +5505,9 @@ fn add_picked_zip(
     // A layer that can't be added is skipped and said, the others still added, as [`add_reads`]
     // adds them; Cancel stops them all, and the command's rollback takes out what went in.
     let (mut results, mut failed) = (Vec::new(), Vec::new());
-    let before: std::collections::HashSet<u32> = s.map().layers.iter().map(|l| l.id).collect();
+    // Layer ids are each map's: a local engineering drawing lands on a map of its own (#1971).
+    let before: std::collections::HashSet<(usize, u32)> =
+        s.project.maps.iter().enumerate().flat_map(|(m, map)| map.layers.iter().map(move |l| (m, l.id))).collect();
     for layer in unpacked {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         let name = layer.source.info().name.clone();
@@ -5507,12 +5515,12 @@ fn add_picked_zip(
         if let Some(o) = one.as_object_mut() {
             o.insert("layer".into(), json!(layer.member));
             // Unpacked to be read in place, it stays linked, whatever its count: read whole here,
-            // it would be read on the UI thread. A local engineering drawing is still read whole.
+            // it would be read on the UI thread. An engineering drawing is never unpacked.
             o.insert("stream".into(), json!(true));
         }
         match add_source_with(s, &one, Origin::Path(file_name), Some(Box::new(layer.source)), zoom) {
             Ok(r) => {
-                results.push(r);
+                results.push((r, s.project.active_map));
                 // A name given goes to the first layer added.
                 if let Some(o) = q.as_object_mut() {
                     o.remove("name");
@@ -5524,7 +5532,7 @@ fn add_picked_zip(
     if !whole.is_empty() {
         rustgis_data::progress::check().map_err(|e| e.to_string())?;
         match add_reads(s, &q, file_name, whole, Vec::new(), zoom) {
-            Ok(r) => results.push(r),
+            Ok(r) => results.push((r, s.project.active_map)),
             Err(e) => failed.push(e),
         }
     }
@@ -5537,41 +5545,48 @@ fn add_picked_zip(
     for note in wide {
         s.say(note);
     }
-    // One order for them all, bottom first ([`stack_rank`]), as one read stacks its layers: those
-    // added on top of this map, outside any group.
-    let map = s.map();
-    let fresh = map.layers.iter().rev().take_while(|l| !before.contains(&l.id) && map.groups_of(l.id).is_empty()).count();
-    let first = map.layers.len() - fresh;
-    let mut order: Vec<(u8, u32)> = map.layers.iter().skip(first).map(|l| (stack_rank(l.geometry_type()), l.id)).collect();
-    order.sort_by_key(|&(rank, _)| rank);
-    for (to, (_, id)) in order.into_iter().enumerate() {
-        if let Some(from) = s.map().layer_index(id)
-            && from != first + to
-        {
-            let _ = s.map_mut().move_layer(from, first + to);
-        }
-    }
-    // One result for them all, as one read gives: streamed when a layer added is.
-    let streamed = results.iter().any(|r| r.get("streamed") == Some(&json!(true)));
-    let mut out = json!({"layers": [], "tables": [], "features": 0, "streamed": streamed});
-    for r in &results {
-        for key in ["layers", "tables", "onOtherMaps"] {
-            let more: Vec<Value> = match r.get(key) {
-                Some(Value::Array(a)) => a.clone(),
-                _ if key == "layers" => r.get("layer").cloned().into_iter().collect(),
-                _ => Vec::new(),
-            };
-            if let Some(Value::Array(all)) = out.get_mut(key) {
-                all.extend(more);
-            } else if !more.is_empty() {
-                out[key] = Value::Array(more);
+    // One order on each map, as one read stacks its layers ([`add_reads`]): of the layers added on
+    // top, outside any group, points above lines above polygons ([`stack_rank`]).
+    for (m, map) in s.project.maps.iter_mut().enumerate() {
+        let fresh: Vec<u32> =
+            map.layers.iter().take_while(|l| !before.contains(&(m, l.id)) && map.groups_of(l.id).is_empty()).map(|l| l.id).collect();
+        let mut order: Vec<(u8, u32)> = fresh.iter().filter_map(|&id| Some((stack_rank(map.layer(id)?.geometry_type()), id))).collect();
+        order.sort_by_key(|&(rank, _)| std::cmp::Reverse(rank));
+        for (to, (_, id)) in order.into_iter().enumerate() {
+            if let Some(from) = map.layer_index(id)
+                && from != to
+            {
+                let _ = map.move_layer(from, to);
             }
         }
-        let features = out["features"].as_u64().unwrap_or(0).saturating_add(r.get("features").and_then(Value::as_u64).unwrap_or(0));
-        out["features"] = json!(features);
     }
-    if let Some(first) = out["layers"].as_array().and_then(|l| l.first()).cloned() {
-        out["layer"] = first;
+    // One result for them all, as one read gives: the layers on the map in view are `layers`, the
+    // rest named by map; streamed when a layer added is.
+    let here = s.project.active_map;
+    let (mut layers, mut elsewhere, mut tables, mut features) = (Vec::new(), Vec::new(), Vec::new(), 0u64);
+    for (r, m) in &results {
+        let ids: Vec<Value> = match r.get("layers") {
+            Some(Value::Array(a)) => a.clone(),
+            _ => r.get("layer").cloned().into_iter().collect(),
+        };
+        if *m == here {
+            layers.extend(ids);
+        } else {
+            let map = s.project.maps.get(*m).map(|m| m.name.as_str());
+            elsewhere.extend(ids.into_iter().map(|id| json!({"map": map, "layer": id})));
+        }
+        let list = |key: &str| r.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        elsewhere.extend(list("onOtherMaps"));
+        tables.extend(list("tables"));
+        features = features.saturating_add(r.get("features").and_then(Value::as_u64).unwrap_or(0));
+    }
+    let streamed = results.iter().any(|(r, _)| r.get("streamed") == Some(&json!(true)));
+    let mut out = json!({"layers": layers, "tables": tables, "features": features, "streamed": streamed});
+    if !elsewhere.is_empty() {
+        out["onOtherMaps"] = Value::Array(elsewhere);
+    }
+    if let Some(first) = layers.first() {
+        out["layer"] = first.clone();
     }
     Ok(out)
 }
@@ -18422,8 +18437,8 @@ mod geodatabase_tests {
         Ok(zip)
     }
 
-    /// Of a zip's two Shapefiles unpacked, one that can't be added is said and the other still
-    /// goes in; one Undo step takes out all that went in, both or one.
+    /// A zip's layer that can't be added is said and the others still go in; none going in is the
+    /// command's error; one Undo step takes out all that went in.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn a_zipped_shapefile_that_cant_be_added_is_said_and_the_other_goes_in() {
@@ -18431,69 +18446,109 @@ mod geodatabase_tests {
         let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-partial-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(&dir.0);
         std::fs::create_dir_all(&dir.0).unwrap();
-        // `b` in a local engineering system, so adding it reads it whole.
-        let zip = padded_zip(&dir.0, "two.zip", &[("a", Point, None), ("b", Point, Some(SITE_PRJ))], Vec::new()).unwrap();
-        let idx = dir.0.join("idx");
-        rustgis_data::source::shp::with_index_dir(idx.clone(), || {
-            let args = serde_json::json!({"path": zip, "stream": true, "zoom": false});
-            let mut s = crate::Session::new(crate::Project::default());
-            assert_eq!(s.run("layer.addData", &args).unwrap()["layers"].as_array().map(Vec::len), Some(2));
-            s.run("edit.undo", &serde_json::json!({})).unwrap();
-            assert!(s.map().layers.is_empty());
-            // Read ahead, then `b`'s unpacked .shp gone before it lands.
-            let ahead = crate::cmd::reads::read_ahead(&mut s, "layer.addData", &args).unwrap();
-            let read = ahead.run(&rustgis_analysis::control::Control::new()).unwrap();
-            let b = std::fs::read_dir(idx.join("zip-shp"))
-                .unwrap()
-                .flatten()
-                .map(|e| e.path())
-                .find(|d| std::fs::read_to_string(d.join("layer.prj")).is_ok_and(|p| p.contains("LOCAL_CS")))
-                .unwrap();
-            std::fs::remove_file(b.join("layer.shp")).unwrap();
-            let mark = s.notice_mark();
-            let added = crate::cmd::reads::read_land(&mut s, read).unwrap();
-            assert_eq!(added["layers"].as_array().map(Vec::len), Some(1), "{added}");
-            assert_eq!(s.map().layers.len(), 1);
-            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
-            assert!(said.iter().any(|t| t.contains(": b: ")), "{said:?}");
-            s.run("edit.undo", &serde_json::json!({})).unwrap();
-            assert!(s.map().layers.is_empty());
-        });
-    }
-
-    /// Unpacked, a Shapefile of few features stays linked when "stream" isn't given, never read
-    /// whole on the UI thread; the layers go in one order, polygons under points; and "streamed"
-    /// says whether one added is.
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn unpacked_zip_layers_stay_linked_stack_with_the_rest_and_say_streamed() {
-        use rustgis_data::GeometryType::{Point, Polygon};
-        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-linked-{}", std::process::id())));
-        let _ = std::fs::remove_dir_all(&dir.0);
-        std::fs::create_dir_all(&dir.0).unwrap();
         let area = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,0]]]}}]}"#;
+        let two = padded_zip(&dir.0, "two.zip", &[("a", Point, None), ("b", Point, None)], Vec::new()).unwrap();
         let mixed = padded_zip(&dir.0, "mixed.zip", &[("pts", Point, None)], vec![("area.geojson".into(), area.to_vec())]).unwrap();
-        let site = padded_zip(&dir.0, "site.zip", &[("site", Point, Some(SITE_PRJ))], Vec::new()).unwrap();
-        // Unpacked as Add Data unpacks a large one, then added without "stream".
-        let unpacked = |zip: &std::path::Path| {
+        let read = |zip: &std::path::Path| {
             let file = std::fs::File::open(zip).unwrap();
             let opts = rustgis_data::io::ZipStreamOptions { stream: Some(true), stream_above: rustgis_map::source::STREAM_ABOVE };
             rustgis_data::io::read_zip_layers_file_in_place(zip, &file, &rustgis_data::io::CsvOptions::default(), None, opts).unwrap()
         };
         rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
             let mut s = crate::Session::new(crate::Project::default());
-            let added =
-                super::add_picked_zip(&mut s, &serde_json::json!({"path": mixed}), "mixed.zip", unpacked(&mixed), Some(false)).unwrap();
-            assert_eq!(added["streamed"], true, "{added}");
+            let added = s.run("layer.addData", &serde_json::json!({"path": two, "stream": true, "zoom": false})).unwrap();
+            assert_eq!(added["layers"].as_array().map(Vec::len), Some(2));
+            s.run("edit.undo", &serde_json::json!({})).unwrap();
+            assert!(s.map().layers.is_empty());
+            // "fields", for a Parquet table only, fails a linked Shapefile; one read whole ignores it.
+            let p = serde_json::json!({"fields": ["n"]});
+            let mark = s.notice_mark();
+            let added = super::add_picked_zip(&mut s, &p, "mixed.zip", read(&mixed), Some(false)).unwrap();
+            assert_eq!((added["layers"].as_array().map(Vec::len), s.map().layers.len()), (Some(1), 1), "{added}");
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            assert!(said.iter().any(|t| t.starts_with("mixed.zip: pts: ")), "{said:?}");
+            assert!(super::add_picked_zip(&mut s, &p, "two.zip", read(&two), Some(false)).is_err());
+        });
+    }
+
+    /// A zip of 8 MiB or less is read whole, and with "stream": true says so.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_small_zip_asked_to_stream_is_read_whole_and_says_so() {
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-small-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let point = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let zip = dir.0.join("small.zip");
+        std::fs::write(&zip, rustgis_data::zip::write(&[("pt.geojson".to_string(), point.to_vec())]).unwrap()).unwrap();
+        for (stream, says) in [(Some(true), true), (None, false)] {
+            let mut s = crate::Session::new(crate::Project::default());
+            let mark = s.notice_mark();
+            let mut args = serde_json::json!({"path": zip});
+            if let Some(stream) = stream {
+                args["stream"] = serde_json::json!(stream);
+            }
+            s.run("layer.addData", &args).unwrap();
+            let said = s.notices_since(mark).iter().any(|n| n.text.contains("read whole, not linked"));
+            assert_eq!((said, s.map().layers.len()), (says, 1), "{stream:?}");
+        }
+    }
+
+    /// Unpacked, a Shapefile of few features stays linked when "stream" isn't given, never read
+    /// whole on the UI thread; the layers go in as one read stacks them, points over polygons, on a
+    /// map that has layers too; "streamed" says whether one added is. A local engineering drawing
+    /// is read whole, never unpacked, and lands on a map of its own, the result naming each map.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn unpacked_zip_layers_stay_linked_stack_with_the_rest_and_say_streamed() {
+        use rustgis_data::GeometryType::{Point, Polygon};
+        use rustgis_data::io::ZipLayerRead;
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-linked-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let area = br#"{"type":"FeatureCollection","features":[{"type":"Feature","properties":{},"geometry":{"type":"Polygon","coordinates":[[[0,0],[2,0],[2,2],[0,0]]]}}]}"#;
+        let mixed = padded_zip(&dir.0, "mixed.zip", &[("pts", Point, None)], vec![("area.geojson".into(), area.to_vec())]).unwrap();
+        let site = padded_zip(&dir.0, "site.zip", &[("pts", Point, None), ("site", Point, Some(SITE_PRJ))], Vec::new()).unwrap();
+        // Read as Add Data reads a large one, with "stream": true, then added without it.
+        let read = |zip: &std::path::Path| {
+            let file = std::fs::File::open(zip).unwrap();
+            let opts = rustgis_data::io::ZipStreamOptions { stream: Some(true), stream_above: rustgis_map::source::STREAM_ABOVE };
+            rustgis_data::io::read_zip_layers_file_in_place(zip, &file, &rustgis_data::io::CsvOptions::default(), None, opts).unwrap()
+        };
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            let mut s = crate::Session::new(crate::Project::default());
+            for _ in 0..2 {
+                let added =
+                    super::add_picked_zip(&mut s, &serde_json::json!({"path": mixed}), "mixed.zip", read(&mixed), Some(false)).unwrap();
+                assert_eq!(added["streamed"], true, "{added}");
+            }
             let layers = &s.map().layers;
-            assert_eq!(layers.iter().map(|l| l.geometry_type()).collect::<Vec<_>>(), [Polygon, Point], "polygons under points");
+            assert_eq!(
+                layers.iter().map(|l| l.geometry_type()).collect::<Vec<_>>(),
+                [Point, Polygon, Point, Polygon],
+                "points over polygons"
+            );
             let pts = layers.iter().find(|l| l.geometry_type() == Point).unwrap();
             assert!(pts.is_streamed() && pts.dataset.features.is_empty(), "read whole");
-            // A local engineering drawing is read whole: nothing added is streamed.
+
+            let reads = read(&site);
+            let whole: Vec<&rustgis_data::io::LayerRead> = reads
+                .iter()
+                .filter_map(|r| match r {
+                    ZipLayerRead::Whole(l) => Some(l.as_ref()),
+                    ZipLayerRead::Streamed(_) => None,
+                })
+                .collect();
+            assert_eq!(whole.iter().map(|l| l.dataset.name.as_str()).collect::<Vec<_>>(), ["site"], "only the drawing read whole");
             let mut s = crate::Session::new(crate::Project::default());
-            let added =
-                super::add_picked_zip(&mut s, &serde_json::json!({"path": site}), "site.zip", unpacked(&site), Some(false)).unwrap();
-            assert_eq!(added["streamed"], false, "{added}");
+            let mark = s.notice_mark();
+            let added = super::add_picked_zip(&mut s, &serde_json::json!({"path": site}), "site.zip", reads, Some(false)).unwrap();
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            assert!(said.iter().any(|t| t.contains("read whole instead") && t.contains("engineering drawing")), "{said:?}");
+            assert_eq!((s.project.maps.len(), s.map().layers.len()), (2, 1), "{added}");
+            assert_eq!(added["layers"], serde_json::json!([s.map().layers[0].id]), "{added}");
+            assert_eq!(added["onOtherMaps"][0]["layer"], serde_json::json!(s.project.maps[0].layers[0].id), "{added}");
+            assert!(s.project.maps[0].layers[0].is_streamed(), "{added}");
         });
     }
 
@@ -18534,6 +18589,10 @@ mod geodatabase_tests {
             let src = s.map_mut().layers[0].source.as_mut().unwrap();
             src.open().unwrap();
             assert_eq!(src.read_all().unwrap().0.features.len(), 1);
+            // A saved zip layer naming no member unpacks nothing, and says so.
+            src.table = None;
+            let refused = format!("{:?}", src.open());
+            assert!(refused.contains("names no Shapefile in the zip"), "{refused}");
         });
     }
 

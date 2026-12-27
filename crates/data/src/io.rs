@@ -8505,7 +8505,7 @@ fn read_zip_in_place(
     }
     // The version of the file read, from its handle: a zip put in its place meanwhile is never
     // taken for the one read.
-    let zip_stamp = crate::source::shp::Stamp::from(&start);
+    let zip_stamp = crate::source::shp::Stamp::of_metadata(&start);
     let (_, zip_fingerprints) = crate::provenance::snapshot(|| crate::provenance::opened(zip_path, file));
     let in_place = ZipInPlace { zip_path, zip_stamp: zip_stamp.clone(), zip_fingerprints, stream_opts, reopening, only };
     let reads = read_zip_source_with(&file_name, file, opts, &mut csv_memory_budget(), encoding, &mut ZipRows::reserve(), Some(&in_place))?;
@@ -8518,29 +8518,28 @@ fn read_zip_in_place(
     Ok(reads)
 }
 
-/// The Shapefile `member` of the zip at `zip_path` (its first when `None`) unpacked again and
-/// opened in place, for a saved layer reopened or reloaded: read as Add Data reads the zip, with
+/// The Shapefile `member` of the zip at `zip_path` unpacked again and opened in place, for a saved layer reopened or reloaded: read as Add Data reads the zip, with
 /// its checks, its other members left alone. One that can't be unpacked is refused.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn open_zip_shapefile_member_in_place(
     zip_path: &Path,
-    member: Option<&str>,
+    member: &str,
     crs: Option<Crs>,
     override_name: Option<&str>,
 ) -> Result<crate::source::shp::ShpSource> {
+    // The run's guard is asked before the zip is opened, never only once it is unpacked.
+    crate::open_guard::check(zip_path)?;
     let file = std::fs::File::open(zip_path)?;
     let opts = CsvOptions { crs, ..Default::default() };
     let stream_opts = ZipStreamOptions { stream: Some(true), stream_above: 0 };
-    let reads = read_zip_in_place(zip_path, &file, &opts, override_name, stream_opts, true, member)?;
+    let reads = read_zip_in_place(zip_path, &file, &opts, override_name, stream_opts, true, Some(member))?;
     reads
         .into_iter()
         .find_map(|read| match read {
             ZipLayerRead::Streamed(layer) => Some(layer.source),
             ZipLayerRead::Whole(_) => None,
         })
-        .ok_or_else(|| {
-            DataError::Format(format!("{}: no Shapefile '{}' in the archive", zip_path.display(), name_said(member.unwrap_or("*.shp"))))
-        })
+        .ok_or_else(|| DataError::Format(format!("{}: no Shapefile '{}' in the archive", zip_path.display(), name_said(member))))
 }
 
 /// What the rows of a zip's Shapefiles may hold, all its layers together: the whole-read budget
@@ -8828,20 +8827,29 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         ) {
             continue;
         }
+        let prj = prj_entry.as_ref().map(inflate).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
         // One picked to be read in place is unpacked into a private folder and opened there; one
         // that can't be is read from the archive below, and says why.
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(ctx) = in_place
             && ctx.stream_opts.unpacks(shp.size, dbf.size, shx.as_ref().map(|e| e.size))
         {
-            use crate::source::shp::unpack::{UnpackError, UnpackedParts};
+            use crate::source::shp::unpack::{UnpackError, UnpackedParts, unpack_shapefile};
             let parts = UnpackedParts { shp: &shp, dbf: &dbf, shx: shx.as_ref(), prj: prj_entry.as_ref(), cpg: cpg_entry.as_ref() };
             let mut room = inflated.get();
             // Not unpacked, or its copy not opened (its index not written, say): read from the
             // archive below, the copy gone; a saved layer reopened says why instead.
-            let why = match crate::source::shp::unpack::unpack_shapefile(archive, &parts, &mut room) {
+            // A local engineering drawing is read whole, as one loose is, off the window's thread.
+            let engineering = crs == Some(Crs::Engineering) || prj.as_deref().is_some_and(Crs::names_engineering);
+            let unpacked = if engineering {
+                Err(UnpackError::Fallback("it's an engineering drawing".into()))
+            } else {
+                unpack_shapefile(archive, &parts, &mut room)
+            };
+            let why = match unpacked {
                 Ok(workspace) => {
                     let has_cst = encoding.is_none() && cst_names.contains(&format!("{base}.cst"));
+                    let at = workspace.path().display().to_string();
                     let (stamp, fingerprints) = (ctx.zip_stamp.clone(), ctx.zip_fingerprints.clone());
                     match crate::source::shp::ShpSource::open_unpacked(
                         workspace,
@@ -8863,7 +8871,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
                             continue;
                         }
                         Err(e @ DataError::Cancelled) => return Err(e),
-                        Err(e) => e.to_string(),
+                        Err(e) => format!("opening the unpacked copy in {at} failed ({e})"),
                     }
                 }
                 Err(UnpackError::Archive(why)) => return Err(archive_error(why)),
@@ -8877,7 +8885,6 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             }
             not_unpacked.push(format!("{name}: {why}"));
         }
-        let prj = prj_entry.map(|e| inflate(&e)).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let cpg = cpg_entry.map(|e| inflate(&e)).transpose()?;
         // What the read holds besides its rows, refused for the budget before it is inflated: the
         // `.shx`, and the two members' windows. A read refused for the budget leaves its members

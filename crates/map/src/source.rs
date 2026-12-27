@@ -2904,13 +2904,19 @@ impl SourceLayer {
                     let name = path.file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
                     ParquetSource::open_converted_path(path, name, original, None).map(|src| Box::new(src) as Box<dyn FeatureSource>)
                 } else if lower_p.ends_with(".zip") {
-                    rustgis_data::source::shp::ShpSource::open_zip_member(
-                        std::path::Path::new(p),
-                        self.table.as_deref(),
-                        self.shapefile_crs,
-                        self.dbf_encoding.as_deref(),
-                    )
-                    .map(|src| Box::new(src) as Box<dyn FeatureSource>)
+                    // Only the member saved is unpacked again, never the whole zip.
+                    match self.table.as_deref() {
+                        Some(member) => rustgis_data::source::shp::ShpSource::open_zip_member(
+                            std::path::Path::new(p),
+                            member,
+                            self.shapefile_crs,
+                            self.dbf_encoding.as_deref(),
+                        )
+                        .map(|src| Box::new(src) as Box<dyn FeatureSource>),
+                        None => Err(rustgis_data::DataError::Format(format!(
+                            "{p}: the saved layer names no Shapefile in the zip; add it again"
+                        ))),
+                    }
                 } else if overridden {
                     let name = std::path::Path::new(p).file_stem().and_then(|s| s.to_str()).unwrap_or("layer");
                     rustgis_data::source::shp::ShpSource::open_path_with_encoding(

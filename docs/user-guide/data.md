@@ -1752,8 +1752,10 @@ and read there in place, with the zip's size and checksum checks; Add Data's `"s
 reads it whole instead. Its saved path, inputs and reload stay the zip's. The copy goes when the
 layer and its Undo steps do, and one an ended RustGIS left behind goes at the next start; it is
 never reused, so a changed zip is unpacked again. Without room on the disk, past 8 GiB of
-unpacked copies, or with the index folder in the system's temporary folder, the zip is read whole
-as before, and a notice says why. A saved layer of such a zip that can't be unpacked when its
+unpacked copies or more of them than it counts, with the index folder in the system's temporary
+folder, or for a local engineering drawing, RustGIS tries to read the layer whole instead, as
+before, and a notice says why; a layer too large for the whole-read memory limit is then skipped,
+with a message. A saved layer of such a zip that can't be unpacked when its
 project opens or it is reloaded stays in the project with its link and settings, says why and
 where, and is saved again unchanged; make room, or add the zip again with `"stream": false`. A
 cache folder you choose yourself should be one only you can read, since unpacked copies go there.
