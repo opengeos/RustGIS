@@ -2649,8 +2649,7 @@ impl PostgisSource {
         let given = held.into();
         let held = given.crs;
         let table_heights = self.info.crs_block.clone().or_else(|| crate::crs_block::CrsBlock::of_epsg(u32::from(self.held.epsg())));
-        let heights = TableHeights::between(given, self.held, table_heights.as_ref())
-            .map_err(|e| DataError::Format(format!("{}: the heights of the edits: {e}", self.table.label())))?;
+        let heights = TableHeights::between(given, self.held, table_heights.as_ref());
         // Heights that change with it aren't left to the server, which knows only x and y's system.
         let other = held != self.held && (held != Crs::LonLat || heights.is_some());
         // Read and written as the table is read: in its own system, or in another converted here.
@@ -2899,7 +2898,7 @@ impl PostgisSource {
                 // so the save counts both.
                 let as_flat = was
                     .and_then(|w| w.flat.as_ref())
-                    .is_some_and(|(g, held)| f.geometry.as_ref() == Some(g) && held.as_deref() == zm.as_deref());
+                    .is_some_and(|(g, held)| f.geometry.as_ref() == Some(g) && (zm.is_none() || held.as_deref() == zm.as_deref()));
                 let reshaped = !as_flat
                     && (f.geometry.as_ref().is_some_and(|g| was.and_then(|w| w.row.geometry.as_ref()) != Some(g))
                         || zm.is_some() && was.and_then(|w| w.row.as_row().zm()) != zm.as_deref());

@@ -396,7 +396,7 @@ impl EditTable {
                 && how.heights.as_ref().is_some_and(|heights| !heights.moves_heights())
                 && let Ok((Some(flat), ..)) = self.geometry_by(old, how, false)
             {
-                geometry_changed = Some(flat.geometry()) != f.geometry.as_ref() || flat.zm() != zm.as_deref();
+                geometry_changed = Some(flat.geometry()) != f.geometry.as_ref() || zm.is_some() && flat.zm() != zm.as_deref();
             }
             spatial_changed |= geometry_changed;
             if let Some(kinds) = crate::source::edits::left_out(given, zm.as_deref()) {
@@ -749,8 +749,7 @@ impl EditTable {
         } else {
             Way::Other { to_held: own.to(held).map_err(failed)?, to_table: held.to(own).map_err(failed)? }
         };
-        let heights = TableHeights::between(given, own, self.info().crs_block.as_ref())
-            .map_err(|e| DataError::Format(format!("{}: the heights of the edits: {e}", self.table())))?;
+        let heights = TableHeights::between(given, own, self.info().crs_block.as_ref());
         Ok(Held { crs: held, way, heights })
     }
 
@@ -1878,8 +1877,17 @@ mod tests {
         let nad83 = Crs::Epsg(4269);
         row.geometry = row.geometry.as_ref().and_then(|g| Crs::Epsg(4267).to(nad83).unwrap().whole_geometry(g));
         row.attrs[0] = Value::Text("two".into());
-        let edits = Edits { updates: vec![(row, read.versions[0].1)], ..Default::default() };
+        let edits = Edits { updates: vec![(row.clone(), read.versions[0].1)], ..Default::default() };
         let held = HeldIn { crs: nad83, heights: Some(&navd) };
+        let saved = table.save(&edits, &table.info().fields, [1].into_iter(), &read.revision, held).unwrap().unwrap();
+        assert_eq!(saved.changes.updated, 1);
+        assert_eq!(blob_at(&path, 1), before);
+        // Submitting that legacy flat x/y geometry without Z/M preserves the stored Z/M too.
+        let read = table.read_editable(MAX_EDITABLE).unwrap();
+        let mut without_zm = row;
+        without_zm.zm = None;
+        without_zm.attrs[0] = Value::Text("three".into());
+        let edits = Edits { updates: vec![(without_zm, read.versions[0].1)], ..Default::default() };
         let saved = table.save(&edits, &table.info().fields, [1].into_iter(), &read.revision, held).unwrap().unwrap();
         assert_eq!(saved.changes.updated, 1);
         assert_eq!(blob_at(&path, 1), before);
@@ -1908,6 +1916,35 @@ mod tests {
         assert_eq!((after.features, after.revision.as_str()), (read.features.clone(), read.revision.as_str()));
         table.save(&edits, &table.info().fields, [1].into_iter(), &read.revision, held(Some(&CrsBlock::unknown()))).unwrap().unwrap();
         assert_eq!(blob_at(&path, 1), before);
+        // A table whose datum pair has no ellipsoidal height conversion still saves edits to flat
+        // rows without heights, and refuses only rows that carry a height, naming the row.
+        let moon = Crs::parse("+proj=longlat +R=1737400 +no_defs").unwrap();
+        let ellipsoid = CrsBlock::ellipsoidal();
+        let dir2 = tempfile::tempdir().unwrap();
+        let path2 = dir2.path().join("mixed.gpkg");
+        let mut mixed = crate::Dataset::new("roads", crate::GeometryType::Point, vec![Field::new("name", crate::FieldType::Text)]);
+        let pt = Geometry::Point(Coord::new(1.0, 2.0));
+        mixed.push(Some(pt.clone()), vec![Value::Text("flat".into())]);
+        mixed.push(Some(pt.clone()), vec![Value::Text("raised".into())]);
+        let shape = Shape::with_zm(pt, Zm::new(Some(vec![10.0]), None).unwrap()).unwrap();
+        mixed.features.set_shape(1, Some(shape), &mut crate::ZmDrops::default());
+        super::super::write_in(&mixed, &path2, Crs::LonLat).unwrap();
+        let mut flat_table = EditTable::open(&path2, "roads").unwrap();
+        flat_table.src.info.crs_block = Some(ellipsoid.clone());
+        let read = flat_table.read_editable(MAX_EDITABLE).unwrap();
+        let mut flat_row = read.features[0].clone();
+        flat_row.attrs[0] = Value::Text("edited".into());
+        let moon_held = HeldIn { crs: moon, heights: Some(&ellipsoid) };
+        let edits = Edits { updates: vec![(flat_row, read.versions[0].1)], ..Default::default() };
+        let saved = flat_table.save(&edits, &flat_table.info().fields, [1].into_iter(), &read.revision, moon_held).unwrap().unwrap();
+        assert_eq!(saved.changes.updated, 1);
+        // Editing the row with a height is refused, naming row 2.
+        let read = flat_table.read_editable(MAX_EDITABLE).unwrap();
+        let mut raised = read.features[1].clone();
+        raised.attrs[0] = Value::Text("edited".into());
+        let edits = Edits { updates: vec![(raised, read.versions[1].1)], ..Default::default() };
+        let e = flat_table.save(&edits, &flat_table.info().fields, [2].into_iter(), &read.revision, moon_held).unwrap_err().to_string();
+        assert!(e.contains("row 2") && e.contains("a height that can't be converted"), "{e}");
     }
 
     /// Held in a third system, a stored geometry that can't be read is said to be unreadable, not

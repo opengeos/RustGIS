@@ -454,54 +454,80 @@ impl Dataset {
 }
 
 /// Between a layer's rows and those of the table they are saved to, each with its heights
-/// ([`crate::source::edits::HeldIn`]).
+/// ([`crate::source::edits::HeldIn`]). Conversions are built lazily at the first row with a
+/// non-missing height, so edits to rows without heights are never refused for want of one.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct TableHeights {
-    to_held: HeightConversion,
-    to_table: HeightConversion,
+    held: Crs,
+    own: CrsBlock,
+    table: Crs,
+    theirs: CrsBlock,
+    moves: bool,
+    made: std::sync::OnceLock<Result<Option<(HeightConversion, HeightConversion)>, String>>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl TableHeights {
     /// `None` where heights keep their numbers and don't move a place: the same systems in both, or
-    /// one that doesn't say what its heights are in. Refused when they are in two systems, or above
-    /// the ellipsoids of two datums, with no transformation between them.
-    pub(crate) fn between(
-        held: crate::source::edits::HeldIn<'_>,
-        table: Crs,
-        table_heights: Option<&CrsBlock>,
-    ) -> Result<Option<Self>, String> {
+    /// one that doesn't say what its heights are in.
+    pub(crate) fn between(held: crate::source::edits::HeldIn<'_>, table: Crs, table_heights: Option<&CrsBlock>) -> Option<Self> {
         let (Some(own), Some(theirs)) = (held.heights.filter(|b| !b.is_unknown()), table_heights.filter(|b| !b.is_unknown())) else {
-            return Ok(None);
+            return None;
         };
         let same = own.same_system(theirs);
         if same && held.crs == table {
-            return Ok(None);
+            return None;
         }
-        let both = HeightConversion::new(table, theirs, held.crs, own)
-            .and_then(|to_held| Ok(Self { to_held, to_table: HeightConversion::new(held.crs, own, table, theirs)? }));
-        match both {
-            Ok(both) => Ok(Some(both)),
-            // The heights keep their numbers either way: x and y are converted alone.
-            Err(_) if same && !own.is_ellipsoidal() => Ok(None),
-            Err(e) => Err(e),
-        }
+        let moves = !same || (own.is_ellipsoidal() && held.crs != table);
+        Some(Self { held: held.crs, own: own.clone(), table, theirs: theirs.clone(), moves, made: std::sync::OnceLock::new() })
     }
 
     /// Whether heights change their numbers between the two.
     pub(crate) fn moves_heights(&self) -> bool {
-        self.to_held.moves_heights()
+        self.moves
     }
 
-    /// A stored geometry in the layer's systems: `None` for one without heights, converted as
-    /// without this, and an error for one with a place or a height that can't be given there.
+    fn conversions(&self) -> Result<Option<&(HeightConversion, HeightConversion)>, HeightFault> {
+        let built = self.made.get_or_init(|| {
+            let both = HeightConversion::new(self.table, &self.theirs, self.held, &self.own)
+                .and_then(|to_held| Ok((to_held, HeightConversion::new(self.held, &self.own, self.table, &self.theirs)?)));
+            match both {
+                Ok(both) => Ok(Some(both)),
+                // The heights keep their numbers either way: x and y are converted alone.
+                Err(_) if !self.moves => Ok(None),
+                Err(e) => Err(e),
+            }
+        });
+        match built {
+            Ok(pair) => Ok(pair.as_ref()),
+            Err(_) => Err(HeightFault::Height),
+        }
+    }
+
+    /// A stored geometry in the layer's systems: `None` for one without non-missing heights,
+    /// converted as without this, and an error for one with a place or a height that can't be given
+    /// there.
     pub(crate) fn to_held(&self, g: &Geometry, zm: Option<&Zm>) -> Option<Result<(Geometry, Zm), HeightFault>> {
-        self.to_held.whole_shape(g, zm)
+        if !zm.and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan())) {
+            return None;
+        }
+        match self.conversions() {
+            Ok(Some((to_held, _))) => to_held.whole_shape(g, zm),
+            Ok(None) => None,
+            Err(fault) => Some(Err(fault)),
+        }
     }
 
     /// An edited geometry in the table's systems, as [`Self::to_held`].
     pub(crate) fn to_table(&self, g: &Geometry, zm: Option<&Zm>) -> Option<Result<(Geometry, Zm), HeightFault>> {
-        self.to_table.whole_shape(g, zm)
+        if !zm.and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan())) {
+            return None;
+        }
+        match self.conversions() {
+            Ok(Some((_, to_table))) => to_table.whole_shape(g, zm),
+            Ok(None) => None,
+            Err(fault) => Some(Err(fault)),
+        }
     }
 }
 
@@ -842,16 +868,25 @@ mod tests {
         let to = HeightsTo::above_ellipsoids(moon, Crs::LonLat);
         let at = Geometry::Point(Coord::new(1.0, 2.0));
         assert_eq!(to.of(&at, None), Ok(None));
-        assert_eq!(to.of(&at, Some(&Zm::new(Some(vec![f64::NAN]), Some(vec![1.0])).unwrap())), Ok(None), "a missing one");
+        let missing = Zm::new(Some(vec![f64::NAN]), Some(vec![1.0])).unwrap();
+        assert_eq!(to.of(&at, Some(&missing)), Ok(None), "a missing one");
         let high = Zm::new(Some(vec![1.0]), None).unwrap();
         assert!(to.of(&at, Some(&high)).unwrap_err().contains("only on the Earth"));
         let mut ds = Dataset::new("moon", crate::GeometryType::Point, vec![]);
         (ds.held_in, ds.crs_block) = (moon, Some(CrsBlock::ellipsoidal()));
         ds.push(Some(at.clone()), vec![]);
         ds.push(Some(at.clone()), vec![]);
-        ds.features.set_shape(1, Some(Shape::with_zm(at, high).unwrap()), &mut ZmDrops::default());
+        ds.features.set_shape(1, Some(Shape::with_zm(at.clone(), high).unwrap()), &mut ZmDrops::default());
         assert!(crate::asked_crs::features_in(&ds, &[0], None).is_ok());
         assert!(crate::asked_crs::features_in(&ds, &[1], None).is_err());
+        // Write-back with only missing (NaN) heights doesn't build a height conversion either.
+        let mut incoming = Dataset::new("moon", crate::GeometryType::Point, vec![]);
+        incoming.push(Some(at.clone()), vec![]);
+        incoming.features.set_shape(0, Some(Shape::with_zm(at.clone(), missing).unwrap()), &mut ZmDrops::default());
+        let mut flat = ds.clone();
+        flat.features.set_shape(1, Some(Shape::flat(at)), &mut ZmDrops::default());
+        assert!(flat.results_from_lonlat(incoming.clone()).is_ok());
+        assert!(flat.merged_from_lonlat(incoming, &[1].into()).is_ok());
     }
 
     /// A shape copied into another layer is placed as its own layer converted there would place it.
