@@ -265,6 +265,18 @@ pub fn shapefile_known(known: &crate::sync::Known<'_>, path: &Path, synced: &Syn
     shapefile_with(known.layer(), path, synced, Some(known))
 }
 
+/// Whether any feature of `ds` has a height, looking at Cancel as it goes ([`crate::sync::Pace`]).
+fn any_height(ds: &Dataset) -> Result<bool> {
+    let mut pace = crate::sync::Pace::default();
+    for row in ds.features.rows() {
+        pace.row(row)?;
+        if crate::has_height(row) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// [`shapefile`], with any digests of `ds` made before: `known`, of `ds` itself.
 fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&crate::sync::Known<'_>>) -> Result<Published> {
     let _lock = source_lock(path)?;
@@ -346,6 +358,17 @@ fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&cra
             },
         }
     };
+    // The heights would stay and the file no longer say what they are in, nor anything else.
+    let names_vertical = |prj: &str| crate::raster::wkt::vertical_note(prj).is_some();
+    if new_prj.as_deref().is_some_and(|prj| !names_vertical(prj)) && original.prj_text().is_some_and(names_vertical) && any_height(ds)? {
+        return Err(refused(
+            path,
+            format!(
+                "its .prj names the vertical system of its heights, and the one written for the layer, in {}, wouldn't; export a copy instead",
+                written_crs.label()
+            ),
+        ));
+    }
     // The shapes a read leaves out, which the file's `.shp` alone shows.
     let kinds = match shape_kinds(&original.shp)? {
         Ok(kinds) => kinds,
