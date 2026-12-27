@@ -185,6 +185,8 @@ GeoTIFF tile layer's `#scaled=1`, or a saved step that adds or switches one so),
 set by a saved step's `"texture"` on a Shaded Relief, where 0 and `null` are none),
 `shared-item-remote` (a shared item published to a server, such as a GeoLens dataset, whose
 `remote` holds the dataset key every publish of it sends, which an older reader would save without),
+`shared-item-map` (a shared item of a whole map published to a server, whose `remote` lists each
+layer's dataset key, which an older reader would save without),
 `blank-paper` (a blank basemap's paper colour), `blank-paper-white` (a saved command that fixes a Blank map's paper to white) and
 `normalized-legend-urls` for normalized legend addresses. Project
 requirements include offline map snapshots. `table-export-order` protects saved task commands,
@@ -492,6 +494,12 @@ Projects with a dBASE encoding override in a layer, table or saved command that 
 dBASE text require `dbf-encoding`. Older readers refuse the project before they can drop the
 setting or read a linked Shapefile with a different decoder. An override on a command whose
 source names a format that ignores it adds no requirement.
+
+Projects with a time zone set on a date-time field (`zone` on a field of a layer or table, #1994),
+or with a saved `edit.fieldTimeZone` command that sets one, require `field-time-zone`, so an older
+reader refuses them instead of comparing those date-times as UTC and saving the project without
+the zone. The zone is an IANA name; a reader whose time-zone database lacks it refuses the project,
+naming it.
 
 Projects with a non-empty definition query on a standalone table (`definition_query` on a table in
 `tables`, #4075) require `table-definition-query`, so an older reader refuses them instead of
