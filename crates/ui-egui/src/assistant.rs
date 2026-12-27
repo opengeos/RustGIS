@@ -110,9 +110,9 @@ pub struct AssistantState {
     /// The ChatGPT account signed in, for the settings.
     pub(crate) account: Option<chatgpt::Account>,
     pub(crate) login_error: Option<rustgis_assistant::Error>,
-    /// A sign-out's revocation at OpenAI, under way (desktop only).
+    /// The revocations at OpenAI under way, one for each sign-out (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) signout: Option<Slot<Result<(), rustgis_assistant::Error>>>,
+    pub(crate) signouts: Vec<Slot<Result<(), rustgis_assistant::Error>>>,
     /// The ChatGPT sign-in, being read on a worker: its tokens are in the system keychain, which
     /// may block or ask (desktop only).
     #[cfg(not(target_arch = "wasm32"))]
