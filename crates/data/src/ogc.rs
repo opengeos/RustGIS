@@ -10410,7 +10410,7 @@ mod tests {
                     Step::Done(_, notes) => return (None, notes.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count()),
                     Step::Failed(e) => panic!("{e}"),
                 };
-                let Step::Fetch(pages) = step else { unreachable!() };
+                let Step::Fetch(pages) = step else { panic!("answered") };
                 step = (*pages).land(Ok(answer));
             }
         };
