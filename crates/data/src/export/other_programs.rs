@@ -759,3 +759,40 @@ fn duckdb_reads_and_writes_the_vertical_system_of_our_geoparquet() {
         }
     }
 }
+
+/// A file made by GDAL, which gives a system as WKT2 too, takes a table in a compound one, in an
+/// entry of its own: one whose WKT2 says something else isn't it.
+#[test]
+fn a_compound_system_is_added_to_a_geopackage_with_wkt2_definitions() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.gpkg");
+    let ds = raised(Some(5709));
+    crate::io::write_path_in(&raised(None), &path, Crs::LonLat).unwrap();
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    let text = |sql: &str| conn.query_row(sql, [], |r| r.get::<_, String>(0)).unwrap();
+    // As GDAL declares it, without a default.
+    let table = text("SELECT sql FROM sqlite_master WHERE name = 'gpkg_spatial_ref_sys'");
+    let columns = table.trim_end().strip_suffix(')').unwrap().replacen("gpkg_spatial_ref_sys", "srs", 1);
+    conn.execute_batch(&format!(
+        "{columns}, definition_12_063 TEXT NOT NULL); INSERT INTO srs SELECT *, 'undefined' FROM gpkg_spatial_ref_sys;
+         PRAGMA foreign_keys = OFF; PRAGMA legacy_alter_table = ON; DROP TABLE gpkg_spatial_ref_sys; ALTER TABLE srs RENAME TO gpkg_spatial_ref_sys;"
+    ))
+    .unwrap();
+    drop(conn);
+    for (name, entries) in [("one", 1), ("two", 1), ("three", 2)] {
+        if name == "three" {
+            // The entry the two share now says as WKT2 that it gives no heights.
+            let flat = r#"GEOGCRS["WGS 84",DATUM["World Geodetic System 1984",ELLIPSOID["WGS 84",6378137,298.257223563]],CS[ellipsoidal,2],AXIS["latitude",north],AXIS["longitude",east],ANGLEUNIT["degree",0.0174532925199433]]"#;
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute("UPDATE gpkg_spatial_ref_sys SET definition_12_063 = ?1 WHERE definition LIKE 'COMPD_CS%'", [flat]).unwrap();
+        }
+        let table = GpkgTable { mode: crate::io::GpkgMode::AddTable, name: Some(name.into()) };
+        crate::io::write_path_placed(&ds, &path, Crs::LonLat, &table, Default::default()).unwrap();
+        let src = crate::source::open_path(&path, Some(name)).unwrap();
+        let block = src.info().crs_block.clone();
+        assert!(block.as_ref().is_some_and(|b| b.same_system(ds.crs_block.as_ref().unwrap())), "{name}: {block:?}");
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let count = "SELECT count(*) FROM gpkg_spatial_ref_sys WHERE definition LIKE 'COMPD_CS%'";
+        assert_eq!(conn.query_row(count, [], |r| r.get::<_, i64>(0)).unwrap(), entries, "{name}");
+    }
+}
