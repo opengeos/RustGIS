@@ -12892,9 +12892,16 @@ fn is_outer<P>(r: &shapefile::PolygonRing<P>) -> bool {
     matches!(r, shapefile::PolygonRing::Outer(_))
 }
 
+/// Whether a vertex's height or measure in a Shapefile is infinite: a measure of minus infinity is the
+/// format's "no data", which the `shapefile` crate reads it as.
+pub(crate) fn infinite_zm(z: f64, m: f64) -> bool {
+    z.is_infinite() || m == f64::INFINITY
+}
+
 /// The heights and measures of a Shapefile shape's `n` vertices, in order, from what `values` gives
 /// for each: none for a list no vertex has a value in. The format takes a number below -1e38 as no
-/// data. An infinite one is no value either, and the second part says so, as it may have been one.
+/// data, a measure of minus infinity too. Another infinite one is no value either, and the second
+/// part says so ([`infinite_zm`]), as it may have been one.
 pub(crate) fn shapefile_zm<I: Iterator<Item = (f64, f64)>>(
     n: usize,
     values: impl Fn() -> I,
@@ -12904,7 +12911,7 @@ pub(crate) fn shapefile_zm<I: Iterator<Item = (f64, f64)>>(
     for (z, m) in values() {
         has_z |= !known(z).is_nan();
         has_m |= !known(m).is_nan();
-        infinite |= z.is_infinite() || m.is_infinite();
+        infinite |= infinite_zm(z, m);
     }
     // Both in one list, as they are kept.
     let mut list = Vec::new();
