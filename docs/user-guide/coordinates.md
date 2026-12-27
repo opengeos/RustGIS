@@ -211,11 +211,11 @@ These are known limits. Where RustGIS can tell one applies, it says so:
   beside the horizontal system, as one compound system: EPSG's when it has one for the two
   (`EPSG:7415` for RD New with NAP heights), otherwise a compound definition without a code
   (GeoParquet still needs an EPSG code for the horizontal system). An
-  export to GeoJSON, a Shapefile or a PostGIS table can't, and says so, unless a table's own SRID is
-  a compound one that gives it. So does any export when the system exported to names another
-  vertical one. A vertical system EPSG doesn't have can't be recorded, and other
-  readers don't keep theirs: a raster `.prj`, a GDAL `.aux.xml`, a raster GeoPackage, a
-  File Geodatabase, PDF, LAS or LAZ WKT record, or a Zarr store. Each says so
+  export to GeoJSON, a Shapefile or a PostGIS table can't, and says so, unless the Shapefile's
+  coordinate system or the table's own SRID is a compound one that gives it. So does any export
+  when the system exported to names another vertical one. A vertical system EPSG doesn't have can't
+  be recorded, and other readers don't keep theirs: a raster `.prj`, a GDAL `.aux.xml`, a raster
+  GeoPackage, a File Geodatabase, PDF, LAS or LAZ WKT record, or a Zarr store. Each says so
   ([`dropped.vertical-crs`](loss-codes.md#dropped.vertical-crs)), on another body than the Earth
   too, where a vertical system written after the body's own (`…],VERTCS[…]`, as Esri writes it) is
   refused instead, with the reason. Some don't say it yet, such as a GeoTIFF or LAS vertical GeoKey,

@@ -31,6 +31,12 @@ pub(super) fn words(bytes: u64) -> Result<i32> {
 /// writes it.
 const NO_MEASURE: f64 = shapefile::NO_DATA;
 
+/// Whether the format reads `v` as "no data" ([`super::shapefile_zm`]), so it can't be written as a
+/// value.
+pub(super) fn is_no_data(v: f64) -> bool {
+    v < -1e38
+}
+
 /// Whether a file's shapes have heights and measures. A Shapefile has one shape type, so all of
 /// them do when any does; a shape without gives its vertices none ([`put_values`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -43,11 +49,6 @@ impl HasZm {
     /// With those of a shape that has `zm` too.
     pub(super) fn and(self, zm: Option<&Zm>) -> Self {
         Self { z: self.z || zm.is_some_and(|zm| zm.z().is_some()), m: self.m || zm.is_some_and(|zm| zm.m().is_some()) }
-    }
-
-    /// Whether a shape with `zm` has a vertex without a height, in a file whose shapes have them.
-    pub(super) fn lacks_height(self, zm: Option<&Zm>) -> bool {
-        self.z && zm.and_then(Zm::z).is_none_or(|z| z.iter().any(|z| z.is_nan()))
     }
 
     /// The bytes the heights and measures of `points` vertices take in a record of many: each list
@@ -92,8 +93,9 @@ impl Range {
     }
 }
 
-/// The box of a shape, or of all of them, and the ranges of their heights and measures. Which of two equal values stays (`0.0` or `-0.0`) is as
-/// the `shapefile` crate has it: the last vertex's in a shape, the first shape's in the header.
+/// The box of a shape, or of all of them, and the ranges of their heights and measures. Which of
+/// two equal values stays (`0.0` or `-0.0`) is as the `shapefile` crate has it: the last vertex's in
+/// a shape, the first shape's in the header.
 #[derive(Clone, Copy)]
 pub(super) struct ShpBox {
     min: Coord,
@@ -172,10 +174,32 @@ pub(super) struct ShapeRecord {
     pub(super) bounds: ShpBox,
     pub(super) vertices: usize,
     pub(super) parts: usize,
+    pub(super) unheld: Unheld,
 }
 
-/// A ring to write: its finite vertices, the first of them vertex `at` of the geometry, whether the first is repeated to close it, and whether
-/// it goes backwards.
+/// Which heights and measures of the vertices written a file with them lacks.
+#[derive(Clone, Copy, Default)]
+pub(super) struct Unheld {
+    /// A vertex is written without a height.
+    pub(super) height: bool,
+    /// A height or measure is too low for the format ([`is_no_data`]), so written as missing.
+    pub(super) too_low: bool,
+}
+
+impl Unheld {
+    /// The value of vertex `i` in `values`, as the file holds it: NaN for a missing one, never 0
+    /// (#726), and for one too low.
+    fn value(&mut self, values: Option<&[f64]>, i: usize, is_height: bool) -> f64 {
+        let v = values.and_then(|v| v.get(i)).copied().unwrap_or(f64::NAN);
+        let too_low = is_no_data(v);
+        self.too_low |= too_low;
+        self.height |= is_height && (too_low || v.is_nan());
+        if too_low { f64::NAN } else { v }
+    }
+}
+
+/// A ring to write: its finite vertices, `coords` beginning at vertex `at` of the geometry, whether
+/// the first is repeated to close it, and whether it goes backwards.
 struct Ring<'a> {
     coords: &'a [Coord],
     at: usize,
@@ -247,21 +271,17 @@ pub(super) fn number_record(shp: &mut [u8], at: usize, number: usize) -> Result<
 /// geometry's.
 type Vertices<'a> = &'a dyn Fn(&mut dyn FnMut(usize, Coord));
 
-/// The value of vertex `i` in `values`: NaN for a missing one, never 0 (#726).
-fn value(values: Option<&[f64]>, i: usize) -> f64 {
-    values.and_then(|v| v.get(i)).copied().unwrap_or(f64::NAN)
-}
-
 /// Appends the heights and measures a file that `has` them holds for the vertices `each` gives, one
 /// list after the other, each after its range, and adds them to `bounds`. The format has a value for a
 /// missing measure and none for a missing height, which stays NaN.
-fn put_values(out: &mut Vec<u8>, zm: Option<&Zm>, has: HasZm, bounds: &mut ShpBox, each: Vertices<'_>) {
-    let lists = [(has.z, zm.and_then(Zm::z), f64::NAN, &mut bounds.z), (has.m, zm.and_then(Zm::m), NO_MEASURE, &mut bounds.m)];
-    for (_, values, missing, range) in lists.into_iter().filter(|(has, ..)| *has) {
+fn put_values(out: &mut Vec<u8>, zm: Option<&Zm>, has: HasZm, bounds: &mut ShpBox, each: Vertices<'_>) -> Unheld {
+    let mut unheld = Unheld::default();
+    let lists = [(has.z, zm.and_then(Zm::z), true, f64::NAN, &mut bounds.z), (has.m, zm.and_then(Zm::m), false, NO_MEASURE, &mut bounds.m)];
+    for (_, values, is_height, missing, range) in lists.into_iter().filter(|(has, ..)| *has) {
         let range_at = out.len();
         out.extend_from_slice(&[0; 16]);
         each(&mut |i, _| {
-            let v = value(values, i);
+            let v = unheld.value(values, i, is_height);
             // One that is NaN changes neither end.
             range.add(Range { min: v, max: v });
             out.extend_from_slice(&if v.is_nan() { missing } else { v }.to_le_bytes());
@@ -270,6 +290,7 @@ fn put_values(out: &mut Vec<u8>, zm: Option<&Zm>, has: HasZm, bounds: &mut ShpBo
             slot.copy_from_slice(&range.bytes());
         }
     }
+    unheld
 }
 
 /// Appends a line's or polygon's record: `lengths` of its parts, then what `each` gives in order.
@@ -279,7 +300,7 @@ fn put_parts(
     lengths: &[usize],
     zm: Option<&Zm>,
     each: Vertices<'_>,
-) -> Result<(i32, ShpBox)> {
+) -> Result<(i32, ShpBox, Unheld)> {
     let points = lengths.iter().fold(0usize, |n, l| n.saturating_add(*l));
     let content = 44usize.saturating_add(lengths.len().saturating_mul(4)).saturating_add(points.saturating_mul(16));
     let content = content.saturating_add(has.bytes(points));
@@ -303,13 +324,13 @@ fn put_parts(
     if let Some(slot) = out.get_mut(box_at..box_at + 32) {
         slot.copy_from_slice(&bounds.bytes());
     }
-    put_values(out, zm, has, &mut bounds, each);
-    Ok((words, bounds))
+    let unheld = put_values(out, zm, has, &mut bounds, each);
+    Ok((words, bounds, unheld))
 }
 
 /// Appends the `.shp` record of `geometry`, with the heights and measures `zm` of its vertices, in a
-/// layer of type `gt` whose file `has` them, to `out`; `None`, with nothing
-/// appended, for one left out (the ones [`super::shapefile_keeps`] doesn't keep).
+/// layer of type `gt` whose file `has` them, to `out`; `None`, with nothing appended, for one left
+/// out (the ones [`super::shapefile_keeps`] doesn't keep).
 pub(super) fn encode_shape(
     out: &mut Vec<u8>,
     (geometry, zm): (Option<&Geometry>, Option<&Zm>),
@@ -323,16 +344,19 @@ pub(super) fn encode_shape(
             put(out, *c);
             let mut bounds = ShpBox::EMPTY;
             bounds.add_vertex(*c);
-            let (z, m) = (value(zm.and_then(Zm::z), 0), value(zm.and_then(Zm::m), 0));
+            let mut unheld = Unheld::default();
             if has.z {
+                let z = unheld.value(zm.and_then(Zm::z), 0, true);
                 bounds.z.add(Range { min: z, max: z });
                 out.extend_from_slice(&z.to_le_bytes());
             }
+            // The format gives a point with a height a measure too.
             if has.z || has.m {
+                let m = unheld.value(zm.and_then(Zm::m), 0, false);
                 bounds.m.add(Range { min: m, max: m });
                 out.extend_from_slice(&if m.is_nan() { NO_MEASURE } else { m }.to_le_bytes());
             }
-            ShapeRecord { words, bounds, vertices: 0, parts: 0 }
+            ShapeRecord { words, bounds, vertices: 0, parts: 0, unheld }
         }
         (Some(g @ (Geometry::Point(_) | Geometry::MultiPoint(_))), GeometryType::Point) => {
             let (mut all, mut kept, mut bounds) = (0usize, 0usize, ShpBox::EMPTY);
@@ -355,7 +379,7 @@ pub(super) fn encode_shape(
                     put(out, c);
                 }
             });
-            put_values(out, zm, has, &mut bounds, &|f| {
+            let unheld = put_values(out, zm, has, &mut bounds, &|f| {
                 let mut i = 0;
                 g.for_each_coord(|c| {
                     if c.is_finite() {
@@ -364,7 +388,7 @@ pub(super) fn encode_shape(
                     i += 1;
                 });
             });
-            ShapeRecord { words, bounds, vertices: all - kept, parts: 0 }
+            ShapeRecord { words, bounds, vertices: all - kept, parts: 0, unheld }
         }
         (Some(Geometry::Line(parts)), GeometryType::Polyline) => {
             let (mut vertices, mut short) = (0, 0);
@@ -385,10 +409,10 @@ pub(super) fn encode_shape(
             if kept.is_empty() {
                 return Ok(None);
             }
-            let (words, bounds) = put_parts(out, (gt, has), &lengths, zm, &|f| {
+            let (words, bounds, unheld) = put_parts(out, (gt, has), &lengths, zm, &|f| {
                 kept.iter().flat_map(|(part, at)| finite_from(part, *at)).for_each(|(i, c)| f(i, c));
             })?;
-            ShapeRecord { words, bounds, vertices, parts: short }
+            ShapeRecord { words, bounds, vertices, parts: short, unheld }
         }
         (Some(Geometry::Polygon(polygons)), GeometryType::Polygon) => {
             let (mut vertices, mut short) = (0, 0);
@@ -416,8 +440,8 @@ pub(super) fn encode_shape(
             if kept.is_empty() {
                 return Ok(None);
             }
-            let (words, bounds) = put_parts(out, (gt, has), &lengths, zm, &|f| kept.iter().for_each(|ring| ring.each(f)))?;
-            ShapeRecord { words, bounds, vertices, parts: short }
+            let (words, bounds, unheld) = put_parts(out, (gt, has), &lengths, zm, &|f| kept.iter().for_each(|ring| ring.each(f)))?;
+            ShapeRecord { words, bounds, vertices, parts: short, unheld }
         }
         _ => return Ok(None),
     };

@@ -10528,6 +10528,8 @@ pub(crate) fn shapefile_crs(prj: Option<&str>, report: &mut ReadReport) -> Resul
                 crate::loss::LossCode::AssumedCrs,
                 format!("the .prj file: {e}; coordinates are read as longitude/latitude"),
             ));
+            // Its vertical system may still be read.
+            report.messages.extend(crate::raster::wkt::vertical_note(prj).map(|n| n.prefixed("the .prj file")));
             return Ok(None);
         }
     };
@@ -12209,8 +12211,8 @@ fn shapefile_geometry_losses(g: Option<&Geometry>, gt: GeometryType, drawable: f
 /// refuses a coordinate that doesn't project to a finite one ([`project`]), so every vertex it
 /// writes is drawable (an infinite latitude in Web Mercator is written at 85.05°), and only parts
 /// too short to draw are left out. Also says how many features have a vertex without a height in a
-/// file with heights. `target` names what was written; line
-/// breaks and other control characters in it show as spaces.
+/// file with heights, and how many a height or measure too low for the format. `target` names what
+/// was written; line breaks and other control characters in it show as spaces.
 pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<crate::loss::Note> {
     // Written as held when `crs` is the system the layer holds its coordinates in; otherwise a
     // converted copy, which refused every vertex that isn't a place.
@@ -12223,9 +12225,21 @@ pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<cra
     }
     let mut notes = shape_loss_notes(ds.geometry_type, vertices, parts, target);
     let has = shapefile_has_zm(ds);
-    if has.z {
-        let written = ds.features.rows().filter(|f| shapefile_keeps(f.geometry(), ds.geometry_type));
-        notes.extend(heightless_note(written.filter(|f| has.lacks_height(f.zm())).count(), target));
+    if has.z || has.m {
+        // As its shapes are written: only the vertices kept count.
+        let multi_points = ds.features.rows().any(crate::RowRef::is_multi_point);
+        let (mut shape, mut heightless, mut too_low) = (Vec::new(), 0usize, 0usize);
+        for f in ds.features.rows() {
+            shape.clear();
+            // One that can't be written fails the export, which says why.
+            let encoded = shapefile_encode::encode_shape(&mut shape, (f.geometry(), f.zm()), ds.geometry_type, multi_points, has);
+            if let Ok(Some(encoded)) = encoded {
+                heightless += usize::from(encoded.unheld.height);
+                too_low += usize::from(encoded.unheld.too_low);
+            }
+        }
+        notes.extend(heightless_note(heightless, target));
+        notes.extend(too_low_note(too_low, target));
     }
     notes
 }
@@ -12244,6 +12258,18 @@ fn heightless_note(n: usize, target: &str) -> Option<crate::loss::Note> {
         crate::loss::Note::plain(format!(
             "{target}: {n} feature(s) have vertices without a height (Z), written as NaN beside the heights of the others: a Shapefile has no value for a missing height, and some programs may not take NaN"
         ))
+    })
+}
+
+/// Says that `n` features were written to a Shapefile without some of their heights or measures,
+/// which the format would read as no data.
+fn too_low_note(n: usize, target: &str) -> Option<crate::loss::Note> {
+    let target: String = target.chars().map(dbf_notice_char).collect();
+    (n > 0).then(|| {
+        crate::loss::Note::loss(
+            crate::loss::LossCode::DroppedZm,
+            format!("{target}: {n} feature(s) have heights or measures below -1e38, which a Shapefile takes as no data: they are written as missing"),
+        )
     })
 }
 
@@ -12599,12 +12625,12 @@ pub(crate) fn shapefile_zm<I: Iterator<Item = (f64, f64)>>(
     n: usize,
     values: impl Fn() -> I,
 ) -> std::result::Result<(Option<crate::Zm>, bool), std::collections::TryReserveError> {
-    let known = |v: f64| if v.is_finite() && v >= -1e38 { v } else { f64::NAN };
+    let known = |v: f64| if v.is_finite() && !shapefile_encode::is_no_data(v) { v } else { f64::NAN };
     let (mut has_z, mut has_m, mut infinite) = (false, false, false);
     for (z, m) in values() {
         has_z |= !known(z).is_nan();
         has_m |= !known(m).is_nan();
-        infinite |= z == f64::INFINITY || m == f64::INFINITY;
+        infinite |= z.is_infinite() || m.is_infinite();
     }
     // Both in one list, as they are kept.
     let mut list = Vec::new();

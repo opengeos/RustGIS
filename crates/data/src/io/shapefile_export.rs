@@ -22,6 +22,7 @@ use super::shapefile_encode::{
 use super::{
     PathWritten, Placing, SHAPEFILE_HEADER, SHX_RECORD, Spec, TextLosses, check_shapes_written, column_spec, dbf_decimals, dbf_loss_notes,
     dbf_names, heightless_note, open_staged_with, save_shapefile, shape_loss_notes, shapefile_keeps, shapefile_prj, stage_at, sync_staged,
+    too_low_note,
 };
 use crate::raster::Crs;
 use crate::raster::crs::grid_generation;
@@ -122,7 +123,8 @@ impl Sizing {
                     crate::progress::check()?;
                 }
                 let geometry = row.geometry();
-                // Whether it is written matters only to these.
+                // Only a double's size and whether there are heights or measures depend on whether the
+                // row is written.
                 let matters = !measured.doubles.is_empty() || row.zm().is_some();
                 sizing.count(row, geometry, &measured, matters && shapefile_keeps(geometry, gt));
             }
@@ -169,6 +171,8 @@ struct Piece {
     parts: usize,
     /// Features written with a vertex that has no height, in a file with heights.
     heightless: usize,
+    /// Features written without a height or measure too low for the format.
+    too_low: usize,
     losses: RowLosses,
     sized: Sizing,
 }
@@ -212,7 +216,8 @@ impl Plan<'_> {
             piece.bounds.add_box(shape.bounds);
             piece.vertices += shape.vertices;
             piece.parts += shape.parts;
-            piece.heightless += usize::from(self.has.lacks_height(row.zm()));
+            piece.heightless += usize::from(shape.unheld.height);
+            piece.too_low += usize::from(shape.unheld.too_low);
             if dbf {
                 encode_dbf_record(&mut piece.dbf, row, &self.layout, None, Some(&mut piece.losses))?;
             }
@@ -322,6 +327,7 @@ impl<'a, 'w, W: Write + ?Sized> Parts<'a, 'w, W> {
             all.vertices += piece.vertices;
             all.parts += piece.parts;
             all.heightless += piece.heightless;
+            all.too_low += piece.too_low;
             all.losses.add(&piece.losses);
             all.sized.add(&piece.sized);
         }
@@ -375,6 +381,7 @@ fn new_piece(fields: &[Field]) -> Piece {
         vertices: 0,
         parts: 0,
         heightless: 0,
+        too_low: 0,
         losses: RowLosses::new(fields),
         sized: Sizing::new(fields),
     }
@@ -555,6 +562,7 @@ pub(crate) fn write_chunks(
     written.notes.extend(dbf_loss_notes(&ds.fields, &counted.losses.dbf, &target));
     written.notes.extend(shape_loss_notes(gt, counted.vertices, counted.parts, &target));
     written.notes.extend(heightless_note(counted.heightless, &target));
+    written.notes.extend(too_low_note(counted.too_low, &target));
     let text = TextLosses { layers: vec![counted.losses.text], ends_only: true, unread: 0, vertices: 0 };
     written.notes.extend(text.notes(&ds.fields, &target));
     Ok(written)

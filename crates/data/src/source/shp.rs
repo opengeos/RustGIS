@@ -525,7 +525,10 @@ impl ShpSource {
             if check_workspace.is_some()
                 && let Some(p) = &geometry
             {
-                shape(super::memory::geometry_bytes(&p.geometry).saturating_add(values_workspace(&buf)))?;
+                shape(
+                    crate::columns::CellBytes::heap_bytes(&p.geometry, &crate::memory::allocation_block)
+                        .saturating_add(values_workspace(&buf)),
+                )?;
             }
             let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf, &mut infinite_zm)).transpose() else {
                 skipped += 1;
@@ -1504,6 +1507,12 @@ fn shp_reproject(prj: Option<&str>, notes: &mut crate::loss::Notes) -> Result<Re
                 crate::loss::LossCode::AssumedCrs,
                 format!("the .prj file: {e}; coordinates are read as longitude/latitude"),
             ));
+            // Its vertical system may still be read.
+            let mut said: crate::loss::Notes = crate::raster::wkt::vertical_note(p).into_iter().collect();
+            vertical = crate::raster::wkt::vertical_recorded(p, &mut said);
+            for n in said {
+                notes.push(n.prefixed("the .prj file"));
+            }
             crate::raster::Crs::LonLat
         }
     };

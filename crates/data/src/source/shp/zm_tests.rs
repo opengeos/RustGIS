@@ -223,7 +223,7 @@ fn infinite_heights_are_said() {
     let written = std::fs::read(&path).unwrap();
     // The second match, if any, is the header's range; the record's own is after it.
     let at = 100 + written[100..].windows(8).position(|w| w == 1234.5f64.to_le_bytes()).unwrap();
-    for (value, said) in [(f64::INFINITY, 1), (-1e39, 0)] {
+    for (value, said) in [(f64::INFINITY, 1), (f64::NEG_INFINITY, 1), (-1e39, 0)] {
         let mut bytes = written.clone();
         bytes[at..at + 8].copy_from_slice(&value.to_le_bytes());
         std::fs::write(&path, bytes).unwrap();
@@ -238,6 +238,74 @@ fn infinite_heights_are_said() {
             assert_eq!(notes.len(), said, "{value}: {notes:?}");
             assert!(notes.iter().all(|n| n.starts_with("1 feature had infinite Z or M values")), "{notes:?}");
         }
+    }
+}
+
+/// A missing height of a vertex, part or ring that isn't written isn't said.
+#[test]
+fn heights_are_missing_only_where_a_vertex_is_written() {
+    let nan = f64::NAN;
+    let ring = |x: f64| vec![c(x, 0.0), c(x, 1.0), c(x + 1.0, 1.0), c(x, 0.0)];
+    let two = || vec![c(1.0, 1.0), c(2.0, 2.0)];
+    let bad = c(nan, 1.0);
+    let cases = [
+        (GeometryType::Polyline, Geometry::Line(vec![two(), vec![c(3.0, 3.0)]]), vec![1.0, 2.0, nan]),
+        (GeometryType::Polyline, Geometry::Line(vec![vec![c(1.0, 1.0), bad, c(2.0, 2.0)]]), vec![1.0, nan, 2.0]),
+        (GeometryType::Polygon, Geometry::Polygon(vec![vec![ring(0.0), two()]]), vec![1.0, 2.0, 3.0, 1.0, nan, 5.0]),
+    ];
+    for (kind, g, z) in cases {
+        for (z, said) in [(z.clone(), 0), ([nan].into_iter().chain(z.into_iter().skip(1)).collect(), 1)] {
+            let ds = layer(kind, &[(g.clone(), zm(Some(&z), None))]);
+            let notes = crate::io::shapefile_geometry_notes(&ds, "t.shp", crate::raster::Crs::LonLat);
+            assert_eq!(notes.iter().filter(|n| n.contains("without a height")).count(), said, "{g:?} {z:?}: {notes:?}");
+        }
+    }
+}
+
+/// A height or measure the format reads as no data (below -1e38) is written as missing, and said,
+/// with the count of features; the lowest the format holds is kept.
+#[test]
+fn heights_too_low_for_the_format_are_said() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("t.shp");
+    let point = |x: f64| Geometry::Point(c(x, 1.0));
+    let pair = |x: f64| Geometry::MultiPoint(vec![c(x, 0.0), c(x, 1.0)]);
+    let bad = |x: f64| Geometry::MultiPoint(vec![c(x, 0.0), c(f64::NAN, 1.0)]);
+    let cases: [(Rows, Rows, usize); 4] = [
+        (
+            vec![(point(1.0), zm(Some(&[-2e38]), Some(&[1.0]))), (point(2.0), zm(Some(&[2.0]), Some(&[-2e38])))],
+            vec![(point(1.0), zm(None, Some(&[1.0]))), (point(2.0), zm(Some(&[2.0]), None))],
+            2,
+        ),
+        (
+            vec![(pair(1.0), zm(Some(&[-2e38, 5.0]), None)), (pair(2.0), None)],
+            vec![(pair(1.0), zm(Some(&[f64::NAN, 5.0]), None)), (pair(2.0), None)],
+            1,
+        ),
+        // Of a vertex that isn't written, nothing is said.
+        (vec![(bad(1.0), zm(Some(&[3.0, -2e38]), None))], vec![(Geometry::MultiPoint(vec![c(1.0, 0.0)]), zm(Some(&[3.0]), None))], 0),
+        (vec![(point(1.0), zm(Some(&[-1e38]), None))], vec![(point(1.0), zm(Some(&[-1e38]), None))], 0),
+    ];
+    for (rows, back, n) in cases {
+        let ds = layer(GeometryType::Point, &rows);
+        crate::io::write_path(&ds, &path).unwrap();
+        assert_eq!(read(&path), (back, 0));
+        let notes = crate::io::shapefile_geometry_notes(&ds, "t.shp", crate::raster::Crs::LonLat);
+        let lost: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+        assert_eq!(lost.len(), usize::from(n > 0), "{notes:?}");
+        // The same from an export that writes a chunk at a time.
+        let chunked = dir.path().join("chunked.shp");
+        let all = ds.features.clone().into_vec();
+        let lonlat = crate::raster::Crs::LonLat;
+        let written =
+            crate::io::write_shapefile_chunks(&ds, GeometryType::Point, &chunked, lonlat, None, false, &mut |_, add| add(all.clone()))
+                .unwrap();
+        assert_eq!(std::fs::read(&chunked).unwrap(), std::fs::read(&path).unwrap());
+        assert_eq!(written.notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).count(), usize::from(n > 0));
+        assert!(
+            lost.iter().all(|note| note.text.starts_with(&format!("t.shp: {n} feature(s) have heights or measures below"))),
+            "{notes:?}"
+        );
     }
 }
 
@@ -261,6 +329,9 @@ fn the_vertical_system_of_the_prj_is_recorded() {
         (point(), format!(r#"COMPD_CS["both",{utm},{compound}]"#), &feet, 0),
         (point(), format!("{utm},{local}"), &unknown, 1),
         (point(), utm.clone(), &unknown, 0),
+        // A horizontal system that can't be read leaves the vertical one, which can.
+        (point(), format!(r#"LOCAL_CS["local",UNIT["foot",0.3048]],{after}"#), &feet, 0),
+        (point(), format!(r#"LOCAL_CS["local",UNIT["foot",0.3048]],{local}"#), &unknown, 1),
         (measured(), utm.clone(), &None, 0),
         (flat(), utm.clone(), &None, 0),
     ]
