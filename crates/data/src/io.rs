@@ -12702,6 +12702,7 @@ fn kept_column(ds: &Dataset, k: usize, name: &str, style: &DbfStyle, new: Spec) 
 }
 
 /// A Shapefile's parts written in memory in the style of a file.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct StyledParts {
     /// The extension and bytes of each part.
     pub(crate) parts: Vec<(&'static str, Vec<u8>)>,
@@ -12715,6 +12716,7 @@ pub(crate) struct StyledParts {
 
 /// As [`shapefile_parts_in`], the `.dbf` written as `style` says (in the file's code page, its
 /// columns kept where the values fit), with notes that name `target`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn shapefile_parts_styled(ds: &Dataset, crs: Crs, style: &DbfStyle, target: &str) -> Result<StyledParts> {
     let mut losses = shapefile_encode::RowLosses::new(&ds.fields);
     let (parts, left_out, widened) = shapefile_parts_within(ds, crs, Some(style), &Limit::none(), Some(&mut losses))?;
