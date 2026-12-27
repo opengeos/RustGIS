@@ -1632,9 +1632,10 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
     if let Some(r) = app.assistant.signout.as_ref().and_then(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {
         app.assistant.signout = None;
         if r.is_err() {
-            app.assistant.login_error = Some(
-                tl!("Signed out on this computer, but OpenAI didn't confirm it. You can disconnect RustGIS in ChatGPT's settings.").into(),
-            );
+            let said = tl!("Signed out on this computer, but OpenAI didn't confirm it. You can disconnect RustGIS in ChatGPT's settings.");
+            app.assistant.login_error = Some(said.into());
+            // The answer can come once its page is left, which alone shows that.
+            app.session.notify(said, true);
         }
     }
 }
