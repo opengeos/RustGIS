@@ -597,6 +597,7 @@ impl ShpSource {
                 }
                 Ok(())
             };
+            let mut has_infinite_zm = false;
             let geometry = match parse_shape_checked(&buf, check_workspace.is_some().then_some(&shape))? {
                 // A coordinate that isn't a number (NaN or infinite) has no place: the record keeps
                 // its attributes without its geometry, as a whole read keeps it (#1985, #2032
@@ -604,6 +605,11 @@ impl ShpSource {
                 // a stored box the index takes ([`index::usable`]) is said with it, as the index
                 // framed it by that box; a backwards one it can't frame, and counts as unboxed.
                 Ok(Some(g)) if !g.is_finite() => {
+                    let Ok(inf) = record_infinite_zm(&buf) else {
+                        skipped += 1;
+                        return Ok(());
+                    };
+                    has_infinite_zm = inf;
                     no_number = Some(index::usable(record_box(&buf, u64::from(place.len))));
                     None
                 }
@@ -642,9 +648,18 @@ impl ShpSource {
                         .saturating_add(values_workspace(&buf)),
                 )?;
             }
-            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf, &mut infinite_zm)).transpose() else {
-                skipped += 1;
-                return Ok(());
+            let geometry = match geometry {
+                Some(p) => match with_values(p.geometry, &buf)? {
+                    Ok((shape, inf)) => {
+                        has_infinite_zm = inf;
+                        Some(shape)
+                    }
+                    Err(()) => {
+                        skipped += 1;
+                        return Ok(());
+                    }
+                },
+                None => None,
             };
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
@@ -661,6 +676,7 @@ impl ShpSource {
             } else {
                 vec![Value::Null; self.table.values_width(fields)]
             };
+            infinite_zm += u64::from(has_infinite_zm);
             kept_no_number += usize::from(no_number.is_some());
             kept_boxed += usize::from(no_number == Some(true));
             // For a whole materialization these buffers are live during column growth.
@@ -786,6 +802,7 @@ impl FeatureSource for ShpSource {
                 skipped += 1;
                 return Ok(());
             }
+            let mut has_infinite_zm = false;
             let geometry = match parse_shape(&buf) {
                 // A coordinate that isn't a number (NaN or infinite) has no place: the record keeps
                 // its attributes without its geometry, as a whole read keeps it (#1985, #2032
@@ -793,6 +810,11 @@ impl FeatureSource for ShpSource {
                 // a stored box the index takes ([`index::usable`]) is said with it, as the index
                 // framed it by that box; a backwards one it can't frame, and counts as unboxed.
                 Ok(Some(g)) if !g.is_finite() => {
+                    let Ok(inf) = record_infinite_zm(&buf) else {
+                        skipped += 1;
+                        return Ok(());
+                    };
+                    has_infinite_zm = inf;
                     no_number = Some(index::usable(record_box(&buf, u64::from(place.len))));
                     None
                 }
@@ -816,9 +838,18 @@ impl FeatureSource for ShpSource {
                 return Ok(());
             }
             // Its places are kept in the file's order, so each vertex keeps its height and measure.
-            let Ok(geometry) = geometry.map(|p| with_values(p.geometry, &buf, &mut infinite_zm)).transpose() else {
-                skipped += 1;
-                return Ok(());
+            let geometry = match geometry {
+                Some(p) => match with_values(p.geometry, &buf)? {
+                    Ok((shape, inf)) => {
+                        has_infinite_zm = inf;
+                        Some(shape)
+                    }
+                    Err(()) => {
+                        skipped += 1;
+                        return Ok(());
+                    }
+                },
+                None => None,
             };
             let attrs = if u64::from(i) < self.table.rows {
                 let at = self.table.header_len + u64::from(i) * self.table.row_len as u64;
@@ -841,6 +872,7 @@ impl FeatureSource for ShpSource {
                 }
                 vec![Value::Null; self.table.columns.len()]
             };
+            infinite_zm += u64::from(has_infinite_zm);
             let f = Feature::with_shape(u64::from(i) + 1, geometry, attrs);
             // A late read is one by area, which gives no feature without geometry.
             if late {
@@ -1266,18 +1298,37 @@ fn values_at(c: &[u8]) -> std::result::Result<Option<ValuesAt>, ()> {
     Ok(Some(ValuesAt { n, z: Some(list(at).ok_or(())?), m: list(at + 16 + points * 8) }))
 }
 
-/// `geometry`, which [`parse_shape`] read from record `c`, with the heights and measures `c` gives its
-/// vertices ([`crate::io::shapefile_zm`]); `infinite` counts one with an infinite value. `Err` for a
-/// record too short for them, or no memory.
-fn with_values(geometry: Geometry, c: &[u8], infinite: &mut u64) -> std::result::Result<Shape, ()> {
-    let Some(ValuesAt { n, z, m }) = values_at(c)? else { return Ok(Shape::flat(geometry)) };
+/// Validates record `c`'s Z/M length (`Err(())` if truncated) and reports whether any height or
+/// measure in it is infinite, without allocating.
+fn record_infinite_zm(c: &[u8]) -> std::result::Result<bool, ()> {
+    let Some(ValuesAt { n, z, m }) = values_at(c)? else { return Ok(false) };
     let value = |list: Option<usize>, i: usize| list.and_then(|at| le_f64(c, at + i * 8)).unwrap_or(f64::NAN);
-    let (zm, any_infinite) = crate::io::shapefile_zm(n, || (0..n).map(|i| (value(z, i), value(m, i)))).map_err(|_| ())?;
-    *infinite += u64::from(any_infinite);
-    match zm {
-        Some(zm) => Shape::with_zm(geometry, zm).map_err(|_| ()),
-        None => Ok(Shape::flat(geometry)),
-    }
+    Ok((0..n).any(|i| value(z, i).is_infinite() || value(m, i).is_infinite()))
+}
+
+/// `geometry`, which [`parse_shape`] read from record `c`, with the heights and measures `c` gives
+/// its vertices ([`crate::io::shapefile_zm`]), and whether any was infinite. The outer error stops
+/// the read when memory runs short; the inner `Err(())` skips a record too short for its values.
+fn with_values(geometry: Geometry, c: &[u8]) -> Result<std::result::Result<(Shape, bool), ()>> {
+    let ValuesAt { n, z, m } = match values_at(c) {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(Ok((Shape::flat(geometry), false))),
+        Err(()) => return Ok(Err(())),
+    };
+    let value = |list: Option<usize>, i: usize| list.and_then(|at| le_f64(c, at + i * 8)).unwrap_or(f64::NAN);
+    with_values_from(geometry, n, || (0..n).map(|i| (value(z, i), value(m, i))))
+}
+
+fn with_values_from<I: Iterator<Item = (f64, f64)>>(
+    geometry: Geometry,
+    n: usize,
+    values: impl Fn() -> I,
+) -> Result<std::result::Result<(Shape, bool), ()>> {
+    let (zm, any_infinite) = crate::io::shapefile_zm(n, values).map_err(|_| bad("not enough memory for a shape's Z/M values"))?;
+    Ok(match zm {
+        Some(zm) => Shape::with_zm(geometry, zm).map(|s| (s, any_infinite)).map_err(|_| ()),
+        None => Ok((Shape::flat(geometry), any_infinite)),
+    })
 }
 
 /// The most [`with_values`] allocates for record `c`: one list of its heights and measures.

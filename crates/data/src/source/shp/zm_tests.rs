@@ -178,7 +178,9 @@ fn a_record_without_the_heights_its_type_says_is_counted() {
         values.iter().for_each(|v| c.extend(v.to_le_bytes()));
         c
     };
-    let values = |c: &[u8]| with_values(parse_shape(c).unwrap().unwrap(), c, &mut 0).map(|s| s.zm().cloned());
+    let values = |c: &[u8]| with_values(parse_shape(c).unwrap().unwrap(), c).unwrap().map(|(s, _)| s.zm().cloned());
+    // Allocation failure propagates as an outer DataError rather than skipping the record.
+    assert!(with_values_from(Geometry::Point(c(1.0, 2.0)), usize::MAX, || std::iter::once((1.0, 2.0))).is_err());
     assert_eq!(values(&record(11, &[1.0, 2.0])), Err(()));
     assert_eq!(values(&record(11, &[1.0, 2.0, 3.0])), Ok(zm(Some(&[3.0]), None)));
     assert_eq!(values(&record(11, &[1.0, 2.0, f64::INFINITY, -1e39])), Ok(None));
@@ -223,6 +225,12 @@ fn a_record_without_the_heights_its_type_says_is_counted() {
         words(bytes, 108, 128 / 2);
     });
     assert_eq!(read(&path), (rows[1..].to_vec(), 1));
+
+    // A truncated PointZ with NaN X/Y is also skipped as unreadable, matching the whole-file read.
+    edit("shp", &|bytes| {
+        bytes[112..120].copy_from_slice(&f64::NAN.to_le_bytes());
+    });
+    assert_eq!(read(&path), (rows[1..].to_vec(), 1));
 }
 
 /// An infinite height is read as missing and said, whichever way the file is read; the format's own
@@ -252,6 +260,40 @@ fn infinite_heights_are_said() {
             assert_eq!(notes.len(), said, "{value}: {notes:?}");
             assert!(notes.iter().all(|n| n.starts_with("1 feature had infinite Z or M values")), "{notes:?}");
         }
+    }
+
+    // NaN X with +inf Z: counted as infinite Z/M on every read route (whole, read, chunks, materialize).
+    let mut nan_xy = written.clone();
+    nan_xy[112..120].copy_from_slice(&f64::NAN.to_le_bytes());
+    nan_xy[at..at + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    std::fs::write(&path, &nan_xy).unwrap();
+    let (_, report) = crate::io::read_path(&path).unwrap();
+    let src = ShpSource::open_path(&path, "t").unwrap();
+    let read_batch = src.read(&Request { extent: None, limit: usize::MAX, own: None }).unwrap();
+    let chunks = src.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap();
+    let (_, mat) = crate::source::materialize(&src).unwrap();
+    for notes in [report.messages, read_batch.notes, chunks.notes, mat.messages] {
+        let notes: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+        assert_eq!(notes.len(), 1, "nan xy + inf z: {notes:?}");
+    }
+
+    // A DBF row marked deleted with +inf Z does not report infinite Z/M on any read route.
+    let mut inf_z = written;
+    inf_z[at..at + 8].copy_from_slice(&f64::INFINITY.to_le_bytes());
+    std::fs::write(&path, &inf_z).unwrap();
+    let dbf_path = path.with_extension("dbf");
+    let mut dbf = std::fs::read(&dbf_path).unwrap();
+    let header_len = u16::from_le_bytes([dbf[8], dbf[9]]) as usize;
+    dbf[header_len] = b'*';
+    std::fs::write(&dbf_path, dbf).unwrap();
+    let (_, report) = crate::io::read_path(&path).unwrap();
+    let src = ShpSource::open_path(&path, "t").unwrap();
+    let read_batch = src.read(&Request { extent: None, limit: usize::MAX, own: None }).unwrap();
+    let chunks = src.visit_chunks(None, 1 << 20, &mut |_| Ok(())).unwrap();
+    let (_, mat) = crate::source::materialize(&src).unwrap();
+    for notes in [report.messages, read_batch.notes, chunks.notes, mat.messages] {
+        let notes: Vec<_> = notes.iter().filter(|n| n.loss == Some(crate::loss::LossCode::DroppedZm)).collect();
+        assert_eq!(notes.len(), 0, "deleted row + inf z: {notes:?}");
     }
 }
 

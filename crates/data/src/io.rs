@@ -12507,9 +12507,17 @@ pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<cra
 }
 
 /// Whether the features of `ds` a Shapefile keeps have heights, or measures.
-fn shapefile_has_zm(ds: &Dataset) -> shapefile_encode::HasZm {
-    let tall = ds.features.rows().filter(|f| f.zm().is_some() && shapefile_keeps(f.geometry(), ds.geometry_type));
-    tall.fold(shapefile_encode::HasZm::default(), |has, f| has.and(f.zm()))
+fn shapefile_has_zm(ds: &Dataset) -> Result<shapefile_encode::HasZm> {
+    let mut has = shapefile_encode::HasZm::default();
+    for (i, f) in ds.features.rows().enumerate() {
+        if i.is_multiple_of(64) {
+            crate::progress::check()?;
+        }
+        if f.zm().is_some() && shapefile_keeps(f.geometry(), ds.geometry_type) {
+            has = has.and(f.zm());
+        }
+    }
+    Ok(has)
 }
 
 /// Says that `n` features were written to a Shapefile with heights though some of their vertices have
@@ -12735,7 +12743,7 @@ fn shapefile_parts_within(
     shx.write_all(&[0; SHAPEFILE_HEADER])?;
     dbf.write_all(&encode::dbf_header(&names, &specs, style)?)?;
     let multi_points = ds.features.rows().any(crate::RowRef::is_multi_point);
-    let has = shapefile_has_zm(ds);
+    let has = shapefile_has_zm(ds)?;
     let (mut left_out, mut written, mut bounds) = (0, 0, encode::ShpBox::EMPTY);
     // What the `.shp` and `.shx` come to with each shape: their headers, then the records.
     let (mut shp_bytes, mut shx_bytes) = (SHAPEFILE_HEADER, SHAPEFILE_HEADER);
