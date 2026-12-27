@@ -79,6 +79,10 @@ explanation; materialize these columns or select a feature table explicitly. A f
 attribute or tile tables is refused with the count. Selecting a feature table explicitly adds only
 that table.
 
+One layer of a GPX, KML, KMZ or GeoRSS file picked with `"layer"` brings the notices of what that
+layer lost, and of what no layer holds, such as a feed's items with no place. What the other layers
+lost isn't said.
+
 On the desktop, **Home › Add › Add Data › Add Folder…** connects a folder to the Browser; the web
 app does not offer folder connections.
 On the desktop, a file Add Data reads whole (a GeoTIFF or another raster, one GDAL converts, a
@@ -147,6 +151,15 @@ its path in the package (`p30/stations.txt`). A CityGML model named `.xml` is to
 by its path (`p30/city.xml`). The browser has no folder to unpack to,
 and can't open a `.gdb` folder either: open the package in the desktop app, or convert its data
 to a format the browser reads (such as a GeoPackage) and add that.
+
+To choose the folder instead, turn **Ask Where to Unpack Packages** on in the Add Data menu of the
+desktop app. It then asks for a folder each time you open a package with Add Data, Open Project, the
+Browser pane, a saved data source or a drop, and unpacks it to a folder of its own inside the one
+chosen. The folder is for that one add. Choose a folder only you can change: a package already
+unpacked there is used as it is. It doesn't ask while `RUSTGIS_PACKAGES_DIR` is set, or for a file
+named on the command line, a script, a model or the Assistant: those use the packages folder.
+Listing its datasets with **List Datasets** in Repair Data Source doesn't ask either, and unpacks it
+to the packages folder.
 
 **Home › Add › Add Data › Delimited Text…** asks for a CSV or a spreadsheet first, then lists its columns to pick the x and y (or WKT)
 ones from, with the coordinate system (such as `EPSG:2263`) and the separator (changing it reads
@@ -676,9 +689,11 @@ the rows stay saved. Saving that layer again is refused, since it would write th
 twice (its new rows as more new rows); Redo, or Discard PostGIS Edits, brings the layer back in step.
 
 Only what you changed is written: the columns whose values differ, and the geometry when it moved
-(converted back to the table's coordinate system and single or multi type). RustGIS keeps x and y
-only, so where the table holds heights or measures (Z or M), in a column declared with them or in
-the row's own geometry, an edited or new geometry would lose them or be given made-up ones: the
+(converted back to the table's coordinate system and single or multi type) or its heights or
+measures (Z or M) changed. A column with a place for only one of the two, or for neither, gets
+what it has a place for, and the save says how many features had some left out. A feature whose heights
+and measures were taken away, but not moved, keeps those the table has, and the save counts it. Where the column needs them, or the row's own geometry has them, an
+edited or new geometry without any would lose them or be given made-up ones: the
 save is refused and nothing is written. So is an edited geometry of a row loaded with only some of
 its parts, such as a collection of a point and a polygon, which the save would reduce to the parts
 loaded. Undo the shape edits to save the rest, or export the layer to a new table (`pg.exportLayer`) or file. A new row
@@ -724,8 +739,10 @@ rustgis-cli run --data permits.geojson \
   with progress and Cancel; building the index is one step that doesn't look at Cancel, followed
   by a check before commit.
 - The layer's coordinates are written as the layer holds them, so its system needs an EPSG code
-  (it is refused otherwise: reproject the layer first). The table holds x and y only, so a layer
-  that has or had heights or measures says they weren't written. The layer's definition query applies,
+  (it is refused otherwise: reproject the layer first). Heights and measures are
+  written too: the column is declared with them (`MultiLineStringZ`) when every shape has them, and is
+  a generic `geometry` column when only some do. A vertex without a height is NaN there, never 0;
+  PostGIS can't convert such a shape to another system until it has one. The layer's definition query applies,
   and the notice says how many features it left out. A layer read in place is read whole first,
   and refused when that wouldn't fit the memory planned for it: filter or clip it first.
 - A table name already taken is refused. With `"replace": true`, a table of that name that holds
@@ -768,7 +785,9 @@ is rounded to the nearest millisecond, and a notice says each. A stored date tha
 unless that value is edited. If a DELETE trigger recreates
 a target row, that stored row reappears in the layer and is not counted as deleted. If triggers
 change or remove other rows already loaded in the layer, those rows are refreshed or removed
-before the next edits; rows outside the load are not added.
+before the next edits; rows outside the load are not added. The layer takes the geometry a trigger
+gave a row with the heights and measures it has in the table, and a notice counts the features that
+lost some to a trigger ([`dropped.zm`](loss-codes.md#dropped.zm)).
 
 New-feature saves also check the table's persisted `last_change` revision. If it changed since
 the layer was loaded, the save is refused rather than risking duplicate inserts from an older
@@ -1332,12 +1351,30 @@ background on both desktop and web; database tests run synchronously on desktop.
 doesn't offer database kinds for new connections; saved database rows remain visible but cannot
 be opened or tested there. Earth Search and Planetary Computer remain available under **Library**.
 
-For a new web-service connection, enter its Basic password or header/query API key to test it before
-saving. The test uses only the entered login, not a saved service login or an S3 session login
-at the same address.
+Many OGC API servers show their landing page to anyone, so **Test** also asks for the list of
+collections that page links to, with the same login. A server that answers 401 or 403 there has
+refused the login, and the test says so. Any other failure is told beside the service's name, as is
+an answer that isn't such a list, for example a sign-in page. The login isn't sent to a list at
+another origin. A list over 8 MiB is said to be too long to check. For the request of that list, the
+desktop app waits at most 60 seconds and stops reading when you edit or close the form; in the
+browser there is no overall time limit, and the answer is dropped without stopping the request. If
+the address you typed redirects and the page's links work only from where it leads, the test names
+that address: use it for the connection.
+
+Enter a web-service connection's Basic password, header/query API key or token to test it before
+saving. The test then uses only the entered login, not a saved service login or an S3 session login
+at the same address. With nothing entered, a saved connection is tested with the login it has.
+Testing a typed password, key or pasted token never changes a saved connection's login.
 For an `http://` address, tick the confirmation before sending the login unencrypted. After a test
-starts, RustGIS clears the password or key and the confirmation from the form; enter them again
-if you want to save a session login. The test does not save the connection or retain its login.
+starts, RustGIS clears the password, key or token and the confirmation from the form, and leaves
+**Remember on this computer** as you set it. For a new connection the empty box says so, and **Save**
+asks you to type the login again instead of saving the connection without it.
+For a saved connection, **Save** right after a test that passed uses the login you tested, for this
+session only. If the test failed, the answer came from another origin (which never gets the login),
+you changed the form since, the connection was logged in or out since (by a script, for example), or
+**Remember on this computer** is ticked, **Save** asks for the new login again and leaves the
+connection's own as it was.
+The test itself does not save the connection.
 Test status masks echoed login credentials, and the command log keeps response sizes rather than
 response bodies.
 For an existing service connection, save changes to its address or login definition before testing.

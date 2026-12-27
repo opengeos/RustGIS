@@ -202,7 +202,7 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
         crate::progress::check()?;
         // A partly kept encoded column decodes its part's values before retaining only `keep`.
         held = held.saturating_add(value_bytes(row, width));
-        let other = row.geometry().map(crate::Geometry::kind).filter(|kind| *kind != keep);
+        let other = row.kind().filter(|kind| *kind != keep);
         if other.is_some() {
             // The copy, and its place in a list that may grow to twice its length.
             held = held.saturating_add(row_bytes(row, width)).saturating_add(2 * size_of::<usize>());
@@ -229,15 +229,20 @@ pub(crate) fn split(ds: &mut Dataset, budget: usize) -> Result<Option<Vec<Datase
         let features = ds.features.subset_keeping_ids(&rows, |_| crate::progress::check()).map_err(DataError::from)?;
         moved.push((kind, features));
     }
-    ds.features.retain_rows(|r| r.geometry().is_none_or(|g| g.kind() == keep));
+    ds.features.retain_rows(|r| r.kind().is_none_or(|kind| kind == keep));
     // Each dataset's rows replace these: the fields and what is known of the source are copied.
     let kept = std::mem::take(&mut ds.features);
     let name = std::mem::take(&mut ds.name);
-    let split = moved
+    let mut split: Vec<_> = moved
         .into_iter()
         .map(|(kind, features)| Dataset { name: layer_name(&name, kind), geometry_type: kind, features, ..ds.clone() })
         .collect();
     ds.features = kept;
+    // The heights may all be another type's.
+    for ds in std::iter::once(&mut *ds).chain(&mut split) {
+        let vertical = ds.crs_block.take();
+        ds.record_vertical(vertical);
+    }
     ds.name = layer_name(&name, keep);
     ds.geometry_type = keep;
     Ok(Some(split))
@@ -287,6 +292,8 @@ pub(crate) fn check_server_wkb(rows: &ReadRows<'_>, body: Option<&[u8]>) -> Resu
     if let Some(body) = body.filter(|_| rows.is_whole()) {
         let held = block(body.len());
         let workspace = match rows.workspace_left() {
+            // Read a second time for its heights and measures.
+            _ if crate::wkb::has_zm(body) => crate::wkb::shape_workspace(body),
             Some(left) => {
                 if held > left {
                     rows.check_workspace(held)?;
@@ -449,6 +456,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             };
             Failing { info, one_read, reads: AtomicUsize::new(0), by_type: AtomicUsize::new(0), mode: FailureMode::DriverError }
         }

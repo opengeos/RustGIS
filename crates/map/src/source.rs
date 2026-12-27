@@ -4672,6 +4672,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             },
             outcome: outcome.clone(),
         };
@@ -4737,6 +4738,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             },
             outcome: Arc::new(AtomicU8::new(3)),
         };
@@ -4929,6 +4931,7 @@ mod tests {
                 indexed: false,
                 notes: ["opening note"].into_iter().collect(),
                 zm_dropped: false,
+                crs_block: None,
             },
             outcome: Arc::new(AtomicU8::new(3)),
         }) as Arc<dyn rustgis_data::source::FeatureSource>;
@@ -4976,6 +4979,7 @@ mod tests {
                 indexed: false,
                 notes: ["opening note"].into_iter().collect(),
                 zm_dropped: false,
+                crs_block: None,
             },
             outcome: Arc::new(AtomicU8::new(3)),
         }) as Arc<dyn rustgis_data::source::FeatureSource>;
@@ -5066,6 +5070,7 @@ mod tests {
                 indexed: false,
                 notes: Default::default(),
                 zm_dropped: false,
+                crs_block: None,
             },
             outcome: outcome.clone(),
         }) as Arc<dyn rustgis_data::source::FeatureSource>;
@@ -5123,6 +5128,7 @@ mod tests {
                     indexed: false,
                     notes: Default::default(),
                     zm_dropped: false,
+                    crs_block: None,
                 },
                 outcome: outcome.clone(),
             }) as Arc<dyn rustgis_data::source::FeatureSource>;
@@ -5725,6 +5731,7 @@ mod tests {
             indexed: false,
             notes: [note].into_iter().collect(),
             zm_dropped: false,
+            crs_block: None,
         };
         let handle: Arc<dyn rustgis_data::source::FeatureSource> =
             Arc::new(ReadFailure { info: info.clone(), outcome: Arc::new(AtomicU8::new(0)) });
