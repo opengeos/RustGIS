@@ -135,11 +135,10 @@ fn srs_id(conn: &Connection, crs: &FileCrs) -> Result<i32> {
     let epsg = crs.epsg();
     let wkt = if epsg == 4326 { Some(WGS84_WKT.to_string()) } else { crs.wkt() };
     // The `gpkg_crs_wkt` extension's column, which readers go by, and which a file may want filled.
-    let wkt2: bool = conn
-        .query_row("SELECT EXISTS (SELECT 1 FROM pragma_table_info('gpkg_spatial_ref_sys') WHERE name = 'definition_12_063')", [], |r| {
-            r.get(0)
-        })
-        .map_err(err)?;
+    // Looked up by the pragma, which a table named `pragma_table_info` can't stand in for.
+    let mut st = conn.prepare("PRAGMA main.table_info(gpkg_spatial_ref_sys)").map_err(err)?;
+    let named = |r: &rusqlite::Row<'_>| Ok(r.get_ref(1)?.as_bytes().is_ok_and(|name| name.eq_ignore_ascii_case(b"definition_12_063")));
+    let wkt2 = st.query_map([], named).map_err(err)?.collect::<rusqlite::Result<Vec<_>>>().map_err(err)?.contains(&true);
     let found: Option<i64> = if epsg > 0 {
         conn.query_row(
             "SELECT srs_id FROM gpkg_spatial_ref_sys WHERE upper(organization) = 'EPSG' AND organization_coordsys_id = ?1 ORDER BY srs_id LIMIT 1",
