@@ -1145,8 +1145,9 @@ pub struct Dataset {
     /// requires `native-coordinates`.
     #[serde(default = "held_in_lonlat")]
     pub held_in: raster::Crs,
-    /// The vertical coordinate system of its heights, or that it has heights in one the file
-    /// didn't give ([`crs_block::CrsBlock`]): recorded, not applied. Its horizontal system is
+    /// The vertical coordinate system of its heights, that they are above the ellipsoid of the
+    /// datum of [`Dataset::held_in`], or that it has heights in a system the file didn't give
+    /// ([`crs_block::CrsBlock`]): recorded, not applied. Its horizontal system is
     /// [`Dataset::held_in`]. Saved as `crs_block`, for a window onto a source too (which a source
     /// read again doesn't give back), and requires `crs-block`.
     #[serde(default)]
@@ -1666,6 +1667,9 @@ enum HeightsIn {
     System(crs_block::CrsBlock),
     /// They are above the ellipsoid of a geographic 3D system (`EPSG:4979`), given by its code.
     Ellipsoid(u32),
+    /// They are above the ellipsoid of a layer's own datum ([`crs_block::CrsBlock::ellipsoidal`]),
+    /// not known to be the one of a geographic 3D system.
+    OwnEllipsoid,
 }
 
 impl HeightsIn {
@@ -1674,6 +1678,12 @@ impl HeightsIn {
         crs_block::CrsBlock::of_epsg(code).map(HeightsIn::System).or_else(|| {
             terrio_crs::SpatialRef::from_epsg(code).is_ok_and(|system| system.has_height()).then_some(HeightsIn::Ellipsoid(code))
         })
+    }
+
+    /// Above the ellipsoid of the datum of `held`: the one of EPSG:4979 where that is WGS 84.
+    fn above_ellipsoid_of(held: raster::Crs) -> Self {
+        let datum = terrio_crs::SpatialRef::from_epsg(u32::from(held.epsg())).ok().and_then(|system| system.geographic_code());
+        if datum == Some(4326) { HeightsIn::Ellipsoid(4979) } else { HeightsIn::OwnEllipsoid }
     }
 
     fn same(&self, other: &Self) -> bool {
@@ -1692,6 +1702,7 @@ impl HeightsIn {
                 None => "one this version can't read".into(),
             },
             HeightsIn::Ellipsoid(code) => format!("heights above the ellipsoid of EPSG:{code}"),
+            HeightsIn::OwnEllipsoid => "heights above the ellipsoid of its own datum".into(),
         }
     }
 }
@@ -1708,6 +1719,7 @@ pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster
     }
     let own = match &layer.crs_block {
         Some(block) if *block == crs_block::CrsBlock::unknown() => None,
+        Some(block) if block.is_ellipsoidal() => Some(HeightsIn::above_ellipsoid_of(layer.held_in)),
         Some(block) => Some(HeightsIn::System(block.clone())),
         None => HeightsIn::of_epsg(u32::from(layer.crs.unwrap_or(layer.held_in).epsg())),
     };

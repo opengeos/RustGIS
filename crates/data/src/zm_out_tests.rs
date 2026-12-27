@@ -275,3 +275,33 @@ fn an_export_says_the_vertical_system_it_leaves_out() {
     assert!(written(&ellipsoidal, Crs::LonLat, ZmHeld::Both).unwrap().contains("isn't written"));
     assert_eq!(written(&of(None, navd88), rd_nap, ZmHeld::Both), None);
 }
+
+/// Heights recorded as above the ellipsoid of the layer's own datum are those of EPSG:4979, and of
+/// GeoJSON, where that is WGS 84; on another datum, or written where nothing says so, they are said.
+#[test]
+fn an_export_says_heights_above_the_layers_own_ellipsoid() {
+    let written = |held_in: Crs, crs: Crs, held: ZmHeld| {
+        let point = Geometry::Point(c(1.0, 2.0));
+        let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
+        push(&mut ds, point, |_| 3.0, false);
+        ds.held_in = held_in;
+        ds.crs_block = Some(crate::crs_block::CrsBlock::ellipsoidal());
+        crate::vertical_left_out_of(&ds, 1, "out", crs, held).map(|n| n.text)
+    };
+    let wgs84_3d = Crs::Epsg(4979);
+    // WGS 84 in degrees and in UTM 32N.
+    for held_in in [Crs::LonLat, Crs::Epsg(32632)] {
+        assert_eq!(written(held_in, wgs84_3d, ZmHeld::Both), None);
+        assert_eq!(written(held_in, Crs::LonLat, ZmHeld::Heights), None);
+        let said = written(held_in, Crs::LonLat, ZmHeld::Both).unwrap();
+        assert!(said.contains("(heights above the ellipsoid of EPSG:4979) isn't written"), "{said}");
+    }
+    // ETRS89 in UTM 32N.
+    let etrs89 = Crs::Epsg(25832);
+    for (crs, held) in [(Crs::LonLat, ZmHeld::Heights), (etrs89, ZmHeld::Both)] {
+        let said = written(etrs89, crs, held).unwrap();
+        assert!(said.contains("(heights above the ellipsoid of its own datum) isn't written"), "{said}");
+    }
+    let said = written(etrs89, wgs84_3d, ZmHeld::Both).unwrap();
+    assert!(said.contains("is heights above the ellipsoid of its own datum, and the one of EPSG:4979"), "{said}");
+}
