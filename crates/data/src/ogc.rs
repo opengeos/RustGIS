@@ -4100,6 +4100,218 @@ pub(crate) fn arcgis_vertical(layer: &serde_json::Value, query: &str) -> Option<
     })
 }
 
+/// Whether a GeoJSON answer (`bytes`) holds at least one 3D position (`[x, y, z]`) inside its
+/// geometries, scanned without allocating a JSON tree.
+fn geojson_has_height(bytes: &[u8]) -> bool {
+    use serde::de::{self, DeserializeSeed, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    use std::fmt;
+
+    const MAX_DEPTH: usize = 64;
+
+    enum Mode {
+        Root,
+        Features,
+        Feature,
+        Geometries,
+        Geometry,
+        Coords,
+    }
+
+    struct Scan<'a> {
+        mode: Mode,
+        depth: usize,
+        found: &'a mut bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for Scan<'_> {
+        type Value = ();
+
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> std::result::Result<(), D::Error> {
+            if *self.found || self.depth >= MAX_DEPTH {
+                IgnoredAny::deserialize(d)?;
+                return Ok(());
+            }
+            d.deserialize_any(self)
+        }
+    }
+
+    enum Elem {
+        Number(bool),
+        Other,
+    }
+
+    struct CoordElem<'a> {
+        depth: usize,
+        found: &'a mut bool,
+    }
+
+    impl<'de> DeserializeSeed<'de> for CoordElem<'_> {
+        type Value = Elem;
+
+        fn deserialize<D: de::Deserializer<'de>>(self, d: D) -> std::result::Result<Elem, D::Error> {
+            if *self.found || self.depth >= MAX_DEPTH {
+                IgnoredAny::deserialize(d)?;
+                return Ok(Elem::Other);
+            }
+            d.deserialize_any(self)
+        }
+    }
+
+    impl<'de> Visitor<'de> for CoordElem<'_> {
+        type Value = Elem;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a coordinate value or nested coordinate array")
+        }
+
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<Elem, E> {
+            Ok(Elem::Number(true))
+        }
+
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<Elem, E> {
+            Ok(Elem::Number(true))
+        }
+
+        fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Elem, E> {
+            Ok(Elem::Number(v.is_finite()))
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Elem, A::Error> {
+            scan_coords(&mut seq, self.depth + 1, self.found)?;
+            Ok(Elem::Other)
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<Elem, E> {
+            Ok(Elem::Other)
+        }
+
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<Elem, E> {
+            Ok(Elem::Other)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<Elem, E> {
+            Ok(Elem::Other)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<Elem, A::Error> {
+            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            Ok(Elem::Other)
+        }
+    }
+
+    fn scan_coords<'de, A: SeqAccess<'de>>(seq: &mut A, depth: usize, found: &mut bool) -> std::result::Result<(), A::Error> {
+        let mut index = 0usize;
+        let mut finite_xy = true;
+        while let Some(elem) = seq.next_element_seed(CoordElem { depth, found })? {
+            if *found {
+                return Err(de::Error::custom("found"));
+            }
+            match elem {
+                Elem::Number(finite) => {
+                    if index < 2 {
+                        finite_xy &= finite;
+                    } else if index == 2 && finite_xy && finite {
+                        *found = true;
+                        return Err(de::Error::custom("found"));
+                    }
+                }
+                Elem::Other => {
+                    finite_xy = false;
+                }
+            }
+            index = index.saturating_add(1);
+        }
+        Ok(())
+    }
+
+    impl<'de> Visitor<'de> for Scan<'_> {
+        type Value = ();
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("GeoJSON")
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> std::result::Result<(), A::Error> {
+            while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+                let next = match (&self.mode, key.as_ref()) {
+                    (Mode::Root, "features") => Some(Mode::Features),
+                    (Mode::Root | Mode::Feature, "geometry") => Some(Mode::Geometry),
+                    (Mode::Root | Mode::Geometry, "geometries") => Some(Mode::Geometries),
+                    (Mode::Root | Mode::Geometry, "coordinates") => Some(Mode::Coords),
+                    _ => None,
+                };
+                match next {
+                    Some(mode) => map.next_value_seed(Scan { mode, depth: self.depth + 1, found: self.found })?,
+                    None => {
+                        map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                if *self.found {
+                    return Err(de::Error::custom("found"));
+                }
+            }
+            Ok(())
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            match self.mode {
+                Mode::Features => {
+                    while seq.next_element_seed(Scan { mode: Mode::Feature, depth: self.depth + 1, found: self.found })?.is_some() {
+                        if *self.found {
+                            return Err(de::Error::custom("found"));
+                        }
+                    }
+                }
+                Mode::Geometries => {
+                    while seq.next_element_seed(Scan { mode: Mode::Geometry, depth: self.depth + 1, found: self.found })?.is_some() {
+                        if *self.found {
+                            return Err(de::Error::custom("found"));
+                        }
+                    }
+                }
+                Mode::Coords => scan_coords(&mut seq, self.depth + 1, self.found)?,
+                _ => while seq.next_element::<IgnoredAny>()?.is_some() {},
+            }
+            Ok(())
+        }
+
+        fn visit_bool<E: de::Error>(self, _: bool) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_i64<E: de::Error>(self, _: i64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_u64<E: de::Error>(self, _: u64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_f64<E: de::Error>(self, _: f64) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_str<E: de::Error>(self, _: &str) -> std::result::Result<(), E> {
+            Ok(())
+        }
+        fn visit_unit<E: de::Error>(self) -> std::result::Result<(), E> {
+            Ok(())
+        }
+    }
+
+    let mut found = false;
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let _ = Scan { mode: Mode::Root, depth: 0, found: &mut found }.deserialize(&mut de);
+    found
+}
+
+/// Applies `vertical` from an ArcGIS layer's description to a decoded dataset, reporting an
+/// unrecordable vertical system once when the features have heights.
+fn apply_arcgis_vertical(ds: &mut crate::Dataset, report: &mut crate::ReadReport, vertical: Option<ArcgisVertical>) {
+    let (block, dropped) = vertical.map(|v| (v.block, v.dropped)).unzip();
+    if ds.features.rows().any(crate::has_height) {
+        report.messages.extend(dropped.flatten());
+    }
+    // Heights without one are in an unknown one.
+    ds.record_vertical(block);
+}
+
 /// The note of an ArcGIS layer with measures read in GeoJSON, which its server writes without them
 /// even when asked.
 fn measures_left_out() -> crate::loss::Note {
@@ -4655,6 +4867,8 @@ pub struct Pages {
     measures: bool,
     /// The vertical system an ArcGIS layer's description gives its heights ([`arcgis_vertical`]).
     vertical: Option<ArcgisVertical>,
+    /// Whether the caller accepts [`Step::Decoded`] from protocol buffer answers ([`begin_with_pbf`]).
+    decode_pbf: bool,
     /// How an ArcGIS layer's description says it is drawn (its `drawingInfo`, an object), or what
     /// says why it couldn't be read, until taken ([`Pages::take_drawing_info`]).
     drawing_info: Option<Result<serde_json::Value, String>>,
@@ -4877,6 +5091,7 @@ fn start(url: &str, max: usize, pbf: bool) -> Step {
         sort_dropped: None,
         measures: false,
         vertical: None,
+        decode_pbf: pbf,
         // A query asking for a window of its own skips the description that says how it is drawn.
         drawing_info: (arcgis && !paged).then(|| Err(WINDOW_DRAWING.to_string())),
     }))
@@ -4953,6 +5168,7 @@ fn read_first(url: &str, first: Vec<u8>, max: usize, paging: Option<ArcgisPaging
         sort_dropped: None,
         measures: false,
         vertical: None,
+        decode_pbf: false,
         drawing_info: None,
     };
     pages.advance()
@@ -5014,20 +5230,17 @@ impl Pages {
     pub fn land(mut self, answer: Result<Vec<u8>, String>) -> Step {
         let measures = self.measures;
         let vertical = self.vertical.take();
+        let decode_pbf = self.decode_pbf;
         match self.land_noted(answer) {
             // Carried to the next page, whichever reading goes on with it.
             Step::Fetch(mut pages) => {
                 pages.measures |= measures;
                 pages.vertical = pages.vertical.or(vertical);
+                pages.decode_pbf |= decode_pbf;
                 Step::Fetch(pages)
             }
             Step::Decoded(mut ds, mut report, note) => {
-                let (block, dropped) = vertical.map(|v| (v.block, v.dropped)).unzip();
-                if ds.features.rows().any(crate::has_height) {
-                    report.messages.extend(dropped.flatten());
-                }
-                // Heights without one are in an unknown one.
-                ds.record_vertical(block);
+                apply_arcgis_vertical(&mut ds, &mut report, vertical);
                 Step::Decoded(ds, report, note)
             }
             // Protocol buffers asked for by the query itself hold the measures.
@@ -5036,11 +5249,24 @@ impl Pages {
                     notes.push(measures_left_out());
                 }
                 // GeoJSON has no place for the vertical system.
-                if let Some(vertical) = vertical.filter(|v| v.has_z) {
+                if let Some(vertical) = vertical.filter(|v| v.has_z || geojson_has_height(&bytes)) {
                     let named = vertical.block.name().map(crate::raster::wkt::vertical_dropped);
                     notes.extend(vertical.dropped.or(named));
                 }
                 Step::Done(bytes, notes)
+            }
+            // A single PBF answer (e.g. a layer with no page size) keeps its description's vertical system.
+            Step::Done(bytes, notes) if decode_pbf && vertical.is_some() && crate::esripbf::is_esripbf(&bytes) => {
+                match crate::esripbf::read(&bytes, "query") {
+                    Ok((mut ds, mut report)) => {
+                        apply_arcgis_vertical(&mut ds, &mut report, vertical);
+                        let mut iter = notes.into_iter();
+                        let note = iter.next();
+                        report.messages.extend(iter);
+                        Step::Decoded(Box::new(ds), Box::new(report), note)
+                    }
+                    Err(_) => Step::Done(bytes, notes),
+                }
             }
             step => step,
         }
@@ -10414,9 +10640,9 @@ mod tests {
                 step = (*pages).land(Ok(answer));
             }
         };
+        use crate::crs_block::CrsBlock;
         let system = |vertical: &str| format!(r#","hasZ":true,"sourceSpatialReference":{{"wkid":4326{vertical}}}"#);
         let block = CrsBlock::of_epsg;
-        use crate::crs_block::CrsBlock;
         let unknown = || Some(CrsBlock::unknown());
         // The newer code first, then the older one where the newer isn't known.
         assert_eq!(read(base, &system(r#","vcsWkid":5714,"latestVcsWkid":5714"#), Some(true)), (block(5714), 0));
@@ -10443,6 +10669,37 @@ mod tests {
         assert_eq!(read(base, &system(""), None), (None, 0));
         assert_eq!(read(base, r#","hasZ":false,"sourceSpatialReference":{"vcsWkid":5703}"#, None), (None, 0));
         assert_eq!(read(&format!("{base}&returnZ=false"), &system(r#","vcsWkid":5703"#), None), (None, 0));
+        // When `hasZ` is omitted from the description, GeoJSON notes the dropped vertical system only
+        // when the returned geometry actually carries heights.
+        assert_eq!(read(base, r#","sourceSpatialReference":{"vcsWkid":5703}"#, None), (None, 1));
+        assert_eq!(read(base, r#","sourceSpatialReference":{"vcsWkid":115700}"#, None), (None, 1));
+        let mut flat_geojson = begin_with_pbf(base, 100);
+        let flat_desc = br#"{"objectIdField":"OBJECTID","maxRecordCount":2,"supportedQueryFormats":"JSON","advancedQueryCapabilities":{"supportsPagination":true},"sourceSpatialReference":{"vcsWkid":5703}}"#;
+        let flat_body = br#"{"type":"FeatureCollection","features":[{"type":"Feature","id":1,"properties":{"z":[1,2,3]},"geometry":{"type":"Point","coordinates":[1,2]}}]}"#;
+        let Step::Fetch(p) = flat_geojson else { panic!("{flat_geojson:?}") };
+        flat_geojson = (*p).land(Ok(flat_desc.to_vec()));
+        let Step::Fetch(p) = flat_geojson else { panic!("{flat_geojson:?}") };
+        let Step::Done(_, flat_notes) = (*p).land(Ok(flat_body.to_vec())) else { panic!("expected GeoJSON Done") };
+        assert_eq!(flat_notes.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count(), 0);
+        // An explicit `f=pbf` query on a layer without a page size still records its description's
+        // vertical system via `begin_with_pbf`, while `begin` keeps returning raw bytes.
+        let pbf_query = "https://x.org/arcgis/rest/services/P/FeatureServer/0/query?where=1%3D1&outFields=*&f=pbf";
+        for (vcs, expected_block, expected_losses) in [(5714u32, block(5714), 0usize), (115700, unknown(), 1)] {
+            let desc = format!(
+                r#"{{"objectIdField":"OBJECTID","supportedQueryFormats":"JSON, PBF","hasZ":true,"sourceSpatialReference":{{"wkid":4326,"vcsWkid":{vcs}}}}}"#
+            );
+            let Step::Fetch(p) = begin_with_pbf(pbf_query, 100) else { panic!("describe") };
+            let Step::Fetch(p) = (*p).land(Ok(desc.into_bytes())) else { panic!("fetch pbf") };
+            let Step::Decoded(ds, report, _) = (*p).land(Ok(tall(&[1, 2], false, "OBJECTID"))) else {
+                panic!("expected decoded PBF with vertical system");
+            };
+            assert_eq!(ds.crs_block, expected_block);
+            assert_eq!(report.messages.iter().filter(|n| n.loss == Some(DroppedVerticalCrs)).count(), expected_losses);
+        }
+        let desc = br#"{"objectIdField":"OBJECTID","supportedQueryFormats":"JSON, PBF","hasZ":true,"sourceSpatialReference":{"wkid":4326,"vcsWkid":5714}}"#;
+        let Step::Fetch(p) = begin(pbf_query, 100) else { panic!("describe") };
+        let Step::Fetch(p) = (*p).land(Ok(desc.to_vec())) else { panic!("fetch pbf") };
+        assert!(matches!((*p).land(Ok(tall(&[1, 2], false, "OBJECTID"))), Step::Done(_, _)));
     }
 
     /// An ArcGIS layer whose description lists protocol buffers is read in `f=pbf` pages, in the
@@ -10649,6 +10906,7 @@ mod tests {
             sort_dropped: None,
             measures: false,
             vertical: None,
+            decode_pbf: true,
             drawing_info: None,
         };
         // A page in another coordinate system, or of another geometry type, isn't joined; one
