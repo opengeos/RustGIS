@@ -4163,7 +4163,10 @@ fn read_zip_layers_path(p: &Value, path: &str) -> ZipLayersRead {
         if stream == Some(true)
             && let Some(first) = reads.first_mut()
         {
-            first.report.messages.push(rustgis_data::loss::Note::plain(format!("{full}: read whole, not linked: it is 8 MiB or less")));
+            first.report.messages.push(rustgis_data::loss::Note::plain(format!(
+                "{full}: read whole, not linked: it is {} MiB or less",
+                rustgis_data::provenance::DIGEST_MAX >> 20
+            )));
         }
         return Ok((full, reads.into_iter().map(|r| rustgis_data::io::ZipLayerRead::Whole(Box::new(r))).collect()));
     }
@@ -5402,34 +5405,7 @@ fn add_picked(
         let names: Vec<String> = reads.iter().map(|r| r.dataset.name.clone()).collect();
         // By its full name or its last word ("tracks" for "walk tracks").
         let pick = |n: &str| n.eq_ignore_ascii_case(want) || n.rsplit(' ').next().is_some_and(|w| w.eq_ignore_ascii_case(want));
-        // A city model's first layer holds what the file as a whole says, after its own one
-        // notice: that its heights were dropped (it has no other). OSM has no such height notice.
-        // In a zip, a model is the one member that gives several layers, and it says so for its own layers only.
-        let same = |a: &rustgis_data::io::LayerRead, b: &rustgis_data::io::LayerRead| a.dataset.source == b.dataset.source;
-        let file_wide: Vec<(Option<String>, rustgis_data::ReadReport)> = reads
-            .iter()
-            .enumerate()
-            .filter(|(i, r)| {
-                !pick(&r.dataset.name)
-                    && !reads.iter().take(*i).any(|o| same(o, r))
-                    && (whole || (lower.ends_with(".zip") && reads.iter().skip(i + 1).any(|o| same(o, r))))
-            })
-            .map(|(_, r)| {
-                let mut said = r.report.clone();
-                // What the zip says of itself goes to the picked layer once, below.
-                if lower.ends_with(".zip") {
-                    let prefix = format!("{file_name}: ");
-                    said.messages.retain(|n| !n.text.starts_with(&prefix));
-                }
-                // The layer's own Z/M note, by its code: that layer says it.
-                if r.dataset.zm_dropped
-                    && let Some(at) = said.messages.iter().position(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm))
-                {
-                    said.messages.drain(at..=at);
-                }
-                (r.dataset.source.clone(), said)
-            })
-            .collect();
+        let file_wide = file_wide_notes(&reads, &pick, whole, file_name);
         // What a zip says of itself (members skipped, overlays not drawn) sits on its first layer,
         // named by the zip: it goes with whichever layer is picked.
         let zip_wide: Vec<rustgis_data::loss::Note> = match reads.first() {
@@ -5446,14 +5422,56 @@ fn add_picked(
         if let Some(kept) = reads.first_mut() {
             kept.report.messages.extend(zip_wide);
         }
-        for (source, said) in file_wide {
-            if let Some(kept) = reads.iter_mut().find(|r| r.dataset.source == source) {
-                kept.report.messages.extend(said.messages);
-                kept.report.skipped += said.skipped;
-            }
-        }
+        carry_file_wide(&mut reads, file_wide);
     }
     add_reads(s, p, file_name, reads, overlays, zoom)
+}
+
+/// What the unpicked reads of a file say for the file as a whole, by the file each came from: a
+/// city model's first layer holds it (its heights dropped), after its own one notice, whichever
+/// layer is picked; OSM has no such height notice. In a zip, a model is the one member that gives
+/// several layers, and it says so for its own layers only; what the zip says of itself, and a
+/// layer's own Z/M note, stay out.
+fn file_wide_notes(
+    reads: &[rustgis_data::io::LayerRead],
+    pick: &dyn Fn(&str) -> bool,
+    whole: bool,
+    file_name: &str,
+) -> Vec<(Option<String>, rustgis_data::ReadReport)> {
+    let zip = file_name.to_ascii_lowercase().ends_with(".zip");
+    let same = |a: &rustgis_data::io::LayerRead, b: &rustgis_data::io::LayerRead| a.dataset.source == b.dataset.source;
+    reads
+        .iter()
+        .enumerate()
+        .filter(|(i, r)| {
+            !pick(&r.dataset.name)
+                && !reads.iter().take(*i).any(|o| same(o, r))
+                && (whole || (zip && reads.iter().skip(i + 1).any(|o| same(o, r))))
+        })
+        .map(|(_, r)| {
+            let mut said = r.report.clone();
+            if zip {
+                let prefix = format!("{file_name}: ");
+                said.messages.retain(|n| !n.text.starts_with(&prefix));
+            }
+            if r.dataset.zm_dropped
+                && let Some(at) = said.messages.iter().position(|n| n.loss == Some(rustgis_data::loss::LossCode::DroppedZm))
+            {
+                said.messages.drain(at..=at);
+            }
+            (r.dataset.source.clone(), said)
+        })
+        .collect()
+}
+
+/// Gives each kept read what [`file_wide_notes`] found for its file.
+fn carry_file_wide(reads: &mut [rustgis_data::io::LayerRead], file_wide: Vec<(Option<String>, rustgis_data::ReadReport)>) {
+    for (source, said) in file_wide {
+        if let Some(kept) = reads.iter_mut().find(|r| r.dataset.source == source) {
+            kept.report.messages.extend(said.messages);
+            kept.report.skipped += said.skipped;
+        }
+    }
 }
 
 /// Adds a local zip's layers: those read whole as [`add_picked`] adds them, and each Shapefile
@@ -5493,11 +5511,13 @@ fn add_picked_zip(
             unpacked.iter().map(|u| u.source.info().name.clone()).chain(whole.iter().map(|r| r.dataset.name.clone())).collect();
         // By its full name or its last word, as [`add_picked`] picks.
         let pick = |n: &str| n.eq_ignore_ascii_case(want) || n.rsplit(' ').next().is_some_and(|w| w.eq_ignore_ascii_case(want));
+        let file_wide = file_wide_notes(&whole, &pick, false, file_name);
         unpacked.retain(|u| pick(&u.source.info().name));
         whole.retain(|r| pick(&r.dataset.name));
         if unpacked.is_empty() && whole.is_empty() {
             return Err(format!("{file_name}: no layer '{want}' (layers: {})", names.join(", ")));
         }
+        carry_file_wide(&mut whole, file_wide);
         if let Some(o) = q.as_object_mut() {
             o.remove("layer");
         }
@@ -18469,6 +18489,57 @@ mod geodatabase_tests {
             assert!(said.iter().any(|t| t.starts_with("mixed.zip: pts: ")), "{said:?}");
             assert!(super::add_picked_zip(&mut s, &p, "two.zip", read(&two), Some(false)).is_err());
         });
+    }
+
+    /// A layer picked from a zip with a Shapefile unpacked keeps what a city model beside it says
+    /// for the whole file, as a pick from a zip read whole does.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_layer_picked_from_a_zip_with_one_unpacked_keeps_the_models_file_wide_notes() {
+        use rustgis_data::GeometryType::Point;
+        let dir = Dir(std::env::temp_dir().join(format!("rustgis-zip-model-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(&dir.0);
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let object =
+            |ty: &str| serde_json::json!({"type": ty, "geometry": [{"type": "MultiSurface", "lod": "1", "boundaries": [[[0, 1, 2]]]}]});
+        let model = serde_json::json!({
+            "type": "CityJSON",
+            "version": "2.0",
+            "metadata": {"referenceSystem": "https://www.opengis.net/def/crs/EPSG/0/7415"},
+            "transform": {"scale": [1.0, 1.0, 1.0], "translate": [0.0, 0.0, 0.0]},
+            "vertices": [[85000, 447000, 0], [85100, 447000, 0], [85100, 447100, 0]],
+            // An object of a type it can't draw, said on the model's first layer.
+            "CityObjects": {"a": object("Bridge"), "b": object("Road"), "c": {"type": "Bridge", "geometry": [{"type": "Blob", "boundaries": []}]}},
+        });
+        let zip = padded_zip(&dir.0, "both.zip", &[("pts", Point, None)], vec![("d/m.city.json".into(), model.to_string().into_bytes())])
+            .unwrap();
+        let file = std::fs::File::open(&zip).unwrap();
+        let opts = rustgis_data::io::ZipStreamOptions { stream: Some(true), stream_above: rustgis_map::source::STREAM_ABOVE };
+        rustgis_data::source::shp::with_index_dir(dir.0.join("idx"), || {
+            let reads =
+                rustgis_data::io::read_zip_layers_file_in_place(&zip, &file, &rustgis_data::io::CsvOptions::default(), None, opts).unwrap();
+            assert!(reads.iter().any(|r| matches!(r, rustgis_data::io::ZipLayerRead::Streamed(_))));
+            let mut s = crate::Session::new(crate::Project::default());
+            let mark = s.notice_mark();
+            super::add_picked_zip(&mut s, &serde_json::json!({"layer": "Road"}), "both.zip", reads, Some(false)).unwrap();
+            assert!(s.map().layer_by_name("m Road").is_some() && s.map().layer_by_name("m Bridge").is_none());
+            let said: Vec<String> = s.notices_since(mark).iter().map(|n| n.text.clone()).collect();
+            assert!(said.iter().any(|t| t.contains("unknown types")), "{said:?}");
+        });
+    }
+
+    /// A project's Shapefile linked in a zip (a `schema/fixtures` project) is saved by the zip's path and
+    /// its member's, and reopened by them: without the zip, it is refused.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_zip_linked_shapefile_fixture_names_its_zip_and_member() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schema/fixtures/zip_linked_shapefile.rgis");
+        let mut project = crate::Project::load(&fixture).unwrap();
+        let src = project.maps[0].layers[0].source.as_mut().unwrap();
+        assert!(src.path.as_deref().is_some_and(|p| p.ends_with("zip_linked_shapefile.zip")), "{:?}", src.path);
+        assert_eq!(src.table.as_deref(), Some("data/parcels.shp"));
+        let missing = format!("{:?}", src.open());
+        assert!(missing.contains("file-not-found"), "{missing}");
     }
 
     /// A zip of 8 MiB or less is read whole, and with "stream": true says so.

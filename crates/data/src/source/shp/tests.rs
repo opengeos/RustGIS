@@ -2172,6 +2172,49 @@ fn a_cancelled_unpack_leaves_nothing_behind() {
     });
 }
 
+/// A zipped Shapefile's `.prj` counts once against what the zip may inflate to: one whose
+/// members take the whole budget is unpacked, one past it isn't. A local engineering `.prj` reads
+/// it whole, unless a system is given, which replaces the `.prj`.
+#[test]
+fn a_zipped_prj_counts_once_and_a_system_given_replaces_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let idx = tmp.path().join("idx");
+    let shp_path = tmp.path().join("sq.shp");
+    squares(&shp_path);
+    let part = |ext: &str| std::fs::read(shp_path.with_extension(ext)).unwrap();
+    let zip_with = |prj: &[u8]| {
+        let zip_path = tmp.path().join("sq.zip");
+        let members = [("sq.shp", part("shp")), ("sq.shx", part("shx")), ("sq.dbf", part("dbf")), ("sq.prj", prj.to_vec())];
+        let entries: Vec<(&str, &[u8])> = members.iter().map(|(n, b)| (*n, &b[..])).collect();
+        std::fs::write(&zip_path, zip_entries(&entries)).unwrap();
+        (zip_path, members.iter().map(|(_, b)| b.len()).sum::<usize>())
+    };
+    let read = |zip: &Path, crs: Option<&str>| {
+        let file = crate::provenance::open(zip).unwrap();
+        let opts = crate::io::CsvOptions { crs: crs.map(|c| crate::raster::Crs::parse_coded(c).unwrap()), ..Default::default() };
+        let stream_opts = crate::io::ZipStreamOptions { stream: Some(true), stream_above: 100_000 };
+        crate::io::read_zip_layers_file_in_place(zip, &file, &opts, None, stream_opts)
+    };
+    let streamed = |read: crate::Result<Vec<crate::io::ZipLayerRead>>| {
+        read.is_ok_and(|layers| matches!(layers.first(), Some(crate::io::ZipLayerRead::Streamed(_))))
+    };
+    let wgs84 = br#"GEOGCS["WGS 84",DATUM["WGS_1984",SPHEROID["WGS 84",6378137,298.257223563]],PRIMEM["Greenwich",0],UNIT["degree",0.0174532925199433]]"#;
+    let local = br#"LOCAL_CS["site",LOCAL_DATUM["site",0],UNIT["metre",1],AXIS["X",EAST],AXIS["Y",NORTH]]"#;
+    cache::with_index_dir(idx, || {
+        let (zip, total) = zip_with(wgs84);
+        let within = |budget: usize| crate::io::ZIP_BUDGET.with(|b| b.replace(budget));
+        let before = within(total);
+        assert!(streamed(read(&zip, None)), "the whole budget");
+        within(total - 1);
+        assert!(!streamed(read(&zip, None)), "past it");
+        within(before);
+        let (zip, _) = zip_with(local);
+        assert!(!streamed(read(&zip, None)), "an engineering drawing");
+        assert!(streamed(read(&zip, Some("EPSG:4326"))), "a system given");
+        assert!(!streamed(read(&zip, Some("ENGINEERING"))), "engineering given");
+    });
+}
+
 /// A saved zip layer reopened where the run's guard refuses the zip is refused before the zip is
 /// opened: nothing is unpacked (a probe that cancels at the first check would say otherwise).
 #[test]

@@ -8586,6 +8586,24 @@ fn read_zip_source<S: crate::zip::Source + ?Sized>(
         .collect())
 }
 
+#[cfg(test)]
+thread_local! {
+    /// What [`zip_budget`] gives in a test, instead of [`crate::zip::MAX_TOTAL`].
+    pub(crate) static ZIP_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(crate::zip::MAX_TOTAL) };
+}
+
+/// What a zip's members may inflate to, all together.
+fn zip_budget() -> usize {
+    #[cfg(test)]
+    {
+        ZIP_BUDGET.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        crate::zip::MAX_TOTAL
+    }
+}
+
 /// The layers of the zip `archive` ([`read_zip_layers_budget`]). A Shapefile's `.shp` and `.dbf`
 /// are read as they inflate ([`read_zip_shapefile`]), never whole, and its rows are held to
 /// `rows`, with what it holds to read them. When `in_place` is supplied on desktop builds,
@@ -8694,7 +8712,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
     // Entries are taken out as they're used; only their places in the archive are held.
     let mut entries: Vec<Option<crate::zip::Entry>> = entries.into_iter().map(Some).collect();
     // What the members read whole may take, all together.
-    let inflated = std::cell::Cell::new(crate::zip::MAX_TOTAL);
+    let inflated = std::cell::Cell::new(zip_budget());
     let inflate = |entry: &crate::zip::Entry| {
         let mut left = inflated.get();
         let bytes = crate::zip::inflate(archive.reader(), entry, &mut left).map_err(archive_error);
@@ -8827,7 +8845,6 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
         ) {
             continue;
         }
-        let prj = prj_entry.as_ref().map(inflate).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
         // One picked to be read in place is unpacked into a private folder and opened there; one
         // that can't be is read from the archive below, and says why.
         #[cfg(not(target_arch = "wasm32"))]
@@ -8840,7 +8857,15 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             // Not unpacked, or its copy not opened (its index not written, say): read from the
             // archive below, the copy gone; a saved layer reopened says why instead.
             // A local engineering drawing is read whole, as one loose is, off the window's thread.
-            let engineering = crs == Some(Crs::Engineering) || prj.as_deref().is_some_and(Crs::names_engineering);
+            // A system given replaces the `.prj`, which is looked at only without one, its bytes
+            // counted once, by the unpack or the read below.
+            let engineering = match crs {
+                Some(given) => given == Crs::Engineering,
+                None => prj_entry
+                    .as_ref()
+                    .and_then(|e| crate::zip::inflate(archive.reader(), e, &mut inflated.get()).ok())
+                    .is_some_and(|b| Crs::names_engineering(&String::from_utf8_lossy(&b))),
+            };
             let unpacked = if engineering {
                 Err(UnpackError::Fallback("it's an engineering drawing".into()))
             } else {
@@ -8885,6 +8910,7 @@ fn read_zip_source_with<S: crate::zip::Source + ?Sized>(
             }
             not_unpacked.push(format!("{name}: {why}"));
         }
+        let prj = prj_entry.map(|e| inflate(&e)).transpose()?.map(|b| String::from_utf8_lossy(&b).into_owned());
         let cpg = cpg_entry.map(|e| inflate(&e)).transpose()?;
         // What the read holds besides its rows, refused for the budget before it is inflated: the
         // `.shx`, and the two members' windows. A read refused for the budget leaves its members
