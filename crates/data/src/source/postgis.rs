@@ -2852,7 +2852,10 @@ impl PostgisSource {
                             Some(to) => to.whole_geometry(g),
                             None => Some(g.clone()),
                         });
-                        flat = placed.map(|g| (g, f.zm.take()));
+                        // Only where a height has one number in both, or one edited to the table's
+                        // would pass for it.
+                        let keeps = heights.as_ref().is_some_and(|heights| !heights.moves_heights());
+                        flat = placed.filter(|_| keeps).map(|g| (g, f.zm.take()));
                         // What it holds can't be told from the edit's, so nothing is written over it.
                         let (g, zm) = both.map_err(|_| {
                             DataError::Format(format!(
@@ -4807,6 +4810,10 @@ mod tests {
             assert_eq!(save(at(c.x, c.y, height(&row) + 10.0)).updated, 1);
             let stored = height(&src.read_editable(None, 10).unwrap().features[0]);
             assert!((stored - z - 10.0 / up).abs() < 1e-3, "{stored}");
+            // Edited to the number the table holds, which is another height there.
+            assert_eq!(save(at(c.x, c.y, stored)).updated, 1);
+            let edited = height(&src.read_editable(None, 10).unwrap().features[0]);
+            assert!((edited - z - (stored - held_z) / up).abs() < 1e-3, "{edited}");
             // One it can't convert refuses the save.
             let egm2008 = navd(3855);
             let edits = Edits { updates: vec![(row, version())], ..Edits::default() };

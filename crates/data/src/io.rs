@@ -12254,6 +12254,7 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
     let Some(to) = to.filter(|to| !to.is_identity()) else {
         return Ok(TextLosses::of(ds.features.rows(), &ds.fields, ds.geometry_type, ext, name_field));
     };
+    let heights = ds.heights_to(Crs::LonLat);
     let mut losses = TextLosses::default();
     // Converted a run at a time, on several threads where that pays; only their geometry is.
     let mut rows = ds.features.rows().peekable();
@@ -12273,7 +12274,11 @@ fn text_losses_written(ds: &Dataset, ext: &str, name_field: Option<usize>) -> Re
         }
         let mut placed: Vec<crate::Feature> = run.iter().map(|f| crate::Feature::new(f.id(), f.geometry().cloned(), Vec::new())).collect();
         project_each_leaving_out(&mut placed, &to, false)?;
-        let rows = run.iter().zip(placed).map(|(f, p)| Row { id: f.id(), geometry: p.geometry.map(Cow::Owned), row: *f, moved: None });
+        let rows = run.iter().zip(placed).map(|(f, p)| {
+            // Written without its geometry too where a height of it can't be given there.
+            let geometry = p.geometry.filter(|_| f.geometry().is_some_and(|g| heights.of(g, f.zm()).is_ok()));
+            Row { id: f.id(), geometry: geometry.map(Cow::Owned), row: *f, moved: None }
+        });
         losses += TextLosses::of_rows(rows, &ds.fields, ds.geometry_type, ext, name_field);
     }
     Ok(losses)

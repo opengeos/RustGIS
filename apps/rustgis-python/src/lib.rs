@@ -358,7 +358,13 @@ impl Engine {
                         // of vertices. Heights above the ellipsoid are above WGS 84's there.
                         let mut drops = rustgis_engine::data::ZmDrops::default();
                         let shape = match r.shape().filter(|_| r.zm().is_some()) {
-                            Some(shape) => heights.moved_by(shape, place, &mut drops).ok(),
+                            Some(shape) => {
+                                // Refused where no height can be, rather than each shape left out.
+                                if rustgis_engine::data::has_height(r) {
+                                    heights.check().map_err(|e| format!("{}: {e}", found.name))?;
+                                }
+                                heights.moved_by(shape, place, &mut drops).ok()
+                            }
                             None => place(g.clone()).ok().map(rustgis_engine::data::Shape::flat),
                         };
                         unplaced += usize::from(shape.is_none());

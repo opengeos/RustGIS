@@ -216,6 +216,23 @@ impl HeightConversion {
     }
 }
 
+impl HeightConversion {
+    /// [`HeightConversion::geometry`]'s heights alone, for a caller that has or keeps the places.
+    fn heights(&self, g: &Geometry, z: &[f64]) -> Result<Vec<f64>, HeightFault> {
+        let mut heights = Vec::with_capacity(z.len());
+        let mut fault = None;
+        g.for_each_coord(|c| {
+            let height = z.get(heights.len()).copied().unwrap_or(f64::NAN);
+            let there = if c.is_finite() && fault.is_none() { self.point(c, height).map(|(_, z)| z) } else { Ok(height) };
+            heights.push(there.unwrap_or_else(|e| {
+                fault = Some(e);
+                height
+            }));
+        });
+        fault.map_or(Ok(heights), Err)
+    }
+}
+
 impl Dataset {
     /// Converts its heights to those `to` names, another vertical system or the ellipsoid of its
     /// own datum, and records it ([`Dataset::crs_block`]). Its x and y, its measures and its
@@ -243,7 +260,7 @@ impl Dataset {
                     to.label()
                 )
             };
-            let (_, z) = convert.geometry(g, z).map_err(refused)?;
+            let z = convert.heights(g, z).map_err(refused)?;
             converted.push((i, zm.with_heights(z).ok_or_else(|| refused(HeightFault::Height))?));
         }
         if converted.is_empty() {
@@ -272,7 +289,7 @@ impl Dataset {
     /// The part of [`Dataset::conversion_to`] that takes heights: `None` when it has none, or
     /// doesn't say what they are in, or they and `crs` are as they are.
     pub(crate) fn height_conversion_to(&self, crs: Crs) -> Result<Option<HeightConversion>, String> {
-        if !self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some())) {
+        if !self.features.rows().any(crate::has_height) {
             return Ok(None);
         }
         self.height_conversion_of_rows(crs)
@@ -306,9 +323,7 @@ impl Dataset {
 
     /// Whether converting it to `crs` changes its heights' numbers: only those above the ellipsoid.
     pub(crate) fn heights_move_to(&self, crs: Crs) -> bool {
-        crs != self.held_in
-            && self.crs_block.as_ref().is_some_and(CrsBlock::is_ellipsoidal)
-            && self.features.rows().any(|f| f.zm().is_some_and(|zm| zm.z().is_some()))
+        crs != self.held_in && self.crs_block.as_ref().is_some_and(CrsBlock::is_ellipsoidal) && self.features.rows().any(crate::has_height)
     }
 }
 
@@ -317,7 +332,7 @@ impl HeightConversion {
     /// for a geometry whose x and y are converted without them. `None` when they stay as they are.
     pub(crate) fn heights_of(&self, g: &Geometry, zm: Option<&Zm>) -> Result<Option<Zm>, HeightFault> {
         let Some((zm, z)) = zm.filter(|_| !self.keeps).and_then(|zm| Some((zm, zm.z()?))) else { return Ok(None) };
-        let (_, z) = self.geometry(g, z)?;
+        let z = self.heights(g, z)?;
         zm.with_heights(z).map(Some).ok_or(HeightFault::Height)
     }
 }
@@ -346,19 +361,24 @@ impl HeightsTo {
         Self((from != to).then(|| Ellipsoids { from, to, made: std::sync::OnceLock::new() }))
     }
 
-    /// This, refused now when the datums have no transformation between them: for a layer known to
-    /// have heights.
+    /// Why no height can be converted: the datums have no transformation between them. For a caller
+    /// that has one, before it takes a failure as the shape's own.
+    pub fn check(&self) -> Result<(), String> {
+        self.0.as_ref().map_or(Ok(()), |to| to.conversion().map(drop))
+    }
+
+    /// This, [checked](HeightsTo::check): for a layer known to have heights.
     pub(crate) fn checked(self) -> Result<Self, String> {
-        if let Some(to) = &self.0 {
-            to.conversion()?;
-        }
+        self.check()?;
         Ok(self)
     }
 
     /// The heights and measures `zm` of `g`, in the first system, as they are in the second: `None`
     /// where they stay as they are. Fails, saying why, when one can't be converted.
     pub(crate) fn of(&self, g: &Geometry, zm: Option<&Zm>) -> Result<Option<Zm>, String> {
-        let Some(to) = self.0.as_ref().filter(|_| zm.is_some_and(|zm| zm.z().is_some())) else { return Ok(None) };
+        let Some(to) = self.0.as_ref().filter(|_| zm.and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan()))) else {
+            return Ok(None);
+        };
         to.conversion()?.heights_of(g, zm).map_err(|fault| match fault {
             HeightFault::Place => format!("it has a place {} can't hold", to.to.label()),
             HeightFault::Height => {
@@ -381,6 +401,55 @@ impl HeightsTo {
             Some(zm) => crate::Shape::with_zm(moved.into_parts().0, zm).map_err(|e| e.to_string()),
             None => Ok(moved),
         }
+    }
+}
+
+/// Places shapes copied from a layer in another ([`Dataset::placed_in`]).
+pub struct PlacedIn {
+    conversion: Result<Option<HeightConversion>, String>,
+    /// Whether the heights are above the ellipsoid in both, so they change with the datum.
+    moves: bool,
+}
+
+impl PlacedIn {
+    /// `shape` in the other layer, where `by` puts its places without their heights: taken at them, as
+    /// [`Dataset::hold_in`] takes them, where the layer copied from says what they are in. Fails as `by`
+    /// does, or when a height that changes can't be converted.
+    pub fn place(
+        &self,
+        shape: crate::Shape,
+        by: impl FnOnce(Geometry) -> Result<Geometry, String>,
+        drops: &mut crate::ZmDrops,
+    ) -> Result<crate::Shape, String> {
+        let raised = shape.zm().and_then(|zm| Some((zm, zm.z().filter(|z| z.iter().any(|z| !z.is_nan()))?)));
+        let at = match (raised, &self.conversion) {
+            (None, _) | (_, Ok(None)) => None,
+            (Some(_), Err(e)) if self.moves => return Err(e.clone()),
+            (Some(_), Err(_)) => None,
+            (Some((zm, z)), Ok(Some(to))) => match to.geometry(shape.geometry(), z) {
+                Ok((g, z)) => {
+                    let zm = if self.moves { zm.with_heights(z) } else { Some(zm.clone()) };
+                    zm.map(|zm| (g, zm))
+                }
+                Err(_) if self.moves => return Err("it has a height that can't be converted".into()),
+                Err(_) => None,
+            },
+        };
+        // First, as it judges the places.
+        let flat = shape.moved_by(by, drops)?;
+        match at {
+            Some((g, zm)) => crate::Shape::with_zm(g, zm).map_err(|e| e.to_string()),
+            None => Ok(flat),
+        }
+    }
+}
+
+impl Dataset {
+    /// What places its shapes in a layer held in `crs`, whose heights are above the ellipsoid of its
+    /// datum when `ellipsoidal`. Those of two vertical systems keep their numbers.
+    pub fn placed_in(&self, crs: Crs, ellipsoidal: bool) -> PlacedIn {
+        let own = self.crs_block.as_ref().is_some_and(CrsBlock::is_ellipsoidal);
+        PlacedIn { conversion: self.height_conversion_to(crs), moves: own && ellipsoidal }
     }
 }
 
@@ -417,6 +486,11 @@ impl TableHeights {
             Err(_) if same && !own.is_ellipsoidal() => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Whether heights change their numbers between the two.
+    pub(crate) fn moves_heights(&self) -> bool {
+        self.to_held.moves_heights()
     }
 
     /// A stored geometry in the layer's systems: `None` for one without heights, converted as
@@ -735,6 +809,16 @@ mod tests {
         for back in [flat.results_from_lonlat(measured.clone()).unwrap(), flat.merged_from_lonlat(measured, &[1].into()).unwrap()] {
             assert!((z(&back) - want).abs() < 1e-5, "{}", z(&back));
         }
+        // A height too large to convert leaves its shape out of the copy, and what comes back without it
+        // is left as stored.
+        let mut far = held.clone();
+        let place = held.features.geometry(0).unwrap().clone();
+        let zm = Zm::new(Some(vec![1.0e9]), None).unwrap();
+        far.features.set_shape(0, Some(Shape::with_zm(place.clone(), zm).unwrap()), &mut ZmDrops::default());
+        let (without, n) = far.in_lonlat_leaving_out().unwrap();
+        assert!(n == 1 && without.features.geometry(0).is_none());
+        let back = far.results_from_lonlat(without.into_owned()).unwrap();
+        assert_eq!((back.features.geometry(0), z(&back)), (Some(&place), 1.0e9));
         // On one datum they keep their numbers, to the bit.
         for same in [Crs::WebMercator, Crs::Epsg(32632)] {
             let mut ds = gps.clone();
@@ -758,6 +842,7 @@ mod tests {
         let to = HeightsTo::above_ellipsoids(moon, Crs::LonLat);
         let at = Geometry::Point(Coord::new(1.0, 2.0));
         assert_eq!(to.of(&at, None), Ok(None));
+        assert_eq!(to.of(&at, Some(&Zm::new(Some(vec![f64::NAN]), Some(vec![1.0])).unwrap())), Ok(None), "a missing one");
         let high = Zm::new(Some(vec![1.0]), None).unwrap();
         assert!(to.of(&at, Some(&high)).unwrap_err().contains("only on the Earth"));
         let mut ds = Dataset::new("moon", crate::GeometryType::Point, vec![]);
@@ -767,6 +852,23 @@ mod tests {
         ds.features.set_shape(1, Some(Shape::with_zm(at, high).unwrap()), &mut ZmDrops::default());
         assert!(crate::asked_crs::features_in(&ds, &[0], None).is_ok());
         assert!(crate::asked_crs::features_in(&ds, &[1], None).is_err());
+    }
+
+    /// A shape copied into another layer is placed as its own layer converted there would place it.
+    #[test]
+    fn a_copied_shape_is_placed_at_its_heights() {
+        let ds = tall_layer(Crs::Epsg(4267), Some(vertical(5703)));
+        let nad83 = Crs::Epsg(4269);
+        let mut held = ds.clone();
+        held.hold_in(nad83).unwrap();
+        let flat = Crs::Epsg(4267).to(nad83).unwrap();
+        for ellipsoidal in [false, true] {
+            let shape = ds.features.row(0).unwrap().shape().unwrap();
+            let by = |g: Geometry| Ok(flat.geometry(&g));
+            let placed = ds.placed_in(nad83, ellipsoidal).place(shape, by, &mut ZmDrops::default()).unwrap();
+            assert_eq!(format!("{:?}", placed.geometry()), format!("{:?}", held.features.geometry(0).unwrap()));
+            assert_eq!(placed.zm(), ds.features.row(0).unwrap().zm());
+        }
     }
 
     /// An export takes a datum shift at the heights, as holding the layer there does, in every way it

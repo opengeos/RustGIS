@@ -5,7 +5,7 @@ use rustgis_data::{
     Dataset, Geometry, GeometryType, Value, ValueRef,
     io::PASTE_SCHEMA_BYTES_PER_FIELD,
     loss::Notes,
-    raster::{Crs, Reprojection, heights::HeightsTo},
+    raster::{Crs, Reprojection, heights::PlacedIn},
 };
 use rustgis_geom::Coord;
 use serde_json::Value as Json;
@@ -39,7 +39,7 @@ pub(super) struct Preparing {
     pasted: Pasted,
     own: Crs,
     ellipsoidal: bool,
-    heights: Option<HeightsTo>,
+    heights: Option<PlacedIn>,
     name: String,
     budget: usize,
     bytes: usize,
@@ -154,23 +154,14 @@ pub(super) fn place(g: Geometry, steps: &[Reprojection]) -> Result<Geometry, Str
 pub(super) fn ellipsoidal(ds: &Dataset) -> bool {
     ds.crs_block.as_ref().is_some_and(rustgis_data::crs_block::CrsBlock::is_ellipsoidal)
 }
-/// What pasting `src` in a layer held in `own` does to its heights: above the ellipsoid in both
-/// (`ellipsoidal` says the layer's), they are above that of the layer's datum then. `None` where
-/// they keep their numbers.
-pub(super) fn heights(src: &Dataset, own: Crs, ellipsoidal: bool) -> Option<HeightsTo> {
-    ellipsoidal.then(|| src.heights_to(own))
-}
-/// `shape` with its places by `steps` and its heights by `heights`.
+/// `shape` with its places by `steps`, at its heights where `heights` says what they are in.
 pub(super) fn placed(
     shape: rustgis_data::Shape,
     steps: &[Reprojection],
-    heights: Option<&HeightsTo>,
+    heights: &PlacedIn,
     drops: &mut rustgis_data::ZmDrops,
 ) -> Result<rustgis_data::Shape, String> {
-    match heights {
-        Some(heights) => heights.moved_by(shape, |g| place(g, steps), drops),
-        None => shape.moved_by(|g| place(g, steps), drops),
-    }
+    heights.place(shape, |g| place(g, steps), drops)
 }
 fn geometry_bytes(g: &Geometry) -> usize {
     let ring = |points: &Vec<Coord>| points.len().saturating_mul(std::mem::size_of::<Coord>());
@@ -215,7 +206,7 @@ impl Preparing {
                 return Ok(false);
             }
             self.steps = operations(self.pasted.src.coord_crs(), self.own)?;
-            self.heights = heights(&self.pasted.src, self.own, self.ellipsoidal);
+            self.heights = Some(self.pasted.src.placed_in(self.own, self.ellipsoidal));
             let features = std::mem::take(&mut self.pasted.src.features);
             let output = self.pasted.src.clone();
             let mut input = std::mem::replace(&mut self.pasted.src, output);
@@ -236,7 +227,8 @@ impl Preparing {
             && !self.steps.is_empty()
             && let Some(s) = shape.take()
         {
-            match placed(s, &self.steps, self.heights.as_ref(), &mut self.drops) {
+            let heights = self.heights.as_ref().ok_or("paste input disappeared")?;
+            match placed(s, &self.steps, heights, &mut self.drops) {
                 Ok(s) => shape = Some(s),
                 Err(_) => {
                     self.pasted.unplaced += 1;

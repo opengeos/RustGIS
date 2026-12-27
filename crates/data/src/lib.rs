@@ -3288,25 +3288,26 @@ impl Dataset {
                 Self::hold_places_by(&read, g, None, &mut held);
             }
         }
-        // The stored features of the results without geometry whose stored geometry has a place
-        // that can't be given in longitude/latitude, by id: only those are converted again. The
+        // The stored features of the results without geometry whose stored geometry has a place or a
+        // height that can't be given in longitude/latitude, by id: only those are converted again. The
         // ids of the results without geometry, sorted (8 bytes each, at most the results' count;
         // nothing when every result has geometry), and of the unplaced among them.
         let mut bare: Vec<u64> = results.features.rows().filter(|r| !r.has_geometry()).map(|r| r.id()).collect();
         bare.sort_unstable();
         let mut unplaced = std::collections::HashMap::new();
         if !bare.is_empty() {
+            let heights = self.heights_to(raster::Crs::LonLat);
             for (i, f) in self.features.rows().enumerate() {
                 stop_when_asked(i)?;
                 if bare.binary_search(&f.id()).is_ok()
                     && let Some(g) = f.geometry()
-                    && convert_keeping_missing(&read, g, &HeldPlaces::default()).is_none()
+                    && (convert_keeping_missing(&read, g, &HeldPlaces::default()).is_none() || heights.of(g, f.zm()).is_err())
                 {
                     unplaced.insert(f.id(), f);
                 }
             }
         }
-        let heights = HeightsBack::of(self);
+        let heights = HeightsBack::of(self, |_| true);
         // Before the rows are copied out of what shares them.
         stop_when_asked(0)?;
         // The stored rows put back, by position: their values are set after the geometry.
@@ -3316,11 +3317,11 @@ impl Dataset {
                 stop_when_asked(i)?;
                 match f.geometry.take() {
                     Some(g) => {
-                        let lonlat = heights.is_some().then(|| g.clone());
+                        let back = heights.as_ref().map(|heights| heights.back(f.id, &g, f.zm.as_deref())).transpose()?.flatten();
                         f.geometry =
                             Some(Self::edit_from_lonlat_by(&write, g, &held).map_err(|e| format!("{}: feature {}: {e}", self.name, f.id))?);
-                        if let Some((heights, lonlat)) = heights.as_ref().zip(lonlat) {
-                            heights.restore(f, &lonlat)?;
+                        if let Some((heights, back)) = heights.as_ref().zip(back) {
+                            heights.restore(f, back);
                         }
                     }
                     // Read without its geometry: left as it was, what the results add to it empty, as
@@ -3376,7 +3377,7 @@ impl Dataset {
                 Self::hold_places_by(&read, g, None, &mut held);
             }
         }
-        let heights = HeightsBack::of(self);
+        let heights = HeightsBack::of(self, is_changed);
         // Before the rows are copied out of what shares them.
         stop_when_asked(0)?;
         merged.features.with_geometry_rows(|rows| {
@@ -3384,11 +3385,11 @@ impl Dataset {
                 stop_when_asked(i)?;
                 if is_changed(f.id) {
                     if let Some(g) = f.geometry.take() {
-                        let lonlat = heights.is_some().then(|| g.clone());
+                        let back = heights.as_ref().map(|heights| heights.back(f.id, &g, f.zm.as_deref())).transpose()?.flatten();
                         f.geometry =
                             Some(Self::edit_from_lonlat_by(&write, g, &held).map_err(|e| format!("{}: feature {}: {e}", self.name, f.id))?);
-                        if let Some((heights, lonlat)) = heights.as_ref().zip(lonlat) {
-                            heights.restore(f, &lonlat)?;
+                        if let Some((heights, back)) = heights.as_ref().zip(back) {
+                            heights.restore(f, back);
                         }
                     }
                 } else if let Some(o) = own.get(&f.id) {
@@ -3617,18 +3618,23 @@ struct HeightsBack<'a> {
 impl<'a> HeightsBack<'a> {
     /// `None` for a layer whose heights are the same in both. One that has none yet can be given some
     /// by what is written back.
-    fn of(ds: &'a Dataset) -> Option<Self> {
+    /// Holds a row of the layer for each of those with heights that `written` says are.
+    fn of(ds: &'a Dataset, written: impl Fn(u64) -> bool) -> Option<Self> {
         ds.crs_block.as_ref().filter(|block| block.is_ellipsoidal() && ds.held_in != raster::Crs::LonLat)?;
-        let stored = ds.features.rows().filter(|f| f.zm().is_some()).map(|f| (f.id(), f)).collect();
+        let stored = ds.features.rows().filter(|f| f.zm().is_some() && written(f.id())).map(|f| (f.id(), f)).collect();
         Some(Self { ds, to: ds.heights_from_lonlat(), stored })
     }
 
-    /// Puts back the heights of `f`, whose geometry is written back and was `lonlat`: the stored
-    /// ones when its places are the stored ones and its heights the ones they were read as, else
-    /// its own converted. Its measures, which aren't converted, stay its own.
-    fn restore(&self, f: &mut Feature, lonlat: &Geometry) -> std::result::Result<(), String> {
-        let refused = |e| format!("{}: feature {}: {e}", self.ds.name, f.id);
-        let Some(back) = self.to.of(lonlat, f.zm.as_deref()).map_err(refused)? else { return Ok(()) };
+    /// The heights and measures of feature `id`, whose geometry is still `lonlat`, above the
+    /// ellipsoid of the layer's datum; `None` where they stay.
+    fn back(&self, id: u64, lonlat: &Geometry, zm: Option<&Zm>) -> std::result::Result<Option<Zm>, String> {
+        self.to.of(lonlat, zm).map_err(|e| format!("{}: feature {id}: {e}", self.ds.name))
+    }
+
+    /// Gives `f`, whose geometry is written back, the heights `back`: the stored ones when its places
+    /// are the stored ones and its heights the ones they were read as. Its measures, which aren't
+    /// converted, stay its own.
+    fn restore(&self, f: &mut Feature, back: Zm) {
         // Read and written back, a height is within the conversion's rounding, far below 0.01 mm.
         let same = |stored: &[f64]| {
             let back = back.z().unwrap_or_default();
@@ -3637,7 +3643,6 @@ impl<'a> HeightsBack<'a> {
         let row = self.stored.get(&f.id).filter(|s| s.geometry() == f.geometry.as_ref());
         let stored = row.and_then(|s| s.zm()?.z()).filter(|z| same(z));
         f.zm = Some(Box::new(stored.and_then(|z| back.with_heights(z.to_vec())).unwrap_or(back)));
-        Ok(())
     }
 }
 

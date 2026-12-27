@@ -391,8 +391,9 @@ impl EditTable {
             // as they are while its places do.
             let mut geometry_changed = stored != f.geometry || zm.is_some() && zm.as_deref() != held.as_ref();
             // Placed by a RustGIS that converted x and y without the height, centimetres off: not an edit.
+            // Only where a height has one number in both, or one edited to the table's would pass for it.
             if geometry_changed
-                && how.heights.is_some()
+                && how.heights.as_ref().is_some_and(|heights| !heights.moves_heights())
                 && let Ok((Some(flat), ..)) = self.geometry_by(old, how, false)
             {
                 geometry_changed = Some(flat.geometry()) != f.geometry.as_ref() || flat.zm() != zm.as_deref();
@@ -1850,6 +1851,12 @@ mod tests {
             assert!((height(&saved.features[0]) - held_z - 10.0).abs() < 1e-5, "{}", height(&saved.features[0]));
             let stored = height(&table.read_editable(MAX_EDITABLE).unwrap().features[0]);
             assert!((stored - stored_z - 10.0 / unit).abs() < 1e-3, "{stored}");
+            // Edited to the number the table held, which is another height there.
+            let first = stored_z + 10.0 / unit;
+            named.set_shape(Some(Shape::with_zm(row.geometry.clone().unwrap(), Zm::new(Some(vec![first]), None).unwrap()).unwrap()));
+            save(&table, &named);
+            let stored = height(&table.read_editable(MAX_EDITABLE).unwrap().features[0]);
+            assert!((stored - stored_z - (first - held_z) / unit).abs() < 1e-3, "{stored}");
             // A new feature's too.
             let read = table.read_editable(MAX_EDITABLE).unwrap();
             let edits = Edits { inserts: vec![row.clone()], ..Default::default() };

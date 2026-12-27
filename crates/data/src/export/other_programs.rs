@@ -697,6 +697,20 @@ fn an_export_writes_heights_above_the_files_own_ellipsoid() {
         let (read, _) = crate::source::materialize(src.as_ref()).unwrap();
         let z = read.features.zm(0).and_then(crate::Zm::z).unwrap()[0];
         assert!((z - 550.377863).abs() < 1e-5, "{}: {z}", file.display());
+        // And as another program reads it.
+        let path = file.display().to_string();
+        let parquet = path.ends_with(".parquet");
+        let text = if parquet && crate::source::duckdb::test_runs().unwrap() {
+            let sql = format!("LOAD spatial; SELECT ST_Z(geometry) AS z FROM read_parquet('{}')", path.replace('\'', "''"));
+            Command::new(crate::source::duckdb::program().unwrap()).args(["-json", "-c", &sql]).output().unwrap()
+        } else if !parquet && crate::source::gdal::test_runs().unwrap() {
+            let args = ["-f", "CSV", "/vsistdout/", &path, "-lco", "GEOMETRY=AS_WKT"];
+            Command::new(crate::source::gdal::program("ogr2ogr").unwrap()).args(args).output().unwrap()
+        } else {
+            continue;
+        };
+        let said = String::from_utf8_lossy(&text.stdout);
+        assert!(text.status.success() && said.contains("550.37786"), "{path}: {said} {}", String::from_utf8_lossy(&text.stderr));
     }
 }
 
