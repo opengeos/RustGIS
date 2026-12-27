@@ -387,7 +387,7 @@ fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&cra
     // system it's read in: the file as read is the file as held too, and one read serves both.
     let as_held = crs.map(|_| &as_read);
     // What a written shape of the file as read would be, seen without writing it.
-    if let Some(why) = kinds_refusal(&kinds, &as_read) {
+    if let Some(why) = kinds_refusal(&kinds, &as_read)? {
         return Err(refused(path, format!("written again, its shapes wouldn't be the same: {why}")));
     }
     let kind_was = kinds.first().copied();
@@ -481,7 +481,7 @@ fn shapefile_with(ds: &Dataset, path: &Path, synced: &Synced, known: Option<&cra
     }
     notes.extend(zm_notes);
     // The file's one kind of shape follows the layer's heights and measures.
-    let kind_now = written_kind(ds);
+    let kind_now = written_kind(ds)?;
     if let Some(was) = kind_was.filter(|was| *was != kind_now) {
         notes.push(format!("{}: its shapes are now {kind_now}, as the layer's are, and were {was}", path.display()));
     }
@@ -1080,20 +1080,20 @@ fn unkept_shapes(kinds: &[&str]) -> Option<String> {
 
 /// The kind of shape `ds` is written as ([`shape_kind`]): one with heights, or with measures, when
 /// any of its features has them.
-fn written_kind(ds: &Dataset) -> &'static str {
+fn written_kind(ds: &Dataset) -> Result<&'static str> {
     let multi_points = ds.features.rows().any(crate::RowRef::is_multi_point);
     let [flat, z, m] = match ds.geometry_type {
         GeometryType::Point if multi_points => ["Multipoint", "MultipointZ", "MultipointM"],
         GeometryType::Point => ["Point", "PointZ", "PointM"],
         GeometryType::Polyline => ["Polyline", "PolylineZ", "PolylineM"],
         GeometryType::Polygon => ["Polygon", "PolygonZ", "PolygonM"],
-        GeometryType::None => return "no shape",
+        GeometryType::None => return Ok("no shape"),
     };
-    match crate::io::shapefile_holds(ds) {
+    Ok(match crate::io::shapefile_holds(ds)? {
         (true, _) => z,
         (false, true) => m,
         (false, false) => flat,
-    }
+    })
 }
 
 /// Why shapes of kind `was` would be of another, for a file whose shapes have a place for heights
@@ -1107,20 +1107,20 @@ fn no_values(was: &str) -> &'static str {
 /// them: another count of shapes, or shapes of another kind. `None` when neither shows (the
 /// shapes are compared once written) or when the layer can't be written as a Shapefile at all,
 /// which writing it says.
-fn kinds_refusal(kinds: &[&str], as_read: &Dataset) -> Option<String> {
+fn kinds_refusal(kinds: &[&str], as_read: &Dataset) -> Result<Option<String>> {
     let gt = as_read.geometry_type;
-    let written = written_kind(as_read);
+    let written = written_kind(as_read)?;
     let count = as_read.features.rows().filter(|f| crate::io::shapefile_keeps(f.geometry(), gt)).count();
     if count == 0 {
-        return None;
+        return Ok(None);
     }
     if kinds.len() != count {
-        return Some(format!("{} shapes would be {count}", kinds.len()));
+        return Ok(Some(format!("{} shapes would be {count}", kinds.len())));
     }
     let mut changed = kinds.iter().enumerate().filter(|(_, k)| **k != written);
-    let (first, was) = changed.next()?;
+    let Some((first, was)) = changed.next() else { return Ok(None) };
     let zm = no_values(was);
-    Some(format!("{} shapes would change kind{zm} (the first, record {}: {was} to {written})", 1 + changed.count(), first + 1))
+    Ok(Some(format!("{} shapes would change kind{zm} (the first, record {}: {was} to {written})", 1 + changed.count(), first + 1)))
 }
 
 /// The refusal of a layer with features a Shapefile of its kind can't hold (none, or one of

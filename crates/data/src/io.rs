@@ -12509,9 +12509,9 @@ pub fn shapefile_geometry_notes(ds: &Dataset, target: &str, crs: Crs) -> Vec<cra
 
 /// Whether a Shapefile of `ds` has heights, and whether it has measures.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn shapefile_holds(ds: &Dataset) -> (bool, bool) {
-    let has = shapefile_has_zm(ds);
-    (has.z, has.m)
+pub(crate) fn shapefile_holds(ds: &Dataset) -> Result<(bool, bool)> {
+    let has = shapefile_has_zm(ds)?;
+    Ok((has.z, has.m))
 }
 
 /// Whether the features of `ds` a Shapefile keeps have heights, or measures.
