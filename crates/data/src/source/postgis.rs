@@ -2847,8 +2847,16 @@ impl PostgisSource {
                     let has = has_zm(f.as_row().zm());
                     let at_heights = f.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, f.as_row().zm()));
                     if let Some(both) = at_heights {
-                        let (g, zm) = both.ok().unzip();
-                        (f.geometry, f.zm) = (g, zm.map(Box::new));
+                        // What it holds can't be told from the edit's, so nothing is written over it.
+                        let (g, zm) = both.map_err(|_| {
+                            DataError::Format(format!(
+                                "{}: row {}: its stored geometry can't be converted to {} with its heights, so nothing was saved",
+                                self.table.label(),
+                                f.id.cast_signed(),
+                                held.label()
+                            ))
+                        })?;
+                        (f.geometry, f.zm) = (Some(g), Some(Box::new(zm)));
                     } else if let Some(to) = &to_held {
                         f.geometry = f.geometry.as_ref().and_then(|g| to.whole_geometry(g));
                     }

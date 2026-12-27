@@ -1390,7 +1390,7 @@ impl<'a> Row<'a> {
 pub(crate) struct Walk<'a> {
     features: &'a crate::Features,
     convert: Option<(&'a crate::raster::Reprojection, Convert)>,
-    /// What the conversion to longitude/latitude does to heights.
+    /// What the conversion to longitude/latitude does to heights (an export's takes them itself).
     heights: Option<&'a crate::raster::heights::HeightsTo>,
 }
 
@@ -1449,7 +1449,9 @@ impl<'a> Walk<'a> {
                 (Some(g), None) => Some(Cow::Borrowed(g)),
                 (Some(g), Some((to, Convert::Export))) => {
                     let mut g = g.clone();
-                    (!project_shape(&mut g, f.zm(), to, &mut placed).0).then_some(Cow::Owned(g))
+                    let (lost, zm) = project_shape(&mut g, f.zm(), to, &mut placed);
+                    moved = zm;
+                    (!lost).then_some(Cow::Owned(g))
                 }
                 (Some(g), Some((to, Convert::LonLat))) => match self.heights.map_or(Some(None), |heights| heights.of(g, f.zm())) {
                     Some(zm) => {

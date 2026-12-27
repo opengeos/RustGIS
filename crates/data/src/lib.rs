@@ -1566,7 +1566,8 @@ impl Dataset {
                             _ => held(g),
                         };
                         Some(placed.ok_or_else(|| {
-                            format!("{}: feature {} has a place that can't be held in {}", self.name, f.id(), crs.label())
+                            let what = if heights_move { "place or a height" } else { "place" };
+                            format!("{}: feature {} has a {what} that can't be held in {}", self.name, f.id(), crs.label())
                         })?)
                     }
                     None => None,
@@ -3171,8 +3172,9 @@ impl Dataset {
                 stop_when_asked(i)?;
                 if let Some(g) = &mut f.geometry {
                     let refused = || {
+                        let what = if moved.is_some() { "place or a height" } else { "place" };
                         format!(
-                            "{}: feature {} has a place in {} that can't be given in longitude/latitude",
+                            "{}: feature {} has a {what} in {} that can't be given in longitude/latitude",
                             self.name,
                             f.id,
                             to.source().label()
