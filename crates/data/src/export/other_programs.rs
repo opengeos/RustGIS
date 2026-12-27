@@ -651,8 +651,8 @@ fn an_export_is_read_back_in_the_vertical_system_of_its_heights() {
             assert_eq!(row.zm().and_then(|zm| zm.z()), Some([7.5].as_slice()), "{what}");
             // As it is held: in the file's system or in degrees.
             let Some(Geometry::Point(p)) = row.geometry() else { panic!("{what}") };
-            let near = |to: Coord, by: f64| (p.x - to.x).abs() < by && (p.y - to.y).abs() < by;
-            assert!(near(at, 1e-6) || near(Coord::new(5.387, 52.155), 1e-9), "{what}: {p:?}, not {at:?}");
+            let (want, by) = if read.held_in == Crs::LonLat { (Coord::new(5.387, 52.155), 1e-9) } else { (at, 1e-6) };
+            assert!((p.x - want.x).abs() < by && (p.y - want.y).abs() < by, "{what}: {p:?}, not {want:?} (held in {:?})", read.held_in);
         }
     }
 }
@@ -704,6 +704,56 @@ fn gdal_reads_and_writes_the_vertical_system_of_our_exports() {
             assert_eq!(found.name(), block.name(), "{what}: {system}");
             let theirs = file.with_extension("theirs.gpkg");
             run("ogr2ogr", &[theirs.as_os_str(), file.as_os_str()]);
+            let (read, _) = crate::io::read_path(&theirs).unwrap();
+            assert!(read.crs_block.as_ref().unwrap().same_system(block), "{what}: {:?}", read.crs_block);
+        }
+    }
+}
+
+/// DuckDB reads the vertical system of our GeoParquet exports beside the horizontal one, in 1.1 and
+/// 2.0, and what it writes of them we read back in it.
+#[test]
+fn duckdb_reads_and_writes_the_vertical_system_of_our_geoparquet() {
+    use crate::source::parquet::{GeoParquetVersion, ParquetLayout};
+    if !crate::source::duckdb::test_runs().unwrap() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let run = |sql: String| {
+        let out = Command::new(crate::source::duckdb::program().unwrap()).args(["-json", "-c", &format!("LOAD spatial; {sql}")]).output();
+        let out = out.unwrap();
+        assert!(out.status.success(), "{sql}: {}", String::from_utf8_lossy(&out.stderr));
+        out.stdout
+    };
+    for (vertical, crs, epsg) in VERTICAL {
+        let ds = raised(Some(vertical));
+        let block = ds.crs_block.as_ref().unwrap();
+        for version in [GeoParquetVersion::V1_1, GeoParquetVersion::V2_0] {
+            let layout = ParquetLayout { version, ..Default::default() };
+            let ours = dir.path().join(format!("{vertical}-{}-{version:?}.parquet", crs.epsg()));
+            let theirs = dir.path().join(format!("{vertical}-{}-{version:?}.theirs.parquet", crs.epsg()));
+            crate::io::write_path_placed(&ds, &ours, crs, &GpkgTable::default(), layout).unwrap();
+            let what = format!("{vertical} {crs:?} {version:?}");
+            let from = ours.display().to_string().replace('\'', "''");
+            let to = theirs.display().to_string().replace('\'', "''");
+            let rows: Json = serde_json::from_slice(&run(format!(
+                "SELECT typeof(geometry) AS geometry_type, ST_Z(geometry) AS z FROM read_parquet('{from}')"
+            )))
+            .unwrap();
+            assert_eq!(rows[0]["z"], json!(7.5), "{what}: {rows}");
+            let named = rows[0]["geometry_type"].as_str().unwrap();
+            let raw = named
+                .strip_prefix("GEOMETRY('")
+                .and_then(|s| s.strip_suffix("')"))
+                .unwrap_or_else(|| panic!("{what}: unexpected DuckDB geometry type {named}"))
+                .replace("''", "'");
+            let system: Json = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{what}: {e}: {raw}"));
+            assert_eq!(system["type"], "CompoundCRS", "{what}: {system}");
+            let (part, code) = (&system["components"][0], crs.epsg());
+            assert!(part["id"]["code"] == json!(code) || epsg.is_some_and(|epsg| system["id"]["code"] == json!(epsg)), "{what}: {system}");
+            let found = crate::crs_block::CrsBlock::of_projjson(&system).unwrap().unwrap();
+            assert!(found.same_system(block), "{what}: {system}");
+            run(format!("COPY (SELECT name, geometry FROM read_parquet('{from}')) TO '{to}' (FORMAT parquet)"));
             let (read, _) = crate::io::read_path(&theirs).unwrap();
             assert!(read.crs_block.as_ref().unwrap().same_system(block), "{what}: {:?}", read.crs_block);
         }

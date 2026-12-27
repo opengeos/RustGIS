@@ -24,6 +24,7 @@ struct Compound {
     wkt: String,
     /// `None` when the horizontal system has no EPSG code.
     projjson: Option<serde_json::Value>,
+    vertical: CrsBlock,
 }
 
 impl From<Crs> for FileCrs {
@@ -72,6 +73,7 @@ impl FileCrs {
                 name,
                 wkt,
                 projjson,
+                vertical: block.clone(),
             }),
         })
     }
@@ -103,7 +105,10 @@ impl FileCrs {
 
     /// Whether a file written in it says the vertical system `block`.
     pub(crate) fn says(&self, block: &CrsBlock) -> bool {
-        self.compound.is_some() || CrsBlock::of_epsg(u32::from(self.crs.epsg())).is_some_and(|b| b.same_system(block))
+        self.compound.as_ref().map_or_else(
+            || CrsBlock::of_epsg(u32::from(self.crs.epsg())).is_some_and(|b| b.same_system(block)),
+            |c| c.vertical.same_system(block),
+        )
     }
 }
 
@@ -129,4 +134,21 @@ fn compound_projjson(name: &str, code: u32, block: &CrsBlock) -> Option<serde_js
         compound.insert("$schema".into(), schema);
     }
     Some(compound)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compound_says_only_its_own_vertical_system() {
+        let nap = CrsBlock::of_epsg(5709).unwrap();
+        let navd88 = CrsBlock::of_epsg(5703).unwrap();
+        let mut ds = Dataset::new("t", crate::GeometryType::Point, vec![]);
+        ds.crs_block = Some(nap.clone());
+        let file = FileCrs::of(&ds, Crs::LonLat);
+        assert!(file.compound.is_some());
+        assert!(file.says(&nap));
+        assert!(!file.says(&navd88));
+    }
 }

@@ -380,6 +380,8 @@ impl Engine {
                 rustgis_engine::data::raster::Crs::LonLat,
                 rustgis_engine::data::ZmHeld::Heights,
             );
+            // `Both` suppresses the whole-layer measure note (`measured` counts selected rows
+            // below); any vertical note is filtered out in favour of `vertical` above.
             for note in rustgis_engine::data::export_notes_holding(
                 [(&found.dataset, ds.extent())],
                 &target,

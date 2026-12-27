@@ -208,7 +208,8 @@ These are known limits. Where RustGIS can tell one applies, it says so:
   by a compound EPSG code. Heights without one are recorded as in an unknown one. It is only
   recorded: heights are never converted. Exports to GeoPackage, FlatGeobuf and GeoParquet write it
   beside the horizontal system, as one compound system: EPSG's when it has one for the two
-  (`EPSG:7415` for RD New with NAP heights), otherwise a compound definition without a code. An
+  (`EPSG:7415` for RD New with NAP heights), otherwise a compound definition without a code
+  (GeoParquet still needs an EPSG code for the horizontal system). An
   export to GeoJSON can't, and says so, as any does when the system exported to names another
   vertical one. A vertical system EPSG doesn't have can't be recorded, and other readers don't keep
   theirs: a Shapefile or raster `.prj`, a GDAL `.aux.xml`, a raster GeoPackage, a File Geodatabase,

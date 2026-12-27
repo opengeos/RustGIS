@@ -2790,20 +2790,14 @@ fn is_crs84(crs: &serde_json::Value) -> bool {
             && crs.get("name").and_then(|n| n.as_str()).is_some_and(|n| n.contains("CRS84"))
 }
 
-/// The EPSG code of a GeoParquet `crs` (PROJJSON); absent means OGC:CRS84 (longitude/latitude). A
-/// compound system without a code of its own has its horizontal part's.
-fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
+/// The top-level EPSG code of a GeoParquet `crs` (PROJJSON), without descending into a compound
+/// system's components; absent means OGC:CRS84 (longitude/latitude) or an uncoded definition.
+fn crs_id_code(crs: Option<&serde_json::Value>) -> Option<u32> {
     let crs = crs?;
     if crs.is_null() {
         return None;
     }
-    let Some(id) = crs.get("id") else {
-        // Not a compound system in another, which a file could nest.
-        let other = |part: &&serde_json::Value| {
-            matches!(part.get("type").and_then(|t| t.as_str()), None | Some("VerticalCRS" | "TemporalCRS" | "CompoundCRS"))
-        };
-        return crs_code(crs.get("components")?.as_array()?.iter().find(|part| !other(part)));
-    };
+    let id = crs.get("id")?;
     let authority = id.get("authority").and_then(|a| a.as_str()).unwrap_or("");
     // The longitude/latitude of NAD 83 and NAD 27.
     if let (true, Some(code)) = (authority.eq_ignore_ascii_case("OGC"), id.get("code").and_then(|c| c.as_str())) {
@@ -2819,6 +2813,24 @@ fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
         // OGC:CRS84 is longitude/latitude.
         _ => None,
     }
+}
+
+/// The EPSG code of a GeoParquet `crs` (PROJJSON) for placing coordinates; absent means OGC:CRS84
+/// (longitude/latitude). A compound system without a code of its own uses its horizontal part's
+/// top-level code (never recursing further).
+fn crs_code(crs: Option<&serde_json::Value>) -> Option<u32> {
+    let crs = crs?;
+    if crs.is_null() {
+        return None;
+    }
+    if crs.get("id").is_some() {
+        return crs_id_code(Some(crs));
+    }
+    // Not a compound system in another, which a file could nest.
+    let non_horizontal = |part: &&serde_json::Value| {
+        matches!(part.get("type").and_then(|t| t.as_str()), None | Some("VerticalCRS" | "TemporalCRS" | "CompoundCRS"))
+    };
+    crs_id_code(crs.get("components")?.as_array()?.iter().find(|part| !non_horizontal(part)))
 }
 
 /// The bbox covering's leaf columns: the declared `covering.bbox`, else a `<geometry>_bbox` or
@@ -4354,7 +4366,7 @@ pub(crate) fn projjson(crs: Crs) -> Option<serde_json::Value> {
     }
     let text = terrio_crs::SpatialRef::from_epsg(code).ok()?.to_projjson().ok()?;
     let value: serde_json::Value = serde_json::from_str(&text).ok()?;
-    (crs_code(Some(&value)) == Some(code)).then_some(value)
+    (crs_id_code(Some(&value)) == Some(code)).then_some(value)
 }
 
 /// Why a GeoParquet can't be written in `crs` ([`projjson`] has none for it).

@@ -4,7 +4,7 @@
 //! (<https://github.com/opengeospatial/geoparquet/blob/v2.0.0/format-specs/geoparquet.md>,
 //! <https://github.com/apache/parquet-format/blob/apache-parquet-format-2.12.0/Geospatial.md>).
 
-use super::{DataError, ParquetMetaData, Physical, Reproject, Result, crs_code, is_crs84};
+use super::{DataError, ParquetMetaData, Physical, Reproject, Result, crs_code, crs_id_code, is_crs84};
 use crate::loss::{LossCode, Note, Notes};
 use crate::raster::Crs;
 use crate::raster::planetary::{self, Declared};
@@ -605,7 +605,7 @@ impl Said {
             Said::Unresolved(_) => return Identity::None,
             Said::System(v) => v,
         };
-        match crs_code(Some(v)) {
+        match crs_id_code(Some(v)) {
             Some(4326) => Identity::LonLat,
             Some(code) => Identity::Epsg(code),
             None if is_crs84(v) => Identity::LonLat,
@@ -1412,6 +1412,53 @@ mod tests {
             assert!(matches!(s.coord_crs().epsg(), 7415 | 28992), "{crs}");
             assert_eq!(notes(&s).iter().filter(|(code, _)| *code == Some(LossCode::DroppedVerticalCrs)).count(), lost, "{crs}");
         }
+    }
+
+    /// An uncoded compound CRS in `geo` metadata is not treated as equal to a horizontal-only
+    /// native type or one with another vertical system, and deeply nested components do not recurse.
+    #[test]
+    fn uncoded_compound_preserves_native_discrepancy_and_bounds_nesting() {
+        use crate::crs_block::CrsBlock;
+        let projjson = |code| -> Value {
+            serde_json::from_str(&terrio_crs::SpatialRef::from_epsg(code).and_then(|s| s.to_projjson()).unwrap()).unwrap()
+        };
+        let mut uncoded = projjson(7415);
+        uncoded.as_object_mut().unwrap().remove("id");
+        uncoded["components"][0] = projjson(28992);
+        let nap = CrsBlock::of_epsg(5709);
+
+        // Native horizontal EPSG:28992 vs geo metadata uncoded compound (28992 + 5709): disagreement
+        // must still be reported rather than collapsing to equal and silently dropping the vertical part.
+        let native_horiz = LogicalType::geometry(Some("EPSG:28992".into()));
+        let bytes = file(&[("geometry", Some(native_horiz))], Coord::new(155_000.0, 463_000.0), &[geo("2.0.0", json!({"crs": uncoded}))]);
+        let s = ParquetSource::open_bytes(bytes, "t").unwrap();
+        assert!(notes(&s).iter().any(|(_, text)| text.contains("give coordinate systems")), "{:?}", notes(&s));
+        assert_eq!(s.info().crs_block, None);
+
+        // Matching uncoded compound in both native type and geo metadata agrees with no notice.
+        let native_compound = LogicalType::geometry(Some(uncoded.to_string()));
+        let bytes = file(
+            &[("geometry", Some(native_compound.clone()))],
+            Coord::new(155_000.0, 463_000.0),
+            &[geo("2.0.0", json!({"crs": uncoded}))],
+        );
+        let s = ParquetSource::open_bytes(bytes, "t").unwrap();
+        assert!(notes(&s).is_empty(), "{:?}", notes(&s));
+        assert_eq!(s.info().crs_block, nap);
+
+        // Same horizontal part but different vertical system in geo metadata must report disagreement.
+        let mut other_vertical = uncoded.clone();
+        other_vertical["name"] = json!("Amersfoort / RD New + NAVD88 height");
+        other_vertical["components"][1] = projjson(5703);
+        let bytes =
+            file(&[("geometry", Some(native_compound))], Coord::new(155_000.0, 463_000.0), &[geo("2.0.0", json!({"crs": other_vertical}))]);
+        let s = ParquetSource::open_bytes(bytes, "t").unwrap();
+        assert!(notes(&s).iter().any(|(_, text)| text.contains("give coordinate systems")), "{:?}", notes(&s));
+        assert_eq!(s.info().crs_block, nap);
+
+        // Nested components without a top-level id do not recurse beyond one level.
+        let nested = json!({"type": "CompoundCRS", "components": [{"type": "ProjectedCRS", "components": [projjson(28992)]}]});
+        assert_eq!(crs_code(Some(&nested)), None);
     }
 
     /// A system given when the file is opened (`crs` of Add Data) is used whatever the file
