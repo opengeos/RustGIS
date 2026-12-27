@@ -161,21 +161,15 @@ fn ring_side_loss(
     // Reused from ring to ring: one longitude/latitude copy of a ring, at most.
     let mut buf: Vec<Coord> = Vec::new();
     for (name, ds) in names.iter().zip(layers) {
-        // A local engineering drawing has no poles to go around, and only polygons have rings.
+        // A local engineering drawing has no poles to go around.
         if !ds.ring_side_scan_applies() || inputs.is_empty_selection(name) {
             continue;
         }
-        // A layer held in another system is looked at in longitude/latitude, as its rings read back.
-        let from = ds
-            .ring_side_conversion()
-            .map_err(|(held, why)| format!("{}: its system ({}) can't be converted: {why}", ds.name, held.label()))?;
         // The rows Merge copies: the selected ones, or all where none is.
         let selection = inputs.selection(name);
         let all = 0..if selection.is_empty() { ds.features.len() } else { 0 };
         let scan =
-            ds.ring_side_scan(selection.iter().copied().chain(all), from.as_ref(), rustgis_data::RingSideRule::PerRing, &mut buf, |work| {
-                pace.stop(work)
-            });
+            ds.ring_side_scan(selection.iter().copied().chain(all), rustgis_data::RingSideRule::PerRing, &mut buf, |work| pace.stop(work));
         match scan.stop {
             None => {}
             Some(rustgis_data::RingSideStop::Cancelled) => return Err(crate::control::Cancelled.into()),
@@ -518,5 +512,13 @@ mod tests {
         only.held_in = Crs::Epsg(4269);
         let loss = ring_side_loss(&["odd"], &[&only], &inputs, &mut crate::control::Pace::default()).unwrap().unwrap();
         assert!(loss.text.contains("whether their rings read as their smaller side is unknown: 1 ring(s)"), "{}", loss.text);
+        // A layer with no rings (or a selection with none) in an unconvertible system has nothing
+        // to report and does not fail the merge.
+        let mut empty = Dataset::new("empty", GeometryType::Polygon, vec![]);
+        empty.push(None, vec![]);
+        empty.push(Some(Geometry::Polygon(vec![])), vec![]);
+        empty.polygon_on_left = true;
+        empty.held_in = Crs::Epsg(65535);
+        assert!(ring_side_loss(&["empty"], &[&empty], &inputs, &mut crate::control::Pace::default()).unwrap().is_none());
     }
 }

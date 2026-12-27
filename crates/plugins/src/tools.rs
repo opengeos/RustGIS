@@ -233,8 +233,6 @@ pub fn rings_losing_side(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Ite
     if !ds.ring_side_scan_applies() {
         return Ok(rustgis_data::RingSideScan::default());
     }
-    let from =
-        ds.ring_side_conversion().map_err(|(held, why)| format!("{}: its system ({}) can't be converted: {why}", ds.name, held.label()))?;
     // Vertices between looks at Cancel; a ring counts as 4096 more, so small rings add up too.
     const PACE: usize = 1 << 22;
     let (mut work, mut buf) = (PACE, Vec::new());
@@ -247,7 +245,7 @@ pub fn rings_losing_side(ds: &rustgis_data::Dataset, rows: impl IntoIterator<Ite
             false
         }
     };
-    let scan = ds.ring_side_scan(rows, from.as_ref(), rustgis_data::RingSideRule::PerRing, &mut buf, &mut pace);
+    let scan = ds.ring_side_scan(rows, rustgis_data::RingSideRule::PerRing, &mut buf, &mut pace);
     match scan.stop {
         None => Ok(scan),
         Some(rustgis_data::RingSideStop::Cancelled) => Err("cancelled".into()),
@@ -1083,5 +1081,13 @@ mod tests {
         ds.held_in = Crs::Epsg(65535);
         let err = rings_losing_side(&ds, 0..ds.features.len()).unwrap_err();
         assert!(err.contains("its system (EPSG:65535) can't be converted"), "{err}");
+        // A layer with no rings in an unconvertible system has nothing to check and does not fail.
+        let mut empty = Dataset::new("empty", GeometryType::Polygon, vec![]);
+        empty.push(None, vec![]);
+        empty.push(Some(Geometry::Polygon(vec![])), vec![]);
+        empty.polygon_on_left = true;
+        empty.held_in = Crs::Epsg(65535);
+        let empty_scan = rings_losing_side(&empty, 0..empty.features.len()).unwrap();
+        assert_eq!((empty_scan.changing, empty_scan.unchecked), (0, 0));
     }
 }

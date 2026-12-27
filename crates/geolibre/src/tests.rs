@@ -1180,6 +1180,15 @@ fn counting_left_rings_names_a_system_it_cant_convert_and_unchecked_rings() {
     let note = fields.ring_side_note("Buffer").unwrap();
     assert!(note.loss == Some(LossCode::DroppedRingSide), "{note:?}");
     assert!(note.text.contains("the rings of loose couldn't be checked") && note.text.contains("unknown"), "{}", note.text);
+    // A layer with no rings in an unconvertible system has nothing to check and does not fail.
+    let mut empty = Dataset::new("empty", rustgis_data::GeometryType::Polygon, vec![]);
+    empty.push(None, vec![]);
+    empty.push(Some(Geometry::Polygon(vec![])), vec![]);
+    empty.polygon_on_left = true;
+    empty.held_in = Crs::Epsg(65535);
+    let mut fields = InputFields::default();
+    fields.count_left_rings("empty", &empty, &[]).unwrap();
+    assert!(fields.ring_side_note("Buffer").is_none());
 }
 
 /// The browser's path, with no runner: prepare a run, then finish it from files a runner

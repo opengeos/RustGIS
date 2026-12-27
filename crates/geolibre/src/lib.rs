@@ -961,8 +961,6 @@ impl InputFields {
         if !ds.ring_side_scan_applies() || !self.looked_at.insert(std::ptr::from_ref(ds)) {
             return Ok(());
         }
-        let from =
-            ds.ring_side_conversion().map_err(|(held, why)| format!("{name}: its system ({}) can't be converted: {why}", held.label()))?;
         let all = 0..if rows.is_empty() { ds.features.len() } else { 0 };
         // Starting full: Cancel is looked at before the first ring.
         let (mut work, mut buf) = (PACE, Vec::new());
@@ -975,8 +973,7 @@ impl InputFields {
                 false
             }
         };
-        let scan =
-            ds.ring_side_scan(rows.iter().copied().chain(all), from.as_ref(), rustgis_data::RingSideRule::PerRing, &mut buf, &mut pace);
+        let scan = ds.ring_side_scan(rows.iter().copied().chain(all), rustgis_data::RingSideRule::PerRing, &mut buf, &mut pace);
         match scan.stop {
             None => {}
             Some(rustgis_data::RingSideStop::Cancelled) => return Err(format!("{name}: {}", rustgis_data::DataError::Cancelled)),
