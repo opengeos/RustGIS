@@ -1484,6 +1484,8 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             save_config(app, &cfg, ctx);
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    poll_sign_outs(app);
     if !on {
         return;
     }
@@ -1628,15 +1630,22 @@ pub(crate) fn poll(app: &mut RustGisApp, ctx: &egui::Context) {
             Err(e) => app.assistant.login_error = Some(e),
         }
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(r) = app.assistant.signout.as_ref().and_then(|s| s.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take()) {
-        app.assistant.signout = None;
-        if r.is_err() {
-            let said = tl!("Signed out on this computer, but OpenAI didn't confirm it. You can disconnect RustGIS in ChatGPT's settings.");
-            app.assistant.login_error = Some(said.into());
-            // The answer can come once its page is left, which alone shows that.
-            app.session.notify(said, true);
-        }
+}
+
+/// Says when OpenAI didn't confirm a sign-out, also with the extension off by then.
+#[cfg(not(target_arch = "wasm32"))]
+fn poll_sign_outs(app: &mut RustGisApp) {
+    let mut unconfirmed = false;
+    app.assistant.signouts.retain(|slot| {
+        let answer = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        unconfirmed |= matches!(answer, Some(Err(_)));
+        answer.is_none()
+    });
+    if unconfirmed {
+        let said = tl!("Signed out on this computer, but OpenAI didn't confirm it. You can disconnect RustGIS in ChatGPT's settings.");
+        app.assistant.login_error = Some(said.into());
+        // The answer can come once its page is left, which alone shows that.
+        app.session.notify(said, true);
     }
 }
 
@@ -2231,7 +2240,7 @@ fn revoke_later(app: &mut RustGisApp, revocation: Option<chatgpt::Revocation>, c
         }
         ctx.request_repaint();
     });
-    app.assistant.signout = Some(slot);
+    app.assistant.signouts.push(slot);
 }
 
 /// After signing out or removing the account: no tokens, no catalog, and nothing waiting to be

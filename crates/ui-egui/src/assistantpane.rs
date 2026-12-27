@@ -1071,13 +1071,13 @@ fn composer(app: &mut RustGisApp, ui: &mut Ui, t: &Tokens, busy: bool, ctx: &egu
     let focused = ui.memory(|m| m.has_focus(id));
     crate::assistantpictures::poll(app, ui, focused);
     let mut submit = false;
+    if focused {
+        // One still held, as from the button that led here, isn't for this message: it neither sends
+        // it nor, during a reply, adds lines to it.
+        ui.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: true, .. })));
+    }
     if focused && !busy {
-        submit = ui.input_mut(|i| {
-            // One still held, as from the button that led here, isn't for this message.
-            let pressed =
-                i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) && pressed
-        });
+        submit = ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         // Up and Down step through earlier messages while the box holds one of them (or nothing).
         let shown = app.assistant.history_pos.and_then(|p| app.assistant.history.get(p)).is_some_and(|h| *h == app.assistant.input);
         if app.assistant.input.is_empty() || shown {
@@ -4703,42 +4703,67 @@ pub(crate) mod tests {
         }
     }
 
-    /// An Enter still held from **Start chatting** doesn't send the message that waits in the box.
+    /// An Enter still held from **Start chatting** doesn't send the message that waits in the box, nor
+    /// adds lines to it during a reply.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn enter_held_from_start_chatting_sends_nothing() {
+    fn enter_held_from_start_chatting_leaves_the_message() {
         use egui_kittest::kittest::Queryable;
-        let mut h = chat(Vec::new(), "m");
-        h.state_mut().assistant.input = "Zoom to".into();
-        for control in ["Assistant settings", "Change the AI", "Use Ollama"] {
-            h.get_by_label(control).click();
+        for busy in [false, true] {
+            let mut h = chat(Vec::new(), "m");
+            let ctx = h.ctx.clone();
+            let app = h.state_mut();
+            app.services.http = Some(Box::new(|_, _| {}));
+            app.assistant.agent.as_mut().unwrap().config = Config { model: "m".into(), ..Config::from_env("custom") };
+            if busy {
+                assistant::send(app, "Zoom to Tokyo".into(), &ctx);
+            }
+            app.assistant.input = "Zoom to".into();
+            let sent = app.assistant.messages().len();
             h.run_steps(4);
-        }
-        h.get_by_label("Start chatting").focus();
-        h.run_steps(2);
-        for _ in 0..4 {
-            h.key_down(egui::Key::Enter);
+            for control in ["Assistant settings", "Change the model"] {
+                h.get_by_label(control).click();
+                h.run_steps(4);
+            }
+            h.get_by_label("Start chatting").focus();
             h.run_steps(2);
+            for _ in 0..4 {
+                h.key_down(egui::Key::Enter);
+                h.run_steps(2);
+            }
+            h.key_up(egui::Key::Enter);
+            h.run_steps(2);
+            assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("assistant_input"))), "busy: {busy}");
+            assert_eq!(h.state().assistant.input, "Zoom to", "still being written, busy: {busy}");
+            assert_eq!((h.state().assistant.messages().len(), h.state().assistant.busy()), (sent, busy), "nothing was sent");
         }
-        h.key_up(egui::Key::Enter);
-        h.run_steps(2);
-        assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("assistant_input"))));
-        assert_eq!(h.state().assistant.input, "Zoom to", "still being written");
-        assert!(h.state().assistant.messages().is_empty() && !h.state().assistant.busy(), "nothing was sent");
     }
 
-    /// A sign-out OpenAI didn't confirm is said wherever the user is by then, once.
+    /// A sign-out OpenAI didn't confirm is said once wherever the user is by then: also after another
+    /// sign-out, and with the extension turned off.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn an_unconfirmed_sign_out_is_said_away_from_its_page() {
-        for confirmed in [false, true] {
+        let failed = || Some(Err(rustgis_assistant::Error::from("synthetic")));
+        for (answers, on, times) in [
+            (vec![failed()], true, 1),
+            (vec![Some(Ok(()))], true, 0),
+            (vec![failed(), None], true, 1),
+            (vec![None, failed()], true, 1),
+            (vec![failed(), Some(Ok(()))], true, 1),
+            (vec![failed()], false, 1),
+        ] {
             let mut h = chat(Vec::new(), "m");
-            let mark = h.state().session.notice_mark();
-            let answer = if confirmed { Ok(()) } else { Err(rustgis_assistant::Error::from("synthetic")) };
-            h.state_mut().assistant.signout = Some(std::sync::Arc::new(std::sync::Mutex::new(Some(answer))));
+            if !on {
+                h.state_mut().run("extension.enable", serde_json::json!({"id": "assistant", "enabled": false})).unwrap();
+                h.run_steps(2);
+            }
+            let (mark, waiting) = (h.state().session.notice_mark(), answers.iter().filter(|a| a.is_none()).count());
+            let case = format!("{answers:?}, on: {on}");
+            h.state_mut().assistant.signouts = answers.into_iter().map(|a| std::sync::Arc::new(std::sync::Mutex::new(a))).collect();
             h.run_steps(6);
             let said = h.state().session.notices_since(mark).iter().filter(|n| n.error && n.text.contains("didn't confirm it")).count();
-            assert_eq!(said, usize::from(!confirmed), "confirmed: {confirmed}");
+            assert_eq!((said, h.state().assistant.signouts.len()), (times, waiting), "{case}");
         }
     }
 
