@@ -25,7 +25,7 @@ Before picking work, read [ROADMAP.md](ROADMAP.md) (check Underway) and
   with a count. Unusable results are errors.
 - Report a loss with a `LossCode` (`Session::notify_loss` or `notify_counted` in the engine,
   `Note::loss` in readers and writers, `ToolResult::losses` in tools), adding a code if none fits.
-  Plain `Session::notify` is for what isn't a loss.
+  Plain `Session::notify` is for what isn't a loss. `eprintln!` alone doesn't count as a notice.
 - Test both ways: lossy input gives the notice and its code, clean input none.
 - A file or setting from a newer RustGIS is refused or kept unchanged, never saved again without
   what this version couldn't read ([saved files](docs/maintaining.md#saved-files-and-settings)).
