@@ -4755,6 +4755,49 @@ pub(crate) mod tests {
         }
     }
 
+    /// Enter and Space pressed together on **Start chatting** both leave the message that waits, each
+    /// until it is pressed again.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn both_keys_held_from_start_chatting_leave_the_message() {
+        use egui::{Event, Key};
+        use egui_kittest::kittest::Queryable;
+        let press = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        for (released, kept) in [(Key::Enter, Key::Space), (Key::Space, Key::Enter)] {
+            let mut h = chat(Vec::new(), "m");
+            let app = h.state_mut();
+            app.services.http = Some(Box::new(|_, _| {}));
+            app.assistant.agent.as_mut().unwrap().config = Config { model: "m".into(), ..Config::from_env("custom") };
+            app.assistant.input = "Zoom to".into();
+            h.run_steps(4);
+            for control in ["Assistant settings", "Change the model"] {
+                h.get_by_label(control).click();
+                h.run_steps(4);
+            }
+            h.get_by_label("Start chatting").focus();
+            h.run_steps(2);
+            // Both go down in one frame, which the harness's own key events don't.
+            h.input_mut().events.extend([press(Key::Enter), press(Key::Space), Event::Text(" ".into())]);
+            h.run_steps(2);
+            let waits = |h: &egui_kittest::Harness<'static, RustGisApp>, case: &str| {
+                assert_eq!((h.state().assistant.input.as_str(), h.state().assistant.busy()), ("Zoom to", false), "{case}, {kept:?} kept");
+            };
+            assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("assistant_input"))));
+            hold_key(&mut h, released);
+            waits(&h, "both held");
+            // The other is held on, and this one is the message's again.
+            hold_key(&mut h, kept);
+            waits(&h, "one let go");
+            h.key_press(kept);
+            if kept == Key::Space {
+                h.event(Event::Text(" ".into()));
+            }
+            h.run_steps(2);
+            let (text, busy) = if kept == Key::Space { ("Zoom to ", false) } else { ("", true) };
+            assert_eq!((h.state().assistant.input.as_str(), h.state().assistant.busy()), (text, busy), "pressed again, {kept:?}");
+        }
+    }
+
     /// A key held on a button that opens another page doesn't press the one that takes the focus there.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]

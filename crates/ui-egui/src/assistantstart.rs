@@ -31,8 +31,8 @@ pub(crate) struct Start {
     focused: bool,
     /// The first choice takes the keyboard focus.
     focus_first: bool,
-    /// The key that pressed the control another page opened from, while it is held.
-    held: Option<egui::Key>,
+    /// The keys that press a control and were down when another page opened, each while it is held.
+    held: Vec<egui::Key>,
 }
 
 /// What the open settings show.
@@ -375,15 +375,17 @@ fn way_back(app: &RustGisApp) -> Option<Way> {
 
 /// Another page has the keyboard: what is held down since before isn't for it.
 fn hold(app: &mut RustGisApp, ui: &Ui) {
-    app.assistant.start.held = ui.input(|i| [egui::Key::Enter, egui::Key::Space].into_iter().find(|key| i.key_down(*key)));
+    app.assistant.start.held = ui.input(|i| [egui::Key::Enter, egui::Key::Space].into_iter().filter(|key| i.key_down(*key)).collect());
 }
 
-/// Drops the repeats of a key held since before its page opened, until it is released or pressed
+/// Drops the repeats of each key held since before its page opened, until it is released or pressed
 /// again: they would press the page's own button, or go into the message.
 pub(crate) fn drop_held(app: &mut RustGisApp, ui: &Ui) {
     use egui::{Event, Key};
-    let Some(held) = app.assistant.start.held else { return };
-    let still = ui.input_mut(|i| {
+    if app.assistant.start.held.is_empty() {
+        return;
+    }
+    let still = |i: &mut egui::InputState, held: Key| {
         if i.events.iter().any(|e| matches!(e, Event::Key { key, pressed: true, repeat: false, .. } if *key == held)) {
             return false;
         }
@@ -393,10 +395,8 @@ pub(crate) fn drop_held(app: &mut RustGisApp, ui: &Ui) {
             _ => true,
         });
         i.key_down(held)
-    });
-    if !still {
-        app.assistant.start.held = None;
-    }
+    };
+    ui.input_mut(|i| app.assistant.start.held.retain(|held| still(i, *held)));
 }
 
 /// The way back, over the page and always in view.
