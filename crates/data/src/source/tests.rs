@@ -7941,7 +7941,8 @@ fn geopackage_pages_follow_the_row_size() {
         let (whole, streamed) = (folder.path().join(format!("{name}.gpkg")), folder.path().join(format!("{name}-streamed.gpkg")));
         gpkg::write(&ds, &whole).unwrap();
         let mut feed = |put: &mut dyn FnMut(&[crate::Feature]) -> crate::Result<()>| ds.features.chunks(300).try_for_each(&mut *put);
-        gpkg::write_features_in(&ds.name, ds.geometry_type, &ds.fields, &streamed, Crs::LonLat, &GpkgTable::default(), &mut feed).unwrap();
+        gpkg::write_features_in(&ds.name, ds.geometry_type, &ds.fields, &streamed, &Crs::LonLat.into(), &GpkgTable::default(), &mut feed)
+            .unwrap();
         for path in [&whole, &streamed] {
             assert_eq!(page_size(path), size, "{name}");
             // An attribute table isn't a layer this reader opens.
@@ -7972,7 +7973,8 @@ fn a_streamed_geopackage_loads_its_index_in_runs() {
     for name in ["a.gpkg", "b.gpkg"] {
         let path = folder.path().join(name);
         let mut feed = |put: &mut dyn FnMut(&[crate::Feature]) -> crate::Result<()>| ds.features.chunks(400).try_for_each(&mut *put);
-        gpkg::write_features_in("runs", GeometryType::Point, &[], &path, Crs::LonLat, &crate::io::GpkgTable::default(), &mut feed).unwrap();
+        gpkg::write_features_in("runs", GeometryType::Point, &[], &path, &Crs::LonLat.into(), &crate::io::GpkgTable::default(), &mut feed)
+            .unwrap();
         files.push(path);
     }
     let read = |path: &Path| -> (Vec<(i64, [f64; 4])>, Vec<(i64, Vec<u8>)>) {
@@ -8102,7 +8104,7 @@ fn a_geopackage_reads_some_fields_alone() {
     assert_eq!(some.features.len(), points().len() - 2);
     assert_eq!(some.features.len(), whole.features.len());
     for r in 0..some.features.len() {
-        assert!(!some.features.has_geometry(r));
+        assert!(some.features.geometry(r).is_none());
         assert_eq!((some.value(r, 0), some.value(r, 1)), (whole.value(r, 0), whole.value(r, 2)));
     }
     assert!(materialize_fields(src.as_ref(), &[2, 0]).is_none());
@@ -8165,7 +8167,7 @@ fn a_geoparquet_reads_some_fields_alone() {
     assert_eq!(some.features.len(), pts.len() - 2);
     assert_eq!(some.features.len(), whole.features.len());
     for r in 0..some.features.len() {
-        assert!(!some.features.has_geometry(r));
+        assert!(some.features.geometry(r).is_none());
         assert_eq!(some.features.row(r).map(|f| f.id()), whole.features.row(r).map(|f| f.id()));
         assert_eq!((some.value(r, 0), some.value(r, 1)), (whole.value(r, 0), whole.value(r, 2)));
     }

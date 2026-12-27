@@ -1134,22 +1134,28 @@ fn a_layer_added_records_its_vertical_system_whole_or_in_place() {
     let dir = dir("vertical");
     let nap = CrsBlock::of_epsg(5709);
     assert!(nap.is_some());
+    let grid = rustgis_data::raster::wkt::to_wkt(rustgis_data::raster::Crs::from_epsg(28992).unwrap()).unwrap();
+    let local = format!(r#"COMPD_CS["RD New + site height",{grid},VERT_CS["site height",VERT_DATUM["Site datum",2005],UNIT["metre",1]]]"#);
     let mut ds = Dataset::new("t", GeometryType::Point, vec![]);
     let at = Geometry::Point(Coord::new(155_000.0, 463_000.0));
     ds.push(Some(at.clone()), vec![]);
     ds.features.set_shape(0, Some(Shape::with_zm(at, Zm::new(Some(vec![5.0]), None).unwrap()).unwrap()), &mut ZmDrops::default());
     let mut s = Session::new(Project::default());
-    for (name, code, definition, wanted) in
-        [("defined", 7415, true, nap.clone()), ("coded", 7415, false, nap.clone()), ("flat", 28992, true, Some(CrsBlock::unknown()))]
-    {
+    for (name, code, definition, wanted) in [
+        ("defined", 7415, None, nap.clone()),
+        ("coded", 7415, Some("undefined"), nap.clone()),
+        // Not taken as the vertical system its code has.
+        ("unreadable", 7415, Some(local.as_str()), Some(CrsBlock::unknown())),
+        ("flat", 28992, None, Some(CrsBlock::unknown())),
+    ] {
         let crs = rustgis_data::raster::Crs::from_epsg(code).unwrap();
         ds.crs = Some(crs);
         ds.held_in = crs;
         let path = dir.join(format!("{name}.gpkg"));
         rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
-        if !definition {
+        if let Some(definition) = definition {
             let c = rusqlite::Connection::open(&path).unwrap();
-            c.execute("UPDATE gpkg_spatial_ref_sys SET definition = 'undefined' WHERE srs_id = ?1", [code]).unwrap();
+            c.execute("UPDATE gpkg_spatial_ref_sys SET definition = ?1 WHERE srs_id = ?2", rusqlite::params![definition, code]).unwrap();
         }
         for stream in [false, true] {
             let (_, said) = run(&mut s, "layer.addData", &json!({"path": path, "stream": stream}));
@@ -1165,12 +1171,13 @@ fn a_layer_added_records_its_vertical_system_whole_or_in_place() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// A layer whose file is replaced by one with heights in another vertical system records that one
+/// A layer whose table is replaced by one with heights in another vertical system records that one
 /// when it is read again: Reload Data on a layer read in place, and Reload Data and Discard Edits on
 /// one loaded to edit. A layer read whole keeps what it was read with (#726).
 #[test]
 fn heights_read_again_have_the_vertical_system_of_their_file() {
     use rustgis_data::crs_block::CrsBlock;
+    use rustgis_data::io::{GpkgMode, GpkgTable};
     let dir = dir("replaced");
     let path = dir.join("t.gpkg");
     let write = |code: u32| {
@@ -1181,8 +1188,13 @@ fn heights_read_again_have_the_vertical_system_of_their_file() {
         ds.features.set_shape(0, Some(Shape::with_zm(at, Zm::new(Some(vec![5.0]), None).unwrap()).unwrap()), &mut ZmDrops::default());
         ds.crs = Some(crs);
         ds.held_in = crs;
-        let _ = std::fs::remove_file(&path);
-        rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
+        // In the file as it is: the layer has it open, so Windows wouldn't let it be deleted.
+        if path.exists() {
+            let table = GpkgTable { mode: GpkgMode::ReplaceTable, name: Some("t".into()) };
+            rustgis_data::io::write_path_to(&ds, &path, crs, &table).unwrap();
+        } else {
+            rustgis_data::io::write_path_in(&ds, &path, crs).unwrap();
+        }
     };
     let nap = CrsBlock::of_epsg(5709);
     assert!(nap.is_some());

@@ -24,6 +24,7 @@ pub mod dxf;
 pub mod error;
 pub mod esripbf;
 pub mod export;
+mod file_crs;
 pub mod filegdb;
 mod footprint;
 pub mod formats;
@@ -1657,7 +1658,7 @@ impl ZmHeld {
 }
 
 /// Whether the row has a height at any vertex, 0 included: one of NaN is the lack of one.
-pub(crate) fn has_height(row: RowRef<'_>) -> bool {
+pub fn has_height(row: RowRef<'_>) -> bool {
     row.zm().and_then(Zm::z).is_some_and(|z| z.iter().any(|z| !z.is_nan()))
 }
 
@@ -1708,11 +1709,11 @@ impl HeightsIn {
 }
 
 /// What writing `n` features of `layer` with heights to `target`, in `crs`, says of their vertical
-/// system. No height is converted and no format is written with a vertical system of its own, so
-/// what the layer knows of it ([`Dataset::crs_block`], or its system's code) is lost unless `crs`
-/// gives the same; and where `crs` gives another, or the layer doesn't know its own, the heights
-/// written aren't in the one the file names. `None` without heights written, and where neither says
-/// anything of them.
+/// system. No height is converted. A format that can hold a vertical system (`held`) is written with
+/// the layer's own beside `crs`, so nothing is lost. It is lost, and said, in GeoJSON and in a system
+/// it can't be written beside, unless `crs` gives the same. Where `crs` gives another, or the layer
+/// doesn't know its own, the heights written aren't in the one the file names. `None` without
+/// heights written, and where neither says anything of them.
 pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster::Crs, held: ZmHeld) -> Option<loss::Note> {
     if n == 0 || held == ZmHeld::Neither {
         return None;
@@ -1727,6 +1728,7 @@ pub fn vertical_left_out_of(layer: &Dataset, n: usize, target: &str, crs: raster
     let text = match (own, named) {
         (None, None) => return None,
         (Some(own), Some(named)) if own.same(&named) => return None,
+        (Some(HeightsIn::System(own)), None) if held != ZmHeld::Heights && file_crs::FileCrs::of(layer, crs).says(&own) => return None,
         // GeoJSON's heights are above the ellipsoid of WGS 84 (RFC 7946 §4), which is what this code is.
         (Some(HeightsIn::Ellipsoid(4979)), None) if held == ZmHeld::Heights => return None,
         (Some(own), None) => format!(
@@ -2640,6 +2642,22 @@ impl Dataset {
         let mut tally = AreaAmbiguity::for_dataset(self);
         geometries.for_each(|g| tally.add(g));
         tally.message()
+    }
+
+    /// Like [`Self::ambiguous_area_message`] over every feature geometry of the dataset, stopping
+    /// on Cancel ([`progress::check`]) before scanning and every [`query::CHECK_ROWS`] rows.
+    pub fn ambiguous_area_message_checked(&self) -> Result<Option<String>> {
+        progress::check()?;
+        let mut tally = AreaAmbiguity::for_dataset(self);
+        for (i, f) in self.features.rows().enumerate() {
+            if i > 0 && i.is_multiple_of(query::CHECK_ROWS) {
+                progress::check()?;
+            }
+            if let Some(g) = f.geometry() {
+                tally.add(g);
+            }
+        }
+        Ok(tally.message())
     }
 
     /// The dataset in longitude/latitude, the space most analysis tools work in: borrowed while its
