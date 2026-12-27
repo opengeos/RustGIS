@@ -112,11 +112,15 @@ pub fn commands() -> Vec<C> {
             ds.crs_incomplete = l.dataset.crs_incomplete;
             ds.crs_block = l.dataset.crs_block.clone();
             ds.polygon_on_left = l.dataset.polygon_on_left;
-            for r in &l.selection {
-                if let Some(f) = l.dataset.features.row(*r) {
-                    ds.push(f.geometry().cloned(), f.values().map(|v| v.to_value()).collect());
+            // Shares the input's storage where it keeps every row of a part, rather than a second
+            // copy of them; every copied buffer grows fallibly.
+            ds.features = l.dataset.features.subset(&l.selection, |_| Ok::<(), std::convert::Infallible>(())).map_err(|e| match e {
+                rustgis_data::CopyStop::Memory(e) => {
+                    rustgis_data::error::ErrorCode::OutOfMemory.message(format!("not enough memory to make a layer from the selected features: {e}"))
                 }
-            }
+                rustgis_data::CopyStop::Step(never) => match never {},
+            })?;
+            ds.features.fit_values(ds.fields.len());
             let nid = super::layer::add_dataset(s, ds);
             Ok(json!({"layer": nid}))
         }).roles(&[]).effects(crate::policy::Effects::NONE).params(r#"{"layer"?: name|id (default: the active layer, which need not be the layer last selected in)}"#)
@@ -375,7 +379,7 @@ fn by_rect(s: &mut Session, p: &Value) -> CmdResult {
                 // The rectangle in the layer's own coordinates, as its features' boxes are.
                 let own = l.dataset.extent_from_lonlat(&ll);
                 rows.retain(|r| {
-                    clustered.binary_search(r).is_ok() || l.dataset.features.geometry(*r).is_some_and(|g| g.extent().intersects(&own))
+                    clustered.binary_search(r).is_ok() || l.dataset.features.row(*r).is_some_and(|f| f.extent().intersects(&own))
                 });
             }
         }
