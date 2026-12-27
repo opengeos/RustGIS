@@ -75,7 +75,10 @@ pub struct Saved {
     pub assumed_utc: Vec<usize>,
     /// Features saved without some of their heights or measures, which the table has no place for.
     pub zm_left_out: usize,
-    /// Whether the table has a place for heights, and for measures.
+    /// Features without heights or measures whose stored shape has some, which it keeps.
+    pub zm_kept: usize,
+    /// Whether the table has a place for heights, and for measures. Both when it takes either, but
+    /// not the two in one row.
     pub zm_held: (bool, bool),
 }
 

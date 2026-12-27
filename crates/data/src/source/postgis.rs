@@ -2632,7 +2632,7 @@ impl PostgisSource {
                 }
             }
             let holds = match columns.get(&self.table.column).and_then(|(ty, ..)| declared_dims(ty)) {
-                Some(holds) => Some(holds),
+                Some(holds) => Held::Fixed(holds),
                 // A column of no declared type can have a check of its own.
                 None => t
                     .query_opt(
@@ -2642,10 +2642,14 @@ impl PostgisSource {
                     )?
                     .and_then(|r| {
                         let ty = r.try_get::<_, Option<String>>(1).ok().flatten().unwrap_or_default();
-                        checked_dims(r.try_get::<_, Option<i32>>(0).ok().flatten()?, &ty)
-                    }),
+                        Some(checked_dims(r.try_get::<_, Option<i32>>(0).ok().flatten()?, &ty))
+                    })
+                    .unwrap_or(Held::Any),
             };
-            saved.zm_held = holds.unwrap_or((true, true));
+            saved.zm_held = holds.of((false, false), None).unwrap_or((true, true));
+            if holds == Held::Either {
+                saved.zm_held = (true, true);
+            }
 
             // The rows read: locked, and still as they were.
             let read: Vec<i64> =
@@ -2739,15 +2743,21 @@ impl PostgisSource {
             for (f, _) in &edits.updates {
                 let was = current.get(&f.id);
                 let given = f.as_row().zm();
-                let zm = match storable(given, saved.zm_held) {
+                let stored = was.map_or((false, false), |w| w.has);
+                let dims = holds.of(stored, given);
+                let zm = match storable(given, dims.unwrap_or((true, true))) {
                     Ok(zm) => zm,
                     Err(e) => return Ok(Err(e)),
                 };
                 zm_left_out += usize::from(crate::source::edits::left_out(given, zm.as_deref()).is_some());
                 // Without any, as a layer saved by a RustGIS that read none has them, the row's own
-                // stay as they are while its places do.
+                // stay as they are while its places do. An edit that took them away looks the same,
+                // so the save counts both.
                 let reshaped = f.geometry.as_ref().is_some_and(|g| was.and_then(|w| w.row.geometry.as_ref()) != Some(g))
                     || zm.is_some() && was.and_then(|w| w.row.as_row().zm()) != zm.as_deref();
+                if f.geometry.is_some() && !reshaped && given.is_none() && stored != (false, false) {
+                    saved.zm_kept += 1;
+                }
                 let mut sets = Vec::new();
                 let mut params: Vec<Param> = Vec::new();
                 for tg in &targets {
@@ -2779,7 +2789,7 @@ impl PostgisSource {
                     if unplaced(zm.as_deref()) {
                         return Ok(Err(self.height_missing(&what(0, true, f))));
                     }
-                    if lacks(holds, was.has, zm.as_deref()) {
+                    if lacks(dims, was.has, zm.as_deref()) {
                         return Ok(Err(self.heights_refused(&what(0, true, f))));
                     }
                     if was.part {
@@ -2820,7 +2830,8 @@ impl PostgisSource {
                 }
                 if let Some(g) = &f.geometry {
                     let given = f.as_row().zm();
-                    let zm = match storable(given, saved.zm_held) {
+                    let dims = holds.of((false, false), given);
+                    let zm = match storable(given, dims.unwrap_or((true, true))) {
                         Ok(zm) => zm,
                         Err(e) => return Ok(Err(e)),
                     };
@@ -2828,7 +2839,7 @@ impl PostgisSource {
                     if unplaced(zm.as_deref()) {
                         return Ok(Err(self.height_missing(&what(n, false, f))));
                     }
-                    if lacks(holds, (false, false), zm.as_deref()) {
+                    if lacks(dims, (false, false), zm.as_deref()) {
                         return Ok(Err(self.heights_refused(&what(n, false, f))));
                     }
                     let Some(bytes) = encode(g, zm.as_deref()) else { return Ok(Ok(Err(vec![Conflict::Changed(f.id)]))) };
@@ -2912,13 +2923,43 @@ fn has_zm(zm: Option<&Zm>) -> (bool, bool) {
     zm.map_or((false, false), |zm| (zm.z().is_some(), zm.m().is_some()))
 }
 
+/// Whether `zm` has a height, and whether it has a measure: a list with no value in it reads back as
+/// none.
+fn has_values(zm: Option<&Zm>) -> (bool, bool) {
+    let valued = |list: Option<&[f64]>| list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
+    (valued(zm.and_then(Zm::z)), valued(zm.and_then(Zm::m)))
+}
+
+/// What a table's geometry column has a place for beside x and y.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    /// Whatever each shape has.
+    Any,
+    /// Heights, measures, both or neither, the same in every row.
+    Fixed((bool, bool)),
+    /// One of the two in each row, either one: a check of three numbers a vertex alone.
+    Either,
+}
+
+impl Held {
+    /// Whether a row has a place for heights, and for measures, and needs them: the row's `stored`
+    /// shape has the ones it says, and the one to write is `given`. `None` where it takes any.
+    fn of(self, stored: (bool, bool), given: Option<&Zm>) -> Option<(bool, bool)> {
+        match self {
+            Held::Any => None,
+            Held::Fixed(dims) => Some(dims),
+            Held::Either if stored.0 != stored.1 => Some(stored),
+            Held::Either => Some(if has_values(given) == (false, true) { (false, true) } else { (true, false) }),
+        }
+    }
+}
+
 /// Whether `zm` lacks heights or measures that are needed: a value of each its column is `declared`
 /// with, as a list without one reads back as none, or, in a column of no fixed dimensions, a list of
 /// each the row's `stored` shape has.
 fn lacks(declared: Option<(bool, bool)>, stored: (bool, bool), zm: Option<&Zm>) -> bool {
-    let valued = |list: Option<&[f64]>| list.is_some_and(|v| v.iter().any(|v| !v.is_nan()));
     let ((z, m), (has_z, has_m)) = match declared {
-        Some(needs) => (needs, (valued(zm.and_then(Zm::z)), valued(zm.and_then(Zm::m)))),
+        Some(needs) => (needs, has_values(zm)),
         None => (stored, has_zm(zm)),
     };
     (z && !has_z) || (m && !has_m)
@@ -2939,14 +2980,16 @@ fn declared_dims(ty: &str) -> Option<(bool, bool)> {
     inner.split([',', ')']).next().map(dims_of_type)
 }
 
-/// [`declared_dims`] of a column whose check says how many numbers a vertex has, and maybe its type.
-fn checked_dims(dims: i32, ty: &str) -> Option<(bool, bool)> {
+/// What a column has a place for whose check says how many numbers a vertex has, and maybe its type.
+fn checked_dims(dims: i32, ty: &str) -> Held {
     match dims {
-        2 => Some((false, false)),
-        3 if dims_of_type(ty).1 => Some((false, true)),
-        3 => Some((true, false)),
-        4 => Some((true, true)),
-        _ => None,
+        2 => Held::Fixed((false, false)),
+        3 if dims_of_type(ty).1 => Held::Fixed((false, true)),
+        // PostGIS names a type with heights without a Z, and one with measures alone with an M.
+        3 if ty.trim().is_empty() || ty.trim().eq_ignore_ascii_case("geometry") => Held::Either,
+        3 => Held::Fixed((true, false)),
+        4 => Held::Fixed((true, true)),
+        _ => Held::Any,
     }
 }
 
@@ -4302,10 +4345,15 @@ mod tests {
         ] {
             assert_eq!(declared_dims(ty), dims, "{ty}");
         }
-        assert_eq!(checked_dims(2, ""), Some((false, false)));
-        assert_eq!((checked_dims(3, "POINT"), checked_dims(3, "POINTM")), (Some((true, false)), Some((false, true))));
-        assert_eq!((checked_dims(4, "POINT"), checked_dims(0, "")), (Some((true, true)), None));
+        assert_eq!(checked_dims(2, ""), Held::Fixed((false, false)));
+        assert_eq!((checked_dims(3, "POINT"), checked_dims(3, "POINTM")), (Held::Fixed((true, false)), Held::Fixed((false, true))));
+        assert_eq!((checked_dims(4, "POINT"), checked_dims(0, "")), (Held::Fixed((true, true)), Held::Any));
         let (z, m) = (Zm::new(Some(vec![1.0]), None).unwrap(), Zm::new(None, Some(vec![1.0])).unwrap());
+        // A check of the count alone takes either: what the stored shape has, else the new one's.
+        let either = checked_dims(3, "");
+        assert_eq!((either, checked_dims(3, "GEOMETRY")), (Held::Either, Held::Either));
+        assert_eq!((either.of((false, true), Some(&z)), either.of((true, false), Some(&m))), (Some((false, true)), Some((true, false))));
+        assert_eq!((either.of((false, false), Some(&m)), either.of((false, false), None)), (Some((false, true)), Some((true, false))));
         assert!(
             lacks(Some((true, false)), (false, false), None)
                 && lacks(Some((true, false)), (false, false), Some(&m))
@@ -4330,7 +4378,7 @@ mod tests {
         let super::super::duckdb::Database::Postgres(dsn) = super::super::duckdb::Database::parse(&dsn) else { panic!("not a connection") };
         let writer = connect_writable(&dsn, true).unwrap_or_else(|e| panic!("{e}"));
         let name = format!("{SCRATCH}heights_{}", std::process::id());
-        let tables = ["z", "any", "flat", "check", "infinite", "server"].map(|t| format!("{name}_{t}")).join(", ");
+        let tables = ["z", "any", "flat", "check", "three", "infinite", "server"].map(|t| format!("{name}_{t}")).join(", ");
         let setup = format!(
             "DROP TABLE IF EXISTS {tables}; \
              CREATE TABLE {name}_z (id integer PRIMARY KEY, geom geometry(PointZ, 4326)); \
@@ -4341,6 +4389,8 @@ mod tests {
              INSERT INTO {name}_flat VALUES (1, ST_SetSRID(ST_MakePoint(1, 2), 4326)); \
              CREATE TABLE {name}_check (id integer PRIMARY KEY, geom geometry CHECK (ST_NDims(geom) = 2)); \
              INSERT INTO {name}_check VALUES (1, ST_SetSRID(ST_MakePoint(1, 2), 4326)); \
+             CREATE TABLE {name}_three (id integer PRIMARY KEY, geom geometry CHECK (ST_NDims(geom) = 3)); \
+             INSERT INTO {name}_three VALUES (1, ST_SetSRID(ST_MakePointM(1, 2, 7), 4326)), (2, ST_SetSRID(ST_MakePoint(1, 2, 7), 4326)); \
              CREATE TABLE {name}_infinite (id integer PRIMARY KEY, geom geometry(PointZ, 4326)); \
              INSERT INTO {name}_infinite VALUES (1, ST_SetSRID(ST_MakePoint(1, 2, 'Infinity'), 4326)), \
              (2, ST_SetSRID(ST_MakePoint(3, 4, 5), 4326)); \
@@ -4414,12 +4464,13 @@ mod tests {
         // Nor is one whose every height is missing, which would read back as having none.
         refused(&z, &update("z", 1, at(1, 5.0, 6.0, Some(f64::NAN), None)), z.coord_crs(), "row 1");
         assert_eq!(stored("z", 1), "POINT Z (1 2 7)");
-        // As a project saved by a RustGIS that read no heights holds the row: they stay.
-        assert_eq!(save(&z, &update("z", 1, at(1, 1.0, 2.0, None, None))).unchanged, 1);
+        // As a project saved by a RustGIS that read no heights holds the row: they stay, counted.
+        let saved = save(&z, &update("z", 1, at(1, 1.0, 2.0, None, None)));
+        assert_eq!((saved.unchanged, saved.zm_kept), (1, 1));
         assert_eq!(stored("z", 1), "POINT Z (1 2 7)");
         // The height alone, corrected to 0.
         let saved = save(&z, &update("z", 1, at(1, 1.0, 2.0, Some(0.0), None)));
-        assert_eq!((saved.updated, saved.zm_left_out), (1, 0));
+        assert_eq!((saved.updated, saved.zm_left_out, saved.zm_kept), (1, 0, 0));
         assert_eq!(stored("z", 1), "POINT Z (1 2 0)");
         let saved = save(&z, &insert(at(9, 5.0, 6.0, Some(3.0), Some(4.0))));
         assert_eq!((saved.zm_left_out, saved.zm_held), (1, (true, false)));
@@ -4441,6 +4492,14 @@ mod tests {
             assert_eq!((saved.updated, saved.zm_left_out, saved.zm_held), (1, 1, (false, false)), "{suffix}");
             assert_eq!(stored(suffix, 1), "POINT(5 6)");
         }
+
+        // A check of three numbers a vertex: each row keeps the kind it has, and a new one takes its own.
+        let three = open("three");
+        save(&three, &update("three", 1, at(1, 5.0, 6.0, None, Some(3.0))));
+        save(&three, &update("three", 2, at(2, 5.0, 6.0, Some(4.0), None)));
+        save(&three, &insert(at(9, 5.0, 6.0, None, Some(5.0))));
+        assert_eq!([1, 2, 9].map(|id| stored("three", id)), ["POINT M (5 6 3)", "POINT Z (5 6 4)", "POINT M (5 6 5)"]);
+        refused(&three, &update("three", 1, at(1, 7.0, 8.0, Some(3.0), None)), three.coord_crs(), "row 1");
 
         // Held in longitude/latitude, as an old project holds it, the server converts it: the height
         // goes with it, and a vertex without one is refused rather than given no place.
@@ -4473,11 +4532,19 @@ mod tests {
         let c = rustgis_geom::Coord::new;
         let line = |x: f64| Geometry::Line(vec![vec![c(x, 0.0), c(x, 0.0)], vec![c(x + 1.0, 1.0), c(x + 2.0, 1.0)]]);
         let zm = Zm::new(Some(vec![0.0, -7.5, f64::NAN, 3.0]), Some(vec![1.0, 2.0, 3.0, 4.0])).unwrap();
-        for (some_flat, column) in [(false, "geometry(MultiLineStringZM,3857)"), (true, "geometry")] {
+        // A list with no value in it is as none: the column doesn't need what a row read back lacks.
+        let empty = Zm::new(Some(vec![f64::NAN; 4]), None).unwrap();
+        let flat = "geometry(MultiLineString,3857)";
+        for (first, second, column) in [
+            (&zm, Some(&zm), "geometry(MultiLineStringZM,3857)"),
+            (&zm, None, "geometry"),
+            (&zm, Some(&empty), "geometry"),
+            (&empty, Some(&empty), flat),
+        ] {
             let mut ds = Dataset::new("lines", GeometryType::Polyline, vec![]);
             for (i, x) in [10.0, 20.0].into_iter().enumerate() {
                 ds.push(Some(line(x)), vec![]);
-                if i == 0 || !some_flat {
+                if let Some(zm) = if i == 0 { Some(first) } else { second } {
                     ds.features.set_shape(i, Some(Shape::with_zm(line(x), zm.clone()).unwrap()), &mut ZmDrops::default());
                 }
             }
@@ -4491,7 +4558,8 @@ mod tests {
             assert_eq!(src.srid(), 3857);
             let read = src.read_editable(None, 10).unwrap().features;
             let found: Vec<_> = read.iter().map(|f| (f.geometry.clone(), f.as_row().zm().cloned())).collect();
-            let expected: Vec<_> = ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().cloned())).collect();
+            let expected: Vec<_> =
+                ds.features.rows().map(|r| (r.geometry().cloned(), r.zm().filter(|zm| **zm != empty).cloned())).collect();
             assert_eq!(found, expected, "{column}");
         }
     }

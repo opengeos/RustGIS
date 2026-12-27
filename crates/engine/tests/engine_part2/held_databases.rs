@@ -517,6 +517,46 @@ fn postgis_add_layer_says_what_opening_lost_live() {
     assert!(said.iter().any(|n| n.loss() == Some(ApproximatedTransformation)), "{said:?}");
 }
 
+/// A save that leaves a row's heights in the table, though the layer has none, says so and counts it.
+/// Loaded again after the table's SRID changed, a layer takes the new one's vertical system (#726).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_heights_kept_and_loaded_again_live() {
+    use rustgis_data::crs_block::CrsBlock;
+    let Some(mut live) = ExportDb::open(&["zm_kept", "zm_again"]) else { return };
+    let [kept, again] = [0, 1].map(|i| format!("public.{}", live.tables[i]));
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {kept} (id int PRIMARY KEY, geom geometry(PointZ, 4326));
+             INSERT INTO {kept} VALUES (1, ST_SetSRID(ST_MakePoint(1, 2, 7), 4326));
+             CREATE TABLE {again} (id int PRIMARY KEY, geom geometry(PointZ, 7415));
+             INSERT INTO {again} VALUES (1, ST_SetSRID(ST_MakePoint(155000, 463000, 7), 7415));"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    s.map_mut().editing.settings.enabled = true;
+    s.run("pg.addLayer", &json!({"table": kept, "name": "Kept"})).unwrap();
+    for (point, said) in [(json!([1, 2]), 1), (json!([1, 2, 9]), 0)] {
+        s.run("edit.setGeometry", &json!({"layer": "Kept", "row": 0, "geometry": {"type": "Point", "coordinates": point}})).unwrap();
+        let mark = s.notice_mark();
+        s.run("pg.saveEdits", &json!({"layer": "Kept"})).unwrap();
+        let notices = s.notices_since(mark);
+        assert_eq!(notices.iter().filter(|n| n.text.contains("1 feature(s) without heights")).count(), said, "{notices:?}");
+        let stored: String = live.db.query_one(format!("SELECT ST_AsText(geom) FROM {kept}").as_str(), &[]).unwrap().get(0);
+        assert_eq!(stored, if said == 1 { "POINT Z (1 2 7)" } else { "POINT Z (1 2 9)" });
+    }
+
+    s.run("pg.addLayer", &json!({"table": again, "name": "Again"})).unwrap();
+    let block = |s: &Session| s.map().layers.iter().find(|l| l.name == "Again").unwrap().dataset.crs_block.clone();
+    assert_eq!(block(&s), CrsBlock::of_epsg(7415));
+    live.db
+        .batch_execute(&format!("ALTER TABLE {again} ALTER COLUMN geom TYPE geometry(PointZ, 28992) USING ST_SetSRID(geom, 28992)"))
+        .unwrap();
+    s.run("pg.discardEdits", &json!({"layer": "Again"})).unwrap();
+    assert_eq!(block(&s), Some(CrsBlock::unknown()));
+}
+
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
 #[cfg(not(target_arch = "wasm32"))]
 fn squares(s: &mut Session, name: &str, field: &str, rows: &[&str]) {

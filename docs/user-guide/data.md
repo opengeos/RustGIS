@@ -690,8 +690,9 @@ twice (its new rows as more new rows); Redo, or Discard PostGIS Edits, brings th
 
 Only what you changed is written: the columns whose values differ, and the geometry when it moved
 (converted back to the table's coordinate system and single or multi type) or its heights or
-measures (Z or M) changed. A column declared without a place for them gets x and y, and the save says
-how many features had some left out. Where the column needs them, or the row's own geometry has them, an
+measures (Z or M) changed. A column with a place for only one of the two, or for neither, gets
+what it has a place for, and the save says how many features had some left out. A feature whose heights
+and measures were taken away, but not moved, keeps those the table has, and the save counts it. Where the column needs them, or the row's own geometry has them, an
 edited or new geometry without any would lose them or be given made-up ones: the
 save is refused and nothing is written. So is an edited geometry of a row loaded with only some of
 its parts, such as a collection of a point and a polygon, which the save would reduce to the parts

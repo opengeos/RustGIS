@@ -200,6 +200,16 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         if let Some(note) = super::saved_zm_note(saved.zm_left_out, saved.zm_held, &super::saved_target(&name, &table)) {
             s.say(note);
         }
+        if saved.zm_kept > 0 {
+            s.notify(
+                format!(
+                    "{}: {} feature(s) without heights or measures here have some in the table, which were kept: Discard Edits loads them",
+                    super::saved_target(&name, &table),
+                    saved.zm_kept
+                ),
+                false,
+            );
+        }
         for note in postgis::saved_dates_notes(&fields, &saved, &super::saved_target(&name, &table)) {
             s.say(note);
         }
@@ -214,6 +224,12 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
             "skippedFields": saved.skipped_fields,
         }))
     }
+}
+
+/// The system of a layer of `src`'s table: that of its SRID, unless it is longitude/latitude.
+#[cfg(not(target_arch = "wasm32"))]
+fn table_crs(src: &rustgis_data::source::postgis::PostgisSource) -> Option<rustgis_data::raster::Crs> {
+    u32::try_from(src.srid()).ok().filter(|&c| c != 0 && c != 4326).and_then(rustgis_data::raster::Crs::from_epsg)
 }
 
 /// Whether two field lists have the same column names and types in the same order.
@@ -361,6 +377,7 @@ fn discard_edits(s: &mut Session, p: &Value) -> CmdResult {
         // Read again as the table holds it now, which a layer a project saved before RustGIS
         // kept a table's own coordinates takes too.
         l.dataset.held_in = src.coord_crs();
+        l.dataset.crs = table_crs(&src);
         l.dataset.zm_dropped = false;
         l.dataset.record_vertical(src.info().crs_block.clone());
         l.selection.clear();
@@ -583,7 +600,7 @@ fn add_layer(s: &mut Session, p: &Value) -> CmdResult {
             };
             let info = src.info();
             let mut ds = rustgis_data::Dataset::new(layer_name.clone(), info.geometry_type, info.fields.clone());
-            ds.crs = u32::try_from(src.srid()).ok().filter(|&c| c != 0 && c != 4326).and_then(rustgis_data::raster::Crs::from_epsg);
+            ds.crs = table_crs(&src);
             // Held as the table holds it, when RustGIS converts its system itself.
             ds.held_in = src.coord_crs();
             let n = editable.features.len() as u64;

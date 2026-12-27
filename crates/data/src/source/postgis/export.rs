@@ -204,7 +204,8 @@ fn geometry_column(ds: &Dataset, mask: Option<&RowMask>) -> (&'static str, bool)
 /// system `srid`: with heights (Z), measures (M) or both when every shape has them. A column has a
 /// place for them in each row or in none, so where only some shapes have them it is declared without
 /// a type, its system checked: a made-up height, or one that isn't a number (which loses a shape its
-/// place when the server converts it), isn't written to the others.
+/// place when the server converts it), isn't written to the others. A list with no value in it is as
+/// none: it reads back so, and an edit of the row could then not give the column what it needs.
 fn column_declared(ds: &Dataset, mask: Option<&RowMask>, geometry: &str, srid: i32) -> Result<String> {
     let mut held: Option<(bool, bool)> = None;
     for (i, row) in ds.features.rows().enumerate() {
@@ -214,7 +215,7 @@ fn column_declared(ds: &Dataset, mask: Option<&RowMask>, geometry: &str, srid: i
         if row.geometry().is_none() || mask.is_some_and(|m| !m.is_kept(i)) {
             continue;
         }
-        let has = super::has_zm(row.zm());
+        let has = super::has_values(row.zm());
         if held.is_some_and(|held| held != has) {
             return Ok(format!("geom geometry CHECK (ST_SRID(geom) = {srid})"));
         }
@@ -461,7 +462,13 @@ pub fn export_new_table_filtered(
                 params.push(Box::new(text));
             }
             heights = heights || crate::has_height(row);
-            let wkb = row.geometry().map(|g| wkb::encode_with(g, row.zm()));
+            // As the column is declared: a list with no value in it isn't written.
+            let (z, m) = super::has_values(row.zm());
+            let zm = match row.zm().map_or(Ok(None), |zm| zm.only(z, m)) {
+                Ok(zm) => zm,
+                Err(_) => return Ok(Err(wkb::no_memory_for_zm())),
+            };
+            let wkb = row.geometry().map(|g| wkb::encode_with(g, zm.as_deref()));
             bytes += wkb.as_ref().map_or(0, Vec::len);
             params.push(Box::new(wkb));
             rows += 1;
@@ -640,6 +647,10 @@ mod tests {
         for (row, dims) in [((None, None), ""), ((z(), None), "Z"), ((None, m()), "M"), ((z(), m()), "ZM")] {
             assert_eq!(declared(&make(&[row.clone(), row]), None), format!("geom geometry(Point{dims}, 3857)"));
         }
+        let missing = || Some(vec![f64::NAN]);
+        assert_eq!(declared(&make(&[(missing(), None), (None, None)]), None), "geom geometry(Point, 3857)");
+        assert_eq!(declared(&make(&[(z(), missing()), (z(), None)]), None), "geom geometry(PointZ, 3857)");
+        assert_eq!(declared(&make(&[(z(), None), (missing(), None)]), None), "geom geometry CHECK (ST_SRID(geom) = 3857)");
         let mixed = make(&[(z(), None), (None, None)]);
         assert_eq!(declared(&mixed, None), "geom geometry CHECK (ST_SRID(geom) = 3857)");
         // Only the rows written count.
