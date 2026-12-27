@@ -747,12 +747,16 @@ fn duckdb_reads_and_writes_the_vertical_system_of_our_geoparquet() {
                 .and_then(|s| s.strip_suffix("')"))
                 .unwrap_or_else(|| panic!("{what}: unexpected DuckDB geometry type {named}"))
                 .replace("''", "'");
-            let system: Json = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{what}: {e}: {raw}"));
-            assert_eq!(system["type"], "CompoundCRS", "{what}: {system}");
-            let (part, code) = (&system["components"][0], crs.epsg());
-            assert!(part["id"]["code"] == json!(code) || epsg.is_some_and(|epsg| system["id"]["code"] == json!(epsg)), "{what}: {system}");
-            let found = crate::crs_block::CrsBlock::of_projjson(&system).unwrap().unwrap();
-            assert!(found.same_system(block), "{what}: {system}");
+            // DuckDB names a system it has a code for by the code alone.
+            if let Some(epsg) = epsg {
+                assert_eq!(raw, format!("EPSG:{epsg}"), "{what}");
+            } else {
+                let system: Json = serde_json::from_str(&raw).unwrap_or_else(|e| panic!("{what}: {e}: {raw}"));
+                let horizontal = &system["components"][0]["id"]["code"];
+                assert_eq!((&system["type"], horizontal), (&json!("CompoundCRS"), &json!(crs.epsg())), "{what}: {system}");
+                let found = crate::crs_block::CrsBlock::of_projjson(&system).unwrap().unwrap();
+                assert!(found.same_system(block), "{what}: {system}");
+            }
             run(format!("COPY (SELECT name, geometry FROM read_parquet('{from}')) TO '{to}' (FORMAT parquet)"));
             let (read, _) = crate::io::read_path(&theirs).unwrap();
             assert!(read.crs_block.as_ref().unwrap().same_system(block), "{what}: {:?}", read.crs_block);
