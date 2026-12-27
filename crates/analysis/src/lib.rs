@@ -1169,7 +1169,8 @@ fn with_vertical_system(
             && inputs.read_heights(layer)?
         {
             let entry = (ds.crs_block.as_ref(), ds.held_in);
-            if !read.contains(&entry) {
+            let datumless_ellipsoidal = entry.0.is_some_and(CrsBlock::is_ellipsoidal) && entry.1.geographic_code().is_none();
+            if datumless_ellipsoidal || !read.contains(&entry) {
                 read.push(entry);
             }
         }
@@ -1218,10 +1219,11 @@ fn with_vertical_system(
     Ok(r)
 }
 
-/// Whether two coordinate systems share one ellipsoid: the same system, or one geographic datum
-/// by EPSG code.
+/// Whether two coordinate systems share one ellipsoid: one geographic datum by EPSG code. A system
+/// with none (an engineering drawing, a definition without a datum) has no known ellipsoid, so it
+/// is the same as no other.
 fn same_ellipsoid(a: rustgis_data::raster::Crs, b: rustgis_data::raster::Crs) -> bool {
-    a == b || a.geographic_code().is_some_and(|code| b.geographic_code() == Some(code))
+    a.geographic_code().is_some_and(|code| b.geographic_code() == Some(code))
 }
 
 /// Whether any of `rows` of `ds` (`None` for all) has a height at a vertex, not only the lack of one

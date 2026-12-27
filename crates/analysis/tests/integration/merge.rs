@@ -229,5 +229,6 @@ fn merged_heights_are_in_the_vertical_system_the_layers_agree_on() {
     assert_eq!(merge_ellipsoidal(Crs::Epsg(25832), Crs::Epsg(25832)), (ellipsoidal.clone(), vec![]));
     assert_eq!(merge_ellipsoidal(Crs::LonLat, Crs::Epsg(25832)), (unknown.clone(), lost.clone()));
     assert_eq!(merge_ellipsoidal(Crs::Epsg(32632), Crs::Epsg(25832)), (unknown.clone(), lost.clone()));
-    assert_eq!(merge_ellipsoidal(Crs::Engineering, Crs::LonLat), (unknown, lost));
+    assert_eq!(merge_ellipsoidal(Crs::Engineering, Crs::LonLat), (unknown.clone(), lost.clone()));
+    assert_eq!(merge_ellipsoidal(Crs::Engineering, Crs::Engineering), (unknown, lost));
 }
