@@ -577,9 +577,10 @@ refuses, with nothing written, when:
 - the layer was read otherwise than the file reads now (by an older RustGIS), so rows that
   weren't edited could change;
 - the file, read and written again, wouldn't be the same file: shapes of a kind with heights or
-  measures (such as PolylineZ) when none has a value, records without a shape, multipatches, records marked deleted, text with spaces before it, numbers with
-  more digits than RustGIS holds exactly, columns of a type RustGIS doesn't write (memo, binary),
-  text in a code page RustGIS can't write. The message names what would change and where;
+  measures (such as PolylineZ) when none has a value, records without a shape, multipatches,
+  records marked deleted, text with spaces before it, numbers with more digits than RustGIS holds
+  exactly, columns of a type RustGIS doesn't write (memo, binary), text in a code page RustGIS
+  can't write. The message names what would change and where;
 - the file can't hold the layer as it is: a feature without a shape, a field name longer than 10
   bytes, text in characters the file's code page lacks.
 

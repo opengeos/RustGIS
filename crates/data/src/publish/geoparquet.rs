@@ -1296,9 +1296,36 @@ mod tests {
         assert_eq!(published.features, 3);
     }
 
+    /// The vertical system the file gives its heights, in a compound one, is as it was.
+    #[test]
+    fn a_compound_system_is_kept_with_its_heights() {
+        use crate::{Shape, Zm, ZmDrops};
+        let site = |x: f64, z: f64| {
+            let zm = Zm::new(Some(vec![z]), None).unwrap();
+            Shape::with_zm(crate::Geometry::Point(crate::Coord::new(155_000.0 + x, 463_000.0)), zm).unwrap()
+        };
+        let compound = terrio_crs::SpatialRef::from_epsg(7415).and_then(|s| s.to_projjson()).unwrap();
+        let shapes = [0.0, 1.0, 2.0].map(|x| crate::wkb::encode_single_with(site(x, x).geometry(), site(x, x).zm()).unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let path = written_fixture_of(dir.path(), None, false, &format!(r#","crs":{compound}"#), shapes, "Point Z", |b| b);
+        let nap = crate::crs_block::CrsBlock::of_epsg(5709);
+        let (mut ds, sync) = read(&path);
+        assert!(nap.is_some() && ds.crs_block == nap);
+        ds.features.set_shape(1, Some(site(1.0, 40.5)), &mut ZmDrops::default());
+        let published = geoparquet(&ds, &path, &sync).unwrap();
+        assert!(published.notes.is_empty(), "{:?}", published.notes);
+        let (back, _) = read(&path);
+        assert_eq!(back.crs_block, nap);
+        assert_eq!(back.features.zm(1).and_then(Zm::z), Some([40.5].as_slice()));
+        let md = metadata(&path);
+        let geo = md.file_metadata().key_value_metadata().unwrap().iter().find(|e| e.key == "geo").unwrap().value.clone().unwrap();
+        let geo: serde_json::Value = serde_json::from_str(&geo).unwrap();
+        assert_eq!(geo["columns"]["geometry"]["crs"], serde_json::from_str::<serde_json::Value>(&compound).unwrap());
+    }
+
     /// A ring turned to the file's orientation takes its heights with it, each still its vertex's,
-    /// in the type the file has shapes in, and the metadata says what heights there are; a layer with measures,
-    /// which GeoParquet 1 has no place for, is refused.
+    /// in the type the file has shapes in, and the metadata says what heights there are; a layer
+    /// with measures, which GeoParquet 1 has no place for, is refused.
     #[test]
     fn heights_are_written_back_with_their_vertices() {
         use crate::{Shape, Zm, ZmDrops};
