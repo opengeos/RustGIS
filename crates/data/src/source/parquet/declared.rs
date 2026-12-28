@@ -790,7 +790,12 @@ fn with_other_columns(error: DataError, md: &ParquetMetaData) -> DataError {
         return error;
     }
     let names: Vec<String> = columns.names.iter().map(|c| format!("'{}'", clip(c))).collect();
-    let with = |text: String| format!("{text}, or name another of its geometry columns as the \"layer\" of Add Data: {}", names.join(", "));
+    let with = |text: String| {
+        format!(
+            "{text}, or name another of its geometry columns as the \"layer\" of Add Data (of the file itself, not by a web address): {}",
+            names.join(", ")
+        )
+    };
     match error {
         DataError::Unsupported(text) => DataError::Unsupported(with(text)),
         DataError::Format(text) => DataError::Format(with(text)),
@@ -1014,7 +1019,7 @@ mod tests {
         assert!(e.contains("WKT"), "{e}");
         // Nor is one that isn't there the end of a file that has others: they are named.
         let e = named(declared("shape", "WKB"), None);
-        assert!(e.contains("'shape'") && e.contains("\"layer\" of Add Data: 'geometry', 'centroid'"), "{e}");
+        assert!(e.contains("'shape'") && e.contains("not by a web address): 'geometry', 'centroid'"), "{e}");
         // Saved, a name is a column alone, never the file's.
         let one = file(&[("geometry", geometry(None))], DEGREES, &[]);
         let saved = |stem: &str, layer: &str| {

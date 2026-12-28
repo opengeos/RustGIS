@@ -186,10 +186,14 @@ fn a_geoarrow_main_column_leaves_the_others_to_read() {
     assert_eq!((&listed["layers"], &listed["named"]), (&json!(["centroid"]), &json!(true)), "{listed}");
     assert!(listed["link"].is_object(), "{listed}");
     let e = s.run("layer.addData", &json!({"path": path})).unwrap_err();
-    assert!(e.contains("the GeoArrow encoding 'point'") && e.contains("\"layer\" of Add Data: 'centroid'"), "{e}");
+    assert!(e.contains("the GeoArrow encoding 'point'") && e.contains("not by a web address): 'centroid'"), "{e}");
     for stream in [true, false] {
         let mut s = Session::new(Project::default());
+        let mark = s.notice_mark();
         s.run("layer.addData", &json!({"path": path, "layer": "centroid", "stream": stream})).unwrap();
+        // That the main column isn't in the layer is said, by the loss of a column.
+        let said: Vec<_> = s.notices_since(mark).iter().map(|n| (n.text.to_string(), n.loss().map(|c| c.spec().id))).collect();
+        assert!(said.iter().any(|(text, loss)| text.contains("geometry") && *loss == Some("dropped.column")), "{said:?}");
         let layer = &s.map().layers[0];
         assert_eq!(layer.name, "buildings (centroid)");
         let ds = if stream { layer.load_all().unwrap() } else { layer.dataset.clone() };
