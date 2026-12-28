@@ -13,6 +13,7 @@
 //! Other files the run opens (RustGIS's own results and unpacked packages) aren't checked.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -31,14 +32,14 @@ pub struct Guard {
 }
 
 /// A file in, or linked into, a guarded folder that the user approved by name ([`Guard::approving`]).
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 struct Approved {
     /// As the call names it (absolute).
     named: PathBuf,
     /// Where it led when it was approved.
     real: PathBuf,
     /// The files its reader opens with it, whatever their names (absolute).
-    parts: std::collections::HashSet<PathBuf>,
+    parts: HashSet<PathBuf>,
     /// Another file the run reads (an export's source, absolute): neither it nor a part of it, as it
     /// is called or where it leads, is covered, even one named as a part of `named` would be.
     other: Option<PathBuf>,
@@ -427,7 +428,11 @@ impl PartialEq for Kept {
             (Some(a), Some(b)) => {
                 Arc::ptr_eq(&a.roots, &b.roots)
                     && Arc::ptr_eq(&a.bound, &b.bound)
-                    && a.approved == b.approved
+                    && match (&a.approved, &b.approved) {
+                        (None, None) => true,
+                        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                        _ => false,
+                    }
                     && match (&a.inside, &b.inside) {
                         (None, None) => true,
                         (Some(x), Some(y)) => Arc::ptr_eq(x, y),
@@ -614,18 +619,6 @@ mod tests {
             symlink(protected.join(to), &dbf).unwrap();
             assert_eq!(linked.check(&dbf).is_ok(), covered, "{to}");
         }
-        // Nor are the parts of the file it leads to, when it is a link.
-        let source = ordinary.join("source.gpkg");
-        symlink(ordinary.join("data.gpkg"), &source).unwrap();
-        std::fs::write(ordinary.join("data.gpkg"), "").unwrap();
-        symlink(protected.join("out.gpkg-wal"), ordinary.join("data.gpkg-wal")).unwrap();
-        for part in ["out.gpkg", "out.gpkg-wal"] {
-            std::fs::write(protected.join(part), "").unwrap();
-        }
-        let (out, wal) = (protected.join("out.gpkg"), ordinary.join("data.gpkg-wal"));
-        let bound = [out.clone(), source.clone(), wal.clone()];
-        let export = Guard::new(vec![protected.clone()], &bound, YOURSELF).approving(&out, &bound, Some(&source));
-        with_guard(Some(export), || assert!(check(&out).is_ok() && check(&wal).is_err()));
         // An export's source isn't a part of its destination, whatever the two are called.
         let out = protected.join("roads.geojson");
         let bound = [out.clone(), own.clone()];
@@ -634,6 +627,24 @@ mod tests {
             assert!(check(&out).is_ok());
             assert!(check(&own).is_err() && check(&protected.join("roads.dbf")).is_err());
         });
+        // Nor are the parts of the file it leads to, when it is a link.
+        let (source_gpkg, real_gpkg) = (ordinary.join("source.gpkg"), ordinary.join("data.gpkg"));
+        let (real_wal, protected_wal) = (ordinary.join("data.gpkg-wal"), protected.join("data.gpkg-wal"));
+        std::fs::write(&real_gpkg, "").unwrap();
+        std::fs::write(&protected_wal, "").unwrap();
+        symlink(&real_gpkg, &source_gpkg).unwrap();
+        symlink(&protected_wal, &real_wal).unwrap();
+        let data_out = protected.join("data.geojson");
+        let gpkg_bound = [data_out.clone(), source_gpkg.clone()];
+        let gpkg_export = Guard::new(vec![protected.clone()], &gpkg_bound, YOURSELF).approving(&data_out, &gpkg_bound, Some(&source_gpkg));
+        with_guard(Some(gpkg_export), || {
+            assert!(check(&data_out).is_ok());
+            assert!(check_sqlite(&source_gpkg).is_err());
+        });
+        // Kept distinguishes an approved guard from an unapproved one sharing roots and bound.
+        let unapproved = Guard::new(vec![protected.clone()], std::slice::from_ref(&own), YOURSELF);
+        let approved = unapproved.clone().approving(&own, &[], None);
+        assert_ne!(with_guard(Some(unapproved), Kept::now), with_guard(Some(approved), Kept::now));
     }
 
     /// Without a guard every path passes; with one, a file it binds in a protected folder is
