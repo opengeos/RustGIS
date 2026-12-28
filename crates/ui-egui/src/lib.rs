@@ -5479,7 +5479,12 @@ impl RustGisApp {
             return Ok(json!({"cancelled": chrome::LEFT_MOVE_SCAN}));
         }
         let started = self.holds.start();
+        // What a layout command says after reading its element's layers comes with the page's
+        // drawing, off this thread (#6128).
+        let with_page = layoutview::checks_with(self);
+        let before = self.session.check_elements_with_page(with_page);
         let out = panes::without_drag_previews(self, !matches!(id, "edit.undo" | "edit.redo"), |app| app.run_inner(id, params));
+        self.session.check_elements_with_page(before);
         if id == "labels.lock" && out.is_ok() {
             // Pressed by hand, Lock takes the view as it is: initialise a newly opened project's
             // waits first so only this map's is forgotten, and keep its camera as pressed (#5115).

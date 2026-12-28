@@ -3,7 +3,7 @@
 
 use super::{PageKey, landings, page_failed, pan_pixmap, pan_texture, show_page};
 use crate::RustGisApp;
-use rustgis_engine::cmd::layout::{PageMaps, ViewFailed, ViewPage, draw_view_page};
+use rustgis_engine::cmd::layout::{ElementCheck, PageMaps, Said, ViewFailed, ViewPage, check_elements, draw_view_page};
 use rustgis_engine::map::layout::Layout;
 use rustgis_engine::render::Pixmap;
 use rustgis_engine::render::layout::PageInfo;
@@ -20,6 +20,8 @@ struct Job {
     dpi: f64,
     info: PageInfo,
     pictures: bool,
+    /// What the commands since the last drawing left it to say of their elements (#6128).
+    checks: Vec<(u32, ElementCheck)>,
     diagnostics: rustgis_engine::data::diagnostics::Capture,
     ctx: egui::Context,
     reply: mpsc::Sender<Done>,
@@ -87,6 +89,8 @@ pub(super) type Held = (mpsc::Receiver<()>, Arc<AtomicBool>);
 
 struct Done {
     drawn: Result<ViewPage, ViewFailed>,
+    /// What the job's checks found; none after a bug.
+    said: Option<Said>,
     /// None after a bug: a copy left half drawn gives nothing back.
     copy: Option<PageMaps>,
     /// The coordinate systems the drawing asked for, as the thread notes them: said by the session
@@ -111,6 +115,8 @@ struct Flight {
     again: bool,
     /// Memory was released while it ran ([`Worker::release_memory`]).
     trimmed: bool,
+    /// The job's checks, asked for again if it doesn't say them.
+    checks: Vec<(u32, ElementCheck)>,
     done: mpsc::Receiver<Done>,
 }
 
@@ -232,6 +238,7 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
             dpi,
             info,
             pictures,
+            checks,
             diagnostics,
             ctx,
             reply,
@@ -263,19 +270,27 @@ fn run(jobs: mpsc::Receiver<Option<Work>>) {
                 }
                 assert!(!panic, "a bug in drawing, said in {}", crate::i18n::current().code());
             }
-            draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures)
+            let drawn = draw_view_page(&layout, copy.maps_mut(), dpi, &info, pictures);
+            // After the page, which keeps what they read; a page that can't be drawn still has them.
+            (drawn, check_elements(&layout, copy.maps_mut(), &checks))
         }));
         let crs_used = rustgis_engine::data::raster::crs::take_used();
         // Its conversions are noted for this thread alone ([`on_worker`]), and nothing here says them.
         let _ = rustgis_engine::data::raster::crs::take_converted();
         let stopped = stop.load(Ordering::Relaxed);
         let done = match drawn {
-            Ok(drawn) => Done { drawn, copy: Some(copy), crs_used, stopped },
+            Ok((drawn, said)) => Done { drawn, said: Some(said), copy: Some(copy), crs_used, stopped },
             Err(payload) => {
                 // In the interface's language, and in logical order: [`say_not_drawn`] puts the
                 // message it is said in into display form.
                 let error = crate::bug_raw(crate::tl_raw!("Layout view"), payload.as_ref());
-                Done { drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }), copy: None, crs_used, stopped }
+                Done {
+                    drawn: Err(ViewFailed { error, text_losses: Vec::new(), text_note: None }),
+                    said: None,
+                    copy: None,
+                    crs_used,
+                    stopped,
+                }
             }
         };
         // The view may be gone: nothing to tell then.
@@ -458,6 +473,7 @@ pub(super) fn start(
     let Some(jobs) = thread_or_refuse(app) else { return false };
     let kept = app.layout.worker.copy.take().filter(|c| app.session.page_maps_current(c));
     let copy = kept.unwrap_or_else(|| app.session.page_maps());
+    let checks = app.session.take_element_checks(layout.instance_id());
     let (reply, done) = mpsc::channel();
     let stop = Arc::new(AtomicBool::new(false));
     let job = Job {
@@ -466,6 +482,7 @@ pub(super) fn start(
         dpi,
         info: info.clone(),
         pictures,
+        checks: checks.clone(),
         diagnostics: app.session.diagnostics.capture(),
         ctx: ctx.clone(),
         reply,
@@ -479,6 +496,7 @@ pub(super) fn start(
     if jobs.send(Some(Work::Page(job))).is_err() {
         // The thread ended: another is started next time.
         app.layout.worker.jobs = None;
+        app.session.keep_element_checks(layout.instance_id(), checks);
         return false;
     }
     app.layout.worker.pictures_held = true;
@@ -492,6 +510,7 @@ pub(super) fn start(
         stop,
         again: false,
         trimmed: false,
+        checks,
         done,
     });
     true
@@ -509,7 +528,8 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         // The thread ended without an answer.
         Err(mpsc::TryRecvError::Disconnected) => {
             app.layout.worker.jobs = None;
-            let Some(flight) = app.layout.worker.flight.take() else { return };
+            let Some(mut flight) = app.layout.worker.flight.take() else { return };
+            check_again(app, &mut flight);
             let error = tl!("its drawing thread ended unexpectedly");
             if shown == Some(flight.pictured) {
                 let failed = ViewFailed { error: error.into(), text_losses: Vec::new(), text_note: None };
@@ -521,12 +541,13 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
             return;
         }
     };
-    let Some(flight) = app.layout.worker.flight.take() else { return };
+    let Some(mut flight) = app.layout.worker.flight.take() else { return };
     // The flag too: the frame may have stopped it after the thread looked, before this took its reply.
     if done.stopped || flight.stop.load(Ordering::Relaxed) {
         // The systems it asked for are still noted: a transformer it built may be kept, and the
         // next drawing not ask for it again.
         app.session.crs_used_elsewhere.extend(done.crs_used);
+        check_again(app, &mut flight);
         // Out of date: its page isn't shown, what it noted doesn't land and its copy is let go,
         // so the next drawing starts from the layers as they are. Nor is a failure of it that isn't
         // a bug said: a real one is repeated by the next drawing, of the same layers, which says it,
@@ -548,6 +569,13 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
         if flight.trimmed {
             app.session.release_memory();
         }
+    }
+    // Of the project as it is, whether or not the page is in front; else the next drawing's to say.
+    // A check that failed in a bug, said below, isn't tried again.
+    match done.said {
+        Some(said) if flight.opened == app.session.opened && flight.key.0 == app.session.revision => app.session.say_element_checks(said),
+        Some(_) => check_again(app, &mut flight),
+        None => {}
     }
     let same = shown == Some(flight.pictured) && flight.opened == app.session.opened;
     if same {
@@ -579,6 +607,34 @@ pub(super) fn land(app: &mut RustGisApp, ctx: &egui::Context, shown: Option<u64>
     }
     // One of an earlier revision, asked to be let go, or holding rows of its own is not kept.
     app.layout.worker.copy = copy.filter(|c| !flight.again && !flight.trimmed && !c.reads_in_place() && app.session.page_maps_current(c));
+}
+
+/// Leaves a drawing's checks to the next one of its layout, unless the project was replaced.
+fn check_again(app: &mut RustGisApp, flight: &mut Flight) {
+    if flight.opened == app.session.opened {
+        app.session.keep_element_checks(flight.pictured, std::mem::take(&mut flight.checks));
+    }
+}
+
+/// The layout whose page the thread draws, which says what its commands leave to it
+/// ([`rustgis_engine::Session::check_elements_with_page`]): none where pages are drawn on the
+/// interface's thread, and while none is shown, when a command says it itself.
+pub(crate) fn checks_with(app: &RustGisApp) -> Option<u64> {
+    let worker = &app.layout.worker;
+    if !app.reads_off_frame || cfg!(target_arch = "wasm32") || worker.refused {
+        return None;
+    }
+    let shown = !app.ui.backstage && (!app.mb.shown() || super::detached(app));
+    app.session.active_layout.filter(|_| shown).and_then(|li| app.session.project.layouts.get(li)).map(Layout::instance_id)
+}
+
+/// Says here what waits for the page of the project's layout `li`, which isn't drawn on the thread.
+pub(super) fn say_checks_here(app: &mut RustGisApp, layout: &Layout) {
+    let checks = app.session.take_element_checks(layout.instance_id());
+    if !checks.is_empty() {
+        let said = check_elements(layout, &mut app.session.project.maps, &checks);
+        app.session.say_element_checks(said);
+    }
 }
 
 /// What a page is drawn as, without the revision: its layout, size and resolution.

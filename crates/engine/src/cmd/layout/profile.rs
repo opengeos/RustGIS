@@ -390,11 +390,15 @@ pub(in crate::cmd::layout) fn update_profile(s: &mut Session, p: &Value, li: usi
 /// Says that profile `id` of layout `li` isn't drawn, and why, or that it is read at fewer samples
 /// than its raster's cells along its section line, when it is.
 pub(in crate::cmd::layout) fn say_profile_drawn(s: &mut Session, li: usize, id: u32) {
-    let Some(l) = s.project.layouts.get(li) else { return };
-    let notes = rustgis_render::layout::profiles_not_drawn(l, &s.project.maps);
+    super::checks::say(s, li, id, ElementCheck::Profile);
+}
+
+/// [`say_profile_drawn`] for profile `id` of `layout`, of `maps`.
+pub(in crate::cmd::layout) fn check_profile(layout: &Layout, maps: &[Map], id: u32, say: &mut Said) {
+    let notes = rustgis_render::layout::profiles_not_drawn(layout, maps);
     let notes = notes.into_iter().filter(|n| n.element == id).map(|n| (n, 1)).collect();
     for note in rustgis_render::layout::profiles_notice(&notes, 1) {
-        s.warn(note);
+        say.warn(note);
     }
 }
 

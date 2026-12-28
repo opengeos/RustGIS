@@ -49,7 +49,7 @@ use interact::*;
 use section::*;
 use snap::*;
 pub(crate) use window::{Window, detached, on_layout, show_window};
-pub(crate) use worker::release;
+pub(crate) use worker::{checks_with, release};
 
 /// Width of the rulers along the view's top and left edges (points).
 const RULER: f32 = 18.0;
@@ -705,7 +705,12 @@ pub fn show(app: &mut RustGisApp, ui: &mut Ui) {
                 Ok(drawn) => show_page(app, ui.ctx(), li, key, landed, started, drawn),
                 Err(failed) => page_failed(app, ui.ctx(), (layout.instance_id(), &layout.name), key, landed, started.elapsed(), failed),
             }
+            worker::say_checks_here(app, &layout);
         }
+    }
+    // A series with no page to draw has nothing else to say them.
+    if blocked.is_some() {
+        worker::say_checks_here(app, &layout);
     }
     // A page that failed waits too: nothing else may wake the interface when something lands.
     if app.layout.page_wait.is_some() {

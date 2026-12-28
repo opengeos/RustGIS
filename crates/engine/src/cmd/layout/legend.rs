@@ -168,7 +168,7 @@ fn shows_layer_in_place(s: &Session, l: &rustgis_map::layout::Layout, frame: u32
 }
 
 /// Says what a legend's headings name that it doesn't show under them (#5196), the first ten.
-fn say_unshown(s: &mut Session, unshown: &[String]) {
+fn say_unshown(s: &mut Said, unshown: &[String]) {
     if unshown.is_empty() {
         return;
     }
@@ -183,8 +183,9 @@ fn say_unshown(s: &mut Session, unshown: &[String]) {
 /// Says what a legend loses in its box, as `layout.publication` does for its own, or that it can't
 /// tell; and what its headings name that it doesn't show under them (#5196).
 ///
-/// It runs on the UI thread, within the `layout.addElement` or `layout.update` that changed the
-/// legend: a notice belongs to that command's run. As before #4495, it classes every row the
+/// The desktop's layout view has it done with the page's drawing, off its thread
+/// ([`super::checks`]); elsewhere it runs within the `layout.addElement` or `layout.update` that
+/// changed the legend. As before #4495, it classes every row the
 /// frame's layers draw and reads a layer read in place whole; on the frame's ground it also
 /// tests each row's shape for a turned frame or one that cuts a layer. A frame holding a layer
 /// whole ([`rustgis_map::Layer::on_ground_whole`]) needs no test of its shapes, only one look at
@@ -197,24 +198,24 @@ fn say_unshown(s: &mut Session, unshown: &[String]) {
 /// ([`crate::render::layout::legend_fitted_mm`]), in the room its wrapped title leaves, so it says
 /// nothing when the page draws it whole and what it tried when it can't.
 pub(in crate::cmd::layout) fn say_legend_fit(s: &mut Session, li: usize, id: u32) {
-    say_legend(s, li, id, true);
+    super::checks::say(s, li, id, ElementCheck::LegendFit);
 }
 
 /// What a legend's headings name that it doesn't show under them (#5196), alone: said when what a
 /// legend with headings lists is changed, which [`tells_legend_fit`] needn't cover. It builds the
 /// legend's rows, as the fit's check does; a move or a change of its look doesn't call it.
 pub(in crate::cmd::layout) fn say_legend_headings(s: &mut Session, li: usize, id: u32) {
-    say_legend(s, li, id, false);
+    super::checks::say(s, li, id, ElementCheck::LegendHeadings);
 }
 
-/// [`say_legend_fit`], or with `whole` false its headings' notice alone. It fetches no legend
-/// picture, as the commands that say it don't declare the network: one not held yet isn't measured.
-fn say_legend(s: &mut Session, li: usize, id: u32, whole: bool) {
-    crate::render::layout::held_pictures(|| say_legend_held(s, li, id, whole));
+/// [`say_legend_fit`] for legend `id` of `l`, its frame showing one of `maps`, or with `whole`
+/// false its headings' notice alone. It fetches no legend picture, as the commands that say it
+/// don't declare the network: one not held yet isn't measured.
+pub(in crate::cmd::layout) fn check_legend(l: &Layout, maps: &mut [Map], id: u32, whole: bool, say: &mut Said) {
+    crate::render::layout::held_pictures(|| check_legend_held(l, maps, id, whole, say));
 }
 
-fn say_legend_held(s: &mut Session, li: usize, id: u32, whole: bool) {
-    let Some(l) = s.project.layouts.get(li) else { return };
+fn check_legend_held(l: &Layout, maps: &mut [Map], id: u32, whole: bool, s: &mut Said) {
     let Some(e) = l.element(id) else { return };
     let ElementKind::Legend {
         frame,
@@ -280,8 +281,8 @@ fn say_legend_held(s: &mut Session, li: usize, id: u32, whole: bool) {
     let wrap = *wrap_width;
     let one_row = *one_row;
     let (headings, class_details) = (headings.list.clone(), class_details.clone());
-    let found = shown
-        .and_then(|(name, center, scale)| Some((s.project.maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
+    let found =
+        shown.and_then(|(name, center, scale)| Some((maps.iter_mut().find(|m| m.name.eq_ignore_ascii_case(&name))?, center, scale)));
     let Some((map, center, scale)) = found else {
         if whole {
             s.warn("the legend's frame shows no map of this project, so the legend lists nothing");
