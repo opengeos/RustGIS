@@ -34,8 +34,9 @@ enum Named {
     /// The file the call names isn't in, or linked into, a protected root, whether or not all the
     /// others could be listed.
     Outside,
-    /// It is in one, or can't be resolved: only the user's approval runs it, for that file.
-    Held,
+    /// It is in one, or can't be resolved: only the user's approval runs it, for that file. One
+    /// that couldn't be resolved is then refused as it is opened.
+    InRoot,
     /// The roots aren't known, or the call names no one file.
     Unknown,
 }
@@ -52,7 +53,7 @@ impl DecisionContext {
             // approval runs it, and the guard lets through that file and its own parts (#5119).
             let named = match held {
                 Held::No | Held::Unlisted(_) | Held::Protected { with: true, .. } | Held::Unresolved { with: true, .. } => Named::Outside,
-                Held::Protected { with: false, .. } | Held::Unresolved { with: false, .. } if _node.file_given.is_some() => Named::Held,
+                Held::Protected { with: false, .. } | Held::Unresolved { with: false, .. } if _node.file_given.is_some() => Named::InRoot,
                 Held::Protected { .. } | Held::Unresolved { .. } | Held::UnknownRoots => Named::Unknown,
             };
             self.seen.borrow_mut().push((super::protected_files::bound(_node), named));
@@ -94,7 +95,7 @@ pub(super) fn open_guard(
     let looks: Vec<Named> = seen.iter().filter(|(checked, _)| *checked == files).map(|(_, named)| *named).collect();
     let known = !looks.is_empty() && !looks.contains(&Named::Unknown);
     // Only what its review found is approved: a file led into a root since then isn't.
-    let named = node.file_given.as_deref().filter(|_| approved.is_none() && looks.iter().all(|look| *look == Named::Held));
+    let named = node.file_given.as_deref().filter(|_| approved.is_none() && looks.iter().all(|look| *look == Named::InRoot));
     let inside = context
         .inside
         .borrow()
