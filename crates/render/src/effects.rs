@@ -902,6 +902,10 @@ pub(crate) fn raise(x: &Extrusion, ds: &Dataset, row: usize, columns: ExtrusionC
     (bp as f32, hp)
 }
 
+/// How many extruded features are drawn between looks at whether the frame is still wanted
+/// ([`crate::cancel`]): each has a wall for every edge.
+const LOOK_EVERY: usize = 256;
+
 /// (base centre y, outer rings in pixels, height in pixels, base in pixels, symbol)
 type Shape = (f32, Vec<Vec<(f32, f32)>>, f32, f32, Symbol);
 
@@ -917,6 +921,9 @@ fn shapes(
     let mut shapes: Vec<Shape> = Vec::new();
     let columns = x.columns(ds);
     for (row, g) in geoms.iter().enumerate() {
+        if row % LOOK_EVERY == 0 && crate::cancel::requested() {
+            break;
+        }
         let Some(Geometry::Polygon(polys)) = g else { continue };
         if rows.get(row) != Some(&true) {
             continue;
@@ -971,7 +978,10 @@ fn paint_shapes(pm: &mut Canvas, ctx: &Ctx, x: &Extrusion, shapes: &[Shape], sha
     if x.shadows && shadows {
         // Light from the north-west casts shadows to the south-east.
         let shade = paint(Rgba::new(0, 0, 0, 70), 1.0);
-        for (_, rings, hp, bp, _) in shapes {
+        for (n, (_, rings, hp, bp, _)) in shapes.iter().enumerate() {
+            if n % LOOK_EVERY == 0 && crate::cancel::requested() {
+                break;
+            }
             // From the shadow of the base to the shadow of the top.
             let (ox, oy) = (bp * 0.7, bp * 0.35);
             let (sx, sy) = ((bp + hp) * 0.7 - ox, (bp + hp) * 0.35 - oy);
@@ -994,7 +1004,10 @@ fn paint_shapes(pm: &mut Canvas, ctx: &Ctx, x: &Extrusion, shapes: &[Shape], sha
     if !solids {
         return;
     }
-    for (_, rings, hp, bp, sym) in shapes {
+    for (n, (_, rings, hp, bp, sym)) in shapes.iter().enumerate() {
+        if n % LOOK_EVERY == 0 && crate::cancel::requested() {
+            break;
+        }
         let base = sym.fill.with_alpha(255);
         let (foot, up) = (-bp, -(bp + hp));
         // Walls: the back ones first (when drawn), then the ones facing the viewer.
@@ -1335,6 +1348,9 @@ pub(crate) fn extrude_tilted_with_opacity(
     let mut shapes: Vec<(f64, Rings, Rings, f64, f64, f64, usize)> = Vec::new();
     let columns = x.columns(ds);
     for (row, g) in geoms.iter().enumerate() {
+        if row % LOOK_EVERY == 0 && crate::cancel::requested() {
+            break;
+        }
         let Some(Geometry::Polygon(polys)) = g else { continue };
         if rows.get(row) != Some(&true) {
             continue;
@@ -1478,7 +1494,10 @@ pub(crate) fn extrude_tilted_with_opacity(
         // Cast on the ground away from the light: every piece opaque on a layer of its own, laid
         // over the map once, so where pieces (or neighbours' shadows) overlap it is no darker.
         let shade = paint(Rgba::new(0, 0, 0, 255), 1.0);
-        for (_, rings, _, base, up, _, _) in &shapes {
+        for (n, (_, rings, _, base, up, _, _)) in shapes.iter().enumerate() {
+            if n % LOOK_EVERY == 0 && crate::cancel::requested() {
+                break;
+            }
             for q in tilted_shadow_quads(&cam, w, h, rings, *base, *up) {
                 let q: Vec<_> = q.into_iter().map(px).collect();
                 if let Some(p) = path(&q) {
@@ -1497,7 +1516,10 @@ pub(crate) fn extrude_tilted_with_opacity(
         let over = PixmapPaint { opacity: 60.0 / 255.0, ..PixmapPaint::default() };
         target.draw_pixmap(0, 0, shade_layer.as_ref(), &over, Transform::identity(), None);
     }
-    for (_, rings, holes, base, up, fogged, row) in &shapes {
+    for (n, (_, rings, holes, base, up, fogged, row)) in shapes.iter().enumerate() {
+        if n % LOOK_EVERY == 0 && crate::cancel::requested() {
+            break;
+        }
         let sym = symbol(*row);
         let fill = sym.fill.with_alpha(255).lerp(fog, *fogged);
         for wall in tilted_walls(&cam, w, h, rings, holes, *base, *up, x.face_culling, x.lighting) {
@@ -1757,6 +1779,30 @@ mod spool_tests {
             |_| symbol,
         );
         assert_eq!(flat.first().map(|s| s.3), Some(0.0));
+    }
+
+    /// A frame no longer wanted draws no more extruded features (#2008).
+    #[test]
+    fn extrusion_stops_with_its_frame() {
+        let symbol = Symbol::default_for(rustgis_data::GeometryType::Polygon, 1);
+        let mut camera = rustgis_map::Camera::new(rustgis_geom::Coord::new(0.0, 0.0), 1.0);
+        camera.pitch = 45.0;
+        let view = View { width: 100.0, height: 100.0, pixels_per_point: 1.0, camera, sky: false };
+        let c = rustgis_geom::Coord::new;
+        let square = Geometry::Polygon(vec![vec![vec![c(-10.0, -10.0), c(10.0, -10.0), c(0.0, 10.0), c(-10.0, -10.0)]]]);
+        let ds = Dataset::new("tilt", rustgis_data::GeometryType::Polygon, vec![]);
+        let x = Extrusion { height: 10.0, shadows: true, ..Extrusion::default() };
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _drawing = crate::cancel::install(flag.clone());
+        let drawn = || {
+            let mut pm = Pixmap::new(100, 100).unwrap();
+            let shapes = rustgis_map::Shapes::Refs(&[Some(&square)]);
+            extrude_tilted(&mut pm, &view, &ds, shapes, &[true], &x, |_| 1.0, Rgba::rgb(255, 255, 255), |_| symbol);
+            pm.pixels().iter().any(|px| px.alpha() > 0)
+        };
+        assert!(drawn());
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(!drawn());
     }
 
     #[test]

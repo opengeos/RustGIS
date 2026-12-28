@@ -227,10 +227,25 @@ pub(crate) fn key_part<'a>(v: impl Into<ValueRef<'a>>, zone: Option<Zone>) -> Ke
 /// values form their own group, and −0 is 0. With no key fields, every row is one group, and no
 /// rows are no groups.
 pub fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Vec<Group> {
+    match group_rows_with(ds, rows, keys, || Ok::<(), std::convert::Infallible>(())) {
+        Ok(groups) => groups,
+        Err(never) => match never {},
+    }
+}
+
+/// [`group_rows`] with cancellation between bounded groups of rows.
+pub(crate) fn checked_group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Result<Vec<Group>, String> {
+    Ok(group_rows_with(ds, rows, keys, crate::control::check)?)
+}
+
+fn group_rows_with<E>(ds: &Dataset, rows: &[usize], keys: &[usize], mut check: impl FnMut() -> Result<(), E>) -> Result<Vec<Group>, E> {
     let mut index: HashMap<Vec<KeyPart<'_>>, usize> = HashMap::new();
     let mut groups: Vec<Group> = Vec::new();
     let zones: Vec<Option<Zone>> = keys.iter().map(|&k| ds.mixed_zone(k, rows.iter().copied())).collect();
-    for &r in rows {
+    for (n, &r) in rows.iter().enumerate() {
+        if n % 4096 == 0 {
+            check()?;
+        }
         let hashed: Vec<KeyPart> = keys.iter().zip(&zones).map(|(&k, &zone)| key_part(ds.value(r, k), zone)).collect();
         // The key's values are copied only for a new group (its hash borrows them).
         let g = match index.get(&hashed) {
@@ -256,13 +271,13 @@ pub fn group_rows(ds: &Dataset, rows: &[usize], keys: &[usize]) -> Vec<Group> {
     }
     if zones.iter().all(Option::is_none) {
         groups.sort_by(|a, b| cmp_keys(&a.key, &b.key, &[], &[]));
-        return groups;
+        return Ok(groups);
     }
     // Each key's moments are found once, not at every comparison: a zone's offset takes a lookup.
     let moments = |g: &Group| g.key.iter().zip(&zones).map(|(v, zone)| zone.and_then(|z| v.view().moment_key(Some(z)))).collect();
     let mut keyed: Vec<(Vec<Option<i64>>, Group)> = groups.into_iter().map(|g| (moments(&g), g)).collect();
     keyed.sort_by(|(am, a), (bm, b)| cmp_keys(&a.key, &b.key, am, bm));
-    keyed.into_iter().map(|(_, g)| g).collect()
+    Ok(keyed.into_iter().map(|(_, g)| g).collect())
 }
 
 /// Orders group keys value by value ([`cmp_values`]): nulls, then numbers (true and false as 1 and 0) by value,
@@ -390,28 +405,10 @@ impl Column {
     }
 }
 
-/// A field's values in `rows`. A numeric field, or any field read `as_numbers`, gives numbers (a
-/// value that isn't a finite number counts as null); another gives each value's text, and a date
-/// field its dates as well.
-pub fn column(ds: &Dataset, rows: &[usize], field: usize, as_numbers: bool) -> Column {
-    match read_column(ds, rows, field, as_numbers, || Ok::<(), std::convert::Infallible>(())) {
-        Ok(column) => column,
-        Err(never) => match never {},
-    }
-}
-
-/// Reads a statistics column with cancellation between bounded groups of rows.
+/// A field's values in `rows`, looking at Cancel between bounded groups of them. A numeric field, or
+/// any field read `as_numbers`, gives numbers (a value that isn't a finite number counts as null);
+/// another gives each value's text, and a date field its dates as well.
 pub(crate) fn checked_column(ds: &Dataset, rows: &[usize], field: usize, as_numbers: bool) -> Result<Column, String> {
-    Ok(read_column(ds, rows, field, as_numbers, crate::control::check)?)
-}
-
-fn read_column<E>(
-    ds: &Dataset,
-    rows: &[usize],
-    field: usize,
-    as_numbers: bool,
-    mut check: impl FnMut() -> Result<(), E>,
-) -> Result<Column, E> {
     let numeric = as_numbers || ds.fields.get(field).is_some_and(|f| f.ty.is_numeric());
     let mut nulls = 0;
     if numeric {
@@ -420,7 +417,7 @@ fn read_column<E>(
         let mut rounded_texts = 0;
         for (position, &r) in rows.iter().enumerate() {
             if position % 4096 == 0 {
-                check()?;
+                crate::control::check()?;
             }
             let v = ds.value(r, field);
             match v.as_f64() {
@@ -451,14 +448,14 @@ fn read_column<E>(
             column.whole = whole;
         }
         column.rounded_texts = rounded_texts;
-        check()?;
+        crate::control::check()?;
         Ok(column)
     } else {
         let mut out = Vec::with_capacity(rows.len());
         let mut dates = Vec::new();
         for (position, &r) in rows.iter().enumerate() {
             if position % 4096 == 0 {
-                check()?;
+                crate::control::check()?;
             }
             match ds.value(r, field) {
                 ValueRef::Null => nulls += 1,
@@ -476,7 +473,7 @@ fn read_column<E>(
             column.dates = dates;
             column.zone = ds.mixed_zone(field, rows.iter().copied());
         }
-        check()?;
+        crate::control::check()?;
         Ok(column)
     }
 }
@@ -976,6 +973,10 @@ fn percentile(s: &[f64], k: f64) -> Option<f64> {
 mod tests {
     use super::*;
     use rustgis_data::{Field, GeometryType};
+
+    fn column(ds: &Dataset, rows: &[usize], field: usize, as_numbers: bool) -> Column {
+        checked_column(ds, rows, field, as_numbers).unwrap()
+    }
 
     #[test]
     fn statistics_preparation_checks_cancel_between_rows_and_sort_runs() {
