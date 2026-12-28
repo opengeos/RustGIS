@@ -2493,7 +2493,7 @@ pub(crate) fn bytes_is_jpeg2000(p: &Value) -> bool {
 }
 
 /// Imports base64 file contents, applying the platform's upload cap before decoding.
-fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
+pub(crate) fn add_bytes<const LIMIT: usize>(s: &mut Session, p: &Value) -> CmdResult {
     use base64::Engine;
     let encoding = super::layer::dbf_encoding(p)?;
     let raw_name = match p.get("fileName") {
@@ -2692,8 +2692,9 @@ fn open_cloud(
 
 /// Whether the desktop app sends `layer.addDataBytes` with `p` to its read queue: a Parquet,
 /// FlatGeobuf, GeoPackage, ASCII grid or point cloud, unless the command refuses them at once (a scan). The
-/// queue reads them ahead ([`add_bytes_ahead`]) unless they pass the upload limit or "fields" isn't
-/// a list, which the command then refuses as it runs.
+/// queue reads them ahead ([`add_bytes_ahead`]) unless they pass the upload limit, "fields" isn't
+/// a list, or "fields" or "columns" are given for a file that isn't Parquet: those the command
+/// then refuses as it runs, reading nothing (an ASCII grid it reads there).
 pub fn reads_bytes_ahead(p: &Value) -> bool {
     ps(p, "fileName").and_then(bytes_file_name).is_some_and(|name| {
         (super::layer::is_opened_ahead(name)

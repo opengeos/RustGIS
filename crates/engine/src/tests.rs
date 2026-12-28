@@ -24423,6 +24423,8 @@ fn an_uploaded_geopackage_is_read_ahead() {
         (&good, json!({"stream": true}), None),
         (&good, json!({"layer": "photo"}), Some(1)),
         (&good, json!({"layer": "C", "name": "Named", "encoding": "1252"}), Some(2)),
+        // A drawing's system: always copied, whatever `stream` says, and refused or added alike.
+        (&good, json!({"layer": "C", "stream": true, "crs": "ENGINEERING"}), None),
         (&good, json!({"layer": "missing"}), Some(0)),
         (&"!!!!".to_string(), json!({}), Some(0)),
         (&STANDARD.encode(b"not a database"), json!({}), Some(0)),
@@ -24446,6 +24448,17 @@ fn an_uploaded_geopackage_is_read_ahead() {
         assert_eq!(crate::cmd::reads::read_land(&mut s, read), expected, "{extra}");
         assert!(s.read_ahead.is_none(), "{extra}: the read was taken");
         assert_eq!(outcome(&s, from), outcome(&inline, mark), "{extra}");
+
+        // The command itself takes the read, rather than reading again: looked at before the
+        // landing lets go of what is left.
+        let ready = crate::cmd::raster::add_bytes_ahead(&p).unwrap().run_here().unwrap();
+        let mut s = Session::new(Project::default());
+        let _ = crate::cmd::reads::placing(&mut s, Some(ready), |s| {
+            assert!(s.read_ahead.is_some());
+            let result = crate::cmd::raster::add_bytes::<{ 1 << 29 }>(s, &p);
+            assert!(s.read_ahead.is_none(), "{extra}: the command left the read");
+            result
+        });
     }
     // What the command refuses at once isn't read.
     let mut s = Session::new(Project::default());
