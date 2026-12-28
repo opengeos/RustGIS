@@ -4897,6 +4897,37 @@ pub(crate) fn every_band_bytes(r: &Raster, path: &str, most: usize) -> Result<Ve
     })
 }
 
+/// The plain file of band `bi` of `r`, encoded in memory for `path` and held to `most` bytes (what the memory plans for:
+/// [`plain_room`]): a raster too large for it is refused with the way out, not left to run the computer out of memory.
+pub(crate) fn plain_bytes(r: &Raster, bi: usize, path: &str, most: usize) -> Result<Vec<u8>, String> {
+    let limit = Limit::new(most);
+    raster::geotiff::write_within(r, bi, &limit).map_err(|why| {
+        if limit.passed() {
+            format!(
+                "{path}: a plain GeoTIFF would take more than the {} MiB there is memory for; leave cog out for a cloud-optimised file, which is written in pieces, or write a smaller raster",
+                super::exports::mib(most)
+            )
+        } else {
+            why.code().map_or_else(|| why.to_string(), |code| code.message(&why))
+        }
+    })
+}
+
+/// What the memory plans for a plain file encoded in memory: about the raster's own size again.
+pub(crate) fn plain_room() -> usize {
+    #[cfg(test)]
+    if let Some(room) = PLAIN_ROOM.with(std::cell::Cell::get) {
+        return room;
+    }
+    rustgis_data::memory::planned(256 << 20, usize::MAX, 1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What a test says the memory plans for a plain file, on its own thread.
+    pub(crate) static PLAIN_ROOM: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
 /// [`every_band_bytes`] with explicit pixel-type / NoData options.
 fn every_band_bytes_as(
     r: &Raster,
@@ -5203,10 +5234,16 @@ fn wrote_with_note(
     }
 }
 
-/// Writes a tool's raster file, a Cloud Optimized GeoTIFF, and reports the same export notes as
-/// `share.exportRaster`.
-pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &str) -> Result<Value, String> {
-    let wrote = write_geotiff_with_guidance(r, bi, true, path, RESULT_BAND)?;
+/// Writes a tool's raster file, a Cloud Optimized GeoTIFF (a plain one when `cog` is false), and reports the same export
+/// notes as `share.exportRaster`.
+pub(super) fn write_and_report(s: &mut Session, r: &Raster, bi: usize, path: &str, cog: bool) -> Result<Value, String> {
+    let wrote = if cog {
+        write_geotiff_with_guidance(r, bi, true, path, RESULT_BAND)?
+    } else {
+        let bytes = plain_bytes(r, bi, path, plain_room())?;
+        rustgis_data::io::write_atomic(Path::new(path), &bytes).map_err(|e| super::exports::io_error(&e, path))?;
+        wrote_geotiff(r, bi, false, path, None, RESULT_BAND, None)?
+    };
     for note in wrote.notes {
         s.say_written(note);
     }

@@ -3128,7 +3128,9 @@ commands described here aren't on the tab or part of the extension, and run whet
   refused: give a projected `crs`. The cell is about the source pixel's size on the ground unless
   `cellSize` (output units) says otherwise. The result replaces the layer's raster, or becomes a new
   layer with `name`; `path` also writes it as a cloud-optimised GeoTIFF, which then is the layer's
-  file. A raster opened from an overview is warped at that reduced resolution, and the result says
+  file (`cog: false` writes a plain GeoTIFF instead). On a fitted scan, `name` with `path` makes the layer from the
+  scan's file and writes that file in one step, leaving the scan as it is; the file written can't be the scan's own.
+  A raster opened from an overview is warped at that reduced resolution, and the result says
   so. Class names are kept with `nearest`; under `bilinear` or `cubic` they are removed with a
   notice naming the affected bands, because the values can be mixed. Palette images use `nearest`.
   In the pane the control points are a table: **Add Row** adds a row (its box switches the point
