@@ -47,8 +47,9 @@ struct Approved {
 }
 
 impl Approved {
-    /// Whether the approval covers `path`: the file approved, while it leads where it did then; a
-    /// file in it (a grid's folder); or a part of it that leads into the folder it led to, or one
+    /// Whether the approval covers `path`: the file approved, while it leads where it did then; for a
+    /// folder (a grid's), any file directly in it, one made since included, as the folder is what the
+    /// user was asked about, but none in a folder below it nor one that leads elsewhere; or a part of it that leads into the folder it led to, or one
     /// below it. A part is beside the file, or beside where it led, named after it, and leads to what
     /// is named the same after the file it was approved as (`towns.dbf` to `cities.dbf`); or it is
     /// one of `parts`, under its own name. A part's name that leads to some other file isn't covered.
@@ -71,7 +72,9 @@ impl Approved {
                     .is_some_and(|part| part_of(&place, real) == Some(part))
         };
         let listed = || absolute.file_name() == place.file_name() && self.parts.contains(&absolute);
-        place.starts_with(real) || (real.parent().is_some_and(|folder| place.starts_with(folder)) && (named_alike() || listed()))
+        place == *real
+            || place.parent() == Some(real)
+            || (real.parent().is_some_and(|folder| place.starts_with(folder)) && (named_alike() || listed()))
     }
 }
 
@@ -659,6 +662,25 @@ mod tests {
         with_guard(Some(gpkg_export), || {
             assert!(check(&data_out).is_ok());
             assert!(check_sqlite(&source_gpkg).is_err());
+        });
+        // A folder approved covers the files in it, one made since too, but no folder below it, nor
+        // a link in it to another file.
+        let grid = protected.join("grid");
+        std::fs::create_dir_all(grid.join("below")).unwrap();
+        for file in ["hdr.adf", "below/other.adf"] {
+            std::fs::write(grid.join(file), "").unwrap();
+        }
+        let listed = [grid.clone(), grid.join("below"), grid.join("hdr.adf")];
+        with_guard(Some(Guard::new(vec![protected.clone()], &listed, YOURSELF).approving(&grid, &[], &[])), || {
+            std::fs::write(grid.join("w001001.adf"), "").unwrap();
+            assert!(check(&grid.join("hdr.adf")).is_ok() && check(&grid.join("w001001.adf")).is_ok());
+            assert!(check(&grid.join("below").join("other.adf")).is_err());
+            #[cfg(unix)]
+            {
+                std::fs::write(protected.join("elsewhere.db"), "").unwrap();
+                std::os::unix::fs::symlink(protected.join("elsewhere.db"), grid.join("w001002.adf")).unwrap();
+                assert!(check(&grid.join("w001002.adf")).is_err());
+            }
         });
         // A source whose name differs from the destination's in case only is another file, where the
         // disk tells them apart.
