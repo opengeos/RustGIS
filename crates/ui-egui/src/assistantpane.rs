@@ -4785,7 +4785,7 @@ pub(crate) mod tests {
             assert!(h.ctx.memory(|m| m.has_focus(egui::Id::unique("assistant_input"))));
             hold_key(&mut h, released);
             waits(&h, "both held");
-            // The other is held on, and this one is the message's again.
+            // The other is held on after that, and still left out.
             hold_key(&mut h, kept);
             waits(&h, "one let go");
             h.key_press(kept);
