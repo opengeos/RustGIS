@@ -1160,9 +1160,33 @@ mod tests {
             "expected elevation tile error, got {:?}",
             app.workflow.error
         );
-        // With the tiles' own limit and credits (#5183).
-        let p = elevation_params(&elevation);
-        assert_eq!((&p["maxZoom"], &p["encoding"]), (&json!(15), &json!("terrarium")));
-        assert!(p["attribution"].as_str().is_some_and(|credits| credits.contains("USGS")), "{p}");
+    }
+
+    /// A saved source of heights that stops at zoom 9 is asked for no finer tile, and credited (#5183).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_saved_elevation_source_is_read_at_its_own_finest_zoom() {
+        let _turn = crate::fetching::turn();
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let heard = asked.clone();
+        cache::set_fetcher(move |url, done| {
+            heard.lock().unwrap().push(url.to_string());
+            done(Err("offline".into()));
+        });
+        let mut app = RustGisApp::with_sample();
+        app.session.map_mut().camera.res = 10.0;
+        let extra = json!({"encoding": "terrarium", "maxZoom": "9", "attribution": "A survey"});
+        let saved = json!({"kind": "tiles", "name": "Survey", "address": "https://dem.example/{z}/{x}/{y}.png", "extra": extra});
+        app.session.run("sources.save", &saved).unwrap();
+        let source = app.session.sources.saved.first().cloned().unwrap();
+        assert_eq!(elevation_params(&source)["attribution"], "A survey");
+        open(&mut app, &source).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while crate::analysispane::land_job(&mut app) {
+            assert!(std::time::Instant::now() < deadline, "elevation job did not finish");
+            std::thread::yield_now();
+        }
+        let asked = asked.lock().unwrap();
+        assert!(!asked.is_empty() && asked.iter().all(|url| url.contains("dem.example/9/")), "{asked:?}");
     }
 }
