@@ -178,10 +178,10 @@ impl GeometryZ {
     /// there on, each vertex keeping its height and measure. Both pieces have the vertex at `at`,
     /// interpolated along the edge at `along` (0 at `after`, 1 at the next vertex), or where `at`
     /// lies along it in x and y when `along` is `None`. With `vertex`, the cut is at that vertex of
-    /// the part instead, and nothing is worked out. `None` for a geometry that isn't a line, or that
-    /// has no such edge or vertex.
+    /// the part instead, and nothing is worked out. `None` for a geometry that isn't a line, that has
+    /// no such edge or vertex, or at a part's first or last vertex, which leaves nothing to cut.
     pub fn cut_line(
-        &self,
+        self,
         after: VertexId,
         at: Coord,
         along: Option<f64>,
@@ -190,7 +190,12 @@ impl GeometryZ {
         let Paths::Line(parts) = &self.paths else { return None };
         let part = parts.get(after.part).filter(|_| after.ring == 0)?;
         let (whole, cut, given) = match vertex {
-            Some(vertex) => (self.clone(), vertex, Inserted { interpolated: false, missing: false }),
+            Some(vertex) => {
+                if vertex == 0 || vertex.saturating_add(1) >= part.len() {
+                    return None;
+                }
+                (self, vertex, Inserted { interpolated: false, missing: false })
+            }
             None => {
                 if after.index.saturating_add(1) >= part.len() {
                     return None;
@@ -269,16 +274,16 @@ impl GeometryZ {
     /// when an end has none or the vertex follows a line's last. (At an end of the edge it has
     /// that end's value, whatever the other's.)
     pub fn insert_vertex(&self, after: VertexId, c: Coord) -> Option<(GeometryZ, Inserted)> {
-        self.insert_at(after, c, None)
+        self.clone().insert_at(after, c, None)
     }
 
-    fn insert_at(&self, after: VertexId, c: Coord, along: Option<f64>) -> Option<(GeometryZ, Inserted)> {
+    /// [`GeometryZ::insert_vertex`] in place, `along` of the way along the edge where that is known.
+    fn insert_at(mut self, after: VertexId, c: Coord, along: Option<f64>) -> Option<(GeometryZ, Inserted)> {
         if self.kind() == GeometryType::Point {
             return None;
         }
         let (has_z, has_m) = (self.has_z, self.has_m);
-        let mut g = self.clone();
-        let (path, ring) = g.path_mut(after.part, after.ring)?;
+        let (path, ring) = self.path_mut(after.part, after.ring)?;
         if after.index >= open_len(path, ring) {
             return None;
         }
@@ -316,7 +321,7 @@ impl GeometryZ {
         };
         let vertex = CoordZ { x: c.x, y: c.y, z: interp(has_z, from.z, to.map(|to| to.z)), m: interp(has_m, from.m, to.map(|to| to.m)) };
         path.insert(after.index + 1, vertex);
-        Some((g, given))
+        Some((self, given))
     }
 
     /// A copy without a vertex, refused as [`Geometry::delete_vertex`] refuses. The other
@@ -416,7 +421,7 @@ mod tests {
         let z = GeometryZ::of(&line);
         let shapes = |(a, b, given): (GeometryZ, GeometryZ, Inserted)| (a.into_shape().unwrap(), b.into_shape().unwrap(), given);
         let m_of = |shape: &Shape| shape.zm().and_then(Zm::m).unwrap().to_vec();
-        let (a, b, given) = shapes(z.cut_line(VertexId::new(1, 0, 0), c(2.5, 0.0), None, None).unwrap());
+        let (a, b, given) = shapes(z.clone().cut_line(VertexId::new(1, 0, 0), c(2.5, 0.0), None, None).unwrap());
         assert_eq!(a.geometry(), &Geometry::Line(vec![parts[0].clone(), vec![c(0.0, 0.0), c(2.5, 0.0)]]));
         assert_eq!(b.geometry(), &Geometry::Line(vec![vec![c(2.5, 0.0), c(10.0, 0.0), c(10.0, 10.0)], parts[2].clone()]));
         assert_eq!((z_of(&a), z_of(&b)), (vec![1.0, 2.0, 100.0, 125.0], vec![125.0, 200.0, 300.0, 7.0, 8.0]));
@@ -424,15 +429,15 @@ mod tests {
         assert_eq!(m_of(&b)[..2], [4.5, 12.0]);
         assert_eq!(given, Inserted { interpolated: true, missing: false });
         // Explicit edge fraction overrides Euclidean xy ratio (e.g. Web Mercator midpoint).
-        let (a, b, given) = shapes(z.cut_line(VertexId::new(1, 0, 0), c(2.5, 0.0), Some(0.5), None).unwrap());
+        let (a, b, given) = shapes(z.clone().cut_line(VertexId::new(1, 0, 0), c(2.5, 0.0), Some(0.5), None).unwrap());
         assert_eq!((z_of(&a), z_of(&b)), (vec![1.0, 2.0, 100.0, 150.0], vec![150.0, 200.0, 300.0, 7.0, 8.0]));
         assert_eq!(given, Inserted { interpolated: true, missing: false });
         // At a vertex both have its own.
-        let (a, b, given) = shapes(z.cut_line(VertexId::new(1, 0, 0), c(10.0, 0.0), None, Some(1)).unwrap());
+        let (a, b, given) = shapes(z.clone().cut_line(VertexId::new(1, 0, 0), c(10.0, 0.0), None, Some(1)).unwrap());
         assert_eq!((z_of(&a), z_of(&b)), (vec![1.0, 2.0, 100.0, 200.0], vec![200.0, 300.0, 7.0, 8.0]));
         assert_eq!(given, Inserted { interpolated: false, missing: false });
         // Beside a vertex without a measure the cut has none.
-        let (a, _, given) = shapes(z.cut_line(VertexId::new(1, 0, 1), c(10.0, 5.0), None, None).unwrap());
+        let (a, _, given) = shapes(z.clone().cut_line(VertexId::new(1, 0, 1), c(10.0, 5.0), None, None).unwrap());
         assert!(z_of(&a)[4] == 250.0 && m_of(&a)[4].is_nan());
         assert_eq!(given, Inserted { interpolated: true, missing: true });
         // A vertex straight above another isn't the same one; one repeated outright is.
@@ -443,11 +448,14 @@ mod tests {
                 .unwrap(),
         );
         assert_eq!(z_of(&b), [5.0, 40.0, 41.0]);
-        assert!(z.cut_line(VertexId::new(3, 0, 0), c(0.0, 0.0), None, None).is_none());
-        assert!(z.cut_line(VertexId::new(3, 0, 0), c(0.0, 0.0), None, Some(0)).is_none());
-        assert!(z.cut_line(VertexId::new(1, 0, 0), c(0.0, 0.0), None, Some(9)).is_none());
-        assert!(z.cut_line(VertexId::new(1, 0, 2), c(10.0, 12.0), None, None).is_none(), "no edge after the last vertex");
-        assert!(z.cut_line(VertexId::new(1, 1, 0), c(10.0, 0.0), None, Some(1)).is_none(), "lines have only ring 0");
+        assert!(z.clone().cut_line(VertexId::new(3, 0, 0), c(0.0, 0.0), None, None).is_none());
+        assert!(z.clone().cut_line(VertexId::new(3, 0, 0), c(0.0, 0.0), None, Some(0)).is_none());
+        assert!(z.clone().cut_line(VertexId::new(1, 0, 0), c(0.0, 0.0), None, Some(9)).is_none());
+        assert!(z.clone().cut_line(VertexId::new(1, 0, 2), c(10.0, 12.0), None, None).is_none(), "no edge after the last vertex");
+        for end in [0, 2, usize::MAX] {
+            assert!(z.clone().cut_line(VertexId::new(1, 0, 0), c(0.0, 0.0), None, Some(end)).is_none(), "nothing to cut at {end}");
+        }
+        assert!(z.clone().cut_line(VertexId::new(1, 1, 0), c(10.0, 0.0), None, Some(1)).is_none(), "lines have only ring 0");
         assert!(GeometryZ::of(&Shape::flat(square())).cut_line(VertexId::new(0, 0, 0), c(1.0, 0.0), None, None).is_none(), "only a line");
     }
 

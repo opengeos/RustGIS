@@ -123,8 +123,7 @@ you edit the value or choose units; click **Apply elevation** to apply the new i
   points (text graphics included) as they are: with only points selected they change nothing, say
   so, and add no undo step. Edit › Tools lists every editing tool. In a layer held in a projected
   system (UTM, a national grid; not Web Mercator, another world projection or a geographic system),
-  Move, Rotate
-  and Scale work in the layer's own coordinates, as the analysis tools do: Move steps the distances
+  Move, Rotate and Scale work in the layer's own coordinates, as the analysis tools do: Move steps the distances
   east and north along its grid, measured flat in its unit (so in UTM a kilometre on the grid is
   between about 0.999 and 1.0004 km on the ground, and its north is grid north; Ground to grid below
   corrects ground distances and directions to it), following the system's axes when they point west,
