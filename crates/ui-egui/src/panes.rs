@@ -10430,7 +10430,9 @@ fn raster_symbology(app: &mut RustGisApp, ui: &mut Ui, l: &Layer, t: &Tokens) {
             ui.horizontal(|ui| {
                 if ui
                     .checkbox(&mut scaled, tl!("Adjust Z factor to the scale"))
-                    .on_hover_text(tl!("The Z factor grows as the map zooms out, so the relief doesn't flatten"))
+                    .on_hover_text(tl!(
+                        "The Z factor grows as the map zooms out, so the relief doesn't flatten. Turning it off forgets a power and pixel factor set by a command"
+                    ))
                     .changed()
                 {
                     relief_edit(app, l.id, |p| p["zScaling"] = json!(if scaled { "adjusted" } else { "none" }));

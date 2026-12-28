@@ -2538,8 +2538,8 @@ as set, as their grids are worked out once over the whole raster. `"none"` or `n
 lights with the Z factor at every scale; `zPower` and `zPixelFactor` are refused without `"adjusted"`,
 and a left-out number keeps the layer's. A relief preset keeps the setting, and a project that
 sets it needs `shaded-relief-z-scaling`. In the Shaded Relief panel, **Adjust Z factor to the scale**
-turns it on and off, with the Z factor of the current view beside it; the power and the pixel factor
-are set by the command.
+turns it on with the default power and pixel factor and off again, with the Z factor of the current
+view beside it. The command sets other numbers, which turning it off forgets.
 
 **Tones**, on a grey Shaded Relief layer (`raster.symbology` `"tones": {"shadow", "flat", "highlight"}`),
 choose the three greys of the relief as colors: the **flat** tone is flat ground (default white), the

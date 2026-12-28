@@ -2625,7 +2625,7 @@ fn renderer_alpha(r: &Raster, renderer: &RasterRenderer) -> Option<usize> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use rustgis_data::raster::{ColorHint, Crs, GeoTransform};
     use rustgis_geom::lonlat_to_merc;
     use rustgis_map::Camera;
@@ -3462,7 +3462,7 @@ mod tests {
     }
 
     /// A Shaded Relief without a ramp or rock, lit from `azimuth` and `altitude`.
-    fn grey_relief(azimuth: f64, altitude: f64, z_factor: f64, shadow: f64, sky: f64) -> RasterRenderer {
+    pub(crate) fn grey_relief(azimuth: f64, altitude: f64, z_factor: f64, shadow: f64, sky: f64) -> RasterRenderer {
         RasterRenderer::ShadedRelief {
             band: 0,
             ramp: None,
