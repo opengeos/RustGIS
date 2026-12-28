@@ -58,7 +58,7 @@ fn said(block: &CrsBlock) -> Json {
         "unitToMetre": axis.to_meter,
         "direction": if axis.down { "down" } else { "up" },
     });
-    match block.epsg() {
+    match block.epsg().filter(|code| CrsBlock::of_epsg(*code).is_some()) {
         Some(code) => out["code"] = format!("EPSG:{code}").into(),
         None => out["projjson"] = block.projjson().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default(),
     }
@@ -281,6 +281,23 @@ mod tests {
             add(&mut gj, &ds, &ds, rd_nap, Asked::default());
             gj["crs"] = crate::asked_crs::member(rd_nap);
             let vc = gj.get("verticalCrs").expect("different unit must include verticalCrs");
+            assert!(vc.get("code").is_none() && vc.get("projjson").is_some(), "{code}: {vc}");
+            let back = read(&gj, "back").unwrap().0;
+            assert_eq!(back.crs_block, Some(block), "{code}");
+        }
+
+        // A readable vertical definition whose EPSG id the registry doesn't resolve as a vertical
+        // system (unknown or horizontal code) is emitted as projjson so plugin returns round-trip.
+        for code in [0u32, 4326u32] {
+            let mut unreg = nap_json.clone();
+            unreg["id"] = json!({"authority": "EPSG", "code": code});
+            let block = CrsBlock::vertical(&unreg.to_string()).unwrap();
+            let mut ds = layer(zm(), Some(block.clone()));
+            ds.crs = Some(Crs::Epsg(32631));
+            let mut gj = crate::io::to_geojson(&ds);
+            add(&mut gj, &ds, &ds, rd_nap, Asked::default());
+            gj["crs"] = crate::asked_crs::member(rd_nap);
+            let vc = gj.get("verticalCrs").expect("unresolvable EPSG code must include verticalCrs");
             assert!(vc.get("code").is_none() && vc.get("projjson").is_some(), "{code}: {vc}");
             let back = read(&gj, "back").unwrap().0;
             assert_eq!(back.crs_block, Some(block), "{code}");

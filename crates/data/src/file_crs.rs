@@ -172,14 +172,19 @@ mod tests {
         assert_eq!((file.epsg(), left_out), (rd_nap, None));
         // Without a code it can't be written beside another system, which the export says.
         let (file, left_out) = written(&feet);
-        assert!(file.epsg() != rd_nap && !file.says(&nap));
-        assert_eq!(left_out, (!file.says(&feet)).then_some(crate::loss::LossCode::DroppedVerticalCrs));
-        // Nor are they read as in metres from a text that gives the code.
+        assert_eq!((file.epsg(), left_out), (rd.epsg(), Some(crate::loss::LossCode::DroppedVerticalCrs)));
+        assert!(!file.says(&nap) && !file.says(&feet));
+        let axis = feet.vertical_axis().expect("feet are kept as a readable vertical system");
+        assert!((axis.to_meter - 0.3048).abs() < 1e-9);
+        // Nor are they read as in metres from a WKT that gives the code: terrio-crs doesn't write
+        // PROJJSON for an uncoded vertical WKT, so the reader records unknown and keeps the notice.
         let coded = wkt::to_wkt(rd).unwrap();
         let coded = format!(
             r#"COMPD_CS["RD + NAP in feet",{coded},VERT_CS["NAP height",VERT_DATUM["Normaal Amsterdams Peil",2005],UNIT["foot",0.3048],AXIS["Gravity-related height",UP],AUTHORITY["EPSG","5709"]]]"#
         );
-        let read = wkt::vertical_recorded(&coded, Some(rd), &mut Default::default()).unwrap();
-        assert!(!read.same_system(&nap) && read.vertical_axis().is_none_or(|axis| (axis.to_meter - 0.3048).abs() < 1e-9), "{read:?}");
+        let mut notes = wkt::vertical_note(&coded).into_iter().collect();
+        let read = wkt::vertical_recorded(&coded, Some(rd), &mut notes).unwrap();
+        assert_eq!(read, CrsBlock::unknown());
+        assert!(notes.iter().any(|note| note.loss == Some(crate::loss::LossCode::DroppedVerticalCrs)), "{notes:?}");
     }
 }
