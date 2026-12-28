@@ -2691,10 +2691,13 @@ fn open_guard_refuses_a_protected_source_beside_an_approved_destination() {
     let swap = Swap::fresh("protected-both", "sites.geojson", GEOJSON.as_bytes());
     let source = swap.protected.join("private.shp");
     add_streamed_shapefile(&mut s, &source, "Private");
-    let out = swap.protected.join("out.shp");
-    let error = run_approved(&mut s, &Call::command("share.exportLayer", json!({"layer": "Private", "path": out}))).unwrap_err();
-    assert!(error.contains(&refusal_at(&source, YOURSELF)), "{error}");
-    assert!(!out.exists());
+    // Not even when it is called as the destination is.
+    for name in ["out.shp", "out.geojson", "private.geojson"] {
+        let out = swap.protected.join(name);
+        let error = run_approved(&mut s, &Call::command("share.exportLayer", json!({"layer": "Private", "path": out}))).unwrap_err();
+        assert!(error.contains(&refusal_at(&source, YOURSELF)), "{name}: {error}");
+        assert!(!out.exists());
+    }
 }
 
 /// Export Features leaves its destination as the named file, so an approved protected destination
