@@ -2124,8 +2124,28 @@ impl PostgisSource {
         let Some(body) = row_wkb(r) else { return Ok(None) };
         let Some((geometry, part)) = wkb::decode_parts(body) else { return Ok(None) };
         let (shape, infinite) = wkb::shape(geometry, body)?;
-        let attrs = self
-            .info
+        let attrs = self.row_attrs(r, unread);
+        // A negative key keeps its bits: still one id per row, and the same on every read.
+        Ok(Some((Feature::with_shape(id.cast_unsigned(), Some(shape), attrs), Lost { part, infinite })))
+    }
+
+    /// Reads back a saved row, allowing a NULL geometry so attribute-only inserts into a nullable
+    /// column and triggers that clear a geometry decode cleanly instead of rolling back.
+    fn readback_feature(&self, r: &postgres::Row, unread: &mut Vec<usize>) -> Result<Option<(Feature, Lost)>> {
+        let Some(id) = r.try_get::<_, Option<i64>>(0).ok().flatten() else { return Ok(None) };
+        let (shape, lost) = match row_wkb(r) {
+            Some(body) => {
+                let Some((geometry, part)) = wkb::decode_parts(body) else { return Ok(None) };
+                let (shape, infinite) = wkb::shape(geometry, body)?;
+                (Some(shape), Lost { part, infinite })
+            }
+            None => (None, Lost::default()),
+        };
+        Ok(Some((Feature::with_shape(id.cast_unsigned(), shape, self.row_attrs(r, unread)), lost)))
+    }
+
+    fn row_attrs(&self, r: &postgres::Row, unread: &mut Vec<usize>) -> Vec<Value> {
+        self.info
             .fields
             .iter()
             .enumerate()
@@ -2143,9 +2163,7 @@ impl PostgisSource {
                 }
                 .unwrap_or(Value::Null)
             })
-            .collect();
-        // A negative key keeps its bits: still one id per row, and the same on every read.
-        Ok(Some((Feature::with_shape(id.cast_unsigned(), Some(shape), attrs), Lost { part, infinite })))
+            .collect()
     }
 
     /// The table's spatial index on the column, if it has one (a view has none of its own).
@@ -2481,6 +2499,15 @@ fn text_in_zone(v: crate::ValueRef<'_>, field: &Field, column: &str) -> Option<S
 /// save then takes back what the column holds ([`Saved::moments`]).
 fn becomes_a_moment(v: &Value, column: &str) -> bool {
     holds_moments(column) && matches!(v, Value::DateTime(t) if t.offset().is_none())
+}
+
+/// The UTC instant that [`text_in_zone`] sends for an unzoned date-time in `field` (assuming UTC
+/// when `field` has no zone, matching the session's `TimeZone = 'UTC'`).
+fn expected_moment(v: crate::ValueRef<'_>, field: Option<&Field>) -> Option<crate::date::DateTime> {
+    let wall = unzoned(v)?;
+    let secs = field.and_then(|f| f.zone).map_or(0, |z| z.offset(wall.micros()).0);
+    let utc = wall.micros().checked_sub(secs.checked_mul(1_000_000)?)?;
+    crate::date::DateTime::with_offset(utc, 0)
 }
 
 /// What the columns of `asked` (the layer's fields) hold, from a row that returns each as text in
@@ -2853,20 +2880,22 @@ impl PostgisSource {
 
             // Updates: the columns whose values differ from the rows as they are (as they were
             // read, since their versions match).
-            let mut written = std::collections::HashMap::new();
+            struct Written<'a> {
+                sent: &'a Feature,
+                row: super::edits::SavedRow,
+                left_out: Option<(bool, bool)>,
+                wrote_geom: bool,
+                prior_wkb: Option<Option<(usize, u64)>>,
+                prior_zm: (bool, bool),
+                storable_dims: (bool, bool),
+                asked: Vec<usize>,
+            }
+            let mut written: std::collections::HashMap<i64, Written<'_>> = std::collections::HashMap::new();
             // As checked above, so it converts; were it not to, nothing is saved (rolled back),
             // the row given as a conflict, rather than writing it unconverted.
             let encode = |g: &crate::Geometry, zm: Option<&Zm>| {
-                if let Some(both) = heights.as_ref().and_then(|heights| heights.to_table(g, zm)) {
-                    let (g, zm) = both.ok()?;
-                    return Some(wkb::encode_with(&g, Some(&zm)));
-                }
-                let placed = match &to_table {
-                    Some(to) => std::borrow::Cow::Owned(to.whole_geometry(g)?),
-                    None => std::borrow::Cow::Borrowed(g),
-                };
-                // Converted vertex by vertex: its heights and measures are still one for each.
-                zm.is_none_or(|zm| zm.vertices() == placed.coord_count()).then(|| wkb::encode_with(&placed, zm))
+                let (placed, placed_zm) = place_for_table(heights.as_ref(), to_table.as_ref(), g, zm)?;
+                Some(wkb::encode_with(&placed, placed_zm.as_deref()))
             };
             let ids: Vec<i64> = edits.updates.iter().map(|(f, _)| f.id.cast_signed()).collect();
             // In the system the edits are in, so an unchanged geometry compares equal.
@@ -2884,9 +2913,12 @@ impl PostgisSource {
             let current: Result<std::collections::HashMap<u64, Stored>> = t
                 .query(format!("SELECT {} FROM {from} WHERE {k} = ANY($1::int8[])", cols.join(", ")).as_str(), &[&ids])?
                 .iter()
-                .filter_map(|r| self.feature(r, &mut Vec::new()).transpose())
+                .filter_map(|r| {
+                    let wkb = wkb_fingerprint(row_wkb(r));
+                    self.feature(r, &mut Vec::new()).transpose().map(|read| read.map(|decoded| (decoded, wkb)))
+                })
                 .map(|read| {
-                    let (mut f, lost) = read?;
+                    let ((mut f, lost), wkb) = read?;
                     // In the edits' system; one that can't be converted there differs, and the
                     // edit's is written.
                     let has = has_zm(f.as_row().zm());
@@ -2927,7 +2959,7 @@ impl PostgisSource {
                     } else if let Some(to) = &to_held {
                         f.geometry = f.geometry.as_ref().and_then(|g| to.whole_geometry(g));
                     }
-                    Ok((f.id, Stored { row: f, as_flat, part: lost.part, has }))
+                    Ok((f.id, Stored { row: f, as_flat, part: lost.part, has, wkb }))
                 })
                 .collect();
             let current = match current {
@@ -2969,7 +3001,8 @@ impl PostgisSource {
                 let given = f.as_row().zm();
                 let stored = was.map_or((false, false), |w| w.has);
                 let dims = holds.of(stored, given);
-                let zm = match storable(given, dims.unwrap_or((true, true))) {
+                let storable_dims = dims.unwrap_or((true, true));
+                let zm = match storable(given, storable_dims) {
                     Ok(zm) => zm,
                     Err(e) => return Ok(Err(e)),
                 };
@@ -2984,7 +3017,7 @@ impl PostgisSource {
                 let mut params: Vec<Param> = Vec::new();
                 for tg in &targets {
                     let value = f.attrs.get(tg.field).unwrap_or(&Value::Null);
-                    if was.and_then(|w| w.row.attrs.get(tg.read)) == Some(value) {
+                    if was.and_then(|w| w.row.attrs.get(tg.read)).is_some_and(|old| super::edits::same_value(old.view(), value.view())) {
                         continue;
                     }
                     count_offset(&mut saved, tg.field, tg.zoned.zone, &tg.ty, value.view());
@@ -3000,6 +3033,7 @@ impl PostgisSource {
                 if f.geometry.is_none() && was.is_some_and(|w| w.part && w.row.geometry.is_some()) {
                     return Ok(Err(format!("{}: {}", self.table.label(), super::edits::parts_refused(&what(0, true, f)))));
                 }
+                let mut wrote_geom = false;
                 if let Some(g) = &f.geometry
                     && reshaped
                 {
@@ -3024,9 +3058,10 @@ impl PostgisSource {
                     let Some(bytes) = encode(g, zm.as_deref()) else { return Ok(Ok(Err(vec![Conflict::Changed(f.id)]))) };
                     params.push(Box::new(bytes));
                     sets.push(format!("{column} = {}", self.geometry_in(params.len(), own)));
+                    wrote_geom = true;
                 }
                 if sets.is_empty() {
-                    // Only a row we don't write still needs a reload to see its stored Z and M.
+                    // Nothing written to the database, so the stored Z/M and local left-out Z/M stay as they are.
                     if f.geometry.is_some() && given.is_none() && stored != (false, false) {
                         saved.zm_kept += 1;
                     }
@@ -3036,17 +3071,27 @@ impl PostgisSource {
                 }
                 params.push(Box::new(f.id.cast_signed()));
                 let sql = format!("UPDATE {from} SET {} WHERE {k} = ${}::int8", sets.join(", "), params.len());
-                let mut moments = Vec::new();
                 if back.is_empty() {
                     t.execute(sql.as_str(), &refs(&params))?;
-                } else if let Some(r) = t.query_opt(format!("{sql} RETURNING {}", back.join(", ")).as_str(), &refs(&params))? {
-                    moments = match moments_held(&r, 0, &asked) {
-                        Ok(held) => held,
-                        Err(field) => return Ok(Err(self.moment_refused(&what(0, true, f), fields.get(field)))),
-                    };
+                } else if let Some(r) = t.query_opt(format!("{sql} RETURNING {}", back.join(", ")).as_str(), &refs(&params))?
+                    && let Err(field) = moments_held(&r, 0, &asked)
+                {
+                    return Ok(Err(self.moment_refused(&what(0, true, f), fields.get(field))));
                 }
                 saved.updated += 1;
-                written.insert(f.id.cast_signed(), (f, left_out, super::edits::SavedRow::Updated(f.id), moments));
+                written.insert(
+                    f.id.cast_signed(),
+                    Written {
+                        sent: f,
+                        row: super::edits::SavedRow::Updated(f.id),
+                        left_out,
+                        wrote_geom,
+                        prior_wkb: Some(was.and_then(|w| w.wkb)),
+                        prior_zm: stored,
+                        storable_dims,
+                        asked,
+                    },
+                );
             }
 
             drop(current);
@@ -3075,10 +3120,13 @@ impl PostgisSource {
                     values.push(format!("CAST(${}::text AS {})", params.len(), tg.ty));
                 }
                 let mut left_out = None;
+                let mut storable_dims = (true, true);
+                let mut wrote_geom = false;
                 if let Some(g) = &f.geometry {
                     let given = f.as_row().zm();
                     let dims = holds.of((false, false), given);
-                    let zm = match storable(given, dims.unwrap_or((true, true))) {
+                    storable_dims = dims.unwrap_or((true, true));
+                    let zm = match storable(given, storable_dims) {
                         Ok(zm) => zm,
                         Err(e) => return Ok(Err(e)),
                     };
@@ -3093,6 +3141,7 @@ impl PostgisSource {
                     params.push(Box::new(bytes));
                     names.push(column.clone());
                     values.push(self.geometry_in(params.len(), own));
+                    wrote_geom = true;
                 }
                 let sql = if names.is_empty() {
                     format!("INSERT INTO {from} DEFAULT VALUES RETURNING {back}")
@@ -3101,12 +3150,23 @@ impl PostgisSource {
                 };
                 let r = t.query_one(sql.as_str(), &refs(&params))?;
                 let id: i64 = r.try_get(0)?;
-                let held = match moments_held(&r, 1, &asked) {
-                    Ok(held) => held,
-                    Err(field) => return Ok(Err(self.moment_refused(&what(n, false, f), fields.get(field)))),
-                };
+                if let Err(field) = moments_held(&r, 1, &asked) {
+                    return Ok(Err(self.moment_refused(&what(n, false, f), fields.get(field))));
+                }
                 saved.inserted.push((f.id, id.cast_unsigned()));
-                written.insert(id, (f, left_out, super::edits::SavedRow::Inserted(n), held));
+                written.insert(
+                    id,
+                    Written {
+                        sent: f,
+                        row: super::edits::SavedRow::Inserted(n),
+                        left_out,
+                        wrote_geom,
+                        prior_wkb: None,
+                        prior_zm: (false, false),
+                        storable_dims,
+                        asked,
+                    },
+                );
             }
 
             let gone: Vec<i64> = edits.deletes.iter().map(|(k, _)| k.cast_signed()).collect();
@@ -3114,13 +3174,15 @@ impl PostgisSource {
                 saved.deleted =
                     usize::try_from(t.execute(format!("DELETE FROM {from} WHERE {k} = ANY($1::int8[])").as_str(), &[&gone])?).unwrap_or(0);
             }
-            // Read the final rows with their versions, after all statements and their triggers.
-            // Stream them and keep only differences until the transaction commits.
+            // Read the final rows with their versions, after all statements and triggers (including
+            // deferred constraint triggers). Stream them and keep only differences until commit.
             if !written.is_empty() {
                 use postgres::fallible_iterator::FallibleIterator;
+                t.execute("SET CONSTRAINTS ALL IMMEDIATE", &[])?;
                 let keys: Vec<i64> = written.keys().copied().collect();
+                let g = self.table.geom();
                 let sql = format!(
-                    "SELECT {}, xmin::text::int8 FROM {from} WHERE {k} = ANY($1::int8[]) AND {}",
+                    "SELECT {}, xmin::text::int8 FROM {from} WHERE {k} = ANY($1::int8[]) AND ({g} IS NULL OR ({}))",
                     cols.join(", "),
                     self.filter(false)
                 );
@@ -3135,52 +3197,103 @@ impl PostgisSource {
                     }
                     let id: i64 = r.try_get(0)?;
                     let version = r.try_get(cols.len())?;
-                    let Some((sent, left_out, saved_row, moments)) = written.remove(&id) else {
+                    let Some(w) = written.remove(&id) else {
                         return Ok(Err(format!("{}: unexpected row {id} after writing. Nothing was saved", self.table.label())));
                     };
-                    let (mut row, lost) = match self.feature(&r, &mut unread) {
+                    let after_wkb = wkb_fingerprint(row_wkb(&r));
+                    let (mut row, lost) = match self.readback_feature(&r, &mut unread) {
                         Ok(Some(decoded)) => decoded,
                         Ok(None) => return Ok(Err(format!("{}: can't read row {id} back. Nothing was saved", self.table.label()))),
                         Err(e) => return Ok(Err(e.to_string())),
                     };
-                    // RETURNING may precede the final values of AFTER triggers. Keep its
-                    // time-zone readback only where it agrees with the row now stored.
-                    for (field, moment) in moments {
-                        if mapped.iter().position(|i| *i == Some(field)).and_then(|i| row.attrs.get(i)) == Some(&Value::DateTime(moment)) {
-                            saved.moments.push((saved_row, field, moment));
+                    // Keep the moment readback only when the final stored value matches the
+                    // submitted wall-clock time normalized to its field's zone, so trigger or
+                    // column changes still report `changed.database`.
+                    for field in w.asked {
+                        let sent_val = w.sent.attrs.get(field).unwrap_or(&Value::Null);
+                        if let Some(expected) = expected_moment(sent_val.view(), fields.get(field))
+                            && mapped.iter().position(|i| *i == Some(field)).and_then(|i| row.attrs.get(i)) == Some(&Value::DateTime(expected))
+                        {
+                            saved.moments.push((w.row, field, expected));
                         }
                     }
-                    // Read back in the layer's coordinate and height systems, the same as the
-                    // comparison before writing. A failed conversion rolls the save back.
-                    let at_heights = row.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, row.as_row().zm()));
-                    if let Some(both) = at_heights {
-                        let Ok((g, zm)) = both else {
-                            return Ok(Err(format!("row {id}: can't convert the saved geometry to {} with its heights. Nothing was saved", held.label())));
+                    // Compare in the table's coordinate/height system before converting back to
+                    // `held`, avoiding false `changed.database` notices from projection round trips
+                    // or unchanged stored Z/M on attribute-only updates.
+                    let moved = if !w.wrote_geom {
+                        if let Some(prior_fp) = w.prior_wkb {
+                            let changed = after_wkb != prior_fp;
+                            if !changed {
+                                if w.sent.geometry.is_some() && w.sent.as_row().zm().is_none() && w.prior_zm != (false, false) {
+                                    saved.zm_kept += 1;
+                                }
+                                zm_left_out += usize::from(w.left_out.is_some());
+                            }
+                            changed
+                        } else {
+                            row.geometry.is_some()
+                        }
+                    } else {
+                        let storable_zm = match storable(w.sent.as_row().zm(), w.storable_dims) {
+                            Ok(zm) => zm,
+                            Err(e) => return Ok(Err(e)),
                         };
-                        (row.geometry, row.zm) = (Some(g), Some(Box::new(zm)));
-                    } else if let Some(to) = &to_held {
-                        row.geometry = row.geometry.as_ref().and_then(|g| to.whole_geometry(g));
-                        if row.geometry.is_none() {
-                            return Ok(Err(format!("row {id}: can't convert the saved geometry to {}. Nothing was saved", held.label())));
+                        let same = if own {
+                            w.sent
+                                .geometry
+                                .as_ref()
+                                .and_then(|g| place_for_table(heights.as_ref(), to_table.as_ref(), g, storable_zm.as_deref()))
+                                .is_some_and(|(exp_g, exp_zm)| {
+                                    row.geometry.as_ref() == Some(exp_g.as_ref()) && row.zm() == exp_zm.as_deref()
+                                })
+                        } else {
+                            matches!((&row.geometry, &w.sent.geometry), (Some(a), Some(b)) if crate::row_access::same_places(a, b))
+                                && row.zm() == storable_zm.as_deref()
+                        };
+                        if same {
+                            zm_left_out += usize::from(w.left_out.is_some());
+                        }
+                        !same
+                    };
+                    if moved {
+                        // Convert changed geometries into the layer's coordinate and height
+                        // systems; a failed conversion rolls the save back.
+                        let at_heights = row.geometry.as_ref().and_then(|g| heights.as_ref()?.to_held(g, row.as_row().zm()));
+                        if let Some(both) = at_heights {
+                            let Ok((g, zm)) = both else {
+                                return Ok(Err(format!(
+                                    "row {id}: can't convert the saved geometry to {} with its heights. Nothing was saved",
+                                    held.label()
+                                )));
+                            };
+                            (row.geometry, row.zm) = (Some(g), Some(Box::new(zm)));
+                        } else if let Some(to) = &to_held
+                            && let Some(g) = row.geometry.as_ref()
+                        {
+                            let Some(converted) = to.whole_geometry(g) else {
+                                return Ok(Err(format!(
+                                    "row {id}: can't convert the saved geometry to {}. Nothing was saved",
+                                    held.label()
+                                )));
+                            };
+                            row.geometry = Some(converted);
                         }
                     }
-                    parts += usize::from(lost.part);
-                    saved.read_notes.count_infinite_zm(lost.infinite.into());
-                    saved.versions.push((row.id, version));
-                    if let Some(left_out) = left_out {
-                        // Only promise that a value stayed in the layer if its vertex is still there.
-                        zm_left_out += usize::from(row.take_left_out_zm(sent.as_row(), left_out, true).stays);
+                    if w.wrote_geom || moved {
+                        parts += usize::from(lost.part);
+                        saved.read_notes.count_infinite_zm(lost.infinite.into());
                     }
+                    saved.versions.push((row.id, version));
                     // A new feature already takes its saved key, including a sequence default.
-                    let assigned = if now.contains_key(&id) { None } else { key_field };
-                    if let Some(change) = stored_change(row, sent, &mapped, assigned) {
+                    let assigned = matches!(w.row, super::edits::SavedRow::Inserted(_)).then_some(key_field).flatten();
+                    if let Some(change) = stored_change(row, w.sent, &mapped, assigned, moved) {
                         let Some(left) = remaining.checked_sub(change.bytes() as u64) else {
                             return Ok(Err(
                                 "The changes read back need too much memory. Nothing was saved. Save fewer edits at a time".into()
                             ));
                         };
                         remaining = left;
-                        saved.read_back.insert(id.cast_unsigned(), change);
+                        saved.read_back.insert(w.row, change);
                     }
                 }
                 if let Some(id) = written.keys().next() {
@@ -3233,15 +3346,45 @@ impl PostgisSource {
     }
 }
 
+/// Converts a feature's geometry and heights/measures into the table's coordinate and height
+/// systems for writing and exact pre-`to_held` readback comparison.
+fn place_for_table<'a>(
+    heights: Option<&TableHeights>,
+    to_table: Option<&crate::raster::Reprojection>,
+    g: &'a crate::Geometry,
+    zm: Option<&'a Zm>,
+) -> Option<(std::borrow::Cow<'a, crate::Geometry>, Option<std::borrow::Cow<'a, Zm>>)> {
+    if let Some(both) = heights.and_then(|heights| heights.to_table(g, zm)) {
+        let (g, zm) = both.ok()?;
+        return Some((std::borrow::Cow::Owned(g), Some(std::borrow::Cow::Owned(zm))));
+    }
+    let placed = match to_table {
+        Some(to) => std::borrow::Cow::Owned(to.whole_geometry(g)?),
+        None => std::borrow::Cow::Borrowed(g),
+    };
+    // Converted vertex by vertex: its heights and measures are still one for each.
+    zm.is_none_or(|zm| zm.vertices() == placed.coord_count()).then_some((placed, zm.map(std::borrow::Cow::Borrowed)))
+}
+
+/// Compact fingerprint of a row's WKB bytes so attribute-only updates can tell whether a trigger
+/// altered the geometry without retaining a second copy of the geometry.
+fn wkb_fingerprint(body: Option<&[u8]>) -> Option<(usize, u64)> {
+    use std::hash::{Hash, Hasher};
+    let body = body?;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut h);
+    Some((body.len(), h.finish()))
+}
+
 /// Match by name through `mapped`, including computed columns. Fields found only in the layer stay as they are.
-fn stored_change(row: Feature, sent: &Feature, mapped: &[Option<usize>], assigned: Option<usize>) -> Option<StoredChange> {
-    let moved = row.geometry != sent.geometry || row.zm() != sent.zm();
+fn stored_change(row: Feature, sent: &Feature, mapped: &[Option<usize>], assigned: Option<usize>, moved: bool) -> Option<StoredChange> {
     let (_, shape, attrs) = row.into_shape_parts();
-    let shape = shape.filter(|_| moved);
+    let shape = moved.then_some(shape);
     let mut values = Vec::new();
     for (field, value) in mapped.iter().zip(attrs) {
         let Some(i) = *field else { continue };
-        if Some(i) != assigned && sent.attrs.get(i) != Some(&value) {
+        let sent_value = sent.attrs.get(i).unwrap_or(&Value::Null);
+        if Some(i) != assigned && !super::edits::same_value(sent_value.view(), value.view()) {
             values.push((i, value));
         }
     }
@@ -3251,7 +3394,7 @@ fn stored_change(row: Feature, sent: &Feature, mapped: &[Option<usize>], assigne
 impl StoredChange {
     fn bytes(&self) -> usize {
         let bytes = size_of::<Self>()
-            .saturating_add(self.shape.as_ref().map_or(0, crate::Shape::held_bytes))
+            .saturating_add(self.shape.as_ref().and_then(Option::as_ref).map_or(0, crate::Shape::held_bytes))
             .saturating_add(self.values.capacity().saturating_mul(size_of::<(usize, Value)>()));
         self.values.iter().fold(bytes, |n, (_, v)| match v {
             Value::Text(s) => n.saturating_add(s.capacity()),
@@ -3280,6 +3423,8 @@ struct Stored {
     part: bool,
     /// Whether it has heights, and whether it has measures.
     has: (bool, bool),
+    /// Fingerprint of the pre-update WKB bytes read from the table.
+    wkb: Option<(usize, u64)>,
 }
 
 /// Whether `zm` has heights, and whether it has measures.
@@ -4923,7 +5068,7 @@ mod tests {
         let saved = save(&open("flat"), &update("flat", 1, at(1, 7.25, 6.25, Some(3.0), None)));
         assert_eq!(stored("flat", 1), "POINT(7 6)");
         assert_eq!(saved.zm_left_out, 0);
-        assert!(saved.read_back[&1].shape.as_ref().unwrap().zm().is_none());
+        assert!(saved.read_back[&crate::source::edits::SavedRow::Updated(1)].shape.as_ref().unwrap().as_ref().unwrap().zm().is_none());
 
         // A check of three numbers a vertex: each row keeps the kind it has, and a new one takes its own.
         let three = open("three");
@@ -5003,11 +5148,15 @@ mod tests {
             };
             assert_eq!(save(row.clone()).unchanged, 1);
             let Some(Geometry::Point(c)) = row.geometry else { panic!() };
-            assert_eq!(save(at(c.x, c.y, height(&row) + 10.0)).updated, 1);
+            let plain = save(at(c.x, c.y, height(&row) + 10.0));
+            assert_eq!(plain.updated, 1);
+            assert!(plain.read_back.is_empty(), "{:?}", plain.read_back);
             let stored = height(&src.read_editable(None, 10).unwrap().features[0]);
             assert!((stored - z - 10.0 / up).abs() < 1e-3, "{stored}");
             // Edited to the number the table holds, which is another height there.
-            assert_eq!(save(at(c.x, c.y, stored)).updated, 1);
+            let plain2 = save(at(c.x, c.y, stored));
+            assert_eq!(plain2.updated, 1);
+            assert!(plain2.read_back.is_empty(), "{:?}", plain2.read_back);
             let edited = height(&src.read_editable(None, 10).unwrap().features[0]);
             assert!((edited - z - (stored - held_z) / up).abs() < 1e-3, "{edited}");
             // One it can't convert refuses the save.
@@ -5020,9 +5169,11 @@ mod tests {
             // A new feature's heights are converted too.
             let mut added = layer.features.iter().next().unwrap().clone();
             added.id = 2;
-            src.save(&Edits { inserts: vec![added], ..Edits::default() }, &[], HeldIn::of(&layer))
+            let inserted = src
+                .save(&Edits { inserts: vec![added], ..Edits::default() }, &[], HeldIn::of(&layer))
                 .unwrap_or_else(|e| panic!("{e}"))
                 .unwrap();
+            assert!(inserted.read_back.is_empty(), "{:?}", inserted.read_back);
             let new = src.read_editable(None, 10).unwrap().features.into_iter().find(|f| f.id == 2).unwrap();
             assert!((height(&new) - z).abs() < 1e-5, "{}", height(&new));
             // A trigger adjusts the height in the table's units. The final readback belongs
@@ -5039,7 +5190,7 @@ mod tests {
             let saved = save(at(c.x, c.y, held_z + 20.0));
             let actual = height(&src.read_editable(None, 10).unwrap().features.into_iter().find(|f| f.id == 1).unwrap());
             assert!((actual - z - 20.0 / up - 1.0).abs() < 1e-3, "{actual}");
-            let shape = saved.read_back[&1].shape.as_ref().unwrap();
+            let shape = saved.read_back[&crate::source::edits::SavedRow::Updated(1)].shape.as_ref().unwrap().as_ref().unwrap();
             let readback = shape.zm().unwrap().z().unwrap()[0];
             assert!((readback - held_z - 20.0 - up).abs() < 1e-3, "{readback}");
         }
@@ -6016,5 +6167,23 @@ mod tests {
             ip_orders.insert(got);
         }
         assert!(ip_orders.len() > 1, "expected per-host address shuffling across seeds");
+    }
+
+    #[test]
+    fn stored_change_handles_nan_and_cleared_geometry() {
+        let sent = Feature::new(1, None, vec![Value::Float(f64::NAN), Value::Text("a".into())]);
+        let same = Feature::new(1, None, vec![Value::Float(f64::NAN), Value::Text("a".into())]);
+        assert!(stored_change(same, &sent, &[Some(0), Some(1)], None, false).is_none());
+
+        let cleared = Feature::new(1, None, vec![Value::Float(f64::NAN), Value::Text("a".into())]);
+        let change = stored_change(cleared, &sent, &[Some(0), Some(1)], None, true).unwrap();
+        assert_eq!(change.shape, Some(None));
+        assert!(change.values.is_empty());
+
+        let mut field = Field::new("seen", FieldType::DateTime);
+        let wall = Value::DateTime(crate::date::DateTime::parse("2026-01-05T08:00:00").unwrap());
+        assert_eq!(expected_moment(wall.view(), Some(&field)).unwrap().to_string(), "2026-01-05T08:00:00Z");
+        field.zone = crate::Zone::find("America/Chicago");
+        assert_eq!(expected_moment(wall.view(), Some(&field)).unwrap().to_string(), "2026-01-05T14:00:00Z");
     }
 }

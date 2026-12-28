@@ -73,7 +73,7 @@ pub(crate) fn parts_refused(what: &str) -> String {
 }
 
 /// A row a save wrote.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SavedRow {
     /// The first with this feature id, one that was loaded.
     Updated(u64),
@@ -92,8 +92,8 @@ pub struct Saved {
     pub deleted: usize,
     /// The version of each row inserted or updated, as saved.
     pub versions: Vec<(u64, i64)>,
-    /// Differences read back after the writes, by the saved key.
-    pub read_back: std::collections::HashMap<u64, StoredChange>,
+    /// Differences read back after the writes, by the written row.
+    pub read_back: std::collections::HashMap<SavedRow, StoredChange>,
     pub read_notes: crate::loss::Notes,
     /// The layer's fields the table has no column for, which weren't saved.
     pub skipped_fields: Vec<String>,
@@ -129,8 +129,18 @@ pub struct Saved {
 /// What the database stored differently for one feature, in the layer's coordinates and field order.
 #[derive(Debug)]
 pub struct StoredChange {
-    pub shape: Option<crate::Shape>,
+    /// `Some(shape)` when the database stored a different geometry (including `Some(None)` when cleared to NULL).
+    pub shape: Option<Option<crate::Shape>>,
     pub values: Vec<(usize, crate::Value)>,
+}
+
+/// Whether two attribute values are equal, treating two NaNs as equal so an unchanged NaN is not
+/// mistaken for a database edit.
+pub fn same_value(a: crate::ValueRef<'_>, b: crate::ValueRef<'_>) -> bool {
+    match (a, b) {
+        (crate::ValueRef::Float(x), crate::ValueRef::Float(y)) if x.is_nan() && y.is_nan() => true,
+        _ => a == b,
+    }
 }
 
 /// Whether `kept` lacks the heights `given`, and the measures, a missing one (NaN) not counted.

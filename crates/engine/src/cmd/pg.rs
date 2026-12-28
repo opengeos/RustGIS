@@ -173,21 +173,28 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
         let mut changed = 0usize;
         let mut drops = rustgis_data::ZmDrops::default();
         if let Some(l) = s.map_mut().layer_mut(id) {
-            if !saved.moments.is_empty() {
-                use rustgis_data::source::edits::SavedRow;
+            use rustgis_data::source::edits::SavedRow;
+            let needs_updated = saved.moments.iter().any(|(r, ..)| matches!(r, SavedRow::Updated(_)))
+                || saved.read_back.keys().any(|r| matches!(r, SavedRow::Updated(_)));
+            let updated: std::collections::HashMap<u64, usize> = if needs_updated {
                 // The first row of an id is the loaded one, as `Versions::changes` tells them apart.
-                let mut wanted: std::collections::HashSet<u64> =
-                    saved.moments.iter().filter_map(|(r, ..)| if let SavedRow::Updated(id) = r { Some(*id) } else { None }).collect();
-                let updated: std::collections::HashMap<u64, usize> =
-                    l.dataset.features.rows().enumerate().filter(|(_, f)| wanted.remove(&f.id())).map(|(row, f)| (f.id(), row)).collect();
-                for (saved_row, field, moment) in &saved.moments {
-                    let row = match saved_row {
-                        SavedRow::Updated(id) => updated.get(id),
-                        SavedRow::Inserted(n) => rows.get(*n),
-                    };
-                    if let Some(row) = row {
-                        l.dataset.features.set_value(*row, *field, rustgis_data::Value::DateTime(*moment));
-                    }
+                let mut wanted: std::collections::HashSet<u64> = saved
+                    .moments
+                    .iter()
+                    .filter_map(|(r, ..)| if let SavedRow::Updated(id) = r { Some(*id) } else { None })
+                    .chain(saved.read_back.keys().filter_map(|r| if let SavedRow::Updated(id) = r { Some(*id) } else { None }))
+                    .collect();
+                l.dataset.features.rows().enumerate().filter(|(_, f)| wanted.remove(&f.id())).map(|(row, f)| (f.id(), row)).collect()
+            } else {
+                std::collections::HashMap::new()
+            };
+            let row_index = |saved_row: SavedRow| match saved_row {
+                SavedRow::Updated(id) => updated.get(&id).copied(),
+                SavedRow::Inserted(n) => rows.get(n).copied(),
+            };
+            for &(saved_row, field, moment) in &saved.moments {
+                if let Some(row) = row_index(saved_row) {
+                    l.dataset.features.set_value(row, field, rustgis_data::Value::DateTime(moment));
                 }
             }
             for (row, (_, key)) in rows.iter().zip(&saved.inserted) {
@@ -198,20 +205,16 @@ fn save_edits(s: &mut Session, p: &Value) -> CmdResult {
                 }
             }
             let mut moved = false;
-            for i in 0..l.dataset.features.len() {
-                if saved.read_back.is_empty() {
-                    break;
-                }
-                let Some(row) = l.dataset.features.row(i) else { continue };
-                let Some(change) = saved.read_back.remove(&row.id()) else { continue };
+            for (saved_row, change) in saved.read_back.drain() {
+                let Some(i) = row_index(saved_row) else { continue };
                 let mut different = change.shape.is_some();
                 if let Some(shape) = change.shape {
-                    l.dataset.features.set_shape(i, Some(shape), &mut drops);
+                    l.dataset.features.set_shape(i, shape, &mut drops);
                     moved = true;
                 }
                 for (field, value) in change.values {
                     // The moments taken back above already have their own notices.
-                    if l.dataset.features.value(i, field) != value {
+                    if !rustgis_data::source::edits::same_value(l.dataset.features.value(i, field), value.view()) {
                         l.dataset.features.set_value(i, field, value);
                         different = true;
                     }

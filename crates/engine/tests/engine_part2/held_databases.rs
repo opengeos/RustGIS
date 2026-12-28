@@ -827,42 +827,157 @@ fn postgis_readback_plain_text_live() {
     check_postgis_readback("attr_plain", None, (305990.0, 2769990.0, "Maple"));
 }
 
-/// RETURNING sees the BEFORE trigger's value, but a subsequent AFTER trigger restores the
-/// submitted moment. The layer must keep the final value, even when it equals the edit.
+/// RETURNING sees the BEFORE trigger's value, while a subsequent AFTER trigger sets the final
+/// stored moment. Covers an unzoned timestamp changed by BEFORE+AFTER, an unzoned timestamp
+/// restored by AFTER to the submitted UTC instant, and a BEFORE-only shift on an unzoned timestamp.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
 fn postgis_readback_final_moment_live() {
     let Some(mut live) = ExportDb::open(&["final_moment"]) else { return };
     let table = format!("public.{}", live.tables[0]);
-    live.db.batch_execute(&format!(
-        "CREATE TABLE {table} (id int PRIMARY KEY, seen timestamptz, geom geometry(Point, 3826)); \
-         INSERT INTO {table} VALUES (1, '2026-01-01T00:00:00Z', ST_SetSRID(ST_MakePoint(305990, 2769990), 3826)); \
-         CREATE FUNCTION pg_temp.before_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN IF pg_trigger_depth() = 1 THEN NEW.seen := NEW.seen + interval '1 hour'; END IF; RETURN NEW; END $$; \
-         CREATE FUNCTION pg_temp.after_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
-         BEGIN IF pg_trigger_depth() = 1 THEN UPDATE {table} SET seen = '2026-01-02T00:00:00Z' WHERE id = NEW.id; END IF; RETURN NULL; END $$; \
-         CREATE TRIGGER before_moment BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.before_moment(); \
-         CREATE TRIGGER after_moment AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.after_moment();"
-    )).unwrap();
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} (id int PRIMARY KEY, seen timestamptz, geom geometry(Point, 3826)); \
+             INSERT INTO {table} VALUES (1, '2026-01-01T00:00:00Z', ST_SetSRID(ST_MakePoint(305990, 2769990), 3826)); \
+             CREATE FUNCTION pg_temp.before_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF pg_trigger_depth() = 1 THEN NEW.seen := NEW.seen + interval '1 hour'; END IF; RETURN NEW; END $$; \
+             CREATE FUNCTION pg_temp.after_moment() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN IF pg_trigger_depth() = 1 THEN UPDATE {table} SET seen = '2026-01-02T00:00:00Z' WHERE id = NEW.id; END IF; RETURN NULL; END $$; \
+             CREATE TRIGGER before_moment BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.before_moment(); \
+             CREATE TRIGGER after_moment AFTER UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION pg_temp.after_moment();"
+        ))
+        .unwrap();
     let mut s = live.session();
-    let result = s.run("pg.addLayer", &json!({"table":table, "name":"T"})).unwrap();
+    let result = s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
     let id = result["layers"][0].as_u64().unwrap() as u32;
-    let layer = json!({"layer":"T"});
-    s.run("edit.enable", &json!({"on":true})).unwrap();
-    s.run("edit.setValue", &json!({"layer":"T", "row":0, "field":"seen", "value":"2026-01-02T00:00:00Z"})).unwrap();
+    let layer = json!({"layer": "T"});
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+
+    // Unzoned 2026-01-03T00:00:00 -> RETURNING has +1h, AFTER replaces with 2026-01-02T00:00:00Z.
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-03T00:00:00"})).unwrap();
     let mark = s.notice_mark();
     s.run("pg.saveEdits", &layer).unwrap();
-    let table_time: String = live
-        .db
-        .query_one(format!("SELECT to_char(seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM {table}").as_str(), &[])
-        .unwrap()
-        .get(0);
+    let table_time = |db: &mut postgres::Client| -> String {
+        db.query_one(format!("SELECT to_char(seen AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') FROM {table}").as_str(), &[])
+            .unwrap()
+            .get(0)
+    };
+    let stored = table_time(&mut live.db);
     let ds = &s.map().layer(id).unwrap().dataset;
-    assert_eq!(table_time, "2026-01-02T00:00:00Z");
-    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), table_time);
+    assert_eq!(stored, "2026-01-02T00:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
     assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+
+    // Unzoned 2026-01-02T00:00:00 -> RETURNING has +1h, AFTER restores the submitted UTC instant.
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-02T00:00:00"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let stored = table_time(&mut live.db);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(stored, "2026-01-02T00:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
     assert!(s.notices_since(mark).iter().all(|n| !n.loss().is_some_and(|c| c.spec().id == "changed.database")));
+
+    // Drop AFTER trigger: BEFORE trigger adds +1h to an unzoned timestamp and must report changed.database.
+    live.db.batch_execute(&format!("DROP TRIGGER after_moment ON {table}")).unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "seen", "value": "2026-01-04T00:00:00"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let stored = table_time(&mut live.db);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(stored, "2026-01-04T01:00:00Z");
+    assert_eq!(ds.value(0, ds.field_index("seen").unwrap()).to_string(), stored);
+    assert!(
+        s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")),
+        "{:?}",
+        s.notices_since(mark)
+    );
+}
+
+/// Edge cases for PostGIS save readback: attribute-only insert into a nullable geometry column,
+/// unchanged float8 NaN attribute, attribute-only update keeping table Z/M, and a deferred
+/// constraint trigger that modifies a row before commit.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+#[ignore = "needs a live PostGIS database with table creation rights in RUSTGIS_TEST_POSTGIS"]
+fn postgis_readback_edge_cases_live() {
+    let Some(mut live) = ExportDb::open(&["readback_edges"]) else { return };
+    let table = format!("public.{}", live.tables[0]);
+    live.db
+        .batch_execute(&format!(
+            "CREATE TABLE {table} ( \
+                 id int PRIMARY KEY, \
+                 name text DEFAULT 'from_db', \
+                 score float8, \
+                 geom geometry(PointZ, 3826) \
+             ); \
+             INSERT INTO {table} VALUES (1, 'seed', 'NaN'::float8, ST_SetSRID(ST_MakePoint(305990, 2769990, 42), 3826));"
+        ))
+        .unwrap();
+    let mut s = live.session();
+    let result = s.run("pg.addLayer", &json!({"table": table, "name": "T"})).unwrap();
+    let id = result["layers"][0].as_u64().unwrap() as u32;
+    let layer = json!({"layer": "T"});
+    s.run("edit.enable", &json!({"on": true})).unwrap();
+
+    // 1. Attribute-only update with unchanged NaN score and stripped local Z: table Z is kept
+    //    (zm_kept notice), and neither NaN nor table Z produces a false changed.database notice.
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let geom = l.dataset.features.geometry(0).unwrap().clone();
+        l.dataset.features.set_shape(0, Some(rustgis_data::Shape::flat(geom)), &mut rustgis_data::ZmDrops::default());
+    }
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "oak"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let notices = s.notices_since(mark);
+    assert!(notices.iter().all(|n| !n.loss().is_some_and(|c| c.spec().id == "changed.database")), "{notices:?}");
+    assert!(notices.iter().any(|n| n.text.contains("without heights or measures") && n.text.contains("were kept")), "{notices:?}");
+
+    // 2. Attribute-only insert (geometry: None) into a nullable geometry column succeeds and reads
+    //    back database defaults.
+    {
+        let l = s.map_mut().layer_mut(id).unwrap();
+        let fields = l.dataset.fields.clone();
+        let mut attrs = vec![rustgis_data::Value::Null; fields.len()];
+        attrs[fields.iter().position(|f| f.name == "id").unwrap()] = rustgis_data::Value::Int(2);
+        l.dataset.features.push_row(rustgis_data::Feature::new(2, None, attrs));
+    }
+    let mark = s.notice_mark();
+    assert_eq!(s.run("pg.saveEdits", &layer).unwrap()["inserted"], 1);
+    let ds = &s.map().layer(id).unwrap().dataset;
+    let row2 = ds.features.iter().position(|f| f.id == 2).unwrap();
+    assert!(ds.features.geometry(row2).is_none());
+    assert_eq!(ds.value(row2, ds.field_index("name").unwrap()).as_str(), Some("from_db"));
+    assert!(s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")));
+
+    // 3. Deferred constraint trigger runs via SET CONSTRAINTS ALL IMMEDIATE before readback.
+    live.db
+        .batch_execute(&format!(
+            "CREATE FUNCTION pg_temp.defer_name() RETURNS trigger LANGUAGE plpgsql AS $$ \
+             BEGIN \
+                 IF pg_trigger_depth() = 1 AND NEW.name = 'deferred' THEN \
+                     UPDATE {table} SET name = 'DEFERRED_FINAL' WHERE id = NEW.id; \
+                 END IF; \
+                 RETURN NULL; \
+             END $$; \
+             CREATE CONSTRAINT TRIGGER defer_name AFTER UPDATE ON {table} \
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION pg_temp.defer_name();"
+        ))
+        .unwrap();
+    s.run("edit.setValue", &json!({"layer": "T", "row": 0, "field": "name", "value": "deferred"})).unwrap();
+    let mark = s.notice_mark();
+    s.run("pg.saveEdits", &layer).unwrap();
+    let ds = &s.map().layer(id).unwrap().dataset;
+    assert_eq!(ds.value(0, ds.field_index("name").unwrap()).as_str(), Some("DEFERRED_FINAL"));
+    assert_eq!(s.run("pg.pendingEdits", &layer).unwrap()["updates"], 0);
+    assert!(s.notices_since(mark).iter().any(|n| n.loss().is_some_and(|c| c.spec().id == "changed.database")));
 }
 
 /// A layer `name` of `rows` squares, each with a text value for `field`, added to `s`.
